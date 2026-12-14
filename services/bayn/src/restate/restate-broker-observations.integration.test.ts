@@ -143,6 +143,7 @@ const stubObservationRuntime = (
   recordNotification: async () => ({ covered: false }),
   isNotificationCovered: async () => false,
   isSourceNotificationCovered: async () => false,
+  isActivityEventCovered: async () => false,
   isActivityHeartbeatCovered: async () => false,
   project: () => Promise.reject(new Error('Unexpected projection')),
   invalidate: async () => undefined,
@@ -217,6 +218,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
         .update(`${brokerActivityVersion}\n${activityMessage}`)
         .digest('hex'),
     }
+    let ownerActive = false
     let stored = false
     let attempts = 0
     const reconciliations: unknown[] = []
@@ -231,7 +233,10 @@ describeRestate('Real always-replay Restate broker ingress', () => {
     })
     const runtime: BrokerActivityRuntime = {
       verify: (candidate, nowMs) => verifyBrokerActivity(candidate, activityConnection, nowMs),
-      cursor: async () => state(),
+      cursor: async () =>
+        ownerActive
+          ? { _tag: 'Accepted', receipt: state() }
+          : { _tag: 'RetiredRevision', activeSourceRevision: '1'.repeat(40) },
       record: async (_signal, selected) => {
         expect(selected).toEqual(activity)
         attempts++
@@ -286,6 +291,19 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           yield* json(`${admin}/deployments`, { uri: `http://host.docker.internal:${address.port}`, force: true })
           expect(yield* json(`${admin}/services/BaynBrokerActivities`)).toMatchObject({ inactivity_timeout: '0s' })
           const base = `${ingress}/BaynBrokerActivities/${activityConfig.controllerKey}`
+          const preActivationCursor = yield* Effect.promise(() =>
+            fetch(`${base}/cursor`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            }),
+          )
+          expect(preActivationCursor.status).toBe(409)
+          expect(yield* Effect.promise(() => preActivationCursor.text())).toContain(
+            'broker activity owner revision is retired',
+          )
+          ownerActive = true
+          expect(yield* json(`${base}/cursor`, {})).toMatchObject({ cursor: null, sourceRevision })
           const headers = { 'idempotency-key': activity.eventId }
           const receipt = yield* json(`${base}/ingest`, signedActivity, headers)
           expect(receipt).toMatchObject({ cursor: activity.sourceEventId, replayed: true })
@@ -293,7 +311,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           expect(yield* json(`${base}/cursor`, {})).toMatchObject({ cursor: activity.sourceEventId })
           yield* waitFor(() => Effect.sync(() => reconciliations.length > 0))
           expect(attempts).toBe(2)
-          expect(reconciliations).toEqual([{ eventId: activity.eventId }])
+          expect(reconciliations).toEqual([{ eventId: activity.eventId, activityEvent: true }])
         }).pipe(Effect.timeout('20 seconds')),
       ),
     )
@@ -315,7 +333,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
         expect(cycleId).toBe(protectionCycleId)
         captureCountsAtProbe.push(captures)
         const retained = proofReads.get(claimId)
-        if (retained !== undefined) return retained
+        if (retained !== undefined) return { proof: retained }
         proofReads.set(claimId, {
           proofId: sha256(claimId),
           cycleId,
@@ -735,7 +753,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
 
     const activityRuntime: BrokerActivityRuntime = {
       verify: (candidate, nowMs) => verifyBrokerActivity(candidate, handoverConnection, nowMs),
-      cursor: async () => cursorState(),
+      cursor: async () => ({ _tag: 'Accepted', receipt: cursorState() }),
       record: async (_signal, ev) => {
         available = false
         currentCursor = ev.sourceEventId

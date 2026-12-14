@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
   composerInput,
+  desktopDock,
   desktopOrigin,
   desktopWindow,
   emitCodexEvent,
@@ -51,8 +52,13 @@ const appHtml =
 
 async function setup(
   page: Page,
-  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
-  html = appHtml,
+  discovery?: (includeDevServers: boolean) => {
+    ports: number[]
+    snapshot?: string
+    path?: string
+    registrationId?: string
+  },
+  html: string | ((port: number) => string) = appHtml,
 ) {
   const mock = await mockTengri(page, chat)
   if (discovery)
@@ -105,7 +111,10 @@ async function setup(
     }
     return route.fulfill({
       contentType: 'text/html',
-      body: html.replace('</head>', `<script>${bridge}</script></head>`),
+      body: (typeof html === 'string' ? html : html(requests.at(-1)!.port)).replace(
+        '</head>',
+        `<script>${bridge}</script></head>`,
+      ),
     })
   })
   await page.goto('/')
@@ -259,7 +268,22 @@ test('an unprepared app stays private until an explicit build request', async ({
 })
 
 test('manages an app while sleeping without resuming the workspace', async ({ page }) => {
-  await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
+  await mockTengri(page, {
+    agent: {
+      ...readyAgent,
+      phase: 'sleeping',
+      power: { idleTimeoutMinutes: 60 },
+      conditions: [
+        {
+          type: 'AutomaticSleep',
+          status: 'True',
+          reason: 'IdleTimeout',
+          message: '',
+          lastTransitionAt: readyAgent.idleDeadline,
+        },
+      ],
+    },
+  })
   let removed = false
   await routeTengriAction(page, 'get-app-publications', async (action, route) => {
     expect(action.preview).toBeUndefined()
@@ -271,6 +295,7 @@ test('manages an app while sleeping without resuming the workspace', async ({ pa
     await replyWithResult(route, null)
   })
   await page.goto('/')
+  await expect(page.getByText(/Tengri went to sleep after inactivity.*1 hour/)).toBeVisible()
   await page.getByRole('button', { name: 'Published apps' }).click()
   const dialog = page.getByRole('dialog', { name: 'Published apps' })
   await dialog.getByRole('button', { name: 'Unpublish' }).click()
@@ -659,11 +684,16 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       }),
       '.build.json',
     )
-    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/demo', build }))
+    const manifest = JSON.stringify({ port: address.port, path: '/demo', build })
+    writeFileSync(registry + '/' + registration + '.json', manifest)
+    const suffix = '-' + address.port
+    const saved = save(manifest, suffix + '.json') + suffix
     for (const name of ['get-app-publications', 'publish-app', 'unpublish-app'] as const) {
       await routeTengriAction(page, name, async (action, route) => {
+        const input = action.action === 'get-app-publications' ? { ...action, ...action.preview } : action
+        if (input.action !== 'unpublish-app') expect(input).toMatchObject({ port: address.port, registrationId: saved })
         const response = await request.post(gateway + '/publication', {
-          data: { ...action, registrationId: registration, port: address.port },
+          data: input,
         })
         expect(response.ok()).toBeTruthy()
         await replyWithResult(route, await response.json())
@@ -674,7 +704,8 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       const response = await request.get(gateway + '/discover', { params: { registration } })
       expect(response.ok()).toBeTruthy()
       const result = await response.json()
-      if (!checkedDiscovery) expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '' })
+      if (!checkedDiscovery)
+        expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '', registrationId: saved })
       checkedDiscovery = true
       await replyWithResult(route, result)
     })
@@ -720,6 +751,9 @@ test('a real guest app keeps state through preview cookie rotation and publishes
     await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
       'localhost:' + address.port + '/cart',
     )
+    // A later CLI launch can move the thread pointer. The selected build must
+    // still publish from the immutable registration returned by discovery.
+    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/other' }))
     await exactButton(window, 'Publish app').click()
     const publishing = page.getByRole('dialog', { name: 'Café', exact: true })
     const link = publishing.getByRole('link')
@@ -790,6 +824,289 @@ test('restores a private registered app and reconnects its saved build to the li
   await expect(frame.getByRole('button')).toBeVisible()
   expect(requests[1]).toMatchObject({ port: 5173, path: '/menu' })
   expect(checks.every((include) => !include)).toBe(true)
+})
+
+test('switches ports in the same conversation and explicitly revisits a route after in-app navigation', async ({
+  page,
+}) => {
+  const { window, frame, requests } = await setup(page, undefined, (port) =>
+    appHtml.replaceAll('Café', port === 5173 ? 'Beacon Bay' : 'June, Bai &amp; Cookie'),
+  )
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await announce(page)
+  await expect(frame.getByRole('heading')).toHaveText('Beacon Bay')
+  const next = {
+    ...previewItem,
+    id: 'jump-2',
+    tool: 'navigate_app',
+    result: { ...previewItem.result, structuredContent: { port: 5174, path: '/play' } },
+  }
+  await announce(page, next, 3)
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toHaveText('June, Bai & Cookie')
+  await frame.getByRole('link').click()
+  await expect(address).toHaveValue('localhost:5174/cart')
+  await announce(page, { ...next, id: 'jump-3' }, 4)
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toHaveText('June, Bai & Cookie')
+  const switcher = window.getByRole('combobox', { name: 'Switch app' })
+  await switcher.selectOption('5173')
+  await expect(frame.getByRole('heading')).toHaveText('Beacon Bay')
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await switcher.selectOption('5174')
+  await expect(frame.getByRole('heading')).toHaveText('June, Bai & Cookie')
+  await expect(address).toHaveValue('localhost:5174/play')
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174, 5174, 5173, 5174])
+  await exactButton(window, 'Close preview').click()
+  await announce(page, { ...next, id: 'jump-3' }, 5)
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+})
+
+const launchApp = (page: Page, id: string, sequence: number) =>
+  emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence,
+    itemId: id,
+    rawJson: codexParams({
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: { id, type: 'commandExecution', command: 'bun run dev --port 7777', status: 'inProgress' },
+    }),
+  })
+
+const signalPreview = (page: Page, id: string, sequence: number) =>
+  emitCodexEvent(page, {
+    kind: 'tool-output',
+    method: 'item/completed',
+    sequence,
+    itemId: id,
+    rawJson: codexParams({
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: {
+        id: id,
+        type: 'commandExecution',
+        command: "/bin/bash -lc 'nanoagent preview 7777'",
+        aggregatedOutput: 'http://localhost:9999',
+        status: 'completed',
+        exitCode: 0,
+      },
+    }),
+  })
+
+test('a new launch resumes discovery after another window took focus during the request', async ({ page }) => {
+  const { window, frame } = await setup(page)
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  const waiting = Promise.withResolvers<void>()
+  let probes = 0
+  await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
+    if (!action.includeDevServers) return route.fallback()
+    if (++probes === 1) {
+      await waiting.promise
+      return replyWithResult(route, { ports: [5173], snapshot: '' })
+    }
+    return replyWithResult(route, { ports: [5173, 5174], snapshot: '' })
+  })
+  await launchApp(page, 'paused-launch', 3)
+  await expect.poll(() => probes).toBe(1)
+  try {
+    await exactButton(desktopDock(page), 'Open Finder').click()
+    await expect(desktopWindow(page, 'Finder')).toBeVisible()
+  } finally {
+    waiting.resolve()
+  }
+  await exactButton(desktopWindow(page, 'Finder'), 'Close Finder').click()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(probes).toBe(2)
+})
+
+test('switching back after two preview commands uses the exact earlier build', async ({ page }) => {
+  let port = 0
+  const first = 'a'.repeat(64) + '-5174'
+  const second = 'b'.repeat(64) + '-5175'
+  const { window, frame, requests } = await setup(page, () => ({
+    ports: port ? [port] : [],
+    path: '/play',
+    registrationId: port === 5174 ? first : second,
+  }))
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  const checks: { port: number; registrationId: string }[] = []
+  await routeTengriAction(page, 'get-app-publications', async (action, route) => {
+    if (!action.preview) throw new Error('Missing the selected preview when checking the prepared build')
+    checks.push(action.preview)
+    await replyWithResult(route, { prepared: publicationBuild, published: [] })
+  })
+  port = 5174
+  await signalPreview(page, 'cli-1', 3)
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port, registrationId: first })
+  port = 5175
+  await signalPreview(page, 'cli-2', 4)
+  await expect(address).toHaveValue('localhost:5175/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port, registrationId: second })
+  await window.getByRole('combobox', { name: 'Switch app' }).selectOption('5174')
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port: 5174, registrationId: first })
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174, 5175, 5174])
+})
+
+test('a second server can start while the first is visible and ambiguous launches do not replace the chosen app', async ({
+  page,
+}) => {
+  let ports = [5173, 5174]
+  let delayed = false
+  const { window, requests, frame } = await setup(page, (include) => {
+    if (!include) return { ports: [] }
+    if (delayed) {
+      delayed = false
+      return { ports: [5173, 5174] }
+    }
+    return { ports }
+  })
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await launchApp(page, 'launch-more', 3)
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174])
+  ports = [5173, 5174, 5175]
+  delayed = true
+  await launchApp(page, 'slow-third', 4)
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5175')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  ports = [5173, 5174, 5175, 3000, 4173]
+  await launchApp(page, 'ambiguous', 5)
+  await expect(window.getByRole('combobox', { name: 'Switch app' }).locator('option')).toHaveCount(5)
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5175')
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174, 5175])
+})
+
+test('a successful preview command reads the thread pointer once and ignores the address in output', async ({
+  page,
+}) => {
+  let open = false
+  let reads = 0
+  const { window, frame, requests } = await setup(page, (include) => {
+    if (open && !include) reads++
+    return { ports: open && !include ? [5174] : [], path: '/play' }
+  })
+  await announce(page)
+  await expect(frame.getByRole('button')).toBeVisible()
+  open = true
+  await signalPreview(page, 'cli', 3)
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174])
+  await exactButton(window, 'Close preview').click()
+  await signalPreview(page, 'cli', 4)
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+  expect(reads).toBe(1)
+})
+
+test('a slow image does not hold the page behind a loading or timeout screen', async ({ page }) => {
+  await page.clock.install()
+  const { window, frame } = await setup(
+    page,
+    undefined,
+    appHtml.replace('</main>', '<img src="/slow.jpg" alt=""></main>'),
+  )
+  const wait = Promise.withResolvers<void>()
+  await page.route('**/slow.jpg', async (route) => {
+    await wait.promise
+    await route.abort()
+  })
+  try {
+    await announce(page)
+    await expect(frame.getByRole('heading')).toBeVisible()
+    await page.clock.fastForward(16_000)
+    await expect(window.getByRole('alert')).toHaveCount(0)
+    await frame.getByRole('button').click()
+    await expect(frame.getByRole('button')).toHaveText('Added')
+  } finally {
+    wait.resolve()
+  }
+})
+
+test('a missing script leaves the page accessible with a one-click reload of the same route', async ({ page }) => {
+  let missing = true
+  const { window, frame, requests } = await setup(page, undefined, () =>
+    missing ? appHtml.replace('<main>', '<script type="module" src="/lost.js"></script><main>') : appHtml,
+  )
+  await announce(page)
+  const warning = window.getByText('Some app files didn’t load.')
+  await expect(warning).toBeVisible()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  missing = false
+  await exactButton(window, 'Reload').click()
+  await expect(warning).toBeHidden()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/demo')
+  expect(requests).toHaveLength(1)
+})
+
+test('a transient dev-server restart automatically recovers the requested route in the same session', async ({
+  page,
+}) => {
+  await page.clock.install()
+  const { window, frame, requests } = await setup(page)
+  await page.route(
+    '**/demo',
+    async (route) => {
+      await route.fulfill({
+        contentType: 'text/html',
+        body: `<script>parent.postMessage({channel:'tengri-preview-v1',sessionId:'${'a'.repeat(24)}',type:'unavailable'},'${desktopOrigin}')</script>`,
+      })
+    },
+    { times: 1 },
+  )
+  await announce(page)
+  await expect(window.getByRole('alert')).toContainText('port 5173')
+  await page.clock.fastForward(1600)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/demo')
+  expect(requests).toHaveLength(1)
+})
+
+test('input during a passive lease rotation is counted once without reloading the app', async ({ page }) => {
+  await page.clock.install()
+  const { window, frame, requests } = await setup(page)
+  const wait = Promise.withResolvers<void>()
+  const renewing = Promise.withResolvers<void>()
+  await page.route(
+    '**/_tengri/preview/open?__tengri_renew=*',
+    async (route) => {
+      renewing.resolve()
+      await wait.promise
+      await route.fallback()
+    },
+    { times: 1 },
+  )
+  await announce(page)
+  const button = frame.getByRole('button')
+  await expect(button).toBeVisible()
+  try {
+    await page.clock.fastForward(91_000)
+    await renewing.promise
+    await button.click()
+    await button.press('a')
+    await button.evaluate(() => history.pushState(null, '', '/active'))
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/active')
+    expect(requests.map((request) => request.renewal)).toEqual([false, true])
+  } finally {
+    wait.resolve()
+  }
+  await expect.poll(() => requests.map((request) => request.renewal)).toEqual([false, true, false])
+  await expect(window.getByTitle('Renew workspace connection')).toHaveCount(0)
+  await expect(button).toHaveText('Added')
+  expect(new Set(requests.map((request) => request.windowId)).size).toBe(1)
 })
 
 test('checks dev ports on launch and never derives an address from command arguments', async ({ page }) => {

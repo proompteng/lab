@@ -10,7 +10,9 @@ import os
 import re
 import shutil
 import signal
+import time
 import zipfile
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from datetime import timedelta
@@ -40,7 +42,14 @@ DOWNLOAD_BYTES = 512 * 1024
 MIN_CHUNK_BYTES = 128 * 1024
 MIN_DOWNLOAD_BYTES = 24 * 1024
 INLINE_STDOUT_BYTES = 4 * ((DOWNLOAD_BYTES + 2) // 3)
-RETRY_AFTER = re.compile(r"""retry[-_]?after(?:seconds)?['"]?\s*[:=]\s*['"]?(\d+(?:\.\d+)?)""", re.I)
+# Local client pacing policy from measured 7-call bursts and the 62s gateway window (+0.5s guard),
+# not a published or provider-guaranteed Colab quota.
+EXECUTE_WINDOW_LIMIT = 7
+EXECUTE_WINDOW_SECONDS = 62.5
+_MIN_ADAPTIVE_LIMIT = 4
+_RECOVERY_WINDOWS = 3
+_WINDOW_EPSILON = 1e-9
+RETRY_AFTER = re.compile(r"""retry[-_]?after(?:[-_]?seconds)?['"]?\s*[:=]\s*['"]?(\d+(?:\.\d+)?)""", re.I)
 PAYLOAD_REJECTED = re.compile(r"\b413\b|(?:payload|request|message|code)[ _-](?:too[ _-]large|rejected)", re.I)
 
 _PROBE_HEADER = """\
@@ -111,10 +120,75 @@ async def _bridge():
         raise failure
 
 
-def _admitted(call: ToolCall, accelerator: str, sleep: Callable[[float], Awaitable[None]]) -> ToolCall:
-    async def request(name: str, args: dict) -> dict:
-        delays = iter((15, 30, 60))
+class _ExecutePacer:
+    """Lease-scoped rolling-window pacer for execute_code calls."""
+
+    def __init__(self, sleep: Callable[[float], Awaitable[None]], clock: Callable[[], float]) -> None:
+        self._sleep = sleep
+        self._clock = clock
+        self._limit = EXECUTE_WINDOW_LIMIT
+        self._timestamps: deque[float] = deque()
+        self._clean_calls = 0
+
+    def _prune(self, current: float) -> None:
+        while self._timestamps and current - self._timestamps[0] + _WINDOW_EPSILON >= EXECUTE_WINDOW_SECONDS:
+            self._timestamps.popleft()
+
+    async def wait_for_slot(self) -> None:
         while True:
+            current = self._clock()
+            self._prune(current)
+            if len(self._timestamps) < self._limit:
+                return
+            wait = self._timestamps[0] + EXECUTE_WINDOW_SECONDS - current
+            if wait <= _WINDOW_EPSILON:
+                self._timestamps.popleft()
+                continue
+            await self._sleep(wait)
+
+    def backoff_delay(self, fallback: float) -> float:
+        current = self._clock()
+        self._prune(current)
+        if len(self._timestamps) >= _MIN_ADAPTIVE_LIMIT:
+            remaining = self._timestamps[0] + EXECUTE_WINDOW_SECONDS - current
+            if remaining > 0:
+                return max(fallback, remaining)
+        return fallback
+
+    def note_throttle(self) -> None:
+        current = self._clock()
+        self._prune(current)
+        self._clean_calls = 0
+        in_window = len(self._timestamps)
+        if _MIN_ADAPTIVE_LIMIT <= in_window < self._limit:
+            self._limit = in_window
+
+    def record(self, started_at: float) -> None:
+        self._timestamps.append(started_at)
+        self._prune(self._clock())
+        if self._limit < EXECUTE_WINDOW_LIMIT:
+            self._clean_calls += 1
+            if self._clean_calls >= self._limit * _RECOVERY_WINDOWS:
+                self._limit += 1
+                self._clean_calls = 0
+
+
+def _admitted(
+    call: ToolCall,
+    accelerator: str,
+    sleep: Callable[[float], Awaitable[None]],
+    clock: Callable[[], float] = time.monotonic,
+) -> ToolCall:
+    pacer = _ExecutePacer(sleep, clock)
+
+    async def request(name: str, args: dict) -> dict:
+        is_exec = name == "execute_code"
+        if is_exec:
+            await pacer.wait_for_slot()
+        delays = iter((15, 30, 60))
+        first_throttle = True
+        while True:
+            started_at = clock() if is_exec else 0.0
             try:
                 data = await call(name, args)
             except McpError as exc:
@@ -125,6 +199,8 @@ def _admitted(call: ToolCall, accelerator: str, sleep: Callable[[float], Awaitab
             except (OSError, EOFError):
                 raise ColabFailure("colab_upstream_error") from None
             else:
+                if is_exec:
+                    pacer.record(started_at)
                 if name == "list_runtime_specs" and accelerator == "L4":
                     # Keep the shared lease manager's ranking and cleanup between rejected allocations.
                     return {
@@ -134,26 +210,35 @@ def _admitted(call: ToolCall, accelerator: str, sleep: Callable[[float], Awaitab
                             if row.get("eligible") is True and row["key"]["accelerator"] in ("L4", "T4")
                         ]
                     }
-                if name == "execute_code" and data.get("outputTruncated") and not data.get("executionError"):
+                if is_exec and data.get("outputTruncated") and not data.get("executionError"):
                     raise ColabFailure("colab_output_truncated")
                 return data
 
             if error.code == "colab_runtime_creation_unconfirmed":
                 raise ColabFailure(error.code) from None
-            if name == "execute_code" and PAYLOAD_REJECTED.search(detail):
+            if is_exec and PAYLOAD_REJECTED.search(detail):
                 raise ColabFailure("payload_too_large") from None
             hint = RETRY_AFTER.search(detail)
             if (
                 not hint
                 and "RATE_LIMITED" not in detail
                 and error.code != "RATE_LIMITED"
-                and not (name == "execute_code" and error.code == "RESOURCE_EXHAUSTED")
+                and not (is_exec and error.code == "RESOURCE_EXHAUSTED")
             ):
                 raise ColabFailure(error.code) from None
             delay = next(delays, None)
             if delay is None:
                 raise ColabFailure("colab_rate_limit_exhausted") from None
-            await sleep(max(1.0, float(hint[1])) if hint else delay)
+            if hint:
+                wait = max(1.0, float(hint[1]))
+            elif is_exec and first_throttle:
+                wait = pacer.backoff_delay(delay)
+            else:
+                wait = delay
+            if is_exec and first_throttle:
+                pacer.note_throttle()
+            first_throttle = False
+            await sleep(wait)
 
     return request
 
@@ -167,7 +252,7 @@ def _pack(bundle: BinaryIO, script: Path, inputs: Sequence[tuple[str | Path, str
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         archive.writestr(zipfile.ZipInfo(script.name), source, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr(zipfile.ZipInfo("bayn_research/__init__.py"), b"")
-        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py"):
+        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py", "history.py", "quotes.py"):
             archive.writestr(
                 zipfile.ZipInfo(f"bayn_research/intraday/{name}"),
                 Path(__file__).with_name(name).read_bytes(),
@@ -475,6 +560,7 @@ async def run_colab(
     argv: Sequence[str] | None = None,
     fetch: Sequence[tuple[str, Path]] = (),
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     """Pass the verified NPZ basenames as argv by default. Fetch named outputs before releasing the lease."""
     if not inputs or script.suffix != ".py" or accelerator not in ("L4", "T4", "auto"):
@@ -542,7 +628,7 @@ async def run_colab(
             # run_workload owns the try/finally: shield deletion of the session and runtime and verify an empty list.
             return await run_workload(
                 work,
-                _admitted(transport, accelerator, sleep),
+                _admitted(transport, accelerator, sleep, clock),
                 accelerator="T4" if accelerator == "T4" else "auto",
                 lease_minutes=lease_minutes,
                 pace_opaque_execute_errors=True,

@@ -66,7 +66,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: &tmpfs-init-args
                     - |
@@ -193,7 +193,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -275,7 +275,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -293,7 +293,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -342,7 +342,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -360,7 +360,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -411,7 +411,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -429,7 +429,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -478,7 +478,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -496,7 +496,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]
@@ -547,7 +547,7 @@ spec:
                 fsGroupChangePolicy: OnRootMismatch
               initContainers:
                 - name: init-scratch
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   command: [ "/bin/bash", "-lc" ]
                   args: *tmpfs-init-args
                   securityContext:
@@ -565,7 +565,7 @@ spec:
                       memory: "8Gi"
               containers:
                 - name: runner
-                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:921f40008424d517e973380b83e5063fc1e0d99ccaec85292852640ec506be4c
+                  image: registry.ide-newton.ts.net/lab/arc-runner@sha256:ea383d569c1a772a5b485ba95f1603c34b83473c8c8f24eb9e3b3e6a827b482b
                   securityContext:
                     privileged: true
                   command: [ "/home/runner/run.sh" ]

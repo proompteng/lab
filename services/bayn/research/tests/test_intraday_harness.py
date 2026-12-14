@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import tempfile
+from collections import deque
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 
@@ -16,11 +17,18 @@ from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
 
 from bayn_research.intraday.cli import main
-from bayn_research.intraday.colab_intraday import ColabFailure, run_colab
+from bayn_research.intraday.colab_intraday import (
+    EXECUTE_WINDOW_LIMIT,
+    EXECUTE_WINDOW_SECONDS,
+    MIN_CHUNK_BYTES,
+    ColabFailure,
+    run_colab,
+)
 from bayn_research.validation.cpcv import generate_cpcv_splits
 
 torch = pytest.importorskip("torch")
 
+from bayn_research.intraday import gates as intraday_gates  # noqa: E402
 from bayn_research.intraday.dataset import load_dataset  # noqa: E402
 from bayn_research.intraday.freeze import unlock_oos_after_freeze, write_freeze, write_receipt  # noqa: E402
 from bayn_research.intraday.gates import (  # noqa: E402
@@ -239,6 +247,277 @@ def test_selection_adjustment_rejects_noise_and_accepts_persistent_edge():
         cscv_pbo(family, purge=303, embargo=303)
 
 
+def _reference_circular_bootstrap(returns: torch.Tensor, *, draws: int, block: int, seed: int) -> dict:
+    r = returns.detach().cpu().double()
+    t = len(r)
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    full, tail = divmod(t, block)
+    starts = torch.randint(t, (draws, full + bool(tail)), generator=rng, device="cpu")
+    offsets = torch.arange(block)
+    indices = (starts[:, :, None] + offsets).reshape(draws, -1)[:, :t] % t
+    sampled = r[indices]
+    total = sampled.sum(1)
+    squares = sampled.square().sum(1)
+    centered = squares - total.square() / t
+    std = (centered.clamp_min(0) / (t - 1)).sqrt()
+    sharpe = torch.where(centered > squares * 1e-14, total / t / std * math.sqrt(252), 0.0)
+    ci = torch.quantile(sharpe, torch.tensor([0.05, 0.50, 0.95], dtype=torch.float64))
+    return {"boot_p": (sharpe > 0).double().mean().item(), "sharpe_ci": ci.tolist()}
+
+
+def _reference_family_max_pvalues(family: torch.Tensor, *, draws: int, block: int, seed: int) -> torch.Tensor:
+    r = family.detach().cpu().double()
+    t = r.size(1)
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    n_blocks = (t + block - 1) // block
+    flips = torch.randint(2, (draws, n_blocks), generator=rng, device="cpu").double() * 2 - 1
+    sums = torch.nn.functional.pad(r, (0, -t % block)).reshape(len(r), -1, block).sum(2)
+    squares = r.square().sum(1)
+
+    def ref_sharpe(total: torch.Tensor) -> torch.Tensor:
+        centered = squares - total.square() / t
+        std = (centered.clamp_min(0) / (t - 1)).sqrt()
+        return torch.where(centered > squares * 1e-14, total / t / std * math.sqrt(252), 0.0)
+
+    observed = ref_sharpe(r.sum(1))
+    null = ref_sharpe(flips @ sums.T).amax(1, keepdim=True)
+    exceed = (null >= observed) | torch.isclose(null, observed, rtol=1e-12, atol=1e-12)
+    return (1 + exceed.sum(dim=0)).double() / (draws + 1)
+
+
+def test_bounded_gates_preserve_exact_cpu_rng_stream_across_chunks_and_dtypes():
+    for high, dtypes in ((2, (torch.int8, torch.float64)), (753, (torch.int32,)), (1510, (torch.int32,))):
+        for cols in (1, 7, 151, 302):
+            ref = torch.randint(high, (137, cols), generator=torch.Generator(device="cpu").manual_seed(19))
+            for dt in dtypes:
+                for chunk in (1, 13, 64, 137):
+                    gen = torch.Generator(device="cpu").manual_seed(19)
+                    buf = torch.empty((chunk, cols), dtype=dt)
+                    parts = []
+                    for start in range(0, 137, chunk):
+                        size = min(chunk, 137 - start)
+                        torch.randint(high, (size, cols), generator=gen, out=buf[:size])
+                        parts.append(buf[:size].to(torch.int64).clone())
+                    assert torch.equal(ref, torch.cat(parts, dim=0))
+
+
+@pytest.mark.parametrize(
+    ("t", "block", "draws", "seed"),
+    [
+        (2, 1, 64, 0),
+        (2, 2, 64, 1),
+        (5, 5, 50, 2),
+        (7, 5, 128, 3),
+        (11, 4, 1, 4),
+        (13, 13, 73, 5),
+        (37, 1, 97, 6),
+        (103, 5, 250, 7),
+        (105, 5, 250, 8),
+    ],
+)
+def test_bounded_gates_match_reference_on_tails_boundary_blocks_and_batch_counts(monkeypatch, t, block, draws, seed):
+    rng = np.random.default_rng(1000 + t * 31 + block * 7 + seed)
+    x = rng.normal(loc=0.0004, scale=0.01, size=(5, t))
+    x[0] += 0.001
+    fam = torch.from_numpy(x)
+
+    ref_boot = _reference_circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+    ref_perm = _reference_family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+
+    # Check both default single-batch and forced small-chunk multi-batch (including chunk=1 and uneven remainder).
+    for chunk_bytes in (intraday_gates._CHUNK_BYTES, 1024, 1):
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+        got_boot = circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        assert got_boot["boot_p"] == ref_boot["boot_p"]
+        np.testing.assert_allclose(got_boot["sharpe_ci"], ref_boot["sharpe_ci"], atol=1e-13, rtol=0)
+
+        got_perm = family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+        np.testing.assert_array_equal(got_perm.numpy(), ref_perm.numpy())
+
+
+def test_bounded_gates_handle_ties_degenerate_arms_extreme_scales_and_ribbon_fallback(monkeypatch):
+    rng = np.random.default_rng(909)
+    base = rng.normal(0.0, 0.01, size=67)
+
+    # 1. Zero, constant, near-constant (around 1e-14 variance cutoff), identical, and negated arms.
+    const_pos = np.full(67, 0.01)
+    const_neg = np.full(67, -0.01)
+    near_const_below = np.full(67, 1.0)
+    near_const_below[0] += 1e-9  # centered / squares ~ 1.5e-20 <= 1e-14
+    near_const_above = np.full(67, 1.0)
+    near_const_above[0] += 1e-5  # centered / squares ~ 1.5e-12 > 1e-14
+    mixed = torch.from_numpy(
+        np.stack([np.zeros(67), const_pos, const_neg, near_const_below, near_const_above, base, base, -base])
+    )
+
+    # Constant / zero bootstrap inputs always yield zero Sharpe.
+    for deg in (mixed[0], mixed[1], mixed[2], mixed[3]):
+        boot = circular_bootstrap(deg, draws=100, block=5, seed=3)
+        assert boot == {"boot_p": 0.0, "sharpe_ci": [0.0, 0.0, 0.0]}
+
+    # Mixed degenerate + tie family across default and forced multi-batch.
+    for block in (1, 5, 67):
+        ref = _reference_family_max_pvalues(mixed, draws=120, block=block, seed=11)
+        for chunk_bytes in (intraday_gates._CHUNK_BYTES, 512):
+            monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+            got = family_max_pvalues(mixed, draws=120, block=block, seed=11)
+            np.testing.assert_array_equal(got.numpy(), ref.numpy())
+
+    # 2. All-negative family with one constant-negative arm (null clamps to 0.0 on all-same-sign draws).
+    neg_fam = torch.from_numpy(np.stack([-np.abs(base) - 0.005, const_neg, -np.abs(base) - 0.002]))
+    ref_neg = _reference_family_max_pvalues(neg_fam, draws=80, block=67, seed=4)
+    np.testing.assert_array_equal(family_max_pvalues(neg_fam, draws=80, block=67, seed=4).numpy(), ref_neg.numpy())
+
+    # 3. Razor-edge isclose ribbon fallback: null draw lands inside the +/-3e-14 u-ribbon around observed - tol.
+    arm1 = torch.tensor([0.02, -0.01, 0.015, -0.005, 0.01, -0.002], dtype=torch.float64)
+    flipped = torch.tensor([0.02, -0.01, 0.015, 0.005, -0.01, 0.002], dtype=torch.float64)
+    s_flip = intraday_gates._sharpe(flipped.sum(), flipped.square().sum(), 6).item()
+    base0 = torch.tensor([0.01, 0.01, -0.005, 0.01, 0.01, -0.005], dtype=torch.float64)
+    lo, hi = 0.0, 0.05
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        cand = base0.clone()
+        cand[0] = cand[3] = mid
+        s = intraday_gates._sharpe(cand.sum(), cand.square().sum(), 6).item()
+        if s - (1e-12 + 1e-12 * abs(s)) < s_flip:
+            lo = mid
+        else:
+            hi = mid
+    arm0 = base0.clone()
+    arm0[0] = arm0[3] = lo
+    ribbon_fam = torch.stack([arm0, arm1])
+    fallback_calls = 0
+    orig_exact = intraday_gates._exact_exceed_counts
+
+    def spy_exact(*args, **kwargs):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(intraday_gates, "_exact_exceed_counts", spy_exact)
+    got_rib = family_max_pvalues(ribbon_fam, draws=64, block=3, seed=0)
+    monkeypatch.setattr(intraday_gates, "_exact_exceed_counts", orig_exact)
+    assert fallback_calls >= 1
+    np.testing.assert_array_equal(
+        got_rib.numpy(), _reference_family_max_pvalues(ribbon_fam, draws=64, block=3, seed=0).numpy()
+    )
+
+    # 4. Extreme magnitudes: subnormal-adjacent squares, finite squares with overflowing total.square(),
+    #    boundary around sys.float_info.max / (4 * t), overflowing squares, and forced non-u exact chunked path.
+    for scale_factor in (1e-150, 1e155):
+        extreme = torch.from_numpy(np.stack([base, -base, base * 0.5])) * scale_factor
+        ref_ext = _reference_family_max_pvalues(extreme, draws=60, block=5, seed=2)
+        got_ext = family_max_pvalues(extreme, draws=60, block=5, seed=2)
+        np.testing.assert_array_equal(got_ext.numpy(), ref_ext.numpy())
+
+    # Finite squares (~1e308) whose total.square() overflows float64 even when |u| < 0.95.
+    overflow_const = torch.full((2, 100), 1e153, dtype=torch.float64)
+    assert torch.isfinite(overflow_const.square().sum(1)).all()
+    ref_ovf = _reference_family_max_pvalues(overflow_const, draws=200, block=1, seed=0)
+    orig_chunk_bytes = intraday_gates._CHUNK_BYTES
+    for chunk_bytes in (orig_chunk_bytes, 1024):
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+        np.testing.assert_array_equal(
+            family_max_pvalues(overflow_const, draws=200, block=1, seed=0).numpy(), ref_ovf.numpy()
+        )
+    monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", orig_chunk_bytes)
+    ovf_boot = circular_bootstrap(overflow_const[0], draws=120, block=1, seed=0)
+    assert ovf_boot == _reference_circular_bootstrap(overflow_const[0], draws=120, block=1, seed=0)
+
+    # Mixed-sign family with finite squares (~1e308) and straddling the upper safe-square guard.
+    raw_100 = rng.normal(0.0, 1.0, size=(4, 100))
+    unit_100 = torch.from_numpy(raw_100 / np.sqrt((raw_100**2).sum(axis=1, keepdims=True)))
+    max_sq = sys.float_info.max / (4 * 100)
+    for target_sq in (1e308, max_sq * 1.01, max_sq * 0.99):
+        scaled = unit_100 * math.sqrt(target_sq)
+        assert torch.isfinite(scaled.square().sum(1)).all()
+        ref_sc = _reference_family_max_pvalues(scaled, draws=150, block=1, seed=6)
+        got_sc = family_max_pvalues(scaled, draws=150, block=1, seed=6)
+        np.testing.assert_array_equal(got_sc.numpy(), ref_sc.numpy())
+
+    monkeypatch.setattr(intraday_gates, "_U_FAST_MAX_BLOCKS", 2)
+    monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", 512)
+    normal_fam = torch.from_numpy(rng.normal(0.0, 0.01, size=(6, 43)))
+    ref_non_u = _reference_family_max_pvalues(normal_fam, draws=90, block=5, seed=5)
+    np.testing.assert_array_equal(family_max_pvalues(normal_fam, draws=90, block=5, seed=5).numpy(), ref_non_u.numpy())
+
+
+def test_bounded_gates_randomized_oracle_and_input_contracts(monkeypatch):
+    rng = np.random.default_rng(20261213)
+    # 30 randomized differential trials across 2..64 arms, varying T, blocks, tails, seeds, and multi-batching.
+    for trial in range(30):
+        k = int(rng.choice([2, 3, 4, 8, 16, 64]))
+        t = int(rng.integers(2, 220))
+        block = int(rng.choice([1, 2, 3, 5, min(7, t), max(1, t // 2), t]))
+        draws = int(rng.choice([1, 17, 64, 150]))
+        seed = int(rng.integers(0, 10_000))
+        arr = rng.normal(loc=0.0, scale=0.01, size=(k, t))
+        if trial % 4 == 0:
+            arr[0] += 0.002
+        if trial % 5 == 0:
+            arr[-1] = 0.0
+        if trial % 6 == 0:
+            arr[1] = arr[0]
+        if trial % 7 == 0:
+            arr[0] = 0.01
+        fam = torch.from_numpy(arr)
+
+        ref_boot = _reference_circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        ref_perm = _reference_family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", 2048 if trial % 2 == 0 else intraday_gates._CHUNK_BYTES)
+        got_boot = circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        assert got_boot["boot_p"] == ref_boot["boot_p"], f"boot_p mismatch on trial {trial}"
+        np.testing.assert_allclose(
+            got_boot["sharpe_ci"], ref_boot["sharpe_ci"], atol=1e-12, rtol=0, err_msg=f"ci mismatch on trial {trial}"
+        )
+
+        got_perm = family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+        np.testing.assert_array_equal(got_perm.numpy(), ref_perm.numpy(), err_msg=f"perm mismatch on trial {trial}")
+
+    # Natural multi-batch (without monkeypatching _CHUNK_BYTES) exceeding 64 MiB working set.
+    monkeypatch.undo()
+    nat_cb = torch.from_numpy(rng.normal(0.0003, 0.01, size=753))
+    assert intraday_gates._chunk_draws(5000, 20 * 753) < 5000
+    got_nat_cb = circular_bootstrap(nat_cb, draws=5000, block=1, seed=7)
+    ref_nat_cb = _reference_circular_bootstrap(nat_cb, draws=5000, block=1, seed=7)
+    assert got_nat_cb["boot_p"] == ref_nat_cb["boot_p"]
+    np.testing.assert_allclose(got_nat_cb["sharpe_ci"], ref_nat_cb["sharpe_ci"], atol=1e-12, rtol=0)
+
+    nat_fmp = torch.from_numpy(rng.normal(0.0, 0.01, size=(4, 1510)))
+    nat_fmp[0] += 0.001
+    assert intraday_gates._chunk_draws(6000, 8 * (1510 + 4)) < 6000
+    got_nat_fmp = family_max_pvalues(nat_fmp, draws=6000, block=1, seed=9)
+    ref_nat_fmp = _reference_family_max_pvalues(nat_fmp, draws=6000, block=1, seed=9)
+    np.testing.assert_array_equal(got_nat_fmp.numpy(), ref_nat_fmp.numpy())
+
+    # Public API contracts: float32, requires_grad, non-contiguous slices, and invalid-input ValueErrors.
+    f32_grad = torch.randn(4, 41, dtype=torch.float32, requires_grad=True)
+    out_p = family_max_pvalues(f32_grad[:, ::2], draws=32, block=3, seed=0)
+    assert out_p.dtype == torch.float64 and not out_p.requires_grad
+    np.testing.assert_array_equal(
+        out_p.numpy(), _reference_family_max_pvalues(f32_grad[:, ::2], draws=32, block=3, seed=0).numpy()
+    )
+    out_b = circular_bootstrap(f32_grad[0, ::2], draws=32, block=3, seed=0)
+    ref_b = _reference_circular_bootstrap(f32_grad[0, ::2], draws=32, block=3, seed=0)
+    assert out_b["boot_p"] == ref_b["boot_p"]
+    np.testing.assert_allclose(out_b["sharpe_ci"], ref_b["sharpe_ci"], atol=1e-13, rtol=0)
+
+    for bad_draws, bad_block in ((0, 1), (-1, 1), (10, 0), (10, 11)):
+        with pytest.raises(ValueError, match="positive draws"):
+            circular_bootstrap(torch.zeros(10), draws=bad_draws, block=bad_block)
+        with pytest.raises(ValueError, match="positive draws"):
+            family_max_pvalues(torch.zeros(2, 10), draws=bad_draws, block=bad_block)
+    with pytest.raises(ValueError, match="nonfinite"):
+        circular_bootstrap(torch.tensor([0.01, float("nan")]))
+    with pytest.raises(ValueError, match="nonfinite"):
+        family_max_pvalues(torch.tensor([[0.01, 0.02], [0.01, float("inf")]]))
+    with pytest.raises(ValueError, match="two arms"):
+        family_max_pvalues(torch.zeros(1, 10))
+    with pytest.raises(ValueError, match="two sessions"):
+        circular_bootstrap(torch.zeros(1))
+
+
 def _study(path, start):
     pack = _pack([2] * 120, start=start)
     pack["rel_ohlcvw"][:, 0, 1, 3] = np.tile([0.01, -0.002], 60)
@@ -348,8 +627,13 @@ class _Colab:
         self.delays = []
         self.runtime = None
         self.kernel = {}
+        self.now = 0.0
+
+    def clock(self):
+        return self.now
 
     async def sleep(self, seconds):
+        self.now += max(0.0, seconds)
         self.delays.append(seconds)
 
     async def call(self, name, args):
@@ -876,6 +1160,7 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
             call=truncating_transport,
             fetch=[("big.bin", dest_big), ("extra.bin", dest_extra)],
             sleep=fake.sleep,
+            clock=fake.clock,
         )
     )
     assert truncations >= 1
@@ -906,6 +1191,7 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
                 call=always_trunc_transport,
                 fetch=[("big.bin", dest_fail), ("extra.bin", dest_fail2)],
                 sleep=fake2.sleep,
+                clock=fake2.clock,
             )
         )
     assert not dest_fail.exists() and not dest_fail2.exists()
@@ -1145,3 +1431,227 @@ def test_freeze_refuses_displaced_family_calendar(tmp_path):
     with pytest.raises(ValueError, match="calendar"):
         write_freeze(path, [{"side": 1}, {"side": -1}], family, selected=0)
     assert not path.exists()
+
+
+class _ClockedColab(_Colab):
+    """Fake-clock Colab simulator with real call costs and a rolling execute_code window."""
+
+    def __init__(
+        self,
+        *,
+        limit: int = 7,
+        window: float = 60.0,
+        mode: str = "reject_no_hint",
+        chunk0_s: float = 5.94,
+        compute_s: float = 2.0,
+        jitter_s: float = 0.0,
+        peer_bursts: tuple[tuple[float, int], ...] = (),
+    ):
+        super().__init__()
+        self.limit, self.window, self.mode = limit, window, mode
+        self.chunk0_s, self.compute_s, self.jitter_s = chunk0_s, compute_s, jitter_s
+        self.peer_bursts, self._peer_idx, self.window_ts = peer_bursts, 0, deque()
+        self.throttled_calls = self.exec_attempts = self.upload_calls = 0
+        self.gateway_wait_s = 0.0
+
+    def _prune(self) -> None:
+        while self._peer_idx < len(self.peer_bursts) and self.peer_bursts[self._peer_idx][0] <= self.now:
+            t_peer, count = self.peer_bursts[self._peer_idx]
+            self.window_ts.extend([t_peer] * count)
+            self._peer_idx += 1
+        while self.window_ts and self.now - self.window_ts[0] >= self.window:
+            self.window_ts.popleft()
+
+    async def call(self, name, args):
+        if name in ("create_session", "delete_runtime"):
+            self.now += 42.96 if name == "create_session" else 1.5
+            return await super().call(name, args)
+        if name != "execute_code":
+            return await super().call(name, args)
+        self.exec_attempts += 1
+        jitter = self.jitter_s if self.exec_attempts % 7 == 1 else self.jitter_s * 0.2
+        self.now += jitter
+        self._prune()
+        if len(self.window_ts) >= self.limit:
+            rem = self.window_ts[0] + self.window - self.now
+            if self.mode == "queue":
+                self.gateway_wait_s += rem
+                self.now += rem
+                self._prune()
+            else:
+                self.throttled_calls += 1
+                self.now += max(0.0, 0.66 - jitter)
+                if self.mode == "reject_fixed62":
+                    raise McpError(
+                        ErrorData(
+                            code=-32000,
+                            message="HTTP 429",
+                            data={"code": "colab_upstream_error", "errorCode": "RATE_LIMITED", "retryAfterSeconds": 62},
+                        )
+                    )
+                raise ColabFailure("RATE_LIMITED")
+        self.window_ts.append(self.now)
+        code = args["code"]
+        if "b64decode" in code:
+            dur = self.chunk0_s if self.upload_calls == 0 else 1.18
+            self.upload_calls += 1
+        else:
+            dur = self.compute_s if "subprocess.run" in code else 1.18
+        self.now += max(0.0, dur - jitter)
+        return await super().call(name, args)
+
+
+def _run_clocked(script, inputs, sim, *, call=None, sleep=None, fetch=()):
+    return asyncio.run(
+        run_colab(
+            script,
+            inputs,
+            call=sim.call if call is None else call,
+            accelerator="auto",
+            chunk_bytes=MIN_CHUNK_BYTES,
+            fetch=fetch,
+            sleep=sim.sleep if sleep is None else sleep,
+            clock=sim.clock,
+        )
+    )
+
+
+@pytest.mark.parametrize("chunks", [1, 7, 8, 23, 60])
+def test_colab_pacer_avoids_throttles_without_slowing_small_scripts(tmp_path, monkeypatch, chunks):
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=(chunks - 1) * MIN_CHUNK_BYTES + 40_000)
+    for tag, window, mode, jitter in (
+        ("up7_60", 60.0, "reject_no_hint", 0.0),
+        ("gw7_62", 62.0, "reject_fixed62", 0.2),
+        ("gw7_q", 62.0, "queue", 0.2),
+    ):
+        sim = _ClockedColab(limit=7, window=window, mode=mode, jitter_s=jitter)
+        dest = tmp_path / f"{tag}.json"
+        res = _run_clocked(script, inputs, sim, fetch=[("freeze.json", dest)])
+        assert (sim.upload_calls, sim.throttled_calls, sim.gateway_wait_s) == (chunks, 0, 0.0)
+        assert res["outputs"] == {"freeze.json": _sha(dest)} and res["bundle_sha256"] == _sha(sim.kernel["bundle"])
+        sim.assert_clean()
+        if chunks == 1:
+            assert sim.delays == [] and sim.now == pytest.approx(42.96 + 5.94 + 2.0 + 1.5, abs=1e-6)
+        elif chunks == 23:
+            assert sim.now < 245.0
+        elif chunks == 60:
+            assert sim.now < 560.0
+
+
+def test_colab_pacer_retry_after_no_early_retry_and_bounded_contention(tmp_path, monkeypatch):
+    # 1. Explicit Retry-After mid-burst honors exact server hint (no double-sleep) with identical executionId.
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=6 * MIN_CHUNK_BYTES + 40_000)
+    sim1 = _ClockedColab(limit=100, window=62.0)
+    seen_ids: list[str] = []
+
+    async def hint_transport(name, args):
+        if name == "execute_code" and sim1.upload_calls == 5:
+            seen_ids.append(args["executionId"])
+            if len(seen_ids) == 1:
+                sim1.now += 0.66
+                raise ColabFailure("RATE_LIMITED", "Retry-After: 19")
+        return await sim1.call(name, args)
+
+    dest1 = tmp_path / "hint.json"
+    res1 = _run_clocked(script, inputs, sim1, call=hint_transport, fetch=[("freeze.json", dest1)])
+    assert seen_ids == [seen_ids[0]] * 2 and sim1.delays[0] == 19.0 and res1["outputs"] == {"freeze.json": _sha(dest1)}
+    sim1.assert_clean()
+
+    # 2. Bare RATE_LIMITED never retries earlier than 15s even when oldest slot is <15s from expiry,
+    #    and persistent contention stops after 3 retries without running compute or throttling cleanup.
+    sim2 = _ClockedColab(limit=100, window=62.0, chunk0_s=50.0)
+    blocked = 0
+
+    async def late_throttle(name, args):
+        nonlocal blocked
+        if name == "execute_code" and sim2.upload_calls >= 6:
+            blocked += 1
+            sim2.now += 0.66
+            raise ColabFailure("RATE_LIMITED")
+        return await sim2.call(name, args)
+
+    dest2 = tmp_path / "never.json"
+    with pytest.raises(ColabFailure, match="colab_rate_limit_exhausted"):
+        _run_clocked(script, inputs, sim2, call=late_throttle, fetch=[("freeze.json", dest2)])
+    assert blocked == 4 and sim2.delays == [15, 30, 60] and "process" not in sim2.kernel and not dest2.exists()
+    sim2.assert_clean()
+
+    # 3. Stricter 6/62s server adapts 7->6 and recovers cleanly; transient peer contention (<4 in window) does not
+    #    collapse cap; create_runtime RATE_LIMITED stays isolated from execute_code pacing.
+    _, script24, inputs24 = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=23 * MIN_CHUNK_BYTES + 40_000)
+    for mode in ("reject_no_hint", "reject_fixed62"):
+        sim3 = _ClockedColab(limit=6, window=62.0, mode=mode, jitter_s=0.2)
+        dest3 = tmp_path / f"strict_{mode}.json"
+        res3 = _run_clocked(script24, inputs24, sim3, fetch=[("freeze.json", dest3)])
+        assert sim3.throttled_calls == 2 and res3["outputs"] == {"freeze.json": _sha(dest3)}
+        assert sim3.delays[0] == (62.0 if mode == "reject_fixed62" else pytest.approx(50.0, abs=2.0))
+        sim3.assert_clean()
+
+    _, script14, inputs14 = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=13 * MIN_CHUNK_BYTES + 40_000)
+    sim4 = _ClockedColab(limit=7, window=62.0, peer_bursts=((30.0, 5),))
+    create_rl = True
+
+    async def peer_and_create_rl(name, args):
+        nonlocal create_rl
+        if name == "create_runtime" and create_rl:
+            create_rl = False
+            raise ColabFailure("RATE_LIMITED", "Retry-After: 17")
+        return await sim4.call(name, args)
+
+    res4 = _run_clocked(script14, inputs14, sim4, call=peer_and_create_rl)
+    assert sim4.delays[:3] == [17.0, 15, 30] and sim4.throttled_calls == 2 and sim4.now < 205.0
+    assert res4["stdout"] == '{"done": true}'
+    sim4.assert_clean()
+
+
+def test_colab_pacer_elapsed_long_rpc_cancellation_and_readback(tmp_path, monkeypatch):
+    # 1. Cancellation mid-pacing sleep runs cleanup immediately with 0 pacing wait and publishes nothing.
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=7 * MIN_CHUNK_BYTES + 40_000)
+    sim1 = _ClockedColab(limit=7, window=62.0)
+    cancel_at = None
+
+    async def cancel_on_pace(seconds: float) -> None:
+        nonlocal cancel_at
+        if sim1.upload_calls == EXECUTE_WINDOW_LIMIT:
+            cancel_at = sim1.now
+            raise asyncio.CancelledError("cancelled while pacing")
+        await sim1.sleep(seconds)
+
+    dest1 = tmp_path / "cancelled.json"
+    with pytest.raises(asyncio.CancelledError):
+        _run_clocked(script, inputs, sim1, sleep=cancel_on_pace, fetch=[("freeze.json", dest1)])
+    assert cancel_at is not None and sim1.exec_attempts == EXECUTE_WINDOW_LIMIT
+    assert sim1.now == pytest.approx(cancel_at + 1.5, abs=1e-6) and "process" not in sim1.kernel and not dest1.exists()
+    sim1.assert_clean()
+
+    # 2. Elapsed long RPCs credit the rolling window: 50s chunk 0 trims wait before call 8, and 70s compute expires
+    #    prior slots so paged download (with outputTruncated halving) runs with 0 throttles and verified SHA readback.
+    counter = tmp_path / "count.txt"
+    body = f"""
+from pathlib import Path
+p = Path({str(counter)!r})
+p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))
+Path("big.bin").write_bytes(bytes(range(256)) * 3200)
+print("ok", end="")
+"""
+    _, script2, inputs2 = _compact_colab_fixture(
+        tmp_path, monkeypatch, npz_bytes=6 * MIN_CHUNK_BYTES + 40_000, script_body=body
+    )
+    sim2 = _ClockedColab(limit=7, window=62.0, chunk0_s=50.0, compute_s=70.0, jitter_s=0.2)
+    truncated_once = False
+
+    async def trunc_once(name, args):
+        nonlocal truncated_once
+        reply = await sim2.call(name, args)
+        if name == "execute_code" and "_chunks = []" in args["code"] and not truncated_once:
+            truncated_once = True
+            return {"stdout": "", "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest2 = tmp_path / "big.bin"
+    res2 = _run_clocked(script2, inputs2, sim2, call=trunc_once, fetch=[("big.bin", dest2)])
+    expected_wait = EXECUTE_WINDOW_SECONDS - (50.0 + 6 * 1.18)
+    assert counter.read_text() == "1" and truncated_once and sim2.throttled_calls == 0
+    assert len(sim2.delays) == 1 and sim2.delays[0] == pytest.approx(expected_wait, abs=0.5)
+    assert dest2.read_bytes() == bytes(range(256)) * 3200 and res2["outputs"] == {"big.bin": _sha(dest2)}
+    sim2.assert_clean()

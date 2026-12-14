@@ -10,6 +10,7 @@ resources:
   - ci-audit-db-access.yaml
   - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
+  - memory-knowledge.yaml
   - atuin-shared-sealedsecret.yaml
   - command-history-relay.yaml
   - codex-auth-master-externalsecret.yaml

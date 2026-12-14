@@ -26,7 +26,13 @@ import { PowerSettingsForm } from './power-settings-form'
 import { PasskeyRegistration } from './passkey-registration'
 import { AccessPanel } from './access-panel'
 import { ConnectionsPanel } from './connections-panel'
-import { formatAgentDate, formatAgentResources, formatAgentUptime, shouldRefreshCodexAccount } from './settings-model'
+import {
+  nextIdleCheck,
+  formatAgentDate,
+  formatAgentResources,
+  formatAgentUptime,
+  shouldRefreshCodexAccount,
+} from './settings-model'
 
 type BusyAction = 'delete' | 'sign-out' | 'sleep' | null
 
@@ -179,6 +185,7 @@ export function SettingsApp({
           : 'Not connected'
   const lifecycleBlocked = lifecycleBusy || lifecycleDisabled || powerSaving
   const hydrated = now !== null
+  const idleCheck = nextIdleCheck(agent, now)
   const pane = settingsNavigation.find((item) => item.id === selectedSection) ?? settingsNavigation[0]
   const headingId = `${instanceId}-settings-heading`
 
@@ -307,6 +314,10 @@ export function SettingsApp({
                   onChanged={onChanged}
                   onSavingChange={setPowerSaving}
                 />
+                <SettingsSection title="Activity">
+                  <SettingRow label="Last activity" value={formatAgentDate(agent.lastActivityAt, hydrated)} />
+                  {idleCheck && !powerSaving ? <SettingRow label="Next idle check" value={idleCheck} /> : null}
+                </SettingsSection>
                 <div className={groupClass + ' flex items-center justify-between gap-4 px-3 py-3'}>
                   <div>
                     <p>Sleep now</p>
