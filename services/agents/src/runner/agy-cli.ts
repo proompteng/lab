@@ -20,7 +20,9 @@ import {
   type AgySessionRecoveryOptions,
 } from './agy-session-recovery'
 import {
+  describeRunnerError,
   ensureGitAskpass,
+  GIT_COMMAND_TIMEOUT_MS,
   prepareRunnerWorkspace,
   readRunnerSystemPrompt,
   readRunnerWorkspaceTmpfsBytes,
@@ -29,7 +31,7 @@ import {
   type ReportStartupPhase,
 } from './codex-app-server'
 import { detachRunnerProcess, RUNNER_PROCESS_TERM_GRACE_MS, signalRunnerProcess } from './process-command'
-import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
+import { redactCredentials, stringifyRunnerOutput } from '../runner-redact'
 import {
   assertJournalSafeCheckpoint,
   computeCanonicalInputDigest,
@@ -152,13 +154,19 @@ const MAX_STDERR_CHARS = 8_192
 export const MAX_AGY_QUOTA_RESET_MS = 60 * 60 * 1000
 export const DEFAULT_AGY_QUOTA_RESET_BUFFER_MS = 5_000
 const MAX_AGY_QUOTA_RECOVERIES = 1
+export const MAX_AGY_NOT_FOUND_RECOVERIES = 2
+export const DEFAULT_AGY_NOT_FOUND_BACKOFF_MS = 2_000
 
 const AGY_SUBSCRIPTION_QUOTA_PREFIX = 'Individual quota reached.'
 const AGY_SUBSCRIPTION_QUOTA_ERROR_RE =
   /^Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)? Resets in ((?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?)\.?$/
+const AGY_NOT_FOUND_ERROR_RE =
+  /^NOT_FOUND \(code 404\): Requested entity was not found\.?(?: \(response may be truncated\))?$/
 const AGY_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/
 const AGY_QUOTA_CONTINUATION_PROMPT =
   'The previous turn stopped because subscription quota was reached, and the quota window has now reset. Continue the existing task in this same workspace from your current state. Inspect the workspace and conversation history before acting, do not redo completed changes, and do not replay already-completed external actions.'
+const AGY_NOT_FOUND_CONTINUATION_PROMPT =
+  'The previous model request terminated with a transient upstream NOT_FOUND (HTTP 404) error after completed work. Continue the existing task in this same workspace from your current conversation and filesystem state. Inspect the workspace and git status before acting, preserve existing edits, do not redo completed changes, and do not replay already-completed external actions.'
 
 const AGY_TRUNCATION_PLAIN_PREFIX =
   "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n"
@@ -213,7 +221,19 @@ export type RunAgyCliAdapterOptions = {
   quotaResetBufferMs?: number
   maxQuotaResetMs?: number
   waitForQuotaReset?: (waitMs: number, signal?: AbortSignal) => Promise<void>
+  transientRetryBackoffMs?: number
+  waitForTransientRetry?: (waitMs: number, signal?: AbortSignal) => Promise<void>
+  inspectNativeSession?: AgySessionRecoveryOptions['inspectNativeSession']
   recovery?: AgySessionRecoveryOptions
+}
+
+export type AgyCliStructuredError = {
+  readonly shortError?: string
+  readonly status?: string
+  readonly errorCode?: number
+  readonly codeKind?: string
+  readonly retryable?: boolean
+  readonly errorId?: string
 }
 
 export type AgySubscriptionQuotaReset = {
@@ -240,6 +260,52 @@ type AgyStreamResult = {
 export const isAgySubscriptionQuotaError = (error: string | undefined): boolean => {
   if (typeof error !== 'string' || error.includes('\n') || error.includes('\r')) return false
   return error.trim().startsWith(AGY_SUBSCRIPTION_QUOTA_PREFIX)
+}
+
+export const parseAgyCliStructuredError = (line: string): AgyCliStructuredError | null => {
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('AGY_ERROR:')) return null
+  const payload = trimmed.slice('AGY_ERROR:'.length).trim()
+  if (!payload.startsWith('{')) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(payload)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+  const shortError = nonEmptyString(parsed.short_error)
+  const status = nonEmptyString(parsed.status)
+  const errorCode = asNumber(parsed.error_code)
+  const codeKind = nonEmptyString(parsed.code_kind)
+  const errorId = nonEmptyString(parsed.error_id)
+  return {
+    ...(shortError ? { shortError } : {}),
+    ...(status ? { status } : {}),
+    ...(errorCode !== null ? { errorCode } : {}),
+    ...(codeKind ? { codeKind } : {}),
+    ...(typeof parsed.retryable === 'boolean' ? { retryable: parsed.retryable } : {}),
+    ...(errorId ? { errorId } : {}),
+  }
+}
+
+export const isAgyTransientNotFoundError = (
+  terminalError: string | undefined,
+  structuredError?: AgyCliStructuredError,
+): boolean => {
+  if (
+    structuredError &&
+    structuredError.status === 'NOT_FOUND' &&
+    structuredError.errorCode === 404 &&
+    structuredError.codeKind === 'http' &&
+    (!structuredError.shortError || AGY_NOT_FOUND_ERROR_RE.test(structuredError.shortError.trim()))
+  ) {
+    return true
+  }
+  if (typeof terminalError === 'string' && !terminalError.includes('\n') && !terminalError.includes('\r')) {
+    return AGY_NOT_FOUND_ERROR_RE.test(terminalError.trim())
+  }
+  return false
 }
 
 export const isValidAgyConversationId = (value: string | undefined | null): value is string =>
@@ -300,6 +366,11 @@ const waitForQuotaResetDelay = (waitMs: number, signal?: AbortSignal): Promise<v
 const buildQuotaResetContinuationPrompt = (directives: Parameters<typeof steeringPrompt>[0]): string => {
   const steeringText = steeringPrompt(directives)
   return steeringText ? `${AGY_QUOTA_CONTINUATION_PROMPT}\n\n${steeringText}` : AGY_QUOTA_CONTINUATION_PROMPT
+}
+
+const buildNotFoundRecoveryContinuationPrompt = (directives: Parameters<typeof steeringPrompt>[0]): string => {
+  const steeringText = steeringPrompt(directives)
+  return steeringText ? `${AGY_NOT_FOUND_CONTINUATION_PROMPT}\n\n${steeringText}` : AGY_NOT_FOUND_CONTINUATION_PROMPT
 }
 
 const nonEmptyString = (value: unknown): string | null => {
@@ -734,7 +805,17 @@ export const runAgyCliAdapter = async (
     await prepareRunnerWorkspace(
       { cwd: adapter.cwd },
       runPayload,
-      (command, args, commandOptions) => runCommand(command, args, { ...commandOptions, signal: options.abortSignal }),
+      (command, args, commandOptions) =>
+        runCommand(command, args, {
+          ...commandOptions,
+          signal: options.abortSignal,
+          ...(command === 'git'
+            ? {
+                timeoutMs: commandOptions?.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS,
+                env: { ...commandOptions?.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+              }
+            : {}),
+        }),
       options.sharedCachePath ?? SHARED_WORKSPACE_CACHE_MOUNT_PATH,
       reportStartupPhase,
     )
@@ -799,6 +880,13 @@ export const runAgyCliAdapter = async (
         ? Math.trunc(options.quotaResetBufferMs)
         : DEFAULT_AGY_QUOTA_RESET_BUFFER_MS
     const waitForQuotaReset = options.waitForQuotaReset ?? waitForQuotaResetDelay
+    const transientRetryBackoffMs =
+      options.transientRetryBackoffMs !== undefined &&
+      Number.isFinite(options.transientRetryBackoffMs) &&
+      options.transientRetryBackoffMs >= 0
+        ? Math.trunc(options.transientRetryBackoffMs)
+        : DEFAULT_AGY_NOT_FOUND_BACKOFF_MS
+    const waitForTransientRetry = options.waitForTransientRetry ?? waitForQuotaResetDelay
     const runLabels = baseEnv.AGENT_RUN_NAME
       ? { agent_run: redactCredentials(baseEnv.AGENT_RUN_NAME), provider: redactCredentials(spec.provider) }
       : {}
@@ -821,7 +909,7 @@ export const runAgyCliAdapter = async (
     const recovery = options.recovery
     const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(baseEnv, recovery.fence) : null
     const recoveryCapabilities = recovery ? resolveAgyRecoveryCapabilities(recovery) : null
-    const inspectNative = recovery?.inspectNativeSession ?? inspectAgyNativeSession
+    const inspectNative = options.inspectNativeSession ?? recovery?.inspectNativeSession ?? inspectAgyNativeSession
     let checkpointRevision: string | null = null
     let checkpointState: SessionCheckpoint | null = null
     let checkpointTurns: TurnIdentity[] = []
@@ -1130,6 +1218,9 @@ export const runAgyCliAdapter = async (
       let stderrTail = ''
       let stdoutBuffer = ''
       let stderrBuffer = ''
+      let structuredError: AgyCliStructuredError | undefined
+      let completedStepCount = 0
+      let hasUsage = false
       const startedSteps = new Set<string>()
       const finishedSteps = new Set<string>()
       const turnToolCalls = new Map<string, ToolCallIdentity>()
@@ -1234,6 +1325,7 @@ export const runAgyCliAdapter = async (
           if (stepType === 'agent_response') {
             const delta = asString(step.text_delta) ?? ''
             if (delta) {
+              completedStepCount += 1
               appendResponse(delta)
               telemetry?.observe({
                 method: 'item/agentMessage/delta',
@@ -1287,6 +1379,7 @@ export const runAgyCliAdapter = async (
               })
             } else if ((state === 'DONE' || failed) && !finishedSteps.has(stepId)) {
               finishedSteps.add(stepId)
+              completedStepCount += 1
               turnToolCalls.set(stepId, {
                 toolCallId: stepId,
                 toolName,
@@ -1341,6 +1434,14 @@ export const runAgyCliAdapter = async (
 
           const usage = mapAgyUsage(step.usage)
           if (usage) {
+            if (
+              usage.totalTokens > 0 ||
+              usage.inputTokens > 0 ||
+              usage.cachedInputTokens > 0 ||
+              usage.outputTokens > 0
+            ) {
+              hasUsage = true
+            }
             telemetry?.observe({
               method: 'thread/tokenUsage/updated',
               params: { threadId: conversationId ?? 'agy-session', turnId, tokenUsage: { total: usage } },
@@ -1375,6 +1476,14 @@ export const runAgyCliAdapter = async (
           }
           const usage = mapAgyUsage(res.usage)
           if (usage) {
+            if (
+              usage.totalTokens > 0 ||
+              usage.inputTokens > 0 ||
+              usage.cachedInputTokens > 0 ||
+              usage.outputTokens > 0
+            ) {
+              hasUsage = true
+            }
             telemetry?.observe({
               method: 'thread/tokenUsage/updated',
               params: { threadId: conversationId ?? 'agy-session', turnId, tokenUsage: { total: usage } },
@@ -1394,6 +1503,8 @@ export const runAgyCliAdapter = async (
       const observeStderrLine = (line: string) => {
         const trimmed = line.trim()
         if (trimmed) {
+          const parsedError = parseAgyCliStructuredError(trimmed)
+          if (parsedError) structuredError = parsedError
           write(
             `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stderr', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
           )
@@ -1521,6 +1632,9 @@ export const runAgyCliAdapter = async (
         conversationIdInvalid,
         conversationIdConflict,
         unfinishedToolStepCount,
+        completedStepCount,
+        hasUsage,
+        structuredError,
         toolCalls: [...turnToolCalls.values()],
         stderrTail,
       }
@@ -1538,7 +1652,7 @@ export const runAgyCliAdapter = async (
       }
       if (
         result.signal !== null ||
-        (result.code !== 0 && result.code !== 1) ||
+        (result.code !== 0 && result.code !== 1 && result.code !== 3) ||
         result.terminalResult?.finishedReason === 'print_timeout' ||
         result.terminalResult?.finishedReason === 'interrupted'
       ) {
@@ -1566,6 +1680,80 @@ export const runAgyCliAdapter = async (
       return { eligible: true, reset, conversationId: resultConversationId }
     }
 
+    const evaluateNotFoundRecovery = async (
+      result: Awaited<ReturnType<typeof runTurn>>,
+      notFoundRecoveriesUsed: number,
+      priorCompletedProgress: boolean,
+    ): Promise<
+      | { eligible: true; conversationId: string; backoffMs: number }
+      | { eligible: false; reason: string; refusalCode?: SessionRecoveryRefusalCode }
+    > => {
+      if (notFoundRecoveriesUsed >= MAX_AGY_NOT_FOUND_RECOVERIES) {
+        return { eligible: false, reason: 'not_found_retry_limit_reached' }
+      }
+      if (
+        result.signal !== null ||
+        (result.code !== 0 && result.code !== 1 && result.code !== 3) ||
+        result.terminalResult?.finishedReason === 'print_timeout' ||
+        result.terminalResult?.finishedReason === 'interrupted'
+      ) {
+        return { eligible: false, reason: 'non_recoverable_exit' }
+      }
+      if (!result.started) return { eligible: false, reason: 'session_not_started' }
+      if (result.resultEventCount !== 1) {
+        return { eligible: false, reason: 'ambiguous_terminal_result', refusalCode: 'ambiguous_turn_start' }
+      }
+      if (result.conversationIdInvalid) return { eligible: false, reason: 'invalid_owned_thread' }
+      if (result.conversationIdConflict) {
+        return { eligible: false, reason: 'thread_id_mismatch', refusalCode: 'needs_reconciliation' }
+      }
+      const resultConversationId = result.terminalResult?.resultConversationId
+      if (
+        !result.ownedConversationId ||
+        !resultConversationId ||
+        resultConversationId !== result.ownedConversationId ||
+        !isValidAgyConversationId(resultConversationId)
+      ) {
+        return { eligible: false, reason: 'missing_owned_thread' }
+      }
+      if (result.unfinishedToolStepCount > 0) {
+        return { eligible: false, reason: 'unfinished_tool_steps', refusalCode: 'unresolved_tool_calls' }
+      }
+      const establishedProgress = priorCompletedProgress || result.completedStepCount > 0 || result.hasUsage
+      if (!establishedProgress) {
+        return { eligible: false, reason: 'session_not_established' }
+      }
+      const nativeInspection = await inspectNative({
+        homeDir,
+        conversationId: resultConversationId,
+        signal: options.abortSignal,
+      })
+      if (!nativeInspection.available) {
+        return { eligible: false, reason: 'native_state_unavailable', refusalCode: 'native_state_unavailable' }
+      }
+      if (nativeInspection.corrupted) {
+        return { eligible: false, reason: 'native_state_corrupted', refusalCode: 'native_state_corrupted' }
+      }
+      if (!nativeInspection.sessionExists) {
+        return { eligible: false, reason: 'missing_native_session', refusalCode: 'missing_native_session' }
+      }
+      if (nativeInspection.waitingOnApproval || nativeInspection.waitingOnUserInput) {
+        return {
+          eligible: false,
+          reason: 'pending_approval_unresolved',
+          refusalCode: 'pending_approval_requires_reconciliation',
+        }
+      }
+      if (nativeInspection.unresolvedToolCallIds.length > 0) {
+        return { eligible: false, reason: 'unresolved_native_tool_calls', refusalCode: 'unresolved_tool_calls' }
+      }
+      return {
+        eligible: true,
+        conversationId: resultConversationId,
+        backoffMs: transientRetryBackoffMs * 2 ** notFoundRecoveriesUsed,
+      }
+    }
+
     steering?.start()
     let directives = (await steering?.boundary()) ?? []
     let nextPrompt = directives.length
@@ -1575,6 +1763,8 @@ ${steeringPrompt(directives)}`
       : effectivePrompt
     let resume = initialThreadId
     let quotaRecoveriesUsed = 0
+    let notFoundRecoveriesUsed = 0
+    let priorCompletedProgress = Boolean(initialThreadId || checkpointState?.turns.length)
     let nextOperationId = recovery?.operationId ?? 'turn-1'
     let skipTurnExecution = false
 
@@ -1764,6 +1954,7 @@ ${steeringPrompt(directives)}`
           throw new Error('agy-cli cancelled while waiting for subscription quota reset')
         }
         quotaRecoveriesUsed = attempt
+        if (result.completedStepCount > 0 || result.hasUsage) priorCompletedProgress = true
         writeQuotaEvent({
           type: 'quota_reset_continuation_started',
           adapter: 'agy-cli',
@@ -1778,6 +1969,112 @@ ${steeringPrompt(directives)}`
         nextOperationId = `quota-continuation-${attempt}`
         nextPrompt = buildQuotaResetContinuationPrompt(directives)
         continue
+      }
+      if (
+        (terminalResult?.status === 'ERROR' || exitCode !== 0) &&
+        isAgyTransientNotFoundError(terminalResult?.error, result.structuredError)
+      ) {
+        if (options.abortSignal?.aborted) {
+          steering?.seal()
+          exitCode = 130
+          throw new Error(`agy-cli cancelled${exitSignal ? ` (${exitSignal})` : ''}`)
+        }
+        const errorDetail =
+          terminalResult?.error ??
+          result.structuredError?.shortError ??
+          'NOT_FOUND (code 404): Requested entity was not found.'
+        const decision = await evaluateNotFoundRecovery(result, notFoundRecoveriesUsed, priorCompletedProgress)
+        if (!decision.eligible) {
+          writeQuotaEvent({
+            type: 'transient_error_recovery_skipped',
+            adapter: 'agy-cli',
+            errorKind: 'not_found_404',
+            threadId: result.ownedConversationId ?? conversationId ?? null,
+            turnId: `turn-${turnNumber}`,
+            reason: decision.reason,
+            ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
+            errorId: result.structuredError?.errorId ?? null,
+          })
+          if (recovery) {
+            await saveRecoveryCheckpoint(decision.refusalCode ? 'needs_reconciliation' : 'failed', {
+              ...(decision.refusalCode ? { refusalReason: decision.refusalCode } : {}),
+              signal: remoteFlush.signal,
+            })
+          }
+          steering?.seal()
+          exitCode = exitCode || 1
+          if (decision.refusalCode) {
+            throw new DurableSessionRecoveryError(
+              decision.refusalCode,
+              `AGY NOT_FOUND (404) recovery refused (${decision.reason}): ${errorDetail}`,
+            )
+          }
+          throw new Error(errorDetail)
+        }
+        if (recovery) {
+          await saveRecoveryCheckpoint('idle')
+        }
+        const waitStartedAtMs = now().getTime()
+        const attempt = notFoundRecoveriesUsed + 1
+        writeQuotaEvent({
+          type: 'transient_error_recovery_queued',
+          adapter: 'agy-cli',
+          errorKind: 'not_found_404',
+          threadId: decision.conversationId,
+          turnId: `turn-${turnNumber}`,
+          attempt,
+          maxAttempts: MAX_AGY_NOT_FOUND_RECOVERIES,
+          waitMs: decision.backoffMs,
+          errorId: result.structuredError?.errorId ?? null,
+        })
+        const abortNotFoundWait = (): never => {
+          writeQuotaEvent({
+            type: 'transient_error_recovery_cancelled',
+            adapter: 'agy-cli',
+            errorKind: 'not_found_404',
+            threadId: decision.conversationId,
+            turnId: `turn-${turnNumber}`,
+            attempt,
+            waitedMs: Math.max(0, now().getTime() - waitStartedAtMs),
+            reason: 'aborted',
+          })
+          steering?.seal()
+          exitCode = 130
+          throw new Error('agy-cli cancelled while waiting to recover from transient NOT_FOUND (404)')
+        }
+        void telemetry?.flush()
+        try {
+          if (decision.backoffMs > 0) {
+            await waitForTransientRetry(decision.backoffMs, options.abortSignal)
+          }
+        } catch (waitError) {
+          if (options.abortSignal?.aborted) abortNotFoundWait()
+          throw waitError
+        }
+        if (options.abortSignal?.aborted) abortNotFoundWait()
+        const waitFinishedAtMs = now().getTime()
+        directives = (await steering?.boundary()) ?? []
+        if (options.abortSignal?.aborted) abortNotFoundWait()
+        notFoundRecoveriesUsed = attempt
+        priorCompletedProgress = true
+        writeQuotaEvent({
+          type: 'transient_error_recovery_started',
+          adapter: 'agy-cli',
+          errorKind: 'not_found_404',
+          threadId: decision.conversationId,
+          previousTurnId: `turn-${turnNumber}`,
+          turnId: `turn-${turnNumber + 1}`,
+          attempt,
+          waitedMs: Math.max(0, waitFinishedAtMs - waitStartedAtMs),
+          steeringDirectives: directives.length,
+        })
+        resume = decision.conversationId
+        nextOperationId = `not-found-continuation-${attempt}`
+        nextPrompt = buildNotFoundRecoveryContinuationPrompt(directives)
+        continue
+      }
+      if (result.completedStepCount > 0 || result.hasUsage) {
+        priorCompletedProgress = true
       }
       if (recovery && turnFinalStatus === 'completed') {
         await saveRecoveryCheckpoint('idle')
@@ -1885,7 +2182,7 @@ ${continuation}`
     exitCode = 0
   } catch (error) {
     caughtError = error
-    errorMessage = runnerErrorMessage(error)
+    errorMessage = describeRunnerError(error)
     if (options.abortSignal?.aborted && exitCode !== 130) {
       exitCode = 130
     } else if (exitCode === 0) {
@@ -1977,7 +2274,7 @@ ${continuation}`
 
   if (caughtError) {
     if (isDurableSessionRecoveryError(caughtError)) throw caughtError
-    throw new Error(errorMessage ?? runnerErrorMessage(caughtError))
+    throw new Error(errorMessage ?? describeRunnerError(caughtError))
   }
 
   return exitCode

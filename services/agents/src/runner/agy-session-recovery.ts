@@ -116,6 +116,11 @@ const isInProgressStatus = (status: string | null): boolean =>
 const isApprovalWaitStatus = (status: string | null): boolean =>
   status === 'WAITING_FOR_APPROVAL' || status === 'WAITING_FOR_USER_INPUT' || status === 'AWAITING_APPROVAL'
 
+const AGY_BACKGROUND_TASK_STARTED_RE = /Tool is running as a background task with task id:\s*([^\s"'<>]+)/
+const AGY_BACKGROUND_TASK_FINISHED_RE =
+  /Task id "([^"]+)" finished with result:(?:\r?\nCommand exited with code (\d+)\.)?/
+const AGY_BACKGROUND_TASK_TERMINATED_RE = /Task id "([^"]+)" (?:was killed|was cancelled|was canceled|terminated)/i
+
 export const inspectAgyNativeSession = async ({
   homeDir,
   conversationId,
@@ -236,6 +241,8 @@ export const inspectAgyNativeSession = async ({
   >()
   const approvalWaitingSteps = new Set<string>()
   const userInputWaitingSteps = new Set<string>()
+  const backgroundTaskSteps = new Map<string, string>()
+  const currentPlannerBackgroundTaskIds = new Set<string>()
   let pendingToolCallsSinceLastPlanner = 0
   let completedToolStepsSinceLastPlanner = 0
   let lastType: string | null = null
@@ -302,6 +309,7 @@ export const inspectAgyNativeSession = async ({
       lastPlannerHadToolCalls = toolCalls.length > 0
       pendingToolCallsSinceLastPlanner = toolCalls.length
       completedToolStepsSinceLastPlanner = 0
+      currentPlannerBackgroundTaskIds.clear()
       if (isInProgressStatus(entryStatus)) {
         stepStates.set(stepId, { status: 'in_progress', toolName: 'planner', kind: 'dynamicToolCall' })
       } else {
@@ -316,6 +324,47 @@ export const inspectAgyNativeSession = async ({
       lastPlannerHadToolCalls = false
       pendingToolCallsSinceLastPlanner = 0
       completedToolStepsSinceLastPlanner = 0
+      currentPlannerBackgroundTaskIds.clear()
+      continue
+    }
+
+    if (entryType === 'SYSTEM_MESSAGE') {
+      const content = asString(parsed.content)
+      if (content) {
+        const finished = AGY_BACKGROUND_TASK_FINISHED_RE.exec(content)
+        if (finished?.[1]) {
+          const bgStepId = backgroundTaskSteps.get(finished[1])
+          if (bgStepId) {
+            const existing = stepStates.get(bgStepId)
+            const exitCode = finished[2] !== undefined ? Number(finished[2]) : 0
+            if (existing) {
+              stepStates.set(bgStepId, {
+                ...existing,
+                status: Number.isSafeInteger(exitCode) && exitCode !== 0 ? 'failed' : 'completed',
+              })
+            }
+            backgroundTaskSteps.delete(finished[1])
+            if (currentPlannerBackgroundTaskIds.delete(finished[1])) {
+              completedToolStepsSinceLastPlanner += 1
+            }
+          }
+        } else {
+          const terminated = AGY_BACKGROUND_TASK_TERMINATED_RE.exec(content)
+          if (terminated?.[1]) {
+            const bgStepId = backgroundTaskSteps.get(terminated[1])
+            if (bgStepId) {
+              const existing = stepStates.get(bgStepId)
+              if (existing) {
+                stepStates.set(bgStepId, { ...existing, status: 'failed' })
+              }
+              backgroundTaskSteps.delete(terminated[1])
+              if (currentPlannerBackgroundTaskIds.delete(terminated[1])) {
+                completedToolStepsSinceLastPlanner += 1
+              }
+            }
+          }
+        }
+      }
       continue
     }
 
@@ -324,6 +373,12 @@ export const inspectAgyNativeSession = async ({
       const kind = mapAgyTranscriptToolKind(toolName)
       if (isInProgressStatus(entryStatus)) {
         stepStates.set(stepId, { status: 'in_progress', toolName, kind })
+        const content = asString(parsed.content)
+        const bgMatch = content ? AGY_BACKGROUND_TASK_STARTED_RE.exec(content) : null
+        if (bgMatch?.[1]) {
+          backgroundTaskSteps.set(bgMatch[1], stepId)
+          currentPlannerBackgroundTaskIds.add(bgMatch[1])
+        }
       } else if (entryStatus === 'FAILED' || entryStatus === 'ERROR') {
         stepStates.set(stepId, { status: 'failed', toolName, kind })
         completedToolStepsSinceLastPlanner += 1
