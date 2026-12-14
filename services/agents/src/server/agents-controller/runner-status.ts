@@ -34,6 +34,7 @@ export type RunnerTerminalStatus = {
     outputArtifacts?: Record<string, unknown>[]
   }
   error?: string
+  reconciliationReason?: string
   result?: AgentRunnerResultPreview
   telemetry?: RunnerTelemetry
 }
@@ -116,6 +117,9 @@ export const parseRunnerTerminalStatus = (value: unknown): RunnerTerminalStatus 
     ...(artifacts ? { artifacts } : {}),
     ...(result ? { result } : {}),
     ...(asString(record.error) ? { error: truncate(asString(record.error) as string) } : {}),
+    ...(asString(record.reconciliationReason)
+      ? { reconciliationReason: truncate(asString(record.reconciliationReason) as string, 128) }
+      : {}),
   }
 }
 
@@ -304,6 +308,7 @@ export const runnerStatusForAgentRunStatus = (status: RunnerTerminalStatus): Rec
   ...(status.cwd !== undefined ? { cwd: status.cwd } : {}),
   ...(status.artifacts ? { artifacts: status.artifacts } : {}),
   ...(status.error ? { error: status.error } : {}),
+  ...(status.reconciliationReason ? { reconciliationReason: status.reconciliationReason } : {}),
   ...(status.result ? { result: status.result } : {}),
 })
 

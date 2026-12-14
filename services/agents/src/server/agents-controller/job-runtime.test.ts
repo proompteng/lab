@@ -1327,7 +1327,7 @@ describe('agents controller job-runtime module', () => {
         agentRef: 'agy-ultra',
         providerResourceId: 'agents/agy-ultra',
         providerAccount: 'personal-google-ai',
-        model: 'gemini-4-neon',
+        model: 'gemini-pro-orchestrator-neon',
       }),
     )
     const job = applied.find(({ kind }) => kind === 'Job')
@@ -1370,8 +1370,13 @@ describe('agents controller job-runtime module', () => {
     expect(spec.adapter).toMatchObject({
       type: 'agy-cli',
       agy: {
-        model: 'gemini-4-neon',
+        model: 'gemini-pro-orchestrator-neon',
         effort: 'xhigh',
+        settings: {
+          orchestrator: {
+            planner: 'Gemini 4 Neon (XHigh)',
+          },
+        },
         adcAuth: false,
         cwd: '/workspace/lab',
         prompt: expect.stringMatching(/Task:\nReply OK$/),

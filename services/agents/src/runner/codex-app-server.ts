@@ -138,6 +138,7 @@ type CodexAppServerRunnerStatus = {
     outputArtifacts?: AgentProviderOutputArtifact[]
   }
   error?: string
+  reconciliationReason?: SessionRecoveryRefusalCode
   result?: AgentRunnerResultPreview
   telemetry?: RunnerTelemetry
 }
@@ -1689,6 +1690,9 @@ const runCodexAppServerAdapterEffect = ({
       reportStartupPhase,
     )
     yield* throwIfCancelledEffect(options.abortSignal)
+    if (recovery && recoveryFence && !checkpointState) {
+      yield* runRecoveryEffect(() => saveRecoveryCheckpoint('idle'))
+    }
     if (!options.createClient) {
       yield* Effect.tryPromise({
         try: () => checkCodexExecutable(binaryPath, clientOptions.cwd),
@@ -2376,6 +2380,7 @@ export const runCodexAppServerAdapter = async (
         ...(state.outputArtifacts.length > 0 ? { outputArtifacts: state.outputArtifacts } : {}),
       },
       ...(errorMessage ? { error: errorMessage.slice(0, 640) } : {}),
+      ...(isDurableSessionRecoveryError(caughtError) ? { reconciliationReason: caughtError.code } : {}),
     }
     try {
       await writeStatus(statusPath, runnerStatus)
