@@ -203,6 +203,12 @@ spec:
             - name: HINDSIGHT_API_TENANT_API_KEY
               valueFrom:
                 secretKeyRef: {name: agents-hindsight-auth, key: api-key}
+            # Give interactive recall queries their own SplitEmbeddings semaphore separate from
+            # passage retain/workers; base URL cuts over to Saigak :11436 once saigak is synced.
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
+              value: "4"
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_RETRIES
+              value: "1"
           ports: [{name: http, containerPort: 8888}]
           startupProbe:
             httpGet: {path: /health/ready, port: http}
@@ -339,6 +345,22 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: flamingo}
       ports: [{protocol: TCP, port: 8000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-hindsight-api-interactive-egress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: saigak}
+      ports: [{protocol: TCP, port: 11436}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
