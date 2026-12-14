@@ -138,8 +138,9 @@ its tab. Use the outer **×** to close the pane and its sessions. Hide it from t
 In a checkout with dependencies installed, run `bun run --cwd apps/landing dev:preview`. The local UI
 preview binds to `127.0.0.1:4173`. Pass a different port as the last argument if needed. Wait for the first
 page to compile, then open `4173` in the outer chat's **Preview**. Codex can open it with
-`tengri_preview.show_app`. The general-purpose `inspect_app` tool blocks sockets and writes. For the local
-Tengri desktop, use `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --selector '[aria-label="New conversation"]'`.
+`tengri_preview.show_app`. The development server includes read-only samples in the first desktop response.
+The isolated `inspect_app` browser can render them without a live connection or permission to send writes.
+To save a full PNG locally, run `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --scale 2 --selector '[aria-label="New conversation"]'`.
 This starts an isolated browser, waits for the desktop, and prints a screenshot path, bounds and computed styles.
 Use `--x` and `--y` in place of the selector to check a point at the same viewport size as the comment.
 
@@ -154,7 +155,9 @@ To exercise real chat rendering with local sample history, start
 Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
 Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
 The special route and the three conversations exist only in this development mode. To inspect the
-first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
+The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
+`bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
 
 ## Interactive responses
 
