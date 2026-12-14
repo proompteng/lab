@@ -74,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@ab59c4c376d756d2b24a0e67687c8375c8653495
+              value: bumba@b3831736b90578cf0fdb21fa593a015232ccd124
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY

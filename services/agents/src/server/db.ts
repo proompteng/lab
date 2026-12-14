@@ -77,6 +77,42 @@ export type LinearMcpMutationReceipts = {
   updated_at: Generated<Timestamp>
 }
 
+export type DeploymentMcpReceipts = {
+  id: Generated<string>
+  agent_run_uid: string
+  agent_run_name: string
+  agent_run_namespace: string
+  provider_name: string
+  service_account: string
+  operation: string
+  application: string
+  environment: string
+  idempotency_key: string
+  canonical_argument_hash: string
+  state: string
+  authorization_mode: string
+  authorization_receipt_id: string | null
+  approved_by: string | null
+  source_commit: string | null
+  ci_evidence_json: JsonValue | null
+  freight_name: string | null
+  eligible_image_digests_json: unknown[] | null
+  kargo_promotion_name: string | null
+  argo_revision: string | null
+  diff_digest: string | null
+  workload_health_json: JsonValue | null
+  acceptance_checks_json: unknown[] | null
+  lifecycle_stages_json: JsonValue
+  blockers_json: unknown[]
+  error_code: string | null
+  error_message: string | null
+  attempt_count: Generated<number>
+  requested_at: Generated<Timestamp>
+  started_at: Timestamp | null
+  completed_at: Timestamp | null
+  updated_at: Generated<Timestamp>
+}
+
 type MemoryResources = {
   id: Generated<string>
   memory_name: string
@@ -447,6 +483,7 @@ export type AgentsDatabase = {
   agent_run_idempotency_keys: AgentRunIdempotencyKeys
   agent_run_rerun_submissions: AgentRunRerunSubmissions
   linear_mcp_mutation_receipts: LinearMcpMutationReceipts
+  deployment_mcp_receipts: DeploymentMcpReceipts
   memory_resources: MemoryResources
   'memories.entries': MemoryEntries
   orchestration_runs: OrchestrationRuns

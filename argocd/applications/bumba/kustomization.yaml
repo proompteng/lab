@@ -6,4 +6,4 @@ resources:
 - deployment.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/bumba
-  digest: sha256:68a12e1953da615ed17c73cab91a819569aeb09374f5d79386779073cbb631bc
+  digest: sha256:5021a8b99b997b87df8b293737794fa2b33598dc44b0c2e741c24e2855bf0d5e

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 
 import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-bun-sdk'
 
+import { createPostgresDeploymentReceiptStore } from '../../deployment-mcp/receipts'
 import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
 import {
@@ -1534,6 +1535,23 @@ const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconcile
       reasonCode: mapControllerManagedCancelReason(reasonCode),
       requestedAt: nowIso(),
     })
+  },
+  checkDeliveryReceiptVerification: async (agentRunUid) => {
+    const db = getDb()
+    if (!db) return { verified: false, reason: 'ReceiptStoreUnavailable' }
+    const store = createPostgresDeploymentReceiptStore(db)
+    const receipts = await store.listByAgentRun(agentRunUid, 20)
+    const verifiedReceipt = receipts.find(
+      (receipt) =>
+        (receipt.state === 'succeeded' || receipt.state === 'already_satisfied') &&
+        receipt.lifecycleStages.reconciliation.status === 'verified' &&
+        receipt.lifecycleStages.rollout.status === 'verified' &&
+        receipt.lifecycleStages.runtimeAcceptance.status === 'verified',
+    )
+    if (verifiedReceipt) {
+      return { verified: true, receiptId: verifiedReceipt.id }
+    }
+    return { verified: false, reason: 'DeliveryNotVerified' }
   },
 })
 

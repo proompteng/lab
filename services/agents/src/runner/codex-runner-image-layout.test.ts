@@ -38,6 +38,30 @@ describe('Agents Codex runner image layout', () => {
     expect(content).toContain('/app/services/agents/scripts/codex/memory-mcp-bridge.js')
   })
 
+  it('packages the deployment MCP bridge under the controller-projected executable path and bundles cleanly', async () => {
+    const content = image()
+    expect(content).toContain('"services/agents/src/deployment-mcp/bridge.ts"')
+    expect(content).toContain('"services/agents/src/deployment-mcp/config.ts"')
+    expect(content).toContain('bun build services/agents/scripts/codex/deployment-mcp-bridge.ts --target bun')
+    expect(content).toContain('$out/usr/local/bin/deployment-mcp-bridge')
+    expect(content).toContain('/app/services/agents/scripts/codex/deployment-mcp-bridge.js')
+
+    const outDir = await mkdtemp(join(tmpdir(), 'agents-deployment-bridge-bundle-'))
+    const outfile = join(outDir, 'deployment-mcp-bridge.js')
+    try {
+      await execFileAsync(
+        'bun',
+        ['build', 'services/agents/scripts/codex/deployment-mcp-bridge.ts', '--target', 'bun', '--outfile', outfile],
+        { cwd: repoRoot },
+      )
+      const bundle = await readFile(outfile, 'utf8')
+      expect(bundle).toContain('agents-deployment-mcp-bridge')
+      expect(bundle).not.toMatch(/from ["']\.\.\/\.\.\/src\/deployment-mcp\//)
+    } finally {
+      await rm(outDir, { recursive: true, force: true })
+    }
+  })
+
   it('provides Python wheel runtime libraries and the standard tool PATH in the Codex OCI config', () => {
     const content = image()
     expect(content).toContain('runtimePathPrefix = [ "/usr/local/bin" ];')

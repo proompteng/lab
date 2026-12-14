@@ -3,6 +3,14 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { BodyTooLargeError, readBoundedText } from '../../auto-ontology-mcp/body'
 import { canonicalizeAgyModelIdentifier } from '../../agy-model'
+import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
+import {
+  DeploymentScopeError,
+  findForbiddenDeploymentAuthorityParameters,
+  hasAgentRunDeploymentScope,
+  parseAgentRunDeploymentScope,
+  rawAgentRunDeploymentScopeAnnotation,
+} from '../../deployment-mcp/scope'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG } from '../../swarm/schema'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
@@ -515,10 +523,67 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
   }
 }
 
+const enforceAgentRunDeploymentScopeAdmission = (
+  req: AdmissionReviewRequest,
+  targetObj: Record<string, unknown>,
+  username: string,
+) => {
+  if (req.operation === 'DELETE') return
+  const forbiddenParams = findForbiddenDeploymentAuthorityParameters(targetObj)
+  if (forbiddenParams.length > 0) {
+    throw new ProviderAuthorizationError(
+      403,
+      `AgentRun spec.parameters may not grant or expand deployment authority (${forbiddenParams.join(', ')})`,
+      'DeploymentAuthorityEscalation',
+    )
+  }
+  if (req.operation === 'UPDATE') {
+    const oldObj = asRecord(req.oldObject)
+    if (oldObj && rawAgentRunDeploymentScopeAnnotation(targetObj) !== rawAgentRunDeploymentScopeAnnotation(oldObj)) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun deployment scope annotation is immutable after admission',
+        'DeploymentScopeImmutable',
+      )
+    }
+    return
+  }
+  // CREATE
+  if (!hasAgentRunDeploymentScope(targetObj)) return
+  if (
+    !username ||
+    username === AGENTS_CONTROLLER_SA ||
+    username.startsWith('system:serviceaccount:') ||
+    isForbiddenPersonalPrincipal(username)
+  ) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Deployment scope annotation requires direct authenticated human owner submission, never a service account, generic admin, or system principal',
+      'DeploymentScopeOwnerRequired',
+    )
+  }
+  let scope
+  try {
+    scope = parseAgentRunDeploymentScope(targetObj, { requirePresent: true })
+  } catch (error) {
+    const message = error instanceof DeploymentScopeError ? error.message : 'Invalid deployment scope annotation'
+    throw new ProviderAuthorizationError(403, message, 'InvalidDeploymentScope')
+  }
+  if (!scope || scope.approvedBy !== username) {
+    throw new ProviderAuthorizationError(
+      403,
+      `Deployment scope approvedBy (${scope?.approvedBy ?? 'missing'}) must match the authenticated submitting principal (${username})`,
+      'DeploymentScopePrincipalMismatch',
+    )
+  }
+}
+
 const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: string, deps: AdmissionWebhookDeps) => {
   const username = req.userInfo?.username ?? ''
   const targetObj = req.operation === 'DELETE' ? asRecord(req.oldObject) : asRecord(req.object)
   if (!targetObj) throw new ProviderAuthorizationError(400, 'AgentRun admission object required')
+
+  enforceAgentRunDeploymentScopeAdmission(req, targetObj, username)
 
   const agentName = asString(readNested(targetObj, ['spec', 'agentRef', 'name']))?.trim()
   if (!agentName) return
@@ -551,7 +616,12 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         throw new ProviderAuthorizationError(403, 'Protected AgentRun swarm labels are immutable')
       }
     }
-    const immutableAnnotations = [SWARM_RUN_CONFIG, PROVIDER_AUTH_LEASE_ANNOTATION, PROVIDER_AUTH_MODEL_ANNOTATION]
+    const immutableAnnotations = [
+      SWARM_RUN_CONFIG,
+      PROVIDER_AUTH_LEASE_ANNOTATION,
+      PROVIDER_AUTH_MODEL_ANNOTATION,
+      DEPLOYMENT_SCOPE_ANNOTATION,
+    ]
     for (const key of immutableAnnotations) {
       if (
         readNested(targetObj, ['metadata', 'annotations', key]) !== readNested(oldObj, ['metadata', 'annotations', key])
