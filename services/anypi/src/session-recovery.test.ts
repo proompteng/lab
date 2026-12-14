@@ -821,8 +821,8 @@ describe('AnyPi durable runAnypi recovery and failure modes', () => {
         seenHeaders.push({
           auth: headers.get('authorization') ?? '',
           uid: headers.get('x-agent-run-uid') ?? '',
-          ws: headers.get('x-agents-workspace-uid') ?? '',
-          gen: headers.get('x-agents-attempt-generation') ?? '',
+          ws: headers.get('x-agent-run-workspace-uid') ?? '',
+          gen: headers.get('x-agent-run-attempt-generation') ?? '',
         })
         if (init?.method === 'PUT') {
           return Response.json({ error: 'stale_writer_fence', message: 'Stale attempt 2' }, { status: 409 })
