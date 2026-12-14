@@ -264,11 +264,6 @@
               repoRoot = ./.;
               bun = exact.bun;
             };
-            "symphony-image" = import ./nix/images/symphony.nix {
-              inherit pkgs lib nodejs;
-              repoRoot = ./.;
-              bun = exact.bun;
-            };
             "opencode-image" = import ./nix/images/opencode.nix {
               inherit pkgs lib nodejs repoRevision ciToolchain;
               repoRoot = ./.;

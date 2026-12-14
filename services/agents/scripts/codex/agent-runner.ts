@@ -9,12 +9,20 @@ import { finished } from 'node:stream/promises'
 
 import { runAgyCliAdapter } from '../../src/runner/agy-cli'
 import { uploadOutputArtifacts } from '../../src/runner/artifact-upload'
-import { describeRunnerError, runCodexAppServerAdapter } from '../../src/runner/codex-app-server'
+import {
+  describeRunnerError,
+  prepareRunnerWorkspace,
+  runCodexAppServerAdapter,
+  runDefaultCommand,
+} from '../../src/runner/codex-app-server'
 import { readRunnerInputFile } from '../../src/runner/preflight'
 import { detachRunnerProcess, waitForRunnerProcess } from '../../src/runner/process-command'
 import { installPstackSkills } from '../../src/runner/pstack'
 import { stringifyRunnerOutput } from '../../src/runner-redact'
-import { runnerSignalExitCode, withRunnerSignalHandlers } from '../../src/runner/shutdown'
+import { createRemoteFlushDeadline, runnerSignalExitCode, withRunnerSignalHandlers } from '../../src/runner/shutdown'
+import { createRunnerSteering, createSteeringTransport } from '../../src/runner/steering'
+import { createRunnerTelemetry } from '../../src/runner/telemetry'
+import { SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../src/workspace-cache'
 import {
   buildTemplateContext,
   type AgentProviderInputFile,
@@ -160,6 +168,21 @@ const spawnWithLogs = async (
   return result
 }
 
+const loadOptionalRunPayload = async (
+  env: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> => {
+  const path = env.AGENT_RUN_SPEC?.trim()
+  if (!path) return {}
+  try {
+    const raw = await readRunnerInputFile(path, signal)
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
 const runExecAdapter = async (
   spec: AgentRunnerSpec,
   provider: AgentProviderSpec & { binary: string },
@@ -178,6 +201,7 @@ const runExecAdapter = async (
   let outputArtifacts = renderOutputArtifacts(provider.outputArtifacts, context)
   const statusPath = spec.artifacts?.statusPath
   const logPath = spec.artifacts?.logPath
+  let steering: ReturnType<typeof createRunnerSteering> | undefined
 
   try {
     await writeInputFiles(inputFiles)
@@ -186,6 +210,44 @@ const runExecAdapter = async (
       ...renderedEnv,
     } as Record<string, string>
     await configureGitAskpass(env)
+
+    const durableWorkspace = env.AGENTS_DURABLE_WORKSPACE?.trim()
+    if (durableWorkspace) {
+      const runPayload = await loadOptionalRunPayload(env, abortSignal)
+      await prepareRunnerWorkspace(
+        { cwd: durableWorkspace },
+        runPayload,
+        runDefaultCommand,
+        SHARED_WORKSPACE_CACHE_MOUNT_PATH,
+        () => {},
+      )
+    }
+
+    const steeringTransport = createSteeringTransport(env)
+    if (steeringTransport) {
+      const telemetry = createRunnerTelemetry({
+        cwd: durableWorkspace || process.cwd(),
+        signal: abortSignal,
+        write: (line) => {
+          process.stdout.write(line)
+        },
+      })
+      steering = createRunnerSteering({
+        transport: steeringTransport,
+        telemetry,
+        signal: abortSignal,
+        supportsEffort: false,
+      })
+      steering.start()
+      const pendingDirectives = await steering.boundary()
+      if (pendingDirectives.length > 0) {
+        steering.settle(
+          pendingDirectives,
+          'rejected',
+          'Exec adapter supports pause/resume boundary gates only, not interactive steering messages',
+        )
+      }
+    }
 
     const result = await spawnWithLogs(provider.binary, renderedArgs, env, logPath, abortSignal)
     exitCode = result.exitCode
@@ -197,6 +259,14 @@ const runExecAdapter = async (
     errorMessage = describeRunnerError(error)
     exitCode = 1
   } finally {
+    if (steering) {
+      const flushDeadline = createRemoteFlushDeadline(abortSignal)
+      try {
+        await steering.close(flushDeadline.signal).catch(() => undefined)
+      } finally {
+        flushDeadline.dispose()
+      }
+    }
     if (abortSignal.aborted) {
       signal = String(abortSignal.reason)
       exitCode = runnerSignalExitCode(signal)

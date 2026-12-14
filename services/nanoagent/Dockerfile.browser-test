@@ -1,3 +1,4 @@
+FROM mirror.gcr.io/oven/bun:1.4.2 AS bun-runtime
 FROM mcr.microsoft.com/playwright:v1.59.1-noble
 LABEL ai.proompteng.tengri.browser-test=true
 
@@ -14,6 +15,10 @@ RUN apt-get update && apt-get install --yes --no-install-recommends \
     && echo '32689f18d6abe96bc6530828a6bd0b9ae33bda07c083a6575ed255b5a8f2e903  /tmp/novnc.tgz' | sha256sum --check --status - \
     && tar -xzf /tmp/novnc.tgz -C /usr/share/nanoagent/novnc --strip-components=1 \
     && rm /tmp/novnc.tgz
+RUN --mount=type=bind,from=bun-runtime,source=/usr/local/bin/bun,target=/tmp/bun,ro \
+    /tmp/bun build /usr/share/nanoagent/novnc/core/rfb.js --target=browser --format=esm --outfile=/tmp/rfb.js \
+    && mv /usr/share/nanoagent/novnc/core/rfb.js /usr/share/nanoagent/novnc/core/rfb.source.js \
+    && mv /tmp/rfb.js /usr/share/nanoagent/novnc/core/rfb.js
 COPY --chmod=0555 bootstrap-browser.sh /usr/local/bin/bootstrap-browser
 ENV CHROME_DEVEL_SANDBOX=/usr/local/sbin/chrome-devel-sandbox \
     CHROMIUM_BINARY=/home/nanoagent/.local/bin/chromium

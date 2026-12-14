@@ -5,6 +5,7 @@ import { commandStore } from '../command-history/store'
 import { createKyselyDb } from '../server/db'
 import { validateMemoryConfig } from '../server/memory-config'
 import { createPostgresMemoriesStore } from '../server/memory-notes-store'
+import { createHindsightClient, knowledgeEnabled } from '../server/memory-knowledge'
 import { createMemoryMcpIdentityVerifier } from '../server/mcp-run-identity'
 import { baynResearchWriterPoolConfig, MEMORY_MCP_GATEWAY } from './config'
 import { createResearchExperimentUpsert } from './research-experiments'
@@ -33,18 +34,38 @@ const writerPoolConfig = baynResearchWriterPoolConfig(process.env.BAYN_RESEARCH_
 const writerPool = writerPoolConfig ? new Pool(writerPoolConfig) : undefined
 writerPool?.on('error', () => console.warn(`[${MEMORY_MCP_GATEWAY}] Bayn research writer idle connection failed`))
 const store = createPostgresMemoriesStore({ createDb: createKyselyDb })
+const handler = createMemoryMcpHandler({
+  verify: createMemoryMcpIdentityVerifier(namespaces),
+  store,
+  history,
+  upsertExperiment: writerPool
+    ? createResearchExperimentUpsert((text, values) => writerPool.query(text, values))
+    : undefined,
+})
+let readyUntil = 0
 const server = Bun.serve({
   port: 8080,
-  idleTimeout: 165,
+  idleTimeout: 255,
   maxRequestBodySize: maxMemoryMcpRequestBytes,
-  fetch: createMemoryMcpHandler({
-    verify: createMemoryMcpIdentityVerifier(namespaces),
-    store,
-    history,
-    upsertExperiment: writerPool
-      ? createResearchExperimentUpsert((text, values) => writerPool.query(text, values))
-      : undefined,
-  }),
+  async fetch(request) {
+    if (request.method === 'GET' && new URL(request.url).pathname === '/readyz') {
+      try {
+        if (Date.now() > readyUntil) {
+          await Promise.all([
+            store.count(),
+            knowledgeEnabled()
+              ? createHindsightClient().request('/config', undefined, 'GET', AbortSignal.timeout(5000))
+              : Promise.resolve(),
+          ])
+          readyUntil = Date.now() + 5000
+        }
+        return Response.json({ status: 'ready' })
+      } catch {
+        return Response.json({ status: 'unavailable' }, { status: 503 })
+      }
+    }
+    return handler(request)
+  },
 })
 console.info(`[${MEMORY_MCP_GATEWAY}] listening on port ${server.port}`)
 

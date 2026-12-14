@@ -124,10 +124,14 @@ browser without entering a URL or checks for running apps again.
 - **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
 - **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
 - **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
-- **Files** opens Finder in the pane with its own file tabs.
+- **Files** opens a reader alongside the conversation. Expand folders in **All files** or filter the
+  workspace by name. Selecting a file opens it in a tab. Use the folder button to hide or reopen the tree.
+  Read highlighted source, switch Markdown between source and preview, or inspect images and media.
+  **Changed files** and **Show changes** use the latest file patches in this conversation. They can include
+  deleted files and do not represent the whole Git working tree. The desktop's Finder remains separate.
 
-Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the button beside
-the tabs. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the **×** inside
+its tab. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
 
 ### Develop Tengri inside Tengri
 
@@ -145,14 +149,48 @@ Use **Comment on preview** in the outer window to select an inner control and se
 agent editing the checkout. Save a change in `apps/landing/src`, wait for Fast Refresh, and inspect
 the same control again. Stop the development preview with Ctrl+C.
 
+To exercise real chat rendering with local sample history, start
+`bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
+Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
+The special route and the three conversations exist only in this development mode. To inspect the
+first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+
+## Interactive responses
+
+Ask for a comparison, a chart, a calculator or a checklist in the conversation. The assistant can read
+`tengri_preview.reply_guide` for the supported [reply formats](../../services/nanoagent/reply-guide.md).
+Use Markdown for headings, links, task lists, tables, code, equations, image galleries and Mermaid diagrams.
+Tables support filtering, sorting and downloading the current rows as CSV. For a chart, focus the plot
+and press the arrow keys to inspect values, or choose **Data** to see the measurements as a table.
+
+Interactive blocks require a closed `tengri` fence in an assistant message with a supported JSON object.
+Unfinished and invalid blocks retain their original data. Controls work locally while the response is
+mounted. Save or copy edits before leaving the chat. A suggested question appends to your draft and
+waits for you to send it. External links require a click. These blocks do not execute scripts, connect to
+live feeds or publish apps. Information cards and maps show the data in the response. The map uses
+a bundled outline from [Natural Earth](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/).
+
 ## Model and reasoning selection
 
-The chat defaults to `gpt-6.3-astra` with High reasoning. Its **Model** selector reads the signed-in guest's paginated
-`model/list` catalog. The **Reasoning effort** selector offers the advertised efforts, including Persistent when
-available. The browser saves both settings per agent and sends them on thread creation and every new turn.
+The chat defaults to `gpt-6.3-astra` with High reasoning. Click the model name to choose from the
+signed-in guest's paginated `model/list` catalog. Tengri excludes the retired Luna model. Saved Luna
+preferences return to the chat default. Click the effort label beside the model to adjust the slider.
+Arrow keys move between supported levels. Home and End move to the first and last levels. Use **∞** for
+Persistent when available, or the reset arrow for the selected model's default. The browser saves both settings per agent and sends them on thread creation and every new turn.
 Resuming history does not apply them.
 Changing models resets an incompatible effort to the selected model's default. New conversations keep the settings.
-An active turn keeps its original settings; the selectors become available after it finishes.
+An active turn keeps its original settings. The selectors become available after it finishes.
+
+Hover over or activate the ring beside the model to inspect context usage. It uses the most recent
+`thread/tokenUsage/updated` report for this thread and compares `last.totalTokens` with `modelContextWindow`.
+Until the guest reports both, the meter says no token count is available. Cumulative usage across the
+conversation is a separate measure.
+
+Tengri uses the regular arrow for links and controls, including menus outside the window.
+Keep specialized cursors for text, resizing, dragging and selecting preview targets. The desktop
+uses translucency for navigation, with an opaque reading pane. Turn on Reduce Transparency or
+Increase Contrast in the host operating system to use solid surfaces in browsers that report the preference.
 
 If the catalog fails to load, the chat displays the error with **Retry models** and blocks starting a new turn.
 Every supported guest exposes `model/list`; a missing RPC is a request failure, not a compatibility mode that drops

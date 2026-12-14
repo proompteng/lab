@@ -545,12 +545,6 @@
       "pattern": "^image(?: \\(.*\\))?(?: /.*)?$"
     }
   ],
-  "symphony-build-push.yaml": [
-    {
-      "id": "nix-image",
-      "pattern": "^nix-image(?: \\(.*\\))?(?: /.*)?$"
-    }
-  ],
   "temporal-worker-images.yml": [
     {
       "id": "build",

@@ -5,6 +5,7 @@ import type {
   AgentsMemoryNoteRecord as MemoryRecord,
   AgentsMemoryNotesStats as MemoriesStats,
   AgentsMemoryNotesStatsInput as MemoriesStatsInput,
+  AgentsMemoryRetrievalSourceStatus,
   AgentsPersistMemoryNoteInput as PersistMemoryInput,
   AgentsRetrieveMemoryNotesInput as RetrieveMemoryInput,
   AgentsMemoryNoteFilters,
@@ -14,20 +15,44 @@ import type {
 } from '@proompteng/agent-contracts'
 
 import { resolveStoreDb, type AgentsDatabase, type Db } from './db'
-import { requestEmbedding } from './embedding-client'
+import { requestEmbedding, type EmbeddingRequestOptions } from './embedding-client'
 import { resolveMemoryNoteSave } from './memory-note-save'
 import { ensureMigrations } from './kysely-migrations'
-import { resolveEmbeddingConfig, resolveMemoriesIvfflatProbes } from './memory-config'
+import { resolveEmbeddingConfig, resolveKnowledgeRecallTimeoutMs, resolveMemoriesIvfflatProbes } from './memory-config'
+import {
+  fetchKnowledgeReferences,
+  fuseKnowledgeNotes,
+  knowledgeEnabled,
+  reflectKnowledge,
+  validateKnowledgeSources,
+  type KnowledgeAnswer,
+  type SourceReference,
+} from './memory-knowledge'
+import { readKnowledgePage, type KnowledgePageInput } from './memory-knowledge-pages'
 
 export type { MemoriesStats, MemoriesStatsInput, MemoryRecord, PersistMemoryInput, RetrieveMemoryInput }
 
+export type MemoryRetrievalOptions = {
+  readOnly?: boolean
+  mode?: 'hybrid' | 'lexical'
+  deadlineMs?: number
+  knowledgeTimeoutMs?: number
+}
+
+export type MemoryRetrievalResult = {
+  memories: MemoryRecord[]
+  status: AgentsMemoryRetrievalSourceStatus
+}
+
 export type MemoriesStore = {
+  reflect?: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<KnowledgeAnswer>
+  knowledgePages?: (input: KnowledgePageInput, signal?: AbortSignal) => Promise<Record<string, unknown>>
   persist: (input: PersistMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord>
   retrieve: (
     input: RetrieveMemoryInput,
     signal?: AbortSignal,
-    options?: { readOnly: boolean; mode?: 'hybrid' | 'lexical' },
-  ) => Promise<MemoryRecord[]>
+    options?: MemoryRetrievalOptions,
+  ) => Promise<MemoryRetrievalResult>
   list: (input: AgentsListMemoryNotesInput) => Promise<AgentsListMemoryNotesResult>
   get: (id: string) => Promise<MemoryRecord | null>
   retire: (input: AgentsRetireMemoryNoteInput) => Promise<MemoryRecord>
@@ -38,7 +63,7 @@ export type MemoriesStore = {
 
 type PostgresMemoriesStoreOptions = {
   url?: string
-  embedText?: (text: string, signal?: AbortSignal) => Promise<number[]>
+  embedText?: (text: string, signal?: AbortSignal, options?: EmbeddingRequestOptions) => Promise<number[]>
   createDb?: (url: string) => Db
 }
 
@@ -194,13 +219,13 @@ const loadEmbeddingConfig = () => {
   return config
 }
 
-const embedText = async (text: string, signal?: AbortSignal): Promise<number[]> => {
+const embedText = async (text: string, signal?: AbortSignal, options?: EmbeddingRequestOptions): Promise<number[]> => {
   try {
-    return await requestEmbedding(text, loadEmbeddingConfig(), signal)
+    return await requestEmbedding(text, loadEmbeddingConfig(), signal, options)
   } catch (error) {
     signal?.throwIfAborted()
     if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`embedding request timed out after ${loadEmbeddingConfig().timeoutMs}ms`)
+      throw new Error(`embedding request timed out after ${options?.deadlineMs ?? loadEmbeddingConfig().timeoutMs}ms`)
     }
     throw error
   }
@@ -266,7 +291,7 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
       db.selectFrom('memories.entries').select(noteColumns).where('save_key', '=', saveKey).executeTakeFirst()
     const saved = await findSaved()
     if (saved) return memoryRecord(saved)
-    const embedding = await embed(embeddingText, signal)
+    const embedding = await embed(embeddingText, signal, { trafficClass: 'background' })
     signal?.throwIfAborted()
     const vectorString = vectorToPgArray(embedding)
 
@@ -292,7 +317,15 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     return memoryRecord(result)
   }
 
-  const retrieve: MemoriesStore['retrieve'] = async (input, signal, { readOnly, mode } = { readOnly: false }) => {
+  const retrieve: MemoriesStore['retrieve'] = async (input, signal, options = {}) => {
+    const startedAt = Date.now()
+    const readOnly = options.readOnly ?? false
+    const mode = options.mode
+    const callerDeadlineAt =
+      options.deadlineMs !== undefined && Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+        ? startedAt + options.deadlineMs
+        : null
+
     await ensureSchema()
     signal?.throwIfAborted()
     const resolvedQuery = input.query.trim()
@@ -307,12 +340,21 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     )
     const queryTerms = normalizeQueryTerms(resolvedQuery)
 
-    const queryVector = mode === 'lexical' ? null : vectorToPgArray(await embed(resolvedQuery, signal))
+    const embedDeadlineMs = callerDeadlineAt !== null ? Math.max(500, callerDeadlineAt - Date.now() - 500) : undefined
+    const queryVector =
+      mode === 'lexical'
+        ? null
+        : vectorToPgArray(
+            await embed(resolvedQuery, signal, {
+              trafficClass: 'interactive',
+              ...(embedDeadlineMs !== undefined ? { deadlineMs: embedDeadlineMs } : {}),
+            }),
+          )
     signal?.throwIfAborted()
 
     const distanceExpr = queryVector === null ? null : sql<number>`embedding <=> ${queryVector}::vector`
     const lookup = db.transaction().setAccessMode('read only')
-    const rows = await lookup.execute(async (trx) => {
+    const canonicalLookup = lookup.execute(async (trx) => {
       const candidates = selectNotes(trx, input)
       let semantic: NoteRow[] = []
       if (distanceExpr) {
@@ -339,10 +381,96 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
       return Array.from(new Map([...semantic, ...lexical].map((row) => [row.id, row])).values())
     })
 
+    const knowledgeIsEnabled = knowledgeEnabled()
+    const shouldQueryKnowledge = mode !== 'lexical' && !input.includeRetired && knowledgeIsEnabled
+    type KnowledgeFetchOutcome = { ok: true; references: SourceReference[] } | { ok: false; message: string } | null
+
+    const knowledgeController = new AbortController()
+    let knowledgeTimer: ReturnType<typeof setTimeout> | undefined
+    const knowledgeLookup: Promise<KnowledgeFetchOutcome> = shouldQueryKnowledge
+      ? (() => {
+          const configuredTimeoutMs = options.knowledgeTimeoutMs ?? resolveKnowledgeRecallTimeoutMs(process.env)
+          const remainingMs = callerDeadlineAt !== null ? callerDeadlineAt - Date.now() - 1_000 : configuredTimeoutMs
+          const budgetMs = Math.min(configuredTimeoutMs, remainingMs)
+          if (budgetMs < 250) {
+            return Promise.resolve({
+              ok: false as const,
+              message:
+                'Hindsight recall skipped to preserve retrieval deadline; returning canonical memory notes only.',
+            })
+          }
+          let timedOut = false
+          knowledgeTimer = setTimeout(() => {
+            timedOut = true
+            knowledgeController.abort(new Error(`Hindsight recall exceeded its ${budgetMs}ms deadline.`))
+          }, budgetMs)
+          const knowledgeSignal = signal
+            ? AbortSignal.any([signal, knowledgeController.signal])
+            : knowledgeController.signal
+          return fetchKnowledgeReferences({ ...input, query: resolvedQuery, limit: candidateLimit }, knowledgeSignal)
+            .then(
+              (references) => ({ ok: true as const, references }),
+              () => {
+                if (signal?.aborted) throw signal.reason
+                return {
+                  ok: false as const,
+                  message: timedOut
+                    ? 'Hindsight recall timed out; returning canonical memory notes only.'
+                    : 'Hindsight recall unavailable; returning canonical memory notes only.',
+                }
+              },
+            )
+            .finally(() => {
+              if (knowledgeTimer !== undefined) {
+                clearTimeout(knowledgeTimer)
+                knowledgeTimer = undefined
+              }
+            })
+        })()
+      : Promise.resolve(null)
+
+    let rows: NoteRow[]
+    let knowledgeOutcome: KnowledgeFetchOutcome
+    try {
+      ;[rows, knowledgeOutcome] = await Promise.all([canonicalLookup, knowledgeLookup])
+    } finally {
+      if (knowledgeTimer !== undefined) clearTimeout(knowledgeTimer)
+      knowledgeController.abort()
+    }
+
     signal?.throwIfAborted()
-    const relevantRows = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, resolvedLimit)
+    const ranked = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, candidateLimit)
+
+    let relevantRows: MemoryRecord[]
+    let status: AgentsMemoryRetrievalSourceStatus
+    if (shouldQueryKnowledge) {
+      if (knowledgeOutcome?.ok) {
+        const knowledge = (await validateKnowledgeSources(db, knowledgeOutcome.references, input)).slice(
+          0,
+          candidateLimit,
+        )
+        relevantRows = fuseKnowledgeNotes(ranked, knowledge, resolvedLimit)
+        status = { state: 'ready', canonical: 'ready', knowledge: 'ready' }
+      } else {
+        relevantRows = ranked.slice(0, resolvedLimit)
+        status = {
+          state: 'degraded',
+          canonical: 'ready',
+          knowledge: 'degraded',
+          message: knowledgeOutcome?.message ?? 'Hindsight recall unavailable; returning canonical memory notes only.',
+        }
+      }
+    } else {
+      relevantRows = ranked.slice(0, resolvedLimit)
+      status = {
+        state: 'ready',
+        canonical: 'ready',
+        knowledge: knowledgeIsEnabled ? 'skipped' : 'disabled',
+      }
+    }
 
     if (!readOnly && relevantRows.length > 0) {
+      signal?.throwIfAborted()
       const ids = relevantRows.map((row) => row.id)
       await db
         .updateTable('memories.entries')
@@ -353,7 +481,7 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
         .execute()
     }
 
-    return relevantRows
+    return { memories: relevantRows, status }
   }
 
   const list: MemoriesStore['list'] = async (input) => {
@@ -537,5 +665,22 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     }
   }
 
-  return { persist, retrieve, list, get, retire, count, stats, close }
+  return {
+    persist,
+    retrieve,
+    list,
+    get,
+    retire,
+    count,
+    stats,
+    close,
+    reflect: async (input, signal) => {
+      await ensureSchema()
+      return reflectKnowledge(db, input, signal)
+    },
+    knowledgePages: async (input, signal) => {
+      await ensureSchema()
+      return readKnowledgePage(db, input, signal)
+    },
+  }
 }

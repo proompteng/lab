@@ -17,12 +17,32 @@ import {
 } from '~/server/agents-controller/job-runtime'
 import { hashAgentRunImmutableSpec } from '~/server/agents-controller/immutable-spec'
 import {
+  ATTEMPT_GENERATION,
+  ATTEMPT_GENERATION_LABEL,
+  CHECKPOINT_ID,
+  defaultDurableOperationId,
+  DURABLE_ATTEMPT_GENERATION_ENV,
+  DURABLE_CHECKPOINT_ID_ENV,
   DURABLE_CHECKOUT_MOUNT_PATH,
   DURABLE_CHECKOUT_VOLUME,
+  DURABLE_INPUT_DIGEST_ENV,
+  DURABLE_OPERATION_ID_ENV,
+  DURABLE_RESULT_DIGEST_ENV,
+  DURABLE_RESULT_REF_ENV,
+  DURABLE_WORKSPACE_UID_ENV,
+  OPERATION_ID,
   RESTATE_INVOCATION,
+  RESULT_DIGEST,
+  RESULT_REF,
   WORKSPACE_UID,
 } from '~/server/durable-agent-run/launch'
 import { DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH, runWorkspaceClaimName } from '~/server/durable-agent-run/workspace'
+import {
+  AgentProviderStage,
+  PROVIDER_AUTH_RECEIPT_ANNOTATION,
+  ProviderAuthorizationError,
+  setProviderAuthorizerForTest,
+} from '~/server/provider-auth'
 import * as swarmResources from '~/swarm/resources'
 
 const captureJobManifests = () => {
@@ -1244,7 +1264,7 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
-  it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
+  it('renders the private Ultra session, triage Kubernetes token opt-in, and scoped MCP tokens without Google ADC credentials', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
     const namespace = 'agents'
     vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
@@ -1253,28 +1273,75 @@ describe('agents controller job-runtime module', () => {
       new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
-    const provider = parseAllDocuments(manifests)
+    const stage0Provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    await submitJobRun(
-      kube as never,
-      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
-      { metadata: { name: 'agy-ultra' }, spec: {} },
-      provider,
-      { text: 'Reply OK' },
-      null,
-      namespace,
-      'registry.example/agents-codex-runner:standard',
-      'job',
+    const provider = {
+      ...stage0Provider,
+      spec: {
+        ...stage0Provider.spec,
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+          protectedVolumes: ['agy-ultra-shared-session'],
+        },
+      },
+    }
+    const authorize = vi.fn(async () => ({
+      allowed: true,
+      auditReceiptId: 'audit-launch-1',
+      revision: '1',
+      recoveryGeneration: 1,
+      grantId: 'grant-1',
+      leaseId: 'receipt-launch-1',
+      issuerHumanId: 'human-greg',
+      expiresAtUnixMs: Date.now() + 120_000,
+      reason: '',
+    }))
+    setProviderAuthorizerForTest({ authorize, revoke: vi.fn() })
+    try {
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        provider,
+        { text: 'Reply OK' },
+        null,
+        namespace,
+        'registry.example/agents-codex-runner:standard',
+        'job',
+      )
+    } finally {
+      setProviderAuthorizerForTest(null)
+    }
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: AgentProviderStage.LAUNCH_RECHECK,
+        action: 'launch',
+        namespace,
+        runName: 'personal-agy',
+        runUid: 'run-uid',
+        agentRef: 'agy-ultra',
+        providerResourceId: 'agents/agy-ultra',
+        providerAccount: 'personal-google-ai',
+        model: 'gemini-4-neon',
+      }),
     )
-    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    const job = applied.find(({ kind }) => kind === 'Job')
+    expect((job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations).toMatchObject({
+      [PROVIDER_AUTH_RECEIPT_ANNOTATION]: 'receipt-launch-1',
+    })
+    const pod = readJobPodSpec(job)
     const [runner] = pod.containers as {
       volumeMounts: { name: string; mountPath: string }[]
       env: { name: string }[]
     }[]
     const mounts = runner?.volumeMounts ?? []
     expect(pod.serviceAccountName).toBe('agy-ultra')
-    expect(pod.automountServiceAccountToken).toBe(false)
+    expect(pod.automountServiceAccountToken).toBe(true)
     expect(pod.volumes).toContainEqual({
       name: 'agy-session',
       persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
@@ -1327,6 +1394,87 @@ describe('agents controller job-runtime module', () => {
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
+  })
+
+  it('fails closed before creating ConfigMaps or Jobs when Ofz denies or cannot verify Ultra launch recheck', async () => {
+    const namespace = 'agents'
+    const manifests = readFileSync(
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
+      'utf8',
+    )
+    const stage0Provider = parseAllDocuments(manifests)
+      .map((document) => document.toJS())
+      .find(({ kind }) => kind === 'AgentProvider')
+    const provider = {
+      ...stage0Provider,
+      spec: {
+        ...stage0Provider.spec,
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+          protectedVolumes: ['agy-ultra-shared-session'],
+        },
+      },
+    }
+
+    const denied = captureJobManifests()
+    setProviderAuthorizerForTest({
+      authorize: vi.fn(async () => ({
+        allowed: false,
+        auditReceiptId: 'audit-denied-1',
+        revision: '1',
+        recoveryGeneration: 1,
+        grantId: '',
+        leaseId: '',
+        issuerHumanId: '',
+        expiresAtUnixMs: 0,
+        reason: 'grant revoked before launch',
+      })),
+      revoke: vi.fn(),
+    })
+    try {
+      await expect(
+        submitJobRun(
+          denied.kube as never,
+          { metadata: { name: 'revoked-ultra', uid: 'run-revoked', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(denied.applied).toHaveLength(0)
+
+      const unavailable = captureJobManifests()
+      setProviderAuthorizerForTest({
+        authorize: vi.fn(async () => {
+          throw new ProviderAuthorizationError(503, 'Ofz unavailable', 'ProviderAuthUnavailable')
+        }),
+        revoke: vi.fn(),
+      })
+      await expect(
+        submitJobRun(
+          unavailable.kube as never,
+          { metadata: { name: 'outage-ultra', uid: 'run-outage', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(unavailable.applied).toHaveLength(0)
+    } finally {
+      setProviderAuthorizerForTest(null)
+    }
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
@@ -1853,6 +2001,8 @@ describe('agents controller job-runtime module', () => {
       )
 
       expect(callOrder).toEqual(['pvc-create', 'restate-dispatch', 'job-create'])
+      const expectedDigest = hashAgentRunImmutableSpec(agentRun)
+      const expectedOperationId = defaultDurableOperationId(runUid)
       expect(ref).toEqual({
         type: 'job',
         name: 'durable-run-job',
@@ -1860,16 +2010,24 @@ describe('agents controller job-runtime module', () => {
         uid: 'job-uid-1',
         restateInvocationId: 'inv_1durabletest',
         workspaceUid: 'pvc-uid-1',
+        attemptGeneration: 1,
+        operationId: expectedOperationId,
+        inputDigest: expectedDigest,
       })
       const job = createdManifests.find((entry) => entry.kind === 'Job')
       expect(job).toBeDefined()
+      expect((job?.metadata as Record<string, unknown> | undefined)?.labels).toMatchObject({
+        [ATTEMPT_GENERATION_LABEL]: '1',
+      })
       expect((job?.metadata as Record<string, unknown> | undefined)?.annotations).toMatchObject({
         [WORKSPACE_UID]: 'pvc-uid-1',
         [RESTATE_INVOCATION]: 'inv_1durabletest',
+        [ATTEMPT_GENERATION]: '1',
+        [OPERATION_ID]: expectedOperationId,
       })
       expect(job?.spec).toMatchObject({
         suspend: true,
-        backoffLimit: 1,
+        backoffLimit: 0,
         podReplacementPolicy: 'Failed',
       })
       const podSpec = readJobPodSpec(job)
@@ -1889,7 +2047,13 @@ describe('agents controller job-runtime module', () => {
         ]),
       )
       expect(container.env).toEqual(
-        expect.arrayContaining([{ name: 'AGENTS_DURABLE_WORKSPACE', value: DURABLE_CHECKOUT_MOUNT_PATH }]),
+        expect.arrayContaining([
+          { name: 'AGENTS_DURABLE_WORKSPACE', value: DURABLE_CHECKOUT_MOUNT_PATH },
+          { name: DURABLE_WORKSPACE_UID_ENV, value: 'pvc-uid-1' },
+          { name: DURABLE_ATTEMPT_GENERATION_ENV, value: '1' },
+          { name: DURABLE_OPERATION_ID_ENV, value: expectedOperationId },
+          { name: DURABLE_INPUT_DIGEST_ENV, value: expectedDigest },
+        ]),
       )
     })
 
@@ -2049,6 +2213,186 @@ describe('agents controller job-runtime module', () => {
           'job',
         ),
       ).rejects.toThrow('The durable checkout mount and environment are reserved')
+    })
+
+    it('creates a fenced replacement attempt Job reusing Restate invocationId and pinned PVC, and recovers lost create ACKs', async () => {
+      const runUid = '11111111-2222-4333-8444-555555555555'
+      const expectedClaim = runWorkspaceClaimName(runUid)
+      const resultDigest = 'e'.repeat(64)
+      const resultRef = `artifact://agents/${runUid}/checkpoints/cp-1`
+      const agentRun = {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'AgentRun',
+        metadata: { name: 'durable-run', uid: runUid, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'demo-agent' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+        },
+        status: {
+          phase: 'Running',
+          runtimeRef: {
+            type: 'job',
+            name: 'durable-run-job',
+            namespace: 'agents',
+            uid: 'job-uid-1',
+            restateInvocationId: 'inv_1existing',
+            workspaceUid: 'pvc-uid-1',
+            attemptGeneration: 1,
+          },
+        },
+      }
+      const specHash = hashAgentRunImmutableSpec(agentRun)
+      const existingPvc = {
+        apiVersion: 'v1',
+        kind: 'PersistentVolumeClaim',
+        metadata: {
+          name: expectedClaim,
+          namespace: 'agents',
+          uid: 'pvc-uid-1',
+          labels: {
+            'agents.proompteng.ai/agent-run': 'durable-run',
+            'agents.proompteng.ai/run-uid': runUid,
+            'agents.proompteng.ai/workspace-purpose': 'durable-checkout',
+          },
+          ownerReferences: [
+            {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              name: 'durable-run',
+              uid: runUid,
+              controller: true,
+            },
+          ],
+        },
+        spec: {
+          accessModes: ['ReadWriteOncePod'],
+          volumeMode: 'Filesystem',
+          storageClassName: 'rook-ceph-block',
+          resources: { requests: { storage: '16Gi' } },
+        },
+        status: { phase: 'Bound' },
+      }
+
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+
+      const createdReplacement = { job: null as Record<string, unknown> | null }
+      const kube = {
+        get: vi.fn(async (kind: string, name: string) => {
+          if (kind === 'persistentvolumeclaims' && name === expectedClaim) return structuredClone(existingPvc)
+          if (kind === 'job' && name === 'durable-run-job-a2') {
+            return createdReplacement.job ? structuredClone(createdReplacement.job) : null
+          }
+          return null
+        }),
+        apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+        createManifest: vi.fn(async (manifestText: string) => {
+          const parsed = JSON.parse(manifestText) as Record<string, unknown>
+          createdReplacement.job = {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'job-uid-2' },
+          }
+          // Simulate lost ACK after API server persisted the replacement Job!
+          throw new Error('connection reset after job creation')
+        }),
+      }
+
+      const ref = await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'demo-agent' }, spec: {} },
+        { metadata: { name: 'codex-runner' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { text: 'resume from checkpoint' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+        {
+          specHash,
+          durableAttempt: {
+            attemptGeneration: 2,
+            operationId: 'op-step-2',
+            inputDigest: specHash,
+            restateInvocationId: 'inv_1existing',
+            resumeCheckpoint: {
+              checkpointId: 'cp-1',
+              resultRef,
+              resultDigest,
+            },
+          },
+        },
+      )
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(ref).toEqual({
+        type: 'job',
+        name: 'durable-run-job-a2',
+        namespace: 'agents',
+        uid: 'job-uid-2',
+        restateInvocationId: 'inv_1existing',
+        workspaceUid: 'pvc-uid-1',
+        attemptGeneration: 2,
+        operationId: 'op-step-2',
+        inputDigest: specHash,
+        resumeCheckpointId: 'cp-1',
+        resumeResultRef: resultRef,
+        resumeResultDigest: resultDigest,
+      })
+      expect((createdReplacement.job?.metadata as Record<string, unknown> | undefined)?.annotations).toMatchObject({
+        [AGENT_RUN_SPEC_HASH_ANNOTATION]: specHash,
+        [WORKSPACE_UID]: 'pvc-uid-1',
+        [RESTATE_INVOCATION]: 'inv_1existing',
+        [ATTEMPT_GENERATION]: '2',
+        [OPERATION_ID]: 'op-step-2',
+        [CHECKPOINT_ID]: 'cp-1',
+        [RESULT_REF]: resultRef,
+        [RESULT_DIGEST]: resultDigest,
+      })
+      const podSpec = readJobPodSpec(createdReplacement.job ?? undefined)
+      const container = (podSpec.containers as Record<string, unknown>[])[0]!
+      expect(container.env).toEqual(
+        expect.arrayContaining([
+          { name: DURABLE_WORKSPACE_UID_ENV, value: 'pvc-uid-1' },
+          { name: DURABLE_ATTEMPT_GENERATION_ENV, value: '2' },
+          { name: DURABLE_OPERATION_ID_ENV, value: 'op-step-2' },
+          { name: DURABLE_INPUT_DIGEST_ENV, value: specHash },
+          { name: DURABLE_CHECKPOINT_ID_ENV, value: 'cp-1' },
+          { name: DURABLE_RESULT_REF_ENV, value: resultRef },
+          { name: DURABLE_RESULT_DIGEST_ENV, value: resultDigest },
+        ]),
+      )
+
+      // Rejects an existing replacement Job whose operationId or checkpoint metadata conflicts.
+      ;((createdReplacement.job!.metadata as Record<string, unknown>).annotations as Record<string, unknown>)[
+        OPERATION_ID
+      ] = 'op-tampered'
+      await expect(
+        submitJobRun(
+          kube as never,
+          agentRun,
+          { metadata: { name: 'demo-agent' }, spec: {} },
+          { metadata: { name: 'codex-runner' }, spec: { adapter: { type: 'codex-app-server' } } },
+          { text: 'resume from checkpoint' },
+          null,
+          'agents',
+          'registry.example/runner:latest',
+          'job',
+          {
+            specHash,
+            durableAttempt: {
+              attemptGeneration: 2,
+              operationId: 'op-step-2',
+              inputDigest: specHash,
+              restateInvocationId: 'inv_1existing',
+              resumeCheckpoint: {
+                checkpointId: 'cp-1',
+                resultRef,
+                resultDigest,
+              },
+            },
+          },
+        ),
+      ).rejects.toThrow('durable recovery metadata does not match expected attempt')
     })
   })
 

@@ -40,7 +40,8 @@ import {
 } from '@/lib/tengri/codex-images'
 import { CodexMermaid } from './codex-mermaid'
 import { WorkspaceFileLink, WorkspaceImage } from './workspace-file-link'
-import { ChatLink, ChatParagraph } from './chat-artifacts'
+import { remarkReplies } from './replies/markdown'
+import { replyComponents } from './replies/markdown-view'
 
 type CodexEventCardProps = {
   agentId?: string
@@ -109,7 +110,7 @@ export const CodexEventCard = memo(function CodexEventCard({
         {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(selection?.message ?? body)} /> : null}
         {selection && (
           <details className="group mt-2 max-w-full rounded-lg text-copy-12 text-zinc-300">
-            <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
+            <summary className="flex min-h-7 cursor-default list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
               <MousePointer2 className="size-3.5 shrink-0" aria-hidden />
               <span className="truncate">{selection.name}</span>
               <span className="shrink-0 text-blue-200/80">· {selection.width}px</span>
@@ -142,7 +143,7 @@ export const CodexEventCard = memo(function CodexEventCard({
                 <>
                   <p className="mt-0.5 text-label-12 text-zinc-400">The agent wants to use your Chrome browser.</p>
                   <details className="group mt-1 text-label-12 text-zinc-400">
-                    <summary className="inline-flex min-h-6 cursor-pointer list-none items-center gap-1 rounded outline-none marker:content-none hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400">
+                    <summary className="inline-flex min-h-6 cursor-default list-none items-center gap-1 rounded outline-none marker:content-none hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400">
                       <ChevronRight className="size-3 group-open:rotate-90" aria-hidden="true" />
                       Request details
                     </summary>
@@ -231,7 +232,7 @@ export const CodexEventCard = memo(function CodexEventCard({
   if (kind === 'reasoning-summary') {
     return (
       <details className="group text-copy-14 text-zinc-400">
-        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-lg px-1 text-label-14 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-blue-400 motion-reduce:transition-none">
+        <summary className="flex min-h-8 cursor-default list-none items-center gap-2 rounded-lg px-1 text-label-14 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-blue-400 motion-reduce:transition-none">
           <ChevronRight
             className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
             aria-hidden="true"
@@ -266,7 +267,7 @@ export const CodexEventCard = memo(function CodexEventCard({
     return (
       <article aria-label={`Codex ${presentation.label.toLowerCase()}`} className="min-w-0 text-copy-14">
         <details className="group/activity-row min-w-0">
-          <summary className="flex min-h-6 cursor-pointer list-none items-center gap-2 rounded px-1 py-0.5 text-zinc-400 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 motion-reduce:transition-none">
+          <summary className="flex min-h-6 cursor-default list-none items-center gap-2 rounded px-1 py-0.5 text-zinc-400 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 motion-reduce:transition-none">
             <Icon className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />
             <span className="min-w-0 truncate text-label-14">{preview}</span>
             <ChevronRight
@@ -396,7 +397,9 @@ function Markdown({ text, rich = false }: { text: string; rich?: boolean }) {
     <div className="min-w-0 break-words [&>p+p]:mt-3.5 [&_a]:text-blue-300 [&_a]:underline [&_a]:decoration-blue-300/40 [&_a]:underline-offset-4 [&_blockquote]:my-3.5 [&_blockquote]:border-l-2 [&_blockquote]:border-zinc-600 [&_blockquote]:pl-4 [&_blockquote]:text-zinc-400 [&_:not(pre)>code]:rounded-md [&_:not(pre)>code]:bg-zinc-800/90 [&_:not(pre)>code]:px-1.5 [&_:not(pre)>code]:py-0.5 [&_:not(pre)>code]:font-mono [&_:not(pre)>code]:text-copy-13-mono [&_h1]:mb-3 [&_h1]:text-heading-20 [&_h2]:mt-5 [&_h2]:mb-2 [&_h2]:text-heading-16 [&_h3]:mt-4 [&_h3]:mb-2 [&_h3]:text-heading-14 [&_li+li]:mt-1.5 [&_ol]:my-3.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:my-3.5 [&_ul]:list-disc [&_ul]:pl-5 [&_input]:mr-2 [&_input]:accent-blue-500 [&_hr]:my-5 [&_hr]:border-zinc-800">
       <ReactMarkdown
         components={rich ? responseComponents : markdownComponents}
-        remarkPlugins={[remarkGfm, remarkWorkspaceImageBudget]}
+        remarkPlugins={
+          rich ? [remarkGfm, remarkWorkspaceImageBudget, remarkReplies] : [remarkGfm, remarkWorkspaceImageBudget]
+        }
       >
         {text}
       </ReactMarkdown>
@@ -448,4 +451,4 @@ const markdownComponents: Components = {
   ),
 }
 
-const responseComponents: Components = { ...markdownComponents, a: ChatLink, p: ChatParagraph }
+const responseComponents: Components = { ...markdownComponents, ...replyComponents }
