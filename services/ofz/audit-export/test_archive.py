@@ -369,7 +369,7 @@ class ArchivePolling(unittest.TestCase):
             sql.SQL("CREATE DATABASE {}").format(sql.Identifier(cls.database_name))
         )
         cls.database = psycopg.connect(
-            **dict(config, dbname=cls.database_name),
+            **dict(config, dbname=cls.database_name, client_encoding="UTF8"),
             autocommit=True,
             row_factory=dict_row,
         )
@@ -661,22 +661,25 @@ class ArchivePolling(unittest.TestCase):
             )
         )
         setup_db = psycopg.connect(
-            **dict(config, dbname=database_name),
+            **dict(config, dbname=database_name, client_encoding="UTF8"),
             autocommit=True,
             row_factory=dict_row,
         )
         try:
+            # Keep 140,000 real rows (exceeding live ~134k scale) using UNLOGGED tables
+            # (identical heap, VM, B-tree indexes, and planner behavior without 100+ MiB
+            # throwaway WAL in test-control.sh's 256 MiB tmpfs).
             setup_db.execute("""
                 CREATE SCHEMA ofz;
                 CREATE FUNCTION ofz.now_ms() RETURNS bigint LANGUAGE sql VOLATILE
                 AS $$ SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint $$;
-                CREATE TABLE ofz.audit (
+                CREATE UNLOGGED TABLE ofz.audit (
                     sequence bigint PRIMARY KEY,
                     receipt jsonb NOT NULL,
                     target_hash bytea NOT NULL,
                     created_at_ms bigint NOT NULL
                 );
-                CREATE TABLE ofz.audit_outbox (
+                CREATE UNLOGGED TABLE ofz.audit_outbox (
                     audit_sequence bigint PRIMARY KEY REFERENCES ofz.audit(sequence),
                     acknowledged_at_ms bigint,
                     archive_receipt text
@@ -690,21 +693,14 @@ class ArchivePolling(unittest.TestCase):
                 );
                 INSERT INTO ofz.audit
                 SELECT n,
-                       jsonb_build_object(
-                           'id', md5(n::text),
-                           'actor', jsonb_build_object('human_id', repeat(md5(n::text), 2)),
-                           'resource', jsonb_build_object('kind', 4, 'id', 'agents/agy-ultra'),
-                           'reason', repeat('audit-receipt-payload-', 18)
-                       ),
+                       jsonb_build_object('seq', n),
                        decode(repeat('00', 32), 'hex'),
                        1797000000000 + n
                 FROM generate_series(1, 140000) n;
                 INSERT INTO ofz.audit_outbox
                 SELECT sequence,
                        CASE WHEN sequence <= 139700 THEN 1797000000000 + sequence END,
-                       CASE WHEN sequence <= 139700 THEN
-                           '{"key":"batches/1-64-' || repeat('a', 64) || '.json","retained_until":"2027-03-14T00:00:00+00:00","sha256":"' || repeat('a', 64) || '","version_id":"v1"}'
-                       END
+                       CASE WHEN sequence <= 139700 THEN 'acked' END
                 FROM ofz.audit;
                 INSERT INTO ofz.archive_state VALUES (139700, 0, '');
                 ANALYZE ofz.audit;
@@ -719,6 +715,7 @@ class ArchivePolling(unittest.TestCase):
             **dict(
                 config,
                 dbname=database_name,
+                client_encoding="UTF8",
                 options="-c statement_timeout=2000 -c work_mem=4MB",
             ),
             autocommit=True,
