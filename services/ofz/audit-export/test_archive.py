@@ -389,7 +389,8 @@ class ArchivePolling(unittest.TestCase):
             CREATE TABLE ofz.archive_state (
                 acknowledged_sequence bigint NOT NULL,
                 acknowledged_at_ms bigint NOT NULL,
-                batch_hash text NOT NULL DEFAULT ''
+                batch_hash text NOT NULL DEFAULT '',
+                gap_scan_sequence bigint NOT NULL DEFAULT 0
             );
             CREATE INDEX audit_outbox_unacknowledged ON ofz.audit_outbox(audit_sequence)
                 WHERE acknowledged_at_ms IS NULL;
@@ -399,7 +400,7 @@ class ArchivePolling(unittest.TestCase):
                 FROM generate_series(1,10300) n;
             INSERT INTO ofz.audit_outbox
                 SELECT sequence,CASE WHEN sequence<=10000 THEN 1 END FROM ofz.audit;
-            INSERT INTO ofz.archive_state VALUES (10300,0,'');
+            INSERT INTO ofz.archive_state VALUES (10300,0,'',0);
         """)
         cls.database.execute("VACUUM ANALYZE ofz.audit")
         cls.database.execute("VACUUM ANALYZE ofz.audit_outbox")
@@ -586,18 +587,46 @@ class ArchivePolling(unittest.TestCase):
 
     def test_rolling_sweep_detects_deep_historical_missing_outbox_and_fences(self):
         exporter = self.idle_exporter()
-        # Delete a row outside both the first sweep (0..2048) and recent window (8252..10300).
+        # Delete a row outside both the first sweep (0..1024) and recent window (9276..10300).
         self.database.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence=5000")
-        self.assertEqual(exporter.tick(), 0)
-        self.assertEqual(exporter.gap_scan_after, 2048)
-        self.assertEqual(exporter.tick(), 0)
-        self.assertEqual(exporter.gap_scan_after, 4096)
+        for expected_cursor in (1024, 2048, 3072, 4096):
+            self.assertEqual(exporter.tick(), 0)
+            self.assertEqual(exporter.gap_scan_after, expected_cursor)
         with self.assertRaisesRegex(
             archive.ArchiveError, "lacks its durable outbox entry"
         ):
             exporter.tick()
         self.assertEqual(exporter.gap_scan_after, 4096)
         self.assertEqual(self.checkpoint_version()["acknowledged_at_ms"], 0)
+
+    def test_rolling_sweep_persists_cursor_across_exporter_restarts_to_catch_historical_corruption(
+        self,
+    ):
+        # Even if the exporter restarts on every tick while acknowledged_at_ms is fresh,
+        # gap_scan_sequence persists in ofz.archive_state so deep corruption cannot hide.
+        exporter_class = type(self.idle_exporter())
+        self.database.execute(
+            "UPDATE ofz.archive_state SET acknowledged_at_ms=ofz.now_ms(), gap_scan_sequence=0"
+        )
+        self.database.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence=5000")
+        for expected_cursor in (1024, 2048, 3072, 4096):
+            restarted = exporter_class(self.database, None)
+            self.assertEqual(restarted.tick(), 0)
+            persisted = self.database.execute(
+                "SELECT gap_scan_sequence FROM ofz.archive_state"
+            ).fetchone()["gap_scan_sequence"]
+            self.assertEqual(persisted, expected_cursor)
+        for _ in range(2):
+            restarted = exporter_class(self.database, None)
+            with self.assertRaisesRegex(
+                archive.ArchiveError, "lacks its durable outbox entry"
+            ):
+                restarted.tick()
+            state = self.database.execute(
+                "SELECT acknowledged_at_ms, gap_scan_sequence FROM ofz.archive_state"
+            ).fetchone()
+            self.assertEqual(state["acknowledged_at_ms"], 0)
+            self.assertEqual(state["gap_scan_sequence"], 4096)
 
     def test_rolling_sweep_preserves_gaps_under_limit_truncation_and_sequence_skips(
         self,
@@ -641,7 +670,9 @@ class ArchivePolling(unittest.TestCase):
         self.database.execute(
             "UPDATE ofz.archive_state SET acknowledged_sequence=200000"
         )
-        state = self.database.execute(archive.ARCHIVE_STATE_QUERY, (10300,)).fetchone()
+        state = self.database.execute(
+            archive.ARCHIVE_STATE_QUERY, {"gap_scan_after": 10300}
+        ).fetchone()
         self.assertEqual(state["next_gap_scan_sequence"], 200000)
 
     def test_representative_140k_dirty_table_meets_production_timeout_and_recovers_backlog(
@@ -689,7 +720,8 @@ class ArchivePolling(unittest.TestCase):
                 CREATE TABLE ofz.archive_state (
                     acknowledged_sequence bigint NOT NULL,
                     acknowledged_at_ms bigint NOT NULL,
-                    batch_hash text NOT NULL DEFAULT ''
+                    batch_hash text NOT NULL DEFAULT '',
+                    gap_scan_sequence bigint NOT NULL DEFAULT 0
                 );
                 INSERT INTO ofz.audit
                 SELECT n,
@@ -702,7 +734,7 @@ class ArchivePolling(unittest.TestCase):
                        CASE WHEN sequence <= 139700 THEN 1797000000000 + sequence END,
                        CASE WHEN sequence <= 139700 THEN 'acked' END
                 FROM ofz.audit;
-                INSERT INTO ofz.archive_state VALUES (139700, 0, '');
+                INSERT INTO ofz.archive_state VALUES (139700, 0, '', 0);
                 ANALYZE ofz.audit;
                 ANALYZE ofz.audit_outbox;
             """)
@@ -745,6 +777,7 @@ class ArchivePolling(unittest.TestCase):
                     "through_sequence": 139700,
                     "batch_hash": "b" * 64,
                     "gap_after": 139700 - archive.GAP_SCAN_SPAN,
+                    "gap_scan_sequence": archive.GAP_SCAN_SPAN,
                 },
             ).fetchone()["QUERY PLAN"][0]
         finally:
@@ -819,14 +852,15 @@ class ArchivePolling(unittest.TestCase):
         )
         self.assertEqual(exporter.tick(), 0)
 
-        # Deep historical gap detection (middle of 140k table) must be caught by the rolling sweep
-        # under the 2s statement_timeout without full-table scans.
+        # Deep historical gap detection (middle of 140k table) must be caught by a restarted
+        # exporter resuming from the persisted gap_scan_sequence under the 2s statement_timeout.
         bounded_db.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence = 70000")
-        exporter.gap_scan_after = 69000
+        bounded_db.execute("UPDATE ofz.archive_state SET gap_scan_sequence = 69500")
+        restarted_exporter = BoundedScaleExporter(bounded_db, None)
         with self.assertRaisesRegex(
             archive.ArchiveError, "lacks its durable outbox entry"
         ):
-            exporter.tick()
+            restarted_exporter.tick()
         self.assertEqual(
             bounded_db.execute(
                 "SELECT acknowledged_at_ms FROM ofz.archive_state"

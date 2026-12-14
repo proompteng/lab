@@ -26,17 +26,19 @@ BUCKET = "ofz-audit"
 ENDPOINT = "rook-ceph-rgw-objectstore.rook-ceph.svc.cluster.local:80"
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 BATCH_LIMIT = 64
-GAP_SCAN_SPAN = 2048
+GAP_SCAN_SPAN = 1024
 RETENTION_DAYS = 90
 IDLE_HEARTBEAT_MS = 10_000
 EXPORT_LOCK = 726635522919
 ARCHIVE_STATE_QUERY = """
     SELECT
         acknowledged_sequence,
+        gap_scan_sequence,
         ofz.now_ms() AS now_ms,
         coalesce(
             (SELECT sequence FROM ofz.audit
-             WHERE sequence>%s AND sequence<=acknowledged_sequence
+             WHERE sequence>coalesce(%(gap_scan_after)s::bigint, gap_scan_sequence)
+               AND sequence<=acknowledged_sequence
              ORDER BY sequence LIMIT 1),
             (SELECT sequence FROM ofz.audit
              WHERE sequence<=acknowledged_sequence
@@ -77,7 +79,8 @@ ADVANCE_ARCHIVE_STATE_QUERY = """
     UPDATE ofz.archive_state
     SET acknowledged_sequence=greatest(acknowledged_sequence,%(through_sequence)s),
         acknowledged_at_ms=ofz.now_ms(),
-        batch_hash=%(batch_hash)s
+        batch_hash=%(batch_hash)s,
+        gap_scan_sequence=%(gap_scan_sequence)s
     WHERE NOT EXISTS (
         SELECT 1 FROM ofz.audit_outbox o
         WHERE o.audit_sequence<=%(through_sequence)s
@@ -210,19 +213,19 @@ class Exporter:
     def __init__(self, database: psycopg.Connection, storage: CephArchive):
         self.database = database
         self.storage = storage
-        self.gap_scan_after = 0
+        self.gap_scan_after: int | None = None
+        self._cursor_persisted = False
 
-    def _advance_gap_cursor(
-        self,
+    @staticmethod
+    def _next_gap_cursor(
         acknowledged_sequence: int,
         sweep_after: int,
         sweep_through: int,
         fetched_count: int,
         fetched_last_sequence: int | None,
-    ) -> None:
+    ) -> int:
         if acknowledged_sequence <= 0 or sweep_through <= sweep_after:
-            self.gap_scan_after = 0
-            return
+            return 0
         verified_through = sweep_through
         if (
             fetched_count >= BATCH_LIMIT
@@ -230,9 +233,7 @@ class Exporter:
             and fetched_last_sequence < sweep_through
         ):
             verified_through = max(sweep_after, fetched_last_sequence)
-        self.gap_scan_after = (
-            0 if verified_through >= acknowledged_sequence else verified_through
-        )
+        return 0 if verified_through >= acknowledged_sequence else verified_through
 
     def acquire(self) -> bool:
         row = self.database.execute(
@@ -358,7 +359,7 @@ class Exporter:
     def _tick(self) -> int:
         self.verify_destination()
         state = self.database.execute(
-            ARCHIVE_STATE_QUERY, (self.gap_scan_after,)
+            ARCHIVE_STATE_QUERY, {"gap_scan_after": self.gap_scan_after}
         ).fetchone()
         acknowledged_sequence = state["acknowledged_sequence"]
         sweep_after, sweep_through, recent_after, recent_through = gap_windows(
@@ -385,20 +386,39 @@ class Exporter:
                         "checkpoint lacks an independent archive receipt"
                     )
                 self.verify_object(Receipt.decode(previous["archive_receipt"]))
-            self.database.execute(
-                "UPDATE ofz.archive_state SET acknowledged_at_ms=ofz.now_ms() "
-                "WHERE acknowledged_sequence=%s AND "
-                "(acknowledged_at_ms<=ofz.now_ms()-%s OR acknowledged_at_ms>ofz.now_ms())",
-                (acknowledged_sequence, IDLE_HEARTBEAT_MS),
-            )
-            self._advance_gap_cursor(
+            next_gap_cursor = self._next_gap_cursor(
                 acknowledged_sequence, sweep_after, sweep_through, 0, None
             )
+            persist_cursor = (
+                not self._cursor_persisted
+                and next_gap_cursor != state["gap_scan_sequence"]
+            )
+            self.database.execute(
+                "UPDATE ofz.archive_state "
+                "SET acknowledged_at_ms=ofz.now_ms(),gap_scan_sequence=%s "
+                "WHERE acknowledged_sequence=%s AND "
+                "(%s OR acknowledged_at_ms<=ofz.now_ms()-%s OR acknowledged_at_ms>ofz.now_ms())",
+                (
+                    next_gap_cursor,
+                    acknowledged_sequence,
+                    persist_cursor,
+                    IDLE_HEARTBEAT_MS,
+                ),
+            )
+            self.gap_scan_after = next_gap_cursor
+            self._cursor_persisted = True
             return 0
         if any(not row.pop("has_outbox") for row in rows):
             raise ArchiveError("audit receipt lacks its durable outbox entry")
         fetched_count = len(rows)
         fetched_last_sequence = rows[-1]["sequence"]
+        next_gap_cursor = self._next_gap_cursor(
+            acknowledged_sequence,
+            sweep_after,
+            sweep_through,
+            fetched_count,
+            fetched_last_sequence,
+        )
         while len(encode_batch(rows)) > MAX_BATCH_BYTES:
             if len(rows) == 1:
                 raise ArchiveError("audit receipt exceeds its byte budget")
@@ -417,23 +437,20 @@ class Exporter:
                 "archive_receipt=coalesce(archive_receipt,%s) WHERE audit_sequence=ANY(%s)",
                 (receipt.encode(), sequences),
             ).rowcount
-            self.database.execute(
+            advanced = self.database.execute(
                 ADVANCE_ARCHIVE_STATE_QUERY,
                 {
                     "through_sequence": sequences[-1],
                     "batch_hash": receipt.sha256,
                     "gap_after": guard_after,
+                    "gap_scan_sequence": next_gap_cursor,
                 },
-            )
+            ).rowcount
             if acknowledged != len(sequences):
                 raise ArchiveError("audit acknowledgement changed")
-        self._advance_gap_cursor(
-            acknowledged_sequence,
-            sweep_after,
-            sweep_through,
-            fetched_count,
-            fetched_last_sequence,
-        )
+        self.gap_scan_after = next_gap_cursor
+        if advanced:
+            self._cursor_persisted = True
         return len(sequences)
 
 
