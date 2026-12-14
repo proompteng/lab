@@ -60,7 +60,7 @@ import { tengriPowerSettingsSchema, type TengriPowerSettings } from './schemas'
 import { codexHistoryResponse } from './codex-history-stream'
 import { codexRunSchema, type TengriCodexRun } from './codex-run'
 import { parseCodexThreadPage } from './codex-threads'
-import { readCodexHistory, type CodexHistoryPage } from './codex-history'
+import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
 import { generatedImageContent } from './generated-image-content'
 import { TENGRI_UNARY_TIMEOUT_MS } from './limits'
 
@@ -433,25 +433,36 @@ export async function readCodexGeneratedImage(
 ) {
   const image = parseCodexGeneratedImagePath(path)
   if (!image) throw new TengriUnavailableError('Invalid generated image path', 400)
-  const response = await resumeCodexThread(identity, agentId, image.threadId, signal)
-  const history = await readCodexHistory(
-    response,
-    image.threadId,
-    signal,
-    (record) =>
-      new TengriUnavailableError(
-        'Generated image history is unavailable',
-        record.status === 401 || record.status === 403 ? record.status : 502,
-      ),
-  )
-  let result: ReturnType<typeof generatedImageContent>
-  try {
-    result = generatedImageContent(history.rawJson, image.path)
-  } catch {
-    throw new TengriUnavailableError('Invalid generated image', 415)
-  }
-  if (!result) throw new TengriUnavailableError('Generated image could not be found', 404)
-  return result
+  const seen = new Set<string>()
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+  let cursor: string | undefined
+  do {
+    deadline.throwIfAborted()
+    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor)
+    const history = await readCodexHistory(
+      response,
+      image.threadId,
+      deadline,
+      (record) =>
+        new TengriUnavailableError(
+          'Generated image history is unavailable',
+          record.status === 401 || record.status === 403 ? record.status : 502,
+        ),
+    )
+    try {
+      const result = generatedImageContent(history.rawJson, image.path)
+      if (result) return result
+    } catch {
+      throw new TengriUnavailableError('Invalid generated image', 415)
+    }
+    cursor = history.olderCursor
+    if (cursor) {
+      if (seen.has(cursor) || seen.size + 1 >= MAX_HISTORY_PAGES)
+        throw new TengriUnavailableError('Generated image history is unavailable', 502)
+      seen.add(cursor)
+    }
+  } while (cursor)
+  throw new TengriUnavailableError('Generated image could not be found', 404)
 }
 
 async function readFileBytes(identity: PlatformIdentity, agentId: string, filePath: string) {
@@ -748,10 +759,11 @@ export async function resumeCodexThread(
   agentId: string,
   threadId: string,
   signal: AbortSignal = new AbortController().signal,
+  cursor?: string,
 ) {
   const source = await stream(
     'resumeCodexThread',
-    { agentId, threadId },
+    { agentId, threadId, cursor },
     identity,
     NO_PRESERVED_SCALAR_DEFAULTS,
     TENGRI_UNARY_TIMEOUT_MS,
@@ -1414,6 +1426,13 @@ function mapGrpcError(error: grpc.ServiceError, methodName: string) {
       }
       return new TengriUnavailableError('Tengri request cannot be completed in the current state', 412)
     case grpc.status.RESOURCE_EXHAUSTED:
+      if (methodName === 'resumeCodexThread' && error.details === 'Conversation history exceeded its byte limit') {
+        return new TengriUnavailableError(
+          'This conversation page is too large to load.',
+          502,
+          'conversation_history_invalid',
+        )
+      }
       if (methodName === 'createAgent') {
         return new TengriUnavailableError(
           'All six workspace slots are occupied. Existing workspaces are retained until their owners delete them. Try again when a slot becomes available.',
