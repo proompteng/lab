@@ -190,6 +190,42 @@ class ArchiveBoundaries(unittest.TestCase):
         self.assertEqual(tick.call_count, 1)
         sleep.assert_not_called()
 
+    def test_worker_drains_backlog_without_idle_sleep(self):
+        tick = Mock(side_effect=[64, 12, 0, KeyboardInterrupt])
+        exporter = SimpleNamespace(
+            database=nullcontext(), acquire=lambda: True, tick=tick
+        )
+        with (
+            patch.object(archive, "from_environment", return_value=exporter),
+            patch.object(sys, "argv", ["ofz-audit-export"]),
+            patch.object(archive.time, "sleep") as sleep,
+            patch.object(sys, "stdout", io.StringIO()) as output,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            archive.main()
+        self.assertEqual(tick.call_count, 4)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertIn('"receipts": 64', output.getvalue())
+        self.assertIn('"receipts": 12', output.getvalue())
+
+    def test_gap_windows_bounds_each_slice_without_overlap(self):
+        self.assertEqual(archive.gap_windows(0, None, span=2048), (0, 0, 0, 0))
+        self.assertEqual(archive.gap_windows(500, 1, span=2048), (0, 500, 500, 500))
+        self.assertEqual(
+            archive.gap_windows(134000, 1, span=2048),
+            (0, 2048, 131952, 134000),
+        )
+        # Sweep overlapping the start of the recent window must not duplicate work.
+        self.assertEqual(
+            archive.gap_windows(134000, 131001, span=2048),
+            (131000, 133048, 133048, 134000),
+        )
+        # Sweep starting inside the recent window must still cover the full recent window.
+        self.assertEqual(
+            archive.gap_windows(134000, 133049, span=2048),
+            (133048, 134000, 131952, 133048),
+        )
+
     def test_ceph_retention_uses_rfc3339_nanosecond_precision(self):
         storage = archive.CephArchive(
             "localhost:9000",
@@ -352,7 +388,8 @@ class ArchivePolling(unittest.TestCase):
                 'SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint';
             CREATE TABLE ofz.archive_state (
                 acknowledged_sequence bigint NOT NULL,
-                acknowledged_at_ms bigint NOT NULL
+                acknowledged_at_ms bigint NOT NULL,
+                batch_hash text NOT NULL DEFAULT ''
             );
             CREATE INDEX audit_outbox_unacknowledged ON ofz.audit_outbox(audit_sequence)
                 WHERE acknowledged_at_ms IS NULL;
@@ -362,7 +399,7 @@ class ArchivePolling(unittest.TestCase):
                 FROM generate_series(1,10300) n;
             INSERT INTO ofz.audit_outbox
                 SELECT sequence,CASE WHEN sequence<=10000 THEN 1 END FROM ofz.audit;
-            INSERT INTO ofz.archive_state VALUES (10300,0);
+            INSERT INTO ofz.archive_state VALUES (10300,0,'');
         """)
         cls.database.execute("VACUUM ANALYZE ofz.audit")
         cls.database.execute("VACUUM ANALYZE ofz.audit_outbox")
@@ -494,6 +531,32 @@ class ArchivePolling(unittest.TestCase):
         self.assertEqual(self.checkpoint_version(), checkpoint)
         self.assertEqual(exporter.verifications, 5)
 
+    @staticmethod
+    def _payload_rows(node):
+        own = 0
+        if (
+            node.get("Relation Name") == "audit"
+            and node["Node Type"] != "Index Only Scan"
+        ):
+            own = (
+                node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
+            ) * node["Actual Loops"]
+        return own + sum(
+            ArchivePolling._payload_rows(child) for child in node.get("Plans", [])
+        )
+
+    @staticmethod
+    def _seq_scan_relations(node):
+        found = []
+        if node["Node Type"] == "Seq Scan" and node.get("Relation Name") in {
+            "audit",
+            "audit_outbox",
+        }:
+            found.append(node["Relation Name"])
+        for child in node.get("Plans", []):
+            found.extend(ArchivePolling._seq_scan_relations(child))
+        return found
+
     def test_bounded_order_preserves_late_commits_and_missing_outboxes(self):
         self.database.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence=5")
         self.database.execute(
@@ -502,7 +565,10 @@ class ArchivePolling(unittest.TestCase):
         self.database.execute(
             "UPDATE ofz.audit_outbox SET acknowledged_at_ms=1 WHERE audit_sequence=10005"
         )
-        rows = self.database.execute(archive.PENDING_AUDIT_QUERY, (10000,)).fetchall()
+        rows = self.database.execute(
+            archive.PENDING_AUDIT_QUERY,
+            archive.pending_audit_params(10000, *archive.gap_windows(10000, 1)),
+        ).fetchall()
         self.assertEqual(
             [row["sequence"] for row in rows], [5, 10, *range(10001, 10063)]
         )
@@ -511,22 +577,265 @@ class ArchivePolling(unittest.TestCase):
 
     def test_poll_reads_payloads_only_for_the_selected_batch(self):
         plan = self.database.execute(
-            "EXPLAIN (ANALYZE, FORMAT JSON) " + archive.PENDING_AUDIT_QUERY, (10000,)
+            "EXPLAIN (ANALYZE, FORMAT JSON) " + archive.PENDING_AUDIT_QUERY,
+            archive.pending_audit_params(10000, *archive.gap_windows(10000, 1)),
         ).fetchone()["QUERY PLAN"][0]["Plan"]
-
-        def payload_rows(node):
-            own = 0
-            if (
-                node.get("Relation Name") == "audit"
-                and node["Node Type"] != "Index Only Scan"
-            ):
-                own = (
-                    node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
-                ) * node["Actual Loops"]
-            return own + sum(payload_rows(child) for child in node.get("Plans", []))
-
         self.assertEqual(plan["Actual Rows"], 64)
-        self.assertLessEqual(payload_rows(plan), 64)
+        self.assertLessEqual(self._payload_rows(plan), 64)
+        self.assertEqual(self._seq_scan_relations(plan), [])
+
+    def test_rolling_sweep_detects_deep_historical_missing_outbox_and_fences(self):
+        exporter = self.idle_exporter()
+        # Delete a row outside both the first sweep (0..2048) and recent window (8252..10300).
+        self.database.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence=5000")
+        self.assertEqual(exporter.tick(), 0)
+        self.assertEqual(exporter.gap_scan_after, 2048)
+        self.assertEqual(exporter.tick(), 0)
+        self.assertEqual(exporter.gap_scan_after, 4096)
+        with self.assertRaisesRegex(
+            archive.ArchiveError, "lacks its durable outbox entry"
+        ):
+            exporter.tick()
+        self.assertEqual(exporter.gap_scan_after, 4096)
+        self.assertEqual(self.checkpoint_version()["acknowledged_at_ms"], 0)
+
+    def test_rolling_sweep_preserves_gaps_under_limit_truncation_and_sequence_skips(
+        self,
+    ):
+        # 1. LIMIT 64 filled by unacknowledged rows earlier than a gap in the same sweep window
+        # must clamp cursor advancement so the gap is still caught on the next tick.
+        exporter = self.idle_exporter()
+        self.database.execute(
+            "UPDATE ofz.audit_outbox SET acknowledged_at_ms=NULL WHERE audit_sequence BETWEEN 100 AND 199"
+        )
+        self.database.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence=500")
+        stored_batches = []
+
+        def fake_store(rows, now_ms):
+            stored_batches.append([row["sequence"] for row in rows])
+            digest = hashlib.sha256(archive.encode_batch(rows)).hexdigest()
+            return archive.Receipt(
+                f"batches/{rows[0]['sequence']}-{rows[-1]['sequence']}-{digest}.json",
+                f"v-{len(stored_batches)}",
+                digest,
+                (
+                    datetime.fromtimestamp((now_ms + 999) // 1000, UTC)
+                    + timedelta(days=90)
+                ).isoformat(),
+            )
+
+        exporter.store = fake_store
+        self.assertEqual(exporter.tick(), 64)
+        self.assertEqual(stored_batches[0], list(range(100, 164)))
+        self.assertEqual(exporter.gap_scan_after, 163)
+        with self.assertRaisesRegex(
+            archive.ArchiveError, "lacks its durable outbox entry"
+        ):
+            exporter.tick()
+        self.assertEqual(self.checkpoint_version()["acknowledged_at_ms"], 0)
+
+        # 2. Sequence skip from rolled-back transactions: cursor jumps directly to next row.
+        self.database.execute(
+            "INSERT INTO ofz.audit VALUES (200000, jsonb_build_object('fixture', 'jump'), decode(repeat('00', 32), 'hex'), 200000)"
+        )
+        self.database.execute(
+            "UPDATE ofz.archive_state SET acknowledged_sequence=200000"
+        )
+        state = self.database.execute(archive.ARCHIVE_STATE_QUERY, (10300,)).fetchone()
+        self.assertEqual(state["next_gap_scan_sequence"], 200000)
+
+    def test_representative_140k_dirty_table_meets_production_timeout_and_recovers_backlog(
+        self,
+    ):
+        config = conninfo_to_dict(os.environ["OFZ_TEST_DSN"])
+        config.update(sslmode="verify-full", sslrootcert=os.environ["OFZ_TEST_CA_FILE"])
+        database_name = f"ofz_scale_{uuid.uuid4().hex}"
+        self.administrator.execute(
+            sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database_name))
+        )
+        self.addCleanup(
+            lambda: self.administrator.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(database_name)
+                )
+            )
+        )
+        setup_db = psycopg.connect(
+            **dict(config, dbname=database_name),
+            autocommit=True,
+            row_factory=dict_row,
+        )
+        try:
+            setup_db.execute("""
+                CREATE SCHEMA ofz;
+                CREATE FUNCTION ofz.now_ms() RETURNS bigint LANGUAGE sql VOLATILE
+                AS $$ SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint $$;
+                CREATE TABLE ofz.audit (
+                    sequence bigint PRIMARY KEY,
+                    receipt jsonb NOT NULL,
+                    target_hash bytea NOT NULL,
+                    created_at_ms bigint NOT NULL
+                );
+                CREATE TABLE ofz.audit_outbox (
+                    audit_sequence bigint PRIMARY KEY REFERENCES ofz.audit(sequence),
+                    acknowledged_at_ms bigint,
+                    archive_receipt text
+                );
+                CREATE INDEX audit_outbox_unacknowledged
+                    ON ofz.audit_outbox(audit_sequence) WHERE acknowledged_at_ms IS NULL;
+                CREATE TABLE ofz.archive_state (
+                    acknowledged_sequence bigint NOT NULL,
+                    acknowledged_at_ms bigint NOT NULL,
+                    batch_hash text NOT NULL DEFAULT ''
+                );
+                INSERT INTO ofz.audit
+                SELECT n,
+                       jsonb_build_object(
+                           'id', md5(n::text),
+                           'actor', jsonb_build_object('human_id', repeat(md5(n::text), 2)),
+                           'resource', jsonb_build_object('kind', 4, 'id', 'agents/agy-ultra'),
+                           'reason', repeat('audit-receipt-payload-', 18)
+                       ),
+                       decode(repeat('00', 32), 'hex'),
+                       1797000000000 + n
+                FROM generate_series(1, 140000) n;
+                INSERT INTO ofz.audit_outbox
+                SELECT sequence,
+                       CASE WHEN sequence <= 139700 THEN 1797000000000 + sequence END,
+                       CASE WHEN sequence <= 139700 THEN
+                           '{"key":"batches/1-64-' || repeat('a', 64) || '.json","retained_until":"2027-03-14T00:00:00+00:00","sha256":"' || repeat('a', 64) || '","version_id":"v1"}'
+                       END
+                FROM ofz.audit;
+                INSERT INTO ofz.archive_state VALUES (139700, 0, '');
+                ANALYZE ofz.audit;
+                ANALYZE ofz.audit_outbox;
+            """)
+        finally:
+            setup_db.close()
+
+        # Connect with production statement_timeout (2s) and default 4MB work_mem on a dirty VM
+        # (no VACUUM) to reproduce the live 134k+ row conditions.
+        bounded_db = psycopg.connect(
+            **dict(
+                config,
+                dbname=database_name,
+                options="-c statement_timeout=2000 -c work_mem=4MB",
+            ),
+            autocommit=True,
+            row_factory=dict_row,
+        )
+        self.addCleanup(bounded_db.close)
+
+        params = archive.pending_audit_params(
+            139700, *archive.gap_windows(139700, 1)
+        )
+        poll_explain = bounded_db.execute(
+            "EXPLAIN (ANALYZE, FORMAT JSON) " + archive.PENDING_AUDIT_QUERY,
+            params,
+        ).fetchone()["QUERY PLAN"][0]
+        self.assertEqual(poll_explain["Plan"]["Actual Rows"], 64)
+        self.assertLessEqual(self._payload_rows(poll_explain["Plan"]), 64)
+        self.assertEqual(self._seq_scan_relations(poll_explain["Plan"]), [])
+        self.assertLess(poll_explain["Execution Time"], 1000.0)
+
+        bounded_db.execute("BEGIN")
+        try:
+            # through_sequence=139700 has zero unacknowledged outbox rows <= 139700,
+            # forcing both InitPlan guards (unacked index check and bounded gap check) to execute.
+            advance_explain = bounded_db.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON) " + archive.ADVANCE_ARCHIVE_STATE_QUERY,
+                {
+                    "through_sequence": 139700,
+                    "batch_hash": "b" * 64,
+                    "gap_after": 139700 - archive.GAP_SCAN_SPAN,
+                },
+            ).fetchone()["QUERY PLAN"][0]
+        finally:
+            bounded_db.execute("ROLLBACK")
+        self.assertEqual(self._seq_scan_relations(advance_explain["Plan"]), [])
+        self.assertLess(advance_explain["Execution Time"], 1000.0)
+
+        stored: dict[str, archive.Receipt] = {}
+
+        class BoundedScaleExporter(archive.Exporter):
+            def verify_destination(self):
+                pass
+
+            def verify_object(self, receipt):
+                if stored.get(receipt.key) != receipt:
+                    raise archive.ArchiveError("unexpected archive receipt")
+
+            def store(self, rows, now_ms):
+                data = archive.encode_batch(rows)
+                digest = hashlib.sha256(data).hexdigest()
+                key = f"batches/{rows[0]['sequence']}-{rows[-1]['sequence']}-{digest}.json"
+                minimum = datetime.fromtimestamp(
+                    (now_ms + 999) // 1000, UTC
+                ) + timedelta(days=archive.RETENTION_DAYS)
+                required = datetime.fromtimestamp(
+                    (max(row["created_at_ms"] for row in rows) + 999) // 1000, UTC
+                ) + timedelta(days=archive.RETENTION_DAYS)
+                receipt = archive.Receipt(
+                    key, f"v-{rows[-1]['sequence']}", digest, max(minimum, required).isoformat()
+                )
+                stored[key] = receipt
+                return receipt
+
+        exporter = BoundedScaleExporter(bounded_db, None)
+        drained = []
+        while True:
+            count = exporter.tick()
+            if count == 0:
+                break
+            drained.append(count)
+        self.assertEqual(drained, [64, 64, 64, 64, 44])
+        state = bounded_db.execute(
+            "SELECT acknowledged_sequence, acknowledged_at_ms FROM ofz.archive_state"
+        ).fetchone()
+        self.assertEqual(state["acknowledged_sequence"], 140000)
+        self.assertGreater(state["acknowledged_at_ms"], 0)
+        self.assertEqual(
+            bounded_db.execute(
+                "SELECT count(*) AS pending FROM ofz.audit_outbox WHERE acknowledged_at_ms IS NULL"
+            ).fetchone()["pending"],
+            0,
+        )
+
+        # Recent gap detection (within trailing window) must fail closed on the very next tick.
+        bounded_db.execute(
+            "DELETE FROM ofz.audit_outbox WHERE audit_sequence = 139500"
+        )
+        with self.assertRaisesRegex(
+            archive.ArchiveError, "lacks its durable outbox entry"
+        ):
+            exporter.tick()
+        self.assertEqual(
+            bounded_db.execute(
+                "SELECT acknowledged_at_ms FROM ofz.archive_state"
+            ).fetchone()["acknowledged_at_ms"],
+            0,
+        )
+        bounded_db.execute(
+            "INSERT INTO ofz.audit_outbox(audit_sequence, acknowledged_at_ms, archive_receipt) "
+            "VALUES (139500, 1797000139500, %s)",
+            (next(iter(stored.values())).encode(),),
+        )
+        self.assertEqual(exporter.tick(), 0)
+
+        # Deep historical gap detection (middle of 140k table) must be caught by the rolling sweep
+        # under the 2s statement_timeout without full-table scans.
+        bounded_db.execute("DELETE FROM ofz.audit_outbox WHERE audit_sequence = 70000")
+        exporter.gap_scan_after = 69000
+        with self.assertRaisesRegex(
+            archive.ArchiveError, "lacks its durable outbox entry"
+        ):
+            exporter.tick()
+        self.assertEqual(
+            bounded_db.execute(
+                "SELECT acknowledged_at_ms FROM ofz.archive_state"
+            ).fetchone()["acknowledged_at_ms"],
+            0,
+        )
 
 
 class RealArchive(unittest.TestCase):
