@@ -13,6 +13,7 @@ This runbook covers the in-cluster Keycloak deployment used for OIDC, plus the i
 - Uses plain manifests (no Helm) under `argocd/applications/keycloak/`.
 
 For Headlamp-specific wiring (OIDC secret, RBAC, control-plane OIDC args), see `docs/headlamp-setup.md`.
+For passwordless PostgreSQL 18 OAuth (`platform` realm `pgadmin` + `postgres-cli` RFC 8628 Device Flow clients, `proompteng` device/consent login theme, and local `psql` setup), see `docs/postgres-oauth.md`.
 
 ## OIDC client for ChatGPT agents-shell
 

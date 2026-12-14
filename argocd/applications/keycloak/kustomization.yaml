@@ -46,7 +46,11 @@ configMapGenerator:
       - webauthn-register.ftl=proompteng/theme/login/webauthn-register.ftl
       - webauthn-authenticate.ftl=proompteng/theme/login/webauthn-authenticate.ftl
       - delete-credential.ftl=proompteng/theme/login/delete-credential.ftl
+      - login-oauth2-device-verify-user-code.ftl=proompteng/theme/login/login-oauth2-device-verify-user-code.ftl
+      - login-oauth-grant.ftl=proompteng/theme/login/login-oauth-grant.ftl
+      - info.ftl=proompteng/theme/login/info.ftl
       - proompteng.css=proompteng/theme/login/resources/css/proompteng.css
+      - deviceCode.js=proompteng/theme/login/resources/js/deviceCode.js
       - webauthnAuthenticate.js=proompteng/theme/login/resources/js/webauthnAuthenticate.js
       - webauthnRegister.js=proompteng/theme/login/resources/js/webauthnRegister.js
       - messages_en.properties=proompteng/theme/login/messages/messages_en.properties
