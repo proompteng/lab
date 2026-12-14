@@ -19,6 +19,7 @@ import {
   durableJobPolicy,
   durableJobReference,
   isRetryableRestateDispatchError,
+  isStandaloneRestateRun,
   OPERATION_ID,
   prepareDurableJob,
   resolveDurableMaxRecoveryAttempts,
@@ -60,6 +61,29 @@ describe('durable execution launch helpers', () => {
       { runtimeType: 'job', runtimeConfig: { execution: 'RESTATE' } },
       { runtimeType: 'job', runtimeConfig: { execution: '' } },
       { runtimeType: 'job', runtimeConfig: { execution: true } },
+      { runtimeType: 'job', runtimeConfig: { managed: true } },
+      { runtimeType: 'job', runtimeConfig: { execution: 'restate', managed: true } },
+      { runtimeType: 'job', runtimeConfig: { execution: 'restate', managed: 'true' }, allowManaged: true },
+      {
+        runtimeType: 'workflow',
+        runtimeConfig: { execution: 'restate', managed: true },
+        hasWorkflow: true,
+        allowWorkflow: true,
+        allowManaged: true,
+      },
+      {
+        runtimeType: 'job',
+        runtimeConfig: { execution: 'restate', managed: true },
+        isSwarm: true,
+        allowSwarm: true,
+        allowManaged: true,
+      },
+      {
+        runtimeType: 'job',
+        runtimeConfig: { execution: 'restate', managed: true },
+        nameSuffix: 'step-1',
+        allowManaged: true,
+      },
       { runtimeType: 'workflow', runtimeConfig: { execution: 'restate' } },
       { runtimeType: 'temporal', runtimeConfig: { execution: 'restate' } },
       { runtimeType: 'job', runtimeConfig: { execution: 'restate' }, hasWorkflow: true },
@@ -73,6 +97,25 @@ describe('durable execution launch helpers', () => {
     ]) {
       expect(() => validateExecutionConfig(invalid)).toThrow()
     }
+    expect(
+      validateExecutionConfig({
+        runtimeType: 'job',
+        runtimeConfig: { execution: 'restate', managed: true },
+        allowManaged: true,
+      }),
+    ).toBe(true)
+    expect(
+      isStandaloneRestateRun({
+        ...run,
+        spec: { runtime: { type: 'job', config: { execution: 'restate', managed: true } } },
+      }),
+    ).toBe(false)
+    expect(
+      isStandaloneRestateRun({
+        ...run,
+        spec: { runtime: { type: 'job', config: { execution: 'restate' } } },
+      }),
+    ).toBe(true)
     expect(durableJobPolicy.backoffLimit).toBe(0)
     expect(durableJobPolicy.suspend).toBe(true)
     expect(durableAttemptJobSuffix(1)).toBe('job')

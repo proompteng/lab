@@ -11,10 +11,12 @@ import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
 import { createCheckpointRecoveryBridge } from './checkpoint-recovery-bridge'
 import { createDurableCheckpointStore } from './checkpoints'
 import {
+  createDefaultManagedExecutionBackend,
   createManagedExecutionControllerHandler,
   createManagedExecutionJwtVerifier,
   DURABLE_MANAGED_EXECUTION_BASE_PATH,
   DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES,
+  isManagedExecutionEnabled,
   type ManagedExecutionBackend,
 } from './managed'
 import {
@@ -204,22 +206,30 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
           getStore: getSwarmStore,
         })
       : undefined)
+  const managedBackend =
+    options.managedBackend ??
+    (isManagedExecutionEnabled(process.env) && db
+      ? createDefaultManagedExecutionBackend({
+          kube,
+          db,
+          namespaces,
+          env: process.env,
+        }).backend
+      : undefined)
   const handler = createExecutionControllerHandler({
     kube,
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
     checkpointStore,
     loadSwarmAssignment,
-    managedBackend: options.managedBackend,
-    verifyManagedAuth: options.managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
+    managedBackend,
+    verifyManagedAuth: managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
     nowIso: options.nowIso,
   })
   const server = Bun.serve({
     port,
     hostname: '0.0.0.0',
-    maxRequestBodySize: options.managedBackend
-      ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES
-      : DURABLE_EXECUTION_MAX_BODY_BYTES,
+    maxRequestBodySize: managedBackend ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES : DURABLE_EXECUTION_MAX_BODY_BYTES,
     fetch: handler,
   })
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
