@@ -421,8 +421,21 @@ describe('provider-auth contract and bundled proto parity', () => {
       protectedVolumes: ['agy-ultra-shared-session'],
       protectedServiceAccount: 'agy-ultra',
     })
-    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-4-neon')
+    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-pro-orchestrator-neon')
     expect(resolveEffectiveProviderModel(agyUltraProvider, 'gemini-4-pro')).toBe('gemini-4-pro')
+    expect(resolveEffectiveProviderModel(agyUltraProvider, 'Orchestrator (Neon)')).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-default', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: false } } },
+      }),
+    ).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-adc', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: true } } },
+      }),
+    ).toBe('gemini-4-neon')
     expect(extractPodNameFromSubresource('proxy', 'https:my-ultra-pod-1:8080')).toBe('my-ultra-pod-1')
     expect(extractPodNameFromSubresource('exec', 'invalid pod name')).toBeNull()
 
@@ -472,7 +485,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       resourceUid: 'run-uid-42',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
       principal: { issuerNamespace: 'kubernetes', principal: 'oidc:greg' },
     })
 
@@ -544,7 +557,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       agentRef: 'agy-ultra',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
     })
     const jobObj = {
       apiVersion: 'batch/v1',
@@ -1414,5 +1427,67 @@ spec:
       {},
     )
     expect(codexWorkflow.ok).toBe(true)
+  })
+
+  it('authorizes standalone spec.parameters.model overrides and denies annotation/parameter model mismatches', async () => {
+    const { kube } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    const paramOverride = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-model',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-override',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: { name: 'agy-ultra-param-override', namespace: 'agents', uid: 'run-uid-param' },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'Orchestrator (Neon)' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(paramOverride.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      model: 'gemini-pro-orchestrator-neon',
+    })
+
+    const mismatch = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-mismatch',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-mismatch',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: {
+            name: 'agy-ultra-param-mismatch',
+            namespace: 'agents',
+            uid: 'run-uid-mismatch',
+            annotations: { [PROVIDER_AUTH_MODEL_ANNOTATION]: 'gemini-pro-orchestrator-neon' },
+          },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'gemini-4-neon' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(mismatch.response?.allowed).toBe(false)
+    expect(mismatch.response?.status?.message).toContain('spec.parameters.model does not match')
   })
 })
