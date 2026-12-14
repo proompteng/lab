@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 
 import { BodyTooLargeError, readBoundedText } from '../../auto-ontology-mcp/body'
+import { canonicalizeAgyModelIdentifier } from '../../agy-model'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG } from '../../swarm/schema'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
@@ -635,7 +636,20 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
   }
 
   const annotatedModel = asString(readNested(targetObj, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
-  const model = resolveEffectiveProviderModel(chain.provider, annotatedModel)
+  const paramModel = asString(readNested(targetObj, ['spec', 'parameters', 'model']))?.trim() || undefined
+  if (
+    annotatedModel &&
+    paramModel &&
+    (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+      (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+  ) {
+    throw new ProviderAuthorizationError(
+      403,
+      'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+      'ProviderAuthorizationDenied',
+    )
+  }
+  const model = resolveEffectiveProviderModel(chain.provider, annotatedModel ?? paramModel)
 
   if (username === AGENTS_CONTROLLER_SA) {
     // Shared controller can NEVER create standalone protected AgentRuns; ONLY verified Swarm-owned member runs.
@@ -858,7 +872,20 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     const annotatedModel = asString(
       readNested(runChain.run, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]),
     )
-    const model = resolveEffectiveProviderModel(runChain.provider, annotatedModel)
+    const paramModel = asString(readNested(runChain.run, ['spec', 'parameters', 'model']))?.trim() || undefined
+    if (
+      annotatedModel &&
+      paramModel &&
+      (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+    ) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+        'ProviderAuthorizationDenied',
+      )
+    }
+    const model = resolveEffectiveProviderModel(runChain.provider, annotatedModel ?? paramModel)
 
     const decision = await deps.authorizer.authorize({
       stage: AgentProviderStage.JOB_ADMISSION,

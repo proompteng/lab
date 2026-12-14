@@ -296,6 +296,7 @@ const commitNeedsReconciliation = async (
   reason: DurableNeedsReconciliationReason,
   message: string,
   nowIso: () => string,
+  runnerStatus?: ReturnType<typeof parseRunnerTerminalStatus>,
 ): Promise<DurableExecutionOutcome> => {
   let conditions = normalizeConditions(status.conditions, nowIso)
   conditions = upsertCondition(
@@ -323,6 +324,7 @@ const commitNeedsReconciliation = async (
         ...ref,
         ...(ref.recovery != null ? { recovery: null } : {}),
       },
+      ...(runnerStatus ? { runner: runnerStatusForAgentRunStatus(runnerStatus) } : {}),
       conditions,
     },
     nowIso,
@@ -427,6 +429,19 @@ const reconcileRecovery = async ({
     job,
     parseRunnerTerminalStatus(status.runner),
   )
+
+  if (classification.kind === 'needs_reconciliation') {
+    return commitNeedsReconciliation(
+      kube,
+      run,
+      status,
+      ref,
+      classification.reason,
+      classification.message,
+      nowIso,
+      classification.runnerStatus,
+    )
+  }
 
   if (classification.kind === 'terminal_failure') {
     return commitTerminalOutcome(

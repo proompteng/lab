@@ -67,7 +67,7 @@ spec:
   adapter:
     type: agy-cli
     agy:
-      model: gemini-4-neon
+      model: gemini-pro-orchestrator-neon
       effort: xhigh
       cwd: /workspace/lab
       adcAuth: false
