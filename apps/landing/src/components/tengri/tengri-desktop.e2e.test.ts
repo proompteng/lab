@@ -966,7 +966,8 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await expect(menu).toHaveCount(0)
   await expect(model).toBeFocused()
   await model.press('ArrowDown')
-  await expect(menu).toBeVisible()
+  // The popup mounts before it moves keyboard focus to the selected option.
+  await expect(menu.getByRole('option', { selected: true })).toBeFocused()
   await page.keyboard.press('End')
   await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
@@ -5713,8 +5714,17 @@ test('stops idle chat polling while retaining minute-level connection checks', a
   expect(mock.calls('active-codex-runs')).toHaveLength(1)
   // ReadyDesktop independently checks all conversations once per minute before
   // renewing platform connections, including when chat windows are closed.
+  // A request in the fixture log can still be in flight. The next interval
+  // deliberately skips its check while the preceding request is pending.
+  const checked = page.waitForEvent('requestfinished', {
+    predicate: (request) =>
+      request.url().endsWith('/api/tengri') &&
+      request.method() === 'POST' &&
+      request.postDataJSON()?.action === 'active-codex-runs',
+  })
   await page.clock.runFor(31_000)
-  await expect.poll(() => mock.calls('active-codex-runs').length).toBe(2)
+  await checked
+  expect(mock.calls('active-codex-runs')).toHaveLength(2)
   await page.clock.runFor(60_000)
   await expect.poll(() => mock.calls('active-codex-runs').length).toBe(3)
 })
