@@ -35,7 +35,7 @@ strategy:
   type: Recreate
 
 podAnnotations:
-  pgadmin.proompteng.ai/oidc-config-revision: "2026-12-14-fas-key"
+  pgadmin.proompteng.ai/oidc-config-revision: "2026-12-14-no-masterpass"
 
 startupProbe:
   # pgAdmin can take a while to initialize (first run + PV perms + db migrations).

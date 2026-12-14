@@ -123,6 +123,7 @@ export type TengriCodexThread = {
   rawJson: string
   eventSequence: number
   itemEventSequences?: Record<string, number>
+  olderCursor?: string
 }
 
 export type TengriCodexTurn = {
@@ -222,7 +223,7 @@ export type TengriAction =
   | { action: 'list-threads'; agentId: string; archived: boolean; cursor?: string }
   | { action: 'set-thread-archived'; agentId: string; threadId: string; archived: boolean }
   | ({ action: 'create-thread'; agentId: string } & TengriCodexOptions)
-  | { action: 'resume-thread'; agentId: string; threadId: string }
+  | { action: 'resume-thread'; agentId: string; threadId: string; cursor?: string }
   | ({
       action: 'send-turn'
       agentId: string

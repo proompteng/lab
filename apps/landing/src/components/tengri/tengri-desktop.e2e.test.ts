@@ -3120,6 +3120,33 @@ test('does not duplicate snapshot-covered Codex messages when event replay races
   await expect(page.getByText('The turn failed', { exact: true })).toHaveCount(1)
 })
 
+test('opens recent history before requesting older items from the same turn and preserves the draft', async ({
+  page,
+}) => {
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-long',
+    resumeThreadRawJson: codexHistory([completedTurn('turn-long', [agentMessage('last', 'Latest reply')])]),
+    earlierHistory: {
+      cursor: 'earlier-window',
+      rawJson: codexHistory([completedTurn('turn-long', [agentMessage('first', 'Earlier reply')])]),
+    },
+  })
+  const input = page.getByRole('textbox', { name: 'Message your agent' })
+  await expect(input).toBeEnabled()
+  await expect(page.getByText('Latest reply', { exact: true })).toBeVisible()
+  await expect(page.getByText('Earlier reply', { exact: true })).toHaveCount(0)
+  expect(mock.getResumeThreadResponseCount()).toBe(1)
+  await input.fill('Keep my unsent draft')
+  const earlier = page.getByRole('button', { name: 'Load earlier messages' })
+  await earlier.click()
+  await expectTengriCall(mock, 'resume-thread', { threadId: 'thread-long', cursor: 'earlier-window' })
+  await expect(page.getByRole('article', { name: 'Codex response' })).toHaveText([/Earlier reply/, /Latest reply/])
+  await expect(earlier).toHaveCount(0)
+  await expect(input).toHaveValue('Keep my unsent draft')
+  await expect(input).toBeEnabled()
+  expect(mock.getResumeThreadResponseCount()).toBe(2)
+})
+
 test('keeps capped history items from returning through delayed replay', async ({ page }) => {
   const items = Array.from({ length: 501 }, (_, index) => agentMessage(`answer-${index}`, `Restored answer ${index}`))
   const mock = await visitDesktop(page, {
