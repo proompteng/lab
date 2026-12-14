@@ -231,24 +231,6 @@ spec:
                   kargo.akuity.io/authorized-stage: bumba-release:bumba
                 automation: auto
                 enabled: "true"
-              - name: symphony
-                path: argocd/applications/symphony
-                namespace: jangar
-                targetRevision: kargo/symphony
-                annotations:
-                  argocd.argoproj.io/sync-wave: "6"
-                  kargo.akuity.io/authorized-stage: symphony-release:symphony
-                automation: auto
-                enabled: "true"
-              - name: symphony-jangar
-                path: argocd/applications/symphony-jangar
-                namespace: jangar
-                targetRevision: kargo/symphony
-                annotations:
-                  argocd.argoproj.io/sync-wave: "6"
-                  kargo.akuity.io/authorized-stage: symphony-release:symphony
-                automation: auto
-                enabled: "true"
               - name: oirat
                 path: argocd/applications/oirat
                 namespace: oirat
