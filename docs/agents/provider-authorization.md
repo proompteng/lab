@@ -131,31 +131,67 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      and SpiceDB `agents_provider:agents/agy-ultra` tuples (`user`, `delegator`, `interactive_user`, `administrator`).
    - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
      `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
-3. **Stage 2 — Zero-Window Admission Cutover (Follow-Up GitOps PR after Stage 1):**
-   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 grants, and `Deployment/agents-provider-admission` `/readyz` are
-     all Ready.
-   - Open a reviewed 3-file GitOps cutover PR:
-     1. `argocd/applications/agents/values.yaml`: set `providerAuthorization.webhook.registerValidatingWebhook: true`.
-     2. `argocd/applications/agents/agy-ultra-agent.yaml`: add `spec.authorization` (`mode: ofz`,
+3. **Stage 2 — Zero-Window Admission Cutover (Active after Stage 1 MFA Approval):**
+   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 bindings/grants, and `Deployment/agents-provider-admission`
+     `/readyz` are all Ready before merging.
+   - Enables the 3-file GitOps cutover:
+     1. `argocd/applications/agents/values.yaml`: `providerAuthorization.webhook.registerValidatingWebhook: true`.
+     2. `argocd/applications/agents/agy-ultra-agent.yaml`: `spec.authorization` (`mode: ofz`,
         `resourceId: agents/agy-ultra`, `account: personal-google-ai`, `allowSwarmDelegation: true`,
         `requireJobRuntime: true`, `protectedVolumes: [agy-ultra-shared-session]`).
-     3. `argocd/applications/agents/agy-ultra-admission.yaml`: transition the static owner/`agy-ultra-*` VAP rules to
-        service-account/controller isolation invariants (requiring `spec.authorization.mode == 'ofz'`, `job`-only
-        immutable specs, Swarm ownerRef + Ofz lease for controller `AgentRun` creation, and Ofz launch receipt for
-        controller `Job` creation).
+     3. `argocd/applications/agents/agy-ultra-admission.yaml`: service-account/controller isolation invariants
+        (requiring `spec.authorization.mode == 'ofz'`, `job`-only immutable specs, Swarm ownerRef + Ofz lease for
+        controller `AgentRun` creation, and Ofz launch receipt for controller `Job` creation).
    - Argo CD reconciles in strict sync-wave order: Wave `-4` updates `AgentProvider/agy-ultra` (with webhook pods
      already Healthy) -> Wave `-3` registers `ValidatingWebhookConfiguration/agents-provider-authorization`
      (`failurePolicy: Fail`) -> Wave `-2` transitions `agy-ultra-admission.yaml`.
-4. **Stage 3 — Post-Cutover Acceptance Verification:**
-   - Authorized owner submits a standalone `agy-ultra` `AgentRun` with a non-`agy-ultra-` name -> admitted, launched with
-     `agents.proompteng.ai/provider-auth-receipt`, mounts `agy-ultra-shared-session` read-only.
-   - Unauthorized user attempting standalone `agy-ultra` run, Swarm creation, `pods/exec`, or PVC copy -> denied fail-closed.
-   - Shared `agents-sa` attempting standalone `agy-ultra` run or control-plane submission -> denied fail-closed.
-   - Owner-authorized `agy-ultra` Swarm -> coordinator & workers launch with single-assignment Ofz leases; `add`, allowed
-     `model` switch, `resume`, and runner delegation succeed; out-of-scope model reassignment and post-revocation actions
-     fail closed.
-   - Normal cleanup (`foregroundDeletion`, terminal run deletion, Swarm member replacement/kill) succeeds.
-   - `codex` and `anypi` standalone and Swarm workflows remain unaffected.
+4. **Stage 3 — Post-Cutover Acceptance Verification & Bounded AGY Ultra Swarm Canary:**
+   - **Non-mutating admission checks (`--dry-run=server`):**
+     - Authorized owner (`oidc:greg`) standalone `AgentRun` with a non-`agy-ultra-` name -> admitted.
+     - Unauthorized user (`--as=oidc:unauthorized`) standalone `AgentRun`, `Swarm`, `pods/exec`, or PVC copy -> denied
+       fail-closed.
+     - Shared `agents-sa` (`--as=system:serviceaccount:agents:agents-sa`) standalone `agy-ultra` `AgentRun` -> denied
+       fail-closed.
+   - **Bounded harmless AGY Ultra Swarm canary (existing subscription, zero external writes/mutations):**
+
+     ```yaml
+     apiVersion: swarm.proompteng.ai/v1alpha1
+     kind: Swarm
+     metadata:
+       name: agy-ultra-canary-authz
+       namespace: agents
+     spec:
+       coordination:
+         title: AGY Ultra Ofz authorization canary
+         brief: >-
+           Bounded read-only verification canary. Do not edit files, commit, push, or call billable external
+           services. Delegate one harmless read-only check to @worker-1 asking it to verify the short git HEAD
+           and report "CANARY_OK". Wait for @worker-1's handoff, verify the result on the board, then post your
+           final status handoff summarizing both coordinator and worker results and exit cleanly.
+         coordinator:
+           provider: agy-ultra
+           model: gemini-4-neon
+         workers:
+           - name: worker-1
+             provider: agy-ultra
+             model: gemini-4-neon
+             brief: >-
+               Read-only canary worker. Do not modify files or run network writes. Wait for the coordinator's
+               mention or read the brief, inspect the repository HEAD and AGENTS.md presence, post a concise
+               handoff containing "CANARY_OK" and exit cleanly.
+         providers:
+           - name: agy-ultra
+             agentRef: agy-ultra
+             models:
+               - gemini-4-neon
+     ```
+
+   - Verify coordinator and `worker-1` `AgentRun`s carry `agents.proompteng.ai/provider-auth-lease`, Jobs carry
+     `agents.proompteng.ai/provider-auth-receipt`, `agy-ultra-shared-session` is mounted `readOnly: true`, board shows
+     delegation and `CANARY_OK` handoff, and normal cleanup succeeds cleanly via
+     `kubectl -n agents delete swarm agy-ultra-canary-authz` (revoking the Ofz Swarm grant and leases automatically).
+   - Verify standalone `agy-ultra` (`--dry-run=server` or bounded read-only run), `codex`, and `anypi` remain
+     unaffected.
 
 ## Safe Fail-Closed Rollback
 

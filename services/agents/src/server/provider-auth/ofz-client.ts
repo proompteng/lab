@@ -41,6 +41,7 @@ export type AuthorizeAgentProviderInput = {
   stage: AgentProviderStageValue
   action:
     | 'create'
+    | 'delete'
     | 'add'
     | 'model'
     | 'restart'
