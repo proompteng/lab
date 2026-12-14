@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { createFileRoute, type AgentsServerRouteArgs } from '../../server/server-route'
 import { createPostgresMemoriesStore } from '../../server/memory-notes-store'
+import { runnerErrorMessage } from '../../runner-redact'
 
 const input = z.discriminatedUnion('action', [
   z.object({
@@ -31,7 +32,19 @@ export const Route = createFileRoute('/v1/memory-knowledge')({
               ? await store.reflect!({ repository: args.repository, query: args.query! }, request.signal)
               : await store.knowledgePages!(args, request.signal)
           return Response.json({ ok: true, ...result })
-        } catch {
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              event: 'knowledge_request_failed',
+              action: body.data.action,
+              errorType: error instanceof Error ? error.name : typeof error,
+              error: runnerErrorMessage(error).slice(0, 1000),
+              signalAborted: request.signal.aborted,
+              ...(request.signal.aborted
+                ? { signalReason: runnerErrorMessage(request.signal.reason).slice(0, 1000) }
+                : {}),
+            }),
+          )
           return Response.json(
             { ok: false, error: 'Current source evidence or the knowledge service is unavailable.' },
             { status: 503 },

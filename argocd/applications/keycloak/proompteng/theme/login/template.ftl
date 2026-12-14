@@ -13,9 +13,9 @@
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
+    <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#elseif pageId == "login-oauth2-device-verify-user-code">${msg("oauth2DeviceVerificationTitle")} · proompteng<#elseif pageId == "login-oauth-grant">${msg("oauthGrantTitle", appDisplayName)} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" />
+    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214a" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
     <#if themeResources?? && themeResources.stylesCommon?has_content>
         <@themeResourceTags.renderStyles themeResources.stylesCommon url.resourcesCommonPath />
@@ -26,7 +26,7 @@
     </#if>
     <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}?v=20261129d" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261214a" rel="stylesheet" />
         </#list>
     <#elseif themeResources?? && themeResources.styles?has_content>
         <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
@@ -95,7 +95,7 @@
     <main class="pt-shell">
         <section class="pt-card" aria-labelledby="kc-page-title">
             <div class="pt-brand">
-                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261129d" width="24" height="24" alt="" />
+                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214a" width="24" height="24" alt="" />
                 <span>proompteng</span>
             </div>
 
@@ -109,6 +109,10 @@
                     <p class="pt-subtitle">${msg("proomptengSecurityKeyAuthDescription")}</p>
                 <#elseif pageId == "webauthn-authenticate">
                     <p class="pt-subtitle">${msg("proomptengAuthenticateDescription")}</p>
+                <#elseif pageId == "login-oauth2-device-verify-user-code">
+                    <p class="pt-subtitle">${msg("oauth2DeviceVerificationSubtitle")}</p>
+                <#elseif pageId == "login-oauth-grant">
+                    <p class="pt-subtitle">${msg("oauthGrantSubtitle")}</p>
                 <#elseif hasClientName && isSignInPage>
                     <p class="pt-subtitle">${msg("proomptengContinueTo", appDisplayName)}</p>
                 </#if>

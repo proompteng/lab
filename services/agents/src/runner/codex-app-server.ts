@@ -106,7 +106,8 @@ type AgentRunPayload = Record<string, unknown>
 
 export const DEFAULT_CODEX_BINARY_PATH = '/usr/local/bin/codex'
 const BOOTSTRAP_RETRY_DELAY_MS = 2_000
-const GIT_COMMAND_TIMEOUT_MS = 45_000
+export const GIT_COMMAND_TIMEOUT_MS = 45_000
+export const GIT_CHECKOUT_TIMEOUT_MS = 180_000
 const TURN_INTERRUPT_TIMEOUT_MS = 250
 const MAX_RESULT_RESPONSE_CHARS = 64_000
 const TMPFS_MAGIC = 0x01021994
@@ -137,6 +138,7 @@ type CodexAppServerRunnerStatus = {
     outputArtifacts?: AgentProviderOutputArtifact[]
   }
   error?: string
+  reconciliationReason?: SessionRecoveryRefusalCode
   result?: AgentRunnerResultPreview
   telemetry?: RunnerTelemetry
 }
@@ -693,6 +695,34 @@ const findWorkspaceMirror = async (cacheRoot: string, vcs: VcsWorkspaceContext, 
   }
 }
 
+const isCancellationError = (error: unknown): boolean =>
+  error instanceof CodexRunnerCancellationError || (error instanceof Error && error.name === 'AbortError')
+
+const NON_TRANSIENT_GIT_CHECKOUT_ERROR_RE =
+  /(?:authentication failed|could not read username|permission denied|repository not found|\b401\b|\b403\b|not a git repository|invalid vcs|forbids embedded|requires git credentials|requires a writable git remote|symlink|escapes checkout|unsafe git metadata|disallowed git remote|origin remote mismatch)/i
+
+const TRANSIENT_GIT_CHECKOUT_ERROR_RE =
+  /(?:command timed out|timed out|timeout|early eof|unexpected disconnect|connection reset|remote end hung up|tls|ssl|\b502\b|\b503\b|\b504\b|could not resolve host|temporary failure|unable to access|connection refused|rpc failed)/i
+
+const isTransientGitCheckoutError = (error: unknown): boolean => {
+  if (isCancellationError(error)) return false
+  if (error instanceof Error && error.name === 'TimeoutError') return true
+  const message = describeRunnerError(error)
+  if (NON_TRANSIENT_GIT_CHECKOUT_ERROR_RE.test(message)) return false
+  return TRANSIENT_GIT_CHECKOUT_ERROR_RE.test(message)
+}
+
+const cleanupFreshCheckout = async (cwd: string, createdCwd: boolean) => {
+  if (createdCwd) {
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined)
+    return
+  }
+  const entries = await readdir(cwd).catch(() => [])
+  await Promise.all(
+    entries.map((entry) => rm(join(cwd, entry), { recursive: true, force: true }).catch(() => undefined)),
+  )
+}
+
 const cloneWorkspace = async (
   cwd: string,
   vcs: VcsWorkspaceContext,
@@ -704,27 +734,31 @@ const cloneWorkspace = async (
   const mirror = await findWorkspaceMirror(cacheRoot, vcs, runner)
   if (mirror) {
     // Bound the borrowed history and detach before the refresher can recycle this slot.
-    const result = await runner('git', [
-      ...flags,
-      '--depth=1',
-      '--branch',
-      vcs.baseBranch,
-      '--reference',
-      mirror,
-      '--dissociate',
-      cloneUrl,
-      cwd,
-    ])
-    if (result.exitCode === 0) {
-      assertCommandSuccess(await runner('git', ['remote', 'set-branches', 'origin', '*'], { cwd }), 'git set-branches')
-      return 'shared-mirror'
+    let mirrorFailure: string | null = null
+    try {
+      const result = await runner(
+        'git',
+        [...flags, '--depth=1', '--branch', vcs.baseBranch, '--reference', mirror, '--dissociate', cloneUrl, cwd],
+        { timeoutMs: GIT_CHECKOUT_TIMEOUT_MS },
+      )
+      if (result.exitCode === 0) {
+        assertCommandSuccess(
+          await runner('git', ['remote', 'set-branches', 'origin', '*'], { cwd }),
+          'git set-branches',
+        )
+        return 'shared-mirror'
+      }
+      mirrorFailure = `exit ${result.exitCode}`
+    } catch (error) {
+      if (isCancellationError(error)) throw error
+      mirrorFailure = describeRunnerError(error)
     }
-    console.warn('[agents] shared mirror clone failed; retrying from origin')
+    console.warn(`[agents] shared mirror clone failed (${mirrorFailure}); retrying from origin`)
     // The destination was empty and --no-checkout writes only .git.
     await rm(join(cwd, '.git'), { recursive: true, force: true })
   }
   assertCommandSuccess(
-    await runner('git', [...flags, cloneUrl, cwd]),
+    await runner('git', [...flags, cloneUrl, cwd], { timeoutMs: GIT_CHECKOUT_TIMEOUT_MS }),
     describeGitRemoteAction(`git clone ${vcs.repository}`),
   )
   return 'origin'
@@ -822,11 +856,38 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
   }
   await ensureGitAskpass()
   const gitDir = join(cwd, '.git')
-  let source: CheckoutSource = 'existing'
+
+  const completeCheckout = async (source: CheckoutSource) => {
+    // Fresh clones already negotiated refs with origin, even when a mirror supplied objects.
+    if (source === 'existing' || !(await hasRemoteBranch(runner, cwd, vcs.baseBranch))) {
+      await fetchBranch(runner, cwd, vcs.baseBranch, { required: true })
+    }
+    const headBranch = vcs.headBranch ?? vcs.baseBranch
+    const fetchedHead =
+      headBranch === vcs.baseBranch ||
+      (source === 'origin'
+        ? await hasRemoteBranch(runner, cwd, headBranch)
+        : await fetchBranch(runner, cwd, headBranch, { required: false }))
+    const checkoutRef = fetchedHead ? `refs/remotes/origin/${headBranch}` : `refs/remotes/origin/${vcs.baseBranch}`
+
+    if (vcs.writeEnabled) {
+      assertCommandSuccess(
+        await runner('git', ['checkout', '-B', headBranch, checkoutRef], { cwd, timeoutMs: GIT_CHECKOUT_TIMEOUT_MS }),
+        `git checkout ${headBranch}`,
+      )
+    } else {
+      assertCommandSuccess(
+        await runner('git', ['checkout', '--detach', checkoutRef], { cwd, timeoutMs: GIT_CHECKOUT_TIMEOUT_MS }),
+        `git checkout ${checkoutRef}`,
+      )
+    }
+    if (durable) await verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, true)
+    return source
+  }
 
   if (durable ? (await lstatOrNull(gitDir)) !== null : await pathExists(gitDir)) {
     await checkWorkspaceDirectory(cwd)
-    if (durable) return verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, false).then(() => source)
+    if (durable) return verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, false).then(() => 'existing')
     assertCommandSuccess(
       await runner('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
       'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
@@ -835,53 +896,49 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
       // A replacement runner owns the same PVC. Never reset away unlanded commits.
       if (vcs.writeEnabled) {
         const head = vcs.headBranch ?? vcs.baseBranch
-        assertCommandSuccess(await runner('git', ['checkout', head], { cwd }), `git checkout ${head}`)
+        assertCommandSuccess(
+          await runner('git', ['checkout', head], { cwd, timeoutMs: GIT_CHECKOUT_TIMEOUT_MS }),
+          `git checkout ${head}`,
+        )
       }
-      return source
+      return 'existing'
     }
-  } else {
-    await mkdir(dirname(cwd), { recursive: true })
-    if (await pathExists(cwd)) {
-      await checkWorkspaceDirectory(cwd)
-      const entries = await readdir(cwd)
-      if (entries.length > 0) {
-        throw new CodexRunnerWorkspaceError({
-          operation: 'prepare-cwd',
-          cwd,
-          cause: `Codex cwd ${cwd} exists but is not a git checkout`,
-        })
-      }
-    } else {
-      await checkWorkspaceDirectory(dirname(cwd))
-    }
-    source = await cloneWorkspace(cwd, vcs, cloneUrl, cacheRoot, runner)
+    return completeCheckout('existing')
   }
 
-  // Fresh clones already negotiated refs with origin, even when a mirror supplied objects.
-  if (source === 'existing' || !(await hasRemoteBranch(runner, cwd, vcs.baseBranch))) {
-    await fetchBranch(runner, cwd, vcs.baseBranch, { required: true })
-  }
-  const headBranch = vcs.headBranch ?? vcs.baseBranch
-  const fetchedHead =
-    headBranch === vcs.baseBranch ||
-    (source === 'origin'
-      ? await hasRemoteBranch(runner, cwd, headBranch)
-      : await fetchBranch(runner, cwd, headBranch, { required: false }))
-  const checkoutRef = fetchedHead ? `refs/remotes/origin/${headBranch}` : `refs/remotes/origin/${vcs.baseBranch}`
-
-  if (vcs.writeEnabled) {
-    assertCommandSuccess(
-      await runner('git', ['checkout', '-B', headBranch, checkoutRef], { cwd }),
-      `git checkout ${headBranch}`,
-    )
+  await mkdir(dirname(cwd), { recursive: true })
+  const cwdExistedBeforeCheckout = await pathExists(cwd)
+  if (cwdExistedBeforeCheckout) {
+    await checkWorkspaceDirectory(cwd)
+    const entries = await readdir(cwd)
+    if (entries.length > 0) {
+      throw new CodexRunnerWorkspaceError({
+        operation: 'prepare-cwd',
+        cwd,
+        cause: `Codex cwd ${cwd} exists but is not a git checkout`,
+      })
+    }
   } else {
-    assertCommandSuccess(
-      await runner('git', ['checkout', '--detach', checkoutRef], { cwd }),
-      `git checkout ${checkoutRef}`,
-    )
+    await checkWorkspaceDirectory(dirname(cwd))
   }
-  if (durable) await verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, true)
-  return source
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const source = await cloneWorkspace(cwd, vcs, cloneUrl, cacheRoot, runner)
+      return await completeCheckout(source)
+    } catch (error) {
+      // Only clean partial artifacts we created during a fresh checkout into an empty workspace.
+      await cleanupFreshCheckout(cwd, !cwdExistedBeforeCheckout)
+      if (attempt < 2 && isTransientGitCheckoutError(error)) {
+        console.warn(
+          `[agents] fresh git checkout failed transiently (${describeRunnerError(error)}); retrying once cleanly`,
+        )
+        continue
+      }
+      throw error
+    }
+  }
+  throw new Error('Unexpected fresh git checkout retry termination')
 }
 
 const installWorkspaceContextDependencies = async (cwd: string, cacheRoot: string, runner: CommandRunner) => {
@@ -1619,7 +1676,7 @@ const runCodexAppServerAdapterEffect = ({
         signal: options.abortSignal,
         ...(command === 'git'
           ? {
-              timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+              timeoutMs: commandOptions?.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS,
               env: { ...commandOptions?.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
             }
           : {}),
@@ -1633,6 +1690,9 @@ const runCodexAppServerAdapterEffect = ({
       reportStartupPhase,
     )
     yield* throwIfCancelledEffect(options.abortSignal)
+    if (recovery && recoveryFence && !checkpointState) {
+      yield* runRecoveryEffect(() => saveRecoveryCheckpoint('idle'))
+    }
     if (!options.createClient) {
       yield* Effect.tryPromise({
         try: () => checkCodexExecutable(binaryPath, clientOptions.cwd),
@@ -2320,6 +2380,7 @@ export const runCodexAppServerAdapter = async (
         ...(state.outputArtifacts.length > 0 ? { outputArtifacts: state.outputArtifacts } : {}),
       },
       ...(errorMessage ? { error: errorMessage.slice(0, 640) } : {}),
+      ...(isDurableSessionRecoveryError(caughtError) ? { reconciliationReason: caughtError.code } : {}),
     }
     try {
       await writeStatus(statusPath, runnerStatus)

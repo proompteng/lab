@@ -107,6 +107,8 @@ jobs:
             services/tengri -> target
       - name: Install native build tools
         run: |
+          set -euo pipefail
+          { sudo grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends build-essential protobuf-compiler python3
       - uses: ./.github/actions/setup-nix-toolchain

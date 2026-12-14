@@ -392,7 +392,11 @@ export const resolveDurableWriterFenceFromEnv = (
     env.AGENTS_DURABLE_WORKSPACE_UID?.trim() ||
     env.AGENTS_WORKSPACE_UID?.trim() ||
     ''
-  const rawGen = env.AGENT_RUN_ATTEMPT_GENERATION?.trim() || env.AGENTS_ATTEMPT_GENERATION?.trim() || '1'
+  const rawGen =
+    env.AGENTS_DURABLE_ATTEMPT_GENERATION?.trim() ||
+    env.AGENT_RUN_ATTEMPT_GENERATION?.trim() ||
+    env.AGENTS_ATTEMPT_GENERATION?.trim() ||
+    '1'
   const attemptGeneration = /^\d+$/.test(rawGen) ? Number(rawGen) : Number.NaN
   return validateWriterFence({ agentRunUid, workspaceUid, attemptGeneration })
 }
