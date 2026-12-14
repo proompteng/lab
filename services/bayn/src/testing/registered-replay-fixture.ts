@@ -27,9 +27,9 @@ export const registeredTradeReplayFixture = () => {
   const calendar = dates.map((date) => ({
     date,
     open: '09:30',
-    close: '09:40',
+    close: '09:42',
     session_open: '0930',
-    session_close: '0940',
+    session_close: '0942',
   }))
   const first = dates[0]
   const last = dates.at(-1)
@@ -44,129 +44,132 @@ export const registeredTradeReplayFixture = () => {
     offsets.set(key, offset + 1n)
     return String(offset)
   }
+  const includesCrypto = fixtureProtocol.marketProfiles.some((profile) => profile.feed === 'us')
   for (const session of calendarObservation.providerSessions) {
     const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(session.date)
     const open = Date.parse(session.regularOpenAt)
     const close = Date.parse(session.regularCloseAt)
     const instant = (at: number) => new Date(at).toISOString()
-    for (const [partition, symbol] of cryptoMarketProfile.universe.entries()) {
-      const topic = cryptoMarketProfile.sourceTopics.bars
-      const featureTopic = cryptoMarketProfile.streamingInput.featureTopic
-      const inputs: CryptoMarketFeature['material']['inputs'][number][] = []
-      const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
-      let prefix = hash([])
-      let history = prefix
-      const price = Number(constantCrypto.feature.material.priceWindow.referencePrice)
-      const start = open - 62 * 60_000
-      for (let at = start + 60_000; at <= close; at += 1000) {
-        if (at % 60_000 === 0) {
-          const offset = next(topic, partition)
-          const value = JSON.stringify({
-            version: 2,
-            provider: 'alpaca',
-            feed: 'us',
-            delayClass: 'real_time_crypto',
-            marketSession: 'continuous',
-            channel: 'bars',
-            seq: Number(offset) + 1,
-            symbol,
-            eventTs: instant(at - 60_000),
-            ingestTs: instant(at),
-            payload: {
-              T: 'b',
-              S: symbol,
-              t: instant(at - 60_000),
-              o: price,
-              h: price,
-              l: price,
-              c: price,
-              v: 0.000000001,
-              vw: price,
-            },
-          })
-          const identity = {
-            eventTimeNanos: String(BigInt(at - 60_000) * 1_000_000n),
-            ingestionTimeNanos: String(BigInt(at) * 1_000_000n),
-            sourceTopic: topic,
-            sourcePartition: partition,
-            sourceOffset: offset,
+    if (includesCrypto) {
+      for (const [partition, symbol] of cryptoMarketProfile.universe.entries()) {
+        const topic = cryptoMarketProfile.sourceTopics.bars
+        const featureTopic = cryptoMarketProfile.streamingInput.featureTopic
+        const inputs: CryptoMarketFeature['material']['inputs'][number][] = []
+        const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
+        let prefix = hash([])
+        let history = prefix
+        const price = Number(constantCrypto.feature.material.priceWindow.referencePrice)
+        const start = open - 62 * 60_000
+        for (let at = start + 60_000; at <= close; at += 1000) {
+          if (at % 60_000 === 0) {
+            const offset = next(topic, partition)
+            const value = JSON.stringify({
+              version: 2,
+              provider: 'alpaca',
+              feed: 'us',
+              delayClass: 'real_time_crypto',
+              marketSession: 'continuous',
+              channel: 'bars',
+              seq: Number(offset) + 1,
+              symbol,
+              eventTs: instant(at - 60_000),
+              ingestTs: instant(at),
+              payload: {
+                T: 'b',
+                S: symbol,
+                t: instant(at - 60_000),
+                o: price,
+                h: price,
+                l: price,
+                c: price,
+                v: 0.000000001,
+                vw: price,
+              },
+            })
+            const identity = {
+              eventTimeNanos: String(BigInt(at - 60_000) * 1_000_000n),
+              ingestionTimeNanos: String(BigInt(at) * 1_000_000n),
+              sourceTopic: topic,
+              sourcePartition: partition,
+              sourceOffset: offset,
+            }
+            const reference = {
+              ...identity,
+              contentHash: nativeSourceContentHash(
+                ['alpaca', 'us', symbol, 'bars', identity.eventTimeNanos, identity.ingestionTimeNanos],
+                Result.getOrThrow(nativePayloadCanonicalJson(value)),
+              ),
+            }
+            inputs.push(reference)
+            if (inputs.length > 61) prefix = hash([prefix, inputs.shift()])
+            history = hash([history, reference])
+            arrivals.push({ availableAtMs: at, record: { topic, partition, offset, value } })
           }
-          const reference = {
-            ...identity,
-            contentHash: nativeSourceContentHash(
-              ['alpaca', 'us', symbol, 'bars', identity.eventTimeNanos, identity.ingestionTimeNanos],
-              Result.getOrThrow(nativePayloadCanonicalJson(value)),
-            ),
-          }
-          inputs.push(reference)
-          if (inputs.length > 61) prefix = hash([prefix, inputs.shift()])
-          history = hash([history, reference])
-          arrivals.push({ availableAtMs: at, record: { topic, partition, offset, value } })
-        }
-        if (at % 60_000 === 2000 && inputs.length >= 61) {
-          // Constant-price native producer statistics remain exact as the constant history grows.
-          const material = {
-            ...constantCrypto.feature.material,
-            symbol,
-            windowStartMs: at - 2000 - 61 * 60_000,
-            windowEndMs: at - 2000,
-            historyPrefixHash: prefix,
-            historyHash: history,
-            inputs: [...inputs],
-          }
-          const feature = Result.getOrThrow(
-            decodeCryptoMarketFeature({
-              ...constantCrypto.feature,
-              material,
-              featureId: hash(material),
-              computedAtMs: at,
-            }),
-          )
-          arrivals.push({
-            availableAtMs: at,
-            record: {
-              topic: featureTopic,
-              partition,
-              offset: next(featureTopic, partition),
-              value: JSON.stringify(feature),
-            },
-          })
-        }
-        if (at < open - 1000) continue
-        for (const channel of ['quotes', 'trades']) {
-          const offset = next(topic, partition)
-          arrivals.push({
-            availableAtMs: at,
-            record: {
-              topic,
-              partition,
-              offset,
-              value: JSON.stringify({
-                version: 2,
-                provider: 'alpaca',
-                feed: 'us',
-                delayClass: 'real_time_crypto',
-                marketSession: 'continuous',
-                channel,
-                seq: Number(offset) + 1,
-                symbol,
-                eventTs: instant(at),
-                ingestTs: instant(at),
-                payload:
-                  channel === 'quotes'
-                    ? {
-                        T: 'q',
-                        S: symbol,
-                        t: instant(at),
-                        bp: price,
-                        ap: price + 0.00000001,
-                        bs: 0.031234567,
-                        as: 0.031234567,
-                      }
-                    : { T: 't', S: symbol, t: instant(at), p: price, s: 0.000000001 },
+          if (at % 60_000 === 2000 && inputs.length >= 61) {
+            // Constant-price native producer statistics remain exact as the constant history grows.
+            const material = {
+              ...constantCrypto.feature.material,
+              symbol,
+              windowStartMs: at - 2000 - 61 * 60_000,
+              windowEndMs: at - 2000,
+              historyPrefixHash: prefix,
+              historyHash: history,
+              inputs: [...inputs],
+            }
+            const feature = Result.getOrThrow(
+              decodeCryptoMarketFeature({
+                ...constantCrypto.feature,
+                material,
+                featureId: hash(material),
+                computedAtMs: at,
               }),
-            },
-          })
+            )
+            arrivals.push({
+              availableAtMs: at,
+              record: {
+                topic: featureTopic,
+                partition,
+                offset: next(featureTopic, partition),
+                value: JSON.stringify(feature),
+              },
+            })
+          }
+          if (at < open - 1000) continue
+          for (const channel of ['quotes', 'trades']) {
+            const offset = next(topic, partition)
+            arrivals.push({
+              availableAtMs: at,
+              record: {
+                topic,
+                partition,
+                offset,
+                value: JSON.stringify({
+                  version: 2,
+                  provider: 'alpaca',
+                  feed: 'us',
+                  delayClass: 'real_time_crypto',
+                  marketSession: 'continuous',
+                  channel,
+                  seq: Number(offset) + 1,
+                  symbol,
+                  eventTs: instant(at),
+                  ingestTs: instant(at),
+                  payload:
+                    channel === 'quotes'
+                      ? {
+                          T: 'q',
+                          S: symbol,
+                          t: instant(at),
+                          bp: price,
+                          ap: price + 0.00000001,
+                          bs: 0.031234567,
+                          as: 0.031234567,
+                        }
+                      : { T: 't', S: symbol, t: instant(at), p: price, s: 0.000000001 },
+                }),
+              },
+            })
+          }
         }
       }
     }

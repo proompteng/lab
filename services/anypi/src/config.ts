@@ -23,6 +23,7 @@ export const DEFAULT_REQUIRED_RUNTIME_TOOLS = [
 
 export type AnypiConfig = {
   swarmBridge?: string
+  durableWorkspace?: string
   autoOntologyTokenPath?: string
   memoryMcp?: { tokenPath: string; url: string }
   workspace: string
@@ -121,6 +122,7 @@ const normalizeThinkingLevel = (raw: string): AnypiConfig['thinkingLevel'] => {
 export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig => {
   const workspace = readEnv(env, 'ANYPI_WORKSPACE', '/workspace')
   const swarmBridge = env.AGENTS_SWARM_MCP_BRIDGE?.trim() || undefined
+  const durableWorkspace = env.AGENTS_DURABLE_WORKSPACE?.trim() || undefined
   const worktree =
     (swarmBridge && env.AGENTS_SWARM_WORKSPACE) || readEnv(env, 'ANYPI_WORKTREE', resolve(workspace, 'lab'))
   const agentDir = readEnv(env, 'ANYPI_AGENT_DIR', resolve(workspace, '.anypi'))
@@ -130,6 +132,7 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
   const runnerSpecPath = readEnv(env, 'AGENT_RUNNER_SPEC_PATH', resolve(workspace, 'agent-runner.json'))
   return {
     ...(swarmBridge ? { swarmBridge } : {}),
+    ...(durableWorkspace ? { durableWorkspace } : {}),
     ...(memoryUrl && memoryTokenPath && { memoryMcp: { url: memoryUrl, tokenPath: memoryTokenPath } }),
     autoOntologyTokenPath: env.AGENTS_MCP_IDENTITY_TOKEN_PATH?.trim() || undefined,
     workspace,

@@ -44,7 +44,9 @@ export const reconciledOpenProtectionOrders = (
     const children = parent.legs ?? []
     if (!children.some((child) => activeIds.has(child.brokerOrderId))) continue
     const ratchetedStopLineage =
-      options?.ratchetedStopLineages?.get(parent.brokerOrderId) ?? options?.ratchetedStopLineages?.get(group.intentId)
+      group.ratchetedStopLineage ??
+      options?.ratchetedStopLineages?.get(parent.brokerOrderId) ??
+      options?.ratchetedStopLineages?.get(group.intentId)
     const verified = verifyProtectionGroup(
       parent,
       ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
@@ -75,7 +77,9 @@ export const reconciledOpenProtectionOrders = (
     }
     parents.add(parent.brokerOrderId)
     for (const order of [parent, ...children]) {
-      const normalized = orderObservation(order, group.parent.evidence, group.intentId)
+      const evidence =
+        order === parent ? group.parent.evidence : (group.childEvidence?.[order.brokerOrderId] ?? group.parent.evidence)
+      const normalized = orderObservation(order, evidence, group.intentId)
       if (
         Result.isFailure(normalized) ||
         normalized.success._tag !== 'Order' ||

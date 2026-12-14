@@ -7,11 +7,24 @@ import asyncio
 import json
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .colab_intraday import CHUNK_BYTES, run_colab
-from .dataset import load_dataset
+from .dataset import load_dataset, verified_file
+
+if TYPE_CHECKING:
+    from .gates import Evaluation
+
+
+def _report(result: Evaluation) -> dict:
+    return {
+        **result.summary(),
+        "dates": result.dates,
+        "daily_turnover": result.daily_turnover.tolist(),
+        "returns": {bp: values.tolist() for bp, values in result.net_returns.items()},
+    }
 
 
 def _run(args: argparse.Namespace) -> dict:
@@ -27,6 +40,28 @@ def _run(args: argparse.Namespace) -> dict:
                 fetch=[(name, Path(path)) for name, path in args.fetch],
             )
         )
+
+    if args.command == "eval-fills":
+        from .fills import evaluate_fills
+
+        with verified_file(args.dataset, args.sha256) as (stream, digest):
+            data = np.load(stream, allow_pickle=False)
+            if not isinstance(data, np.lib.npyio.NpzFile):
+                raise ValueError("expected a fill tape in NPZ format")
+            with data as tape:
+                result = evaluate_fills(
+                    digest,
+                    dates=tape["dates"],
+                    symbols=tape["symbols"],
+                    session_minutes=tape["session_minutes"],
+                    day=tape["day"],
+                    symbol=tape["symbol"],
+                    minute=tape["minute"],
+                    price=tape["price"],
+                    shares=tape["shares"],
+                    device=args.device,
+                )
+        return _report(result)
 
     panel = load_dataset(args.dataset, args.sha256, device=args.device, dev_end=args.dev_end)
     if args.command == "validate-dataset":
@@ -45,24 +80,19 @@ def _run(args: argparse.Namespace) -> dict:
     if isinstance(weights, np.lib.npyio.NpzFile):
         with weights as archive:
             weights = archive["weights"]
-    result = evaluate(panel, weights)
-    return {
-        **result.summary(),
-        "dates": panel.dates,
-        "daily_turnover": result.daily_turnover.tolist(),
-        "returns": {bp: values.tolist() for bp, values in result.net_returns.items()},
-    }
+    return _report(evaluate(panel, weights))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("validate-dataset", "eval-local"):
+    for name in ("validate-dataset", "eval-local", "eval-fills"):
         local = commands.add_parser(name)
         local.add_argument("dataset", help="compact .npz path or pinned s3://bucket/key")
-        local.add_argument("--sha256", help="expected dataset SHA-256 (required for S3)")
+        local.add_argument("--sha256", required=name == "eval-fills", help="expected dataset SHA-256 (required for S3)")
         local.add_argument("--device", default="cpu", help="PyTorch device, e.g. cpu or cuda:0")
-        local.add_argument("--dev-end", help="require all input sessions after this YYYY-MM-DD")
+        if name != "eval-fills":
+            local.add_argument("--dev-end", help="require all input sessions after this YYYY-MM-DD")
         if name == "eval-local":
             local.add_argument("weights", type=Path, help="(T,N,B) weights.npy or an NPZ with key weights")
 
@@ -71,7 +101,12 @@ def main() -> None:
     remote.add_argument("--npz", nargs=2, action="append", required=True, metavar=("PATH_OR_S3_URI", "SHA256"))
     remote.add_argument("--arg", action="append", help="override default NPZ basename argv; repeat for each argument")
     remote.add_argument("--fetch", nargs=2, action="append", default=[], metavar=("REMOTE_NAME", "LOCAL_PATH"))
-    remote.add_argument("--accelerator", choices=("L4", "auto"), default="L4", help="L4 then T4, or all eligible GPUs")
+    remote.add_argument(
+        "--accelerator",
+        choices=("L4", "T4", "auto"),
+        default="L4",
+        help="L4 then T4, T4 only, or all eligible GPUs",
+    )
     remote.add_argument("--chunk-kib", type=int, default=CHUNK_BYTES // 1024)
     remote.add_argument("--lease-minutes", type=int, default=60)
     args = parser.parse_args()

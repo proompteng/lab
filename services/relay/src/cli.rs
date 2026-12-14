@@ -83,6 +83,11 @@ impl Connector for Cli {
     fn id(&self) -> &str {
         &self.id
     }
+    fn result_recovery(&self, operation: &str) -> Option<crate::registered::ResultRecoveryPolicy> {
+        self.operations
+            .get(operation)
+            .and_then(|(registered, _)| registered.result_recovery())
+    }
     fn operations(&self, access: Option<&[PlatformConnectionScope]>) -> Vec<ConnectorOperation> {
         self.operations
             .values()

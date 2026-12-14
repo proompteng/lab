@@ -84,6 +84,9 @@ describePostgres('Native partial take-profit evidence', () => {
               quantity_atoms numeric, client_order_id text, protection jsonb,
               state text, terminal_outcome text, updated_at timestamptz, created_at timestamptz
             ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE jev_be30_commands (
+              intent_id text, account_id text, command jsonb, command_hash text, admitted_at timestamptz
+            ) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE native_protection_cancel_commands (
               intent_id text, account_id text, broker_order_id text, requested_at timestamptz, exit_target jsonb, reanchor boolean NOT NULL DEFAULT false
             ) ON COMMIT DROP`

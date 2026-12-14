@@ -9,6 +9,7 @@ import {
   inferenceExpenseLedger,
   InferenceExpenseCoverageIssue,
   makeInferenceExpenseQuote,
+  makeInferenceExpenseQuoteDecoder,
   verifyInferenceExpenseQuote,
 } from './inference-expense'
 import { expenseCoverageFromEvidence, expenseRateFixture, expenseSourceFixture } from './inference-expense.test-support'
@@ -140,6 +141,22 @@ describe('inference expense quote and deterministic plan', () => {
     expect(
       Result.isFailure(makeInferenceExpenseQuote({ ...expenseSourceFixture(), receipt: {} }, expenseRateFixture)),
     ).toBe(true)
+  })
+
+  test.each(['input', 'result'])('rechecks the rate after a caller mutates a prior %s', (target) => {
+    const decode = makeInferenceExpenseQuoteDecoder()
+    const original = quote()
+    const input = structuredClone(original)
+    const result = Result.getOrThrow(decode(input))
+    const changed = target === 'input' ? input : result
+    if (changed.rate === null) throw new Error('Expected a priced quote')
+    Object.assign(changed.rate, { source: 'revised fixture' })
+    const { quoteHash: _, ...material } = changed
+    Object.assign(changed, { quoteHash: Result.getOrThrow(canonicalHashV1Result(material)) })
+
+    const error = Result.getOrThrow(Result.flip(decode(changed)))
+    expect(error.message).toContain('price differs')
+    expect(Result.getOrThrow(decode(original))).toEqual(original)
   })
 
   test('requires all claimed requests and verified frozen prices before claiming metered coverage', () => {

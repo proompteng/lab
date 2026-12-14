@@ -417,7 +417,7 @@ fn revision_for_content(content: &[u8]) -> String {
     format!("{:x}", Sha256::digest(content))
 }
 
-fn is_file_revision(value: &str) -> bool {
+pub(crate) fn is_file_revision(value: &str) -> bool {
     value.len() == Sha256::output_size() * 2
         && value
             .bytes()

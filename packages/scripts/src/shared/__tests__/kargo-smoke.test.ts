@@ -13,7 +13,9 @@ const access = read('argocd/applications/kargo/smoke-access.yaml')
 describe('Kargo release smoke verification', () => {
   it('resolves every Stage verification and isolates credentials by Project', () => {
     const projectNames = new Set(read('argocd/applications/kargo/project.yaml').map((p) => p.metadata.name))
-    expect(projectNames.size).toBe(25)
+    expect(projectNames.size).toBe(24)
+    expect(projectNames.has('symphony-release')).toBe(false)
+    expect(templates.some((t) => t.metadata.name === 'kargo-http-inactive-smoke')).toBe(false)
     expect(credentials).toHaveLength(projectNames.size)
     for (const credential of credentials) {
       expect(projectNames.has(credential.metadata.namespace)).toBe(true)

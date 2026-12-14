@@ -451,7 +451,14 @@ async fn ofz_wire_runtime_lifecycle_and_authority() {
         .await
         .unwrap();
     let issued = tickets
-        .issue_preview(&preview_principal, "wire-workspace", 3000, "/", "")
+        .issue_preview(
+            &preview_principal,
+            "wire-workspace",
+            3000,
+            "/",
+            "",
+            "app-preview-window",
+        )
         .await
         .unwrap();
     database.connection().await.unwrap().execute("UPDATE tengri.tickets SET payload=jsonb_set(payload,'{principal,context,deadline_unix_ms}','0') WHERE workspace_uid=$1", &[&uuid::Uuid::parse_str(&uid).unwrap()]).await.unwrap();

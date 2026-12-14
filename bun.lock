@@ -222,6 +222,7 @@
         "@xterm/xterm": "^6.0.0",
         "clsx": "^2.1.1",
         "dompurify": "^3.4.16",
+        "katex": "0.16.47",
         "lucide-react": "^1.14.0",
         "mermaid": "^11.17.2",
         "motion": "^12.38.0",
@@ -577,6 +578,7 @@
         "@proompteng/codex": "workspace:*",
         "@proompteng/otel": "workspace:*",
         "@proompteng/temporal-bun-sdk": "workspace:*",
+        "@restatedev/restate-sdk": "1.16.5",
         "@tanstack/react-router": "1.170.8",
         "@tanstack/react-start": "1.168.13",
         "class-variance-authority": "^0.7.1",
@@ -646,6 +648,7 @@
       "dependencies": {
         "@earendil-works/pi-coding-agent": "1.7.0",
         "@modelcontextprotocol/sdk": "^1.29.0",
+        "@proompteng/agent-contracts": "workspace:*",
       },
       "devDependencies": {
         "@types/bun": "1.4.2",

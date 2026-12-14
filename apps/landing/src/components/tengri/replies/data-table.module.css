@@ -1,0 +1,124 @@
+.frame {
+  min-width: 0;
+  margin-block: 14px;
+  font-size: 14px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.tools,
+.col,
+.frame button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tools {
+  gap: 10px;
+  margin-block-end: 5px;
+  color: #b6b6be;
+  font-size: 12px;
+}
+.tools span {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.tools input {
+  min-width: 0;
+  flex: 1;
+  max-width: 19rem;
+  background: rgb(255 255 255 / 5%);
+  border-radius: 7px;
+  padding: 5px 8px;
+  color: #f4f4f5;
+}
+.frame button {
+  border-radius: 6px;
+  min-height: 29px;
+  padding: 3px 6px;
+  color: #b6b6bf;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 130ms ease;
+}
+.frame button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.frame :is(button, input, .scroll):focus-visible {
+  outline: 2px solid #83baff;
+  outline-offset: -1px;
+}
+.frame button:active {
+  background: rgb(255 255 255 /12%);
+}
+.scroll {
+  max-height: min(58vh, 32rem);
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+}
+.frame table {
+  min-width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  text-align: left;
+  word-break: normal;
+}
+.frame th {
+  font-size: 13px;
+  font-weight: 550;
+  position: sticky;
+  top: 0;
+  background: #1e1e21;
+  color: #f4f4f5;
+  z-index: 1;
+}
+.frame th:first-child {
+  border-top-left-radius: 8px;
+}
+.frame th:last-child {
+  border-top-right-radius: 8px;
+}
+.frame td,
+.frame th {
+  padding: 8px 12px;
+  vertical-align: top;
+  min-width: 6rem;
+  max-width: 26rem;
+  width: auto;
+  border-bottom: 1px solid rgb(255 255 255 /8%);
+  overflow-wrap: anywhere;
+}
+.frame th {
+  padding-block: 4px;
+  vertical-align: middle;
+}
+.col {
+  justify-content: space-between;
+}
+.col button {
+  color: #9999a6;
+  flex: none;
+}
+.frame th[aria-sort='ascending'] button,
+.frame th[aria-sort='descending'] button {
+  color: #85bcff;
+}
+.empty {
+  padding: 15px 0;
+  color: #aaaab1;
+}
+@media (hover: hover) {
+  .frame button:enabled:hover {
+    color: #fafafa;
+    background: rgb(255 255 255 /8%);
+  }
+  .frame tbody tr:hover {
+    background: rgb(255 255 255 /3%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .frame button {
+    transition: none;
+  }
+}

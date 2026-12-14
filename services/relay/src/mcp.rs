@@ -1,8 +1,10 @@
 use crate::{
-    connector::{Connector, Failure, Normalized, Output},
+    connector::{
+        Connector, Failure, Normalized, Output, ReconciliationOutcome, ReconciliationSpec,
+    },
     credentials::{Authentication, Credentials},
     process::Profile,
-    registered::{Operation, Prepared, RegisteredOperation},
+    registered::{Operation, Prepared, RegisteredOperation, ResultRecoveryPolicy},
 };
 use platform_client::{authz::PlatformConnectionScope, relay::ConnectorOperation};
 use rmcp::{
@@ -15,6 +17,18 @@ use std::{
     time::Duration,
 };
 use tonic::Status;
+
+const AGENTS_START_OPERATION: &str = "start_run";
+const AGENTS_START_ACTION: &str = "agents.runs.start";
+const AGENTS_READ_OPERATION: &str = "get_run";
+const AGENTS_READ_ACTION: &str = "agents.runs.read";
+const AGENTS_TARGET_KIND: &str = "agents.target";
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reconciliation {
+    AgentsStartRun { tool: String },
+}
 
 fn provider_error(error: &(dyn std::error::Error + 'static), message: &'static str) -> Status {
     // The SDK's public errors retain their typed transport error without exposing it through source().
@@ -86,13 +100,22 @@ pub struct McpOperation {
     pub tool: String,
     #[serde(default)]
     pub relay_context: bool,
+    #[serde(default)]
+    pub reconcile: Option<Reconciliation>,
+}
+
+struct RegisteredMcpOperation {
+    operation: RegisteredOperation,
+    tool: String,
+    relay_context: bool,
+    reconcile: Option<Reconciliation>,
 }
 
 pub struct Mcp {
     id: String,
     transport: Transport,
     credentials: Credentials,
-    operations: BTreeMap<String, (RegisteredOperation, String, bool)>,
+    operations: BTreeMap<String, RegisteredMcpOperation>,
 }
 
 pub(crate) fn validate(transport: &Transport, operations: &[McpOperation]) -> anyhow::Result<()> {
@@ -148,7 +171,85 @@ pub(crate) fn validate(transport: &Transport, operations: &[McpOperation]) -> an
             "invalid or duplicate MCP tool registration"
         );
     }
+    for entry in operations {
+        if let Some(Reconciliation::AgentsStartRun { tool }) = &entry.reconcile {
+            anyhow::ensure!(
+                entry.operation.name == AGENTS_START_OPERATION
+                    && entry.operation.action == AGENTS_START_ACTION
+                    && entry.operation.target.kind == AGENTS_TARGET_KIND
+                    && !entry.operation.read_only
+                    && entry.relay_context
+                    && tool == AGENTS_READ_OPERATION
+                    && matches!(
+                        transport,
+                        Transport::Http { authentication, .. }
+                        if !matches!(authentication, Authentication::None)
+                    ),
+                "invalid narrow Agents start_run reconciliation registration"
+            );
+            let reader = operations
+                .iter()
+                .find(|candidate| {
+                    candidate.operation.name == AGENTS_READ_OPERATION
+                        && candidate.tool == *tool
+                        && candidate.operation.read_only
+                        && candidate.relay_context
+                        && candidate.operation.action == AGENTS_READ_ACTION
+                        && candidate.operation.target.kind == entry.operation.target.kind
+                        && candidate.operation.target.id == entry.operation.target.id
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Agents start_run reconciliation requires a matching read-only get_run operation"
+                    )
+                })?;
+            // Ensure the paired get_run schema accepts the exact reconciliation query shape.
+            RegisteredOperation::new(reader.operation.clone())?
+                .normalize(br#"{"runId":"11111111-1111-4111-8111-111111111111"}"#)
+                .map_err(|_| {
+                    anyhow::anyhow!("reconciliation readback tool must accept runId UUID")
+                })?;
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn classify_agents_start_run_reconciliation(
+    operation_id: &str,
+    expected_target_id: &str,
+    output: Output,
+) -> ReconciliationOutcome {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.bytes) else {
+        return ReconciliationOutcome::Unconfirmed;
+    };
+    if value
+        .pointer("/structuredContent/kind")
+        .and_then(|v| v.as_str())
+        != Some("agent-run")
+        || value
+            .pointer("/structuredContent/targetId")
+            .and_then(|v| v.as_str())
+            != Some(expected_target_id)
+        || value
+            .pointer("/structuredContent/run/runId")
+            .and_then(|v| v.as_str())
+            != Some(operation_id)
+    {
+        return ReconciliationOutcome::Unconfirmed;
+    }
+    match value
+        .pointer("/structuredContent/run/status")
+        .and_then(|v| v.as_str())
+    {
+        Some("Rejected") => ReconciliationOutcome::ConfirmedFailed {
+            upstream_status: output.upstream_status,
+        },
+        Some(
+            "Pending" | "Running" | "Accepted" | "Succeeded" | "Failed" | "Cancelled"
+            | "needs_iteration" | "needs_human",
+        ) => ReconciliationOutcome::ConfirmedSucceeded(output),
+        _ => ReconciliationOutcome::Unconfirmed,
+    }
 }
 
 impl Mcp {
@@ -167,7 +268,12 @@ impl Mcp {
             let operation = RegisteredOperation::new(entry.operation)?;
             registered.insert(
                 operation.name().into(),
-                (operation, entry.tool, entry.relay_context),
+                RegisteredMcpOperation {
+                    operation,
+                    tool: entry.tool,
+                    relay_context: entry.relay_context,
+                    reconcile: entry.reconcile,
+                },
             );
         }
         Ok(Self {
@@ -184,10 +290,12 @@ impl Mcp {
         prepared: &Prepared,
         invocation: Option<&crate::connector::Invocation>,
     ) -> Result<Output, Status> {
-        let (operation, name, relay_context) = self
+        let entry = self
             .operations
             .get(&prepared.operation)
             .ok_or_else(|| Status::internal("normalized MCP operation missing"))?;
+        let operation = &entry.operation;
+        let name = &entry.tool;
         let mut cursor = None;
         let mut seen = BTreeSet::new();
         let mut matched = false;
@@ -231,7 +339,7 @@ impl Mcp {
             ));
         }
         let mut call = serde_json::json!({"name":name,"arguments":prepared.arguments});
-        if *relay_context {
+        if entry.relay_context {
             call["_meta"] = serde_json::json!({"io.proompteng.relay": invocation.ok_or_else(|| Status::internal("authorized invocation required"))?});
         }
         let result = service
@@ -327,14 +435,14 @@ impl Connector for Mcp {
     fn operations(&self, access: Option<&[PlatformConnectionScope]>) -> Vec<ConnectorOperation> {
         self.operations
             .values()
-            .filter_map(|(operation, _, _)| operation.discovery(&self.id, access))
+            .filter_map(|entry| entry.operation.discovery(&self.id, access))
             .collect()
     }
     fn normalize(&self, operation: &str, arguments: &[u8]) -> Result<Normalized, Status> {
         self.operations
             .get(operation)
             .ok_or_else(|| Status::not_found("MCP operation not registered"))?
-            .0
+            .operation
             .normalize(arguments)
     }
     async fn execute(&self, request: &Normalized, bearer: Option<&str>) -> Result<Output, Failure> {
@@ -352,5 +460,133 @@ impl Connector for Mcp {
             upstream_status: 0,
         })?
         .map_err(Failure::from)
+    }
+    fn result_recovery(&self, operation: &str) -> Option<ResultRecoveryPolicy> {
+        self.operations
+            .get(operation)
+            .and_then(|entry| entry.operation.result_recovery())
+    }
+    fn reconciliation_spec(&self, operation: &str) -> Option<ReconciliationSpec> {
+        let entry = self.operations.get(operation)?;
+        let Some(Reconciliation::AgentsStartRun { tool }) = &entry.reconcile else {
+            return None;
+        };
+        let reader = self.operations.get(tool)?;
+        Some(ReconciliationSpec {
+            action: reader.operation.action().to_owned(),
+        })
+    }
+    async fn reconcile(
+        &self,
+        operation: &str,
+        operation_id: &str,
+        request: &Normalized,
+        bearer: Option<&str>,
+    ) -> Result<ReconciliationOutcome, Failure> {
+        let Some(entry) = self.operations.get(operation) else {
+            return Ok(ReconciliationOutcome::Unconfirmed);
+        };
+        let Some(Reconciliation::AgentsStartRun { tool }) = &entry.reconcile else {
+            return Ok(ReconciliationOutcome::Unconfirmed);
+        };
+        let Some(reader) = self.operations.get(tool) else {
+            return Ok(ReconciliationOutcome::Unconfirmed);
+        };
+        let query = serde_json::to_vec(&serde_json::json!({ "runId": operation_id }))
+            .map_err(|_| Status::internal("encode reconciliation query"))?;
+        let normalized = reader.operation.normalize(&query)?;
+        let prepared: Prepared =
+            serde_json::from_slice(&normalized.prepared_request).map_err(|_| Failure {
+                status: Status::internal("invalid normalized reconciliation request"),
+                upstream_status: 0,
+            })?;
+        // Read-only reconciliation never repeats the original write and keeps started on any
+        // transport, timeout, or ambiguous provider response.
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.run(prepared, bearer, request.invocation.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(output)) => Ok(classify_agents_start_run_reconciliation(
+                operation_id,
+                &entry.operation.target().id,
+                output,
+            )),
+            Ok(Err(_)) | Err(_) => Ok(ReconciliationOutcome::Unconfirmed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mcp_output(structured: serde_json::Value) -> Output {
+        Output {
+            bytes: serde_json::to_vec(&json!({
+                "content": [{"type": "text", "text": "Lab agents"}],
+                "structuredContent": structured,
+            }))
+            .unwrap(),
+            content_type: "application/json".into(),
+            upstream_status: 0,
+        }
+    }
+
+    #[test]
+    fn agents_start_run_reconciliation_classifies_only_exact_bound_outcomes() {
+        let op = "11111111-1111-4111-8111-111111111111";
+        for status in [
+            "Pending",
+            "Running",
+            "Accepted",
+            "Succeeded",
+            "Failed",
+            "Cancelled",
+            "needs_iteration",
+            "needs_human",
+        ] {
+            let outcome = classify_agents_start_run_reconciliation(
+                op,
+                "agents/lab",
+                mcp_output(json!({
+                    "kind": "agent-run",
+                    "targetId": "agents/lab",
+                    "run": { "runId": op, "status": status },
+                })),
+            );
+            assert!(
+                matches!(outcome, ReconciliationOutcome::ConfirmedSucceeded(_)),
+                "expected ConfirmedSucceeded for {status}"
+            );
+        }
+
+        assert!(matches!(
+            classify_agents_start_run_reconciliation(
+                op,
+                "agents/lab",
+                mcp_output(json!({
+                    "kind": "agent-run",
+                    "targetId": "agents/lab",
+                    "run": { "runId": op, "status": "Rejected" },
+                })),
+            ),
+            ReconciliationOutcome::ConfirmedFailed { upstream_status: 0 }
+        ));
+
+        for ambiguous in [
+            json!({"kind": "agent-run", "targetId": "agents/lab", "run": {"runId": op, "status": "Unconfirmed"}}),
+            json!({"kind": "agent-run", "targetId": "agents/lab", "run": {"runId": "22222222-2222-4222-8222-222222222222", "status": "Running"}}),
+            json!({"kind": "agent-run", "targetId": "agents/other", "run": {"runId": op, "status": "Running"}}),
+            json!({"kind": "other", "targetId": "agents/lab", "run": {"runId": op, "status": "Running"}}),
+            json!({"kind": "agent-run", "targetId": "agents/lab", "run": {"runId": op, "status": "UnknownStatus"}}),
+        ] {
+            assert!(matches!(
+                classify_agents_start_run_reconciliation(op, "agents/lab", mcp_output(ambiguous)),
+                ReconciliationOutcome::Unconfirmed
+            ));
+        }
     }
 }

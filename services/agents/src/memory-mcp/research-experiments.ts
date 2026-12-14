@@ -16,8 +16,25 @@ const costTier = z
   .refine((metrics) => Object.keys(metrics).length > 0)
   .meta({ minProperties: 1 })
 
+const measured = (metrics: Record<string, unknown>) =>
+  Object.values(metrics).some((metric) => typeof metric === 'number')
+const developmentEvidence = z.object({
+  evidence_scope: z.literal('development'),
+  dev_metrics: costTier.refine(measured),
+  failure_modes: z.array(nonEmptyText).min(1),
+})
+
+export const structuredResearchNotes = (notes: string | null | undefined): Record<string, unknown> | undefined => {
+  if (!notes?.startsWith('{')) return undefined
+  try {
+    return JSON.parse(notes)
+  } catch {
+    return undefined
+  }
+}
+
 // Match the Python ExperimentRecord, with a full commit SHA and the optional S3 reference from its store adapter.
-export const researchExperimentSchema = z.strictObject({
+const experimentFields = {
   experiment_id: nonEmptyText.max(64).refine((value) => Buffer.byteLength(value) <= 64),
   date: z.iso.date().refine((value) => !value.startsWith('0000-')),
   git_commit: hex(40),
@@ -31,14 +48,27 @@ export const researchExperimentSchema = z.strictObject({
   verdict: z.enum(['PROMOTED', 'NO_PROMOTION']),
   holdout_cost_surface: z
     .record(costKey, costTier)
-    .refine((tiers) => Object.keys(tiers).length > 0)
-    .meta({ minProperties: 1 }),
+    .describe(
+      'Measured holdout metrics by cost tier. Use {} only for a development-only NO_PROMOTION with structured notes.',
+    ),
   artifact_s3_uri: pgText
     .trim()
     .regex(/^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\/[^\s?#]+$/)
     .optional(),
   artifact_sha256: hex(64),
-  notes: nonEmptyText.nullish(),
+  notes: nonEmptyText
+    .nullish()
+    .describe(
+      'For an empty holdout, supply JSON text with evidence_scope "development", dev_metrics including a finite number, and nonempty failure_modes.',
+    ),
+}
+
+export const researchExperimentSchema = z.strictObject(experimentFields).refine((record) => {
+  const evidence = structuredResearchNotes(record.notes)
+  const tiers = Object.values(record.holdout_cost_surface)
+  if (tiers.length === 0) return record.verdict === 'NO_PROMOTION' && developmentEvidence.safeParse(evidence).success
+  if (evidence?.evidence_scope === 'development') return false
+  return record.verdict !== 'PROMOTED' || tiers.some(measured)
 })
 
 type ResearchExperiment = z.output<typeof researchExperimentSchema>

@@ -108,6 +108,7 @@ func newAPIServer(config apiConfig) (*apiServer, error) {
 		server.codex = newCodexSupervisor(config.codexBinary, workspace.realRoot)
 		server.codex.bootID = config.evidence.BootID
 		server.codex.retainedBoot = retainedGuestWasReplaced()
+		server.codex.previewMCP = true
 		server.codex.browserMCP = server.browser != nil
 		server.codex.relayRoot = filepath.Join(config.homeRoot, ".tengri", "relay")
 		server.codex.start()

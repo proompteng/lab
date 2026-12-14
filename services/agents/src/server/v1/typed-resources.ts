@@ -2,6 +2,7 @@ import { Context, Data, Effect, Layer } from 'effect'
 
 import { buildDeliveryIdLabels } from '../agent-resource-labels'
 import { resolvePrimitiveKind, type ControlPlaneResourceKind } from '../control-plane-primitive-kinds'
+import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { errorResponse, okResponse, parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, normalizeNamespace } from '../primitives'
@@ -193,6 +194,28 @@ const normalizeTypedResourcePayload = (expectedKind: string, payload: Record<str
   const rawKind = asString(payload.kind)
   if (rawKind && !resourceKindMatches(rawKind, expectedKind)) {
     throw new TypedResourceKindMismatchError({ expectedKind, actualKind: rawKind })
+  }
+
+  if (expectedKind === 'AgentRun') {
+    const spec = asRecord(payload.spec)
+    const runtime = asRecord(spec?.runtime)
+    const runtimeType = asString(runtime?.type) ?? ''
+    const rawConfig = runtime?.config
+    if (rawConfig != null && !asRecord(rawConfig)) {
+      throw new TypedResourceInvalidRequestError({ message: 'spec.runtime.config must be an object' })
+    }
+    const workflowSteps = asRecord(spec?.workflow)?.steps
+    try {
+      validateExecutionConfig({
+        runtimeType,
+        runtimeConfig: asRecord(rawConfig),
+        hasWorkflow: Array.isArray(workflowSteps) && workflowSteps.length > 0,
+      })
+    } catch (error) {
+      throw new TypedResourceInvalidRequestError({
+        message: error instanceof Error ? error.message : 'invalid runtime.config.execution',
+      })
+    }
   }
 
   const namespace = normalizeNamespace(asString(metadataInput.namespace), 'agents')

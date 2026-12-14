@@ -327,11 +327,56 @@ impl RpcClient {
         })
     }
     pub async fn read_file(&self, path: &str) -> Result<FileContent, GuestError> {
+        let result = self.read_bytes(path, None).await?;
+        if result.download.is_some() {
+            return Err(GuestError::FileRevisionMismatch);
+        }
+        Ok(FileContent {
+            path: path.into(),
+            content: result.content,
+            content_type: result.content_type,
+            revision: result.revision,
+        })
+    }
+
+    pub(crate) async fn download(
+        &self,
+        path: &str,
+        range: proto::DownloadRange,
+    ) -> Result<proto::FileContent, GuestError> {
+        let result = self.read_bytes(path, Some(range.clone())).await?;
+        let info = result.download.as_ref().ok_or_else(|| GuestError::Api {
+            status: StatusCode::CONFLICT,
+            message: "Resume the workspace with the latest guest to download large files.".into(),
+        })?;
+        if info.offset != range.offset
+            || !is_file_revision(&info.version)
+            || (!range.version.is_empty() && range.version != info.version)
+            || info
+                .size
+                .checked_sub(info.offset)
+                .map(|remaining| remaining.min(u64::from(range.length)))
+                != Some(result.content.len() as u64)
+            || (info.size != 0 && result.content.is_empty())
+        {
+            return Err(GuestError::FileRevisionMismatch);
+        }
+        Ok(result)
+    }
+
+    async fn read_bytes(
+        &self,
+        path: &str,
+        download: Option<proto::DownloadRange>,
+    ) -> Result<proto::FileContent, GuestError> {
         let result = self
             .call(
                 "ReadFile",
                 path,
-                proto::Path { path: path.into() },
+                proto::FileRead {
+                    path: path.into(),
+                    download,
+                },
                 Some(GUEST_UNARY_TIMEOUT),
                 |mut client, request| async move { client.read_file(request).await },
             )
@@ -342,13 +387,9 @@ impl RpcClient {
             return Err(GuestError::ResponseTooLarge(MAX_GUEST_FILE_BYTES));
         }
         validate_revision_content(&result.revision, &result.content)?;
-        Ok(FileContent {
-            path: path.into(),
-            content: result.content,
-            content_type: result.content_type,
-            revision: result.revision,
-        })
+        Ok(result)
     }
+
     pub async fn write_file(
         &self,
         path: &str,

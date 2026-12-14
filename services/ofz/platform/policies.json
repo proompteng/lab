@@ -66,6 +66,29 @@
       ]
     },
     {
+      "kind": "atuin.history",
+      "nativeType": "atuin_history",
+      "workspaceScoped": true,
+      "relations": [
+        {
+          "name": "reader",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "contributor",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "reader_workspace",
+          "subjects": ["workspace"]
+        },
+        {
+          "name": "contributor_workspace",
+          "subjects": ["workspace"]
+        }
+      ]
+    },
+    {
       "kind": "kubernetes.namespace",
       "nativeType": "kubernetes_namespace",
       "workspaceScoped": true,
@@ -145,6 +168,20 @@
       "grantRelation": "canceller",
       "workspaceGrantRelation": "canceller_workspace",
       "resourceKind": "agents.target"
+    },
+    {
+      "id": "atuin.commands.read",
+      "permission": "read",
+      "grantRelation": "reader",
+      "workspaceGrantRelation": "reader_workspace",
+      "resourceKind": "atuin.history"
+    },
+    {
+      "id": "atuin.commands.contribute",
+      "permission": "contribute",
+      "grantRelation": "contributor",
+      "workspaceGrantRelation": "contributor_workspace",
+      "resourceKind": "atuin.history"
     },
     {
       "id": "kubernetes.status.read",

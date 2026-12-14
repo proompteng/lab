@@ -2,14 +2,14 @@ import { Schema } from 'effect'
 
 export const strictKnowledge = { onExcessProperty: 'error' } as const
 
-// Reject common credential and contact formats at the boundary. Review still has to exclude secrets and PII.
+// "risk-adjusted" contains "sk-" inside a word. Keep matching embedded provider prefixes and long keys.
 const safeText = (max: number) =>
   Schema.String.check(
     Schema.isMinLength(1),
     Schema.isMaxLength(max),
     Schema.isPattern(/\S/u),
     Schema.isPattern(
-      /^(?![\s\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\r\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\/\/|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}))[\s\S]*$/u,
+      /^(?![\s\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\r\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\/\/|[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}))[\s\S]*$/u,
     ),
   )
 
