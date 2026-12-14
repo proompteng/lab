@@ -173,12 +173,24 @@ a bundled outline from [Natural Earth](https://www.naturalearthdata.com/download
 
 ## Model and reasoning selection
 
-The chat defaults to `gpt-6.3-astra` with High reasoning. Its **Model** selector reads the signed-in guest's paginated
-`model/list` catalog. The **Reasoning effort** selector offers the advertised efforts, including Persistent when
-available. The browser saves both settings per agent and sends them on thread creation and every new turn.
+The chat defaults to `gpt-6.3-astra` with High reasoning. Click the model name to choose from the
+signed-in guest's paginated `model/list` catalog. Tengri excludes the retired Luna model. Saved Luna
+preferences return to the chat default. Click the effort label beside the model to adjust the slider.
+Arrow keys move between supported levels. Home and End move to the first and last levels. Use **∞** for
+Persistent when available, or the reset arrow for the selected model's default. The browser saves both settings per agent and sends them on thread creation and every new turn.
 Resuming history does not apply them.
 Changing models resets an incompatible effort to the selected model's default. New conversations keep the settings.
-An active turn keeps its original settings; the selectors become available after it finishes.
+An active turn keeps its original settings. The selectors become available after it finishes.
+
+Hover over or activate the ring beside the model to inspect context usage. It uses the most recent
+`thread/tokenUsage/updated` report for this thread and compares `last.totalTokens` with `modelContextWindow`.
+Until the guest reports both, the meter says no token count is available. Cumulative usage across the
+conversation is a separate measure.
+
+Tengri uses the regular arrow for links and controls, including menus outside the window.
+Keep specialized cursors for text, resizing, dragging and selecting preview targets. The desktop
+uses translucency for navigation, with an opaque reading pane. Turn on Reduce Transparency or
+Increase Contrast in the host operating system to use solid surfaces in browsers that report the preference.
 
 If the catalog fails to load, the chat displays the error with **Retry models** and blocks starting a new turn.
 Every supported guest exposes `model/list`; a missing RPC is a request failure, not a compatibility mode that drops

@@ -22,21 +22,36 @@ verbatim `chunks` mode, preserving their wording. Native Hindsight workers manag
 consolidation using their PostgreSQL operation queue. No paid external model provider or new orchestration
 service is required. Local Saigak provides embeddings and local Flamingo provides synthesis/consolidation.
 
+Hindsight sends `chat_template_kwargs.enable_thinking=false` to Flamingo for structured memory work. Its upstream
+30-second reflection call default is shorter than observed local responses, so production allows 180 seconds per call
+and 210 seconds for the reflection loop, inside the Agents client's 240-second synthesis deadline. Asynchronous
+consolidation allows 600 seconds per model call; its existing single-call concurrency cap still applies. Both Hindsight
+deployments carry an explicit config checksum so these environment settings take effect on rollout.
+
 Hybrid retrieval combines the existing canonical search with Hindsight results using reciprocal rank fusion.
 Hindsight references must match an active canonical revision, completed projection checksum and all requested
-scope filters. Explicit lexical retrieval remains available during an embedding/service outage. Hybrid retrieval
-reports a failed dependency rather than silently representing a partial search as healthy.
+scope filters. Explicit lexical retrieval remains available during an embedding/service outage. Normal hybrid
+retrieval first obtains the canonical 4096-dimensional query vector over Saigak's interactive lane, then runs
+canonical PostgreSQL search and Hindsight 1024-dimensional recall concurrently with Hindsight bounded to
+`AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS` (default 4 seconds, clamped well inside the caller's 15-second context
+deadline). If Hindsight times out, returns an upstream error, or returns a malformed payload while canonical
+search succeeds, retrieval returns the canonical notes with explicit `degraded` status and a diagnostic message
+rather than discarding usable notes or silently reporting full hybrid health. Caller cancellation and canonical
+embedding/database errors still fail explicitly.
 
 Reflection first recalls and validates a bounded source set. It then calls Hindsight with an exact allowlist of
 immutable `source:<UUID>:<revision>` tags. Only raw world/experience facts are eligible; mental-model and
 observation expansion are excluded. Linked Knowledge Banks are empty. The entire allowlist is checked again
 after generation and saved as page evidence. Every page read revalidates it, withholding the whole generated
 body when any source changes or retires. This proves source eligibility and version freshness; generated claims
-still require review against their evidence and current source code.
+still require review against their evidence and current source code. Synthesis (`memory_reflect`) and knowledge
+pages (`memory_page`) remain strict and never degrade silently when Hindsight is unavailable.
 
 ## Interfaces
 
-- Existing `/v1/memory-notes`, `retrieve_context`, `retrieve_memory` and note lifecycle operations retain their shapes.
+- Existing `/v1/memory-notes`, `retrieve_context`, `retrieve_memory` and note lifecycle operations preserve their
+  provenance and filtering contracts while surfacing explicit `status` (`ready` vs `degraded`) and diagnostic
+  messages whenever Hindsight recall degrades and canonical notes are returned.
 - `memory_reflect` answers a focused repository question and returns source IDs, revisions and checksums.
 - `memory_page` lists/reads named pages and creates or refreshes pages from a supplied source query.
 - `POST /v1/memory-knowledge` accepts `action: reflect` with `repository` and `query`, or `action: page`
@@ -56,8 +71,40 @@ official multiarch `ghcr.io/vectorize-io/hindsight-api:1.3.2-slim` image is pinn
 reranker downloads. A generated, retained ExternalSecret supplies private API authentication. Network policies
 limit Hindsight clients and restrict provider/database egress; there is no public Hindsight ingress.
 
+Saigak uses FP32 GPU BLAS intermediates for Qwen3-Embedding and validates the `import` precision canary.
+Because Ollama `0.40.19` executes embedding inputs serially on one GPU slot, Saigak's proxy (`argocd/applications/saigak/proxy.py`)
+enforces bounded shared scheduling, micro-batch splitting (`max_upstream_batch_size=1`), queue depth caps (`503`
+with `Retry-After`), per-class and `X-Saigak-Deadline-Ms` deadlines (`504`), client-disconnect cancellation, and
+Prometheus metrics (`/metrics`, `/stats`) without logging query content:
+
+- **Trustworthy traffic isolation**: Port `11434` is background-only and ignores priority headers. Port `11436` is
+  the interactive lane restricted by Kubernetes `NetworkPolicy` to `agents` (`control-plane` and `memory-mcp-gateway`),
+  `agents-hindsight` (`component: api` only, not `agents-hindsight-worker`), and `jangar`. Interactive callers also
+  auto-demote to background if they exceed single-query batch/character limits. A bounded burst cap
+  (`interactive_burst_limit=4`) ensures background Atlas indexing and Hindsight backfill cannot starve indefinitely.
+- **Hindsight split query/passage lanes**: `agents-hindsight` API enables Hindsight v1.3.2 `SplitEmbeddings`
+  for interactive recall with a dedicated query concurrency cap (`4`) and retry cap (`1`), decoupled from the
+  passage retain semaphore (`1`) and `agents-hindsight-worker`. Once `Application/saigak` (which uses manual
+  Argo CD sync) is reconciled with port `11436`, setting `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL` on
+  `agents-hindsight` API and `OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL` in `argocd/applications/agents/values.yaml`
+  to `http://saigak.saigak.svc.cluster.local:11436/v1` cuts interactive queries onto the priority lane (egress
+  NetworkPolicies for TCP `11436` are pre-provisioned on both workloads), while note persistence explicitly marks
+  `background`.
+- **Verified 4096-to-1024 interactive query reuse**: Hindsight v1.3.2's public `RecallRequest` schema does not accept
+  a precomputed `query_embedding`. Because Agents embeds the exact query at 4096 dimensions immediately before
+  Hindsight requests the same query at 1024 dimensions (empty default `query_prefix`, `encoding_format="float"`),
+  Saigak maintains a short bounded (15s TTL, 256-entry LRU) interactive reuse cache keyed by exact
+  `(model, model_digest, readiness_generation, user_scope, sha256)` plus exact UTF-8 string equality. Hits for
+  `dimensions=1024` or `2048` slice and L2-normalize the validated 4096-d vector (verified live against Saigak
+  Ollama `0.40.19` across 7 test queries at max absolute error <= `5.91e-8`, cosine >= `0.9999999999999991`, and
+  0 ranking mismatches) and re-validate finiteness/norm before returning. Multi-input batches, background traffic,
+  `/api/embed`, custom dimensions outside `{1024, 2048}`, non-float encoding, mismatched `user` scopes, and
+  over-limit truncated queries are never reused and always execute directly on Ollama. Readiness invalidation or
+  model digest changes flush the cache immediately.
+
 Canonical `agents-db-next` and derived `agents-hindsight-db` each run three CNPG instances on distinct hosts.
-Quorum synchronous replication requires one standby acknowledgement, with failover quorum enabled. Daily
+Quorum synchronous replication requires one standby acknowledgement, with failover quorum enabled.
+Planned primary updates use a standby switchover. Daily
 cold Ceph volume snapshots prefer a standby, temporarily fencing that instance while the other two serve.
 WAL is colocated with PGDATA, making each cold snapshot independently restorable without a WAL archive.
 If no suitable standby exists, CNPG's prefer-standby policy falls back to the primary. Snapshots share the storage failure domain and are retained by
@@ -73,7 +120,8 @@ Do not manually bump release digests or apply production workload manifests from
 `agents-memory-projector:9098/status` exposes canonical total, active total, current projected revisions,
 pending events, failed events and oldest pending age. `/metrics` exposes the same gauges with the
 `agents_memory_knowledge_` prefix. `/health/live` is process liveness; `/health/ready` checks recent DB work.
-The memory gateway `/readyz` checks both the canonical database and authenticated Hindsight bank.
+The memory gateway `/readyz` checks both the canonical database and the authenticated Hindsight bank
+configuration endpoint (`GET /v1/default/banks/agents/config`). The bank root supports writes, not GET.
 Cluster Alloy scrapes both projectors into Mimir. Alerts cover loss of every projector and pending revisions
 without progress; the availability alert activates after the deployment exists.
 

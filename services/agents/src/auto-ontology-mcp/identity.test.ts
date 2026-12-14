@@ -232,21 +232,23 @@ describe('Auto Ontology MCP projected identity', () => {
       },
     })
     expect(runnerBindings.agents).not.toHaveProperty('google')
-    expect(
-      resolveAutoOntologyRunnerPolicy(
-        resolveAutoOntologyGatewayConfig({ AUTO_ONTOLOGY_API_TOKEN: 'auto_ontology_test' }),
-      ).runnerBindings,
-    ).toEqual({
+    const defaultPolicy = resolveAutoOntologyRunnerPolicy(
+      resolveAutoOntologyGatewayConfig({ AUTO_ONTOLOGY_API_TOKEN: 'auto_ontology_test' }),
+    )
+    expect(defaultPolicy.runnerBindings).toEqual({
       agents: {
         codex: 'codex-auto-ontology-runner',
         anypi: 'anypi-auto-ontology-runner',
       },
     })
+    expect(defaultPolicy.canReadObservability({ namespace: 'agents', serviceAccount: 'agy-ultra' })).toBe(false)
     expect(canReadObservability({ namespace: 'agents', serviceAccount: 'codex-auto-ontology-runner' })).toBe(true)
+    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'agy-ultra' })).toBe(true)
     expect(canReadObservability({ namespace: 'agents', serviceAccount: 'google-triage-runner' })).toBe(false)
     expect(canReadObservability({ namespace: 'agents', serviceAccount: 'anypi-auto-ontology-runner' })).toBe(false)
-    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'agy-ultra' })).toBe(false)
+    expect(canReadObservability({ namespace: 'private', serviceAccount: 'private-runner' })).toBe(false)
     expect(canReadObservability({ namespace: 'other', serviceAccount: 'codex-auto-ontology-runner' })).toBe(false)
+    expect(canReadObservability({ namespace: 'other', serviceAccount: 'agy-ultra' })).toBe(false)
 
     const verifyProvider = (providerName: string, serviceAccount: string, namespace = 'agents') => {
       const resources = new Map<string, Record<string, unknown>>([

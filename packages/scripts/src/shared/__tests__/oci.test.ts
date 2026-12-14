@@ -1360,6 +1360,8 @@ describe('native OCI build workflows', () => {
     expect(repoFileExists('nix/images/symphony.nix')).toBe(false)
     expect(repoFileExists('.github/workflows/symphony-build-push.yaml')).toBe(false)
     expect(repoFileExists('.github/workflows/symphony-ci.yml')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-post-deploy-verify.yml')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony')).toBe(false)
     expect(repoFileExists('packages/scripts/src/symphony/build-image.ts')).toBe(false)
     expect(repoFileExists('packages/scripts/src/symphony/resolve-release-metadata.ts')).toBe(false)
     expect(openaiCodexCliModule).toContain('pname = "openai-codex-cli"')

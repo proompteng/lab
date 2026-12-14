@@ -43,6 +43,7 @@ spec:
   instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
   affinity:
     enablePodAntiAffinity: true
     podAntiAffinityType: required
@@ -136,10 +137,20 @@ data:
   HINDSIGHT_API_LLM_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
   HINDSIGHT_API_LLM_MODEL: qwen38-flash-next-flamingo
   HINDSIGHT_API_LLM_API_KEY: local
+  # Use the model's direct response mode for structured memory work. Keep the
+  # reflect operation inside the gateway's 240-second client deadline, while
+  # asynchronous consolidation can finish larger batches without retrying them.
+  HINDSIGHT_API_LLM_EXTRA_BODY: '{"chat_template_kwargs":{"enable_thinking":false}}'
+  HINDSIGHT_API_CONSOLIDATION_LLM_TIMEOUT: "600"
+  HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "180"
+  HINDSIGHT_API_REFLECT_WALL_TIMEOUT: "210"
   HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
   HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
   HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: qwen3-embedding-saigak:8b
   HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS: "1024"
+  # Release the shared GPU between inputs so bulk retention cannot queue a large batch ahead of queries.
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE: "1"
+  HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS: "1"
   HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: local
   HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY: '{"encoding_format":"float"}'
   HINDSIGHT_API_RERANKER_PROVIDER: rrf
@@ -165,7 +176,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
       annotations:
-        checksum/config-version: v1.3.2-1
+        checksum/config-version: v1.3.2-3
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -192,6 +203,12 @@ spec:
             - name: HINDSIGHT_API_TENANT_API_KEY
               valueFrom:
                 secretKeyRef: {name: agents-hindsight-auth, key: api-key}
+            # Give interactive recall queries their own SplitEmbeddings semaphore separate from
+            # passage retain/workers; base URL cuts over to Saigak :11436 once saigak is synced.
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
+              value: "4"
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_RETRIES
+              value: "1"
           ports: [{name: http, containerPort: 8888}]
           startupProbe:
             httpGet: {path: /health/ready, port: http}
@@ -220,7 +237,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
       annotations:
-        checksum/config-version: v1.3.2-1
+        checksum/config-version: v1.3.2-3
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -328,6 +345,22 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: flamingo}
       ports: [{protocol: TCP, port: 8000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-hindsight-api-interactive-egress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: saigak}
+      ports: [{protocol: TCP, port: 11436}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

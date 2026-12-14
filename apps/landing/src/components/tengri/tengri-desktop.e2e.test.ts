@@ -916,37 +916,43 @@ async function selectOption(page: Page, picker: Locator, label: string) {
   await expect(page.getByRole('listbox')).toHaveCount(0)
 }
 
+async function chooseEffort(page: Page, trigger: Locator, name: 'Low' | 'Medium' | 'High' | 'Persistent') {
+  await trigger.click()
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  if (name === 'Persistent') {
+    await exactButton(page, 'Persistent').click()
+  } else {
+    await slider.press('Home')
+    if (name !== 'Low') await slider.press('ArrowRight')
+    if (name === 'High') await slider.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', name)
+  }
+  await expect(trigger).toHaveText(name)
+  await page.keyboard.press('Escape')
+  await expect(slider).toHaveCount(0)
+}
 test('opens composer menus above the picker and supports keyboard selection on desktop and mobile', async ({
   page,
 }) => {
   await visitDesktop(page)
   const model = page.getByRole('combobox', { name: 'Model', exact: true })
   await expect(model).toBeEnabled()
-  const triggerStyle = (control: Locator) =>
-    control.evaluate((element) => {
-      const style = getComputedStyle(element)
-      return {
-        background: style.backgroundColor,
-        radius: style.borderRadius,
-        height: style.height,
-        padding: style.padding,
-        fontSize: style.fontSize,
-        fontWeight: style.fontWeight,
-        lineHeight: style.lineHeight,
-        gap: style.columnGap,
-        color: style.color,
-        opacity: style.opacity,
-        iconColor: getComputedStyle(element.querySelector('svg')!).color,
-      }
-    })
-  const modelStyle = await triggerStyle(model)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Approvals', exact: true }))).toEqual(modelStyle)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Reasoning effort', exact: true }))).toEqual(modelStyle)
+  const effortButton = page.getByRole('button', { name: /^Reasoning effort,/ })
+  const approvals = page.getByRole('combobox', { name: 'Approvals', exact: true })
+  for (const control of [model, effortButton, approvals]) {
+    await expect(control).toHaveCSS('cursor', 'default')
+    await expect(control).toHaveCSS('height', '32px')
+    await expect(control).toHaveCSS('opacity', '1')
+  }
+  const modelRect = (await model.boundingBox())!
+  const effortRect = (await effortButton.boundingBox())!
+  expect(modelRect.x + modelRect.width).toBeCloseTo(effortRect.x, 0)
+  expect(modelRect.y).toBeCloseTo(effortRect.y, 0)
   await model.focus()
   await model.press('ArrowUp')
   const menu = page.getByRole('listbox')
   await expect(menu).toBeVisible()
-  await expect(page.getByRole('option', { name: 'GPT-6.3-Astra', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('option', { name: 'GPT-6.3 Astra', exact: true })).toHaveAttribute(
     'aria-selected',
     'true',
   )
@@ -962,21 +968,23 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await model.press('ArrowDown')
   await expect(menu).toBeVisible()
   await page.keyboard.press('End')
-  await expect(page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })).toBeFocused()
+  await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
   await expect(menu).toHaveCount(0)
-  const reasoning = page.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  const reasoning = page.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(reasoning).toHaveText('Low')
   await page.setViewportSize({ width: 390, height: 680 })
   await reasoning.click()
-  await expect(menu).toBeVisible()
-  const mobileBounds = (await menu.boundingBox())!
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  const mobileBounds = (await page.getByRole('dialog').filter({ has: slider }).boundingBox())!
   expect(mobileBounds.x).toBeGreaterThanOrEqual(0)
   expect(mobileBounds.x + mobileBounds.width).toBeLessThanOrEqual(390)
-
-  await page.getByRole('option', { name: 'Medium', exact: true }).click()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Medium')
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await page.keyboard.press('Escape')
+  await expect(reasoning).toHaveText('Medium')
   await expect(reasoning).toBeFocused()
 })
 
@@ -991,7 +999,7 @@ test('keeps composer menus clickable after repeated desktop window switches', as
   const tengri = desktopWindow(page, 'Tengri')
   expect(Number(await tengri.locator('..').evaluate((element) => getComputedStyle(element).zIndex))).toBeGreaterThan(50)
   await model.click()
-  const option = page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })
+  const option = page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })
   await expect(option).toBeVisible()
   expect(
     await option.evaluate((element) => {
@@ -1000,17 +1008,17 @@ test('keeps composer menus clickable after repeated desktop window switches', as
     }),
   ).toBe(true)
   await option.click()
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
 })
 
 test('selects and persists Codex models and reasoning for subsequent turns', async ({ page }) => {
   const mock = await visitDesktop(page, { preserveDraftStorageOnReload: true, paginateCodexModels: true })
   const tengri = desktopWindow(page, 'Tengri')
   const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
-  const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+  const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
   await expect(model).toBeEnabled()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('High')
+  await expect(reasoning).toHaveText('High')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
@@ -1032,7 +1040,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   for (const picker of [approvals, model, reasoning]) {
     await expect(picker).toHaveCSS('opacity', '1')
     await expect(picker).toHaveCSS('color', approvalColor)
-    await expect(picker.locator('svg')).toHaveCSS('color', approvalColor)
+    if (picker !== reasoning) await expect(picker.locator('svg').first()).toHaveCSS('color', approvalColor)
   }
 
   await emitCodexEvent(page, {
@@ -1041,27 +1049,31 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     rawJson: '{"params":{"turn":{"id":"turn-1","status":"completed"}}}',
   })
   await expect(model).toBeEnabled()
-  await selectOption(page, reasoning, 'Persistent')
+  await chooseEffort(page, reasoning, 'Persistent')
   await page.reload()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Persistent')
+  await expect(reasoning).toHaveText('Persistent')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
     .toEqual({ action: 'resume-thread', agentId: 'microvm-ada', threadId: 'thread-1' })
-  await selectOption(page, model, 'GPT-5.6 Luna')
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  await selectOption(page, model, 'GPT-6.2 Sol')
+  await expect(reasoning).toHaveText('Low')
   await reasoning.click()
-  await expect(page.getByRole('listbox')).toBeVisible()
-  await expect(page.getByRole('option', { name: 'High', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('option', { name: 'Persistent', exact: true })).toHaveCount(0)
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  await expect(slider).toHaveAttribute('max', '1')
+  await expect(exactButton(page, 'Persistent')).toHaveCount(0)
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await slider.press('Home')
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('listbox')).toHaveCount(0)
+  await expect(slider).toHaveCount(0)
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Use the selected model')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
     .poll(() => mock.calls('send-turn').at(-1))
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'low',
       text: 'Use the selected model',
     })
@@ -1097,7 +1109,7 @@ for (const savedThread of [false, true]) {
       options.codexModelsError = undefined
       await tengri.getByRole('button', { name: 'Retry models' }).click()
       await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeEnabled()
-      await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'High')
+      await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'High')
       await tengri.getByRole('button', { name: 'Send message' }).click()
       await expect
         .poll(() => mock.calls('send-turn').at(-1))
@@ -1408,7 +1420,7 @@ for (const unavailable of ['model', 'effort']) {
       localStorage.setItem(
         'tengri-codex-options:microvm-ada',
         JSON.stringify({
-          model: unavailable === 'model' ? 'removed-model' : 'gpt-5.6-luna',
+          model: unavailable === 'model' ? 'removed-model' : 'gpt-6.2-sol',
           reasoningEffort: 'high',
         }),
       )
@@ -1427,16 +1439,16 @@ for (const unavailable of ['model', 'effort']) {
     await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
     const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
     await expect(model).toBeEnabled()
-    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3-Astra')
-    const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
+    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3 Astra')
+    const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
     await expect(reasoning).toBeEnabled()
-    await selectOption(page, reasoning, 'Low')
+    await chooseEffort(page, reasoning, 'Low')
     expect(mock.calls('create-thread')).toHaveLength(0)
     await tengri.getByRole('button', { name: 'Send message' }).click()
     await expect
       .poll(() => mock.calls('send-turn')[0])
       .toMatchObject({
-        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-5.6-luna',
+        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-6.2-sol',
         reasoningEffort: 'low',
       })
   })
@@ -1450,7 +1462,7 @@ test('keeps an unavailable default visible until the user selects an available m
   await expect(model.locator('[data-slot="select-value"]')).toHaveText('gpt-6.3-astra (unavailable)')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
-  await selectOption(page, model, 'GPT-5.6 Luna')
+  await selectOption(page, model, 'GPT-6.2 Sol')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeEnabled()
   await expect(tengri.getByRole('alert')).toHaveCount(0)
 })
@@ -1496,13 +1508,10 @@ test('keeps the application menu and status controls separate on narrow viewport
   const desktopStatus = page.getByLabel('Desktop status')
   const tengriMenu = applicationMenu.getByRole('menuitem', { name: 'Tengri menu' })
   await expect(tengriMenu).toBeVisible()
-  await expect
-    .poll(() =>
-      tengriMenu
-        .locator('img')
-        .evaluate((image) => image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0),
-    )
-    .toBe(true)
+  const mark = tengriMenu.locator('svg')
+  await expect(mark).toBeVisible()
+  await expect(mark).toHaveCSS('width', '20px')
+  expect(await mark.evaluate((node) => (node as SVGSVGElement).getBBox().width)).toBeGreaterThan(18)
   await expect(applicationMenu.getByRole('menuitem', { name: 'Tengri', exact: true })).toBeVisible()
   await expect(applicationMenu.getByRole('menuitem', { name: 'File', exact: true, includeHidden: true })).toBeHidden()
   await expect(applicationMenu.getByRole('menuitem', { name: 'Help', exact: true, includeHidden: true })).toBeHidden()
@@ -2262,7 +2271,7 @@ for (const width of [320, 390, 1440]) {
     } finally {
       mock.releaseHeldCodexModels()
     }
-    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
     expect(await bounds()).toEqual(before)
   })
 }
@@ -2556,7 +2565,9 @@ test('keeps sending, steering, and stopping in the composer', async ({ page }) =
   const buttons = composer.getByRole('button')
   const action = composer.getByRole('button', { name: /^(Send message|Steer turn|Stop response)$/ })
   await expect(exactButton(composer, 'Attach images')).toBeEnabled()
-  await expect(buttons).toHaveCount(2)
+  await expect(composer.getByRole('button', { name: /^Context window,/ })).toHaveCount(1)
+  await expect(composer.getByRole('button', { name: /^Reasoning effort,/ })).toHaveCount(1)
+  await expect(buttons).toHaveCount(4)
   await expect(action).toHaveCount(1)
   await expect(action).toHaveAccessibleName('Send message')
   await expect(action).toBeDisabled()
@@ -3921,6 +3932,8 @@ test('shows native-feeling unauthenticated and create-agent states', async ({ pa
   await visitDesktop(page, { authenticated: false })
   const signIn = page.getByRole('dialog', { name: 'Sign in to Tengri' })
   await expect(signIn).toBeVisible()
+  await expect(page.getByText('Private workspace', { exact: true })).toHaveCount(0)
+  await expect(page.locator('[data-tengri-gate] header svg')).toHaveCount(1)
   const signInControls = signIn.getByRole('group', { name: 'Window controls' }).getByRole('button')
   await expect(signInControls).toHaveCount(3)
   for (const button of await signInControls.all()) await expect(button).toBeDisabled()
@@ -4908,18 +4921,18 @@ test('prepares suggested prompts and grows multiline drafts without sending them
   await expect.poll(async () => (await prompt.boundingBox())!.height).toBeGreaterThan(initialHeight)
   expect((await prompt.boundingBox())!.height).toBeLessThanOrEqual(160)
   expect(mock.calls('send-turn')).toHaveLength(0)
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-5.6 Luna')
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-6.2 Sol')
+  await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await page.setViewportSize({ width: 390, height: 680 })
   await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeInViewport()
-  await expect(tengri.getByRole('combobox', { name: 'Reasoning effort' })).toBeInViewport()
+  await expect(tengri.getByRole('button', { name: /^Reasoning effort,/ })).toBeInViewport()
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeInViewport()
   expect(await tengri.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await prompt.press('Enter')
   await expect
     .poll(() => mock.calls('send-turn')[0])
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'medium',
       text: Array.from({ length: 12 }, (_, index) => `Draft line ${index + 1}`).join('\n'),
     })
@@ -6993,7 +7006,7 @@ test('retains pasted images and text after a failed send and supports retry', as
   await expect(prompt).toHaveValue('Inspect this screenshot')
   await expect(page.getByRole('list', { name: 'Image attachments' }).getByRole('img')).toHaveCount(1)
   const original = mock.calls('send-turn')[0]
-  await selectOption(page, page.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await chooseEffort(page, page.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await exactButton(page, 'Send message').click()
   await expect.poll(() => mock.calls('send-turn').length).toBe(2)
   const retry = mock.calls('send-turn')[1]

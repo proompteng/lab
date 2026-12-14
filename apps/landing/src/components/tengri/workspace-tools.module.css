@@ -29,7 +29,7 @@
   gap: 7px;
   flex: none;
   border-radius: 9px;
-  cursor: pointer;
+  cursor: default;
   transition:
     background-color 130ms ease,
     color 130ms ease,

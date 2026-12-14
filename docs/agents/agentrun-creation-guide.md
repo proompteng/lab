@@ -115,9 +115,13 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. Submit directly with
-`agentctl run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in without
-user-supplied model secrets.
+Use direct Kubernetes authentication for the Ofz-authorized `agy-ultra` Agent in `agents` (shared control-plane API
+submissions via `agents-sa` are denied for Ofz-protected providers). Submit directly with
+`agentctl --kube ... run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in
+without user-supplied model secrets. Arbitrary `AgentRun` names are supported once Ofz provider authorization is active;
+owner-authorized native `Swarm` resources may also delegate `agy-ultra` to scoped members via single-assignment Ofz
+leases. See [provider-authorization.md](provider-authorization.md) for the complete Ofz + Kubernetes admission design,
+prerequisites, staged rollout, and rollback procedure.
 
 ```bash
 agentctl --kube --context galactic-tailscale -n agents run submit \
