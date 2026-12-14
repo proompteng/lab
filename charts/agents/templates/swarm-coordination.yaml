@@ -18,6 +18,9 @@ spec:
     metadata:
       labels:
         {{- include "agents.swarmSelectorLabels" . | nindent 8 }}
+        {{- if .Values.providerAuthorization.enabled }}
+        spiffe.io/spire-managed-identity: "true"
+        {{- end }}
       {{- with (include "agents.rolloutChecksumAnnotations" .) }}
       annotations:
         {{- . | nindent 8 }}
@@ -73,14 +76,31 @@ spec:
                   name: {{ include "agents.databaseSecretName" . }}
                   key: {{ include "agents.databaseSecretKey" . }}
               {{- end }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: OFZ_GRPC_ENDPOINT
+              value: {{ .Values.providerAuthorization.ofzEndpoint | quote }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ .Values.providerAuthorization.spiffeSocketPath | quote }}
+            - name: SPIFFE_ID
+              value: {{ printf "spiffe://%s/ns/%s/sa/%s" (.Values.providerAuthorization.spiffeTrustDomain | default "proompteng.ai") $namespace $name | quote }}
+            {{- end }}
             {{- if .Values.database.caSecret.name }}
             - name: PGSSLROOTCERT
               value: "/etc/agents/ca/{{ .Values.database.caSecret.key | default "ca.crt" }}"
+            {{- end }}
+          {{- if or .Values.database.caSecret.name .Values.providerAuthorization.enabled }}
           volumeMounts:
+            {{- if .Values.database.caSecret.name }}
             - name: db-ca
               mountPath: /etc/agents/ca
               readOnly: true
             {{- end }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+            {{- end }}
+          {{- end }}
           ports:
             - name: swarm
               containerPort: 8092
@@ -96,10 +116,18 @@ spec:
           resources:
             requests: { cpu: 50m, memory: 96Mi }
             limits: { memory: 512Mi }
-      {{- if .Values.database.caSecret.name }}
+      {{- if or .Values.database.caSecret.name .Values.providerAuthorization.enabled }}
       volumes:
+        {{- if .Values.database.caSecret.name }}
         - name: db-ca
           secret:
             secretName: {{ .Values.database.caSecret.name }}
+        {{- end }}
+        {{- if .Values.providerAuthorization.enabled }}
+        - name: workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
+        {{- end }}
       {{- end }}
 {{- end }}

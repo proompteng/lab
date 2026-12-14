@@ -4,9 +4,10 @@ import {
   codexSelectionSchema,
   defaultCodexSelection,
   parseCodexModelPage,
+  type TengriCodexModel,
 } from './codex-models'
 
-const model = {
+const model: TengriCodexModel = {
   model: 'gpt-6.3-astra',
   displayName: 'GPT-6.3-Astra',
   description: 'A coding model',
@@ -18,6 +19,17 @@ const model = {
 }
 
 describe('Codex model selection', () => {
+  test('retires Luna from the model catalog and stored preferences without losing pagination', () => {
+    const retired = { ...model, model: 'gpt-5.6-luna', displayName: 'GPT-5.6 Luna' }
+    const page = parseCodexModelPage(JSON.stringify({ data: [retired, model], nextCursor: 'second' }))
+    expect(page).toEqual({ models: [model], nextCursor: 'second' })
+    const preference = { model: retired.model, reasoningEffort: 'high' as const }
+    expect(codexSelectionSchema.safeParse(preference).success).toBe(false)
+    expect(
+      codexOptionsForSelection(preference, [...page.models, { ...page.models[0]!, model: retired.model }]),
+    ).toBeNull()
+  })
+
   test('rejects an inherited native-default preference so storage resets to the explicit High default', () => {
     expect(codexSelectionSchema.safeParse({ model: 'gpt-6.3-astra', reasoningEffort: 'default' }).success).toBe(false)
     expect(defaultCodexSelection().reasoningEffort).toBe('high')

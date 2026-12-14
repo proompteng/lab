@@ -42,6 +42,7 @@ import {
 import { CodeWorkbench } from './code-workbench'
 import { type CodeOpenRequest, updateDirtyCodeWindows } from './code-editor-model'
 import { ConfirmationDialog } from './confirmation-dialog'
+import { hasDesignSamples } from './design-samples'
 import { DesktopDock } from './desktop-dock'
 import { DesktopWindowFrame } from './desktop-window'
 import {
@@ -262,7 +263,7 @@ export function ReadyDesktop({
   const focusDesktopWindow = useCallback((id: string) => dispatch({ type: 'focus', id }), [])
   const [busyAction, setBusyAction] = useState<'delete' | 'sign-out' | 'sleep' | null>(null)
   useEffect(() => {
-    if (busyAction !== null) return
+    if (busyAction !== null || (process.env.NODE_ENV === 'development' && hasDesignSamples(agent.id))) return
     const controller = new AbortController()
     let pending = true
     void renewWorkspaceConnections(agent.id, controller.signal).finally(() => {
@@ -1068,7 +1069,7 @@ function DesktopWallpaper() {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 bg-[#161827] bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center"
+      className="pointer-events-none absolute inset-0 bg-[#161827] tengri-wallpaper bg-cover bg-center"
     />
   )
 }

@@ -5,6 +5,8 @@ resources:
   - pgadmin-auth-sealedsecret.yaml
   - pgadmin-oidc-configmap.yaml
   - pgadmin-oidc-sealedsecret.yaml
+  - pgadmin-rbac.yaml
+  - cnpg-ca-sync.yaml
   - ingressroute-pgadmin-k8s-private.yaml
 helmCharts:
   - name: pgadmin4

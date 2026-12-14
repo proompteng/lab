@@ -316,7 +316,7 @@ export function DesktopDock({
     >
       <motion.span
         aria-hidden="true"
-        className="pointer-events-none absolute -inset-px rounded-[26px] border border-white/[0.16] bg-[linear-gradient(165deg,rgba(105,106,123,0.48),rgba(39,40,48,0.58))] shadow-[0_12px_32px_rgba(0,0,0,0.25),inset_0_1px_0_rgba(255,255,255,0.18),inset_0_-1px_0_rgba(255,255,255,0.08)] backdrop-blur-2xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
+        className="tengri-dock-glass pointer-events-none absolute -inset-px rounded-[26px] border"
         style={{ scaleX: plateScale }}
       />
       {items.map(({ app, ref }) => (
