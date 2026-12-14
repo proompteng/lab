@@ -1,3 +1,4 @@
+import { parseAgyOrchestratorStatus, type AgyOrchestratorStatus } from '../../agy-model'
 import { parseRunnerTelemetry, type RunnerTelemetry } from '../../runner-telemetry'
 import { asRecord, asString, readNested } from '../primitives'
 import type { KubernetesClient } from '../kube-types'
@@ -24,6 +25,8 @@ export type RunnerTerminalStatus = {
   turnId?: string
   model?: string
   effort?: string
+  orchestrator?: AgyOrchestratorStatus
+  finishedReason?: string
   cwd?: string | null
   artifacts?: {
     statusPath?: string
@@ -92,6 +95,7 @@ export const parseRunnerTerminalStatus = (value: unknown): RunnerTerminalStatus 
           truncated: rawResult.truncated === true || resultText.length > AGENT_RUNNER_RESULT_PREVIEW_CHARS,
         }
       : undefined
+  const orchestrator = record.orchestrator === undefined ? undefined : parseAgyOrchestratorStatus(record.orchestrator)
   return {
     status: status as RunnerTerminalPhase,
     ...(telemetry ? { telemetry } : {}),
@@ -106,6 +110,8 @@ export const parseRunnerTerminalStatus = (value: unknown): RunnerTerminalStatus 
     ...(asString(record.turnId) ? { turnId: asString(record.turnId) as string } : {}),
     ...(asString(record.model) ? { model: asString(record.model) as string } : {}),
     ...(asString(record.effort) ? { effort: asString(record.effort) as string } : {}),
+    ...(orchestrator ? { orchestrator } : {}),
+    ...(asString(record.finishedReason) ? { finishedReason: asString(record.finishedReason) as string } : {}),
     ...(normalizeNullableString(record.cwd) !== undefined ? { cwd: normalizeNullableString(record.cwd) } : {}),
     ...(artifacts ? { artifacts } : {}),
     ...(result ? { result } : {}),
@@ -293,6 +299,8 @@ export const runnerStatusForAgentRunStatus = (status: RunnerTerminalStatus): Rec
   ...(status.turnId ? { turnId: status.turnId } : {}),
   ...(status.model ? { model: status.model } : {}),
   ...(status.effort ? { effort: status.effort } : {}),
+  ...(status.orchestrator ? { orchestrator: status.orchestrator } : {}),
+  ...(status.finishedReason ? { finishedReason: status.finishedReason } : {}),
   ...(status.cwd !== undefined ? { cwd: status.cwd } : {}),
   ...(status.artifacts ? { artifacts: status.artifacts } : {}),
   ...(status.error ? { error: status.error } : {}),

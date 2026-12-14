@@ -414,4 +414,34 @@ describe('runner log summary', () => {
     expect(parsed.assistantMessageComplete).toBe(true)
     expect(parsed.prUrls).toEqual(['https://github.com/proompteng/lab/pull/515'])
   })
+
+  it('extracts orchestrator planner, executor, and handoff metadata from agy-cli terminal status', () => {
+    const status = {
+      provider: 'agy-ultra',
+      adapter: 'agy-cli',
+      status: 'succeeded',
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      result: { text: 'Verified Orchestrator Neon.', truncated: false },
+    }
+    const parsed = parseRunLogs('', status)
+    expect(parsed).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      assistantMessage: 'Verified Orchestrator Neon.',
+      assistantMessageComplete: true,
+    })
+  })
 })

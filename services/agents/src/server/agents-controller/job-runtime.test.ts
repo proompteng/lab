@@ -2467,4 +2467,173 @@ describe('agents controller job-runtime module', () => {
       expect(rejectKube.apply).not.toHaveBeenCalled()
     }
   })
+
+  it('defaults subscription agy-cli providers to Orchestrator Neon XHigh and honors explicit parameter overrides', async () => {
+    const submitAgy = async (
+      agy: Record<string, unknown>,
+      parameters: Record<string, string> = {},
+    ): Promise<Record<string, unknown>> => {
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-orch-test', uid: 'uid-orch-test', namespace: 'agents' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: { type: 'agy-cli', agy },
+            workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+          },
+        },
+        { text: 'Verify settings' },
+        null,
+        'agents',
+        'registry.example/agents-codex-runner:standard',
+        'job',
+        { parameters },
+      )
+      const specMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const runnerSpec = JSON.parse(
+        ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+      ) as { adapter: { agy: Record<string, unknown> } }
+      return runnerSpec.adapter.agy
+    }
+
+    // 1. Default Orchestrator Neon XHigh without executor override
+    const defaultConfig = await submitAgy({ cwd: '/workspace/lab', adcAuth: false })
+    expect(defaultConfig).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      adcAuth: false,
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+        },
+      },
+    })
+    expect((defaultConfig.settings as { orchestrator?: Record<string, unknown> })?.orchestrator).not.toHaveProperty(
+      'executor',
+    )
+
+    // 2. Explicit effort override
+    const effortOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { effort: 'medium' },
+    )
+    expect(effortOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'medium',
+      settings: { orchestrator: { planner: 'Gemini 4 Neon (Medium)' } },
+    })
+
+    // 3. Explicit executor override preserves Neon XHigh planner
+    const execOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { orchestratorExecutor: 'gemini-4-hydrogen-medium' },
+    )
+    expect(execOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          executor: 'Gemini 4 Hydrogen (Medium)',
+        },
+      },
+    })
+
+    // 4. Explicit Carbon Orchestrator override drops incompatible Neon xhigh cleanly
+    const carbonOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-pro-orchestrator' },
+    )
+    expect(carbonOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator',
+      effort: 'high',
+      settings: { orchestrator: { planner: 'Gemini 4 Carbon (High)' } },
+    })
+
+    // 5. Explicit standalone model override strips orchestrator settings
+    const standaloneOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-4-neon', effort: 'high' },
+    )
+    expect(standaloneOverride).toMatchObject({
+      model: 'gemini-4-neon',
+      effort: 'high',
+    })
+    expect(standaloneOverride).not.toHaveProperty('settings')
+
+    // 6. Invalid explicit orchestrator effort rejects instead of silently downgrading
+    await expect(
+      submitAgy(
+        { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+        { model: 'gemini-pro-orchestrator', effort: 'xhigh' },
+      ),
+    ).rejects.toThrow('Effort "xhigh" is not supported')
+  })
+
+  it.each([
+    { name: 'standard 32Gi runner', memoryLimit: '32Gi', expected: { medium: 'Memory', sizeLimit: '4Gi' } },
+    { name: 'smaller 1.5Gi memory limit', memoryLimit: '1.5Gi', expected: { medium: 'Memory', sizeLimit: '1.5Gi' } },
+    { name: 'sub-GiB 500M memory limit', memoryLimit: '500M', expected: { medium: 'Memory', sizeLimit: '500M' } },
+  ])(
+    'mounts private AGY gemini-home as a bounded per-pod RAM tmpfs isolated from disk scratch ($name)',
+    async ({ memoryLimit, expected }) => {
+      const standardImage = 'registry.example/agents-codex-runner:standard'
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv(
+        'AGENTS_AGENT_RUNNER_RESOURCES',
+        JSON.stringify({
+          requests: { memory: '4Gi', 'ephemeral-storage': '8Gi' },
+          limits: { memory: memoryLimit, 'ephemeral-storage': '48Gi' },
+        }),
+      )
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-home-run', namespace: 'agents', uid: 'agy-home-uid' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: {
+              type: 'agy-cli',
+              agy: { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+            },
+          },
+        },
+        { summary: 'Run summary' },
+        null,
+        'agents',
+        standardImage,
+        'job',
+        {
+          vcs: {
+            ok: true,
+            skip: false,
+            mode: 'read-write',
+            requiredSecrets: [],
+            context: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' },
+          },
+        },
+      )
+
+      const job = applied.find(({ kind }) => kind === 'Job')
+      const podSpec = readJobPodSpec(job)
+      const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+      const [container] = podSpec.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+      const geminiMount = container.volumeMounts.find((entry) => entry.mountPath === '/root/.gemini')
+      const workspaceMount = container.volumeMounts.find((entry) => entry.mountPath === '/workspace')
+      expect(geminiMount?.name).toBe('agy-home-run-gemini-home')
+      expect(volumes.find((volume) => volume.name === geminiMount?.name)?.emptyDir).toEqual(expected)
+      // Private AGY state must never share the disk-backed /workspace scratch volume.
+      expect(geminiMount?.name).not.toBe(workspaceMount?.name)
+      expect(volumes.find((volume) => volume.name === workspaceMount?.name)?.emptyDir).toEqual({ sizeLimit: '16Gi' })
+    },
+  )
 })

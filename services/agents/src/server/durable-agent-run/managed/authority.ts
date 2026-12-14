@@ -67,7 +67,8 @@ export const createManagedAuthorityVerifier = (options: ManagedAuthorityVerifier
       const providerAuth = parseProviderAuthorization(provider, fence.namespace)
       if (providerAuth) {
         const annotatedModel = asString(readNested(run, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
-        const effectiveModel = resolveEffectiveProviderModel(provider, annotatedModel)
+        const paramModel = asString(readNested(run, ['spec', 'parameters', 'model']))?.trim() || undefined
+        const effectiveModel = resolveEffectiveProviderModel(provider, annotatedModel ?? paramModel)
         const authorizer = options.providerAuthorizer ?? getProviderAuthorizer()
         try {
           const decision = await authorizer.authorize({
