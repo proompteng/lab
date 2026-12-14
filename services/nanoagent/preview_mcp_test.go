@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net"
 	"net/http"
@@ -141,11 +143,85 @@ func TestInspectRejectsNonLocalAndUnboundedInput(t *testing.T) {
 	for _, input := range []string{
 		`{"port":8080}`, `{"port":13337}`, `{"port":13338}`, `{"port":13339}`, `{"port":8443}`, `{"port":5173,"path":"//a.example/"}`,
 		`{"port":5173,"path":"/?token=abc"}`, `{"port":5173,"x":99}`, `{"port":5173,"x":1280,"y":200}`, `{"port":5173,"width":32768}`, `{"port":5173,"height":1}`,
+		`{"port":5173,"deviceScaleFactor":0}`, `{"port":5173,"deviceScaleFactor":4}`, `{"port":5173,"deviceScaleFactor":1.5}`,
+		`{"port":5173,"width":1280,"height":901,"deviceScaleFactor":2}`, `{"port":5173,"width":320,"deviceScaleFactor":2,"x":320,"y":4}`,
 		`{"port":5173,"javascript":"doSomething()"}`, `{"port":5173,"scrollY":-1}`,
 	} {
 		if _, err := inspectApp(json.RawMessage(input)); err == nil || strings.Contains(err.Error(), "not responding") || strings.Contains(err.Error(), "browser") {
 			t.Errorf("expected request validation for %s, got %v", input, err)
 		}
+	}
+}
+
+// This exercises the same isolated runtime as a workspace inspection, when installed.
+func TestInspectHydratedPreviewAtDisplayScale(t *testing.T) {
+	if testing.Short() || os.Getenv("TENGRI_PREVIEW_TEST_BROWSER") != "1" {
+		t.Skip("enable TENGRI_PREVIEW_TEST_BROWSER with the pinned browser runtime installed")
+	}
+	var writes atomic.Int32
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, `<!doctype html><style>
+			body { margin: 0 }
+			button { width: 140px; height: 48px; border: 0; display: block }
+			button::before { content: ""; backdrop-filter: blur(9px) }
+			input { display: block; height: 60px; background: red }
+			</style>
+			<body><input value="private">
+			<script>
+				fetch('/write', { method: 'POST' }).catch(() => {})
+				setTimeout(() => {
+					const button = document.createElement('button')
+					button.textContent = 'Ready'
+					document.body.prepend(button)
+				}, 350)
+			</script>`)
+	}))
+	defer app.Close()
+	args := fmt.Sprintf(`{"port":%d,"width":365,"height":780,"deviceScaleFactor":2,"selector":"button","x":112,"y":32}`, app.Listener.Addr().(*net.TCPAddr).Port)
+	result, err := inspectApp(json.RawMessage(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := result["content"].([]any)
+	report := parts[0].(map[string]any)["text"].(string)
+	_, encoded, _ := strings.Cut(report, "\n")
+	var observed struct {
+		Viewport          [2]int
+		DeviceScaleFactor int
+		Matches           int
+		Blocked           int
+		Target            struct {
+			Label  string
+			Styles map[string]string
+			Box    [4]int
+		}
+	}
+	if err := json.Unmarshal([]byte(encoded), &observed); err != nil {
+		t.Fatal(err)
+	}
+	if writes.Load() != 0 || observed.Blocked < 1 || strings.Contains(report, "private") {
+		t.Fatal("inspection did not isolate or redact the form")
+	}
+	if observed.DeviceScaleFactor != 2 || observed.Viewport != [2]int{365, 780} || observed.Matches != 1 ||
+		observed.Target.Label != "Ready" || observed.Target.Box != [4]int{0, 0, 140, 48} || observed.Target.Styles["beforeBackdropFilter"] != "blur(9px)" {
+		t.Fatalf("unexpected layout: %+v", observed)
+	}
+	jpg := parts[1].(map[string]any)["data"].(string)
+	pixels, err := jpeg.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(jpg)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := pixels.Bounds(); b.Dx() != 730 || b.Dy() != 1560 {
+		t.Fatalf("unexpected screenshot size: %v", b)
+	}
+	// The red input must be grey in the returned image, including at 2x.
+	r, g, b, _ := pixels.At(80, 160).RGBA()
+	if r>>8 != 117 || g>>8 != 117 || b>>8 != 117 {
+		t.Fatal("unmasked input")
 	}
 }
 
