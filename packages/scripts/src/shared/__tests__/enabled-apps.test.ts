@@ -723,7 +723,6 @@ describe('enabled app inventory', () => {
       repoImages: [expect.stringMatching(/^registry\.ide-newton\.ts\.net\/lab\/headlamp@sha256:[0-9a-f]{64}$/)],
       nixImageAttr: 'headlamp-image',
       buildScriptPath: 'packages/scripts/src/headlamp/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/headlamp/deploy-service.ts',
     })
     expect(entry('headlamp').workflowPaths).toContain('.github/workflows/headlamp-ci.yml')
   })
@@ -754,8 +753,6 @@ describe('enabled app inventory', () => {
       'proompteng',
       'synthesis',
       'attic',
-      'symphony',
-      'symphony-jangar',
       'jangar',
       'torghut',
     ]) {
@@ -775,18 +772,15 @@ describe('enabled app inventory', () => {
     expect(entry('synthesis').nixImageAttr).toBe('synthesis-image')
     expect(entry('agents').nixImageAttr).toBe('agents-codex-runner-image')
     expect(entry('arc').nixImageAttr).toBe('arc-runner-image')
-    expect(entry('symphony').nixImageAttr).toBe('symphony-image')
-    expect(entry('symphony-jangar').nixImageAttr).toBe('symphony-image')
     expect(entry('jangar').nixImageAttr).toBe('jangar-image')
     expect(entry('torghut').nixImageAttr).toBe('torghut-image')
   })
 
-  it('tracks the live Attic image through both GitHub Actions and manual deploy paths', () => {
+  it('tracks the live Attic image through both GitHub Actions and Kargo', () => {
     expect(entry('attic')).toMatchObject({
       class: 'nix-image',
       nixImageAttr: 'atticd-image',
       buildScriptPath: 'packages/scripts/src/attic/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/attic/deploy-service.ts',
     })
     expect(entry('attic').workflowPaths).toContain('.github/workflows/attic-build-push.yaml')
   })
@@ -798,7 +792,6 @@ describe('enabled app inventory', () => {
     })
     expect(entry('arc').workflowPaths).toContain('.github/workflows/arc-runner-build-push.yml')
     expect(entry('arc').buildScriptPath).toBeUndefined()
-    expect(entry('arc').deployScriptPath).toBeUndefined()
   })
 
   it('tracks Froussard through both GitHub Actions and manual Nix image paths', () => {
@@ -806,7 +799,6 @@ describe('enabled app inventory', () => {
       class: 'nix-image',
       nixImageAttr: 'froussard-image',
       buildScriptPath: 'packages/scripts/src/froussard/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/froussard/deploy-service.ts',
     })
     expect(entry('froussard').workflowPaths).toContain('.github/workflows/froussard-ci.yml')
   })
@@ -816,20 +808,21 @@ describe('enabled app inventory', () => {
       class: 'nix-image',
       nixImageAttr: 'jangar-image',
       buildScriptPath: 'packages/scripts/src/jangar/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/jangar/deploy-service.ts',
     })
     expect(entry('jangar').workflowPaths).toContain('.github/workflows/jangar-build-push.yaml')
   })
 
-  it('tracks the Symphony Jangar derivative through the shared Symphony Nix image path', () => {
-    expect(entry('symphony-jangar')).toMatchObject({
-      class: 'nix-image',
-      nixImageAttr: 'symphony-image',
-      buildScriptPath: 'packages/scripts/src/symphony/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/symphony/deploy-service.ts',
-    })
-    expect(entry('symphony-jangar').workflowPaths).toContain('.github/workflows/symphony-build-push.yaml')
-    expect(entry('symphony-jangar').deferredReason).toBeUndefined()
+  it('keeps staged Symphony retirement overlays image-free while preserving PVCs', () => {
+    for (const name of ['symphony', 'symphony-jangar']) {
+      expect(entry(name)).toMatchObject({
+        class: 'vendor-manifest',
+        hasHelmChart: false,
+        repoImages: [],
+        workflowPaths: [],
+      })
+      expect(entry(name).nixImageAttr).toBeUndefined()
+      expect(entry(name).buildScriptPath).toBeUndefined()
+    }
   })
 
   it('excludes retired Torghut applications from the enabled inventory', () => {
@@ -848,7 +841,6 @@ describe('enabled app inventory', () => {
       expect(entry(name).class).toBe('vendor-manifest')
       expect(entry(name).repoImages.length).toBeGreaterThan(0)
       expect(entry(name).buildScriptPath).toBeUndefined()
-      expect(entry(name).deployScriptPath).toBeUndefined()
       expect(entry(name).nixImageAttr).toBeUndefined()
       expect(entry(name).deferredReason).toBeTruthy()
     }
@@ -861,7 +853,11 @@ describe('enabled app inventory', () => {
       repoImages: [
         'registry.ide-newton.ts.net/lab/buzz@sha256:16d08bf8e2772a93924de1a49746a034d3410387d6095b214ed2e798aa7d6cfb',
       ],
-      workflowPaths: ['.github/workflows/buzz-relay-build-push.yml', '.github/workflows/buzz-relay-cache.yml'],
+      workflowPaths: [
+        '.github/workflows/buzz-relay-build-push.yml',
+        '.github/workflows/buzz-relay-cache.yml',
+        'argocd/applications/kargo',
+      ],
     })
     expect(entry('buzz').deferredReason).toContain('block/buzz')
   })

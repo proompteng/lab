@@ -535,6 +535,7 @@ postgres('PostgreSQL prospective system qualification', () => {
       ).pipe(
         Effect.provideService(ValkeyCache, {
           get: () => Effect.die('No broker observation is published'),
+          getVersioned: () => Effect.die('No broker observation is published'),
           put: () => Effect.die('read only'),
           putAll: () => Effect.die('read only'),
           remove: () => Effect.die('read only'),
@@ -3380,9 +3381,25 @@ postgres('PostgreSQL prospective system qualification', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`INSERT INTO execution_controller_observations(controller_key, status)
-          SELECT controller_key, to_jsonb(status) FROM execution_controller_status status, generate_series(1, 1000)
-          WHERE controller_key = ${sha256('identity')}`
+        // Seed 1,000 repeated controller observations in one atomic transaction using bounded statements
+        // so per-row evidence triggers stay well below statement_timeout without weakening trigger coverage.
+        const burstRows = 1000
+        const burstBatchSize = 50
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (let seeded = 0; seeded < burstRows; seeded += burstBatchSize) {
+              const batchSize = Math.min(burstBatchSize, burstRows - seeded)
+              yield* sql`INSERT INTO execution_controller_observations(controller_key, status)
+                SELECT controller_key, to_jsonb(status)
+                FROM execution_controller_status status, generate_series(1, ${batchSize}::integer)
+                WHERE controller_key = ${sha256('identity')}`
+            }
+          }),
+        )
+        expect(
+          yield* sql`SELECT count(*)::integer AS count, count(DISTINCT xmin::text)::integer AS transactions
+            FROM execution_controller_observations WHERE controller_key = ${sha256('identity')}`,
+        ).toEqual([{ count: 1001, transactions: 2 }])
         const definitions = yield* Schema.decodeUnknownEffect(
           Schema.Array(Schema.Struct({ definition: Schema.String })),
         )(yield* sql`SELECT pg_get_functiondef('system_evidence_source_committed(xid)'::regprocedure) AS definition`)

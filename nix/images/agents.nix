@@ -245,6 +245,22 @@ let
 
   runnerUv = runnerTools.baynUv { inherit repoRoot; python = runnerPython; };
 
+  atuinArch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+  atuinCli = pkgs.stdenvNoCC.mkDerivation {
+    pname = "atuin";
+    version = "18.28.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/atuinsh/atuin/releases/download/v18.28.0/atuin-${atuinArch}-unknown-linux-musl.tar.gz";
+      sha256 = {
+        x86_64 = "f497f5c9af88c45f2015683330d292939ede572283f86b11bf97102d221e0119";
+        aarch64 = "8848770807b2a9916d644ab84353f6f897b00ed5f9607d9c06b00d24d48621ba";
+      }.${atuinArch};
+    };
+    dontConfigure = true;
+    dontBuild = true;
+    installPhase = ''install -Dm755 atuin "$out/bin/atuin"'';
+  };
+
   natsCliVersion = "0.4.0";
   natsCliArch =
     {
@@ -282,8 +298,8 @@ let
   };
 
   depsHash = {
-    x86_64-linux = "sha256-MEqPQ4y+d6bR1yyjLzMEdaMs1H5sVx+gkmrZ3J82v3g=";
-    aarch64-linux = "sha256-7HG4VP/rO4TgaxtDqO64Ip9BSdYvBeYiM6xZzwjL88c=";
+    x86_64-linux = "sha256-Jat2pjadiRJouGDqiILhGApJIcs5HLqpRqqu0840+IU=";
+    aarch64-linux = "sha256-SoQ2TEctR4yop5hc9gHBe7j8vp+tNhKNeA4KIfoFfCc=";
   };
 
   installFilters = [
@@ -320,6 +336,7 @@ let
   ];
 
   runnerSourcePaths = [
+    "packages/agent-contracts/src/command-history.ts"
     "packages/codex"
     "packages/otel"
     "services/agents/package.json"
@@ -340,6 +357,7 @@ let
     "services/agents/src/runner-status.ts"
     "services/agents/src/runner-telemetry.ts"
     "services/agents/src/server/primitives.ts"
+    "services/agents/src/server/retry-after.ts"
     "services/agents/src/steering/schema.ts"
     "services/agents/src/workspace-cache.ts"
     "services/agents/src/artifact-storage.ts"
@@ -556,6 +574,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
+    pkgs.tini
     runnerUv
     runnerPython
   ];
@@ -646,6 +665,9 @@ let
 
     cat > "$out/usr/local/bin/agent-runner" <<'EOF'
     #!${pkgs.bash}/bin/bash
+    if [ "$$" -eq 1 ]; then
+      exec ${pkgs.tini}/bin/tini -- ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
+    fi
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
     EOF
     cat > "$out/usr/local/bin/agents-fake-codex-app-server" <<'EOF'
@@ -686,6 +708,9 @@ let
       "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/fake-app-server.js"
+
+    ${pkgs.bash}/bin/bash -n "$out/usr/local/bin/agent-runner"
+    ${pkgs.tini}/bin/tini --version >/dev/null
 
     fake_server="$TMPDIR/agents-fake-codex-app-server"
     cat > "$fake_server" <<EOF
@@ -818,6 +843,7 @@ in
   "agents-controller-image" = mkImage {
     serviceName = "agents-controller";
     imageName = "agents-controller";
+    extraContents = commonContents ++ [ atuinCli ];
     command = [
       "bun"
       "run"

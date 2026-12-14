@@ -3825,6 +3825,9 @@ formal('pinned Lean executable conformance', () => {
         lean.lowerIncrementalTotalsMicros.map((n) => Number(n) / (sessionCount * 1_000_000)),
       )
     },
+    // The 20,000-replicate TypeScript/Lean comparison can exceed Bun's default five seconds on CI.
+    // Keep the complete deterministic sample and every exact conformance assertion within a bounded budget.
+    30_000,
   )
 })
 

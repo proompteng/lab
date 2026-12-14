@@ -1,5 +1,7 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Data, Effect, Result, Schema } from 'effect'
 
+import { be30ProtectionMatches, reproduceBe30Plan, type Be30Command } from './be30'
 import {
   ReplaceOrderError,
   ReplaceOrderErrorKind,
@@ -18,6 +20,7 @@ import {
 } from '../broker/alpaca/protection-group'
 import {
   buildAtomicStopReplaceRequest,
+  isActiveWorkingOrderStatus,
   type AtomicStopReplaceRequest,
   type StopLegReplaceRequestInput,
 } from '../broker/alpaca/replace-order'
@@ -466,6 +469,18 @@ export const executeCausalBreakevenStopRatchet = (
 ): Effect.Effect<BreakevenRatchetExecutionOutcome, BreakevenRatchetError | ReplaceOrderError> =>
   Effect.gen(function* () {
     const plan = yield* Effect.fromResult(planCausalBreakevenStopRatchet(input))
+    return yield* executeBreakevenPlan(plan, input, replaceStopOrder)
+  })
+
+const executeBreakevenPlan = (
+  plan: BreakevenRatchetPlan,
+  input: Pick<
+    ExecuteBreakevenRatchetInput,
+    'expectedQuantityAtoms' | 'parentBrokerOrderId' | 'priorTakeProfitLeg' | 'timeoutMs'
+  >,
+  replaceStopOrder: StopOrderReplacer,
+) =>
+  Effect.gen(function* () {
     if (plan._tag === 'Hold') {
       return {
         _tag: 'Held',
@@ -620,6 +635,7 @@ export type ProtectionGroupRatchetAbortReason =
   | 'STALE_OR_INVALID_QUOTE'
 
 export interface ExecuteProtectionGroupRatchetInput {
+  readonly be30?: Be30Command
   readonly config?: BreakevenRatchetExecutionConfig
   readonly parent: Order
   readonly expectedGroup: Omit<ExpectedProtectionGroup, 'ratchetedStopLineage'>
@@ -652,7 +668,10 @@ export type ProtectionGroupRatchetOutcome =
       readonly verifiedGroup: VerifiedRatchetedProtectionGroup
     })
 
-const abortRatchet = (reason: ProtectionGroupRatchetAbortReason, message: string): ProtectionGroupRatchetOutcome => ({
+export const abortRatchet = (
+  reason: ProtectionGroupRatchetAbortReason,
+  message: string,
+): ProtectionGroupRatchetOutcome => ({
   _tag: 'Aborted',
   reason,
   message,
@@ -833,6 +852,13 @@ export const executeProtectionGroupBreakevenRatchet = (
       )
     }
 
+    if (!isActiveWorkingOrderStatus(activeStopLeg.status) || !isActiveWorkingOrderStatus(profitLeg.status)) {
+      return abortRatchet(
+        'UNVERIFIED_PROTECTION_GROUP',
+        'both protection legs must still be working before replacement',
+      )
+    }
+
     if (!hasFreshValidQuote(input.marketQuote, input.observedAt, config.maxQuoteAgeMs)) {
       return abortRatchet(
         'STALE_OR_INVALID_QUOTE',
@@ -854,29 +880,49 @@ export const executeProtectionGroupBreakevenRatchet = (
     const existingClientOrderIds = collectExistingClientOrderIds(parent, profitLeg, activeStopLeg, priorLineage)
     const currentMarketPriceMicros = short ? input.marketQuote.askPriceMicros : input.marketQuote.bidPriceMicros
 
-    const outcome = yield* executeCausalBreakevenStopRatchet(
-      {
-        brokerOrderId: activeStopLeg.brokerOrderId,
-        currentClientOrderId: activeStopLeg.clientOrderId,
-        ...(existingClientOrderIds.length === 0 ? {} : { existingClientOrderIds }),
-        symbol: expectedGroup.symbol,
-        side,
-        entryPriceMicros: input.entryPriceMicros,
-        initialStopPriceMicros,
-        currentStopPriceMicros,
-        peakFavorablePriceMicros: input.peakFavorablePriceMicros,
-        currentMarketPriceMicros,
-        takeProfitLimitPriceMicros,
-        limitSlippageBps: config.limitSlippageBps,
-        policy: config.policy,
-        expectedQuantityAtoms: expectedGroup.quantityAtoms,
-        parentBrokerOrderId: parent.brokerOrderId,
-        priorTakeProfitLeg: profitLeg,
-        ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
-        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-      },
-      replaceStopOrder,
-    )
+    const execution: ExecuteBreakevenRatchetInput = {
+      brokerOrderId: activeStopLeg.brokerOrderId,
+      currentClientOrderId: activeStopLeg.clientOrderId,
+      ...(existingClientOrderIds.length === 0 ? {} : { existingClientOrderIds }),
+      symbol: expectedGroup.symbol,
+      side,
+      entryPriceMicros: input.entryPriceMicros,
+      initialStopPriceMicros,
+      currentStopPriceMicros,
+      peakFavorablePriceMicros: input.peakFavorablePriceMicros,
+      currentMarketPriceMicros,
+      takeProfitLimitPriceMicros,
+      limitSlippageBps: config.limitSlippageBps,
+      policy: config.policy,
+      expectedQuantityAtoms: expectedGroup.quantityAtoms,
+      parentBrokerOrderId: parent.brokerOrderId,
+      priorTakeProfitLeg: profitLeg,
+      ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    }
+    let outcome: BreakevenRatchetExecutionOutcome
+    if (input.be30 === undefined) {
+      outcome = yield* executeCausalBreakevenStopRatchet(execution, replaceStopOrder)
+    } else {
+      const reproduced = reproduceBe30Plan(input.be30)
+      if (
+        Result.isFailure(reproduced) ||
+        !be30ProtectionMatches(input.be30, reproduced.success.snapshot, parent, activeStopLeg, profitLeg) ||
+        reproduced.success.plan.request.positionSide !== side ||
+        reproduced.success.snapshot.entry.priceMicros !== input.entryPriceMicros ||
+        reproduced.success.snapshot.completedBarMfe?.peakPriceMicros !== input.peakFavorablePriceMicros ||
+        reproduced.success.snapshot.quote.observedAt !== input.marketQuote.eventAt ||
+        reproduced.success.snapshot.quote.askMicros !== input.marketQuote.askPriceMicros ||
+        reproduced.success.snapshot.quote.bidMicros !== input.marketQuote.bidPriceMicros ||
+        input.observedAt < reproduced.success.snapshot.asOf ||
+        input.observedAt >= input.be30.validUntil
+      )
+        return abortRatchet(
+          'UNVERIFIED_PROTECTION_GROUP',
+          'BE30 command differs from the verified working group or quote',
+        )
+      outcome = yield* executeBreakevenPlan(reproduced.success.plan, execution, replaceStopOrder)
+    }
 
     if (outcome._tag !== 'Replaced') return outcome
 
@@ -933,6 +979,8 @@ export const makeRatchetedStopLineageTracker = (): RatchetedStopLineageTracker =
   return {
     recordReplacement: (parentBrokerOrderId, step) => {
       const prior = byParent.get(parentBrokerOrderId)
+      // Only an identical receipt is a replay. Conflicting links must still fail group verification.
+      if (prior !== undefined && prior.steps.some((recorded) => isDeepStrictEqual(recorded, step))) return prior
       const next: RatchetedStopLineage = { steps: [...(prior?.steps ?? []), step] }
       byParent.set(parentBrokerOrderId, next)
       replacedStopIds.add(step.priorStop.brokerOrderId)

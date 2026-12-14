@@ -13,8 +13,10 @@ import {
   type PaperExecutionObservation,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 
+import { shadowKey, shadowService } from './intraday-shadow/runtime'
+
 export const baynDailySleevesName = 'BaynDailySleeves'
-export const dailySleevesBootstrapProtocol = 'bayn.daily-sleeves-bootstrap.v1'
+export const dailySleevesBootstrapProtocol = 'bayn.daily-sleeves-bootstrap.v2'
 
 const newYorkFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -792,6 +794,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
         parameter: {},
         inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
       })
+    ctx.genericSend({
+      service: shadowService,
+      method: 'ensureScheduled',
+      key: shadowKey,
+      parameter: {},
+      inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
+    })
     return { ...next, protocol: dailySleevesBootstrapProtocol }
   },
   ensurePaperObservations: async (ctx: restate.ObjectContext) => {

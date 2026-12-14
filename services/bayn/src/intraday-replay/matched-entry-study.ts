@@ -1321,7 +1321,9 @@ const evaluateMatchedEntryStudy = (raw: unknown, registered: unknown, sourceInpu
         ),
       )
       const expectedHoldMinutes =
-        protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46'
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v47'
           ? 45
           : 15
       if (

@@ -1,5 +1,7 @@
 import { Result, Schema } from 'effect'
 
+import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import { hasShortBidDepthGateProtocol, isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -27,6 +29,7 @@ import { jevEntryPriceAllowances } from './entry-economics'
 import { hasRequiredRewardRiskRatio, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import {
   evaluateIntradayAlphaFilter,
+  IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
   timedCooldownIntradayAlphaFilterPolicy,
@@ -41,10 +44,8 @@ import {
   type EntrySizingMode,
 } from './risk-parity-sizing'
 import {
-  defaultEntryPricingMode,
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntrySide,
-  type EntryPricingMode,
   type TradeAnchoredProposalContext,
 } from './trade-anchored-entry'
 
@@ -122,7 +123,7 @@ export const ShortEntryProposalSchema = Schema.Struct({
 export type ShortEntryProposal = typeof ShortEntryProposalSchema.Type
 
 export const allowsShortBaseBreakdown = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>): boolean =>
-  protocol.schemaVersion !== 'bayn.jev.protocol.v45' && protocol.schemaVersion !== 'bayn.jev.protocol.v46'
+  !hasShortBidDepthGateProtocol(protocol)
 
 export const isShortPayoffFunded = (
   protocol: Pick<JevProtocolMaterial, 'schemaVersion'>,
@@ -174,10 +175,7 @@ export const jevShortEntryEconomics = (input: {
     const shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
     if (shares <= 0n) return null
     const quantityAtoms = shares * quantityScale
-    if (
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v46'
-    ) {
+    if (hasShortBidDepthGateProtocol(input.protocol)) {
       const bidDepthGate = evaluateShortDisplayedBidDepthGate({
         side: AlphaGateSide.Short,
         plannedTargetQuantityAtoms: quantityAtoms,
@@ -269,6 +267,8 @@ const evaluateShortProposalFunding = (input: {
     return { stopLimit, stopPnl, targetPnl } as const
   })
 
+const rewardRiskDeadZone = IntradayAlphaFilterRejectionReason.ModeledRewardRiskInDeadZone
+
 export const mayHaveFundableShortSource = (input: {
   readonly chart: NativeChartEvidence
   readonly protocol: JevProtocolMaterial
@@ -277,20 +277,16 @@ export const mayHaveFundableShortSource = (input: {
   readonly capitalMicros: string
   readonly displayedBidQuantityAtoms?: bigint
   readonly sizingMode?: EntrySizingMode
-  readonly pricingMode?: EntryPricingMode
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
   readonly evaluatedAt?: string
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const isV46 = input.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    const timedFilter = usesTimedAlphaFilter(input.protocol)
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46 ? { mode: 'risk-parity' } : defaultEntrySizingMode)
-    const effectivePricingMode: EntryPricingMode =
-      input.pricingMode ??
-      (isV46 && input.tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
-    const optInActive =
-      isV46 || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      input.sizingMode ?? (timedFilter ? equityRiskParityMode(input.protocol) : defaultEntrySizingMode)
+    const useTradeAnchored = timedFilter && input.tradeAnchoredContext !== undefined
+    const optInActive = timedFilter || effectiveSizingMode.mode === 'risk-parity'
     const economics = optInActive
       ? null
       : yield* jevShortEntryEconomics({
@@ -299,34 +295,48 @@ export const mayHaveFundableShortSource = (input: {
           feeAt: input.chart.windowEndAt,
         })
     if (!optInActive && economics === null) return false
+    const v47 = isJevProtocolV47(input.protocol)
     const prices = yield* Result.all(
       input.chart.bars.map((bar) =>
         Result.all({
           high: priceNumberToMicros(bar.high, 'short source high', 'UP'),
-          low: priceNumberToMicros(bar.low, 'short source low', 'DOWN'),
+          low: priceNumberToMicros(bar.low, 'short source low', v47 ? 'UP' : 'DOWN'),
         }),
       ),
     )
+    const evaluate = (stop: bigint, target: bigint, setup: ShortEntrySetup) =>
+      evaluateOptInShortProposal({
+        ...input,
+        setup,
+        stop,
+        target,
+        sizingMode: effectiveSizingMode,
+        useTradeAnchored,
+      })
+    if (v47) {
+      const up = (price: bigint) => quantizeInstrumentPriceMicros(input.chart.symbol, price + 1n, 'UP')
+      const stops = new Set(prices.map((price) => up(price.high)))
+      const targets = [...new Set(prices.map((price) => up(price.low)))].sort((a, b) => Number(a - b))
+      for (const stop of stops) {
+        // For a fixed stop, net reward falls as the cover price rises. Test the largest reward
+        // first. Only a dead-zone rejection can recover at a nearer, still profitable support.
+        let first = 0
+        let end = targets.length
+        let index = 0
+        while (first < end) {
+          const funded = yield* evaluate(stop, targets[index]!, ShortEntrySetup.ResistanceRejection)
+          if (funded === rewardRiskDeadZone) first = index + 1
+          else if (funded === null) end = index
+          else return true
+          // Probe the other extreme next, then bisect between excluded and unprofitable targets.
+          index = index === 0 ? end - 1 : Math.floor((first + end) / 2)
+        }
+      }
+      return false
+    }
     const fundable = (stop: bigint, target: bigint, setup: ShortEntrySetup) =>
       optInActive
-        ? evaluateOptInShortProposal({
-            chart: input.chart,
-            protocol: input.protocol,
-            setup,
-            bidMicros: input.bidMicros,
-            askMicros: input.askMicros,
-            capitalMicros: input.capitalMicros,
-            ...(input.displayedBidQuantityAtoms === undefined
-              ? {}
-              : { displayedBidQuantityAtoms: input.displayedBidQuantityAtoms }),
-            stop,
-            target,
-            sizingMode: effectiveSizingMode,
-            pricingMode: effectivePricingMode,
-            ...(input.tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext: input.tradeAnchoredContext }),
-            ...(input.evaluatedAt === undefined ? {} : { evaluatedAt: input.evaluatedAt }),
-            ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
-          }).pipe(Result.map((funded) => funded !== null))
+        ? evaluate(stop, target, setup).pipe(Result.map((funded) => funded !== null && funded !== rewardRiskDeadZone))
         : economics === null
           ? Result.succeed(false)
           : evaluateShortProposalFunding({
@@ -354,7 +364,7 @@ export const mayHaveFundableShortSource = (input: {
     }
     if (!allowsShortBaseBreakdown(input.protocol)) return false
     const breakdownReferenceMicros =
-      effectivePricingMode.mode === 'trade-anchored' &&
+      useTradeAnchored &&
       input.tradeAnchoredContext !== undefined &&
       /^[1-9][0-9]*$/.test(input.tradeAnchoredContext.freshTrade.priceMicros)
         ? BigInt(input.tradeAnchoredContext.freshTrade.priceMicros)
@@ -407,13 +417,13 @@ const evaluateOptInShortProposal = (input: {
   readonly stop: bigint
   readonly target: bigint
   readonly sizingMode?: EntrySizingMode
-  readonly pricingMode?: EntryPricingMode
+  readonly useTradeAnchored: boolean
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
   readonly evaluatedAt?: string
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const { chart, protocol, bidMicros, askMicros, capitalMicros, stop, target, sizingMode, pricingMode } = input
+    const { chart, protocol, bidMicros, askMicros, capitalMicros, stop, target, sizingMode, useTradeAnchored } = input
     const symbol = chart.symbol
     const feeAt = chart.windowEndAt
     if (instrumentMarket(symbol) !== MarketKind.Equity || bidMicros <= 0n) {
@@ -422,7 +432,6 @@ const evaluateOptInShortProposal = (input: {
       )
     }
 
-    const useTradeAnchored = pricingMode?.mode === 'trade-anchored'
     const useRiskParity = sizingMode?.mode === 'risk-parity'
 
     let minimumEntryPrice: bigint
@@ -458,7 +467,6 @@ const evaluateOptInShortProposal = (input: {
               stopPriceMicros: stop.toString(),
               takeProfitPriceMicros: target.toString(),
             },
-            ...(pricingMode.policy === undefined ? {} : { policy: pricingMode.policy }),
           }),
         catch: (cause) =>
           new JevContractError({ message: 'Trade-anchored short entry evaluation failed contract decoding', cause }),
@@ -529,7 +537,9 @@ const evaluateOptInShortProposal = (input: {
         policy,
       )
       if (!decision.admitted) return null
-      const sharesByRisk = BigInt(decision.targetQuantityAtoms) / quantityScale
+      const sharesByRisk =
+        fundedRiskParityQuantity(protocol, sizingMode, BigInt(decision.targetQuantityAtoms), quantityScale) /
+        quantityScale
       shares = sharesByRisk < sharesByCollateral ? sharesByRisk : sharesByCollateral
       if (shares <= 0n) return null
       const notionalForWeight = shares * minimumEntryPrice
@@ -551,7 +561,7 @@ const evaluateOptInShortProposal = (input: {
     }
 
     const quantityAtoms = shares * quantityScale
-    if (protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+    if (hasShortBidDepthGateProtocol(protocol)) {
       const bidDepthGate = evaluateShortDisplayedBidDepthGate({
         side: AlphaGateSide.Short,
         plannedTargetQuantityAtoms: quantityAtoms,
@@ -575,7 +585,7 @@ const evaluateOptInShortProposal = (input: {
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
     if (stopPnl >= 0n || targetPnl <= 0n) return null
-    if (protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+    if (usesTimedAlphaFilter(protocol)) {
       if (input.displayedBidQuantityAtoms === undefined || input.displayedBidQuantityAtoms < 0n) return null
       const alphaDecision = yield* evaluateIntradayAlphaFilter(
         {
@@ -594,7 +604,10 @@ const evaluateOptInShortProposal = (input: {
         },
         timedCooldownIntradayAlphaFilterPolicy,
       )
-      if (!alphaDecision.admitted) return null
+      if (!alphaDecision.admitted)
+        return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone
+          ? rewardRiskDeadZone
+          : null
     } else if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) {
       return null
     }
@@ -619,27 +632,22 @@ export const makeShortEntryProposals = (input: {
   readonly askMicros: bigint
   readonly capitalMicros: string
   readonly displayedBidQuantityAtoms?: bigint
-  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 and `'equal-notional'` for v45 and earlier. */
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46/v47 and `'equal-notional'` for v45 and earlier. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 with trade context, `'quote'` otherwise. */
-  readonly pricingMode?: EntryPricingMode
-  /** Trade-anchored quote/trade observation; required when pricing mode is `'trade-anchored'`. */
+  /** Trade-anchored quote/trade observation used for v46/v47 short proposals when present. */
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
-  /** Optional evaluation instant for v46 timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
+  /** Optional evaluation instant for timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
   readonly evaluatedAt?: string
-  /** Optional latest same-session same-side protective stop fill timestamp for v46 timed cooldown. */
+  /** Optional latest same-session same-side protective stop fill timestamp for timed cooldown. */
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
     const { chart, assessments, protocol, tradeAnchoredContext, evaluatedAt, lastSameSideStopAt } = input
-    const isV46 = protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    const timedFilter = usesTimedAlphaFilter(protocol)
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46 ? { mode: 'risk-parity' } : defaultEntrySizingMode)
-    const effectivePricingMode: EntryPricingMode =
-      input.pricingMode ??
-      (isV46 && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
-    const optInActive =
-      isV46 || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      input.sizingMode ?? (timedFilter ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
+    const useTradeAnchored = timedFilter && tradeAnchoredContext !== undefined
+    const optInActive = timedFilter || effectiveSizingMode.mode === 'risk-parity'
     if (
       chart.symbol !== assessments.symbol ||
       chart.windowEndAt !== assessments.windowEndAt ||
@@ -675,12 +683,12 @@ export const makeShortEntryProposals = (input: {
             stop,
             target,
             sizingMode: effectiveSizingMode,
-            pricingMode: effectivePricingMode,
+            useTradeAnchored,
             ...(tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext }),
             ...(evaluatedAt === undefined ? {} : { evaluatedAt }),
             ...(lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt }),
           })
-          if (evaluated === null) return
+          if (evaluated === null || evaluated === rewardRiskDeadZone) return
           const material = {
             schemaVersion: 'bayn.equity-short-entry-proposal.v1' as const,
             positionSide: 'SHORT' as const,
@@ -805,7 +813,7 @@ export const makeShortEntryProposals = (input: {
         const high = yield* priceNumberToMicros(Math.max(...range.map((b) => b.high)), 'short base high', 'UP')
         const low = yield* priceNumberToMicros(Math.min(...range.map((b) => b.low)), 'short base low', 'DOWN')
         const breakdownReferenceMicros =
-          effectivePricingMode.mode === 'trade-anchored' &&
+          useTradeAnchored &&
           tradeAnchoredContext !== undefined &&
           /^[1-9][0-9]*$/.test(tradeAnchoredContext.freshTrade.priceMicros)
             ? BigInt(tradeAnchoredContext.freshTrade.priceMicros)

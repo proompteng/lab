@@ -56,7 +56,7 @@ an existing missing, null or different checksum is rejected and never filled fro
 `ofz migrate-runtime` initializes or advances `tengri_control` as `tengri_migrator`. It verifies the ordered installed
 SHA-256 checksums before applying any remaining packaged migrations and commits the schema and ledger in one
 transaction. It serializes concurrent attempts and rejects a different owner, database, missing ledger or changed
-checksum. The controller and supervisor require all eight migrations through `0008_platform_sign_in.sql`; they cannot
+checksum. The controller and supervisor require all nine migrations through `0009_published_apps.sql`; they cannot
 initialize their own schema. Ofz owns gateway-scoped, single-use PKCE attempts in an unlogged table; the web gateways
 have no database access. The migration drops the replaced Tengri attempt table and revokes the obsolete BFF SQL grants.
 Only these ephemeral attempt transactions use local commit acknowledgement. Session, policy and audit transactions

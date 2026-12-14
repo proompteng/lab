@@ -41,6 +41,7 @@ export enum AuditVerdict {
 }
 
 export enum AuditAlert {
+  NoSessionPasses = 'NO_SESSION_CONTROLLER_PASSES',
   NoCut = 'NO_ADMISSIBLE_CUT',
   CloseData = 'CLOSE_MARKET_DATA_UNAVAILABLE',
   CloseExpired = 'CLOSE_WINDOW_EXPIRED',
@@ -152,6 +153,25 @@ const AuditSession = Schema.Struct({
   calendar: Schema.NullOr(Schema.Struct(calendar)),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
+  extraCostSensitivity: Schema.Struct({
+    breakEvenBpsPerSide: bps,
+    netAfterOneBpPerSideMicros: money,
+  }),
+  sipFillSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    overdrawnQuoteSides: Count,
+    outsideRecordedLimitFills: Count,
+    excessNotionalMicros: Schema.NullOr(UnsignedMicros),
+    touchSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
+  decisionPriceSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    referenceSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
   bySleeve: Schema.Array(Schema.Struct({ sleeve, ...metrics })),
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...metrics })),
   slippageGate: Schema.Struct({
@@ -179,6 +199,15 @@ const AuditSession = Schema.Struct({
   alerts: Schema.Array(Schema.Enum(AuditAlert)),
   controller: Schema.Struct({
     passes: Count,
+    window: Schema.NullOr(
+      Schema.Struct({
+        source: Schema.Literals(['REGULAR_SESSION', 'CONTROLLER_SCHEDULE']),
+        startAt: At,
+        endAt: At,
+        passes: Count,
+        longestGapMs: Schema.NullOr(Count),
+      }),
+    ),
     noAdmissibleCut: Count,
     closeMarketDataUnavailable: Count,
     closeWindowExpired: Count,
@@ -209,7 +238,7 @@ const AuditSession = Schema.Struct({
   protectiveStops: Schema.Array(Stop),
 })
 export const AuditReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v1'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v4'),
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type

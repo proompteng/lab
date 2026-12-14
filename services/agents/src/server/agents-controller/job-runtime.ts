@@ -18,7 +18,7 @@ import {
   type DeclaredOutputArtifact,
   type RunArtifactScope,
 } from '../../runner-artifacts'
-import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+import { STEERING_AUDIENCE, STEERING_TOKEN_PATH, steeringReasoningEffortSchema } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
 import { validateSwarmLaunch } from '../../swarm/resources'
 import {
@@ -33,6 +33,25 @@ import {
 } from '../../swarm/schema'
 
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  ATTEMPT_GENERATION,
+  ATTEMPT_GENERATION_LABEL,
+  CHECKPOINT_ID,
+  defaultDurableOperationId,
+  durableAttemptJobSuffix,
+  durableJobPolicy,
+  durableJobReference,
+  OPERATION_ID,
+  prepareDurableJob,
+  RESTATE_INVOCATION,
+  RESULT_DIGEST,
+  RESULT_REF,
+  sendExecution,
+  validateExecutionConfig,
+  WORKSPACE_UID,
+  type DurableAttemptLaunchSpec,
+  type DurableResumeCheckpointBinding,
+} from '../durable-agent-run/launch'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
@@ -237,6 +256,28 @@ const isPositiveIntegerQuantity = (quantity: string | undefined) =>
 const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limits?: Record<string, string> }) =>
   isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
   isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
+
+const NVIDIA_HOST_LIBRARY_DIR = '/usr/local/lib'
+
+const ensureNvidiaGpuLibraryPath = (entries: EnvVar[]): EnvVar[] => {
+  let index = -1
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.name === 'LD_LIBRARY_PATH') {
+      index = i
+      break
+    }
+  }
+  if (index === -1) {
+    return [...entries, { name: 'LD_LIBRARY_PATH', value: NVIDIA_HOST_LIBRARY_DIR }]
+  }
+  const existing = entries[index]!
+  if (typeof existing.value !== 'string') return entries
+  const segments = existing.value.split(':').filter((segment) => segment.length > 0)
+  if (segments.includes(NVIDIA_HOST_LIBRARY_DIR)) return entries
+  const next = [...entries]
+  next[index] = { ...existing, value: [...segments, NVIDIA_HOST_LIBRARY_DIR].join(':') }
+  return next
+}
 
 const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
   const existing = tolerations ? [...tolerations] : []
@@ -610,6 +651,11 @@ const buildCodexAppServerAdapterForRunner = (
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
   const codex = asRecord(explicitAdapter.codex) ?? {}
   const context = buildRunnerTemplateContext(runSpec, parameters)
+  const effortKey = parameters.reasoningEffort === undefined ? 'effort' : 'reasoningEffort'
+  const effort = steeringReasoningEffortSchema.optional().safeParse(parameters[effortKey])
+  if (!effort.success) {
+    throw new Error(`parameters.${effortKey} must be one of: ${steeringReasoningEffortSchema.options.join(', ')}`)
+  }
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
   const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
@@ -622,7 +668,7 @@ const buildCodexAppServerAdapterForRunner = (
       cliConfigOverrides: renderOptionalStringArray(codex.cliConfigOverrides, context),
       cwd: renderOptionalString(codex.cwd, context),
       model: renderOptionalString(codex.model, context) ?? DEFAULT_CODEX_APP_SERVER_MODEL,
-      effort: renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
+      effort: effort.data ?? renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),
@@ -672,6 +718,21 @@ const buildAgyCliAdapterForRunner = (
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
   const prompt = resolveCodexPrompt(agy, runSpec, context)
+  if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
+    throw new Error('agy-cli adapter adcAuth must be a boolean')
+  }
+  const adcAuth = agy.adcAuth === true
+  const quotaProject = renderOptionalString(agy.quotaProject, context)
+  const credentialsEnvVar = renderOptionalString(agy.credentialsEnvVar, context)
+  if (agy.quotaProject !== undefined && !quotaProject?.trim()) {
+    throw new Error('agy-cli adapter quotaProject must be a non-empty string when provided')
+  }
+  if (agy.credentialsEnvVar !== undefined && !credentialsEnvVar?.trim()) {
+    throw new Error('agy-cli adapter credentialsEnvVar must be a non-empty string when provided')
+  }
+  if (!adcAuth && (quotaProject !== undefined || credentialsEnvVar !== undefined)) {
+    throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
+  }
 
   return {
     type: 'agy-cli',
@@ -690,10 +751,12 @@ const buildAgyCliAdapterForRunner = (
       prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
-      adcAuth: copyBoolean(agy.adcAuth) ?? true,
-      quotaProject: renderOptionalString(agy.quotaProject, context),
-      location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
-      credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      adcAuth,
+      quotaProject,
+      location: adcAuth
+        ? (renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION)
+        : renderOptionalString(agy.location, context),
+      credentialsEnvVar,
       threadId: renderOptionalString(agy.threadId, context),
     }),
   }
@@ -803,6 +866,7 @@ export type SubmitJobRunOptions = {
   systemPromptHash?: string | null
   systemPromptRef?: SystemPromptRef | null
   specHash?: string | null
+  durableAttempt?: DurableAttemptLaunchSpec
 }
 
 export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Record<string, unknown>) => {
@@ -819,12 +883,23 @@ export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Rec
   return labeledUid === uid || owner?.uid === uid
 }
 
+type ExpectedExistingDurableAttempt = {
+  attemptGeneration: number
+  operationId: string
+  inputDigest: string
+  restateInvocationId?: string
+  workspaceUid?: string
+  resumeCheckpoint?: DurableResumeCheckpointBinding | null
+}
+
 const getExistingAgentRunJobRef = async (
   kube: ReturnType<typeof createKubernetesClient>,
   jobName: string,
   namespace: string,
   agentRun: Record<string, unknown>,
   runtimeType: 'job' | 'workflow',
+  durable = false,
+  expectedAttempt?: ExpectedExistingDurableAttempt,
 ) => {
   const existing = await kube.get('job', jobName, namespace)
   if (!existing) return null
@@ -833,7 +908,49 @@ const getExistingAgentRunJobRef = async (
     throw new Error(`job ${namespace}/${jobName} already exists but is not owned by this AgentRun`)
   }
 
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(existing, ['metadata', 'uid'])) })
+  const durableRef = durableJobReference(existing)
+  if (durable && (!durableRef.restateInvocationId || !durableRef.workspaceUid)) {
+    throw new Error(`job ${namespace}/${jobName} is missing Restate durable execution metadata`)
+  }
+
+  const existingSpecHash = getJobAcceptanceSpecHash(existing)
+  if (durable && expectedAttempt) {
+    if (expectedAttempt.restateInvocationId && durableRef.restateInvocationId !== expectedAttempt.restateInvocationId) {
+      throw new Error(`job ${namespace}/${jobName} restateInvocationId does not match expected durable attempt`)
+    }
+    if (expectedAttempt.workspaceUid && durableRef.workspaceUid !== expectedAttempt.workspaceUid) {
+      throw new Error(`job ${namespace}/${jobName} workspaceUid does not match pinned durable workspace`)
+    }
+    if (existingSpecHash && existingSpecHash !== expectedAttempt.inputDigest) {
+      throw new Error(`job ${namespace}/${jobName} spec hash does not match expected durable input digest`)
+    }
+    if (expectedAttempt.attemptGeneration > 1) {
+      if (
+        durableRef.attemptGeneration !== expectedAttempt.attemptGeneration ||
+        durableRef.operationId !== expectedAttempt.operationId ||
+        existingSpecHash !== expectedAttempt.inputDigest ||
+        !expectedAttempt.resumeCheckpoint ||
+        durableRef.resumeCheckpointId !== expectedAttempt.resumeCheckpoint.checkpointId ||
+        durableRef.resumeResultRef !== expectedAttempt.resumeCheckpoint.resultRef ||
+        durableRef.resumeResultDigest !== expectedAttempt.resumeCheckpoint.resultDigest
+      ) {
+        throw new Error(`job ${namespace}/${jobName} durable recovery metadata does not match expected attempt`)
+      }
+    } else {
+      if (durableRef.attemptGeneration !== undefined && durableRef.attemptGeneration !== 1) {
+        throw new Error(`job ${namespace}/${jobName} attempt generation does not match initial attempt`)
+      }
+      if (durableRef.operationId !== undefined && durableRef.operationId !== expectedAttempt.operationId) {
+        throw new Error(`job ${namespace}/${jobName} operationId does not match expected initial operation`)
+      }
+    }
+  }
+
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(existing, ['metadata', 'uid'])),
+    ...durableRef,
+    ...(durable && existingSpecHash ? { inputDigest: existingSpecHash } : {}),
+  })
 }
 
 const isKubeNotFoundMessage = (error: unknown) => {
@@ -1066,6 +1183,10 @@ export const submitJobRun = async (
     const binding = [
       { name: 'AGENTS_MEMORY_MCP_URL', value: memoryUrl },
       { name: 'AGENTS_MEMORY_MCP_TOKEN_PATH', value: MEMORY_MCP_TOKEN_PATH },
+      {
+        name: 'AGENTS_COMMAND_HISTORY',
+        value: !memoryReadOnly && process.env.AGENTS_ATUIN_ENABLED === 'true' ? 'enabled' : 'disabled',
+      },
     ]
     for (const entry of binding) {
       if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
@@ -1140,8 +1261,66 @@ export const submitJobRun = async (
   const metadata = asRecord(agentRun.metadata) ?? {}
   const runName = asString(metadata.name) ?? 'agentrun'
   const runUid = asString(metadata.uid)
-  const jobName = makeName(runName, options.nameSuffix ?? 'job')
-  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+  const rawWorkflowSteps = readNested(agentRun, ['spec', 'workflow', 'steps'])
+  const durable = validateExecutionConfig({
+    runtimeType,
+    runtimeConfig,
+    hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+    isSwarm: Boolean(swarm),
+    nameSuffix: options.nameSuffix,
+  })
+  const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
+  const durableAttemptGeneration = durable ? (options.durableAttempt?.attemptGeneration ?? 1) : 1
+  if (durable && !runUid) {
+    throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
+  }
+  if (durable && durableAttemptGeneration === 1 && !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) {
+    throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
+  }
+  if (durable && durableAttemptGeneration > 1) {
+    if (!options.durableAttempt?.restateInvocationId) {
+      throw new Error('Durable recovery attempt requires the existing Restate invocationId')
+    }
+    if (options.durableAttempt.inputDigest && options.durableAttempt.inputDigest !== acceptanceSpecHash) {
+      throw new Error('Durable recovery attempt input digest conflicts with AgentRun immutable specHash')
+    }
+  }
+  const durableAttemptSpec: DurableAttemptLaunchSpec | undefined =
+    durable && runUid
+      ? {
+          attemptGeneration: durableAttemptGeneration,
+          operationId: options.durableAttempt?.operationId ?? defaultDurableOperationId(runUid),
+          inputDigest: acceptanceSpecHash,
+          ...(options.durableAttempt?.restateInvocationId
+            ? { restateInvocationId: options.durableAttempt.restateInvocationId }
+            : {}),
+          ...(options.durableAttempt?.resumeCheckpoint
+            ? { resumeCheckpoint: options.durableAttempt.resumeCheckpoint }
+            : {}),
+        }
+      : undefined
+  const expectedExistingAttempt: ExpectedExistingDurableAttempt | undefined = durableAttemptSpec
+    ? {
+        attemptGeneration: durableAttemptSpec.attemptGeneration,
+        operationId: durableAttemptSpec.operationId,
+        inputDigest: acceptanceSpecHash,
+        restateInvocationId: durableAttemptSpec.restateInvocationId,
+        workspaceUid: asString(readNested(agentRun, ['status', 'runtimeRef', 'workspaceUid'])) ?? undefined,
+        resumeCheckpoint: durableAttemptSpec.resumeCheckpoint,
+      }
+    : undefined
+  const jobName = durable
+    ? makeName(runName, durableAttemptJobSuffix(durableAttemptGeneration))
+    : makeName(runName, options.nameSuffix ?? 'job')
+  const existingJobRef = await getExistingAgentRunJobRef(
+    kube,
+    jobName,
+    namespace,
+    agentRun,
+    runtimeType,
+    durable,
+    expectedExistingAttempt,
+  )
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
@@ -1489,7 +1668,14 @@ export const submitJobRun = async (
     !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
   ) {
     const name = makeName(runName, 'package-cache')
-    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    // GPU wheel extraction can stall etcd on a shared system disk. Keep the cache bounded
+    // and charge it to the runner only when the Pod has the large GPU memory budget.
+    const memoryBacked =
+      usesStandardLabRunner &&
+      usesNvidiaGpu &&
+      resourceQuantityBytes(resources.requests?.memory) >= 16 * GIB_BYTES &&
+      memoryLimitBytes >= 64 * GIB_BYTES
+    volumes.push({ name, spec: { emptyDir: memoryBacked ? tmpfs(8) : { sizeLimit: '8Gi' } } })
     volumeMounts.push({ name, mountPath: packageCache })
     cacheEnv.push(
       { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
@@ -1564,6 +1750,32 @@ export const submitJobRun = async (
         ).filter((entry) => !providerEnvNames.has(entry.name))
       : []
 
+  const containerEnv: EnvVar[] = [
+    { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
+    { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
+    ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
+    ...runIdentityEnv,
+    ...trajectoryEnv,
+    ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
+    ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
+    ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...steeringEnv,
+    ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...tracePodEnv,
+    ...(systemPromptRef ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }] : []),
+    ...(options.systemPromptHash
+      ? [
+          { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
+          { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
+        ]
+      : []),
+  ]
+
+  const mounts = [...volumeMounts, ...configVolumeMounts]
+  const workspace = durable
+    ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }, durableAttemptSpec)
+    : null
+
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
     ...(automountServiceAccountToken === undefined ? {} : { automountServiceAccountToken }),
@@ -1574,31 +1786,10 @@ export const submitJobRun = async (
         image: workloadImage,
         command: [binary],
         args,
-        env: [
-          { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
-          { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
-          ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
-          ...runIdentityEnv,
-          ...trajectoryEnv,
-          ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
-          ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
-          ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
-          ...steeringEnv,
-          ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
-          ...tracePodEnv,
-          ...(systemPromptRef
-            ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
-            : []),
-          ...(options.systemPromptHash
-            ? [
-                { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
-                { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
-              ]
-            : []),
-        ],
+        env: usesNvidiaGpu ? ensureNvidiaGpuLibraryPath(containerEnv) : containerEnv,
         envFrom: envFrom.length > 0 ? envFrom : undefined,
         resources,
-        volumeMounts: [...volumeMounts, ...configVolumeMounts],
+        volumeMounts: mounts,
         terminationMessagePath: '/workspace/.agent/status.json',
         terminationMessagePolicy: 'File',
       },
@@ -1634,16 +1825,41 @@ export const submitJobRun = async (
     jobPodSpec.schedulerName = schedulerName
   }
 
-  const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
+  const invocation = workspace
+    ? durableAttemptGeneration > 1
+      ? durableAttemptSpec!.restateInvocationId!
+      : await sendExecution(agentRun)
+    : null
+  const jobLabels = workspace
+    ? {
+        ...mergedLabels,
+        [ATTEMPT_GENERATION_LABEL]: String(workspace.fence.attemptGeneration),
+      }
+    : mergedLabels
   const jobResource = {
     apiVersion: 'batch/v1',
     kind: 'Job',
     metadata: {
       name: jobName,
       namespace,
-      labels: mergedLabels,
+      labels: jobLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(workspace && invocation
+          ? {
+              [WORKSPACE_UID]: workspace.uid,
+              [RESTATE_INVOCATION]: invocation,
+              [ATTEMPT_GENERATION]: String(workspace.fence.attemptGeneration),
+              [OPERATION_ID]: workspace.operationId,
+              ...(workspace.resumeCheckpoint
+                ? {
+                    [CHECKPOINT_ID]: workspace.resumeCheckpoint.checkpointId,
+                    [RESULT_REF]: workspace.resumeCheckpoint.resultRef,
+                    [RESULT_DIGEST]: workspace.resumeCheckpoint.resultDigest,
+                  }
+                : {}),
+            }
+          : {}),
         ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
@@ -1660,11 +1876,11 @@ export const submitJobRun = async (
         : {}),
     },
     spec: {
-      backoffLimit,
+      ...(durable ? durableJobPolicy : { backoffLimit }),
       ...(activeDeadlineSeconds === undefined ? {} : { activeDeadlineSeconds }),
       template: {
         metadata: {
-          labels: mergedLabels,
+          labels: jobLabels,
         },
         spec: jobPodSpec,
       },
@@ -1673,12 +1889,27 @@ export const submitJobRun = async (
 
   let applied: Record<string, unknown>
   try {
-    applied = await kube.apply(jobResource)
+    // Never re-apply suspend=true to a Job already released by Restate.
+    applied = durable
+      ? await kube.createManifest(JSON.stringify(jobResource), namespace)
+      : await kube.apply(jobResource)
   } catch (error) {
     // The API server may have created the Job even if the request failed locally.
-    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+    const recovered = await getExistingAgentRunJobRef(
+      kube,
+      jobName,
+      namespace,
+      agentRun,
+      runtimeType,
+      durable,
+      expectedExistingAttempt,
+    )
     if (recovered) return recovered
     throw error
   }
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(applied, ['metadata', 'uid'])) })
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(applied, ['metadata', 'uid'])),
+    ...durableJobReference(applied),
+    ...(durable ? { inputDigest: acceptanceSpecHash } : {}),
+  })
 }

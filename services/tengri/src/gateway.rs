@@ -40,7 +40,7 @@ const MAX_WEBSOCKET_WRITE_BUFFER: usize = 16 << 20;
 const PREVIEW_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_COOKIE: &str = "__Host-tengri_preview";
-const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
+pub(crate) const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
 const PREVIEW_SESSION_LABEL_LENGTH: usize = 24;
 const PREVIEW_SESSION_MARKER: &str = "{session}";
 const TERMINAL_TICKET_PROTOCOL_PREFIX: &str = "tengri.ticket.";
@@ -51,34 +51,7 @@ mod terminal_rpc;
 const PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("preview_bootstrap.js");
 const OPEN_PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("open_preview_bootstrap.js");
 const PREVIEW_DESKTOP_ORIGIN_MARKER: &str = "__TENGRI_DESKTOP_ORIGIN_JSON__";
-const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = r#"(() => {
-  const channel = 'tengri-preview-v1';
-  const desktopOrigin = __TENGRI_DESKTOP_ORIGIN_JSON__;
-  const match = window.location.hostname.match(/^tengri-([a-z0-9]{24})\./);
-  if (!match || window.parent === window) return;
-  const sessionId = match[1];
-  const send = (message) => window.parent.postMessage({ channel, sessionId, ...message }, desktopOrigin);
-  const notify = (mode) => send({ type: 'navigation', mode, url: window.location.href });
-  for (const [method, mode] of [['pushState', 'push'], ['replaceState', 'replace']]) {
-    const original = window.history[method];
-    window.history[method] = function (...args) {
-      const result = Reflect.apply(original, this, args);
-      queueMicrotask(() => notify(mode));
-      return result;
-    };
-  }
-  window.addEventListener('pageshow', () => notify('load'));
-  window.addEventListener('popstate', () => notify('load'));
-  window.addEventListener('hashchange', () => notify('load'));
-  window.addEventListener('keydown', (event) => {
-    const key = event.key.toLowerCase();
-    if (!event.metaKey || event.altKey || event.ctrlKey || event.shiftKey || !['l', 'r', 't', 'w'].includes(key)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    send({ type: 'shortcut', key });
-  }, true);
-})();
-"#;
+const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = include_str!("preview_bridge.js");
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -249,6 +222,19 @@ impl PreviewOrigin {
         self.template.replace(PREVIEW_SESSION_MARKER, session_id)
     }
 
+    pub(crate) fn app_origin(&self, slug: &str) -> String {
+        self.origin(slug).replacen("://tengri-", "://app-", 1)
+    }
+
+    fn publication_slug<'a>(&self, authority: &'a str) -> Option<&'a str> {
+        let slug = authority.strip_prefix("app-")?.split_once('.')?.0;
+        if slug.len() != 24 || !slug.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+            return None;
+        }
+        let origin = self.app_origin(slug);
+        (origin.split_once("://")?.1 == authority).then_some(slug)
+    }
+
     fn session_id(&self, authority: &str) -> Option<String> {
         let url = reqwest::Url::parse(&format!("http://{authority}")).ok()?;
         let host = url.host_str()?;
@@ -298,6 +284,10 @@ pub fn preview_router(state: GatewayState) -> Router {
         .route("/_tengri/vscode.js", get(serve_vscode_bridge_script))
         .route("/_tengri/preview/open", get(open_preview_session_bootstrap))
         .fallback(preview_host_proxy)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            published_app,
+        ))
         .with_state(state)
         .layer(axum::middleware::from_fn(
             crate::telemetry::response_trace_id,
@@ -307,6 +297,22 @@ pub fn preview_router(state: GatewayState) -> Router {
                 .make_span_with(crate::telemetry::RequestSpan)
                 .on_failure(crate::telemetry::http_failure),
         )
+}
+
+// Apply this host check before every private route, including bootstrap,
+// bridge scripts and the fallback. Public hosts never reach a guest.
+async fn published_app(
+    State(state): State<GatewayState>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    if let Some(authority) = request_authority(&request)
+        && let Some(slug) = state.preview_origin.publication_slug(&authority)
+    {
+        let origin = state.preview_origin.app_origin(slug);
+        return crate::publications::serve(state.tickets.database(), &origin, slug, request).await;
+    }
+    next.run(request).await
 }
 
 async fn readiness(State(state): State<GatewayState>) -> StatusCode {
@@ -713,6 +719,36 @@ async fn preview_host_proxy(
         }
     };
     let path = request.uri().path();
+    if let Some(name) = path.strip_prefix("/.tengri-previews/") {
+        let Some(hash) = name
+            .strip_suffix(".html")
+            .filter(|s| crate::guest::is_file_revision(s))
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if request.method() != Method::GET
+            || websocket.is_some()
+            || request.uri().query().is_some()
+            || crate::grpc::validate_preview_port(session.port.into()).is_err()
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // ReadFile has its own Ofz decision. Guest RPC validates the revision
+        // against the received bytes before we match it against the URL here.
+        let path = crate::grpc::preview_apps::snapshot_file(hash);
+        let file = match guest.read_file(&path).await {
+            Ok(file) if file.revision == hash => file,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if let Err(error) = access.require().await {
+            return status_response(error.code(), error.message());
+        }
+        return saved_preview(
+            &file.content,
+            &state.preview_origin.desktop_origin,
+            &state.preview_origin.origin(&session.id),
+        );
+    }
     if session.port == crate::guest::EDITOR_PORT
         && path == "/_tengri/editor-bridge"
         && request.uri().query() != Some(format!("session={}", session.id).as_str())
@@ -803,6 +839,25 @@ fn preview_request_audit_scope(method: &http::Method) -> crate::ofz::AuditScope 
 
 fn preview_bootstrap_document(desktop_origin: &str) -> axum::response::Response {
     preview_script_document(desktop_origin, "/_tengri/bootstrap.js", "Tengri Preview")
+}
+
+// Saved previews never proxy assets to the local development server. Only
+// the gateway bridge is external to the self-contained document.
+fn saved_preview(content: &[u8], desktop: &str, origin: &str) -> axum::response::Response {
+    let Some((body, _)) = inject_preview_script(content, "/_tengri/bridge.js") else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let policy = format!(
+        "default-src 'none'; script-src 'unsafe-inline' {origin}/_tengri/bridge.js; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors {desktop}"
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, policy)
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn preview_script_document(
@@ -939,6 +994,16 @@ async fn proxy_http(
     let status = upstream.status();
     let headers = upstream.headers().clone();
     let is_editor = session.port == crate::guest::EDITOR_PORT;
+    let browser_client = session.port == crate::guest::BROWSER_PORT
+        && parts.uri.path() == "/browser.js"
+        && request_method == Method::GET
+        && status == StatusCode::OK
+        && !headers.contains_key(header::CONTENT_ENCODING)
+        && headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|mime| mime.split(';').next() == Some("text/javascript"))
+        });
     let inject_bridge = session.port != crate::guest::BROWSER_PORT
         && should_inject_preview_bridge(&request_method, status, &headers);
     if let Err(error) = access.require().await {
@@ -958,7 +1023,12 @@ async fn proxy_http(
             })
         }
     }));
-    let (body, bridge_nonce) = if inject_bridge {
+    let bridge_path = if is_editor {
+        "/_tengri/vscode.js"
+    } else {
+        "/_tengri/bridge.js"
+    };
+    let (body, bridge_nonce) = if inject_bridge || browser_client {
         let bytes = match to_bytes(Body::from_stream(upstream_body), MAX_PROXY_BODY).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -969,16 +1039,24 @@ async fn proxy_http(
                     .into_response();
             }
         };
-        match inject_preview_script(
-            &bytes,
-            if is_editor {
-                "/_tengri/vscode.js"
-            } else {
-                "/_tengri/bridge.js"
-            },
-        ) {
-            Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
-            None => (Body::from(bytes), None),
+        if browser_client {
+            let mut script = bytes.to_vec();
+            script.push(b'\n');
+            script.extend_from_slice(
+                include_str!("browser_navigation.js")
+                    .replace(
+                        "__TENGRI_DESKTOP_ORIGIN_JSON__",
+                        &serde_json::to_string(state.preview_origin.desktop_origin.as_ref())
+                            .expect("desktop origin"),
+                    )
+                    .as_bytes(),
+            );
+            (Body::from(script), None)
+        } else {
+            match inject_preview_script(&bytes, bridge_path) {
+                Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
+                None => (Body::from(bytes), None),
+            }
         }
     } else {
         (Body::from_stream(upstream_body), None)
@@ -994,7 +1072,7 @@ async fn proxy_http(
     for (name, value) in &headers {
         if forward_response_header(name)
             && name != header::CACHE_CONTROL
-            && !(bridge_nonce.is_some() && stale_after_bridge_injection(name))
+            && !((browser_client || bridge_nonce.is_some()) && stale_after_bridge_injection(name))
         {
             if name == header::SET_COOKIE {
                 if let Ok(value) = value.to_str()
@@ -1015,7 +1093,12 @@ async fn proxy_http(
                     let rewritten = bridge_nonce.as_deref().map_or_else(
                         || rewrite_frame_ancestors(value, &frame_ancestors),
                         |nonce| {
-                            rewrite_preview_content_security_policy(value, &frame_ancestors, nonce)
+                            rewrite_preview_content_security_policy(
+                                value,
+                                &frame_ancestors,
+                                nonce,
+                                &format!("{preview_origin}{bridge_path}"),
+                            )
                         },
                     );
                     if let Ok(value) = HeaderValue::from_str(&rewritten) {
@@ -1399,8 +1482,34 @@ fn rewrite_preview_content_security_policy(
     policy: &str,
     desktop_origin: &str,
     nonce: &str,
+    bridge_url: &str,
 ) -> String {
-    let nonce_source = format!("'nonce-{nonce}'");
+    let allow_bridge = |sources: &mut Vec<String>| {
+        // CSP ignores 'unsafe-inline' once a nonce is present. Introducing
+        // one into an inline-enabled policy breaks framework hydration and
+        // event handlers. Preserve the policy and allow just our script URL
+        // if the current origin is not already allowed.
+        let has = |keyword: &str| sources.iter().any(|s| s.eq_ignore_ascii_case(keyword));
+        let inline = has("'unsafe-inline'")
+            && !has("'strict-dynamic'")
+            && !sources.iter().any(|s| {
+                let lower = s.to_ascii_lowercase();
+                ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+            });
+        if inline && has("'self'") {
+            return;
+        }
+        let allowed = if inline {
+            bridge_url.to_owned()
+        } else {
+            format!("'nonce-{nonce}'")
+        };
+        if !sources.contains(&allowed) {
+            sources.push(allowed);
+        }
+    };
     let mut directives = policy
         .split(';')
         .map(str::trim)
@@ -1432,9 +1541,7 @@ fn rewrite_preview_content_security_policy(
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if !sources.iter().any(|source| source == &nonce_source) {
-            sources.push(nonce_source.clone());
-        }
+        allow_bridge(&mut sources);
         *directive = format!("{name} {}", sources.join(" "));
     }
     if !has_script_policy && let Some(default_sources) = default_sources {
@@ -1442,7 +1549,7 @@ fn rewrite_preview_content_security_policy(
             .into_iter()
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .collect::<Vec<_>>();
-        sources.push(nonce_source);
+        allow_bridge(&mut sources);
         directives.push(format!("script-src {}", sources.join(" ")));
     }
     directives.push(format!("frame-ancestors {desktop_origin}"));
@@ -1570,6 +1677,8 @@ fn forward_response_header(name: &HeaderName) -> bool {
 mod editor_browser_fixture;
 #[cfg(test)]
 mod preview_transport_test;
+#[cfg(test)]
+mod publication_test;
 
 #[cfg(test)]
 mod tests {
@@ -1621,7 +1730,7 @@ mod tests {
         .expect("gateway state")
     }
 
-    async fn shared_gateway_state(client: Client) -> GatewayState {
+    pub(super) async fn shared_gateway_state(client: Client) -> GatewayState {
         let mut state = test_gateway_state(client);
         state.tickets = TicketStore::new(
             "https://tengri.proompteng.ai".into(),
@@ -1811,7 +1920,7 @@ mod tests {
         }
     }
 
-    async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
+    pub(super) async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
         router
             .oneshot(
                 Request::builder()
@@ -1956,6 +2065,7 @@ mod tests {
                 4321,
                 "/app?mode=dev",
                 "#editor",
+                "app-preview-window",
             )
             .await
             .expect("preview ticket");
@@ -2100,7 +2210,14 @@ mod tests {
                 .store(mode, std::sync::atomic::Ordering::SeqCst);
             let ticket = state
                 .tickets
-                .issue_preview(&preview_principal(), "agent-fixture", 3000, "/", "")
+                .issue_preview(
+                    &preview_principal(),
+                    "agent-fixture",
+                    3000,
+                    "/",
+                    "",
+                    "app-preview-window",
+                )
                 .await
                 .unwrap();
             let session = state.tickets.consume_preview(&ticket.token).await.unwrap();
@@ -2393,6 +2510,63 @@ mod tests {
         assert!(!bridge.contains(PREVIEW_DESKTOP_ORIGIN_MARKER));
     }
 
+    #[tokio::test]
+    async fn saved_previews_keep_the_bridge_but_require_a_self_contained_document() {
+        let response = saved_preview(
+            b"<!doctype html><html><head></head><body><script>render()</script></body></html>",
+            "https://desktop.example",
+            "https://app.example",
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("frame-ancestors https://desktop.example"));
+        assert!(policy.contains("default-src 'none'"));
+        assert!(policy.contains("https://app.example/_tengri/bridge.js"));
+        assert!(!policy.contains("'self'"));
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("data-tengri-preview-bridge")
+        );
+        assert_eq!(
+            saved_preview(&[255], "https://desktop.example", "https://app.example").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn preview_bridge_preserves_inline_bootstrap_without_loosening_restricted_policies() {
+        let bridge = "https://preview.example/_tengri/bridge.js";
+        let rewrite = |policy: &str| {
+            rewrite_preview_content_security_policy(
+                policy,
+                "https://desktop.example",
+                "abc",
+                bridge,
+            )
+        };
+        assert_eq!(
+            rewrite("script-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+            "script-src 'self' 'unsafe-inline'; frame-ancestors https://desktop.example"
+        );
+        assert_eq!(
+            rewrite("default-src 'unsafe-inline'"),
+            "default-src 'unsafe-inline'; script-src 'unsafe-inline' https://preview.example/_tengri/bridge.js; frame-ancestors https://desktop.example"
+        );
+        for source in ["'nonce-existing'", "'sha256-Zm9v'", "'strict-dynamic'"] {
+            assert_eq!(
+                rewrite(&format!("script-src-elem 'unsafe-inline' {source}")),
+                format!(
+                    "script-src-elem 'unsafe-inline' {source} 'nonce-abc'; frame-ancestors https://desktop.example"
+                )
+            );
+        }
+    }
+
     #[test]
     fn preview_bridge_nonce_preserves_script_policy_and_frame_isolation() {
         assert_eq!(
@@ -2400,6 +2574,7 @@ mod tests {
                 "default-src 'none'; script-src 'none'; script-src-elem https://cdn.example; frame-ancestors 'none'",
                 "https://proompteng.ai",
                 "nonce123",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'none'; script-src 'nonce-nonce123'; script-src-elem https://cdn.example 'nonce-nonce123'; frame-ancestors https://proompteng.ai",
         );
@@ -2408,6 +2583,7 @@ mod tests {
                 "default-src 'self'",
                 "https://proompteng.ai",
                 "nonce456",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'self'; script-src 'self' 'nonce-nonce456'; frame-ancestors https://proompteng.ai",
         );

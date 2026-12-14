@@ -1,5 +1,7 @@
 import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
 import { replayFeeActivity } from './broker-fees'
+import { applyReplayReplacement, replayPatchFailure } from './be30-broker'
+import type { Be30Command } from '../execution/be30'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
 import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
@@ -89,7 +91,10 @@ export interface ReplayBrokerConfig {
   /** Commit terminal broker state before publishing it to readers or returning a response. */
   readonly retainSettlement?: (checkpoint: ReplayBrokerCheckpoint) => Effect.Effect<void, ReplayBrokerFailure>
   readonly openingCashMicros: string
-  readonly protocol: ReplayQuoteProtocol & { readonly executionModel: typeof ExecutionModelV6Schema.Type }
+  readonly protocol: ReplayQuoteProtocol & {
+    readonly executionModel: typeof ExecutionModelV6Schema.Type
+    readonly stopReplacement?: 'BE30'
+  }
   readonly equityExecutionTape?: EquityExecutionTape
   readonly assumptions: ReplayExecutionAssumptions & { readonly latencyMs: number; readonly feeMultiplierPpm: number }
   readonly fractionalTrading: boolean
@@ -127,6 +132,7 @@ export type ReplayOrder = Order & {
 }
 
 export interface ReplayBrokerOrder {
+  readonly be30?: Be30Command
   readonly executions: readonly ReplayOrderExecution[]
   readonly deliveryFailure?: Readonly<Record<string, string>>
   readonly requestHash: string
@@ -217,68 +223,158 @@ const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
   return { ...value, observedAt }
 }
 const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerPassOrder[], observedAt: string): Order => {
-  const legs = orders.filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
+  const legs = orders.filter(
+    (entry) => entry.order.parentBrokerOrderId === order.brokerOrderId && entry.order.status !== OrderStatus.Replaced,
+  )
   return {
     ...publicOrder(order, observedAt),
     ...(legs.length === 0 ? {} : { legs: legs.map((entry) => publicOrder(entry.order, observedAt)) }),
   }
+}
+const isTerminalCancellation = (status: OrderStatus) =>
+  status === OrderStatus.Canceled || status === OrderStatus.Expired || status === OrderStatus.Rejected
+const groupOrders = (
+  selected: readonly ReplayOrder[],
+  allOrders: readonly ReplayBrokerPassOrder[],
+  observedAt: string,
+): Order[] => {
+  if (selected.length === 0) return []
+  const selectedIds = new Set<string>()
+  for (let i = 0; i < selected.length; i += 1) selectedIds.add(selected[i]!.brokerOrderId)
+  const legsByParent = new Map<string, Order[]>()
+  for (let i = 0; i < allOrders.length; i += 1) {
+    const order = allOrders[i]!.order
+    const parentId = order.parentBrokerOrderId
+    if (parentId === undefined || order.status === OrderStatus.Replaced || !selectedIds.has(parentId)) continue
+    const leg = publicOrder(order, observedAt)
+    const legs = legsByParent.get(parentId)
+    if (legs === undefined) legsByParent.set(parentId, [leg])
+    else legs.push(leg)
+  }
+  return selected.map((order) => {
+    const legs = legsByParent.get(order.brokerOrderId)
+    return legs === undefined ? publicOrder(order, observedAt) : { ...publicOrder(order, observedAt), legs }
+  })
 }
 /** Sequential quote model: this deliberately does not qualify venue cancellation races. */
 const reconcileProtectionGroups = (
   orders: readonly ReplayBrokerPassOrder[],
   at: string,
 ): readonly ReplayBrokerPassOrder[] => {
-  let result = orders
-  for (const { order: parent } of orders) {
-    const terms = parent.nativeProtection
-    if (terms === undefined || isStopProtection(terms)) continue
-    const children = result.filter((entry) => entry.order.parentBrokerOrderId === parent.brokerOrderId)
-    const profit = isOcoProtection(terms)
-      ? parent
-      : children.find((entry) => entry.order.orderType === OrderType.Limit)?.order
-    const stop = children.find((entry) => entry.order.orderType === OrderType.StopLimit)?.order
-    if (profit === undefined || stop === undefined) continue
+  const activeParents = new Set<string>()
+  for (let i = 0; i < orders.length; i += 1) {
+    const order = orders[i]!.order
+    if (!isWorking(order)) continue
+    if (order.parentBrokerOrderId !== undefined && order.status !== OrderStatus.Replaced) {
+      activeParents.add(order.parentBrokerOrderId)
+    }
+    if (order.nativeProtection !== undefined && isOcoProtection(order.nativeProtection)) {
+      activeParents.add(order.brokerOrderId)
+    }
+  }
+  if (activeParents.size === 0) return orders
+
+  const parentIndices: number[] = []
+  const childrenByParent = new Map<string, number[]>()
+  for (let i = 0; i < orders.length; i += 1) {
+    const order = orders[i]!.order
+    if (
+      order.nativeProtection !== undefined &&
+      !isStopProtection(order.nativeProtection) &&
+      activeParents.has(order.brokerOrderId)
+    ) {
+      parentIndices.push(i)
+    }
+    const parentId = order.parentBrokerOrderId
+    if (parentId !== undefined && order.status !== OrderStatus.Replaced && activeParents.has(parentId)) {
+      const children = childrenByParent.get(parentId)
+      if (children === undefined) childrenByParent.set(parentId, [i])
+      else children.push(i)
+    }
+  }
+  if (parentIndices.length === 0) return orders
+
+  let result: ReplayBrokerPassOrder[] | undefined
+  for (let p = 0; p < parentIndices.length; p += 1) {
+    const parentIndex = parentIndices[p]!
+    const currentOrders = result ?? orders
+    const parent = orders[parentIndex]!.order
+    const terms = parent.nativeProtection!
+    const childIndices = childrenByParent.get(parent.brokerOrderId)
+    if (childIndices === undefined) continue
+    let profitIndex: number | undefined = isOcoProtection(terms) ? parentIndex : undefined
+    let stopIndex: number | undefined
+    let canceled = isTerminalCancellation(parent.status)
+    for (let c = 0; c < childIndices.length; c += 1) {
+      const childIndex = childIndices[c]!
+      const child = currentOrders[childIndex]!.order
+      if (profitIndex === undefined && child.orderType === OrderType.Limit) profitIndex = childIndex
+      if (stopIndex === undefined && child.orderType === OrderType.StopLimit) stopIndex = childIndex
+      if (!canceled && isTerminalCancellation(child.status)) canceled = true
+    }
+    if (profitIndex === undefined || stopIndex === undefined) continue
+    const profit = currentOrders[profitIndex]!.order
+    const stop = currentOrders[stopIndex]!.order
     const original = BigInt(parent.quantityAtoms)
     const residual = original - BigInt(profit.filledQuantityAtoms) - BigInt(stop.filledQuantityAtoms)
-    const canceled = [parent, ...children.map((entry) => entry.order)].some((order) =>
-      [OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status),
-    )
-    result = result.map((entry) => {
+    const active = isOcoProtection(terms) ? parent.firstArrivedAt !== undefined : parent.status === OrderStatus.Filled
+    const updateLeg = (targetIndex: number) => {
+      const entry = (result ?? orders)[targetIndex]!
       const order = entry.order
-      if (order.brokerOrderId !== profit.brokerOrderId && order.brokerOrderId !== stop.brokerOrderId) return entry
-      if (!isWorking(order)) return entry
-      if (canceled || residual <= 0n)
-        return {
+      if (!isWorking(order)) return
+      if (canceled || residual <= 0n) {
+        result ??= orders.slice()
+        result[targetIndex] = {
           ...entry,
           order: { ...order, status: OrderStatus.Canceled, canceledAt: at, updatedAt: at, observedAt: at },
         }
-      const active = isOcoProtection(terms) ? parent.firstArrivedAt !== undefined : parent.status === OrderStatus.Filled
+        return
+      }
       const quantityAtoms =
         order.brokerOrderId === stop.brokerOrderId
           ? (original - BigInt(profit.filledQuantityAtoms)).toString()
           : order.quantityAtoms
       const activated = active && (order.status === OrderStatus.Held || order.firstArrivedAt === undefined)
-      return {
+      if (!activated && quantityAtoms === order.quantityAtoms) return
+      result ??= orders.slice()
+      result[targetIndex] = {
         ...entry,
         order: {
           ...order,
           quantityAtoms,
           ...(activated ? { status: OrderStatus.New, firstArrivedAt: at } : {}),
-          ...(activated || quantityAtoms !== order.quantityAtoms ? { updatedAt: at, observedAt: at } : {}),
+          updatedAt: at,
+          observedAt: at,
         },
       }
-    })
+    }
+    updateLeg(profitIndex)
+    if (stopIndex !== profitIndex) updateLeg(stopIndex)
   }
-  return result
+  return result ?? orders
 }
-const consumedQuoteLiquidity = (fills: ReplayBrokerState['ledger']['fills'], key: string) =>
-  fills.reduce(
-    (consumed, fill) =>
-      quoteLiquidityKey(fill.symbol, fill.side, fill.quoteSource) === key
-        ? consumed + BigInt(fill.quantityAtoms)
-        : consumed,
-    0n,
-  )
+const consumedQuoteLiquidity = (
+  fills: ReplayBrokerState['ledger']['fills'],
+  symbol: string,
+  side: OrderSide,
+  source: ReplayBrokerFill['quoteSource'],
+) => {
+  let consumed = 0n
+  for (let i = 0; i < fills.length; i += 1) {
+    const fill = fills[i]!
+    if (
+      fill.quoteSource.availableAtMs === source.availableAtMs &&
+      fill.quoteSource.offset === source.offset &&
+      fill.quoteSource.partition === source.partition &&
+      fill.symbol === symbol &&
+      fill.side === side &&
+      fill.quoteSource.topic === source.topic
+    ) {
+      consumed += BigInt(fill.quantityAtoms)
+    }
+  }
+  return consumed
+}
 const newYorkDate = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'America/New_York',
   year: 'numeric',
@@ -566,15 +662,12 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             else {
               if (quote === undefined)
                 return yield* Result.fail(new ReplayBrokerFailure({ message: 'Validated arrival quote is missing' }))
-              const consumed = consumedQuoteLiquidity(
-                current.ledger.fills,
-                quoteLiquidityKey(previous.symbol, previous.side, {
-                  topic: quote.value.sourceTopic,
-                  partition: quote.value.sourcePartition,
-                  offset: quote.value.sourceOffset,
-                  availableAtMs: quote.availableAtMs,
-                }),
-              )
+              const consumed = consumedQuoteLiquidity(current.ledger.fills, previous.symbol, previous.side, {
+                topic: quote.value.sourceTopic,
+                partition: quote.value.sourcePartition,
+                offset: quote.value.sourceOffset,
+                availableAtMs: quote.availableAtMs,
+              })
               outcome = yield* executeQuote(
                 previous.side,
                 remaining.toString(),
@@ -599,8 +692,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   status: OrderStatus.Canceled,
                 }
             let nextLedger = current.ledger
-            const fees = [...current.fees]
-            const fills = [...current.fills]
+            let fees: readonly FeeActivity[] = current.fees
+            let fills: readonly FillActivity[] = current.fills
             if (outcome.status === 'filled' && quote !== undefined) {
               const fill: ReplayBrokerFill = {
                 ...(isEquityShortProtection(
@@ -668,7 +761,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                   nextLedger.executionFeesMicros,
                   config.assumptions.feeMultiplierPpm,
                 )
-                if (fee !== null) fees.push(fee)
+                if (fee !== null) fees = [...current.fees, fee]
                 const totalQuantity = BigInt(previous.filledQuantityAtoms) + outcome.filledQuantityAtoms
                 const totalNotional = nextLedger.fills
                   .filter((value) => value.brokerOrderId === brokerOrderId)
@@ -687,20 +780,23 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                     totalQuantity
                   ).toString(),
                 }
-                fills.push({
-                  accountId,
-                  activityId: `fill::${String(fills.length).padStart(16, '0')}::${brokerOrderId}::${executionIndex}`,
-                  cumulativeQuantityAtoms: order.filledQuantityAtoms,
-                  leavesQuantityAtoms: (BigInt(previous.quantityAtoms) - totalQuantity).toString(),
-                  priceAtoms: (outcome.fillPriceMicros * 1000n).toString(),
-                  quantityAtoms: outcome.filledQuantityAtoms.toString(),
-                  side: previous.side,
-                  symbol: previous.symbol,
-                  transactionTime: arrivedAt,
-                  brokerOrderId,
-                  type: complete ? TradeActivityType.Fill : TradeActivityType.PartialFill,
-                  orderStatus: order.status,
-                })
+                fills = [
+                  ...current.fills,
+                  {
+                    accountId,
+                    activityId: `fill::${String(current.fills.length).padStart(16, '0')}::${brokerOrderId}::${executionIndex}`,
+                    cumulativeQuantityAtoms: order.filledQuantityAtoms,
+                    leavesQuantityAtoms: (BigInt(previous.quantityAtoms) - totalQuantity).toString(),
+                    priceAtoms: (outcome.fillPriceMicros * 1000n).toString(),
+                    quantityAtoms: outcome.filledQuantityAtoms.toString(),
+                    side: previous.side,
+                    symbol: previous.symbol,
+                    transactionTime: arrivedAt,
+                    brokerOrderId,
+                    type: complete ? TradeActivityType.Fill : TradeActivityType.PartialFill,
+                    orderStatus: order.status,
+                  },
+                ]
               }
             }
             // The bound SIP tape retains intervening quotes. Keep the first arrival and
@@ -756,13 +852,16 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         const current = yield* SynchronizedRef.get(state)
         for (const record of current.orders) {
           const order = record.order
-          const previous = Option.getOrUndefined(Chunk.last(record.executions))
           if (
-            order.timeInForce === TimeInForce.ImmediateOrCancel ||
-            order.firstArrivedAt === undefined ||
-            Date.parse(order.firstArrivedAt) > atMs ||
             !isOpen(order) ||
             order.symbol !== quote.value.symbol ||
+            order.timeInForce === TimeInForce.ImmediateOrCancel ||
+            order.firstArrivedAt === undefined ||
+            Date.parse(order.firstArrivedAt) > atMs
+          )
+            continue
+          const previous = Option.getOrUndefined(Chunk.last(record.executions))
+          if (
             (previous !== undefined && Date.parse(previous.arrivedAt) > atMs) ||
             (usesEquityTape(order.symbol) && Date.parse(order.updatedAt) > atMs) ||
             (previous?.quote?.sourceTopic === quote.value.sourceTopic &&
@@ -814,9 +913,14 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
     ) =>
       Effect.gen(function* () {
         let closingLedger = yield* Effect.fromResult(createReplayLedger<ReplayBrokerFill>(config.openingCashMicros))
+        const ordersById = new Map<string, ReplayOrder>()
+        for (let i = 0; i < current.orders.length; i += 1) {
+          const order = current.orders[i]!.order
+          if (!ordersById.has(order.brokerOrderId)) ordersById.set(order.brokerOrderId, order)
+        }
         for (const fill of current.ledger.fills) {
           if (fill.observedAt > closeAt) break
-          const order = current.orders.find((entry) => entry.order.brokerOrderId === fill.brokerOrderId)?.order
+          const order = ordersById.get(fill.brokerOrderId)
           if (order === undefined || order.quantityAtoms === undefined)
             return yield* new ReplayBrokerFailure({ message: 'Session close has an unknown order' })
           closingLedger = yield* Effect.fromResult(
@@ -853,10 +957,15 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         return { equityMicros: equity.toString(), valuationQualified }
       })
     if (restored !== undefined) {
+      const restoredOrdersById = new Map<string, ReplayOrder>()
+      for (let i = 0; i < restored.state.orders.length; i += 1) {
+        const order = restored.state.orders[i]!.order
+        if (!restoredOrdersById.has(order.brokerOrderId)) restoredOrdersById.set(order.brokerOrderId, order)
+      }
       const consumedLiquidity = new Map<string, bigint>()
       const filledQuantities = new Map<string, bigint>()
-      for (const fill of restored.state.ledger.fills) {
-        const order = restored.state.orders.find((entry) => entry.order.brokerOrderId === fill.brokerOrderId)?.order
+      for (const [fillIndex, fill] of restored.state.ledger.fills.entries()) {
+        const order = restoredOrdersById.get(fill.brokerOrderId)
         const arrivedAtMs = Date.parse(fill.observedAt)
         const quote = yield* quoteAt(fill.symbol, arrivedAtMs, fill.quoteSource)
         if (
@@ -875,8 +984,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
           executeQuote(
             order.side,
             (
-              replayQuantityAtFill(restored.state, order, restored.state.ledger.fills.indexOf(fill)) -
-              (filledQuantities.get(order.brokerOrderId) ?? 0n)
+              replayQuantityAtFill(restored.state, order, fillIndex) - (filledQuantities.get(order.brokerOrderId) ?? 0n)
             ).toString(),
             order.limitPriceMicros,
             quote.value,
@@ -1106,21 +1214,19 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               (order) =>
                 (query?.status === 'open'
                   ? isWorking(order)
-                  : order.parentBrokerOrderId === undefined && (query?.status !== 'closed' || !isWorking(order))) &&
+                  : (order.parentBrokerOrderId === undefined || order.status === OrderStatus.Replaced) &&
+                    (query?.status !== 'closed' || !isWorking(order))) &&
                 (query?.symbols === undefined || query.symbols.includes(order.symbol)) &&
                 (query?.side === undefined || query.side === order.side) &&
                 (query?.after === undefined || order.createdAt > query.after) &&
                 (query?.until === undefined || order.createdAt < query.until),
             )
             .toSorted((a, b) => (query?.direction === 'asc' ? 1 : -1) * a.createdAt.localeCompare(b.createdAt))
+          const selected = orders.slice(0, query?.limit ?? 500)
           return yield* evidence(
-            orders
-              .slice(0, query?.limit ?? 500)
-              .map((order) =>
-                query?.status === 'open'
-                  ? publicOrder(order, observedAt)
-                  : groupOrder(order, current.orders, observedAt),
-              ),
+            query?.status === 'open'
+              ? selected.map((order) => publicOrder(order, observedAt))
+              : groupOrders(selected, current.orders, observedAt),
             observedAt,
           )
         }).pipe(Effect.mapError((cause) => readFailure('orders', 'Replay orders read failed', cause))),
@@ -1223,7 +1329,54 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         ),
       )
 
+    const replaceStopOrder: NonNullable<BrokerMutationShape['replaceStopOrder']> = (input) =>
+      Effect.gen(function* () {
+        const submittedAt = yield* config.submissionTime ?? now
+        if (input.be30 === undefined)
+          return yield* replayPatchFailure('Replay stop replacement requires a BE30 command')
+        const brokerOrderId = yield* Effect.fromResult(
+          simulatedReplayBrokerOrderId(config.runId, input.be30.replacementClientOrderId),
+        )
+        const arrivalMs = Date.parse(submittedAt) + config.assumptions.latencyMs
+        if (config.advanceToArrival === undefined) yield* Effect.sleep(config.assumptions.latencyMs)
+        else yield* config.advanceToArrival(arrivalMs)
+        const arrivedAt = yield* now
+        if (Date.parse(arrivedAt) !== arrivalMs)
+          return yield* replayPatchFailure('Replay stop arrived off its routing clock')
+        yield* readState
+        return yield* SynchronizedRef.modifyEffect(state, (current) =>
+          Effect.gen(function* () {
+            const { next, request, priorStop, replacementStop, takeProfitLeg, lineage } = yield* Effect.fromResult(
+              applyReplayReplacement(current, input, brokerOrderId, submittedAt, arrivedAt),
+            )
+            const prior = publicOrder(priorStop, arrivedAt)
+            const replacement = publicOrder(replacementStop, arrivedAt)
+            const receipt = {
+              request,
+              lineage,
+              priorStop: prior,
+              replacementStop: replacement,
+              takeProfitLeg: publicOrder(takeProfitLeg, arrivedAt),
+              patchEvidence: (yield* evidence(replacement, arrivedAt)).evidence,
+              priorReadbackEvidence: (yield* evidence(prior, arrivedAt)).evidence,
+            }
+            yield* retainState(next, arrivedAt)
+            return [receipt, next] as const
+          }),
+        )
+      }).pipe(
+        Effect.mapError((cause) =>
+          replayPatchFailure(
+            typeof cause === 'string'
+              ? cause
+              : 'message' in cause
+                ? cause.message
+                : 'Replay stop replacement hash failed',
+          ),
+        ),
+      )
     const mutation: BrokerMutationShape = {
+      ...(config.protocol.stopReplacement === 'BE30' ? { replaceStopOrder } : {}),
       submit: (intent: Intent) =>
         recordRouting(MutationOperation.Submit, (mark) =>
           Effect.gen(function* () {

@@ -1,6 +1,6 @@
 # Bayn Offline ML Quant Research (`bayn-research`)
 
-First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `google-agent`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
+First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `agy-ultra`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
 
 ## 30-second quickstart
 
@@ -87,6 +87,88 @@ The pre-registration hash binds the strategy bytes, candidate paths, dev pack, d
 not promotion or capital authority. Only an approved Galactic scorer may open the sealed 2024–2026 holdout once,
 after registering the selected strategy and claiming that scorer's exclusive lock. The playground has no holdout
 command.
+
+### Flat-overnight US equity studies
+
+Use `bayn_research.intraday` for physically separate Dev and OOS panels, not for a playground daily pack.
+Local scoring requires PyTorch. Use the runner's CPU build or install the `gpu` extra. Keep data, scripts and
+receipts in private scratch space outside the checkout. From the checkout root:
+
+```sh
+intraday() { uv run --directory services/bayn/research python -m bayn_research.intraday.cli "$@"; }
+intraday validate-dataset "$DEV" --sha256 "$DEV_SHA"
+intraday eval-local "$DEV" "$WORK/weights.npy" --sha256 "$DEV_SHA" --device cpu
+intraday eval-fills "$WORK/fills.npz" --sha256 "$FILLS_SHA" --device cpu
+# On an authorized Colab provider only:
+intraday run-colab "$WORK/study.py" --npz "$DEV" "$DEV_SHA" --fetch freeze.json "$WORK/freeze.json"
+```
+
+Use an absolute path or a pinned `s3://bucket/key` for `DEV`. The compact NPZ stores strictly increasing
+`dates[T]` (YYYY-MM-DD), unique `symbols[N]`, scheduled `max_bars[T]` (int16), `open_px[T,N]` (float32),
+`rel_ohlcvw[T,N,B,5]` (float16, open/high/low/close/VWAP divided by the session open **minus one**) and
+`log1p_vol[T,N,B]` (float16). Use NaN for absent prices, including all bars from `max_bars` onward.
+For five-minute bars the scheduled counts are 78 and 42. Do not derive them from observed prints.
+
+`gates.evaluate(panel, weights)` takes finite close decisions of shape `[T,N,B]`. An order fills at the next open.
+The last scheduled close liquidates the book. Set targets to zero from `max_bars - 1` through padding.
+Daily turnover is the full sum of absolute target changes. Each leg costs half the modeled 1/2/3/5 bp round-trip
+rate. These are sensitivity cases, not measured spreads. A reversal starts another trade, but resizing does not.
+The three-channel budget counts simultaneous positions, not extra watchlist subscriptions.
+
+Use `eval-fills` for multiple strategies trading the same account. Supply a pinned NPZ with `dates` (strictly
+increasing ISO dates including idle sessions), `symbols` (unique uppercase names) and `session_minutes`
+(390 or 210 per session). Each fill contributes one row across five equal-length vectors. Integer `day` and
+`symbol` index the two lists from zero. Integer `minute` counts minutes since the open. `price` is the common
+execution mark and `shares` is signed quantity divided by that session's opening dollar NAV. Compute
+fractional quantities in float64 from the start. Include partial exits and hedge fills. For example, buying 30 shares with $100,000 opening NAV gives `shares=0.0003`.
+
+`fills.evaluate_fills` nets simultaneous orders at one print per symbol before charging both sides on traded
+notional. It rejects inconsistent prints, positions open after the last fill, fills after the five-minute cutoff
+and more than ten concurrent positions. Use this model only where orders cross internally before execution.
+Charge separate external fees and operating costs in the strategy study. The study must also verify decision
+timestamps, capacity reserved for working orders and watches, price availability and missed fills.
+
+Use `quotes.TopOfBook.from_quotes(timestamp_ns, bid_price, ask_price, bid_size, ask_size, shares_per_unit=...)`
+for causal as-of full-size top-of-book matching across proposal, control, and latency sweeps. All timestamps are
+nonnegative `int64` exchange nanoseconds, prices are integer units, and `shares_per_unit` / `max_age_ns` are
+caller-supplied with no time or ticker defaults. `book.match(target_ns, signed_shares, max_age_ns=..., limit_price=...)`
+routes `+` buys to the ask and `-` sells to the bid, marks conflicting same-timestamp rows `AMBIGUOUS` regardless
+of row order, never rewinds past stale/ambiguous/invalid books, and sets unsupported `price` entries to `-1` so
+unfiltered arrays fail closed in `fills.evaluate_fills`. For opt-in bounded post-request lookup (with no default
+recovery), `book.match_first_after(after_ns, signed_shares, deadline_ns=...)` finds the first valid full-size update
+strictly after `after_ns` up to and including `deadline_ns`, skipping ambiguous, invalid, and insufficient-size quotes,
+reporting elapsed `quote_ns - after_ns` in `age_ns`, and returning `MatchStatus.MISSING` with `-1` price/timestamps and
+`0` depth when unfilled.
+
+Use `history.trailing_history_windows(source_dates, decision_dates, window=..., lag=..., eligible=..., era_reset=...)`
+to align scored `YYYY-MM-DD` decision dates onto an ordered unique `source_dates` calendar (`Panel.dates`) without
+hard-coded row offsets or cross-era leakage. It returns safe `int64` `indices` (`0` on holes, never `-1`), `bool`
+`valid` masks, and exact `decision_index` positions for trailing scheduled sessions `[t - lag - window + 1 .. t - lag]`,
+resetting at every `era_reset` boundary and leaving pre-era or ineligible sessions as uncompacted holes.
+
+1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
+   `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
+2. Pass every ordered Dev specification and corresponding evaluation to
+   `freeze.write_freeze(path, specs, evaluations, selected)`. It computes purged CSCV and the joint block-sign
+   null over the full family, plus the selected arm's circular bootstrap. The calendar must align across arms.
+   At each cost, `family_max_pvalues` compares each arm's observed Sharpe with the maximum across the family
+   in each shared sign draw. The v2 freeze records the chosen arm's adjusted `perm_p`, even when another arm
+   has the highest Sharpe at that cost. Pin the returned SHA-256 independently. Keep earlier freezes immutable.
+   New studies require a v2 freeze and produce v2 receipts. Prior v1 results used the best Sharpe in the family
+   and cannot establish the selected arm's significance on their own.
+3. Only in an authorized OOS step, call `u = freeze.unlock_oos_after_freeze(path, freeze_sha, oos_path, oos_sha)`.
+   Evaluate `u.candidate` once on `u.panel`. Call `freeze.write_receipt(directory, u, u.candidate, result)` for
+   `intraday_receipt.json` and `oos_returns.json`. The latter pairs `dates` with decimal net `returns["2"]`, etc.
+   Verify the returned hashes on private storage readback. A passing gate confers no trading authority.
+
+`run-colab` transfers only the script, digest-verified NPZ files and intraday scoring modules. Repeat
+`--npz PATH SHA256` for multiple inputs. The script receives their basenames as arguments in order unless you
+override them with repeated `--arg`. Do not include a sealed input in a Dev run. The default GPU order is L4,
+T4 HighMem, T4. Use `--accelerator T4` for eligible T4 GPUs only (T4 HighMem then T4, skipping L4 and premium GPUs),
+or `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
+evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner deletes the runtime.
+Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
+The runner checks every page length and the full digest before writing the requested file.
 
 ### Runner and cache behavior
 
@@ -211,6 +293,11 @@ For direct, operator-managed Python use, `bayn_research.experiments.record_exper
 
 - Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL. When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
 - Required fields: `experiment_id`, `date`, `git_commit`, `compute_target`, `hypothesis`, `universe`, `dev_cpcv_pbo`, `dev_dsr`, `holdout_cost_surface`, `corr_vs_b0`, `corr_vs_macro_v3`, `verdict` (`"PROMOTED"` or `"NO_PROMOTION"`), and `artifact_sha256`.
+- Record actual holdout metrics by cost tier in `holdout_cost_surface`. For a development-only rejection, use
+  `NO_PROMOTION`, `holdout_cost_surface={}` and JSON text in `notes` containing `evidence_scope="development"`,
+  a flat `dev_metrics` object with at least one finite number, and a nonempty `failure_modes` list of reasons.
+  The [harness](../../../docs/bayn/quant-research-machinery.md) builds these notes from the measured results.
+  Promotion requires at least one numeric holdout result. A status label alone is insufficient.
 - Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
 ### 4. Single Sealed Holdout Check & Production Compilation
@@ -329,6 +416,50 @@ Run the commands with the existing archive, Colab and artifact identities. Infer
 fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
+
+## Reproduce the Wave 4 IEX capacity audit
+
+This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the
+normalized Alpaca extract, request metadata, CUDA packets, frozen selection, evaluation and independent checks.
+
+- URI: `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve8-universe-expansion/report/e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a.md`
+- SHA-256: `e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a`
+
+Verify each digest before use. Extract the input ZIP outside Git. Run
+[`iex_panel.pack`](src/bayn_research/studies/iex_panel.py) separately with `frozen=False` and `frozen=True`.
+On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
+Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
+to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
+
+## Wave 5 W5-5: frozen macro swing growth parity
+
+Sleeve 7B remains **NO_PROMOTION**. It missed equal-weight Calmar at both 1 and 5 bp round trip. This check
+replays only `growth [0.70, 0.65]` and grants no execution authority. The fractional research fills do not
+model the whole-share planner's deadband, limit collars, or settlement constraints.
+
+Verify these private objects by SHA-256 outside the checkout:
+
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7-macro-swing/sleeve7-evidence.tar.gz`
+  `6ea1dc6b4b196e2b00f6ce853fe51391c9b8a9d1722b580c64ed46da3667235a`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/sleeve7b-continuation.tar.gz`
+  `e69de05ff8840ef9bb88e8cc70dd967d19765e95ffe8911165dc457ee10233cd`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/oos_returns.json`
+  `47ac9b0dcfeb36da67dc5bc92268a6922fe3cf114f1b3802bd6f48d245ad1eab`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave5/w5-5-sleeve7b-production/cuda-parity-receipt.json`
+  `82ecfd8847303ae5d1c761a4708ea6cfc2147d6f2bd9b1745f78091e198430c4`
+
+From the repository root, replay the signed CUDA vectors against TypeScript:
+
+```sh
+BAYN_MACRO_SWING_PARITY_RECEIPT=/tmp/w5-5/cuda-parity-receipt.json \
+  bun test services/bayn/src/strategy/macro-swing-growth/parity.test.ts
+```
+
+The receipt includes the normalized inputs and CUDA FP64 outputs. The test checks every weight and daily return
+at 1, 5, 10, 2 and 20 bp with absolute error below `1e-12`. Signals keep their history. Accounts start in cash and
+liquidate separately for 2,264 development and 488 sealed sessions. Without the receipt, CI checks the synthetic
+CUDA fixture only. To verify provenance, check each archive's `SHA256SUMS` and the continuation's signed
+`binding.json` against `verify.npz`. Its `cuda.py` runs that frozen model only. Do not rerun selection.
 
 ## Experiment storage
 

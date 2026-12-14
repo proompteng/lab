@@ -532,7 +532,7 @@ describe('scheduled AgentRun templates', () => {
         command: '/usr/local/bin/colab-mcp-bridge',
         required: false,
         startup_timeout_sec: 30,
-        tool_timeout_sec: 660,
+        tool_timeout_sec: 990,
         env: {
           COLAB_MCP_GATEWAY_URL: 'http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp',
         },
@@ -549,10 +549,28 @@ describe('scheduled AgentRun templates', () => {
     }
   })
 
+  it('budgets the deployed Colab wave against the shared Google identity', () => {
+    const dir = 'argocd/applications/agents'
+    const values = readYamlObjects(`${dir}/values.yaml`)[0]
+    expect(objectAt(values, 'colabMcpGateway')).toMatchObject({
+      enabled: true,
+      maxConcurrentRuntimes: 10,
+      createRuntimePerMinute: 2,
+      executeCodePerMinute: 7,
+    })
+    const ultra = readYamlObjects(`${dir}/agy-ultra-agent.yaml`).find(
+      (doc) => objectAt(doc, 'kind') === 'AgentProvider',
+    )
+    const files = objectAt(objectAt(ultra, 'spec'), 'inputFiles') as unknown[]
+    const input = files.find((file) => objectAt(file, 'path') === '/root/.gemini/config/mcp_config.json')
+    expect(JSON.parse(String(objectAt(input, 'content'))).mcpServers.colab.timeoutSeconds).toBe(990)
+  })
+
   it('mounts audience-bound tokens for both providers and configures agy without Colab ADC', () => {
     const dir = 'argocd/applications/agents'
-    for (const name of ['codex', 'google']) {
-      const provider = readYamlObjects(`${dir}/${name}-agentprovider.yaml`)[0]
+    for (const name of ['codex', 'agy-ultra']) {
+      const file = name === 'codex' ? 'codex-agentprovider.yaml' : 'agy-ultra-agent.yaml'
+      const provider = readYamlObjects(`${dir}/${file}`).find((doc) => objectAt(doc, 'kind') === 'AgentProvider')
       const spec = objectAt(provider, 'spec')
       const workload = objectAt(spec, 'workload')
       expect(objectAt(workload, 'serviceAccountToken')).toMatchObject({
@@ -575,7 +593,7 @@ describe('scheduled AgentRun templates', () => {
           : []),
       ])
       expect(JSON.stringify(spec)).not.toContain('colab-mcp-adc')
-      if (name === 'google') {
+      if (name === 'agy-ultra') {
         const input = (objectAt(spec, 'inputFiles') as unknown[]).find(
           (file) => objectAt(file, 'path') === '/root/.gemini/config/mcp_config.json',
         )
@@ -585,20 +603,16 @@ describe('scheduled AgentRun templates', () => {
               command: '/usr/local/bin/auto-ontology-mcp-bridge',
               env: {
                 AGENTS_MCP_IDENTITY_TOKEN_PATH: '/var/run/secrets/agents-auto-ontology-mcp/token',
-                AUTO_ONTOLOGY_MCP_GATEWAY_URL:
-                  'http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp',
               },
             },
             colab: {
               command: '/usr/local/bin/colab-mcp-bridge',
-              timeoutSeconds: 660,
-              env: { COLAB_MCP_GATEWAY_URL: 'http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp' },
+              timeoutSeconds: 990,
             },
           },
         })
-        expect(objectAt(spec, 'secretEnv')).toEqual([
-          { name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON', secretName: 'google-adc-auth', key: 'credentials.json' },
-        ])
+        expect(objectAt(spec, 'secretEnv')).toBeUndefined()
+        expect(objectAt(spec, 'adapter')).toMatchObject({ type: 'agy-cli', agy: { adcAuth: false } })
       }
     }
     const kustomization = readYamlObjects(`${dir}/kustomization.yaml`)[0]
@@ -842,12 +856,12 @@ describe('scheduled AgentRun templates', () => {
     expect(objectAt(spec, 'argsTemplate')).toEqual([])
     expect(objectAt(adapter, 'type')).toBe('codex-app-server')
     expect(objectAt(codex, 'model')).toBe('gpt-6.3-astra')
-    expect(objectAt(codex, 'effort')).toBe('max')
+    expect(objectAt(codex, 'effort')).toBe('persistent')
     expect(objectAt(codex, 'sandbox')).toBe('danger-full-access')
     expect(objectAt(codex, 'approval')).toBe('never')
     expect(objectAt(codex, 'cwd')).toBe('/workspace/lab')
     expect(objectAt(codexConfig, 'content')).toContain('model = "gpt-6.3-astra"')
-    expect(objectAt(codexConfig, 'content')).toContain('model_reasoning_effort = "max"')
+    expect(objectAt(codexConfig, 'content')).toContain('model_reasoning_effort = "persistent"')
     expect(objectAt(codexConfig, 'content')).not.toContain('model_reasoning_effort = "high"')
     expect(objectAt(codexConfig, 'content')).not.toContain('model = "gpt-5.6-sol"')
     expect((inputFiles ?? []).map((inputFile) => objectAt(inputFile, 'path'))).not.toContain(

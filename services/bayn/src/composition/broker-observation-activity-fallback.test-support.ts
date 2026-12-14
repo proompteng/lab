@@ -1,6 +1,6 @@
 import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Layer } from 'effect'
+import { Clock, Effect, Fiber, Layer } from 'effect'
 import { HttpClient } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
@@ -22,6 +22,10 @@ const predecessorRevision = 'a'.repeat(40)
 const feeKey = '["FEE","2026-12-08","-20000","0"]'
 const capturedAt = '2026-12-09T03:28:50.000Z'
 
+const handoff = mode.startsWith('handoff-')
+const firstCursor = Promise.withResolvers<void>()
+let claimAtMs: number | undefined
+let cursorReadsAfterClaim = 0
 let restFillCalls = 0
 let publications = 0
 let publishedPendingCashFeeCount: number | null = null
@@ -56,26 +60,40 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
   Effect.gen(function* () {
     const query = strings.join('')
     if (query.includes('RETURNING broker_observations.generation')) {
+      claimAtMs = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
       const startedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
       return [{ status: 'RESERVED', generation: 1, startedAt, nextPollNotBeforeMs: Number(values.at(-2)) }]
     }
     if (query.includes('FROM broker_activity_cursors')) {
+      firstCursor.resolve()
+      if (claimAtMs !== undefined) cursorReadsAfterClaim += 1
+      if (mode === 'handoff-absent') return []
+      const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
+      const arrived = mode === 'handoff-arrives' && elapsed >= 12_000
+      const reconnectedMidCapture = mode === 'handoff-session-changed' && cursorReadsAfterClaim >= 2
       if (mode === 'db-failure') return yield* Effect.fail(new Error('injected activity cursor query failure'))
       return [
         {
           cursor: '00000000000000000000000002',
-          sourceRevision: mode === 'ready' ? activeRevision : predecessorRevision,
-          caughtUp: true,
+          sourceRevision:
+            mode === 'ready' ||
+            mode === 'handoff-ready' ||
+            mode === 'handoff-session-changed' ||
+            arrived ||
+            mode === 'handoff-stale'
+              ? activeRevision
+              : predecessorRevision,
+          caughtUp: mode !== 'handoff-incomplete',
           replayFromId: '00000000000000000000000000',
           replayUntilId: '00000000000000000000000002',
           bootstrapEventCount: 2n,
           bootstrapPrefixHash: '1'.repeat(64),
           rangeRequestHash: '2'.repeat(64),
           completionHash: '3'.repeat(64),
-          fillFeeComplete: true,
-          fresh: true,
-          sessionId: 'activity-session',
-          requestId: 'activity-request',
+          fillFeeComplete: mode !== 'handoff-missing-fees',
+          fresh: mode !== 'handoff-stale',
+          sessionId: reconnectedMidCapture ? 'reconnected-activity-session' : 'activity-session',
+          requestId: reconnectedMidCapture ? 'reconnected-activity-request' : 'activity-request',
         },
       ]
     }
@@ -123,14 +141,19 @@ const result = await Effect.runPromise(
       yield* TestClock.setTime(Date.parse(capturedAt))
       const { runtime } = yield* acquireBrokerObservationRuntime({
         config: {
-          operationTimeoutMs: 5_000,
+          operationTimeoutMs: 30_000,
           alpaca: { environment: BrokerEnvironment.Sandbox, expectedAccountId: accountId },
           build: { sourceRevision: activeRevision },
         },
       } as unknown as ApplicationPlan)
-      const outcome = yield* Effect.promise(() =>
-        runtime.poll(new AbortController().signal, { captureId: 'activity-fallback-capture' }),
-      )
+      const pending = yield* Effect.promise(() =>
+        runtime.poll(new AbortController().signal, { captureId: 'activity-fallback-capture', handoff }),
+      ).pipe(Effect.forkChild({ startImmediately: true }))
+      if (handoff) {
+        yield* Effect.promise(() => firstCursor.promise)
+        yield* TestClock.adjust(15_000)
+      }
+      const outcome = yield* Fiber.join(pending)
       for (const [key, entry] of cache.values) {
         if (key.startsWith('bayn:broker:snapshot:')) {
           const parsed = JSON.parse(entry.value) as { pendingCashFeeCount?: number }
@@ -138,7 +161,9 @@ const result = await Effect.runPromise(
         }
       }
       return {
+        claimAtMs,
         pollTag: outcome.poll._tag,
+        activityEvidence: outcome.poll._tag === 'Published' ? (outcome.poll.activityEvidence ?? null) : null,
         restFillCalls,
         publications,
         publishedPendingCashFeeCount,

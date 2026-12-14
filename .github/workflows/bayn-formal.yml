@@ -40,11 +40,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          if command -v zstd >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          else
-            sudo apt-get install -y --no-install-recommends bubblewrap zstd
+          pkgs=()
+          command -v bwrap >/dev/null 2>&1 || pkgs+=(bubblewrap)
+          command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          if (( ${#pkgs[@]} )); then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
           sudo chmod u+s "$(command -v bwrap)"
           toolchain="lean-${LEAN_VERSION}-linux"
@@ -60,8 +61,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: services/bayn/formal/.lake
-          key: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
-          restore-keys: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
+          key: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
+          restore-keys: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
       - name: Check isolated formal TypeScript
@@ -72,44 +73,22 @@ jobs:
           "$formal_tsc" --noEmit --project formal/tsconfig.json
           bun ../../node_modules/oxfmt/bin/oxfmt --check formal/conformance formal/verify-tla.ts formal/tsconfig.json
           bun ../../node_modules/oxlint/bin/oxlint --config ../../.oxlintrc.json formal/conformance formal/verify-tla.ts
-      - name: Build, independently recheck proofs, and verify production conformance
+      - name: Build, independently recheck proofs, and verify Lean and PostgreSQL conformance
         working-directory: services/bayn/formal
         env:
           LAKE_CACHE_HIT: ${{ steps.lake-cache.outputs.cache-hit }}
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
-            lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
+            env -u POSTGRES_CONTAINER -u BAYN_TEST_POSTGRES_URL \
+              lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
           fi
-          bun run --filter @proompteng/bayn verify:formal
-      - name: Verify committed visual stage claims and inference handoffs against Lean
-        env:
-          BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
-          BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test
-          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-        run: |
-          set -euo pipefail
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
-          bun test --timeout=15000 services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
-      - name: Verify decision admission commitment against Lean and PostgreSQL
-        env:
-          BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
-          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-        run: |
-          set -euo pipefail
-          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
-            -c 'CREATE DATABASE bayn_formal_admission_2_test TEMPLATE template0'
-          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
-            bun test --timeout=15000 services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" &
-          pid_system=$!
-          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_admission_2_test \
-            bun test --timeout=15000 services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts &
-          pid_db=$!
-          status=0
-          wait "$pid_system" || status=1
-          wait "$pid_db" || status=1
-          exit "$status"
+          env -u POSTGRES_CONTAINER \
+            BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
+            bun ../tools/formal/orchestrate-lean.ts verify:formal --with-postgres
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -98,6 +98,9 @@ const retainedPaperRiskPolicy = (accountId: string, allowedSymbols: readonly str
     maxDrawdownMicros: dollarsToMicros(10_000n),
   }))
 
+export const makeBuildContractRiskPolicy = (symbols: readonly string[]) =>
+  makeExecutionRiskPolicy('build-contract', symbols, BrokerEnvironment.Sandbox, true)
+
 export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymbols: readonly string[]) =>
   Result.all(
     [

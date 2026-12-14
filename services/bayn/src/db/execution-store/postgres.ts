@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect } from 'effect'
 import { postgresWallClock, type DatabaseClock } from '../clock'
+import { isBrokerObservationPending } from '../../broker/alpaca/failures'
 
 import { WriterFence, WriterFenceError, type WriterFenceService } from '../../execution/writer-fence'
 import { Journal } from '../../ledger'
@@ -74,6 +75,7 @@ export const makeExecutionPersistence = (
             withObservedStage('bayn.execution-store.operation', {
               dependency: 'postgresql',
               operation: 'reconciliation',
+              isPendingError: isBrokerObservationPending,
             }),
           ),
       },

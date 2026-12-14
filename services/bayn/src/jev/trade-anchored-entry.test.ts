@@ -9,17 +9,13 @@ import { strictParseOptions } from '../schemas'
 import { BPS } from '../strategy/execution-model/model'
 import {
   DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS,
-  IexSpreadRecoveryReportSchema,
   TradeAnchoredEntryDecisionSchema,
+  TradeAnchoredEntryObservationSchema,
+  TradeAnchoredEntryPolicySchema,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
-  decodeTradeAnchoredEntryObservation,
-  decodeTradeAnchoredEntryPolicy,
   defaultTradeAnchoredEntryPolicy,
-  defaultTradeAnchoredEntryPolicyHash,
   evaluateTradeAnchoredEntryPrice,
-  summarizeIexSpreadRecovery,
-  tradeAnchoredEntryPolicyHash,
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
 } from './trade-anchored-entry'
@@ -31,7 +27,9 @@ const TRADE_EVENT_AT = '2026-12-11T15:28:59.750000000Z'
 const TRADE_INGESTED_AT = '2026-12-11T15:28:59.755000000Z'
 
 const decodeDecision = Schema.decodeUnknownSync(TradeAnchoredEntryDecisionSchema, strictParseOptions)
-const decodeReport = Schema.decodeUnknownSync(IexSpreadRecoveryReportSchema, strictParseOptions)
+const decodePolicy = Schema.decodeUnknownResult(TradeAnchoredEntryPolicySchema, strictParseOptions)
+const decodeObservation = Schema.decodeUnknownResult(TradeAnchoredEntryObservationSchema, strictParseOptions)
+const defaultPolicyHash = Result.getOrThrow(canonicalHashV1Result(defaultTradeAnchoredEntryPolicy))
 
 const makeNvdaWideLongObservation = (
   overrides: Partial<TradeAnchoredEntryObservation> = {},
@@ -71,12 +69,12 @@ const makeNvdaWideShortObservation = (
 
 describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
   it('validates the default policy and binds a deterministic canonical SHA-256 hash', () => {
-    const decoded = Result.getOrThrow(decodeTradeAnchoredEntryPolicy(defaultTradeAnchoredEntryPolicy))
+    const decoded = Result.getOrThrow(decodePolicy(defaultTradeAnchoredEntryPolicy))
     expect(decoded).toEqual(defaultTradeAnchoredEntryPolicy)
     expect(decoded.feed).toBe(EquityCutFeed.Iex)
     expect(DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS).toBe(5)
-    expect(defaultTradeAnchoredEntryPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(Result.getOrThrow(tradeAnchoredEntryPolicyHash(decoded))).toBe(defaultTradeAnchoredEntryPolicyHash)
+    expect(defaultPolicyHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(Result.getOrThrow(canonicalHashV1Result(decoded))).toBe(defaultPolicyHash)
   })
 
   it('rejects malformed policies and observation envelopes before admission', () => {
@@ -100,7 +98,7 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     ]
     const obs = makeNvdaWideLongObservation()
     for (const badPolicy of invalidPolicies) {
-      expect(Result.isFailure(decodeTradeAnchoredEntryPolicy(badPolicy))).toBe(true)
+      expect(Result.isFailure(decodePolicy(badPolicy))).toBe(true)
       expect(() => evaluateTradeAnchoredEntryPrice({ observation: obs, policy: badPolicy })).toThrow()
     }
 
@@ -112,7 +110,7 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
       { ...obs, extraField: 1 },
     ]
     for (const badObservation of invalidObservations) {
-      expect(Result.isFailure(decodeTradeAnchoredEntryObservation(badObservation))).toBe(true)
+      expect(Result.isFailure(decodeObservation(badObservation))).toBe(true)
       expect(() => evaluateTradeAnchoredEntryPrice({ observation: badObservation })).toThrow()
     }
   })
@@ -122,7 +120,7 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     expect(decodeDecision(decision)).toEqual(decision)
     expect(decision).toMatchObject({
       schemaVersion: 'bayn.jev-trade-anchored-entry-decision.v1',
-      policyHash: defaultTradeAnchoredEntryPolicyHash,
+      policyHash: defaultPolicyHash,
       symbol: 'NVDA',
       side: TradeAnchoredEntrySide.Long,
       admitted: true,
@@ -585,113 +583,6 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     })
   })
 
-  it('summarizes IEX spread recovery per symbol with exact conservation and permutation-invariant SHA-256 receipt', () => {
-    const observations: TradeAnchoredEntryObservation[] = [
-      // NVDA: 2 wide-IEX recovered (LONG & SHORT) + 1 halted >50 bps book rejected by sanity ceiling.
-      makeNvdaWideLongObservation(),
-      makeNvdaWideShortObservation(),
-      makeNvdaWideLongObservation({
-        quote: { bidPriceMicros: '183500000', askPriceMicros: '186500000', eventAt: QUOTE_EVENT_AT },
-      }),
-      // AMZN: 1 wide-IEX recovered + 1 wide-IEX rejected by trade-to-bar-close drift.
-      makeNvdaWideLongObservation({ symbol: 'AMZN' }),
-      makeNvdaWideLongObservation({ symbol: 'AMZN', completedBarClosePriceMicros: '184500000' }),
-      // INTC: 1 tight-spread admitted + 1 wide-IEX rejected by collapsed hair-trigger stop floor.
-      {
-        symbol: 'INTC',
-        side: TradeAnchoredEntrySide.Long,
-        feed: EquityCutFeed.Iex,
-        observedAt: OBSERVED_AT,
-        quote: { bidPriceMicros: '54340000', askPriceMicros: '54360000', eventAt: QUOTE_EVENT_AT },
-        freshTrade: { priceMicros: '54350000', eventAt: TRADE_EVENT_AT },
-        completedBarClosePriceMicros: '54350000',
-        stopPriceMicros: '54150000',
-        takeProfitPriceMicros: '54650000',
-      },
-      {
-        symbol: 'INTC',
-        side: TradeAnchoredEntrySide.Short,
-        feed: EquityCutFeed.Iex,
-        observedAt: OBSERVED_AT,
-        quote: { bidPriceMicros: '54350000', askPriceMicros: '54480000', eventAt: QUOTE_EVENT_AT },
-        freshTrade: { priceMicros: '54460000', eventAt: TRADE_EVENT_AT },
-        completedBarClosePriceMicros: '54450000',
-        stopPriceMicros: '54500000',
-        takeProfitPriceMicros: '54150000',
-      },
-    ]
-
-    const report = summarizeIexSpreadRecovery(observations, defaultTradeAnchoredEntryPolicy)
-    expect(decodeReport(report)).toEqual(report)
-    expect(report).toMatchObject({
-      schemaVersion: 'bayn.jev-iex-spread-recovery-report.v1',
-      policyHash: defaultTradeAnchoredEntryPolicyHash,
-      baselineFlatSpreadCapBps: 5,
-      observationCount: 7,
-      admittedCount: 4,
-      admittedTightSpreadCount: 1,
-      baselineStarvedCount: 6,
-      recoveredFromWideIexSpreadCount: 3,
-      starvedBlockedBySanityCeilingCount: 1,
-      starvedBlockedByDriftOrTradeGuardCount: 1,
-      starvedBlockedByStopOrBracketGuardCount: 1,
-      starvedSymbolCount: 3,
-      recoveredSymbolCount: 2,
-      // 3 / 6 = 50% = 5_000 bps = 5_000_000_000 bps-micros.
-      starvedRecoveryRateBpsMicros: '5000000000',
-    })
-
-    expect(report.symbols.map((entry) => entry.symbol)).toEqual(['AMZN', 'INTC', 'NVDA'])
-    expect(report.symbols[0]).toMatchObject({
-      symbol: 'AMZN',
-      observationCount: 2,
-      baselineStarvedCount: 2,
-      recoveredFromWideIexSpreadCount: 1,
-      starvedBlockedByDriftOrTradeGuardCount: 1,
-      starvedRecoveryRateBpsMicros: '5000000000',
-    })
-    expect(report.symbols[1]).toMatchObject({
-      symbol: 'INTC',
-      observationCount: 2,
-      admittedTightSpreadCount: 1,
-      baselineStarvedCount: 1,
-      recoveredFromWideIexSpreadCount: 0,
-      starvedBlockedByStopOrBracketGuardCount: 1,
-      starvedRecoveryRateBpsMicros: '0',
-    })
-    expect(report.symbols[2]).toMatchObject({
-      symbol: 'NVDA',
-      observationCount: 3,
-      baselineStarvedCount: 3,
-      recoveredFromWideIexSpreadCount: 2,
-      starvedBlockedBySanityCeilingCount: 1,
-      starvedRecoveryRateBpsMicros: '6666666666',
-    })
-
-    // Deterministic permutation invariance & tamper sensitivity.
-    const reversed = summarizeIexSpreadRecovery(observations.toReversed(), defaultTradeAnchoredEntryPolicy)
-    expect(reversed).toEqual(report)
-    const subset = summarizeIexSpreadRecovery(observations.slice(1), defaultTradeAnchoredEntryPolicy)
-    expect(subset.receiptHash).not.toBe(report.receiptHash)
-
-    // Empty observations report null rates (distinct from 0).
-    const empty = summarizeIexSpreadRecovery([], defaultTradeAnchoredEntryPolicy)
-    expect(decodeReport(empty)).toEqual(empty)
-    expect(empty).toMatchObject({
-      observationCount: 0,
-      admittedCount: 0,
-      baselineStarvedCount: 0,
-      admissionRateBpsMicros: null,
-      starvedRecoveryRateBpsMicros: null,
-      symbols: [],
-    })
-
-    // Malformed row fails with 1-based row number.
-    expect(() => summarizeIexSpreadRecovery([observations[0], { bad: true }])).toThrow(
-      'invalid trade-anchored entry observation at row 2',
-    )
-  })
-
   describe('property-based invariants (fast-check)', () => {
     const tickAlignedEquityObservationArb = fc
       .record({
@@ -847,36 +738,6 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
           },
         ),
         { numRuns: 150 },
-      )
-    })
-
-    it('property: summarizeIexSpreadRecovery preserves exact conservation identities and permutation-invariant receiptHash', () => {
-      fc.assert(
-        fc.property(fc.array(tickAlignedEquityObservationArb, { minLength: 0, maxLength: 16 }), (batch) => {
-          const report = summarizeIexSpreadRecovery(batch, defaultTradeAnchoredEntryPolicy)
-          expect(decodeReport(report)).toEqual(report)
-          expect(report.observationCount).toBe(batch.length)
-          expect(report.admittedCount).toBe(report.admittedTightSpreadCount + report.recoveredFromWideIexSpreadCount)
-          expect(report.baselineStarvedCount).toBe(
-            report.recoveredFromWideIexSpreadCount +
-              report.starvedBlockedBySanityCeilingCount +
-              report.starvedBlockedByDriftOrTradeGuardCount +
-              report.starvedBlockedByStopOrBracketGuardCount,
-          )
-          for (const sym of report.symbols) {
-            expect(sym.admittedCount).toBe(sym.admittedTightSpreadCount + sym.recoveredFromWideIexSpreadCount)
-            expect(sym.baselineStarvedCount).toBe(
-              sym.recoveredFromWideIexSpreadCount +
-                sym.starvedBlockedBySanityCeilingCount +
-                sym.starvedBlockedByDriftOrTradeGuardCount +
-                sym.starvedBlockedByStopOrBracketGuardCount,
-            )
-          }
-
-          const reversed = summarizeIexSpreadRecovery(batch.toReversed(), defaultTradeAnchoredEntryPolicy)
-          expect(reversed).toEqual(report)
-        }),
-        { numRuns: 60 },
       )
     })
   })

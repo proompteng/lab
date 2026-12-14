@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 
+import YAML from 'yaml'
+
 import { parseArgoApplicationStatus, type ArgoApplicationStatus as ArgoStatus } from '../shared/argo'
 import { ensureCli, fatal, repoRoot } from '../shared/cli'
-import { extractImageDigestFromKustomizationSource } from './manifest-contract'
 
 type CliOptions = {
   namespace?: string
@@ -290,7 +291,13 @@ const parseFreshUntilMs = (value: unknown, context: string) => {
 }
 
 export const extractExpectedDigest = (kustomizationSource: string, imageName: string): string => {
-  return extractImageDigestFromKustomizationSource(kustomizationSource, imageName)
+  const images = asArray(asRecord(YAML.parse(kustomizationSource))?.images)
+  const image = images.map(asRecord).find((entry) => asString(entry?.name) === imageName)
+  const digest = asString(image?.digest)
+  if (!digest || !/^sha256:[0-9a-f]{64}$/.test(digest)) {
+    throw new Error(`Missing or invalid digest for image '${imageName}' in kustomization`)
+  }
+  return digest
 }
 
 const runCommand = async (command: string, args: string[], allowFailure = false): Promise<CommandResult> => {

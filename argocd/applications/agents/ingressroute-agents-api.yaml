@@ -8,6 +8,12 @@ spec:
     - websecure
   routes:
     - kind: Rule
+      match: Host(`agents.k8s.proompteng.ai`) && Path(`/mcp/relay/history`) && Method(`POST`)
+      priority: 20
+      services:
+        - name: agents-command-history
+          port: 8081
+    - kind: Rule
       match: Host(`agents.k8s.proompteng.ai`)
       priority: 10
       services:

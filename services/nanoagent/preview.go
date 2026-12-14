@@ -155,7 +155,15 @@ func (server *apiServer) handlePreview(writer http.ResponseWriter, request *http
 		}
 		return nil
 	}
-	proxy.ErrorHandler = func(writer http.ResponseWriter, _ *http.Request, _ error) {
+	proxy.ErrorHandler = func(writer http.ResponseWriter, req *http.Request, _ error) {
+		// A failed top-level app navigation needs a document so the regular
+		// gateway bridge can report the outage. Preserve the API error for fetches.
+		if port != editorPort && req.Header.Get("Sec-Fetch-Dest") == "iframe" {
+			writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+			writer.WriteHeader(http.StatusBadGateway)
+			_, _ = writer.Write([]byte(`<!doctype html><html><head><meta name="tengri-app-unavailable"><title>App unavailable</title></head><body>The local app is unavailable.</body></html>`))
+			return
+		}
 		writeAPIError(writer, http.StatusBadGateway, "preview service is unavailable inside the microVM")
 	}
 	proxy.ServeHTTP(writer, request)

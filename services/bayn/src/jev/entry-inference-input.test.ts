@@ -1,3 +1,4 @@
+import { equityMacroContext } from './v47-equity-policy'
 import { retainedJevProtocolV39Document } from './protocol'
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
@@ -19,7 +20,8 @@ const input = {
     webullContext: null,
     entryEconomics: { maximumEntryQuoteDriftBps: 5, maximumEntryLimitSlippageBps: 5 },
     task: { decisionPurpose: 'ENTRY' },
-    candidate: { symbol: 'AAPL', bars1m: bars },
+    macro: Result.getOrThrow(equityMacroContext([], '2026-10-25T07:00:02.000Z')),
+    candidate: { symbol: 'AAPL', bars1m: bars, priceWindow: { expectedBarCount: bars.length } },
     session: { completedBarWindowEndsAt: '2026-10-25T07:00:00.000Z', observedAt: '2026-10-25T07:00:02.000Z' },
     benchmark: { symbol: 'SPY' },
   },

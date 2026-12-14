@@ -560,7 +560,7 @@ test('sealed wait diagnostics preserve decisions and distinguish protocol from i
   expect(report).toMatchObject({
     diagnosticOnly: true,
     schemaVersion: 'bayn.jev-abstention-report.v3',
-    protocol: 'bayn.jev.protocol.v46',
+    protocol: 'bayn.jev.protocol.v47',
     inputDefinition: 'bayn.jev-entry-state.v24',
     selectedSymbols: [],
     profitableEdgeProven: false,
@@ -597,11 +597,21 @@ test('diagnostics retain atomic judgments and source identities without inventin
   if (candidate === undefined || !('judgments' in candidate) || candidate.judgments === null)
     throw Error('Missing atomic judgments')
   expect(Object.keys(candidate.judgments)).toEqual([
+    'intraday_regime',
     'equity_support_recovery_confirmed',
     'equity_support_recovery_stop_invalidates',
-    'equity_support_recovery_target_obstructed',
+    'equity_support_recovery_setup_cleanliness',
+    'equity_support_recovery_momentum_conviction',
+    'equity_support_recovery_path_clarity',
   ])
-  expect(Object.values(candidate.judgments).every((judgment) => judgment.type === 'noul')).toBe(true)
+  expect(Object.values(candidate.judgments).map((judgment) => judgment.type)).toEqual([
+    'choice',
+    'noul',
+    'noul',
+    'score',
+    'score',
+    'score',
+  ])
   expect(candidate.plans.every((plan) => /^[a-f0-9]{64}$/.test(plan.proposalId))).toBe(true)
   expect(candidate).not.toHaveProperty('choiceMass')
   expect(candidate).not.toHaveProperty('chosenAction')

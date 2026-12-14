@@ -41,6 +41,9 @@ autoOntologyMcpGateway:
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
+memoryKnowledge:
+  enabled: true
+
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
@@ -48,6 +51,16 @@ memoryMcpGateway:
     name: bayn-research-writer-db
     key: fqdn-uri
   egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atuin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: atuin
+      ports:
+        - port: 8888
+          protocol: TCP
     - to:
         - podSelector:
             matchLabels:
@@ -163,7 +176,8 @@ colabMcpGateway:
   quotaProject: proompteng
   maxConcurrentRuntimes: 10
   createRuntimePerMinute: 2
-  executeCodePerMinute: 36
+  # Shared Google user: upload bursts repeatedly got 429 on the eighth execution.
+  executeCodePerMinute: 7
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -334,6 +348,11 @@ argocdHooks:
             head: codex/issue-2425-6cedebf4
             stage: implementation
 controllers:
+  restate:
+    serviceName: restate
+    serviceNamespace: restate
+    requestIdentityKeys:
+      - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
   enabled: true
   replicaCount: 2
   image:
@@ -373,7 +392,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
+      blocked: [agents-db-app, atuin-shared, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
@@ -506,6 +525,7 @@ grpc:
 env:
   vars:
     AGENTS_GRPC_ENABLED: "true"
+    AGENTS_ATUIN_ENABLED: "true"
     AGENTS_GRPC_HOST: 0.0.0.0
     AGENTS_GRPC_PORT: "50051"
     AGENTS_GITHUB_REPOS_ALLOWED: proompteng/lab
@@ -515,6 +535,8 @@ env:
     AGENTS_ARTIFACTS_ENDPOINT: http://rook-ceph-rgw-objectstore.rook-ceph.svc:80
     AGENTS_ARTIFACTS_BUCKET: agents-artifacts
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+    AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
+    AGENTS_HINDSIGHT_BANK: agents
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
@@ -523,6 +545,9 @@ env:
     - name: GITHUB_TOKEN
       secretName: github-token
       key: token
+    - name: AGENTS_HINDSIGHT_API_KEY
+      secretName: agents-hindsight-auth
+      key: api-key
 envFromSecretRefs: []
 
 extraVolumes:

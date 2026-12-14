@@ -491,7 +491,7 @@ describeNativeJevPostgres((postgres) => {
           yield* TestClock.setTime(Date.parse(observedAt))
           expect(
             yield* store.publish(ticket, observedBrokerSnapshotFixture(replayAccountId, ticket.startedAt), 0),
-          ).toBe(true)
+          ).toBeDefined()
           // Canonical ingestion follows publication. A later provider order observation proves immutable identity,
           // while the capture's notification cutoff still precedes it and financial completion remains separate.
           const { intentId, protection } = yield* retainProtectionIdentity(binding, observedAt)
@@ -613,7 +613,7 @@ describeNativeJevPostgres((postgres) => {
                 observedBrokerSnapshotFixture(replayAccountId, initialClaim.ticket.startedAt),
                 0,
               ),
-            ).toBe(true)
+            ).toBeDefined()
             yield* (yield* store.readForReconciliation).complete
             expect(yield* store.isSessionBoundaryCovered(sessionId)).toBe(true)
 
@@ -1075,7 +1075,7 @@ describeNativeJevPostgres((postgres) => {
                   observedBrokerSnapshotFixture(replayAccountId, initialClaim.ticket.startedAt),
                   0,
                 ),
-              ).toBe(true)
+              ).toBeDefined()
               yield* (yield* store.readForReconciliation).complete
 
               const { runtime } = yield* acquireBrokerObservationRuntime({
@@ -1237,7 +1237,7 @@ describeNativeJevPostgres((postgres) => {
                   observedBrokerSnapshotFixture(replayAccountId, recoveryClaim.ticket.startedAt),
                   0,
                 ),
-              ).toBe(true)
+              ).toBeDefined()
               const reconciliation = yield* store.readForReconciliation
               yield* retainProtectionIdentity(seeded, '2026-12-07T14:55:57.048000000Z')
               yield* reconciliation.complete

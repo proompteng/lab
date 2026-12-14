@@ -13,7 +13,10 @@ import {
 } from './fleet'
 
 it('negotiates the Kubernetes log endpoint like a Pod read and keeps its plain-text response', async () => {
-  vi.stubGlobal('Bun', { file: () => ({ text: async () => 'projected-fixture' }) })
+  const projection = { file: () => ({ text: async () => 'projected-fixture' }) }
+  const originalFile = typeof Bun === 'undefined' ? undefined : Bun.file
+  if (originalFile) Object.assign(Bun, projection)
+  else vi.stubGlobal('Bun', projection)
   try {
     const fetchResource = vi.fn(async (url: URL, init: RequestInit) => {
       expect(url.pathname).toBe('/api/v1/namespaces/kargo/pods/controller/log')
@@ -30,7 +33,8 @@ it('negotiates the Kubernetes log endpoint like a Pod read and keeps its plain-t
       ),
     ).resolves.toBe('2026-12-03T14:38:00Z sample\n')
   } finally {
-    vi.unstubAllGlobals()
+    if (originalFile) Object.assign(Bun, { file: originalFile })
+    else vi.unstubAllGlobals()
   }
 })
 
@@ -139,7 +143,8 @@ it('paginates Kubernetes API metadata without returning workload variables, argu
     read,
     new AbortController().signal,
   )
-  expect(read).toHaveBeenCalledExactlyOnceWith(
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledWith(
     '/api/v1/namespaces/torghut/pods?limit=4&continue=opaque%2F%3Dtoken',
     expect.any(AbortSignal),
   )
@@ -176,7 +181,8 @@ it('reads exact release evidence via the fixed Kargo API and rejects paths, secr
   ).resolves.toMatchObject({
     result: { images: [{ digest: 'sha256:digest', 'ai.proompteng.github-actions-run-id': '12345' }] },
   })
-  expect(read).toHaveBeenCalledExactlyOnceWith(
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledWith(
     '/apis/kargo.akuity.io/v1alpha1/namespaces/agents-release/freights/freight-a',
     signal,
   )
@@ -1207,7 +1213,8 @@ it('follows the operator job ID to the fixed Flink JobManager and projects check
   const readers = createFlinkReaders(kube, fetchResource)
   const signal = new AbortController().signal
   const result = await readFlinkEvidence({ deployment: 'market-data-archive' }, readers, signal)
-  expect(kube).toHaveBeenCalledExactlyOnceWith(
+  expect(kube).toHaveBeenCalledTimes(1)
+  expect(kube).toHaveBeenCalledWith(
     '/apis/flink.apache.org/v1beta1/namespaces/torghut/flinkdeployments/market-data-archive',
     signal,
   )

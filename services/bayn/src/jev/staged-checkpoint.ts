@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { hasBoxChartProtocol, hasEquityShortProtocol } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence } from './chart-evidence'
@@ -13,17 +14,17 @@ import {
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import * as chartStages from './staged-chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
-import * as observedChartStages from './retained-observed-staged-chart-questions'
+import type { DecisionsStagedChartCodecs } from './retained-chart-questions'
 import { hasFeasibleEntrySource } from './entry-inference'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { JevProviderDiagnosticsSchema } from './provider-diagnostics'
 
 export const VisualStageSchema = Schema.Literals(['CHART', 'BASE_START'])
-export type ChartStageCodecs = typeof chartStages | typeof retainedJevChartStages | typeof observedChartStages
+export type ChartStageCodecs = typeof chartStages | typeof retainedJevChartStages | DecisionsStagedChartCodecs
 export type ChartCheckpointCodecs = Pick<ChartStageCodecs, 'makeInitialChartStageRequest'> & {
   readonly makeSelectedBaseStartStageRequest?: (
     | typeof retainedJevChartStages
-    | typeof observedChartStages
+    | DecisionsStagedChartCodecs
   )['makeSelectedBaseStartStageRequest']
 }
 export const VisualStageFailureSchema = Schema.Struct({
@@ -162,13 +163,7 @@ export const decodeStagedCheckpointForRequest = (
       if (new Set(rows.map((row) => row.stage)).size !== rows.length)
         return yield* invalid('Duplicate staged journal row')
     if (
-      (request.request.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40') &&
+      hasBoxChartProtocol(request.request.protocol) &&
       (checkpoint.claims.some((claim) => claim.stage !== 'CHART') ||
         checkpoint.terminals.some((terminal) => terminal.stage !== 'CHART') ||
         checkpoint.skips.length !== 0)
@@ -238,12 +233,7 @@ export const decodeStagedCheckpointForRequest = (
       if (terminal.outcome.status === 'NOT_DISPATCHED') {
         const proof = terminal.outcome
         if (
-          (request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v46') ||
+          !hasEquityShortProtocol(request.request.protocol) ||
           terminal.stage !== 'CHART' ||
           proof.checkedAt < claim.claimedAt ||
           proof.checkedAt > terminal.recordedAt ||

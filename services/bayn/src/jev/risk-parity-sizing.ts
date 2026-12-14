@@ -100,25 +100,6 @@ export const defaultRiskParitySizingPolicy: RiskParitySizingPolicy = Object.free
 })
 
 /**
- * Tighter tail-risk preset (10 bps equity risk budget, `d* = 50 bps` at 20% max weight):
- * reduces v45 MaxDD by 35.0% ($554.86 -> $360.53, p_maxdd = 0.0491 real exits / 0.0634 45m replay),
- * caps worst trade at -$95.18 (-59.3% on v45 / -80.5% on v44), and cuts CVaR 5% by 46.2%.
- */
-export const conservativeRiskParitySizingPolicy: RiskParitySizingPolicy = Object.freeze({
-  schemaVersion: 'bayn.jev-risk-parity-sizing-policy.v1',
-  riskBudgetBps: 10,
-  minimumWeightBps: 0,
-  maximumWeightBps: 2_000,
-  minimumPlanStopBps: 15,
-  minimumEffectiveStopBps: 15,
-})
-
-export const defaultRiskParitySizingPolicyHash = Result.getOrThrow(canonicalHashV1Result(defaultRiskParitySizingPolicy))
-export const conservativeRiskParitySizingPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(conservativeRiskParitySizingPolicy),
-)
-
-/**
  * Explicit opt-in sizing mode flag for Jev entry sizing and proposal funding.
  * Unset / `'equal-notional'` preserves exact v45 equal-notional sizing; `'risk-parity'`
  * enables inverse-stop-distance sizing with the >= 15 bps post-drift effective stop floor guard.
@@ -128,6 +109,7 @@ export type EntrySizingMode =
   | {
       readonly mode: 'risk-parity'
       readonly policy?: RiskParitySizingPolicy
+      readonly positionMultiplierBps?: number
     }
 
 export const defaultEntrySizingMode: EntrySizingMode = Object.freeze({ mode: 'equal-notional' })

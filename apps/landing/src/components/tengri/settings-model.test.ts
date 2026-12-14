@@ -5,10 +5,13 @@ import type { TengriAgent } from '@/lib/tengri/types'
 import {
   commitDesktopLifecycleAction,
   formatAgentDate,
+  idleInterval,
+  nextIdleCheck,
   formatAgentResources,
   formatAgentUptime,
   selectSleepRequestError,
   shouldRefreshCodexAccount,
+  sleepDetail,
 } from './settings-model'
 
 const agent: TengriAgent = {
@@ -33,6 +36,39 @@ const agent: TengriAgent = {
 }
 
 describe('Tengri Settings model', () => {
+  test('only attributes sleep to inactivity when the controller reports it for this stop', () => {
+    const sleeping = { ...agent, phase: 'sleeping' as const }
+    const claim = {
+      type: 'AutomaticSleep',
+      status: 'True',
+      reason: 'IdleTimeout',
+      message: '',
+      lastTransitionAt: agent.idleDeadline,
+    }
+    expect(sleepDetail(sleeping)).toContain('1 hour')
+    expect(sleepDetail(sleeping)).not.toContain('after inactivity')
+    expect(sleepDetail({ ...sleeping, conditions: [{ ...claim, status: 'False' }] })).not.toContain('after inactivity')
+    expect(sleepDetail({ ...sleeping, conditions: [claim] })).toContain('after inactivity')
+    expect(sleepDetail({ ...sleeping, power: { idleTimeoutMinutes: 0 } })).toContain('Automatic sleep is off.')
+  })
+
+  test('shows the saved interval and only upcoming checks reported by the controller', () => {
+    expect([0, 1, 15, 60, 90, 120].map(idleInterval)).toEqual([
+      'Never',
+      '1 minute',
+      '15 minutes',
+      '1 hour',
+      '90 minutes',
+      '2 hours',
+    ])
+    const before = Date.parse(agent.idleDeadline) - 1000
+    expect(nextIdleCheck(agent, before)).toBe(formatAgentDate(agent.idleDeadline, true))
+    expect(nextIdleCheck(agent, before + 1000)).toBeNull()
+    expect(nextIdleCheck({ ...agent, power: { idleTimeoutMinutes: 0 } }, before)).toBeNull()
+    expect(nextIdleCheck({ ...agent, phase: 'sleeping' }, before)).toBeNull()
+    expect(nextIdleCheck({ ...agent, idleDeadline: '' }, before)).toBeNull()
+    expect(nextIdleCheck(agent, null)).toBeNull()
+  })
   test('gates the guest immediately after a lifecycle request commits', async () => {
     const events: string[] = []
 
