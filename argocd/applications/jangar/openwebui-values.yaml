@@ -55,6 +55,17 @@ extraEnvVars:
     value: "false"
   - name: ENABLE_SIGNUP
     value: "false"
+  - name: WEBUI_URL
+    value: https://openwebui.k8s.proompteng.ai
+  - name: WEBUI_SECRET_KEY
+    valueFrom:
+      secretKeyRef:
+        name: openwebui-secret-key
+        key: WEBUI_SECRET_KEY
+  - name: ENABLE_TOOL_SERVERS
+    value: "true"
+  - name: TOOL_SERVER_CONNECTIONS
+    value: '[{"type":"mcp","url":"http://agents.agents.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"agents","name":"Agents Memory & Runs","description":"Lab memory persistence/retrieval and AgentRun orchestration MCP"}},{"type":"mcp","url":"http://jangar.jangar.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"atlas","name":"Jangar Atlas","description":"Repository code search and index statistics MCP"}}]'
   # Forward chat/user identifiers to the upstream OpenAI-compatible backend
   - name: ENABLE_FORWARD_USER_INFO_HEADERS
     value: "true"

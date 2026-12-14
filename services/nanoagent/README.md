@@ -138,6 +138,11 @@ it after a cold start. For guests predating the tool, write `{"port":5173}` to
 checks file access separately and verifies the digest before serving a saved build on a leased origin.
 
 Use `inspect_app` with the port, optional path, viewport width and height, and a selector or x/y coordinates.
+Coordinates and viewport dimensions use CSS pixels. For a high-density screenshot, pass `deviceScaleFactor`
+as an integer from 1 (default) to 3, keeping width × height × scale² within 4,608,000 pixels. For example,
+`{"port":5173,"selector":"main","width":365,"height":780,"deviceScaleFactor":2}` returns a 730 × 1560 image.
+The inspector waits up to 3.5 seconds for the first selector match to have a layout box before taking measurements.
+With both a selector and a point, the selector gates readiness and the point picks the target.
 It uses the pinned headless browser in a fresh profile, masks form fields in the image, limits requests to local
 GET and HEAD resources and returns a screenshot, element geometry, computed styles and error counts.
 Interactive state from an existing Chrome session is unavailable. For canvas picking, handle the synchronous
