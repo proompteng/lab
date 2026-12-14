@@ -94,10 +94,9 @@ files. When no build is ready, **Ask Codex to prepare** sends a build request an
 
 The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
 same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
-site online. To revoke the link, open **Live** or **Published apps** and confirm **Unpublish**. Publishing
-again after removal creates a different address. You can manage existing sites in Settings under
-the workspace details or from the sleeping workspace screen. Sleep preserves published sites. Deleting the
-workspace removes its sites and files.
+site online. To revoke the link, open **Live** or **Apps** and confirm **Unpublish**. Publishing
+again after removal creates a different address. The sleeping workspace screen also offers **Published apps**
+without waking the workspace. Sleep preserves published sites. Deleting the workspace removes its sites and files.
 
 For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
 For a multi-file app, run the production build and supply `buildDir` instead, for example
@@ -113,6 +112,26 @@ excluded from the accepted formats. Builds that contain them are rejected. Each 
 with an isolated browser origin. Backend processes, cookies, persistent browser storage, forms, workers
 and external network dependencies are unavailable. A live workspace preview can use features that the
 public host restricts. Test a self-contained build before sharing its link.
+
+### Manage apps and chat preferences
+
+Open **Apps** from Tengri’s chat sidebar or choose **Manage apps** from the new tab menu. Search by name
+or public address across chats. **Published** lists public sites. **Saved** lists build registrations grouped
+by entry file. Select a build to view its files, check whether it matches the public version, publish a
+private build or update a site. An earlier saved build can replace a newer publication at the same address.
+
+**Open preview** loads the selected standalone snapshot, even if a different server now owns that port.
+For multi-file builds, **Running** checks the common local server ports on request. Enter another address
+in a new tab. A server address alone cannot identify a saved project.
+
+Unpublish a site before using **Delete app**. Confirming removal deletes the listed saved registrations.
+You can also remove a single inactive build. Source files, shared assets, conversations and running servers
+stay in the workspace. Preparing a new build adds it to the list again.
+
+Open **Settings** in the chat sidebar or press Command-comma or Control-comma in the active window.
+Check your profile and Codex connection, choose how Enter sends messages and toggle the context ring.
+These chat preferences stay in this browser. **Back to app** returns to the draft and tools.
+Use the desktop’s **System Settings** for workspace power, storage and other OS preferences.
 
 ### Use the right pane
 

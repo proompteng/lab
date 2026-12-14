@@ -3961,10 +3961,10 @@ fn agent_provider_authorization<'a>(
                 operation_id: Uuid::new_v4().to_string(),
                 administrator: Some(administrator.clone()),
                 expected_policy_version: database.state().await.unwrap().version,
-                workspace_id,
+                workspace_id: workspace_id.clone(),
                 reason: "revoke provider use in fixture".into(),
                 relationships: vec![p::PolicyRelationship {
-                    resource: Some(provider_resource),
+                    resource: Some(provider_resource.clone()),
                     relation: "user".into(),
                     subject_kind: "human".into(),
                     subject_id: owner_human.clone(),
@@ -3988,6 +3988,165 @@ fn agent_provider_authorization<'a>(
                 .unwrap()
                 .allowed
         );
+
+        // 7. Prove one-time marker-guarded autonomous owner onboarding on an already-enrolled workspace:
+        //    an existing admitted platform administrator matching services.json (github_id 12027037)
+        //    is seeded once with kubernetes principals + agents/agy-ultra owner grants without fresh MFA,
+        //    and subsequent revocations/disables persist across future onboarding runs.
+        let seeded_human = policy::github_human_id("12027037").unwrap();
+        let owner_conn = owner.pool.get().await.unwrap();
+        owner_conn
+            .execute(
+                "INSERT INTO ofz.humans(id,github_id) VALUES($1,'12027037') ON CONFLICT DO NOTHING",
+                &[&seeded_human],
+            )
+            .await
+            .unwrap();
+        owner_conn
+            .execute(
+                "INSERT INTO ofz.memberships(human_id,role) VALUES($1,1),($1,2) ON CONFLICT DO NOTHING",
+                &[&seeded_human],
+            )
+            .await
+            .unwrap();
+        let state = owner.state().await.unwrap();
+        native
+            .apply(
+                &format!("fixture-seed-admin/{}", Uuid::new_v4()),
+                state.version,
+                &[
+                    Update::touch(Relationship::new(
+                        "platform",
+                        "lab",
+                        "member",
+                        "human",
+                        &seeded_human,
+                    )),
+                    Update::touch(Relationship::new(
+                        "platform",
+                        "lab",
+                        "administrator",
+                        "human",
+                        &seeded_human,
+                    )),
+                ],
+            )
+            .await
+            .unwrap();
+        owner_conn
+            .execute(
+                "UPDATE ofz.platform_state SET version=version+1 WHERE singleton",
+                &[],
+            )
+            .await
+            .unwrap();
+        owner_conn
+            .execute(
+                "UPDATE ofz.platform_policy_installations SET registry_hash=decode('0000000000000000000000000000000000000000000000000000000000000000','hex') WHERE completed",
+                &[],
+            )
+            .await
+            .unwrap();
+        onboarding::execute(owner, native).await.unwrap();
+
+        for seeded_principal in [
+            "oidc:greg",
+            "admin",
+            "system:serviceaccount:argocd:argocd-application-controller",
+        ] {
+            let mut auto_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
+            auto_swarm.resource_name = "seeded-owner-swarm".into();
+            auto_swarm.resource_uid = Uuid::new_v4().to_string();
+            auto_swarm.principal = principal(seeded_principal);
+            auto_swarm.dry_run = true;
+            auto_swarm.swarm_scopes = vec![p::AgentProviderScope {
+                provider_resource_id: PROVIDER.into(),
+                provider_account: "personal-google-ai".into(),
+                allowed_agents: vec!["agy-ultra".into()],
+                allowed_models: vec!["gemini-4-neon".into()],
+            }];
+            let auto_decision = agent_providers::authorize(database, native, ADMISSION, auto_swarm)
+                .await
+                .unwrap();
+            assert!(
+                auto_decision.decision.unwrap().allowed,
+                "seeded principal {seeded_principal} should be authorized immediately after onboarding"
+            );
+            assert_eq!(auto_decision.issuer_human_id, seeded_human);
+        }
+
+        // Disable seeded binding and revoke seeded delegate relation, then re-run onboarding;
+        // one-time applied_command markers must ensure neither is restored.
+        let disabled = agent_providers::put_principal_binding(
+            database,
+            native,
+            ADMIN,
+            p::PutPrincipalBindingRequest {
+                operation_id: Uuid::new_v4().to_string(),
+                administrator: Some(administrator.clone()),
+                issuer_namespace: "kubernetes".into(),
+                principal: "oidc:greg".into(),
+                human_id: seeded_human.clone(),
+                enabled: false,
+                reason: "verify revocation permanence".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(disabled.decision.unwrap().allowed);
+        let revoked_delegate = Box::pin(mutations::execute(
+            database,
+            native,
+            ADMIN,
+            Command::Relationships(p::WritePolicyRelationshipsRequest {
+                operation_id: Uuid::new_v4().to_string(),
+                administrator: Some(administrator.clone()),
+                expected_policy_version: database.state().await.unwrap().version,
+                workspace_id,
+                reason: "verify grant revocation permanence".into(),
+                relationships: vec![p::PolicyRelationship {
+                    resource: Some(provider_resource),
+                    relation: "delegator".into(),
+                    subject_kind: "human".into(),
+                    subject_id: seeded_human.clone(),
+                    enabled: false,
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(revoked_delegate.decision.allowed);
+        owner_conn
+            .execute(
+                "UPDATE ofz.platform_policy_installations SET registry_hash=decode('1111111111111111111111111111111111111111111111111111111111111111','hex') WHERE completed",
+                &[],
+            )
+            .await
+            .unwrap();
+        onboarding::execute(owner, native).await.unwrap();
+
+        for denied_principal in ["oidc:greg", "admin"] {
+            let mut denied_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
+            denied_swarm.resource_name = "revoked-seeded-swarm".into();
+            denied_swarm.resource_uid = Uuid::new_v4().to_string();
+            denied_swarm.principal = principal(denied_principal);
+            denied_swarm.dry_run = true;
+            denied_swarm.swarm_scopes = vec![p::AgentProviderScope {
+                provider_resource_id: PROVIDER.into(),
+                provider_account: "personal-google-ai".into(),
+                allowed_agents: vec!["agy-ultra".into()],
+                allowed_models: vec!["gemini-4-neon".into()],
+            }];
+            assert!(
+                !agent_providers::authorize(database, native, ADMISSION, denied_swarm)
+                    .await
+                    .unwrap()
+                    .decision
+                    .unwrap()
+                    .allowed,
+                "revoked/disabled seeded principal {denied_principal} must stay denied after re-onboarding"
+            );
+        }
     })
 }
 async fn kubernetes_fixture(
