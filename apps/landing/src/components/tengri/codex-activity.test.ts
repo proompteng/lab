@@ -11,6 +11,26 @@ test('keeps image generation and its preview outside collapsed tool groups', () 
   expect(groups.map((group) => group.activity)).toEqual([true, false, false, false])
 })
 
+test('keeps subagent activity together and separate from commands and messages', () => {
+  const subagent = { action: 'wait', status: 'completed', prompt: '', model: '', agents: [] }
+  const groups = groupCodexActivity([
+    { kind: 'tool-call', id: 'command' },
+    { kind: 'tool-call', id: 'sub1', subagent },
+    { kind: 'tool-output', id: 'sub2', subagent },
+    { kind: 'assistant-text', id: 'comment' },
+    { kind: 'tool-output', id: 'sub3', subagent },
+    { kind: 'tool-output', id: 'output' },
+  ])
+  expect(groups.map((group) => group.subagents?.map((item) => item.id) ?? group.id)).toEqual([
+    'command',
+    ['sub1', 'sub2'],
+    'comment',
+    ['sub3'],
+    'output',
+  ])
+  expect(groups.map((group) => group.activity)).toEqual([true, false, false, false, true])
+})
+
 test('groups adjacent tools without moving messages, approvals, or errors', () => {
   const groups = groupCodexActivity([
     { id: 'intro', kind: 'assistant-text' },

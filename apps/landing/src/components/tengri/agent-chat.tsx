@@ -72,6 +72,7 @@ import {
   codexEventAsyncQuestionRequest,
 } from './codex-async-questions'
 import { CodexEventCard } from './codex-event-card'
+import { SubagentGroup, subagentNames } from './subagent-group'
 import { groupCodexActivity } from './codex-activity'
 import { automaticApprovalDecision, readApprovalMode, writeApprovalMode, type ApprovalMode } from './approval-mode'
 import { useWorkspaceResources } from './workspace-file-context'
@@ -88,6 +89,7 @@ import {
   codexEventConfirmsRuntimeReady,
   codexEventDisplayText,
   codexEventActivityTitle,
+  codexEventSubagent,
   codexEventAppPreview,
   codexEventFileChanges,
   codexEventStartsApp,
@@ -1113,13 +1115,15 @@ function AgentChatView({
           event,
           text: codexEventDisplayText(event),
           activityTitle: codexEventActivityTitle(event),
+          subagent: codexEventSubagent(event),
           imageGeneration: codexEventImageGeneration(event),
           appPreview: codexEventAppPreview(event),
           fileChanges: codexEventFileChanges(event),
           questionRequest: codexEventAsyncQuestionRequest(event),
         }))
         .filter(
-          ({ event, text, questionRequest, appPreview }) =>
+          ({ event, text, questionRequest, appPreview, subagent }) =>
+            Boolean(subagent) ||
             Boolean(appPreview) ||
             Boolean(text) ||
             Boolean(questionRequest) ||
@@ -1216,6 +1220,7 @@ function AgentChatView({
         kind: item.kind,
         appPreview: update?.appPreview ?? item.appPreview,
         imageGeneration: update?.imageGeneration ?? item.imageGeneration,
+        subagent: update?.subagent ?? item.subagent,
         text: update?.text ?? item.text,
         card: update ? (
           renderEvent(update)
@@ -1240,10 +1245,12 @@ function AgentChatView({
         kind: update.event.kind,
         appPreview: update.appPreview,
         imageGeneration: update.imageGeneration,
+        subagent: update.subagent,
         text: update.text,
         card: renderEvent(update),
       })),
   ]
+  const names = subagentNames(transcriptCards)
   const currentSubmissions = submittedPrompts.filter((prompt) => prompt.threadId === threadId)
   const { pending: pendingPrompts, matches: livePromptMatches } = reconcileSubmittedPrompts(
     transcriptCards,
@@ -1303,6 +1310,7 @@ function AgentChatView({
       kind: 'user-message',
       text: prompt.text,
       imageGeneration: undefined,
+      subagent: undefined,
       appPreview: undefined,
       card: (
         <CodexEventCard
@@ -2226,7 +2234,9 @@ function AgentChatView({
               >
                 <ReplyDraft.Provider value={appendSuggestion}>
                   {groupCodexActivity(transcriptCards).map((group) =>
-                    group.activity ? (
+                    group.subagents ? (
+                      <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
+                    ) : group.activity ? (
                       <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
                         {group.items.map((item) => item.card)}
                       </ToolActivityGroup>
