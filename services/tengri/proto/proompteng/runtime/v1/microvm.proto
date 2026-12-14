@@ -169,8 +169,6 @@ message AgentCondition {
 }
 
 message Agent {
-  reserved 14, 16;
-  reserved "expires_at", "pending_image";
   string id = 1;
   string display_name = 2;
   AgentPhase phase = 3;
@@ -328,8 +326,6 @@ message CreateCodexThreadRequest {
 message ResumeCodexThreadRequest {
   string agent_id = 1;
   string thread_id = 2;
-  reserved 3, 4;
-  reserved "model", "reasoning_effort";
   // Exclusive native item cursor for the previous window. Empty opens the newest items.
   string cursor = 5;
 }
@@ -344,7 +340,7 @@ message SendCodexInputRequest {
 }
 message CodexImage { string media_type = 1; bytes content = 2; }
 message SteerCodexInputRequest { string agent_id = 1; string thread_id = 2; string turn_id = 3; string text = 4; repeated CodexImage images = 5; string operation_id = 6; string run_id = 7; }
-message InterruptCodexTurnRequest { string agent_id = 1; reserved 2, 3; reserved "thread_id", "turn_id"; string run_id = 4; string operation_id = 5; }
+message InterruptCodexTurnRequest { string agent_id = 1; string run_id = 4; string operation_id = 5; }
 message WatchCodexEventsRequest { string agent_id = 1; uint64 after_sequence = 2; }
 
 enum CodexApprovalDecision {
