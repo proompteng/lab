@@ -13,7 +13,7 @@ ARG TARGETOS
 WORKDIR /src
 COPY --from=nanoagent-src /go.mod /go.sum ./
 RUN go mod download
-COPY --from=nanoagent-src /*.go /browser-client.html /browser-client.js /developer-profile.sh ./
+COPY --from=nanoagent-src /*.go /browser-client.html /browser-client.js /preview-inspect.cjs /reply-guide.md /developer-profile.sh ./
 COPY --from=nanoagent-src /internal ./internal
 COPY --from=nanoagent-src /vscode-extension ./vscode-extension
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \

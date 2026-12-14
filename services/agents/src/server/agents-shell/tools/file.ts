@@ -34,7 +34,7 @@ const utf8CharLengthAt = (buffer: Buffer, index: number): number => {
   return expected
 }
 
-const utf8SafeSliceEnd = (buffer: Buffer, start: number, maxBytes: number): number => {
+export const utf8SafeSliceEnd = (buffer: Buffer, start: number, maxBytes: number): number => {
   const hardEnd = Math.min(buffer.length, start + maxBytes)
   if (hardEnd >= buffer.length) return hardEnd
   let end = hardEnd
@@ -58,7 +58,7 @@ const utf8SafeSliceEnd = (buffer: Buffer, start: number, maxBytes: number): numb
   return hardEnd
 }
 
-type LineRangeSlice =
+export type LineRangeSlice =
   | { readonly found: false; readonly totalLines: number }
   | {
       readonly found: true
@@ -69,7 +69,7 @@ type LineRangeSlice =
       readonly totalLines: number
     }
 
-const sliceLineRange = (
+export const sliceLineRange = (
   buffer: Buffer,
   requestedStartLine: number,
   requestedEndLine: number | undefined,

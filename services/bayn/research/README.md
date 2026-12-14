@@ -1,6 +1,6 @@
 # Bayn Offline ML Quant Research (`bayn-research`)
 
-First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `google-agent`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
+First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `agy-ultra`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
 
 ## 30-second quickstart
 
@@ -98,6 +98,7 @@ receipts in private scratch space outside the checkout. From the checkout root:
 intraday() { uv run --directory services/bayn/research python -m bayn_research.intraday.cli "$@"; }
 intraday validate-dataset "$DEV" --sha256 "$DEV_SHA"
 intraday eval-local "$DEV" "$WORK/weights.npy" --sha256 "$DEV_SHA" --device cpu
+intraday eval-fills "$WORK/fills.npz" --sha256 "$FILLS_SHA" --device cpu
 # On an authorized Colab provider only:
 intraday run-colab "$WORK/study.py" --npz "$DEV" "$DEV_SHA" --fetch freeze.json "$WORK/freeze.json"
 ```
@@ -114,11 +115,47 @@ Daily turnover is the full sum of absolute target changes. Each leg costs half t
 rate. These are sensitivity cases, not measured spreads. A reversal starts another trade, but resizing does not.
 The three-channel budget counts simultaneous positions, not extra watchlist subscriptions.
 
+Use `eval-fills` for multiple strategies trading the same account. Supply a pinned NPZ with `dates` (strictly
+increasing ISO dates including idle sessions), `symbols` (unique uppercase names) and `session_minutes`
+(390 or 210 per session). Each fill contributes one row across five equal-length vectors. Integer `day` and
+`symbol` index the two lists from zero. Integer `minute` counts minutes since the open. `price` is the common
+execution mark and `shares` is signed quantity divided by that session's opening dollar NAV. Compute
+fractional quantities in float64 from the start. Include partial exits and hedge fills. For example, buying 30 shares with $100,000 opening NAV gives `shares=0.0003`.
+
+`fills.evaluate_fills` nets simultaneous orders at one print per symbol before charging both sides on traded
+notional. It rejects inconsistent prints, positions open after the last fill, fills after the five-minute cutoff
+and more than ten concurrent positions. Use this model only where orders cross internally before execution.
+Charge separate external fees and operating costs in the strategy study. The study must also verify decision
+timestamps, capacity reserved for working orders and watches, price availability and missed fills.
+
+Use `quotes.TopOfBook.from_quotes(timestamp_ns, bid_price, ask_price, bid_size, ask_size, shares_per_unit=...)`
+for causal as-of full-size top-of-book matching across proposal, control, and latency sweeps. All timestamps are
+nonnegative `int64` exchange nanoseconds, prices are integer units, and `shares_per_unit` / `max_age_ns` are
+caller-supplied with no time or ticker defaults. `book.match(target_ns, signed_shares, max_age_ns=..., limit_price=...)`
+routes `+` buys to the ask and `-` sells to the bid, marks conflicting same-timestamp rows `AMBIGUOUS` regardless
+of row order, never rewinds past stale/ambiguous/invalid books, and sets unsupported `price` entries to `-1` so
+unfiltered arrays fail closed in `fills.evaluate_fills`. For opt-in bounded post-request lookup (with no default
+recovery), `book.match_first_after(after_ns, signed_shares, deadline_ns=...)` finds the first valid full-size update
+strictly after `after_ns` up to and including `deadline_ns`, skipping ambiguous, invalid, and insufficient-size quotes,
+reporting elapsed `quote_ns - after_ns` in `age_ns`, and returning `MatchStatus.MISSING` with `-1` price/timestamps and
+`0` depth when unfilled.
+
+Use `history.trailing_history_windows(source_dates, decision_dates, window=..., lag=..., eligible=..., era_reset=...)`
+to align scored `YYYY-MM-DD` decision dates onto an ordered unique `source_dates` calendar (`Panel.dates`) without
+hard-coded row offsets or cross-era leakage. It returns safe `int64` `indices` (`0` on holes, never `-1`), `bool`
+`valid` masks, and exact `decision_index` positions for trailing scheduled sessions `[t - lag - window + 1 .. t - lag]`,
+resetting at every `era_reset` boundary and leaving pre-era or ineligible sessions as uncompacted holes.
+
 1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
    `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
 2. Pass every ordered Dev specification and corresponding evaluation to
    `freeze.write_freeze(path, specs, evaluations, selected)`. It computes purged CSCV and the joint block-sign
-   null over the full family, plus the selected arm's circular bootstrap. Pin the returned SHA-256 independently.
+   null over the full family, plus the selected arm's circular bootstrap. The calendar must align across arms.
+   At each cost, `family_max_pvalues` compares each arm's observed Sharpe with the maximum across the family
+   in each shared sign draw. The v2 freeze records the chosen arm's adjusted `perm_p`, even when another arm
+   has the highest Sharpe at that cost. Pin the returned SHA-256 independently. Keep earlier freezes immutable.
+   New studies require a v2 freeze and produce v2 receipts. Prior v1 results used the best Sharpe in the family
+   and cannot establish the selected arm's significance on their own.
 3. Only in an authorized OOS step, call `u = freeze.unlock_oos_after_freeze(path, freeze_sha, oos_path, oos_sha)`.
    Evaluate `u.candidate` once on `u.panel`. Call `freeze.write_receipt(directory, u, u.candidate, result)` for
    `intraday_receipt.json` and `oos_returns.json`. The latter pairs `dates` with decimal net `returns["2"]`, etc.
@@ -127,8 +164,11 @@ The three-channel budget counts simultaneous positions, not extra watchlist subs
 `run-colab` transfers only the script, digest-verified NPZ files and intraday scoring modules. Repeat
 `--npz PATH SHA256` for multiple inputs. The script receives their basenames as arguments in order unless you
 override them with repeated `--arg`. Do not include a sealed input in a Dev run. The default GPU order is L4,
-T4 HighMem, T4. Use `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
+T4 HighMem, T4. Use `--accelerator T4` for eligible T4 GPUs only (T4 HighMem then T4, skipping L4 and premium GPUs),
+or `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
 evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner deletes the runtime.
+Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
+The runner checks every page length and the full digest before writing the requested file.
 
 ### Runner and cache behavior
 
@@ -253,6 +293,11 @@ For direct, operator-managed Python use, `bayn_research.experiments.record_exper
 
 - Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL. When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
 - Required fields: `experiment_id`, `date`, `git_commit`, `compute_target`, `hypothesis`, `universe`, `dev_cpcv_pbo`, `dev_dsr`, `holdout_cost_surface`, `corr_vs_b0`, `corr_vs_macro_v3`, `verdict` (`"PROMOTED"` or `"NO_PROMOTION"`), and `artifact_sha256`.
+- Record actual holdout metrics by cost tier in `holdout_cost_surface`. For a development-only rejection, use
+  `NO_PROMOTION`, `holdout_cost_surface={}` and JSON text in `notes` containing `evidence_scope="development"`,
+  a flat `dev_metrics` object with at least one finite number, and a nonempty `failure_modes` list of reasons.
+  The [harness](../../../docs/bayn/quant-research-machinery.md) builds these notes from the measured results.
+  Promotion requires at least one numeric holdout result. A status label alone is insufficient.
 - Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
 ### 4. Single Sealed Holdout Check & Production Compilation

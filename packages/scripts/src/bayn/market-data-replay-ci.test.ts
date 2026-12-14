@@ -253,6 +253,21 @@ test('native replay cases run in isolated required groups without extending thei
   expect(
     ledger?.steps.find((step) => step.name === 'Verify replay accounting with PostgreSQL and TigerBeetle')?.run,
   ).toBe('bun run --cwd services/bayn test:ledger ${{ matrix.group }}')
+  const startStores = ledger?.steps.find((step) => step.name === 'Start isolated stores for durable replay acceptance')
+  expect(startStores?.run).toContain("postgres_image='postgres:18-alpine'")
+  expect(startStores?.run).toContain(
+    "replay_tb_image='ghcr.io/tigerbeetle/tigerbeetle:0.17.9@sha256:48f623f9c1e9b6cc44d77ca93634595ae99cce3246ded418763eb1a62eee45e9'",
+  )
+  expect(startStores?.run).toContain('--network host')
+  expect(startStores?.run).toContain('--tmpfs /var/lib/postgresql:rw,size=1g')
+  expect(startStores?.run).toContain('-c listen_addresses=127.0.0.1')
+  expect(startStores?.run).toContain('--addresses="127.0.0.1:${port}"')
+  const stopStores = ledger?.steps.find((step) => step.name === 'Stop isolated replay stores')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-tb')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second')
+  expect(stopStores?.run).toContain('/dev/shm/${BAYN_LEDGER_CONTAINER_PREFIX}-')
   const ledgerScript = readFileSync(join(import.meta.dir, '../../../../services/bayn/tools/ci/test-ledger.ts'), 'utf8')
   for (const file of [
     'src/intraday-replay/latency-cli-jev.integration.test.ts',

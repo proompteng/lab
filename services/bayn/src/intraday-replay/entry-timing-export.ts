@@ -4,6 +4,7 @@ import { Data, Effect, FileSystem, Option, Path, Result, Schema } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { jevBenchmarkSymbol } from '../jev/markets'
 import { reproduceJevCandidateObservation } from '../jev/observation'
+import { usesOptionalSpyBars } from '../market-data/intraday/model'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
 import { momentumControlCandidates } from '../strategy/repeated-momentum/signals'
@@ -374,9 +375,10 @@ export const buildEntryTimingExport = (input: {
     const decisionCommittedAt = yield* utcInstantFromEpochMillisResult(
       Number(commitWall.end / nanosPerMillisecond + 1n),
     )
-    const benchmarkInScope = (snapshot.manifest.candidateSymbols ?? []).every((symbol) =>
-      snapshot.manifest.symbols.includes(jevBenchmarkSymbol(symbol)),
-    )
+    const benchmarkInScope = (snapshot.manifest.candidateSymbols ?? []).every((symbol) => {
+      const benchmark = jevBenchmarkSymbol(symbol)
+      return snapshot.manifest.symbols.includes(benchmark) && !usesOptionalSpyBars(snapshot.manifest, benchmark)
+    })
     const momentumSymbol = benchmarkInScope ? ((yield* momentumControlCandidates(snapshot))[0]?.symbol ?? null) : null
     const timing = yield* Schema.decodeUnknownResult(
       EntryTimingReceiptSchema,
@@ -445,7 +447,7 @@ export const buildEntryTimingExport = (input: {
         'Only current native decision schemas are accepted; historical protocols are not rewritten or supplied by fallback.',
         ...(benchmarkInScope
           ? []
-          : ['The native snapshot excludes a required momentum benchmark. Control selection is unavailable.']),
+          : ['The native snapshot lacks the full momentum benchmark evidence. Control selection is unavailable.']),
       ],
     } as const
     return { timing, timingText, receipt: { ...material, receiptHash: yield* canonicalHashV1Result(material) } }

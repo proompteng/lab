@@ -30,6 +30,12 @@ pub(super) const PACKAGED_CODEX_BOOTSTRAP: &str = "/usr/share/tengri/bootstrap-c
 const GUEST_AGENT: &str = "/usr/local/bin/nanoagent";
 const GUEST_CODEX_BOOTSTRAP: &str = "/usr/local/bin/bootstrap-codex";
 const GUEST_COLD_REFRESH: &str = "/etc/tengri-agent-replaced";
+#[cfg(target_os = "linux")]
+const CGROUP_MEMORY_CURRENT: &str = "/sys/fs/cgroup/memory.current";
+#[cfg(target_os = "linux")]
+const HOME_CACHE_PRESSURE_BYTES: u64 = 10 << 30;
+#[cfg(target_os = "linux")]
+const HOME_CACHE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CommandWithdrawn {
@@ -135,7 +141,121 @@ pub async fn run() -> anyhow::Result<()> {
     serve(config).await
 }
 
+#[cfg(target_os = "linux")]
+struct HomeCacheGuardConfig {
+    memory_current: PathBuf,
+    threshold_bytes: u64,
+    interval: Duration,
+}
+
+#[cfg(target_os = "linux")]
+struct HomeCacheGuard {
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HomeCacheGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeCacheAction {
+    BelowThreshold { usage_bytes: u64 },
+    ShedCleanPages { usage_bytes: u64 },
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_memory_current(path: &Path) -> anyhow::Result<u64> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read cgroup memory usage from {}", path.display()))?;
+    raw.trim()
+        .parse::<u64>()
+        .with_context(|| format!("parse cgroup memory usage from {}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn guard_home_cache_once(
+    memory_current: &Path,
+    home_disk: &Path,
+    threshold_bytes: u64,
+) -> anyhow::Result<HomeCacheAction> {
+    let usage_bytes = read_cgroup_memory_current(memory_current)?;
+    if usage_bytes < threshold_bytes {
+        return Ok(HomeCacheAction::BelowThreshold { usage_bytes });
+    }
+    super::vmm::shed_clean_pages(home_disk)?;
+    Ok(HomeCacheAction::ShedCleanPages { usage_bytes })
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_guard_loop<F>(interval: Duration, step: F) -> HomeCacheGuard
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let step = Arc::new(step);
+    let task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let step = step.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || step()).await {
+                tracing::error!(error = %error, "home device cache guard worker stopped");
+            }
+        }
+    });
+    HomeCacheGuard { task }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_home_cache_guard(
+    memory_current: PathBuf,
+    home_disk: PathBuf,
+    threshold_bytes: u64,
+    interval: Duration,
+) -> HomeCacheGuard {
+    spawn_guard_loop(interval, move || {
+        match guard_home_cache_once(&memory_current, &home_disk, threshold_bytes) {
+            Ok(HomeCacheAction::BelowThreshold { .. }) => {}
+            Ok(HomeCacheAction::ShedCleanPages { usage_bytes }) => {
+                tracing::info!(
+                    usage_bytes,
+                    threshold_bytes,
+                    home_disk = %home_disk.display(),
+                    "advised kernel to shed clean home device page cache"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    home_disk = %home_disk.display(),
+                    "home device cache guard failed"
+                );
+            }
+        }
+    })
+}
+
 pub(super) async fn serve(config: SlotConfig) -> anyhow::Result<()> {
+    serve_with_guard(
+        config,
+        #[cfg(target_os = "linux")]
+        HomeCacheGuardConfig {
+            memory_current: PathBuf::from(CGROUP_MEMORY_CURRENT),
+            threshold_bytes: HOME_CACHE_PRESSURE_BYTES,
+            interval: HOME_CACHE_CHECK_INTERVAL,
+        },
+    )
+    .await
+}
+
+async fn serve_with_guard(
+    config: SlotConfig,
+    #[cfg(target_os = "linux")] guard: HomeCacheGuardConfig,
+) -> anyhow::Result<()> {
     let identity = config.identity.clone();
     let slot = Slot::open(config.clone()).await?;
     let state = slot.subscribe();
@@ -146,6 +266,13 @@ pub(super) async fn serve(config: SlotConfig) -> anyhow::Result<()> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).await?;
+    #[cfg(target_os = "linux")]
+    let _home_cache_guard = spawn_home_cache_guard(
+        guard.memory_current,
+        config.home_disk.clone(),
+        guard.threshold_bytes,
+        guard.interval,
+    );
     let preparation = slot.clone();
     tokio::spawn(async move {
         let mut slot = preparation.lock().await;
@@ -532,6 +659,301 @@ async fn verify_guest_file_mode(root: &Path, path: &str, mode: &str) -> anyhow::
         "invalid retained guest file mode for {path}"
     );
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod home_cache_tests {
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    fn write_atomic(path: &Path, contents: &str) {
+        let temporary = path.with_extension("next");
+        std::fs::write(&temporary, contents).unwrap();
+        std::fs::rename(&temporary, path).unwrap();
+    }
+
+    fn write_synced_test_disk(path: &Path) -> Vec<u8> {
+        let expected: Vec<u8> = (0..65_536_usize).map(|i| (i % 251) as u8).collect();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&expected).unwrap();
+        file.sync_all().unwrap();
+        expected
+    }
+
+    #[test]
+    fn home_cache_guard_sheds_clean_pages_under_pressure_and_preserves_bytes() {
+        const LOW_PRESSURE_BYTES: u64 = 8_589_934_592;
+        const HIGH_PRESSURE_BYTES: u64 = 12_582_892 * 1024;
+
+        let dir = super::super::vmm::CacheTestDir::new("tengri-home-cache").unwrap();
+        let disk = dir.path().join("home.raw");
+        let memory_current = dir.path().join("memory.current");
+        let expected = write_synced_test_disk(&disk);
+
+        assert!(
+            super::super::vmm::resident_bytes_at(&disk).unwrap() > 0,
+            "synced test disk must begin with clean resident pages"
+        );
+
+        write_atomic(&memory_current, &format!("{LOW_PRESSURE_BYTES}\n"));
+        assert_eq!(
+            guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).unwrap(),
+            HomeCacheAction::BelowThreshold {
+                usage_bytes: LOW_PRESSURE_BYTES,
+            }
+        );
+        assert!(
+            super::super::vmm::resident_bytes_at(&disk).unwrap() > 0,
+            "low pressure must not evict clean home pages"
+        );
+
+        let just_below = HOME_CACHE_PRESSURE_BYTES - 1;
+        write_atomic(&memory_current, &format!("{just_below}\n"));
+        assert_eq!(
+            guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).unwrap(),
+            HomeCacheAction::BelowThreshold {
+                usage_bytes: just_below,
+            }
+        );
+        assert!(
+            super::super::vmm::resident_bytes_at(&disk).unwrap() > 0,
+            "usage below the 10 GiB threshold must leave clean pages cached"
+        );
+
+        write_atomic(&memory_current, &format!("{HIGH_PRESSURE_BYTES}\n"));
+        assert_eq!(
+            guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).unwrap(),
+            HomeCacheAction::ShedCleanPages {
+                usage_bytes: HIGH_PRESSURE_BYTES,
+            }
+        );
+        assert_eq!(
+            super::super::vmm::resident_bytes_at(&disk).unwrap(),
+            0,
+            "high cgroup pressure must release clean home pages from the page cache"
+        );
+        assert_eq!(
+            std::fs::read(&disk).unwrap(),
+            expected,
+            "cache shedding must not modify disk bytes"
+        );
+
+        // Unsynced dirty writes must remain intact when clean pages are shed.
+        let updated: Vec<u8> = (0..65_536_usize)
+            .map(|i| ((i * 7 + 3) % 251) as u8)
+            .collect();
+        {
+            let mut dirty_writer = std::fs::OpenOptions::new().write(true).open(&disk).unwrap();
+            dirty_writer.write_all(&updated).unwrap();
+            assert_eq!(
+                guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).unwrap(),
+                HomeCacheAction::ShedCleanPages {
+                    usage_bytes: HIGH_PRESSURE_BYTES,
+                }
+            );
+            assert_eq!(
+                std::fs::read(&disk).unwrap(),
+                updated,
+                "cache shedding must preserve unsynced dirty data"
+            );
+            dirty_writer.sync_all().unwrap();
+        }
+        assert_eq!(
+            guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).unwrap(),
+            HomeCacheAction::ShedCleanPages {
+                usage_bytes: HIGH_PRESSURE_BYTES,
+            }
+        );
+        assert_eq!(
+            super::super::vmm::resident_bytes_at(&disk).unwrap(),
+            0,
+            "newly synced pages must be shed on the next pressure pass"
+        );
+        assert_eq!(std::fs::read(&disk).unwrap(), updated);
+
+        // Errors must never be suppressed.
+        write_atomic(&memory_current, "invalid\n");
+        assert!(guard_home_cache_once(&memory_current, &disk, HOME_CACHE_PRESSURE_BYTES).is_err());
+
+        write_atomic(&memory_current, &format!("{HIGH_PRESSURE_BYTES}\n"));
+        assert!(
+            guard_home_cache_once(
+                &memory_current,
+                &dir.path().join("missing-home.raw"),
+                HOME_CACHE_PRESSURE_BYTES,
+            )
+            .is_err()
+        );
+
+        assert!(
+            guard_home_cache_once(
+                &dir.path().join("missing-memory.current"),
+                &disk,
+                HOME_CACHE_PRESSURE_BYTES,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_home_cache_guard_does_not_overlap_and_binds_to_runner_lifetime() {
+        const LOW_PRESSURE_BYTES: u64 = 8_589_934_592;
+        const HIGH_PRESSURE_BYTES: u64 = 12_582_892 * 1024;
+
+        // Verify sequential non-overlapping blocking ticks and prompt stop on drop.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard = spawn_guard_loop(Duration::from_millis(5), {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let calls = calls.clone();
+            move || {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        timeout(Duration::from_secs(5), async {
+            while calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("guard loop must execute blocking steps");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "guard blocking work must never overlap"
+        );
+        drop(guard);
+        timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-flight blocking step must finish");
+        let calls_after_drop = calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_after_drop,
+            "dropped guard must not schedule further ticks"
+        );
+
+        // Exercise serve_with_guard end-to-end with a real synced disk and control.sock status.
+        let dir = super::super::vmm::CacheTestDir::new("tengri-runner-cache").unwrap();
+        let slot_dir = dir.path().join("slot");
+        let sockets = env::temp_dir().join(format!(
+            "tg-cache-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::create_dir_all(&sockets).unwrap();
+        let home_disk = dir.path().join("home.raw");
+        let expected = write_synced_test_disk(&home_disk);
+        let memory_current = dir.path().join("memory.current");
+        write_atomic(&memory_current, &format!("{LOW_PRESSURE_BYTES}\n"));
+
+        let identity = SlotIdentity {
+            pod_uid: "pod-uid".into(),
+            pvc_uid: "pvc-uid".into(),
+            image: "guest-image".into(),
+            kernel_sha256: "kernel".into(),
+            firecracker_version: FIRECRACKER_VERSION.into(),
+            cpu: "cpu".into(),
+        };
+        std::fs::write(
+            slot_dir.join("journal.json"),
+            serde_json::to_vec(&json!({
+                "identity": identity,
+                "nextGeneration": 2,
+                "state": { "phase": "vacant", "snapshot": { "generation": 1 } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let config = SlotConfig {
+            identity,
+            directory: slot_dir,
+            sockets: sockets.clone(),
+            firecracker: "/not-started".into(),
+            kernel: "/not-started".into(),
+            root_disk: dir.path().join("root.ext4"),
+            home_disk: home_disk.clone(),
+            tap: "tengri0".into(),
+            memory_mib: 8192,
+            vcpus: 4,
+        };
+        let control_socket = sockets.join("control.sock");
+        let runner_task = tokio::spawn(serve_with_guard(
+            config,
+            HomeCacheGuardConfig {
+                memory_current: memory_current.clone(),
+                threshold_bytes: HOME_CACHE_PRESSURE_BYTES,
+                interval: Duration::from_millis(20),
+            },
+        ));
+
+        let status = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(status) = command_at(&control_socket, &CommandRequest::Status).await {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner status socket must become ready");
+        assert!(matches!(status.state, SlotState::Vacant { .. }));
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            super::super::vmm::resident_bytes_at(&home_disk).unwrap() > 0,
+            "low pressure inside runner must retain clean home pages"
+        );
+
+        write_atomic(&memory_current, &format!("{HIGH_PRESSURE_BYTES}\n"));
+        timeout(Duration::from_secs(5), async {
+            while super::super::vmm::resident_bytes_at(&home_disk).unwrap() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner cache guard must release clean home pages under high pressure");
+
+        let status = command_at(&control_socket, &CommandRequest::Status)
+            .await
+            .expect("status path must remain responsive during cache shedding");
+        assert!(matches!(status.state, SlotState::Vacant { .. }));
+        assert_eq!(
+            std::fs::read(&home_disk).unwrap(),
+            expected,
+            "runner cache guard must leave disk bytes unchanged"
+        );
+
+        runner_task.abort();
+        let _ = runner_task.await;
+        // Let any single in-flight blocking step finish before re-populating the page cache;
+        // after aborting the runner its guard must not schedule any further shedding ticks.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(std::fs::read(&home_disk).unwrap(), expected);
+        assert!(super::super::vmm::resident_bytes_at(&home_disk).unwrap() > 0);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            super::super::vmm::resident_bytes_at(&home_disk).unwrap() > 0,
+            "aborted runner must stop shedding home device pages"
+        );
+        let _ = std::fs::remove_dir_all(&sockets);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

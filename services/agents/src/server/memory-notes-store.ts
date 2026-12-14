@@ -18,10 +18,20 @@ import { requestEmbedding } from './embedding-client'
 import { resolveMemoryNoteSave } from './memory-note-save'
 import { ensureMigrations } from './kysely-migrations'
 import { resolveEmbeddingConfig, resolveMemoriesIvfflatProbes } from './memory-config'
+import {
+  fuseKnowledgeNotes,
+  knowledgeEnabled,
+  recallKnowledge,
+  reflectKnowledge,
+  type KnowledgeAnswer,
+} from './memory-knowledge'
+import { readKnowledgePage, type KnowledgePageInput } from './memory-knowledge-pages'
 
 export type { MemoriesStats, MemoriesStatsInput, MemoryRecord, PersistMemoryInput, RetrieveMemoryInput }
 
 export type MemoriesStore = {
+  reflect?: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<KnowledgeAnswer>
+  knowledgePages?: (input: KnowledgePageInput, signal?: AbortSignal) => Promise<Record<string, unknown>>
   persist: (input: PersistMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord>
   retrieve: (
     input: RetrieveMemoryInput,
@@ -340,7 +350,12 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     })
 
     signal?.throwIfAborted()
-    const relevantRows = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, resolvedLimit)
+    const ranked = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, candidateLimit)
+    const knowledge =
+      mode !== 'lexical' && !input.includeRetired && knowledgeEnabled()
+        ? await recallKnowledge(db, { ...input, limit: candidateLimit }, signal)
+        : []
+    const relevantRows = fuseKnowledgeNotes(ranked, knowledge, resolvedLimit)
 
     if (!readOnly && relevantRows.length > 0) {
       const ids = relevantRows.map((row) => row.id)
@@ -537,5 +552,22 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     }
   }
 
-  return { persist, retrieve, list, get, retire, count, stats, close }
+  return {
+    persist,
+    retrieve,
+    list,
+    get,
+    retire,
+    count,
+    stats,
+    close,
+    reflect: async (input, signal) => {
+      await ensureSchema()
+      return reflectKnowledge(db, input, signal)
+    },
+    knowledgePages: async (input, signal) => {
+      await ensureSchema()
+      return readKnowledgePage(db, input, signal)
+    },
+  }
 }

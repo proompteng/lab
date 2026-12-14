@@ -6,7 +6,7 @@ import { equityClockSession } from '../../equity-hours'
 import type { JevProtocol } from '../../jev/protocol'
 import type { MarketCalendarObservation } from '../../broker/alpaca/model'
 import { canonicalHashV1Result } from '../../hash'
-import type { IntradaySnapshotRequest } from '../../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradaySnapshotRequest } from '../../market-data/intraday/model'
 import type { IntradayMarketSnapshot } from '../../market-data/intraday/model'
 import { utcInstantFromEpochMillis } from '../../time'
 import type { IntradayMomentumProtocol } from './protocol'
@@ -60,30 +60,31 @@ export const makeIntradayMomentumTestSnapshot = (
   const compareRecords = (left: { eventAt: string; symbol: string }, right: { eventAt: string; symbol: string }) =>
     left.eventAt.localeCompare(right.eventAt) || left.symbol.localeCompare(right.symbol)
   const quoteOnly = request.purpose !== undefined
-  const bars = quoteOnly
-    ? []
-    : requestedSymbols
-        .flatMap((symbol, symbolIndex) =>
-          Array.from({ length: rangeMinutes }, (_, minute) => ({
-            ...identity(
-              symbol,
-              intradayTestArchiveTopics.bars,
-              symbolIndex * rangeMinutes + minute + 1,
-              utcInstantFromEpochMillis(rangeStartEpoch + minute * 60_000),
-              utcInstantFromEpochMillis(rangeStartEpoch + (minute + 1) * 60_000),
-            ),
-            channel: 'bars' as const,
-            final: true,
-            open: basePrice,
-            high: basePrice * 1.01,
-            low: basePrice * 0.99,
-            close: basePrice,
-            volume: 1_000,
-            vwap: basePrice,
-            tradeCount: '100',
-          })),
-        )
-        .toSorted(compareRecords)
+  const bars =
+    quoteOnly && request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion
+      ? []
+      : requestedSymbols
+          .flatMap((symbol, symbolIndex) =>
+            Array.from({ length: rangeMinutes }, (_, minute) => ({
+              ...identity(
+                symbol,
+                intradayTestArchiveTopics.bars,
+                symbolIndex * rangeMinutes + minute + 1,
+                utcInstantFromEpochMillis(rangeStartEpoch + minute * 60_000),
+                utcInstantFromEpochMillis(rangeStartEpoch + (minute + 1) * 60_000),
+              ),
+              channel: 'bars' as const,
+              final: true,
+              open: basePrice,
+              high: basePrice * 1.01,
+              low: basePrice * 0.99,
+              close: basePrice,
+              volume: 1_000,
+              vwap: basePrice,
+              tradeCount: '100',
+            })),
+          )
+          .toSorted(compareRecords)
   const quoteAt = utcInstantFromEpochMillis(Date.parse(request.observedAt) - 1_000)
   const halfSpread = basePrice * 0.0001
   const quotes = requestedSymbols

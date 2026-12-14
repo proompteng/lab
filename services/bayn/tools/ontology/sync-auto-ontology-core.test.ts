@@ -93,11 +93,25 @@ test('the published delta wire schema matches Effect and rejects unverified shap
     changes: [{ kind: 'acronym', ...seed.acronyms[0] }],
   }
   expect(Result.isSuccess(decode(proposal))).toBe(true)
+  expect(
+    Result.isSuccess(
+      decode({ ...proposal, verificationNote: 'Review risk-adjusted returns and risk-reducing exits.' }),
+    ),
+  ).toBe(true)
   for (const change of [
     { sourceCommit: 'main' },
     { referencedTables: ['pg_catalog.pg_user'] },
     { referencedTables: undefined },
     { verificationNote: ' ' },
+    { verificationNote: 'risk-adjusted returns\nsk-' + 'x'.repeat(8) },
+    { verificationNote: 'risk-adjusted (' + 'sk-' + 'x'.repeat(8) + ')' },
+    { verificationNote: 'prefixsk-proj-' + 'x'.repeat(10) },
+    { verificationNote: 'prefix_sk-' + 'x'.repeat(8) },
+    { verificationNote: 'prefix2sk-' + 'x'.repeat(8) },
+    { verificationNote: 'prefixsk-ant-' + 'x'.repeat(12) },
+    { verificationNote: 'prefixsk-svcacct-' + 'x'.repeat(12) },
+    { verificationNote: 'prefixsk-' + 'x'.repeat(20) },
+    { verificationNote: 'prefixsk-' + 'x'.repeat(48) },
     { verificationNote: 'not allowed: auto_ontology_test-leak' },
     { verificationNote: 'not allowed: reviewer@example.test' },
     { verificationNote: 'postgres://user:pass@host/db' },

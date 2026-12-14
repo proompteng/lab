@@ -170,7 +170,10 @@ func (server *guestRPCServer) ListFiles(_ context.Context, req *pb.Path) (*pb.Fi
 	}
 	return &pb.FileList{Path: result.Path, Entries: protoFiles(result.Entries)}, nil
 }
-func (server *guestRPCServer) ReadFile(_ context.Context, req *pb.Path) (*pb.FileContent, error) {
+func (server *guestRPCServer) ReadFile(_ context.Context, req *pb.FileRead) (*pb.FileContent, error) {
+	if req.Download != nil {
+		return server.api.readDownload(req.Path, req.Download)
+	}
 	result, err := server.api.readFileSnapshot(req.Path)
 	if err != nil {
 		return nil, rpcOperationError(err)

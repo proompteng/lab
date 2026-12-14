@@ -157,6 +157,26 @@ export type TengriCodexEvent = {
   rawJson: string
 }
 
+export type PreparedApp = {
+  appKey: string
+  name: string
+  revision: string
+  files: string[]
+  sizeBytes: number
+}
+
+export type AppPublication = Omit<PreparedApp, 'files'> & {
+  url: string
+  version: string
+  fileCount: number
+  publishedAt: string
+}
+
+export type AppPublications = {
+  prepared: PreparedApp | null
+  published: AppPublication[]
+}
+
 export type TengriPreviewSession = {
   id: string
   launchUrl: string
@@ -233,7 +253,23 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'preview-session'; agentId: string; port: number; path: string; fragment: string }
+  | { action: 'get-app-publications'; agentId: string; preview?: { registrationId: string; port: number } }
+  | {
+      action: 'publish-app'
+      agentId: string
+      registrationId: string
+      port: number
+      revision: string
+      expectedVersion: string
+    }
+  | { action: 'unpublish-app'; agentId: string; appKey: string; expectedVersion: string }
+  | { action: 'find-preview-apps'; agentId: string; registrationId?: string; includeDevServers: boolean }
+  | ({
+      action: 'preview-session'
+      agentId: string
+      windowId: string
+      renewal: boolean
+    } & import('./app-preview').AppPreviewTarget)
   | { action: 'editor-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'browser-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'revoke-editor-sessions' }

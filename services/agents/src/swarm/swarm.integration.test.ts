@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { createKyselyDb } from '../server/db'
@@ -5,11 +7,25 @@ import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { up } from '../server/migrations/20261129_agents_swarm_board'
 import { readNested } from '../server/primitives'
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
+import type { SwarmDurableExecutionHooks } from './durable'
 import { createSwarmHttpHandler } from './http'
 import { createSwarmOperations, initializeSwarm } from './operations'
 import { reconcileCoordinatedSwarm } from './reconciler'
-import { parseSwarm } from './resources'
-import { SWARM_API_VERSION, SWARM_AUDIENCE, SWARM_LABEL, SWARM_MEMBER, swarmMemberLabel } from './schema'
+import { parseSwarm, validateSwarmDurableLaunch } from './resources'
+import {
+  SWARM_API_VERSION,
+  SWARM_ATTEMPT_GENERATION,
+  SWARM_ATTEMPT_HEADER,
+  SWARM_AUDIENCE,
+  SWARM_INPUT_DIGEST,
+  SWARM_LABEL,
+  SWARM_LOGICAL_OP_ID,
+  SWARM_MEMBER,
+  SWARM_OPERATION_ID_HEADER,
+  SWARM_WORKSPACE_UID,
+  SWARM_WORKSPACE_UID_HEADER,
+  swarmMemberLabel,
+} from './schema'
 import { createSwarmSignals } from './signals'
 import { createSwarmStore } from './store'
 
@@ -437,5 +453,338 @@ describe.skipIf(!url)('Swarm over PostgreSQL and the HTTP/MCP boundary', () => {
         message: expect.stringContaining('#' + diagnostics[0]!.seq),
       }),
     ])
+  })
+
+  it('supports checkpoint-aware durable Swarm restart, retry, reassignment, fencing, missing-body rejection, and cancellation', async () => {
+    const { resource, kube, set } = fixture()
+    const durableResource = {
+      ...resource,
+      spec: {
+        ...resource.spec,
+        coordination: {
+          ...resource.spec.coordination,
+          execution: 'restate' as const,
+        },
+      },
+    }
+    const durableSwarm = parseSwarm(durableResource)
+
+    // Unsupported combination: execution=restate without wired durableExecution hooks MUST be rejected!
+    await expect(reconcileCoordinatedSwarm(kube, store!, durableResource, signal())).rejects.toMatchObject({
+      status: 400,
+    })
+
+    const dispatched = new Map<
+      string,
+      {
+        agentRunUid: string
+        inputDigest: string
+        fence: { workspaceUid: string; attemptGeneration: number }
+        invocationId: string
+      }
+    >()
+    const artifactBodies = new Map<string, Uint8Array>()
+    let failFirstWorkerDispatch = true
+    let readbackUnknown = false
+    const cancelledCalls: Array<{ member: string; reason: string; attempt: number }> = []
+
+    const durableExecution: SwarmDurableExecutionHooks = {
+      reconcileMemberExecution: vi.fn<SwarmDurableExecutionHooks['reconcileMemberExecution']>(async ({ identity }) => {
+        expect(JSON.stringify(identity)).not.toContain('Coordinate the test')
+        if (readbackUnknown && identity.member === 'worker_') {
+          return { status: 'unknown', reason: 'restate-ingress-timeout' }
+        }
+        const entry = dispatched.get(identity.agentRunName)
+        if (!entry) return { status: 'not_found' }
+        return {
+          status: 'active',
+          agentRunUid: entry.agentRunUid,
+          inputDigest: entry.inputDigest,
+          fence: entry.fence,
+          restateInvocationId: entry.invocationId,
+        }
+      }),
+      dispatchMemberExecution: vi.fn<SwarmDurableExecutionHooks['dispatchMemberExecution']>(
+        async ({ identity, inputDigest, fence, workspace }) => {
+          expect(JSON.stringify({ identity, inputDigest, fence, workspace })).not.toContain('Coordinate the test')
+          expect(workspace.source).toBe('swarm-retained-pvc')
+          expect(workspace.allocateSecondCheckout).toBe(false)
+          const invocationId = `inv-${identity.agentRunName}`
+          dispatched.set(identity.agentRunName, {
+            agentRunUid: identity.agentRunUid,
+            inputDigest,
+            fence,
+            invocationId,
+          })
+          if (failFirstWorkerDispatch && identity.member === 'worker_') {
+            failFirstWorkerDispatch = false
+            return { status: 'unknown_outcome', reason: 'lost-dispatch-ack' }
+          }
+          return { status: 'accepted', restateInvocationId: invocationId }
+        },
+      ),
+      cancelMemberExecution: vi.fn<SwarmDurableExecutionHooks['cancelMemberExecution']>(
+        async ({ identity, fence, reason }) => {
+          cancelledCalls.push({ member: identity.member, reason, attempt: fence.attemptGeneration })
+        },
+      ),
+      readResultBody: vi.fn<NonNullable<SwarmDurableExecutionHooks['readResultBody']>>(async (ref) => {
+        const body = artifactBodies.get(ref.artifactKey)
+        return body ? { status: 'found', body } : { status: 'missing' }
+      }),
+    }
+
+    const reconcile = () => reconcileCoordinatedSwarm(kube, store!, durableResource, signal(), { durableExecution })
+    const getWorker = async () =>
+      (await store!.snapshot(durableSwarm.metadata)).roster.members.find(({ name }) => name === 'worker_')!
+
+    // 1. First reconcile: worker_ dispatch returns unknown_outcome after persisting on the remote side.
+    await reconcile()
+    const afterLostAck = await getWorker()
+    expect(afterLostAck.workspaceUid).toBeTruthy()
+    expect(afterLostAck.run).toMatchObject({
+      writeOutcome: 'unknown_outcome',
+      uid: expect.any(String),
+      operationId: expect.any(String),
+      inputDigest: expect.any(String),
+    })
+    expect(afterLostAck.run?.restateInvocationId).toBeUndefined()
+    const originalWorkspaceUid = afterLostAck.workspaceUid!
+    const originalOperationId = afterLostAck.run!.operationId!
+    const originalInputDigest = afterLostAck.run!.inputDigest!
+    const workerRun1 = (await kube.get(RESOURCE_MAP.AgentRun, afterLostAck.run!.name, 'agents'))!
+    expect(readNested(workerRun1, ['spec', 'runtime', 'config'])).toEqual({ execution: 'restate' })
+    expect(readNested(workerRun1, ['metadata', 'annotations'])).toMatchObject({
+      [SWARM_LOGICAL_OP_ID]: originalOperationId,
+      [SWARM_INPUT_DIGEST]: originalInputDigest,
+      [SWARM_ATTEMPT_GENERATION]: '1',
+      [SWARM_WORKSPACE_UID]: originalWorkspaceUid,
+    })
+
+    // 2. While readback is still unknown, reconcile MUST NOT repeat dispatchMemberExecution!
+    const dispatchCountBefore = vi.mocked(durableExecution.dispatchMemberExecution).mock.calls.length
+    readbackUnknown = true
+    await reconcile()
+    expect(vi.mocked(durableExecution.dispatchMemberExecution).mock.calls.length).toBe(dispatchCountBefore)
+
+    // 3. Once readback confirms active dispatch, reconciler adopts restateInvocationId without repeating write!
+    readbackUnknown = false
+    await reconcile()
+    expect(vi.mocked(durableExecution.dispatchMemberExecution).mock.calls.length).toBe(dispatchCountBefore)
+    const adopted = await getWorker()
+    expect(adopted.run).toMatchObject({
+      writeOutcome: 'bound',
+      restateInvocationId: `inv-${adopted.run!.name}`,
+      operationId: originalOperationId,
+    })
+
+    // Verify validateSwarmDurableLaunch reuses the existing Swarm workspace PVC (never allocates a second checkout).
+    const durableBinding = await validateSwarmDurableLaunch(kube, workerRun1, { store: store! })
+    expect(durableBinding).toMatchObject({
+      identity: { kind: 'swarm-member', member: 'worker_', logicalOperationId: originalOperationId },
+      inputDigest: originalInputDigest,
+      fence: { workspaceUid: originalWorkspaceUid, attemptGeneration: 1 },
+      workspace: {
+        source: 'swarm-retained-pvc',
+        claimName: adopted.workspaceClaim,
+        workspaceUid: originalWorkspaceUid,
+        allocateSecondCheckout: false,
+      },
+    })
+
+    // 4. Attempt 1 fails with a verified checkpoint artifact -> drains -> retry preserves logicalOperationId & increments attempt!
+    const checkpointBody = new TextEncoder().encode('{"step":"checkpoint-1"}')
+    const checkpointKey = `agentruns/agents/${adopted.run!.name}/${adopted.run!.uid!}/checkpoint.json`
+    artifactBodies.set(checkpointKey, checkpointBody)
+    set(RESOURCE_MAP.AgentRun, {
+      ...workerRun1,
+      status: {
+        phase: 'Failed',
+        runner: {
+          status: 'failed',
+          threadId: 'durable-session-1',
+          artifacts: {
+            outputArtifacts: [
+              {
+                name: 'checkpoint',
+                key: checkpointKey,
+                url: 's3://bucket/private',
+                sha256: createHash('sha256').update(checkpointBody).digest('hex'),
+                bytes: checkpointBody.byteLength,
+                verifiedReadback: true,
+              },
+            ],
+          },
+        },
+      },
+    })
+    await reconcile()
+    const stopped = await getWorker()
+    expect(stopped).toMatchObject({
+      state: 'stopped',
+      lastOperationId: originalOperationId,
+      checkpoint: {
+        operationId: originalOperationId,
+        workspaceUid: originalWorkspaceUid,
+        attempt: 1,
+        resultRef: { artifactKey: checkpointKey, verifiedReadback: true },
+      },
+    })
+
+    // Verify missing checkpoint body blocks resume (a receipt alone cannot restore a missing body!).
+    const ops = createSwarmOperations(store!, signals!, kube)
+    await ops.retry(durableSwarm, human, { name: 'worker_' })
+    const retrying = await getWorker()
+    expect(retrying).toMatchObject({
+      state: 'working',
+      attempt: 2,
+      workspaceClaim: adopted.workspaceClaim,
+      workspaceUid: originalWorkspaceUid,
+      branch: 'codex/swarm-test-swarm-worker_',
+      run: { operationId: originalOperationId },
+    })
+
+    artifactBodies.delete(checkpointKey)
+    await reconcile()
+    // Creation was blocked because checkpoint body is missing!
+    expect((await getWorker()).run?.uid).toBeUndefined()
+    expect(await kube.get(RESOURCE_MAP.AgentRun, retrying.run!.name, 'agents')).toBeNull()
+
+    // Restore body -> retry succeeds with the EXACT SAME logicalOperationId, attempt=2, and existing Swarm PVC!
+    artifactBodies.set(checkpointKey, checkpointBody)
+    await reconcile()
+    const attempt2 = await getWorker()
+    expect(attempt2.run).toMatchObject({
+      uid: expect.any(String),
+      operationId: originalOperationId,
+      writeOutcome: 'bound',
+      restateInvocationId: `inv-${attempt2.run!.name}`,
+    })
+    expect(attempt2.attempt).toBe(2)
+    expect(attempt2.workspaceUid).toBe(originalWorkspaceUid)
+
+    // 5. HTTP fencing rejects stale attempt=1 or wrong workspace UID with 403 while accepting active attempt=2!
+    const run2 = (await kube.get(RESOURCE_MAP.AgentRun, attempt2.run!.name, 'agents'))!
+    const run2Ref = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      name: attempt2.run!.name,
+      uid: attempt2.run!.uid,
+    }
+    const job2Ref = { apiVersion: 'batch/v1', kind: 'Job', name: 'worker-job-2', uid: 'worker-job-2-uid' }
+    set(RESOURCE_MAP.AgentRun, { ...run2, status: { phase: 'Running', runtimeRef: { ...job2Ref, type: 'job' } } })
+    set('job', { metadata: { ...job2Ref, ownerReferences: [run2Ref] } })
+    set('pod', {
+      metadata: { name: 'worker-pod-2', uid: 'worker-pod-2-uid', ownerReferences: [job2Ref] },
+      status: { phase: 'Running' },
+      spec: { serviceAccountName: 'runner' },
+    })
+    const runnerIdentity: TokenReviewIdentity = {
+      authenticated: true,
+      error: null,
+      username: 'system:serviceaccount:agents:runner',
+      groups: ['system:serviceaccounts:agents'],
+      audiences: [SWARM_AUDIENCE],
+      extra: {
+        'authentication.kubernetes.io/pod-name': ['worker-pod-2'],
+        'authentication.kubernetes.io/pod-uid': ['worker-pod-2-uid'],
+      },
+    }
+    const handler = createSwarmHttpHandler({
+      kube,
+      signals: signals!,
+      store: async () => store!,
+      checkResource: async () => true,
+      namespaces: ['agents'],
+      review: async () => runnerIdentity,
+    })
+    const makeBoardReq = (headers: Record<string, string>) =>
+      new Request('http://swarm.test/v1/swarms/test-swarm/board', {
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer runner',
+          'x-agent-run-name': attempt2.run!.name,
+          'x-agent-run-uid': attempt2.run!.uid!,
+          'x-swarm-uid': durableSwarm.metadata.uid,
+          ...headers,
+        },
+      })
+    expect(
+      (
+        await handler(
+          makeBoardReq({
+            [SWARM_WORKSPACE_UID_HEADER]: originalWorkspaceUid,
+            [SWARM_ATTEMPT_HEADER]: '1',
+            [SWARM_OPERATION_ID_HEADER]: originalOperationId,
+          }),
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await handler(
+          makeBoardReq({
+            [SWARM_WORKSPACE_UID_HEADER]: 'wrong-pvc-uid',
+            [SWARM_ATTEMPT_HEADER]: '2',
+            [SWARM_OPERATION_ID_HEADER]: originalOperationId,
+          }),
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await handler(
+          makeBoardReq({
+            [SWARM_WORKSPACE_UID_HEADER]: originalWorkspaceUid,
+            [SWARM_ATTEMPT_HEADER]: '2',
+            [SWARM_OPERATION_ID_HEADER]: originalOperationId,
+          }),
+        )
+      ).status,
+    ).toBe(200)
+
+    // 6. Reassignment (model/provider switch) cancels attempt 2, drains active pod, and preserves workspace & branch handoff!
+    const actor2 = { name: 'worker_', run: { name: attempt2.run!.name, uid: attempt2.run!.uid! } }
+    await ops.action(durableSwarm, actor2, {
+      action: 'model',
+      provider: 'codex',
+      model: 'astra',
+      reason: 'Reassign provider',
+    })
+    const memberLabels = { [SWARM_LABEL]: durableSwarm.metadata.uid, [SWARM_MEMBER]: swarmMemberLabel('worker_') }
+    set('pods', { metadata: { name: 'writer-attempt-2', labels: memberLabels }, status: { phase: 'Running' } })
+    await reconcile()
+    expect(cancelledCalls).toContainEqual({ member: 'worker_', reason: 'replaced', attempt: 2 })
+    // Must not start attempt 3 while attempt 2 pod is still active!
+    await reconcile()
+    expect((await getWorker()).attempt).toBe(2)
+
+    set('pods', { metadata: { name: 'writer-attempt-2', labels: memberLabels }, status: { phase: 'Failed' } })
+    await reconcile()
+    await reconcile()
+    const attempt3 = await getWorker()
+    expect(attempt3).toMatchObject({
+      state: 'working',
+      attempt: 3,
+      provider: 'codex',
+      model: 'astra',
+      workspaceClaim: adopted.workspaceClaim,
+      workspaceUid: originalWorkspaceUid,
+      branch: 'codex/swarm-test-swarm-worker_',
+      run: {
+        parentOperationId: originalOperationId,
+        writeOutcome: 'bound',
+      },
+    })
+
+    // 7. Cancellation (kill) cancels attempt 3 via durable hook, retains workspace, and prevents revival.
+    await ops.action(durableSwarm, human, { action: 'kill', name: 'worker_', cleanupWorkspace: false })
+    await reconcile()
+    expect(cancelledCalls).toContainEqual({ member: 'worker_', reason: 'killed', attempt: 3 })
+    await reconcile()
+    const killed = await getWorker()
+    expect(killed).toMatchObject({ state: 'killed', workspaceCleanup: 'retained' })
+    expect(killed.run).toBeUndefined()
+    expect(await kube.get('pvc', adopted.workspaceClaim, 'agents')).not.toBeNull()
   })
 })

@@ -1,3 +1,4 @@
+import { Be30CommandSchema } from '../execution/be30'
 import { Result, Schema } from 'effect'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -22,6 +23,7 @@ export const ObservedExecutionOrderSchema = Schema.Struct({
   eventId: Sha256Schema,
   occurredAt: UtcInstantSchema,
   order: OrderSchema,
+  be30: Schema.optionalKey(Be30CommandSchema),
 })
 
 export const captureExecutionOrders = (
@@ -157,7 +159,12 @@ export const bindExecutionEvidence = (
     for (const row of cut.orders) {
       if (
         row.sourceHash !==
-        (yield* canonicalHashV1Result({ eventId: row.eventId, occurredAt: row.occurredAt, order: row.order }))
+        (yield* canonicalHashV1Result({
+          eventId: row.eventId,
+          occurredAt: row.occurredAt,
+          order: row.order,
+          ...(row.be30 === undefined ? {} : { be30: row.be30 }),
+        }))
       )
         return yield* Result.fail(
           new SystemAssessmentError({ message: 'Retained broker order receipt hash differs from its material' }),
@@ -268,7 +275,9 @@ export const bindExecutionEvidence = (
         return yield* Result.fail(
           new SystemAssessmentError({ message: 'Broker order occurrence follows its observation' }),
         )
-      const terminal = [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired].includes(terms.order.status)
+      const terminal = [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Replaced].includes(
+        terms.order.status,
+      )
       if (
         terminal &&
         (BigInt(terms.order.filledQuantityAtoms) !== totals.get(actual.brokerOrderId) ||

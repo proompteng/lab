@@ -40,6 +40,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 CODE = (
     "data/alpha28.py",
     "data/dev_cube.py",
+    "kernels/batched_spd.py",
     "kernels/opening_batch.py",
     "models/alpha28_xbrl_payout_gpu.py",
     "validation/cpcv.py",

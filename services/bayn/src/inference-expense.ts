@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+
 import { jevModel, retainedJevModel } from './jev/contract'
 import { Result, Schema } from 'effect'
 
@@ -132,6 +134,8 @@ export const InferenceExpenseQuoteSchema = Schema.Union([
 ])
 export type InferenceExpenseQuote = typeof InferenceExpenseQuoteSchema.Type
 
+const parseExpenseQuote = Schema.decodeUnknownResult(InferenceExpenseQuoteSchema, strictParseOptions)
+
 export interface InferenceExpenseRecord {
   readonly quote: InferenceExpenseQuote
   readonly verifiedAt: string | null
@@ -154,9 +158,11 @@ export type InferenceExpenseRequestCoverage = Pick<
   'requestId' | 'model' | 'purpose' | 'usageStatus' | 'receiptHash' | 'resolutionHash'
 > & { readonly stage: InferenceStage; readonly issues: readonly InferenceExpenseCoverageIssue[] }
 
+type ExpenseRate = typeof InferenceRateSchema.Type
+
 type ExpenseRateCard = {
   readonly schemaVersion: 'bayn.inference-rate-card.v1'
-  readonly rates: readonly (typeof InferenceRateSchema.Type)[]
+  readonly rates: readonly ExpenseRate[]
 }
 
 const expenseSourceEvidence = (source: InferenceExpenseSource) =>
@@ -213,7 +219,7 @@ const quotesFromEvidence = (evidence: DecodedInferenceCostEvidence, rateCard: Ex
         })
         .map((line) =>
           Result.gen(function* () {
-            let rate: typeof InferenceRateSchema.Type | null = null
+            let rate: ExpenseRate | null = null
             for (const candidate of rateCard.rates)
               if ((yield* canonicalHashV1Result(candidate)) === line.rateHash) rate = candidate
             const material = {
@@ -232,10 +238,7 @@ const quotesFromEvidence = (evidence: DecodedInferenceCostEvidence, rateCard: Ex
               line,
               rate,
             }
-            return yield* Schema.decodeUnknownResult(
-              InferenceExpenseQuoteSchema,
-              strictParseOptions,
-            )({ ...material, quoteHash: yield* canonicalHashV1Result(material) })
+            return yield* parseExpenseQuote({ ...material, quoteHash: yield* canonicalHashV1Result(material) })
           }),
         ),
     )
@@ -274,12 +277,27 @@ export const makeInferenceExpenseQuote = (
   stage?: InferenceStage,
 ) => makeInferenceExpenseQuotes(source, rateCard).pipe(Result.flatMap((quotes) => selectExpenseQuote(quotes, stage)))
 
-export const decodeInferenceExpenseQuote = (input: unknown): Result.Result<InferenceExpenseQuote, InferenceCostError> =>
+export const decodeInferenceExpenseQuote = (input: unknown) => decodeQuoteWithRateHasher(input, canonicalHashV1Result)
+
+export const makeInferenceExpenseQuoteDecoder = () => {
+  // Keep one private snapshot per provider. Callers can mutate both inputs and returned quotes.
+  const rates = new Map<ExpenseRate['provider'], { readonly rate: ExpenseRate; readonly hash: string }>()
+  const hashRate = (rate: ExpenseRate) => {
+    const previous = rates.get(rate.provider)
+    if (previous !== undefined && isDeepStrictEqual(rate, previous.rate)) return Result.succeed(previous.hash)
+    const hash = canonicalHashV1Result(rate)
+    if (Result.isSuccess(hash)) rates.set(rate.provider, { rate: { ...rate }, hash: hash.success })
+    return hash
+  }
+  return (input: unknown) => decodeQuoteWithRateHasher(input, hashRate)
+}
+
+const decodeQuoteWithRateHasher = (
+  input: unknown,
+  hashRate: (rate: ExpenseRate) => ReturnType<typeof canonicalHashV1Result>,
+): Result.Result<InferenceExpenseQuote, InferenceCostError> =>
   Result.gen(function* () {
-    const quote = yield* Schema.decodeUnknownResult(
-      InferenceExpenseQuoteSchema,
-      strictParseOptions,
-    )(input).pipe(
+    const quote = yield* parseExpenseQuote(input).pipe(
       Result.mapError(() => new InferenceCostError({ message: 'Frozen inference expense quote is malformed' })),
     )
     const { quoteHash, ...material } = quote
@@ -395,7 +413,7 @@ export const decodeInferenceExpenseQuote = (input: unknown): Result.Result<Infer
           return yield* Result.fail(
             new InferenceCostError({ message: 'Priced inference expense has no matching tariff' }),
           )
-        const rateHash = yield* canonicalHashV1Result(quote.rate).pipe(
+        const rateHash = yield* hashRate(quote.rate).pipe(
           Result.mapError(() => new InferenceCostError({ message: 'Frozen inference rate cannot be hashed' })),
         )
         const cost = yield* priceInferenceUsage(

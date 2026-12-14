@@ -764,6 +764,7 @@ sleep 30
 
 	supervisor := newCodexSupervisor(binary, directory)
 	supervisor.browserMCP = true
+	supervisor.previewMCP = true
 	supervisor.start()
 	t.Cleanup(supervisor.close)
 
@@ -790,9 +791,15 @@ sleep 30
 			if !strings.Contains(string(args), "-c\nfeatures.apps=false\n") {
 				t.Fatalf("Codex inherited app tools are not disabled: %q", args)
 			}
-			for _, browserOption := range []string{`mcp_servers.tengri_browser.args=["browser-mcp"]`, "mcp_servers.tengri_browser.tool_timeout_sec=300", "mcp_servers.tengri_browser.required=true"} {
-				if !strings.Contains(string(args), browserOption+"\n") {
-					t.Fatalf("Codex browser configuration missing %s: %q", browserOption, args)
+			for _, desktopOption := range []string{
+				`mcp_servers.tengri_browser.args=["browser-mcp"]`,
+				"mcp_servers.tengri_browser.tool_timeout_sec=300",
+				"mcp_servers.tengri_browser.required=true",
+				`mcp_servers.tengri_preview.args=["preview-mcp"]`,
+				"mcp_servers.tengri_preview.required=true",
+			} {
+				if !strings.Contains(string(args), desktopOption+"\n") {
+					t.Fatalf("Codex desktop tool configuration missing %s: %q", desktopOption, args)
 				}
 			}
 			return

@@ -1,3 +1,4 @@
+import { checkBe30Command } from './be30-postgres'
 import { PgClient, PgTypes } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
@@ -736,6 +737,19 @@ const makeStore = Effect.gen(function* () {
           Effect.flatMap((rows) => decodeStoredEffect('read', rows)),
         ),
       ),
+    transmitBe30: (command, transmit) =>
+      Effect.gen(function* () {
+        if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+          return yield* storeError('invariant', 'commit', 'BE30 must commit independently before broker routing')
+        if (!(yield* runCommit(fence.transaction(checkBe30Command(sql, command, 'Reserve'))))) return
+        // Reserve durably before I/O; recheck the same authority and cut under the final writer lock.
+        return yield* fence.transaction(
+          Effect.gen(function* () {
+            if (!(yield* runCommit(checkBe30Command(sql, command, 'Transmit')))) return
+            return yield* transmit
+          }),
+        )
+      }),
     beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false) =>
       runProtectionCancel(
         fence.transaction(

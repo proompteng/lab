@@ -1,7 +1,9 @@
+import { equityRiskParityMode } from './v47-equity-policy'
+import { isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { defaultFreePlanAlphaGatePolicy } from './alpha-gates'
+import { defaultMinimumShortBidDepthCoverageBps } from './alpha-gates'
 import { jevProfitTargetCrossed } from './profit-target'
 import {
   evaluateFundedBuySizing,
@@ -12,11 +14,9 @@ import {
 import { entryPlanPriceMicros, isShortExitPlan } from '../strategy/funded-exit-plan'
 import { defaultEntrySizingMode, type EntrySizingMode, type RiskParitySizingDecision } from './risk-parity-sizing'
 import {
-  defaultEntryPricingMode,
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
-  type EntryPricingMode,
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
 import { jevMaximumEntryAskMicros } from './entry-economics'
@@ -71,6 +71,7 @@ import {
   decodeJevBatchPlan,
   decodeJevBatchResult,
   usableEntryBatchInferences,
+  usablePreparedJevBatchInferences,
 } from './batch'
 import {
   evaluateJevBatch,
@@ -95,8 +96,10 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { hasShortBidDepthGateProtocol, isJevProtocolV46, type JevProtocol } from './protocol'
+import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
+
+export { makeV48ShadowRuntime, type V48ShadowFeed } from './v48-runtime'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -110,6 +113,9 @@ export class JevAwaitingFreshWindow extends Data.TaggedError('JevAwaitingFreshWi
   readonly availableAt: string
 }> {}
 
+const outsideEquitySession = (cycle: Pick<AutonomousCycle, 'window'>, calendar: MarketHours) =>
+  isContinuousMarket(calendar) || jevMarketForCycle(cycle).market !== MarketKind.Equity
+
 export const jevObservationQuery = (
   cycle: Pick<AutonomousCycle, 'identity' | 'window' | 'schemaVersion'>,
   protocol: JevProtocol,
@@ -122,6 +128,10 @@ export const jevObservationQuery = (
   if (
     cycle.identity.strategyName !== 'jev' ||
     cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
+    (isJevProtocolV47(protocol) &&
+      (outsideEquitySession(cycle, calendar) ||
+        candidates.length === 0 ||
+        candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
     observedAt < cycle.window.submissionOpenAt ||
     observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt)
   )
@@ -165,6 +175,7 @@ export const jevPricingQuery = (
     )
   if (
     cycle.identity.strategyName !== 'jev' ||
+    (isJevProtocolV47(protocol) && outsideEquitySession(cycle, calendar)) ||
     symbols.length === 0 ||
     new Set(symbols).size !== symbols.length ||
     symbols.some((symbol) => !protocol.universe.includes(symbol)) ||
@@ -394,7 +405,13 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           ),
         ),
       )
-      return { snapshot, observation, batchPlan: batch.plan, saved, preparation: undefined }
+      return {
+        snapshot,
+        observation,
+        batchPlan: batch.plan,
+        saved,
+        preparation: saved.plan.batchId === batch.plan.batchId ? batch : undefined,
+      }
     })
     yield* Effect.logInfo(candidateObservationLog(observation))
     const decidedAt = yield* currentUtcInstant
@@ -416,7 +433,10 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             : DecisionReadinessReason.InferenceUnavailable,
       })
     }
-    const availability = usableEntryBatchInferences(saved.plan, saved.result, decidedAtMs, planVersion)
+    const availability =
+      preparation !== undefined && preparation.plan.batchId === saved.plan.batchId
+        ? usablePreparedJevBatchInferences(preparation.preparedPlan, saved.result, decidedAtMs, planVersion)
+        : usableEntryBatchInferences(saved.plan, saved.result, decidedAtMs, planVersion)
     if (Result.isFailure(availability)) {
       // Explain verified source exclusions without reclassifying expired or corrupt evidence.
       // This remains a failed observation and cannot authorize a no-entry decision or an order.
@@ -475,15 +495,6 @@ export const evaluateJevObservation = (input: Parameters<typeof makeOwnedJevObse
     JevBatchPlanVersion.V8,
   ).pipe(Effect.map(({ evidence }) => evidence))
 
-export interface CompileJevEntryOptions {
-  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 equity and `'equal-notional'` otherwise. */
-  readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 equity and `'quote'` otherwise. */
-  readonly pricingMode?: EntryPricingMode
-  /** Optional remaining portfolio gross exposure budget in micros for risk-parity sizing. */
-  readonly remainingGrossExposureMicros?: string
-}
-
 const isStaleTradeAnchoredRejection = (reason: TradeAnchoredEntryRejectionReason | null): boolean =>
   reason === TradeAnchoredEntryRejectionReason.StaleQuote ||
   reason === TradeAnchoredEntryRejectionReason.FutureQuote ||
@@ -494,7 +505,6 @@ export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
-  options?: CompileJevEntryOptions,
 ) =>
   Result.gen(function* () {
     if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
@@ -505,16 +515,15 @@ export const compileJevEntry = (
     const planningTargetWeights = jevPlanningTargetWeights(decision)
     const isIntradayAlpha = isIntradayAlphaTarget(decision)
     const protocol = decision.evidence.observation.protocol
-    const isV46Equity =
+    const usesEquityFunding =
       !isIntradayAlpha &&
-      isJevProtocolV46(protocol) &&
+      usesTimedAlphaFilter(protocol) &&
       symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
-    const effectivePricingMode: EntryPricingMode =
-      options?.pricingMode ?? (isV46Equity ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
-    const effectiveSizingMode: EntrySizingMode =
-      options?.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
-    const useTradeAnchored = !isIntradayAlpha && effectivePricingMode.mode === 'trade-anchored'
-    const useRiskParity = !isIntradayAlpha && effectiveSizingMode.mode === 'risk-parity'
+    const effectiveSizingMode: EntrySizingMode = usesEquityFunding
+      ? equityRiskParityMode(protocol)
+      : defaultEntrySizingMode
+    const useTradeAnchored = usesEquityFunding
+    const useRiskParity = usesEquityFunding
     const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
 
     const baseQuotePrices = isIntradayAlpha
@@ -559,7 +568,7 @@ export const compileJevEntry = (
       : yield* adverseQuotePrices(pricingSnapshot, symbols)
 
     let quotePrices = baseQuotePrices
-    if (useTradeAnchored && effectivePricingMode.mode === 'trade-anchored') {
+    if (useTradeAnchored) {
       const bidPriceMicros: Record<string, string> = { ...baseQuotePrices.bidPriceMicros }
       const askPriceMicros: Record<string, string> = { ...baseQuotePrices.askPriceMicros }
       const expectedPricingBarMs = Date.parse(pricingSnapshot.manifest.rangeEndAt) - 60_000
@@ -571,8 +580,7 @@ export const compileJevEntry = (
         if (plan === undefined || quote === undefined) {
           return yield* Result.fail(new JevContractError({ message: `Jev target ${symbol} lacks execution pricing` }))
         }
-        const policy = effectivePricingMode.policy
-        const flatExclusion = yield* jevEntryQuoteExclusion(quote, policy?.baselineFlatSpreadCapBps)
+        const flatExclusion = yield* jevEntryQuoteExclusion(quote)
         // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print;
         // zero displayed size fails closed through the standard eligibility guard below.
         if (flatExclusion === null || flatExclusion === JevEntryExclusion.DisplayedSize) continue
@@ -632,7 +640,6 @@ export const compileJevEntry = (
                 stopPriceMicros: plan.levels.stopPriceMicros,
                 takeProfitPriceMicros: plan.levels.profitLimitPriceMicros,
               },
-              ...(policy === undefined ? {} : { policy }),
             }),
           catch: (cause) =>
             new JevContractError({ message: `Trade-anchored entry evaluation failed for ${symbol}`, cause }),
@@ -681,9 +688,6 @@ export const compileJevEntry = (
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
-            ...(options?.remainingGrossExposureMicros === undefined
-              ? {}
-              : { remainingGrossExposureMicros: options.remainingGrossExposureMicros }),
           }
         : {}),
     }
@@ -697,16 +701,11 @@ export const compileJevEntry = (
       precision: protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
-      ...(enforceShortBidDepth
-        ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
-        : {}),
+      ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
       ...(useRiskParity
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
-            ...(options?.remainingGrossExposureMicros === undefined
-              ? {}
-              : { remainingGrossExposureMicros: options.remainingGrossExposureMicros }),
           }
         : {}),
     }
@@ -950,7 +949,7 @@ export const evaluateJevPositionManagement = (input: {
             message: 'Held position has no executable bid quantity',
             readiness: DecisionReadinessReason.SnapshotStale,
           })
-        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels)
+        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
         const reason = stopped
           ? JevExitReason.ProtectiveStop
           : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol)))

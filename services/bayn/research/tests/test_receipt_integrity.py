@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+from functools import cache
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -187,6 +188,36 @@ def test_archived_registration_is_verified_separately_from_git_source(monkeypatc
         layout.source_commit([checkout_source], registration_path=forged)
 
 
+@cache
+def _head_commit(root: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def _git_blobs(root: Path, commit: str, paths: tuple[str, ...]) -> list[bytes]:
+    query = "".join(f"{commit}:{path}\n" for path in paths).encode()
+    output = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=root,
+        input=query,
+        capture_output=True,
+        check=True,
+    ).stdout
+    blobs: list[bytes] = []
+    offset = 0
+    for path in paths:
+        newline = output.index(b"\n", offset)
+        header = output[offset:newline].split()
+        assert len(header) == 3 and header[1] == b"blob", f"unexpected git cat-file header for {path}: {header!r}"
+        size = int(header[2])
+        start = newline + 1
+        end = start + size
+        blobs.append(output[start:end])
+        assert output[end : end + 1] == b"\n"
+        offset = end + 1
+    assert offset == len(output)
+    return blobs
+
+
 @pytest.mark.parametrize("study_id", ["ALPHA-44", "ALPHA-47", "ALPHA-49"])
 def test_formal_replay_binds_archive_registration_and_current_git_source(study_id):
     from bayn_research.experiments import alpha44_formal, alpha47_formal
@@ -203,11 +234,10 @@ def test_formal_replay_binds_archive_registration_and_current_git_source(study_i
             alpha44_formal.verify_source(binding, study=study)
 
     root = alpha44_formal.ROOT
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    commit = _head_commit(root)
+    paths = tuple(f"{alpha44_formal.SRC}/bayn_research/{source}" for source in sources)
     source_digest = hashlib.sha256()
-    for source in sources:
-        path = f"{alpha44_formal.SRC}/bayn_research/{source}"
-        raw = subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=root)
+    for path, raw in zip(paths, _git_blobs(root, commit, paths), strict=True):
         source_digest.update(path.encode() + b"\0" + hashlib.sha256(raw).digest())
     binding = {
         "source_commit": commit,

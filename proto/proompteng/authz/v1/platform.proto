@@ -20,6 +20,7 @@ service PlatformAuthorizationService {
   rpc DiscoverPlatformAccess(DiscoverPlatformAccessRequest) returns (DiscoverPlatformAccessResponse);
   rpc RecordPlatformExecution(RecordPlatformExecutionRequest) returns (RecordPlatformExecutionResponse);
   rpc GetPlatformExecution(GetPlatformExecutionRequest) returns (GetPlatformExecutionResponse);
+  rpc GetPlatformExecutionResult(GetPlatformExecutionResultRequest) returns (GetPlatformExecutionResultResponse);
   rpc ReadPolicyRelationships(ReadPolicyRelationshipsRequest) returns (ReadPolicyRelationshipsResponse);
   rpc WritePolicyRelationships(WritePolicyRelationshipsRequest) returns (WritePolicyRelationshipsResponse);
   rpc ListPlatformConnections(ListPlatformConnectionsRequest) returns (ListPlatformConnectionsResponse);
@@ -260,6 +261,11 @@ message ReadWorkspaceActivityResponse {
   string cursor = 2;
 }
 
+message PlatformWriterFence {
+  string workspace_uid = 1;
+  uint64 attempt_generation = 2;
+}
+
 message RecordPlatformExecutionRequest {
   string operation_id = 1;
   string authorization_receipt_id = 2;
@@ -267,14 +273,24 @@ message RecordPlatformExecutionRequest {
   string outcome = 4;
   uint32 upstream_status = 5;
   bytes result_hash = 6;
+  string result_content_type = 7;
+  uint64 result_retention_seconds = 8;
+  bytes result_body = 9;
+  string reconciliation_authorization_receipt_id = 10;
+  PlatformWriterFence writer_fence = 11;
+  bytes canonical_input_hash = 12;
 }
 message RecordPlatformExecutionResponse {
   string audit_receipt_id = 1;
+  string result_reference = 2;
+  uint64 result_expires_at_unix_ms = 3;
 }
 
 message GetPlatformExecutionRequest {
   CheckPlatformAccessRequest authorization = 1;
   bytes execution_request_hash = 2;
+  PlatformWriterFence writer_fence = 3;
+  bytes canonical_input_hash = 4;
 }
 message PlatformExecution {
   string operation_id = 1;
@@ -285,10 +301,28 @@ message PlatformExecution {
   bytes result_hash = 6;
   bytes request_hash = 7;
   uint64 updated_at_unix_ms = 8;
+  string result_reference = 9;
+  string result_content_type = 10;
+  uint64 result_byte_length = 11;
+  uint64 result_expires_at_unix_ms = 12;
+  bool result_available = 13;
 }
 message GetPlatformExecutionResponse {
   PlatformExecution execution = 1;
   PlatformDecision decision = 2;
+}
+message GetPlatformExecutionResultRequest {
+  CheckPlatformAccessRequest authorization = 1;
+  bytes execution_request_hash = 2;
+  string result_reference = 3;
+  PlatformWriterFence writer_fence = 4;
+  bytes canonical_input_hash = 5;
+}
+message GetPlatformExecutionResultResponse {
+  PlatformExecution execution = 1;
+  PlatformDecision decision = 2;
+  bytes result = 3;
+  string content_type = 4;
 }
 
 message PlatformResource {
@@ -346,6 +380,7 @@ message CheckPlatformAccessRequest {
   bytes request_hash = 5;
   PlatformBinding binding = 6;
   string audit_receipt_id = 7;
+  string reconciliation_action = 8;
 }
 
 message PlatformDecision {

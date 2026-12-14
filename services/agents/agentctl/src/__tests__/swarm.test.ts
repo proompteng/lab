@@ -52,7 +52,7 @@ it('sends authorized swarm CLI operations to the dedicated gateway and preserves
       ['status', 'hive'],
       ['board', 'hive', '--since', '9223372036854775807'],
       ['post', 'hive', '--text', '@parser investigate', '--urgent'],
-      ['add', 'hive', 'parser', '--brief', 'Read', '--task', 'api', '--task', 'board', '--provider', 'google'],
+      ['add', 'hive', 'parser', '--brief', 'Read', '--task', 'api', '--task', 'board', '--provider', 'anypi'],
       ['model', 'hive', 'parser-1', '--provider', 'codex', '--reason', 'quota'],
       ['kill', 'hive', 'parser-2'],
     ]) {
@@ -71,7 +71,7 @@ it('sends authorized swarm CLI operations to the dedicated gateway and preserves
     expect(requests.every(({ auth }) => auth === 'Bearer test-kube-token')).toBe(true)
     expect(requests.slice(3).map(({ body }) => body)).toEqual([
       { text: '@parser investigate', urgent: true, kind: 'message' },
-      { action: 'add', name: 'parser', brief: 'Read', tasks: ['api', 'board'], provider: 'google' },
+      { action: 'add', name: 'parser', brief: 'Read', tasks: ['api', 'board'], provider: 'anypi' },
       { action: 'model', name: 'parser-1', provider: 'codex', reason: 'quota' },
       { action: 'kill', name: 'parser-2', cleanupWorkspace: false },
     ])

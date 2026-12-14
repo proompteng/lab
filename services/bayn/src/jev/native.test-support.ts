@@ -1,7 +1,8 @@
+import { hasRiskSymmetryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevEntryEconomics } from './entry-economics'
-import { entryCompletionFixture, chartAssessmentsFixture } from './entry-inference.test-support'
+import { entryCompletionFixture, chartAssessmentsFixture, fixtureEntryAnswers } from './entry-inference.test-support'
 import { EntrySetup, makeEntryProposals } from './entry-proposals'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { entryProposalExitPlan } from './strategy-exit-plan'
@@ -28,8 +29,9 @@ import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/
 import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
-  decodeJevProtocol,
+  decodeChartJevProtocol,
   defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
   retainedJevProtocolV40Document,
   type JevProtocol,
 } from './protocol'
@@ -37,7 +39,7 @@ import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { jevBehaviorHash } from './protocol'
-import { prepareJevRequest, decodeJevResponse, type JevResponse } from './contract'
+import { prepareJevRequest, decodeJevResponse } from './contract'
 import {
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
@@ -76,31 +78,21 @@ export const withObservedEntryBars = <
             ...bar,
             high: Math.max(
               bar.high,
-              (protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v46') &&
-                quote !== undefined
+              hasRiskSymmetryProtocol(protocol) && quote !== undefined
                 ? quote.askPrice *
                     (shortFavored
                       ? 1.04
                       : protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
                           protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
                           protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-                          protocol.schemaVersion === 'bayn.jev.protocol.v46'
+                          usesTimedAlphaFilter(protocol)
                         ? 1.045
                         : 1.035)
                 : bar.open * 1.05,
             ),
             low: Math.min(
               bar.low,
-              (protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v46') &&
-                quote !== undefined
+              hasRiskSymmetryProtocol(protocol) && quote !== undefined
                 ? quote.bidPrice * (shortFavored ? 0.94 : 0.97)
                 : bar.open * 0.95,
             ),
@@ -118,7 +110,7 @@ export const nativeJevMarketInputs = (
   momentum = true,
 ) => {
   const base = streamingFixtureRequest()
-  const protocol = Result.getOrThrow(decodeJevProtocol(protocolDocument))
+  const protocol = Result.getOrThrow(decodeChartJevProtocol(protocolDocument))
   const equity = protocol.marketProfiles.find((profile) => profile.feed === 'iex')
   if (equity === undefined) throw new Error('Expected the exact equity source profile')
   const selectedCalendar = calendar ?? base.calendar
@@ -398,12 +390,8 @@ export const nativeJevFixture = (
 
 export const nativeJevInference = (input: unknown, at: string, supportsEntry = true, probability = 0.9) => {
   const { request, requestHash } = Result.getOrThrow(prepareJevRequest(input))
-  const answers: Record<string, JevResponse['answers'][string]> = {}
-  for (const [key, question] of Object.entries(request.questions)) {
-    if (question.type !== 'noul') throw new Error('Native entry judgments must be atomic Nouls')
-    const support = supportsEntry ? probability : 1 - probability
-    answers[key] = { type: 'noul', noul: key.endsWith('_target_obstructed') ? 1 - support : support }
-  }
+  const support = supportsEntry ? probability : 1 - probability
+  const answers = fixtureEntryAnswers(request, (key) => (key.endsWith('_target_obstructed') ? 1 - support : support))
   const response = Result.getOrThrow(
     decodeJevResponse(request, { model: request.model, answers, usage: { input_tokens: 100, output_tokens: 25 } }),
   )
@@ -483,7 +471,12 @@ export const nativeJevBatchResult = (
     }),
   )
 
-export const jevObservationForSnapshot = (snapshot: VerifiedStrategyMarketSnapshot) =>
+export const jevObservationForSnapshot = (
+  snapshot: VerifiedStrategyMarketSnapshot,
+  equityProtocol:
+    | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
+) =>
   Result.gen(function* () {
     const prior = nativeJevFixture().portfolio.brokerState
     const observedAt = snapshot.manifest.observedAt
@@ -507,9 +500,11 @@ export const jevObservationForSnapshot = (snapshot: VerifiedStrategyMarketSnapsh
     const sourceProtocol =
       snapshot.manifest.universeId === 'torghut-core-equity-v2'
         ? retainedJevProtocolV40Document
-        : defaultJevProtocolDocument
+        : isContinuousMarket(snapshot.manifest.calendar)
+          ? retainedJevProtocolV46Document
+          : equityProtocol
     const { candidateEvidencePolicy: _policy, ...parameters } = sourceProtocol
-    const protocol = yield* decodeJevProtocol({
+    const protocol = yield* decodeChartJevProtocol({
       ...parameters,
       maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
       ...(snapshot.manifest.candidateEvidencePolicy === undefined

@@ -123,6 +123,14 @@ WHERE session_date = DATE '2026-11-25';
   `broker_cash_fee_deltas`; do not allocate them by guess or add them to the fill-level metric. Read the separately
   saved cash fee settlement analysis for those.
 
+## Research context
+
+The context digest validates the full ledger before selecting up to 25 experiments. Each selected
+hypothesis must pass the same text checks as a proposed knowledge change. If an optional note exceeds
+the limit or contains prohibited text, the digest keeps the experiment and sets `notes` to `null` and
+`notes_withheld` to `true`. The original note stays in the ledger. Development records include only
+the first failure reason in this field. Their measurements remain available in the private evidence.
+
 ## AgentRun knowledge deltas
 
 Emit a proposal for review, not a catalog write. Use [knowledge-delta.schema.json](knowledge-delta.schema.json) and
