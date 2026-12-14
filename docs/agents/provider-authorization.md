@@ -127,15 +127,17 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      `argocd/applications/agents/agy-ultra-admission.yaml` keeps the existing static fail-closed owner VAPs active while
      immediately reserving the `agents-swarm` and `agents-provider-admission` control-plane service accounts and Pods.
    - Existing `agy-ultra` standalone entitlements, `codex`, and `anypi` continue uninterrupted with zero risk of lock-out.
-2. **Stage 1 — Principal Binding & SpiceDB Grants (One-Time Owner Seed + Admin Management):**
+2. **Stage 1 — Principal Binding & SpiceDB Grants (One-Time Personal Owner Seed + Admin Management):**
    - `ofz-policies-onboard` (`services/ofz/platform/services.base.json` -> `services/ofz/src/platform/onboarding.rs`)
-     performs a one-time, `applied_command`-marker-guarded seed strictly for an **existing admitted platform
-     administrator** (`ofz.memberships` `role IN (1, 2)`, matching `github_id` `12027037`):
-     - Seeds `ofz.principal_bindings` for the existing trusted owner principals (`kubernetes:oidc:greg`,
-       `kubernetes:admin`, and reviewed GitOps `kubernetes:system:serviceaccount:argocd:argocd-application-controller`)
-       using `ON CONFLICT DO NOTHING` (never allowing `agents-sa`, `agents-swarm`, or `agents-provider-admission`).
+     performs a one-time, `applied_command`-marker-guarded seed strictly for the verified personal identity of an
+     **existing admitted platform administrator** (`ofz.memberships` `role IN (1, 2)`, matching `github_id` `12027037`):
+     - Seeds `ofz.principal_bindings` exclusively for the owner's verified personal Kubernetes OIDC principal
+       (`kubernetes:oidc:greg`) using `ON CONFLICT DO NOTHING`. Shared `system:*` service accounts (including
+       `argocd-application-controller`, `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic
+       `admin` principal are strictly forbidden from asserting personal human provider authority or inheriting personal
+       grants, and any unintended `ofz-onboarding` rows for them are automatically disabled on onboarding.
      - Seeds owner relations (`user`, `delegator`, `interactive_user`, `administrator`) on
-       `agents_provider:agents/agy-ultra` for that verified existing administrator only (never workspace-wide).
+       `agents_provider:agents/agy-ultra` for that verified existing personal administrator only (never workspace-wide).
      - Once each one-time `applied_command` marker is committed in SpiceDB, any subsequent disable or revocation via
        `https://admin.proompteng.ai` persists across all future onboarding runs.
    - Additional principals, owner updates, or revocations are managed through

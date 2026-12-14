@@ -152,7 +152,7 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   await page.getByRole('button', { name: 'Open Chrome', exact: true }).click()
   const chrome = page.getByRole('region', { name: 'Chrome window', exact: true })
   const frame = chrome.getByTitle('Chrome browser').contentFrame()
-  const canvas = frame.locator('canvas')
+  const canvas = frame.locator('#screen canvas:visible')
   await expect(frame.locator('#screen')).toHaveAttribute('data-connected', 'true', { timeout: 180_000 })
   const browserDocument = await frame.locator('#screen').elementHandle()
   const establishedSockets = sockets.filter((socket) => !socket.isClosed())
@@ -174,6 +174,9 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
       )
     })
     .toBe(true)
+  const surface = (await canvas.boundingBox())!
+  const controlBar = (await frame.getByRole('contentinfo', { name: 'Workspace browser controls' }).boundingBox())!
+  expect(controlBar.y).toBeGreaterThanOrEqual(surface.y + surface.height)
   await canvas.click({ position: { x: 350, y: 60 } })
   const modifier = process.platform === 'darwin' ? 'Meta' : 'Control'
   const humanUrl = `http://127.0.0.1:8080/_test/site?human=1&run=${Date.now()}`
