@@ -1,0 +1,63 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: agents-provider-admission-selfsigned
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: agents-provider-admission-ca
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  isCA: true
+  commonName: agents-provider-admission-ca
+  secretName: agents-provider-admission-ca
+  duration: 175200h
+  renewBefore: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    name: agents-provider-admission-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: agents-provider-admission-ca
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+spec:
+  ca:
+    secretName: agents-provider-admission-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: agents-provider-admission-tls
+  annotations:
+    argocd.argoproj.io/sync-wave: "-4"
+spec:
+  commonName: agents-provider-admission.agents.svc
+  dnsNames:
+    - agents-provider-admission.agents.svc
+    - agents-provider-admission.agents.svc.cluster.local
+  secretName: agents-provider-admission-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+  issuerRef:
+    name: agents-provider-admission-ca
+    kind: Issuer

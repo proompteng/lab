@@ -323,12 +323,36 @@ type AgentProviderSpec struct {
 	InputFiles      []InputFile              `json:"inputFiles,omitempty"`
 	OutputArtifacts []Artifact               `json:"outputArtifacts,omitempty"`
 	Health          *AgentProviderHealthSpec `json:"health,omitempty"`
+	// Authorization configures provider-neutral authorization enforced by Ofz and Kubernetes admission.
+	Authorization *AgentProviderAuthorizationSpec `json:"authorization,omitempty"`
 	// Workload contains provider-owned defaults for AgentRuns that use this provider.
 	Workload *AgentProviderWorkloadSpec `json:"workload,omitempty"`
 	// Adapter is the normalized runner contract consumed by agents-codex-runner.
 	// Existing binary/argsTemplate/envTemplate fields remain valid for exec-style providers.
 	// +kubebuilder:pruning:PreserveUnknownFields
 	Adapter map[string]apiextensionsv1.JSON `json:"adapter,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="self.mode != 'ofz' || (has(self.account) && self.account != '')",message="Ofz-authorized providers require spec.authorization.account"
+type AgentProviderAuthorizationSpec struct {
+	// Mode selects provider authorization enforcement: "none" (namespace RBAC only) or "ofz".
+	// +kubebuilder:validation:Enum=none;ofz
+	Mode string `json:"mode"`
+	// ResourceID identifies the Ofz agents_provider object (defaults to "<namespace>/<provider>").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9/_|=+-]{1,256}$`
+	ResourceID string `json:"resourceId,omitempty"`
+	// Account binds grants and leases to a specific provider subscription or account identifier.
+	// +kubebuilder:validation:MaxLength=256
+	Account string `json:"account,omitempty"`
+	// AllowSwarmDelegation permits authorized owners to delegate this provider to Swarm members via Ofz leases.
+	AllowSwarmDelegation *bool `json:"allowSwarmDelegation,omitempty"`
+	// RequireJobRuntime restricts execution of this provider to isolated Job-backed AgentRuns.
+	RequireJobRuntime *bool `json:"requireJobRuntime,omitempty"`
+	// ProtectedVolumes lists additional PVC names whose mounts, copies, and snapshots are restricted to authorized principals.
+	// +kubebuilder:validation:MaxItems=16
+	ProtectedVolumes []string `json:"protectedVolumes,omitempty"`
 }
 
 type AgentProviderWorkloadSpec struct {

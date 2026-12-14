@@ -95,6 +95,9 @@ spec:
     metadata:
       labels:
         {{- include "agents.controllersSelectorLabels" . | nindent 8 }}
+        {{- if .Values.providerAuthorization.enabled }}
+        spiffe.io/spire-managed-identity: "true"
+        {{- end }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -217,6 +220,14 @@ spec:
             {{- include "agents.runnerRetentionEnv" (dict "root" . "envVars" $envVars) | nindent 12 }}
             - name: AGENTS_SERVICE_ACCOUNT_NAME
               value: {{ include "agents.serviceAccountName" . | quote }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: OFZ_GRPC_ENDPOINT
+              value: {{ .Values.providerAuthorization.ofzEndpoint | quote }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ .Values.providerAuthorization.spiffeSocketPath | quote }}
+            - name: SPIFFE_ID
+              value: {{ printf "spiffe://%s/ns/%s/sa/%s" (.Values.providerAuthorization.spiffeTrustDomain | default "proompteng.ai") $namespace (include "agents.serviceAccountName" .) | quote }}
+            {{- end }}
             {{- $runnerServiceAccount := include "agents.runnerServiceAccountName" . }}
             {{- $defaultRunnerServiceAccount := .Values.controller.defaultWorkload.serviceAccountName | default "" }}
             {{- if $defaultRunnerServiceAccount }}
@@ -475,6 +486,11 @@ spec:
               mountPath: /etc/agents/ca
               readOnly: true
             {{- end }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+            {{- end }}
             {{- range .Values.extraVolumeMounts }}
             - name: {{ .name }}
               mountPath: {{ .mountPath }}
@@ -490,6 +506,12 @@ spec:
             items:
               - key: {{ .Values.database.caSecret.key | default "ca.crt" }}
                 path: {{ .Values.database.caSecret.key | default "ca.crt" }}
+        {{- end }}
+        {{- if .Values.providerAuthorization.enabled }}
+        - name: workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
         {{- end }}
         {{- range .Values.extraVolumes }}
         - name: {{ .name }}

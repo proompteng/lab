@@ -274,6 +274,59 @@ export const controlPlanePrimitiveRegistry = [
               },
               type: 'array',
             },
+            authorization: {
+              description:
+                'Authorization configures provider-neutral authorization enforced by Ofz and Kubernetes admission.',
+              properties: {
+                account: {
+                  description:
+                    'Account binds grants and leases to a specific provider subscription or account identifier.',
+                  maxLength: 256,
+                  type: 'string',
+                },
+                allowSwarmDelegation: {
+                  description:
+                    'AllowSwarmDelegation permits authorized owners to delegate this provider to Swarm members via Ofz leases.',
+                  type: 'boolean',
+                },
+                mode: {
+                  description:
+                    'Mode selects provider authorization enforcement: "none" (namespace RBAC only) or "ofz".',
+                  enum: ['none', 'ofz'],
+                  type: 'string',
+                },
+                protectedVolumes: {
+                  description:
+                    'ProtectedVolumes lists additional PVC names whose mounts, copies, and snapshots are restricted to authorized principals.',
+                  items: {
+                    type: 'string',
+                  },
+                  maxItems: 16,
+                  type: 'array',
+                },
+                requireJobRuntime: {
+                  description:
+                    'RequireJobRuntime restricts execution of this provider to isolated Job-backed AgentRuns.',
+                  type: 'boolean',
+                },
+                resourceId: {
+                  description:
+                    'ResourceID identifies the Ofz agents_provider object (defaults to "<namespace>/<provider>").',
+                  maxLength: 256,
+                  minLength: 1,
+                  pattern: '^[A-Za-z0-9/_|=+-]{1,256}$',
+                  type: 'string',
+                },
+              },
+              required: ['mode'],
+              type: 'object',
+              'x-kubernetes-validations': [
+                {
+                  message: 'Ofz-authorized providers require spec.authorization.account',
+                  rule: "self.mode != 'ofz' || (has(self.account) && self.account != '')",
+                },
+              ],
+            },
             binary: {
               type: 'string',
             },
@@ -437,6 +490,48 @@ export const controlPlanePrimitiveRegistry = [
                   },
                   required: ['audience', 'expirationSeconds', 'mountPath'],
                   type: 'object',
+                },
+                volumes: {
+                  description: 'Volumes mount provider-owned persistent volume claims into AgentRun Jobs.',
+                  items: {
+                    properties: {
+                      claimName: {
+                        type: 'string',
+                      },
+                      medium: {
+                        type: 'string',
+                      },
+                      mountPath: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      readOnly: {
+                        type: 'boolean',
+                      },
+                      secretName: {
+                        type: 'string',
+                      },
+                      sizeLimit: {
+                        type: 'string',
+                      },
+                      type: {
+                        enum: ['emptyDir', 'pvc', 'secret'],
+                        type: 'string',
+                      },
+                    },
+                    required: ['mountPath', 'name', 'type'],
+                    type: 'object',
+                  },
+                  maxItems: 16,
+                  type: 'array',
+                  'x-kubernetes-validations': [
+                    {
+                      message: 'Provider volumes must reference persistent volume claims',
+                      rule: "self.all(volume, volume.type == 'pvc' && has(volume.claimName) && volume.claimName != '')",
+                    },
+                  ],
                 },
               },
               type: 'object',
