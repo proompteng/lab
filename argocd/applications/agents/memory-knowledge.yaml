@@ -137,6 +137,13 @@ data:
   HINDSIGHT_API_LLM_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
   HINDSIGHT_API_LLM_MODEL: qwen38-flash-next-flamingo
   HINDSIGHT_API_LLM_API_KEY: local
+  # Use the model's direct response mode for structured memory work. Keep the
+  # reflect operation inside the gateway's 240-second client deadline, while
+  # asynchronous consolidation can finish larger batches without retrying them.
+  HINDSIGHT_API_LLM_EXTRA_BODY: '{"chat_template_kwargs":{"enable_thinking":false}}'
+  HINDSIGHT_API_CONSOLIDATION_LLM_TIMEOUT: "600"
+  HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "180"
+  HINDSIGHT_API_REFLECT_WALL_TIMEOUT: "210"
   HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
   HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
   HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: qwen3-embedding-saigak:8b
@@ -169,7 +176,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
       annotations:
-        checksum/config-version: v1.3.2-2
+        checksum/config-version: v1.3.2-3
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -224,7 +231,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
       annotations:
-        checksum/config-version: v1.3.2-2
+        checksum/config-version: v1.3.2-3
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
