@@ -179,8 +179,8 @@ export function AgentSessionList({
                   className={cn(
                     'h-8 min-w-0 flex-1 justify-start gap-2 rounded-lg border-0 pl-2 pr-8 text-left transition-none focus-visible:ring-inset focus-visible:ring-blue-400 active:bg-white/[0.12] dark:active:bg-white/[0.12] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:pr-12',
                     active
-                      ? 'bg-white/10 text-zinc-100 hover:bg-white/10 hover:text-zinc-100 dark:hover:bg-white/10'
-                      : 'text-zinc-300 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
+                      ? 'bg-white/[0.14] text-zinc-50 shadow-[inset_0_1px_0_#ffffff15,0_1px_3px_#0001] hover:bg-white/[0.14] hover:text-zinc-50 dark:hover:bg-white/[0.14]'
+                      : 'text-zinc-200 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
                   )}
                 >
                   <span dir="auto" className="min-w-0 flex-1 truncate text-copy-14">
@@ -257,7 +257,7 @@ export function AgentSessionList({
       <button
         type="button"
         onClick={() => setIndex({ archived: !index.archived, phase: 'loading', threads: [], nextCursor: null })}
-        className="mx-2.5 my-1.5 flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/[0.12] [@media(pointer:coarse)]:min-h-11"
+        className="mx-2.5 my-1.5 flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-label-12 text-zinc-300 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/[0.12] [@media(pointer:coarse)]:min-h-11"
       >
         {index.archived ? (
           <ArrowLeft className="size-4" aria-hidden="true" />

@@ -23,7 +23,7 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  cursor: pointer;
+  cursor: default;
   border-radius: 7px;
   min-height: 28px;
   min-width: 28px;
