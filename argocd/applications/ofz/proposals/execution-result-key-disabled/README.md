@@ -68,7 +68,7 @@ Only after explicit owner approval:
    (matching `execution-result-key-sealedsecret.template.yaml` and existing `control-plane/*-sealedsecret.yaml`).
 
 2. Add `execution-result-key-sealedsecret.yaml` to `argocd/applications/ofz/control-plane/kustomization.yaml` and apply
-   the env var + read-only volume/volumeMount from `api-result-key-patch.yaml` to
+   the env var + read-only volume/volumeMount from `api-result-key.patch.yaml` to
    `argocd/applications/ofz/control-plane/api.yaml`.
 
 3. Validate rendered manifests locally before opening the enablement PR:
