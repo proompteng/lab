@@ -7,6 +7,7 @@ import {
   RESTATE_SIGNATURE_SCHEME_HEADER,
   type RestateAttemptAuth,
 } from './auth'
+import { createManagedAgentRunExecution, createRemoteManagedExecutionClient } from './managed'
 import {
   agentRunExecutionDecisionSchema,
   createAgentRunExecution,
@@ -71,11 +72,35 @@ export const executionService = (
   ) => Promise<AgentRunExecutionDecision>,
 ) => createAgentRunExecution({ reconcile })
 
+export const createExecutionEndpointServices = ({
+  controllerUrl,
+  managedControllerUrl,
+  fetchImpl = fetch,
+}: {
+  controllerUrl: string
+  managedControllerUrl?: string | null
+  fetchImpl?: typeof fetch
+}) => {
+  const services: Array<ReturnType<typeof executionService> | ReturnType<typeof createManagedAgentRunExecution>> = [
+    executionService(createRemoteExecutionReconciler(controllerUrl, fetchImpl)),
+  ]
+  const trimmedManagedUrl = managedControllerUrl?.trim()
+  if (trimmedManagedUrl) {
+    services.push(
+      createManagedAgentRunExecution({
+        client: createRemoteManagedExecutionClient(trimmedManagedUrl, fetchImpl),
+      }),
+    )
+  }
+  return services
+}
+
 if (import.meta.main) {
   const identityKeys = parseRestateIdentityKeys(process.env.RESTATE_REQUEST_IDENTITY_KEYS)
   const controllerUrl = parseControllerUrl(process.env.AGENTS_EXECUTION_CONTROLLER_URL)
+  const managedControllerUrl = process.env.AGENTS_MANAGED_EXECUTION_CONTROLLER_URL?.trim() || undefined
   const handler = createEndpointHandler({
-    services: [executionService(createRemoteExecutionReconciler(controllerUrl))],
+    services: createExecutionEndpointServices({ controllerUrl, managedControllerUrl }),
     identityKeys,
   })
   const server = Bun.serve({

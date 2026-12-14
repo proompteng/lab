@@ -41,6 +41,9 @@ autoOntologyMcpGateway:
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
+memoryKnowledge:
+  enabled: true
+
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
@@ -85,6 +88,8 @@ memoryMcpGateway:
               app.kubernetes.io/name: saigak
       ports:
         - port: 11434
+          protocol: TCP
+        - port: 11436
           protocol: TCP
     - to:
         - namespaceSelector:
@@ -350,6 +355,7 @@ controllers:
     serviceNamespace: restate
     requestIdentityKeys:
       - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+    managedEnabled: true
   enabled: true
   replicaCount: 2
   image:
@@ -380,6 +386,29 @@ swarm:
       enabled: true
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    # Stage 0: deploy HA agents-provider-admission pods, Service, TLS cert, and SPIRE SVIDs
+    # while gating ValidatingWebhookConfiguration cutover on Stage 1 Platform Admin MFA
+    # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants.
+    registerValidatingWebhook: false
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
 resources:
   requests:
     cpu: 200m
@@ -532,6 +561,9 @@ env:
     AGENTS_ARTIFACTS_ENDPOINT: http://rook-ceph-rgw-objectstore.rook-ceph.svc:80
     AGENTS_ARTIFACTS_BUCKET: agents-artifacts
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+    AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
+    AGENTS_HINDSIGHT_BANK: agents
+    AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS: "4000"
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
@@ -540,6 +572,9 @@ env:
     - name: GITHUB_TOKEN
       secretName: github-token
       key: token
+    - name: AGENTS_HINDSIGHT_API_KEY
+      secretName: agents-hindsight-auth
+      key: api-key
 envFromSecretRefs: []
 
 extraVolumes:

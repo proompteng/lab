@@ -7,6 +7,11 @@ metadata:
     argocd.argoproj.io/sync-wave: "-5"
 spec:
   postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true
     parameters:
       max_connections: "250"
       shared_buffers: 1GB
@@ -17,7 +22,16 @@ spec:
       max_wal_size: 4GB
       checkpoint_timeout: 15min
       checkpoint_completion_target: "0.9"
-  instances: 1
+  instances: 3
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    tolerations:
+      - key: workload.proompteng.ai/compute-local
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
   managed:
     roles:
       - name: agents_audit_ro
@@ -44,6 +58,7 @@ spec:
       memory: "8Gi"
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
   storage:
     storageClass: rook-ceph-block
     size: 50Gi

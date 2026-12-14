@@ -16,7 +16,7 @@ spec:
             matchExpressions:
               - key: agents.proompteng.ai/provider
                 operator: In
-                values: [codex, google]
+                values: [codex, agy-ultra]
               - key: agents.proompteng.ai/agent-run
                 operator: Exists
       ports:

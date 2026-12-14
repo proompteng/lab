@@ -178,17 +178,18 @@ export default function DesktopOnboarding() {
   return (
     <RecoveryOwnerContext value={recoveryOwnerId}>
       <main
+        data-tengri-gate
         className="font-geist relative min-h-[100svh] overflow-hidden bg-[#161827] text-white selection:bg-[#6da8ff]/35"
         style={gate.kind === 'loading' ? { fontFamily: 'system-ui, sans-serif' } : undefined}
       >
-        <div aria-hidden="true" className="absolute inset-0 bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center" />
+        <div aria-hidden="true" className="absolute inset-0 tengri-wallpaper bg-cover bg-center" />
         <div aria-hidden="true" className="absolute inset-0 bg-black/10" />
         <header className="absolute inset-x-0 top-0 z-20 flex h-8 items-center justify-between border-b border-white/10 bg-white/[0.055] px-4 text-[12px] text-white/72 backdrop-blur-2xl">
           <div className="flex items-center gap-2 font-semibold text-white/90">
             <TengriMark />
             Tengri
           </div>
-          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private workspace'}</span>
+          {snapshot?.authenticated ? <span>{snapshot.user?.name || 'GitHub user'}</span> : null}
         </header>
         <div className="relative z-10 grid min-h-[100svh] place-items-center px-5 pt-12 pb-8">
           <AnimatePresence mode="wait">

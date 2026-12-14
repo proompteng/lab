@@ -1372,14 +1372,31 @@ impl MicroVmControlPlane for ControlPlane {
         principal.audit_scope = crate::ofz::AuditScope::Observation;
         let request = request.into_inner();
         let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
-        let prepared = if request.registration_id.is_empty() && request.port == 0 {
-            None
-        } else {
-            let port = validate_preview_port(request.port)?;
-            let guest = self.guest_from_access(&agent, &access).await?;
-            app_publications::prepared(&guest, &request.registration_id, port)
-                .await?
-                .map(|build| build.summary)
+        let (prepared, saved) = match (
+            request.registration_id.is_empty(),
+            request.port,
+            request.saved,
+        ) {
+            (true, 0, None) => (None, None),
+            (true, 0, Some(query)) => {
+                let guest = self.guest_from_access(&agent, &access).await?;
+                (
+                    None,
+                    Some(app_publications::saved::page(&guest, &query.cursor).await?),
+                )
+            }
+            (false, port, None) => {
+                let port = validate_preview_port(port)?;
+                let guest = self.guest_from_access(&agent, &access).await?;
+                let build =
+                    app_publications::prepared(&guest, &request.registration_id, port).await?;
+                (build.map(|b| b.summary), None)
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "Choose a single preview or a saved app page.",
+                ));
+            }
         };
         let published = crate::publications::list(
             self.tickets.database(),
@@ -1391,6 +1408,7 @@ impl MicroVmControlPlane for ControlPlane {
         Ok(Response::new(proto::AppPublications {
             prepared,
             published,
+            saved,
         }))
     }
 

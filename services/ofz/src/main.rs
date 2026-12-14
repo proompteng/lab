@@ -103,8 +103,9 @@ async fn main() -> anyhow::Result<()> {
                 native.clone(),
                 issuer,
                 ofz::platform::providers::Providers::from_environment()?,
+                ofz::platform::result_store::ResultStore::from_environment()?,
             ))
-            .max_decoding_message_size(128 * 1024)
+            .max_decoding_message_size(512 * 1024)
             .max_encoding_message_size(1_048_576),
         )
         .serve_with_incoming_shutdown(transport::incoming(listener, tls), async {

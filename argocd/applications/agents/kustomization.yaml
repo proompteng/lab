@@ -10,6 +10,7 @@ resources:
   - ci-audit-db-access.yaml
   - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
+  - memory-knowledge.yaml
   - atuin-shared-sealedsecret.yaml
   - command-history-relay.yaml
   - codex-auth-master-externalsecret.yaml
@@ -32,6 +33,7 @@ resources:
   - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
   - anypi-agent.yaml
+  - provider-admission-certificate.yaml
   - agy-ultra-admission.yaml
   - agy-ultra-agent.yaml
   - codex-agentprovider.yaml

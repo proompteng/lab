@@ -47,6 +47,7 @@ fn operation() -> relay::registered::Operation {
         },
         read_only: true,
         input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"}},"required":["query"]}),
+        result_recovery: None,
     }
 }
 
@@ -563,7 +564,8 @@ pub(crate) async fn qualify(
         outcome: "started".into(),
         ..Default::default()
     };
-    executions::record(database, RELAY, record.clone())
+    let no_results = crate::platform::result_store::ResultStore::disabled();
+    executions::record(database, &no_results, RELAY, record.clone())
         .await
         .unwrap();
     let mut resolve = proto::ResolveProviderCredentialRequest {
@@ -738,7 +740,7 @@ pub(crate) async fn qualify(
         upstream_status: 401,
         ..record.clone()
     };
-    let rejected_receipt = executions::record(database, RELAY, rejected.clone())
+    let rejected_receipt = executions::record(database, &no_results, RELAY, rejected.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -773,7 +775,9 @@ pub(crate) async fn qualify(
         .await
         .unwrap();
     assert_eq!(
-        executions::record(database, RELAY, rejected).await.unwrap(),
+        executions::record(database, &no_results, RELAY, rejected)
+            .await
+            .unwrap(),
         rejected_receipt
     );
     let directory = providers
@@ -808,7 +812,7 @@ pub(crate) async fn qualify(
         authorization_receipt_id: check.audit_receipt_id.clone(),
         ..record
     };
-    executions::record(database, RELAY, record.clone())
+    executions::record(database, &no_results, RELAY, record.clone())
         .await
         .unwrap();
     resolve.authorization = Some(check.clone());
@@ -875,6 +879,7 @@ pub(crate) async fn qualify(
     );
     executions::record(
         database,
+        &no_results,
         RELAY,
         proto::RecordPlatformExecutionRequest {
             outcome: "failed".into(),
@@ -940,6 +945,7 @@ async fn drivers(
         native.clone(),
         crate::sessions::Issuer::new("https://identity.invalid/realms/tengri".into()).unwrap(),
         providers,
+        crate::platform::result_store::ResultStore::disabled(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -985,6 +991,7 @@ async fn drivers(
             relay_context: false,
             operation: operation(),
             tool: "fixture_read".into(),
+            reconcile: None,
         }],
     )
     .unwrap();
@@ -1008,6 +1015,7 @@ async fn drivers(
                 arguments: serde_json::json!({"query":"verify a real provider read"}),
                 binding: delegated.then(|| runtime.binding.clone()),
                 delegation_id: delegated.then(|| runtime.delegation_id.clone()),
+                result_recovery: None,
             };
             let body = serde_json::to_vec(&payload).unwrap();
             let identity = if delegated {

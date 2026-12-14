@@ -79,6 +79,12 @@ until the final complete-manifest transaction changes the status to `ready`. Tem
 90 seconds and carry the build ID, commit, and persisted progress into the retry. A database build lease fences concurrent
 writers, and pending GitHub events are serialized per repository.
 
+Within a changed file, reconciliation reuses embeddings for identical complete chunk inputs from that repository and
+file when the active indexing configuration, model, and dimension match. Missing, invalid, or oversized cached chunks
+are embedded again. Repeated new inputs are embedded once and mapped back to the original chunk order. Publication
+still requires the full Git manifest and embedding coverage; reuse never publishes a partial corpus. Worker logs report
+`reusedChunks`, `generatedInputs`, and `invalidStored` for each file that reuses or rejects stored vectors.
+
 Both MCP and `GET /api/search` use the same fail-closed code-search implementation. The only agent search tool is
 `atlas_code_search`; direct indexing tools, partial backfill CLIs, and the legacy enrichment-search tool are not production
 entrypoints.

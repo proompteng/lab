@@ -1,8 +1,26 @@
 import type { z } from 'zod'
 
-import type { KubernetesClient } from '../server/kube-types'
+import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
+import type { OpaqueResultReadOutcome } from '../server/agents-controller/workflow-checkpoint'
+import {
+  ProviderAuthorizationError,
+  resolveEffectiveProviderModel,
+  type AgentProviderAuthorizationConfig,
+} from '../server/provider-auth/contract'
+import {
+  AgentProviderStage,
+  getProviderAuthorizer,
+  type AgentProviderAuthorizer,
+} from '../server/provider-auth/ofz-client'
+import {
+  assertSwarmRunnerFence,
+  validateSwarmOpaqueResultRef,
+  verifySwarmResultBody,
+  type SwarmMemberCheckpoint,
+  type SwarmOpaqueResultRef,
+} from './durable'
 import { advanceMember, canReplaceMember, isAssigned, reservation } from './member-machine'
-import { resolveProfile, swarmModels, type Swarm } from './resources'
+import { resolveProfile, resolveSwarmProtectedProviders, swarmModels, type Swarm } from './resources'
 import {
   MAX_MEMBERS,
   MAX_WAIT_SECONDS,
@@ -17,8 +35,11 @@ import {
 } from './schema'
 import type { SwarmSignals } from './signals'
 import {
+  addressedTo,
   after,
+  memberCheckpointSnapshot,
   memberSnapshot,
+  mentionsOf,
   nowIso,
   redactBoardText,
   workspaceClaim,
@@ -134,20 +155,108 @@ export const publish = async (
   return post
 }
 
+const authorizeSwarmProviderAction = async (
+  authorizer: AgentProviderAuthorizer,
+  swarm: Swarm,
+  actor: Actor,
+  auth: AgentProviderAuthorizationConfig,
+  action: 'board' | 'update' | 'add' | 'model' | 'restart' | 'resume' | 'delegate',
+  target: { memberName?: string; agentRef?: string; model?: string } = {},
+) => {
+  const isRunner = 'run' in actor
+  if (!isRunner && !actor.principal) {
+    throw new SwarmError(403, 'Verified operator principal is required for Ofz-protected Swarm providers')
+  }
+  try {
+    const decision = await authorizer.authorize({
+      stage: AgentProviderStage.SWARM_ACTION,
+      action,
+      namespace: swarm.metadata.namespace,
+      swarmName: swarm.metadata.name,
+      swarmUid: swarm.metadata.uid,
+      providerResourceId: auth.resourceId,
+      providerAccount: auth.account,
+      memberName: target.memberName,
+      agentRef: target.agentRef,
+      model: target.model,
+      ...(isRunner
+        ? { actorMemberName: actor.name, actorRunUid: actor.run.uid }
+        : { principal: { issuerNamespace: 'kubernetes', principal: actor.principal! } }),
+    })
+    if (!decision.allowed) {
+      throw new SwarmError(403, decision.reason || `Ofz denied Swarm ${action} on provider ${auth.providerName}`)
+    }
+  } catch (error) {
+    if (error instanceof SwarmError) throw error
+    if (error instanceof ProviderAuthorizationError) {
+      throw new SwarmError(error.status, error.message)
+    }
+    throw new SwarmError(503, 'Provider authorization service is unavailable')
+  }
+}
+
+const authorizeAllSwarmProtectedProviders = async (
+  authorizer: AgentProviderAuthorizer,
+  kube: Pick<KubernetesClient, 'get'>,
+  swarm: Swarm,
+  actor: Actor,
+  action: 'board' | 'update',
+) => {
+  const protectedProviders = await resolveSwarmProtectedProviders(kube, swarm)
+  for (const auth of protectedProviders) {
+    await authorizeSwarmProviderAction(authorizer, swarm, actor, auth, action)
+  }
+  return protectedProviders
+}
+
 export const createSwarmOperations = (
   store: SwarmStore,
   signals: Pick<SwarmSignals, 'subscribe'>,
   kube: Pick<KubernetesClient, 'get' | 'list'>,
+  authorizer: AgentProviderAuthorizer = getProviderAuthorizer(),
 ) => ({
   async read(swarm: Swarm, actor: Actor, input: z.output<typeof boardRead>) {
     const current = await store.snapshot(swarm.metadata)
     requireMember(actor, current.roster)
+    await authorizeAllSwarmProtectedProviders(authorizer, kube, swarm, actor, 'board')
     if (input.status) return snapshot(current)
     return { posts: await store.read(swarm.metadata.uid, input) }
   },
-  post(swarm: Swarm, actor: Actor, input: z.output<typeof postInput>) {
+  async post(swarm: Swarm, actor: Actor, input: z.output<typeof postInput>) {
+    const protectedProviders = await authorizeAllSwarmProtectedProviders(authorizer, kube, swarm, actor, 'board')
+    const protectedByName = new Map(protectedProviders.map((entry) => [entry.providerName, entry]))
     return store.lock(swarm.metadata, async (tx) => {
       requireMember(actor, tx.value.roster)
+      if (protectedByName.size > 0) {
+        const previewPost: BoardPost = {
+          seq: String(BigInt(tx.value.head) + 1n),
+          sender: actor.name,
+          kind: input.kind,
+          text: redactBoardText(input.text),
+          mentions: mentionsOf(redactBoardText(input.text)),
+          createdAt: nowIso(),
+        }
+        for (const member of tx.value.roster.members) {
+          if (member.state === 'killed' || member.run) continue
+          const auth = protectedByName.get(member.provider)
+          if (!auth) continue
+          if (addressedTo(previewPost, member.name)) {
+            const providerResource = await kube.get(
+              RESOURCE_MAP.AgentProvider,
+              member.provider,
+              swarm.metadata.namespace,
+            )
+            const model = providerResource
+              ? resolveEffectiveProviderModel(providerResource, member.model)
+              : (member.model ?? '')
+            await authorizeSwarmProviderAction(authorizer, swarm, actor, auth, 'resume', {
+              memberName: member.name,
+              agentRef: member.agentRef,
+              model,
+            })
+          }
+        }
+      }
       return {
         post: await publish(
           tx,
@@ -165,16 +274,21 @@ export const createSwarmOperations = (
     if (input.action === 'status' || input.action === 'models') {
       const current = await store.snapshot(key)
       requireMember(actor, current.roster)
+      await authorizeAllSwarmProtectedProviders(authorizer, kube, swarm, actor, 'board')
       return input.action === 'status'
         ? snapshot(current)
         : { providers: await swarmModels(kube, swarm, input.all === true) }
     }
+    const protectedProviders = await resolveSwarmProtectedProviders(kube, swarm)
     return store.lock(key, async (tx) => {
       const roster = tx.value.roster
       const caller = requireMember(actor, roster)
       if (input.action === 'title') {
         if (actor.name !== 'coordinator' && actor.name !== 'human')
           throw new SwarmError(403, 'Only the coordinator or an operator can change the title')
+        for (const auth of protectedProviders) {
+          await authorizeSwarmProviderAction(authorizer, swarm, actor, auth, 'update')
+        }
         tx.value.title = redactBoardText(input.title)
         return snapshot(tx.value)
       }
@@ -196,6 +310,20 @@ export const createSwarmOperations = (
           input.provider ?? caller?.provider ?? config.coordinator.provider,
           input.model,
         )
+        if (profile.authorization) {
+          const addAction = 'run' in actor ? 'delegate' : 'add'
+          for (const name of names) {
+            await authorizeSwarmProviderAction(authorizer, swarm, actor, profile.authorization, addAction, {
+              memberName: name,
+              agentRef: profile.agentRef,
+              model: profile.effectiveModel,
+            })
+          }
+        } else if (protectedProviders.length > 0 && actor.name === 'human') {
+          for (const auth of protectedProviders) {
+            await authorizeSwarmProviderAction(authorizer, swarm, actor, auth, 'update')
+          }
+        }
         const members = []
         for (const [i, name] of names.entries()) {
           const slice = input.tasks?.[i]
@@ -206,7 +334,9 @@ export const createSwarmOperations = (
               {
                 name,
                 brief: slice ? `${input.brief}\n\nYour slice: ${slice}` : input.brief,
-                ...profile,
+                provider: profile.provider,
+                agentRef: profile.agentRef,
+                model: profile.model,
                 workspace: input.workspace,
                 fork,
               },
@@ -223,6 +353,9 @@ export const createSwarmOperations = (
       if (input.action === 'kill') {
         if (input.cleanupWorkspace && actor.name !== 'human')
           throw new SwarmError(403, 'Only a Kubernetes operator may delete a retained workspace')
+        for (const auth of protectedProviders) {
+          await authorizeSwarmProviderAction(authorizer, swarm, actor, auth, 'update', { memberName: member.name })
+        }
         advanceMember(member, { type: 'kill', cleanupWorkspace: input.cleanupWorkspace, at: nowIso() })
         tx.notify()
         return { member: memberSnapshot(member) }
@@ -233,6 +366,19 @@ export const createSwarmOperations = (
       const profile = await resolveProfile(kube, key, config, input.provider ?? member.provider, input.model)
       if (profile.provider === member.provider && profile.model === member.model)
         throw new SwarmError(409, 'The requested model and provider are already selected')
+      if (profile.authorization) {
+        await authorizeSwarmProviderAction(authorizer, swarm, actor, profile.authorization, 'model', {
+          memberName: member.name,
+          agentRef: profile.agentRef,
+          model: profile.effectiveModel,
+        })
+      }
+      const previousAuth = protectedProviders.find((entry) => entry.providerName === member.provider)
+      if (previousAuth && previousAuth.providerName !== profile.authorization?.providerName) {
+        await authorizeSwarmProviderAction(authorizer, swarm, actor, previousAuth, 'update', {
+          memberName: member.name,
+        })
+      }
       const notice = await tx.append(
         actor.name,
         'status',
@@ -249,7 +395,7 @@ export const createSwarmOperations = (
         type: 'replace',
         by: actor.name,
         seq: notice.seq,
-        profile,
+        profile: { provider: profile.provider, agentRef: profile.agentRef, model: profile.model },
         ...reservation(notice.createdAt),
       })
       return { member: memberSnapshot(member) }
@@ -257,6 +403,7 @@ export const createSwarmOperations = (
   },
   async wait(swarm: Swarm, actor: Actor, input: z.output<typeof waitInput>, signal: AbortSignal) {
     if (!('run' in actor)) throw new SwarmError(403, 'Only an active runner can wait')
+    await authorizeAllSwarmProtectedProviders(authorizer, kube, swarm, actor, 'board')
     const key = swarm.metadata
     const deadline = AbortSignal.timeout(MAX_WAIT_SECONDS * 1000)
     const combined = AbortSignal.any([signal, deadline])
@@ -298,5 +445,99 @@ export const createSwarmOperations = (
     } finally {
       subscription.close()
     }
+  },
+  /**
+   * Retry a stopped/drained Swarm member assignment while preserving its logical operation ID
+   * and incrementing attempt generation to fence any prior writer.
+   */
+  retry(swarm: Swarm, actor: Actor, input: { name?: string }) {
+    return store.lock(swarm.metadata, async (tx) => {
+      const roster = tx.value.roster
+      requireMember(actor, roster)
+      const targetName = input.name ?? actor.name
+      const member = roster.members.find(({ name }) => name === targetName)
+      if (!member) throw new SwarmError(404, 'Swarm member not found')
+      if (!mayManage(actor, member))
+        throw new SwarmError(403, 'Only the coordinator, the member or its spawner can manage this member')
+      if (member.state !== 'stopped' || member.replace || member.run) {
+        throw new SwarmError(409, 'Retry requires a stopped, fully drained swarm member')
+      }
+      if (!member.lastOperationId) {
+        throw new SwarmError(409, 'Swarm member has no prior logical operation to retry')
+      }
+      advanceMember(member, { type: 'retry', ...reservation() })
+      tx.notify()
+      return { member: memberSnapshot(member), checkpoint: memberCheckpointSnapshot(member) }
+    })
+  },
+  /**
+   * Record a verified checkpoint for the active runner using only opaque, access-controlled
+   * result references and digests (never raw model text or auth material).
+   */
+  recordCheckpoint(
+    swarm: Swarm,
+    actor: Actor,
+    input: {
+      workspaceUid: string
+      attemptGeneration: number
+      logicalOperationId: string
+      boardSeq: string
+      resultRef?: SwarmOpaqueResultRef
+      sessionId?: string
+    },
+    reader?: { readResultBody: (ref: SwarmOpaqueResultRef) => Promise<OpaqueResultReadOutcome> },
+  ) {
+    return store.lock(swarm.metadata, async (tx) => {
+      if (!('run' in actor)) throw new SwarmError(403, 'Only an active runner can record a checkpoint')
+      const member = requireMember(actor, tx.value.roster)!
+      assertSwarmRunnerFence(member, {
+        workspaceUid: input.workspaceUid,
+        attemptGeneration: input.attemptGeneration,
+        logicalOperationId: input.logicalOperationId,
+      })
+      if (!member.run?.inputDigest) {
+        throw new SwarmError(409, 'Active swarm run has no bound canonical input digest')
+      }
+      if (after(input.boardSeq, tx.value.head)) {
+        throw new SwarmError(400, 'Checkpoint board sequence cannot exceed board head')
+      }
+      let verifiedRef: SwarmOpaqueResultRef | undefined
+      if (input.resultRef) {
+        const expectedScope = {
+          namespace: swarm.metadata.namespace,
+          agentRunName: actor.run.name,
+          agentRunUid: actor.run.uid,
+          logicalOperationId: input.logicalOperationId,
+          swarmUid: swarm.metadata.uid,
+          member: member.name,
+        }
+        if (reader) {
+          const verified = await verifySwarmResultBody(input.resultRef, expectedScope, reader)
+          if (!verified.ok) {
+            throw new SwarmError(verified.reason === 'scope_mismatch' ? 403 : 409, verified.message)
+          }
+          verifiedRef = verified.ref
+        } else {
+          verifiedRef = validateSwarmOpaqueResultRef(input.resultRef, expectedScope)
+        }
+      }
+      const checkpoint: SwarmMemberCheckpoint = {
+        operationId: input.logicalOperationId,
+        inputDigest: member.run.inputDigest,
+        workspaceUid: input.workspaceUid,
+        attempt: member.attempt,
+        boardSeq: input.boardSeq,
+        ...(member.branch ? { branch: member.branch } : {}),
+        ...(member.baseBranch ? { baseBranch: member.baseBranch } : {}),
+        ...(input.sessionId ? { session: { provider: member.provider, id: input.sessionId } } : {}),
+        ...(verifiedRef ? { resultRef: verifiedRef } : {}),
+        recordedAt: nowIso(),
+      }
+      member.checkpoint = checkpoint
+      if (input.sessionId) {
+        advanceMember(member, { type: 'savedSession', runNonce: member.run.nonce, session: input.sessionId })
+      }
+      return { checkpoint: memberCheckpointSnapshot(member) }
+    })
   },
 })
