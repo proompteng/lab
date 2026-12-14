@@ -12,6 +12,7 @@ import {
   composeAgyPrompt,
   DEFAULT_AGY_BINARY_PATH,
   DEFAULT_AGY_QUOTA_RESET_BUFFER_MS,
+  formatAgyTurnFailureMessage,
   isAgySubscriptionQuotaError,
   isAgyTransientNotFoundError,
   isValidAgyConversationId,
@@ -2682,6 +2683,459 @@ process.exit(3)`,
         expect(log).toContain('CodexRunnerWorkspaceError')
         expect(log).toContain('HTTP 503')
         expect(log).not.toContain('ghp_secret123')
+      })
+    })
+  })
+
+  describe('Orchestrator Neon settings and exit-2 failure diagnostics', () => {
+    it('omits --effort and passes display-name orchestrator.planner via --settings for Orchestrator Neon XHigh', () => {
+      const args = buildAgyArgs({
+        model: 'gemini-pro-orchestrator-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+      })
+      expect(args).toContain('--model')
+      expect(args[args.indexOf('--model') + 1]).toBe('gemini-pro-orchestrator-neon')
+      expect(args).not.toContain('--effort')
+      const settingsIdx = args.indexOf('--settings')
+      expect(settingsIdx).toBeGreaterThan(-1)
+      expect(JSON.parse(args[settingsIdx + 1]!)).toEqual({
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+        },
+      })
+
+      const withExecutor = buildAgyArgs({
+        model: 'Orchestrator (Neon)',
+        effort: 'xhigh',
+        settings: {
+          theme: 'dark',
+          orchestrator: {
+            planner: 'gemini-4-neon-xhigh',
+            executor: 'gemini-4-hydrogen-medium',
+          },
+        },
+        adcAuth: false,
+      })
+      expect(withExecutor).not.toContain('--effort')
+      expect(JSON.parse(withExecutor[withExecutor.indexOf('--settings') + 1]!)).toEqual({
+        theme: 'dark',
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          executor: 'Gemini 4 Hydrogen (Medium)',
+        },
+      })
+    })
+
+    it('records observed planner, executor, and handoff from transcript.jsonl in runner status', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-orch-status-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const homeDir = join(dir, 'home')
+      const runPath = join(dir, 'run.json')
+      const resultPath = join(dir, 'result.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const argvDumpPath = join(dir, 'argv.json')
+      const fakeAgyPath = join(dir, 'fake-agy-orch')
+
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Implement feature' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+writeFileSync(${JSON.stringify(argvDumpPath)}, JSON.stringify(process.argv.slice(2)))
+const convId = 'conv-orch-neon-1'
+const logsDir = join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
+mkdirSync(logsDir, { recursive: true })
+writeFileSync(
+  join(logsDir, 'transcript.jsonl'),
+  [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Implement feature' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', tool_calls: [{ name: 'exit_plan_mode', args: { plan: '1. Edit' } }] }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Plan mode is off.' }),
+    JSON.stringify({ step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Plan mode is off: this turn runs on the execution model.' }),
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen-high', tool_calls: [{ name: 'write_file', args: {} }] }),
+    JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'Created file.' }),
+    JSON.stringify({ step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen-high', content: 'DONE' }),
+  ].join('\\n') + '\\n',
+)
+console.log(JSON.stringify({ event: 'init', conversation_id: convId, init: { model: 'gemini-pro-orchestrator-neon', cwd: process.cwd() } }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: convId, status: 'SUCCESS', response: 'DONE' } }))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      const exitCode = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { resultPath, statusPath, logPath },
+        },
+        {
+          binaryPath: fakeAgyPath,
+          model: 'gemini-pro-orchestrator-neon',
+          effort: 'xhigh',
+          adcAuth: false,
+        },
+        {
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: homeDir },
+        },
+      )
+
+      expect(exitCode).toBe(0)
+      const argv = JSON.parse(await readFile(argvDumpPath, 'utf8')) as string[]
+      expect(argv).not.toContain('--effort')
+      expect(JSON.parse(argv[argv.indexOf('--settings') + 1]!)).toEqual({
+        orchestrator: { planner: 'Gemini 4 Neon (XHigh)' },
+      })
+
+      const status = JSON.parse(await readFile(statusPath, 'utf8'))
+      expect(status).toMatchObject({
+        status: 'succeeded',
+        exitCode: 0,
+        model: 'gemini-pro-orchestrator-neon',
+        effort: 'xhigh',
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          observedPlanner: 'gemini-4-neon-xhigh',
+          observedExecutor: 'gemini-4-hydrogen-high',
+          handoffObserved: true,
+        },
+      })
+    })
+
+    it('reports non-zero exit code after SUCCESS without misleading "agy-cli finished with status SUCCESS"', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-exit2-success-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const fakeAgyPath = join(dir, 'fake-agy-exit2')
+
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Exit 2 after SUCCESS' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-exit2' }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-exit2', status: 'SUCCESS', response: 'partial work' } }))
+console.error('fatal: write /root/.gemini/state: no space left on device (token=ghp_123456789012345678901234567890123456)')
+process.exit(2)
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      await expect(
+        runAgyCliAdapter(
+          {
+            provider: 'agy-ultra',
+            payloads: { eventFilePath: runPath },
+            artifacts: { statusPath, logPath },
+          },
+          { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false },
+          {
+            uploadArtifacts: async (artifacts) => artifacts,
+            env: { PATH: process.env.PATH, HOME: join(dir, 'home'), AGENT_RUN_NAME: 'agy-ultra-test-exit2' },
+          },
+        ),
+      ).rejects.toThrow(
+        /agy-cli exited with code 2 after reporting status SUCCESS: fatal: write .* no space left on device/,
+      )
+
+      const status = JSON.parse(await readFile(statusPath, 'utf8'))
+      expect(status).toMatchObject({
+        status: 'failed',
+        exitCode: 2,
+      })
+      expect(status.error).toContain('agy-cli exited with code 2 after reporting status SUCCESS')
+      expect(status.error).not.toBe('agy-cli finished with status SUCCESS')
+      expect(status.error).not.toContain('ghp_123456789012345678901234567890123456')
+
+      const logContent = await readFile(logPath, 'utf8')
+      const stderrLine = logContent
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => (entry.event as Record<string, unknown> | undefined)?.type === 'stderr')
+      expect(stderrLine).toMatchObject({
+        agent_run: 'agy-ultra-test-exit2',
+        provider: 'agy-ultra',
+        component: 'agy-cli',
+      })
+
+      expect(
+        formatAgyTurnFailureMessage({
+          exitCode: 2,
+          exitSignal: null,
+          terminalResult: { status: 'SUCCESS', finishedReason: 'completed' },
+          stderrTail: '',
+          geminiHomeTmpfs: {
+            usedBytes: 4096 * 1024 * 1024,
+            limitBytes: 4096 * 1024 * 1024,
+            availableBytes: 0,
+          },
+        }),
+      ).toBe(
+        'agy-cli exited with code 2 after reporting status SUCCESS (finished_reason: completed) (gemini-home tmpfs 4096MiB/4096MiB)',
+      )
+
+      expect(
+        formatAgyTurnFailureMessage({
+          exitCode: 2,
+          exitSignal: null,
+          terminalResult: { status: 'SUCCESS' },
+          stderrTail: '',
+          geminiHomeTmpfs: {
+            usedBytes: 64 * 1024 * 1024,
+            limitBytes: 4096 * 1024 * 1024,
+            availableBytes: 4032 * 1024 * 1024,
+          },
+        }),
+      ).toBe('agy-cli exited with code 2 after reporting status SUCCESS')
+    })
+
+    it('recovers mid-session NOT_FOUND 404 right after Orchestrator Neon exit_plan_mode handoff via --resume', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-orch-404-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const homeDir = join(dir, 'home')
+      const workspaceDir = join(dir, 'workspace')
+      await mkdir(workspaceDir, { recursive: true })
+      const runPath = join(dir, 'run.json')
+      const resultPath = join(dir, 'result.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const invocationsPath = join(dir, 'invocations.jsonl')
+      const fakeAgyPath = join(dir, 'fake-agy-orch-404')
+      const convId = 'conv-orch-handoff-404'
+
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Plan and edit workspace' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const args = process.argv.slice(2)
+const isResume = args.includes('--resume')
+const input = JSON.parse(readFileSync(0, 'utf8').trim()).message.content
+appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify({
+  args,
+  input,
+  preservedEdit: existsSync(join(process.cwd(), 'handoff-wip.txt'))
+    ? readFileSync(join(process.cwd(), 'handoff-wip.txt'), 'utf8')
+    : null,
+}) + '\\n')
+const cliHome = join(process.env.HOME ?? '', '.gemini', 'antigravity-cli')
+const logsDir = join(cliHome, 'brain', ${JSON.stringify(convId)}, '.system_generated', 'logs')
+mkdirSync(join(cliHome, 'conversations'), { recursive: true })
+mkdirSync(logsDir, { recursive: true })
+writeFileSync(join(cliHome, 'conversations', ${JSON.stringify(`${convId}.db`)}), 'SQLite format 3\\0ok')
+console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)} }))
+if (!isResume) {
+  writeFileSync(join(process.cwd(), 'handoff-wip.txt'), 'kept-across-404')
+  writeFileSync(
+    join(logsDir, 'transcript.jsonl'),
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', tool_calls: [{ name: 'exit_plan_mode' }] },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', tool_name: 'exit_plan_mode', content: 'Plan mode is off.' },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Plan mode is off: this turn runs on the execution model.' },
+    ].map((e) => JSON.stringify(e)).join('\\n') + '\\n',
+  )
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: ${JSON.stringify(convId)},
+      step_index: 2,
+      step_type: 'tool',
+      state: 'DONE',
+      tool_name: 'exit_plan_mode',
+      tool_info: { name: 'exit_plan_mode', output: 'Plan mode is off.' },
+    },
+  }))
+  console.error('AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false,"error_id":"err-handoff-404"}')
+  console.log(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: ${JSON.stringify(convId)},
+      status: 'ERROR',
+      error: 'NOT_FOUND (code 404): Requested entity was not found.',
+      usage: { input_tokens: 1200, output_tokens: 250, total_tokens: 1450 },
+    },
+  }))
+  process.exit(3)
+}
+appendFileSync(
+  join(logsDir, 'transcript.jsonl'),
+  [
+    { step_index: 4, type: 'USER_INPUT', status: 'DONE' },
+    { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen-high', content: 'Executor finished cleanly' },
+  ].map((e) => JSON.stringify(e)).join('\\n') + '\\n',
+)
+console.log(JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: ${JSON.stringify(convId)},
+    status: 'SUCCESS',
+    response: 'Executor finished cleanly',
+  },
+}))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      const checkpointStore = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-orch-404', workspaceUid: 'ws-orch-404', attemptGeneration: 1 }
+      const waitSpy = vi.fn(async () => {})
+      const exitCode = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath, resultPath },
+        },
+        {
+          binaryPath: fakeAgyPath,
+          cwd: workspaceDir,
+          model: 'gemini-pro-orchestrator-neon',
+          effort: 'xhigh',
+          adcAuth: false,
+        },
+        {
+          waitForTransientRetry: waitSpy,
+          transientRetryBackoffMs: 10,
+          recovery: { checkpointStore, fence },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: homeDir },
+        },
+      )
+
+      expect(exitCode).toBe(0)
+      expect(waitSpy).toHaveBeenCalledWith(10, undefined)
+      const invocations = (await readFile(invocationsPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { args: string[]; input: string; preservedEdit: string | null })
+      expect(invocations).toHaveLength(2)
+      expect(invocations[1]!.args).not.toContain('--effort')
+      expect(invocations[1]!.args[invocations[1]!.args.indexOf('--model') + 1]).toBe('gemini-pro-orchestrator-neon')
+      expect(JSON.parse(invocations[1]!.args[invocations[1]!.args.indexOf('--settings') + 1]!)).toEqual({
+        orchestrator: { planner: 'Gemini 4 Neon (XHigh)' },
+      })
+      expect(invocations[1]!.args.slice(-2)).toEqual(['--resume', convId])
+      expect(invocations[1]!.preservedEdit).toBe('kept-across-404')
+      expect(invocations[1]!.input).toContain('transient upstream NOT_FOUND (HTTP 404)')
+
+      const status = JSON.parse(await readFile(statusPath, 'utf8'))
+      expect(status).toMatchObject({
+        status: 'succeeded',
+        exitCode: 0,
+        threadId: convId,
+        model: 'gemini-pro-orchestrator-neon',
+        effort: 'xhigh',
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          observedPlanner: 'gemini-4-neon-xhigh',
+          observedExecutor: 'gemini-4-hydrogen-high',
+          handoffObserved: true,
+        },
+      })
+      const loaded = await checkpointStore.load(fence)
+      expect(loaded?.checkpoint.status).toBe('completed')
+      expect(loaded?.checkpoint.conversationId).toBe(convId)
+    })
+
+    it('refuses NOT_FOUND 404 retry when an Orchestrator executor tool step is still RUNNING', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-orch-404-running-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const homeDir = join(dir, 'home')
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const invocationsPath = join(dir, 'invocations.jsonl')
+      const fakeAgyPath = join(dir, 'fake-agy-orch-404-running')
+      const convId = 'conv-orch-running-404'
+
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Edit file after handoff' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+appendFileSync(${JSON.stringify(invocationsPath)}, '1\\n')
+const cliHome = join(process.env.HOME ?? '', '.gemini', 'antigravity-cli')
+const logsDir = join(cliHome, 'brain', ${JSON.stringify(convId)}, '.system_generated', 'logs')
+mkdirSync(join(cliHome, 'conversations'), { recursive: true })
+mkdirSync(logsDir, { recursive: true })
+writeFileSync(join(cliHome, 'conversations', ${JSON.stringify(`${convId}.db`)}), 'SQLite format 3\\0ok')
+writeFileSync(
+  join(logsDir, 'transcript.jsonl'),
+  [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-xhigh', tool_calls: [{ name: 'exit_plan_mode' }] },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', tool_name: 'exit_plan_mode', content: 'Plan mode is off.' },
+    { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Plan mode is off: this turn runs on the execution model.' },
+    { step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen-high', tool_calls: [{ name: 'write_file' }] },
+    { step_index: 5, type: 'GENERIC', status: 'RUNNING', tool_name: 'write_file' },
+  ].map((e) => JSON.stringify(e)).join('\\n') + '\\n',
+)
+console.log(JSON.stringify({ event: 'init', conversation_id: ${JSON.stringify(convId)} }))
+console.log(JSON.stringify({
+  event: 'step_update',
+  step_update: {
+    conversation_id: ${JSON.stringify(convId)},
+    step_index: 2,
+    step_type: 'tool',
+    state: 'DONE',
+    tool_name: 'exit_plan_mode',
+    tool_info: { name: 'exit_plan_mode', output: 'Plan mode is off.' },
+  },
+}))
+console.error('AGY_ERROR: {"short_error":"NOT_FOUND (code 404): Requested entity was not found.","status":"NOT_FOUND","error_code":404,"code_kind":"http","retryable":false,"error_id":"err-running-404"}')
+console.log(JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: ${JSON.stringify(convId)},
+    status: 'ERROR',
+    error: 'NOT_FOUND (code 404): Requested entity was not found.',
+  },
+}))
+process.exit(3)
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      const checkpointStore = createInMemorySessionCheckpointStore()
+      const fence = { agentRunUid: 'uid-orch-running', workspaceUid: 'ws-orch-running', attemptGeneration: 1 }
+      const err = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        },
+        {
+          binaryPath: fakeAgyPath,
+          model: 'gemini-pro-orchestrator-neon',
+          effort: 'xhigh',
+          adcAuth: false,
+        },
+        {
+          transientRetryBackoffMs: 0,
+          recovery: { checkpointStore, fence },
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: homeDir },
+        },
+      ).catch((error: unknown) => error)
+
+      expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+      expect((err as DurableSessionRecoveryError).code).toBe('unresolved_tool_calls')
+      expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+      expect((await checkpointStore.load(fence))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
       })
     })
   })
