@@ -78,7 +78,8 @@ Queued main pushes already covered by a published snapshot do not rebuild that c
 current publication contract and Git ancestry proof, then rechecks and locks the exact repository and event rows before
 recording a skipped ingestion with its covering commit. Existing ingestion work and failures remain unchanged, and each
 event still schedules its durable merge-note workflow before it is marked processed. Missing ancestry or a changing
-snapshot follows the normal reconciliation path. The publication version is written only after full corpus validation.
+snapshot follows the normal reconciliation path. A shallow checkout gets one bounded history fetch before the ancestry
+check is retried. The publication version is written only after full corpus validation.
 
 The rebuild writes bounded file batches while repository status is `building`, so all search surfaces return unavailable
 until the final complete-manifest transaction changes the status to `ready`. Temporal heartbeats detect a dead worker in

@@ -30,15 +30,43 @@ export const coverGithubEventFromPublishedSnapshot = async (db: SQL, input: Cove
     return null
   }
 
-  const ancestry = await runCommandIsolated(
-    ['git', 'merge-base', '--is-ancestor', input.commit, indexedCommit],
-    input.repoRoot,
-    30_000,
-    { GIT_TERMINAL_PROMPT: '0' },
-  )
+  const git = (args: string[]) =>
+    runCommandIsolated(['git', '-C', input.repoRoot, ...args], input.repoRoot, 30_000, { GIT_TERMINAL_PROMPT: '0' })
+  const ancestryArgs = ['merge-base', '--is-ancestor', input.commit, indexedCommit]
+  let ancestry = await git(ancestryArgs)
+  if (ancestry.exitCode !== 0) {
+    const shallow = await git(['rev-parse', '--is-shallow-repository'])
+    if (shallow.exitCode === 0 && shallow.stdout.trim() === 'true') {
+      // Reconciliation fetches a shallow current tree. Extend its commit graph
+      // once, within a bounded fetch, before deciding whether an older event is
+      // covered. Failure to prove ancestry still requires normal reconciliation.
+      const fetched = await git([
+        'fetch',
+        '--no-auto-maintenance',
+        '--no-tags',
+        '--quiet',
+        '--filter=blob:none',
+        '--deepen=1024',
+        'origin',
+        indexedCommit,
+      ])
+      if (fetched.exitCode === 0) ancestry = await git(ancestryArgs)
+    }
+  }
   // Unknown objects, unrelated history, and command failures require the normal
   // reconciliation path; none of them establishes coverage.
-  if (ancestry.exitCode !== 0) return null
+  if (ancestry.exitCode !== 0) {
+    if (ancestry.exitCode !== 1) {
+      console.warn('[bumba][event-consumer] could not verify published Git ancestry', {
+        repository: input.repository,
+        commit: input.commit,
+        indexedCommit,
+        exitCode: ancestry.exitCode,
+        error: ancestry.stderr.trim(),
+      })
+    }
+    return null
+  }
 
   const workflowId = buildAtlasReconciliationWorkflowId(input.repository)
   return db.begin(async (tx) => {

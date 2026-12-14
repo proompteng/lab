@@ -1033,6 +1033,8 @@ integrationTest(
   async () => {
     if (!db) throw new Error('integration database was not initialized')
     const fixture = await createCoverageFixture('accepted')
+    await git(checkout, ['fetch', '--quiet', '--depth=1', 'origin', fixture.indexed])
+    expect(await git(checkout, ['rev-parse', '--is-shallow-repository'])).toBe('true')
     const notes: string[] = []
     for (const commit of [fixture.older, fixture.indexed]) {
       const event = await createCoverageEvent(fixture.repository, commit)
