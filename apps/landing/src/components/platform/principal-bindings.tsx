@@ -29,6 +29,7 @@ import { z } from 'zod'
 import { startSignIn } from '@/lib/platform/auth-client'
 import { PlatformClientError, readPlatformResponse } from '@/lib/platform/client'
 import {
+  isForbiddenHumanPrincipal,
   principalBindingReasonSchema,
   principalBindingWriteSchema,
   RESERVED_CONTROL_PLANE_PRINCIPALS,
@@ -42,22 +43,32 @@ import {
 } from '@/lib/tengri/generated/proompteng/authz/v1/platform_pb'
 import { SettingsSelect } from './settings-select'
 
-const formSchema = z.object({
-  issuerNamespace: z.enum(['kubernetes', 'oidc']),
-  principal: z
-    .string()
-    .trim()
-    .min(1, 'Enter an external principal')
-    .max(256)
-    .regex(/^[\x21-\x7e]+$/, 'Use printable ASCII characters without spaces')
-    .refine(
-      (value) => !RESERVED_CONTROL_PLANE_PRINCIPALS.has(value),
-      'Reserved control-plane service accounts cannot be bound',
-    ),
-  humanId: z.string().regex(/^[0-9a-f]{64}$/, 'Choose a workspace person'),
-  enabled: z.boolean(),
-  reason: principalBindingReasonSchema,
-})
+const formSchema = z
+  .object({
+    issuerNamespace: z.enum(['kubernetes', 'oidc']),
+    principal: z
+      .string()
+      .trim()
+      .min(1, 'Enter an external principal')
+      .max(256)
+      .regex(/^[\x21-\x7e]+$/, 'Use printable ASCII characters without spaces')
+      .refine(
+        (value) => !RESERVED_CONTROL_PLANE_PRINCIPALS.has(value),
+        'Reserved control-plane service accounts cannot be bound',
+      ),
+    humanId: z.string().regex(/^[0-9a-f]{64}$/, 'Choose a workspace person'),
+    enabled: z.boolean(),
+    reason: principalBindingReasonSchema,
+  })
+  .superRefine((data, ctx) => {
+    if (data.enabled && isForbiddenHumanPrincipal(data.principal)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['principal'],
+        message: 'Shared service accounts and generic admin principals cannot be bound to a personal human identity',
+      })
+    }
+  })
 
 type Form = z.infer<typeof formSchema>
 
