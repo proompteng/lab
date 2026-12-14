@@ -421,7 +421,7 @@ describe('provider-auth contract and bundled proto parity', () => {
       protectedVolumes: ['agy-ultra-shared-session'],
       protectedServiceAccount: 'agy-ultra',
     })
-    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-4-neon')
+    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-pro-orchestrator-neon')
     expect(resolveEffectiveProviderModel(agyUltraProvider, 'gemini-4-pro')).toBe('gemini-4-pro')
     expect(resolveEffectiveProviderModel(agyUltraProvider, 'Orchestrator (Neon)')).toBe('gemini-pro-orchestrator-neon')
     expect(
@@ -485,7 +485,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       resourceUid: 'run-uid-42',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
       principal: { issuerNamespace: 'kubernetes', principal: 'oidc:greg' },
     })
 
@@ -557,7 +557,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       agentRef: 'agy-ultra',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
     })
     const jobObj = {
       apiVersion: 'batch/v1',
