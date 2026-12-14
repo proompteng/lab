@@ -818,7 +818,7 @@ describe('enabled app inventory', () => {
         class: 'vendor-manifest',
         hasHelmChart: false,
         repoImages: [],
-        workflowPaths: [],
+        workflowPaths: ['argocd/applications/kargo'],
       })
       expect(entry(name).nixImageAttr).toBeUndefined()
       expect(entry(name).buildScriptPath).toBeUndefined()

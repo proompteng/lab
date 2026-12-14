@@ -281,6 +281,19 @@ spec:
 apiVersion: kargo.akuity.io/v1alpha1
 kind: ProjectConfig
 metadata:
+  name: symphony-release
+  namespace: symphony-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  promotionPolicies:
+  - stageSelector:
+      name: symphony
+    autoPromotionEnabled: true
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: ProjectConfig
+metadata:
   name: synthesis-release
   namespace: synthesis-release
   labels:
