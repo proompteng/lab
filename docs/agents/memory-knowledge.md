@@ -56,8 +56,15 @@ official multiarch `ghcr.io/vectorize-io/hindsight-api:1.3.2-slim` image is pinn
 reranker downloads. A generated, retained ExternalSecret supplies private API authentication. Network policies
 limit Hindsight clients and restrict provider/database egress; there is no public Hindsight ingress.
 
+Saigak uses FP32 GPU BLAS intermediates for Qwen3-Embedding and validates the `import` precision canary.
+Atlas submits one input per embedding request. Each Hindsight process also submits one input per request
+and shares a one-request semaphore across its embedding callers, allowing interactive work between bulk
+inputs without changing source chunks, model weights, or dimensions. Check live query latency during a
+backfill; these concurrency bounds do not provide priority scheduling or a latency guarantee.
+
 Canonical `agents-db-next` and derived `agents-hindsight-db` each run three CNPG instances on distinct hosts.
-Quorum synchronous replication requires one standby acknowledgement, with failover quorum enabled. Daily
+Quorum synchronous replication requires one standby acknowledgement, with failover quorum enabled.
+Planned primary updates use a standby switchover. Daily
 cold Ceph volume snapshots prefer a standby, temporarily fencing that instance while the other two serve.
 WAL is colocated with PGDATA, making each cold snapshot independently restorable without a WAL archive.
 If no suitable standby exists, CNPG's prefer-standby policy falls back to the primary. Snapshots share the storage failure domain and are retained by
@@ -73,7 +80,8 @@ Do not manually bump release digests or apply production workload manifests from
 `agents-memory-projector:9098/status` exposes canonical total, active total, current projected revisions,
 pending events, failed events and oldest pending age. `/metrics` exposes the same gauges with the
 `agents_memory_knowledge_` prefix. `/health/live` is process liveness; `/health/ready` checks recent DB work.
-The memory gateway `/readyz` checks both the canonical database and authenticated Hindsight bank.
+The memory gateway `/readyz` checks both the canonical database and the authenticated Hindsight bank
+configuration endpoint (`GET /v1/default/banks/agents/config`). The bank root supports writes, not GET.
 Cluster Alloy scrapes both projectors into Mimir. Alerts cover loss of every projector and pending revisions
 without progress; the availability alert activates after the deployment exists.
 
