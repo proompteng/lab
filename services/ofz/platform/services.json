@@ -70,6 +70,26 @@
       "display_name": "Agents swarm coordination"
     }
   ],
+  "initial_principal_bindings": [
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "oidc:greg",
+      "github_id": "12027037",
+      "reason": "Seed existing cluster owner Kubernetes OIDC principal from platform administrator"
+    },
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "admin",
+      "github_id": "12027037",
+      "reason": "Seed existing cluster owner Kubernetes admin principal from platform administrator"
+    },
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "system:serviceaccount:argocd:argocd-application-controller",
+      "github_id": "12027037",
+      "reason": "Seed reviewed GitOps controller principal from platform administrator"
+    }
+  ],
   "workspaces": [
     {
       "id": "e984074d-8b6d-5244-9fdb-59ff5d4a5836",
@@ -78,7 +98,13 @@
         {
           "kind": "agents.provider",
           "id": "agents/agy-ultra",
-          "name": "AGY Ultra personal provider"
+          "name": "AGY Ultra personal provider",
+          "initial_owner_grants": [
+            {
+              "github_id": "12027037",
+              "relations": ["user", "delegator", "interactive_user", "administrator"]
+            }
+          ]
         },
         {
           "kind": "agents.target",
