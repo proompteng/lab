@@ -1201,6 +1201,10 @@ export const controlPlanePrimitiveRegistry = [
             artifacts: {
               items: {
                 properties: {
+                  bytes: {
+                    minimum: 0,
+                    type: 'integer',
+                  },
                   key: {
                     type: 'string',
                   },
@@ -1210,9 +1214,16 @@ export const controlPlanePrimitiveRegistry = [
                   path: {
                     type: 'string',
                   },
+                  sha256: {
+                    pattern: '^[a-f0-9]{64}$',
+                    type: 'string',
+                  },
                   url: {
                     maxLength: 2048,
                     type: 'string',
+                  },
+                  verifiedReadback: {
+                    type: 'boolean',
                   },
                 },
                 required: ['name'],
