@@ -185,16 +185,17 @@ export const score = (journal: Journal) =>
       closed = 0
     for (const { entry, exit } of orders) {
       if (entry === null) continue
-      if (exit === null) {
-        open++
-        continue
-      }
-      closed++
-      for (const leg of [...entry, ...exit]) {
+      if (exit === null) open++
+      else closed++
+      // Entry marks already incur turnover and modeled fees, even when the exit is unpriced.
+      // Keep realized P&L and spread restricted to completed tickets.
+      for (const leg of [...entry, ...(exit ?? [])]) {
         const amount = leg.price * leg.shares
-        cash -= amount
-        mid -= (leg.shares * (leg.quote.ask + leg.quote.bid)) / 2
         turnover += Math.abs(amount)
+        if (exit !== null) {
+          cash -= amount
+          mid -= (leg.shares * (leg.quote.ask + leg.quote.bid)) / 2
+        }
       }
     }
     const grossBps = cash * 10000

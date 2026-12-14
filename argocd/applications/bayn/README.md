@@ -74,6 +74,8 @@ Use the two read-only handlers on Restate ingress.
   A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
   input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
   check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
+  Turnover and modeled fees include every priced entry and exit leg, including open tickets; realized P&L
+  includes completed tickets only, and net and stress P&L remain unavailable while any ticket is open.
 
 The first check runs five seconds after the first regular minute closes. The worker records each opening minute
 through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
