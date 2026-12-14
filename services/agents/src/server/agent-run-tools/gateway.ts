@@ -53,7 +53,7 @@ export type AgentRunOperationGatewayDependencies = {
   identity: AgentRunOperationIdentityVerifier
   receipts: OperationReceiptStore
   results: OperationResultStore
-  workspace: WorkspaceExecutor
+  workspace?: WorkspaceExecutor
   steering?: SteeringRunnerBoundary
   relay?: RelayBoundary
 }
@@ -238,36 +238,54 @@ export const createAgentRunOperationGateway = (
     const operation = parsedName.data
     switch (operation) {
       case 'workspace.read_file':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceReadFileInputSchema, rawInput),
           effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[operation],
         }
       case 'workspace.search':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceSearchInputSchema, rawInput),
           effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[operation],
         }
       case 'workspace.git_read':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceGitArgsInputSchema, rawInput),
           effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[operation],
         }
       case 'workspace.apply_patch':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceApplyPatchInputSchema, rawInput),
           effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[operation],
         }
       case 'workspace.git_write':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceGitArgsInputSchema, rawInput),
           effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[operation],
         }
       case 'workspace.exec':
+        if (!deps.workspace) {
+          throw new AgentRunOperationError(403, 'operation_not_registered', 'Workspace boundary is not configured')
+        }
         return {
           operation,
           input: parseSchemaOrThrow(workspaceExecInputSchema, rawInput),
@@ -454,30 +472,23 @@ export const createAgentRunOperationGateway = (
   return {
     listOperations: async (token, options) => {
       const verified = await deps.identity.verify(token, options)
-      const list: OperationDescriptor[] = [
-        {
-          operation: 'workspace.read_file',
-          description: OPERATION_DESCRIPTIONS['workspace.read_file'],
-          effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES['workspace.read_file'],
-        },
-        {
-          operation: 'workspace.search',
-          description: OPERATION_DESCRIPTIONS['workspace.search'],
-          effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES['workspace.search'],
-        },
-        {
-          operation: 'workspace.git_read',
-          description: OPERATION_DESCRIPTIONS['workspace.git_read'],
-          effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES['workspace.git_read'],
-        },
-      ]
-      if (verified.authority.workspaceMode === 'read-write') {
-        for (const op of ['workspace.apply_patch', 'workspace.git_write', 'workspace.exec'] as const) {
+      const list: OperationDescriptor[] = []
+      if (deps.workspace) {
+        for (const op of ['workspace.read_file', 'workspace.search', 'workspace.git_read'] as const) {
           list.push({
             operation: op,
             description: OPERATION_DESCRIPTIONS[op],
             effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[op],
           })
+        }
+        if (verified.authority.workspaceMode === 'read-write') {
+          for (const op of ['workspace.apply_patch', 'workspace.git_write', 'workspace.exec'] as const) {
+            list.push({
+              operation: op,
+              description: OPERATION_DESCRIPTIONS[op],
+              effectPolicy: BUILTIN_OPERATION_EFFECT_POLICIES[op],
+            })
+          }
         }
       }
       if (deps.steering) {
@@ -775,7 +786,7 @@ export const createAgentRunOperationGateway = (
       try {
         switch (parsed.operation) {
           case 'workspace.read_file': {
-            const result = await deps.workspace.readFile(verified.fence, parsed.input)
+            const result = await deps.workspace!.readFile(verified.fence, parsed.input)
             return await persistAndCompleteSuccess({
               verified,
               receiptFence,
@@ -788,7 +799,7 @@ export const createAgentRunOperationGateway = (
             })
           }
           case 'workspace.search': {
-            const result = await deps.workspace.search(verified.fence, parsed.input, combinedSignal)
+            const result = await deps.workspace!.search(verified.fence, parsed.input, combinedSignal)
             return await persistAndCompleteSuccess({
               verified,
               receiptFence,
@@ -801,7 +812,7 @@ export const createAgentRunOperationGateway = (
             })
           }
           case 'workspace.git_read': {
-            const result = await deps.workspace.gitRead(verified.fence, parsed.input, combinedSignal)
+            const result = await deps.workspace!.gitRead(verified.fence, parsed.input, combinedSignal)
             return await persistAndCompleteSuccess({
               verified,
               receiptFence,
@@ -814,7 +825,7 @@ export const createAgentRunOperationGateway = (
             })
           }
           case 'workspace.apply_patch': {
-            const execOutcome = await deps.workspace.applyPatch(verified.fence, parsed.input, combinedSignal)
+            const execOutcome = await deps.workspace!.applyPatch(verified.fence, parsed.input, combinedSignal)
             return await handleWorkspaceExecOutcome({
               verified,
               receiptFence,
@@ -826,7 +837,7 @@ export const createAgentRunOperationGateway = (
             })
           }
           case 'workspace.git_write': {
-            const execOutcome = await deps.workspace.gitWrite(verified.fence, parsed.input, combinedSignal)
+            const execOutcome = await deps.workspace!.gitWrite(verified.fence, parsed.input, combinedSignal)
             return await handleWorkspaceExecOutcome({
               verified,
               receiptFence,
@@ -838,7 +849,7 @@ export const createAgentRunOperationGateway = (
             })
           }
           case 'workspace.exec': {
-            const execOutcome = await deps.workspace.exec(verified.fence, parsed.input, combinedSignal)
+            const execOutcome = await deps.workspace!.exec(verified.fence, parsed.input, combinedSignal)
             return await handleWorkspaceExecOutcome({
               verified,
               receiptFence,

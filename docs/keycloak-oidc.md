@@ -90,6 +90,9 @@ endpoints and control-plane traffic use HTTPS.
 - The `kubernetes` OIDC client used by Headlamp and the kube-apiserver is GitOps-managed by:
   - `argocd/applications/keycloak/headlamp-client-sealedsecret.yaml`
   - `argocd/applications/keycloak/headlamp-client-bootstrap-job.yaml`
+- The owner-only `kubernetes-cli` public PKCE OIDC client used by `kubectl oidc-login` on `galactic` is GitOps-managed by:
+  - `argocd/applications/keycloak/kubernetes-cli/bootstrap-job.yaml`
+  - `argocd/applications/keycloak/kubernetes-cli/bootstrap.py`
 - The ChatGPT agents-shell OIDC client is GitOps-managed by:
   - `argocd/applications/keycloak/agents-shell-client-sealedsecret.yaml`
   - `argocd/applications/keycloak/agents-shell-user-sealedsecret.yaml`
@@ -164,6 +167,26 @@ Optional (recommended) group mapper:
 - Token claim name: `groups`
 - Add to ID token: On
 - Add to access token: On
+
+## OIDC client for Galactic Kubernetes CLI (`kubernetes-cli`)
+
+`argocd/applications/keycloak/kubernetes-cli/` reconciles a dedicated public PKCE OIDC client
+`kubernetes-cli` in the `master` realm for owner-only `kubectl oidc-login` access to `galactic`.
+
+Capabilities and server-side controls:
+
+- Client ID: `kubernetes-cli` (public client, no client secret)
+- Issuer: `https://auth.proompteng.ai/realms/master`
+- Standard flow: **On** (Direct access grants, implicit flow, device code, and service accounts are all **Off**)
+- PKCE: **Required (`S256`)**
+- Valid redirect URI: `http://localhost` (RFC 8252 loopback callback matching `kubectl oidc-login`'s default `127.0.0.1:8000` and fallback `127.0.0.1:18000` listeners; exact empty path, no wildcards)
+- Web origins: none (`[]`)
+- Audience mapper: `kubernetes-audience` (`oidc-audience-mapper`, `included.client.audience=kubernetes`, enabled on both ID and access tokens) so `kube-apiserver` (`--oidc-client-id=kubernetes`) accepts tokens and authorizes the existing `oidc:greg` subject in `headlamp-oidc-admin`.
+- Server-side owner restriction:
+  - Client browser flow override `kubernetes-cli-browser` enforces exact `username == greg` (`conditional-user-attribute` with `not=true` + `deny-access-authenticator`) after authentication (covering direct login and existing SSO cookies) without changing the realm default `browser` flow or creating new roles.
+  - Federated login via the `proompteng` IdP is also guarded by `proompteng-post-broker-login`, scoped solely to `kubernetes-cli` via the internal non-token client scope `kubernetes-cli-owner-only`, leaving Headlamp and other clients unaffected.
+
+See `docs/runbooks/galactic-kubernetes-access.md` for the non-secret `kubectl oidc-login` separate-context setup.
 
 ## Proxy (Nginx Proxy Manager)
 
