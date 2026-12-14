@@ -48,6 +48,8 @@ describe('complete production retirement of Symphony and Symphony-Jangar', () =>
 
     expect(existsSync(resolve(root, '.github/workflows/symphony-build-push.yaml'))).toBe(false)
     expect(existsSync(resolve(root, '.github/workflows/symphony-ci.yml'))).toBe(false)
+    expect(existsSync(resolve(root, '.github/workflows/symphony-post-deploy-verify.yml'))).toBe(false)
+    expect(existsSync(resolve(root, 'packages/scripts/src/symphony'))).toBe(false)
     expect(existsSync(resolve(root, 'nix/images/symphony.nix'))).toBe(false)
 
     // Preserve the service source code and tests in-repo.

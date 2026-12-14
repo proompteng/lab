@@ -286,22 +286,62 @@ pub async fn authorize(
             "agent provider authorization stage required",
         )),
         proto::AgentProviderStage::RunAdmission => {
-            authorize_run_admission(database, native, peer, operation_uuid, &state, request).await
+            Box::pin(authorize_run_admission(
+                database,
+                native,
+                peer,
+                operation_uuid,
+                &state,
+                request,
+            ))
+            .await
         }
         proto::AgentProviderStage::SwarmAdmission => {
-            authorize_swarm_admission(database, native, peer, operation_uuid, &state, request).await
+            Box::pin(authorize_swarm_admission(
+                database,
+                native,
+                peer,
+                operation_uuid,
+                &state,
+                request,
+            ))
+            .await
         }
         proto::AgentProviderStage::SwarmAction => {
-            authorize_swarm_action(database, native, peer, operation_uuid, &state, request).await
+            Box::pin(authorize_swarm_action(
+                database,
+                native,
+                peer,
+                operation_uuid,
+                &state,
+                request,
+            ))
+            .await
         }
         proto::AgentProviderStage::LaunchRecheck => {
-            authorize_launch_recheck(database, native, peer, operation_uuid, &state, request).await
+            Box::pin(authorize_launch_recheck(
+                database,
+                native,
+                peer,
+                operation_uuid,
+                &state,
+                request,
+            ))
+            .await
         }
         proto::AgentProviderStage::JobAdmission => {
-            authorize_job_admission(database, native, peer, operation_uuid, &state, request).await
+            Box::pin(authorize_job_admission(
+                database,
+                native,
+                peer,
+                operation_uuid,
+                &state,
+                request,
+            ))
+            .await
         }
         proto::AgentProviderStage::InteractiveAccess => {
-            authorize_direct_permission(
+            Box::pin(authorize_direct_permission(
                 database,
                 native,
                 peer,
@@ -309,11 +349,11 @@ pub async fn authorize(
                 request,
                 "interactive",
                 "agents.provider.interactive",
-            )
+            ))
             .await
         }
         proto::AgentProviderStage::ProviderAdmin => {
-            authorize_direct_permission(
+            Box::pin(authorize_direct_permission(
                 database,
                 native,
                 peer,
@@ -321,7 +361,7 @@ pub async fn authorize(
                 request,
                 "administer",
                 "agents.provider.administer",
-            )
+            ))
             .await
         }
     }
@@ -438,6 +478,300 @@ async fn authorize_direct_permission(
     })
 }
 
+async fn authorize_swarm_delete(
+    database: &Database,
+    native: &Native,
+    peer: &str,
+    state: &State,
+    request: proto::AuthorizeAgentProviderRequest,
+) -> Result<proto::AuthorizeAgentProviderResponse, Status> {
+    if !valid_token(&request.resource_name, 253)
+        || !valid_token(&request.resource_uid, 128)
+        || request.swarm_scopes.is_empty()
+        || request.swarm_scopes.len() > 32
+    {
+        return Err(Status::invalid_argument(
+            "swarm name, immutable UID and bounded provider scopes required",
+        ));
+    }
+    let mut seen_scopes = BTreeSet::new();
+    for scope in &request.swarm_scopes {
+        if !valid_provider_resource_id(&scope.provider_resource_id)
+            || !valid_token(&scope.provider_account, 256)
+            || !seen_scopes.insert((&scope.provider_resource_id, &scope.provider_account))
+        {
+            return Err(Status::invalid_argument(
+                "invalid or duplicate swarm provider scope",
+            ));
+        }
+    }
+    let resources: Vec<String> = request
+        .swarm_scopes
+        .iter()
+        .map(|scope| {
+            format!(
+                "agents.provider/{}#{}",
+                scope.provider_resource_id, scope.provider_account
+            )
+        })
+        .collect();
+    let connection = database
+        .pool
+        .get()
+        .await
+        .map_err(|_| Status::unavailable("provider authorization database pool unavailable"))?;
+    let (human_id, principal_name) =
+        match resolve_principal(&connection, request.principal.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+                let decision = record_decision(
+                    database,
+                    native,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.swarm.delete",
+                        resources,
+                        target: &format!("swarm:{}/{}", request.namespace, request.resource_uid),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
+                )
+                .await?;
+                return Ok(denied_response(decision, error.message()));
+            }
+        };
+    let admit_check = vec![Check::new("platform", "lab", "admit", "human", &human_id)];
+    let mut admin_checks = admit_check.clone();
+    for scope in &request.swarm_scopes {
+        admin_checks.push(Check::new(
+            "agents_provider",
+            &scope.provider_resource_id,
+            "administer",
+            "human",
+            &human_id,
+        ));
+    }
+    let (admitted, rev_admit) = native.check(&admit_check).await?;
+    let (is_admin, rev_admin) = if admitted {
+        native.check(&admin_checks).await?
+    } else {
+        (false, rev_admit.clone())
+    };
+    let rows = connection
+        .query(
+            "SELECT issuer_human_id FROM ofz.agent_provider_grants WHERE subject_kind='swarm' AND namespace=$1 AND resource_uid=$2",
+            &[&request.namespace, &request.resource_uid],
+        )
+        .await
+        .map_err(sql_error)?;
+    let owns_grant = !rows.is_empty() && rows.iter().all(|row| row.get::<_, String>(0) == human_id);
+    let allowed = admitted && (is_admin || owns_grant);
+    let (checks, revision) = if is_admin {
+        (admin_checks, rev_admin)
+    } else if admitted && owns_grant {
+        (admit_check, rev_admit)
+    } else {
+        (admin_checks, rev_admin)
+    };
+    let target = serde_json::to_string(&(
+        "swarm_delete",
+        &principal_name,
+        &request.namespace,
+        &request.resource_name,
+        &request.resource_uid,
+        &resources,
+    ))
+    .map_err(|_| Status::invalid_argument("invalid swarm delete audit binding"))?;
+    let context = audit_context(
+        Some(&human_id),
+        peer,
+        &request.operation_id,
+        "",
+        state.now_ms,
+    );
+    let decision = record_decision(
+        database,
+        native,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.swarm.delete",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed,
+            revision,
+            valid_until: state.now_ms + 30_000,
+        },
+    )
+    .await?;
+    if !allowed {
+        return Ok(denied_response(
+            decision,
+            "only the originating Swarm owner or a provider administrator may delete this Swarm",
+        ));
+    }
+    Ok(proto::AuthorizeAgentProviderResponse {
+        decision: Some(decision),
+        grant_id: String::new(),
+        lease_id: String::new(),
+        issuer_human_id: human_id,
+        expires_at_unix_ms: state.now_ms + 30_000,
+        reason: String::new(),
+    })
+}
+
+async fn authorize_run_delete(
+    database: &Database,
+    native: &Native,
+    peer: &str,
+    state: &State,
+    request: proto::AuthorizeAgentProviderRequest,
+) -> Result<proto::AuthorizeAgentProviderResponse, Status> {
+    if !valid_token(&request.resource_name, 253)
+        || !valid_token(&request.resource_uid, 128)
+        || !valid_optional_token(&request.agent_ref, 253)
+        || !valid_optional_token(&request.swarm_uid, 128)
+        || !valid_provider_resource_id(&request.provider_resource_id)
+        || !valid_token(&request.provider_account, 256)
+    {
+        return Err(Status::invalid_argument(
+            "AgentRun identity, provider resource and account required",
+        ));
+    }
+    let resources = vec![format!(
+        "agents.provider/{}#{}",
+        request.provider_resource_id, request.provider_account
+    )];
+    let connection = database
+        .pool
+        .get()
+        .await
+        .map_err(|_| Status::unavailable("provider authorization database pool unavailable"))?;
+    let (human_id, principal_name) =
+        match resolve_principal(&connection, request.principal.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+                let decision = record_decision(
+                    database,
+                    native,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.run.delete",
+                        resources,
+                        target: &format!(
+                            "agent_run:{}/{}",
+                            request.namespace, request.resource_uid
+                        ),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
+                )
+                .await?;
+                return Ok(denied_response(decision, error.message()));
+            }
+        };
+    let admit_check = vec![Check::new("platform", "lab", "admit", "human", &human_id)];
+    let admin_checks = provider_checks(&request.provider_resource_id, &human_id, &["administer"])?;
+    let (admitted, rev_admit) = native.check(&admit_check).await?;
+    let (is_admin, rev_admin) = if admitted {
+        native.check(&admin_checks).await?
+    } else {
+        (false, rev_admit.clone())
+    };
+    let (subject_kind, grant_uid) = if request.swarm_uid.is_empty() {
+        ("agent_run", request.resource_uid.as_str())
+    } else {
+        ("swarm", request.swarm_uid.as_str())
+    };
+    let rows = connection
+        .query(
+            "SELECT issuer_human_id FROM ofz.agent_provider_grants WHERE subject_kind=$1 AND namespace=$2 AND resource_uid=$3 AND provider_resource_id=$4 AND provider_account=$5",
+            &[
+                &subject_kind,
+                &request.namespace,
+                &grant_uid,
+                &request.provider_resource_id,
+                &request.provider_account,
+            ],
+        )
+        .await
+        .map_err(sql_error)?;
+    let owns_grant = !rows.is_empty() && rows.iter().all(|row| row.get::<_, String>(0) == human_id);
+    let allowed = admitted && (is_admin || owns_grant);
+    let (checks, revision) = if is_admin {
+        (admin_checks, rev_admin)
+    } else if admitted && owns_grant {
+        (admit_check, rev_admit)
+    } else {
+        (admin_checks, rev_admin)
+    };
+    let target = serde_json::to_string(&(
+        "run_delete",
+        &principal_name,
+        &request.namespace,
+        &request.resource_name,
+        &request.resource_uid,
+        &request.swarm_uid,
+        &request.provider_resource_id,
+        &request.provider_account,
+    ))
+    .map_err(|_| Status::invalid_argument("invalid run delete audit binding"))?;
+    let context = audit_context(
+        Some(&human_id),
+        peer,
+        &request.operation_id,
+        "",
+        state.now_ms,
+    );
+    let decision = record_decision(
+        database,
+        native,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.run.delete",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed,
+            revision,
+            valid_until: state.now_ms + 30_000,
+        },
+    )
+    .await?;
+    if !allowed {
+        return Ok(denied_response(
+            decision,
+            "only the originating AgentRun owner or a provider administrator may delete this AgentRun",
+        ));
+    }
+    Ok(proto::AuthorizeAgentProviderResponse {
+        decision: Some(decision),
+        grant_id: String::new(),
+        lease_id: String::new(),
+        issuer_human_id: human_id,
+        expires_at_unix_ms: state.now_ms + 30_000,
+        reason: String::new(),
+    })
+}
+
 async fn authorize_swarm_admission(
     database: &Database,
     native: &Native,
@@ -447,6 +781,12 @@ async fn authorize_swarm_admission(
     request: proto::AuthorizeAgentProviderRequest,
 ) -> Result<proto::AuthorizeAgentProviderResponse, Status> {
     require_role(peer, &["agents.admission"])?;
+    if request.action == "delete" {
+        return Box::pin(authorize_swarm_delete(
+            database, native, peer, state, request,
+        ))
+        .await;
+    }
     if !valid_token(&request.resource_name, 253)
         || !valid_token(&request.resource_uid, 128)
         || request.swarm_scopes.is_empty()
@@ -707,6 +1047,9 @@ async fn authorize_run_admission(
     request: proto::AuthorizeAgentProviderRequest,
 ) -> Result<proto::AuthorizeAgentProviderResponse, Status> {
     require_role(peer, &["agents.admission"])?;
+    if request.action == "delete" {
+        return Box::pin(authorize_run_delete(database, native, peer, state, request)).await;
+    }
     if !valid_token(&request.resource_name, 253)
         || !valid_token(&request.resource_uid, 128)
         || !valid_token(&request.agent_ref, 253)
@@ -2341,6 +2684,113 @@ pub async fn revoke(
     })
 }
 
+pub async fn list_principal_bindings(
+    database: &Database,
+    native: &Native,
+    peer: &str,
+    request: proto::ListPrincipalBindingsRequest,
+) -> Result<proto::ListPrincipalBindingsResponse, Status> {
+    onboarding::verify(database).await?;
+    let caller = require_role(peer, &["platform.administration"])?;
+    let session = request
+        .administrator
+        .as_ref()
+        .ok_or_else(|| Status::unauthenticated("administrator session required"))?;
+    if !caller.allows_origin(&session.origin) {
+        return Err(Status::permission_denied(
+            "service cannot list principal bindings from this origin",
+        ));
+    }
+    let operation = Uuid::new_v4().to_string();
+    let (context, state, _) =
+        authorization::human_context(database, session, &operation, false).await?;
+    let admin_check = [Check::new(
+        "platform",
+        "lab",
+        "manage_members",
+        "human",
+        &session.human_id,
+    )];
+    let (allowed, revision) = native.check(&admin_check).await?;
+    if !allowed {
+        let mut denied = store::receipt(
+            &context,
+            peer,
+            policy::platform(),
+            proto::Action::PolicyRead,
+            false,
+            &operation,
+            "platform administrator required to list principal bindings",
+        );
+        denied.revision = revision;
+        denied.recovery_generation = state.recovery_generation;
+        denied.platform_action = "ofz.principal_bindings.list".into();
+        denied.platform_client = caller.id.clone();
+        database
+            .audit(&denied, "ofz.principal_bindings.list")
+            .await?;
+        return Err(Status::permission_denied(
+            "platform administrator required to list principal bindings",
+        ));
+    }
+    let connection = database
+        .pool
+        .get()
+        .await
+        .map_err(|_| Status::unavailable("principal binding database pool unavailable"))?;
+    let rows = connection
+        .query(
+            "SELECT issuer_namespace,principal,human_id,enabled,reason,updated_by,updated_at_ms FROM ofz.principal_bindings ORDER BY issuer_namespace,principal LIMIT 512",
+            &[],
+        )
+        .await
+        .map_err(sql_error)?;
+    let bindings = rows
+        .into_iter()
+        .map(|row| {
+            let updated_at_unix_ms = u64::try_from(row.get::<_, i64>(6))
+                .map_err(|_| Status::unavailable("invalid principal binding timestamp"))?;
+            Ok(proto::PrincipalBinding {
+                issuer_namespace: row.get(0),
+                principal: row.get(1),
+                human_id: row.get(2),
+                enabled: row.get(3),
+                reason: row.get(4),
+                updated_by: row.get(5),
+                updated_at_unix_ms,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let mut receipt = store::receipt(
+        &context,
+        peer,
+        policy::platform(),
+        proto::Action::PolicyRead,
+        true,
+        &operation,
+        "list external principal bindings",
+    );
+    receipt.revision = revision;
+    receipt.recovery_generation = state.recovery_generation;
+    receipt.platform_action = "ofz.principal_bindings.list".into();
+    receipt.platform_client = caller.id.clone();
+    database
+        .audit(&receipt, "ofz.principal_bindings.list")
+        .await?;
+    let (_, current, _) =
+        authorization::human_context(database, session, &Uuid::new_v4().to_string(), false).await?;
+    if current.version != state.version
+        || current.recovery_generation != state.recovery_generation
+        || !native.check(&admin_check).await?.0
+    {
+        return Err(Status::aborted(
+            "principal binding authority changed during listing",
+        ));
+    }
+    onboarding::verify(database).await?;
+    Ok(proto::ListPrincipalBindingsResponse { bindings })
+}
+
 pub async fn put_principal_binding(
     database: &Database,
     native: &Native,
@@ -2365,6 +2815,12 @@ pub async fn put_principal_binding(
     {
         return Err(Status::invalid_argument(
             "invalid or reserved external principal",
+        ));
+    }
+    let reason = request.reason.trim();
+    if reason.len() < 3 || reason.len() > 256 || reason.chars().any(char::is_control) {
+        return Err(Status::invalid_argument(
+            "bounded single-line audit reason required",
         ));
     }
     proto::Actor {
@@ -2400,7 +2856,7 @@ pub async fn put_principal_binding(
             "platform administrator and admitted target human required for principal binding",
         ));
     }
-    let reason: String = request.reason.chars().take(256).collect();
+    let reason = reason.to_owned();
     let connection = database
         .pool
         .get()

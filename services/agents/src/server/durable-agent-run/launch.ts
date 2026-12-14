@@ -92,6 +92,7 @@ export const resolveDurableMaxRecoveryAttempts = (runtimeConfig?: Record<string,
 export const isStandaloneRestateRun = (run: Record<string, unknown>): boolean =>
   readNested(run, ['spec', 'runtime', 'type']) === 'job' &&
   readNested(run, ['spec', 'runtime', 'config', 'execution']) === RESTATE_EXECUTION_MODE &&
+  readNested(run, ['spec', 'runtime', 'config', 'managed']) !== true &&
   !asString(readNested(run, ['metadata', 'labels', SWARM_LABEL]))
 
 export const durableAttemptJobSuffix = (attemptGeneration: number): string => {
@@ -178,14 +179,33 @@ export const validateExecutionConfig = (input: {
   nameSuffix?: string
   allowWorkflow?: boolean
   allowSwarm?: boolean
+  allowManaged?: boolean
 }): boolean => {
   const raw = input.runtimeConfig?.execution
-  if (raw === undefined || raw === null) return false
+  const managedRaw = input.runtimeConfig?.managed
+  if (managedRaw !== undefined && managedRaw !== null && typeof managedRaw !== 'boolean') {
+    throw new Error('runtime.config.managed must be a boolean')
+  }
+  const managed = managedRaw === true
+  if (raw === undefined || raw === null) {
+    if (managed) {
+      throw new Error(`runtime.config.managed requires runtime.config.execution="${RESTATE_EXECUTION_MODE}"`)
+    }
+    return false
+  }
   if (typeof raw !== 'string' || raw !== RESTATE_EXECUTION_MODE) {
     throw new Error(`Unsupported runtime.config.execution value; only "${RESTATE_EXECUTION_MODE}" is supported`)
   }
   if (input.runtimeConfig?.backoffLimit != null) {
     throw new Error('Restate execution does not allow custom runtime.config.backoffLimit')
+  }
+  if (managed) {
+    if (!input.allowManaged || input.runtimeType !== 'job' || input.hasWorkflow || input.isSwarm || input.nameSuffix) {
+      throw new Error(
+        'Managed Restate execution requires managed execution enabled on a standalone Job runtime without workflow, swarm, or custom nameSuffix',
+      )
+    }
+    return true
   }
   if (input.runtimeType === 'workflow' && input.hasWorkflow) {
     if (!input.allowWorkflow || input.isSwarm) {

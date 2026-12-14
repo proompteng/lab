@@ -11,7 +11,7 @@ export type KnowledgeSource = {
   documentId: string
   note: MemoryRecord
 }
-type SourceReference = Pick<KnowledgeSource, 'id' | 'revision' | 'checksum'>
+export type SourceReference = Pick<KnowledgeSource, 'id' | 'revision' | 'checksum'>
 type Fact = { document_id?: string | null; metadata?: Record<string, string> | null }
 export type KnowledgeAnswer = {
   text: string
@@ -95,12 +95,11 @@ export const validateKnowledgeSources = async (
   )
 }
 
-export const recallKnowledge = async (
-  db: Db,
+export const fetchKnowledgeReferences = async (
   input: AgentsRetrieveMemoryNotesInput,
   signal?: AbortSignal,
-): Promise<KnowledgeSource[]> => {
-  const result = await createHindsightClient().request<{ results: Fact[] }>(
+): Promise<SourceReference[]> => {
+  const result = await createHindsightClient().request<{ results?: unknown }>(
     '/memories/recall',
     {
       query: input.query,
@@ -113,7 +112,18 @@ export const recallKnowledge = async (
     'POST',
     signal,
   )
-  const references = result.results.map(sourceReference).filter((value): value is SourceReference => value !== null)
+  if (!Array.isArray(result?.results)) {
+    throw new Error('Hindsight recall returned an invalid result list.')
+  }
+  return (result.results as Fact[]).map(sourceReference).filter((value): value is SourceReference => value !== null)
+}
+
+export const recallKnowledge = async (
+  db: Db,
+  input: AgentsRetrieveMemoryNotesInput,
+  signal?: AbortSignal,
+): Promise<KnowledgeSource[]> => {
+  const references = await fetchKnowledgeReferences(input, signal)
   return (await validateKnowledgeSources(db, references, input)).slice(0, input.limit ?? 10)
 }
 

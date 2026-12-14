@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-98048de4318864e285ee78c41f40e39867b2dc98-run-49190118824
-  digest: sha256:1b9a90e7a680df24cfd04330b75c3d65287af326cebc429929c02b41a07a3408
+  tag: kargo-sha-3331db30921f1dda13d4ce5adfb6cf1027137953-run-49193487910
+  digest: sha256:9a3649ade0df0554ac5dbaaf81a78ef498e379fcc023b53b0021712b5deb6567
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-98048de4318864e285ee78c41f40e39867b2dc98-run-49190118824
-    digest: sha256:cf64486d4fd5d1bcd5b49545d2ef86b64e813d877b0a0295d9960966b87362ef
+    tag: kargo-sha-3331db30921f1dda13d4ce5adfb6cf1027137953-run-49193487910
+    digest: sha256:186c0ed0eecd7d7373cbd506919b669680b0fd0c7b6f284772bc41228631dad6
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 98048de4318864e285ee78c41f40e39867b2dc98
-      AGENTS_GITOPS_REVISION: 98048de4318864e285ee78c41f40e39867b2dc98
-      AGENTS_SOURCE_CI_RUN_ID: "49190118824"
+      AGENTS_SOURCE_HEAD_SHA: 3331db30921f1dda13d4ce5adfb6cf1027137953
+      AGENTS_GITOPS_REVISION: 3331db30921f1dda13d4ce5adfb6cf1027137953
+      AGENTS_SOURCE_CI_RUN_ID: "49193487910"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:cf64486d4fd5d1bcd5b49545d2ef86b64e813d877b0a0295d9960966b87362ef
-      AGENTS_SERVING_BUILD_COMMIT: 98048de4318864e285ee78c41f40e39867b2dc98
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:cf64486d4fd5d1bcd5b49545d2ef86b64e813d877b0a0295d9960966b87362ef
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:186c0ed0eecd7d7373cbd506919b669680b0fd0c7b6f284772bc41228631dad6
+      AGENTS_SERVING_BUILD_COMMIT: 3331db30921f1dda13d4ce5adfb6cf1027137953
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:186c0ed0eecd7d7373cbd506919b669680b0fd0c7b6f284772bc41228631dad6
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-98048de4318864e285ee78c41f40e39867b2dc98-run-49190118824
-    digest: sha256:87029c514c1b56da9eec95cfb1963b45d37ceef7961895afa742be127c6d9f52
+    tag: kargo-sha-3331db30921f1dda13d4ce5adfb6cf1027137953-run-49193487910
+    digest: sha256:72f1b911140e7fc95fcc91ba31dbd167766e9ed270b4651945543c51389e9dcc
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -88,6 +88,8 @@ memoryMcpGateway:
               app.kubernetes.io/name: saigak
       ports:
         - port: 11434
+          protocol: TCP
+        - port: 11436
           protocol: TCP
     - to:
         - namespaceSelector:
@@ -200,8 +202,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-98048de4318864e285ee78c41f40e39867b2dc98-run-49190118824
-    digest: sha256:fe7b5fd90978f24437b75b04e4176a9fee20ac63449e6df3e88e205a75cf4211
+    tag: kargo-sha-3331db30921f1dda13d4ce5adfb6cf1027137953-run-49193487910
+    digest: sha256:bfcef538e29ec0d396e33a4341dcf02b67fbce2a7f870b170c31105ea7ba23ce
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -353,12 +355,13 @@ controllers:
     serviceNamespace: restate
     requestIdentityKeys:
       - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+    managedEnabled: true
   enabled: true
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-98048de4318864e285ee78c41f40e39867b2dc98-run-49190118824
-    digest: sha256:1b9a90e7a680df24cfd04330b75c3d65287af326cebc429929c02b41a07a3408
+    tag: kargo-sha-3331db30921f1dda13d4ce5adfb6cf1027137953-run-49193487910
+    digest: sha256:9a3649ade0df0554ac5dbaaf81a78ef498e379fcc023b53b0021712b5deb6567
   autoscaling:
     enabled: false
   resources:
@@ -560,6 +563,7 @@ env:
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
     AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
     AGENTS_HINDSIGHT_BANK: agents
+    AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS: "4000"
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
