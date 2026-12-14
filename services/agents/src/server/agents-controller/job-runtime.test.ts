@@ -2467,4 +2467,113 @@ describe('agents controller job-runtime module', () => {
       expect(rejectKube.apply).not.toHaveBeenCalled()
     }
   })
+
+  it('defaults subscription agy-cli providers to Orchestrator Neon XHigh and honors explicit parameter overrides', async () => {
+    const submitAgy = async (
+      agy: Record<string, unknown>,
+      parameters: Record<string, string> = {},
+    ): Promise<Record<string, unknown>> => {
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-orch-test', uid: 'uid-orch-test', namespace: 'agents' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: { type: 'agy-cli', agy },
+            workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+          },
+        },
+        { text: 'Verify settings' },
+        null,
+        'agents',
+        'registry.example/agents-codex-runner:standard',
+        'job',
+        { parameters },
+      )
+      const specMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const runnerSpec = JSON.parse(
+        ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+      ) as { adapter: { agy: Record<string, unknown> } }
+      return runnerSpec.adapter.agy
+    }
+
+    // 1. Default Orchestrator Neon XHigh without executor override
+    const defaultConfig = await submitAgy({ cwd: '/workspace/lab', adcAuth: false })
+    expect(defaultConfig).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      adcAuth: false,
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+        },
+      },
+    })
+    expect((defaultConfig.settings as { orchestrator?: Record<string, unknown> })?.orchestrator).not.toHaveProperty(
+      'executor',
+    )
+
+    // 2. Explicit effort override
+    const effortOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { effort: 'medium' },
+    )
+    expect(effortOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'medium',
+      settings: { orchestrator: { planner: 'Gemini 4 Neon (Medium)' } },
+    })
+
+    // 3. Explicit executor override preserves Neon XHigh planner
+    const execOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { orchestratorExecutor: 'gemini-4-hydrogen-medium' },
+    )
+    expect(execOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      settings: {
+        orchestrator: {
+          planner: 'Gemini 4 Neon (XHigh)',
+          executor: 'Gemini 4 Hydrogen (Medium)',
+        },
+      },
+    })
+
+    // 4. Explicit Carbon Orchestrator override drops incompatible Neon xhigh cleanly
+    const carbonOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-pro-orchestrator' },
+    )
+    expect(carbonOverride).toMatchObject({
+      model: 'gemini-pro-orchestrator',
+      effort: 'high',
+      settings: { orchestrator: { planner: 'Gemini 4 Carbon (High)' } },
+    })
+
+    // 5. Explicit standalone model override strips orchestrator settings
+    const standaloneOverride = await submitAgy(
+      { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+      { model: 'gemini-4-neon', effort: 'high' },
+    )
+    expect(standaloneOverride).toMatchObject({
+      model: 'gemini-4-neon',
+      effort: 'high',
+    })
+    expect(standaloneOverride).not.toHaveProperty('settings')
+
+    // 6. Invalid explicit orchestrator effort rejects instead of silently downgrading
+    await expect(
+      submitAgy(
+        { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+        { model: 'gemini-pro-orchestrator', effort: 'xhigh' },
+      ),
+    ).rejects.toThrow('Effort "xhigh" is not supported')
+  })
 })

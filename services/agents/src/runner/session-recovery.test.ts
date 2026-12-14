@@ -10,6 +10,7 @@ import { runAgyCliAdapter } from './agy-cli'
 import {
   exportAgyNativeSessionState,
   inspectAgyNativeSession,
+  readAgyObservedOrchestratorModels,
   resolveAgyCliHome,
   restoreAgyNativeSessionState,
 } from './agy-session-recovery'
@@ -1389,5 +1390,106 @@ describe('Codex durable session recovery boundary', () => {
     ).rejects.toMatchObject({ code: 'unconfirmed_steering_delivery' })
 
     expect(runTurnStream).not.toHaveBeenCalled()
+  })
+
+  it('inspects Orchestrator mid-turn SYSTEM_MESSAGE handoffs as in_progress and reads observed planner/executor models', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-orch-recovery-'))
+    tempDirs.push(dir)
+    const home = join(dir, 'home')
+
+    // 1. Mid-turn crash right after exit_plan_mode SYSTEM_MESSAGE handoff -> must stay in_progress, not completed.
+    await seedAgyNativeState(home, 'agy-orch-mid-handoff', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'exit_plan_mode', args: { plan: '1. Write file' } }],
+      },
+      { type: 'GENERIC', status: 'DONE', step_index: 2, content: 'Plan mode is off.' },
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        step_index: 3,
+        content: 'Plan mode is off: this turn runs on the execution model.',
+      },
+    ])
+    const midInspection = await inspectAgyNativeSession({
+      homeDir: home,
+      conversationId: 'agy-orch-mid-handoff',
+    })
+    expect(midInspection.lastTurn?.status).toBe('in_progress')
+    expect(midInspection.threadStatus).toBe('active')
+    expect(midInspection.lastTurn?.hasAssistantResponse).toBe(false)
+
+    // 2. Completed Orchestrator transcript with real planner -> executor handoff.
+    await seedAgyNativeState(home, 'agy-orch-complete', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'exit_plan_mode', args: { plan: '1. Write file' } }],
+      },
+      { type: 'GENERIC', status: 'DONE', step_index: 2, content: 'Plan mode is off.' },
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        step_index: 3,
+        content: 'Plan mode is off: this turn runs on the execution model.',
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 4,
+        model: 'gemini-4-hydrogen-high',
+        tool_calls: [{ name: 'write_file', args: {} }],
+      },
+      { type: 'GENERIC', status: 'DONE', step_index: 5, content: 'Created file.' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', step_index: 6, model: 'gemini-4-hydrogen-high', content: 'OK' },
+    ])
+    expect(
+      await readAgyObservedOrchestratorModels({
+        homeDir: home,
+        conversationId: 'agy-orch-complete',
+      }),
+    ).toEqual({
+      observedPlanner: 'gemini-4-neon-xhigh',
+      observedExecutor: 'gemini-4-hydrogen-high',
+      handoffObserved: true,
+    })
+
+    // 3. Collapsed single-agent transcript has no fabricated executor or handoff.
+    await seedAgyNativeState(home, 'agy-orch-single', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'write_file', args: {} }],
+      },
+      { type: 'GENERIC', status: 'DONE', step_index: 2 },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', step_index: 3, model: 'gemini-4-neon-xhigh', content: 'OK' },
+    ])
+    expect(
+      await readAgyObservedOrchestratorModels({
+        homeDir: home,
+        conversationId: 'agy-orch-single',
+      }),
+    ).toEqual({
+      observedPlanner: 'gemini-4-neon-xhigh',
+      handoffObserved: false,
+    })
+
+    // 4. Unsafe conversation ID is rejected cleanly.
+    expect(
+      await readAgyObservedOrchestratorModels({
+        homeDir: home,
+        conversationId: '../escape',
+      }),
+    ).toBeNull()
   })
 })

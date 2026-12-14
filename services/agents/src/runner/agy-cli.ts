@@ -5,6 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
+import {
+  canonicalizeAgyModelIdentifier,
+  resolveAgyExecutionConfig,
+  type AgyOrchestratorStatus,
+  type ResolvedAgyExecutionConfig,
+} from '../agy-model'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
 import { withDerivedRunnerLogKey } from '../runner-artifacts'
 import { encodeRunnerStatus } from '../runner-status'
@@ -15,8 +21,10 @@ import { uploadOutputArtifacts } from './artifact-upload'
 import {
   exportAgyNativeSessionState,
   inspectAgyNativeSession,
+  readAgyObservedOrchestratorModels,
   resolveAgyRecoveryCapabilities,
   restoreAgyNativeSessionState,
+  type AgyObservedOrchestratorModels,
   type AgySessionRecoveryOptions,
 } from './agy-session-recovery'
 import {
@@ -188,6 +196,8 @@ export type AgyCliRunnerStatus = {
   threadId?: string
   model?: string
   effort?: string
+  orchestrator?: AgyOrchestratorStatus
+  finishedReason?: string
   cwd?: string | null
   artifacts: {
     statusPath?: string
@@ -384,24 +394,38 @@ const validateAgyAdapterAuthConfig = (adapter: AgyCliAdapterConfig): boolean => 
   return adcAuth
 }
 
-const serializeAgySettings = (settings: AgyCliAdapterConfig['settings'], adcAuth: boolean): string | null => {
-  if (settings === undefined) return null
+const parseAgySettingsForResolution = (
+  settings: AgyCliAdapterConfig['settings'],
+  adcAuth: boolean,
+  requireObject: boolean,
+): { parsed?: Record<string, unknown>; rawPassthrough?: string } => {
+  if (settings === undefined) return {}
   if (typeof settings !== 'string' && !isRecord(settings)) {
     throw new Error('agy-cli adapter.settings must be a JSON object or string')
   }
   if (typeof settings === 'string') {
     const trimmed = settings.trim()
-    if (!trimmed) return null
-    if (adcAuth) return settings
+    if (!trimmed) return {}
+    if (adcAuth && !requireObject) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (isRecord(parsed)) return { parsed }
+      } catch {
+        return { rawPassthrough: settings }
+      }
+      return { rawPassthrough: settings }
+    }
     let parsed: unknown
-    let fromFile = false
     try {
       parsed = JSON.parse(trimmed)
     } catch {
       if (!existsSync(trimmed)) {
-        throw new Error('agy-cli adapter.settings must be valid JSON or an existing settings file in subscription mode')
+        throw new Error(
+          adcAuth
+            ? 'agy-cli adapter.settings must be valid JSON or an existing settings file when configuring orchestrator settings'
+            : 'agy-cli adapter.settings must be valid JSON or an existing settings file in subscription mode',
+        )
       }
-      fromFile = true
       let fileText: string
       try {
         fileText = readFileSync(trimmed, 'utf8')
@@ -417,24 +441,99 @@ const serializeAgySettings = (settings: AgyCliAdapterConfig['settings'], adcAuth
     if (!isRecord(parsed)) {
       throw new Error('agy-cli adapter.settings must contain a JSON object')
     }
-    if (containsPaidSettingsKey(parsed)) {
+    if (!adcAuth && containsPaidSettingsKey(parsed)) {
       throw new Error('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
     }
-    return fromFile ? JSON.stringify(parsed) : settings
+    return { parsed }
   }
   if (!adcAuth && containsPaidSettingsKey(settings)) {
     throw new Error('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
   }
-  return JSON.stringify(settings)
+  return { parsed: settings }
+}
+
+export const resolveAgyCliInvocation = (
+  adapter: AgyCliAdapterConfig,
+): {
+  readonly adcAuth: boolean
+  readonly execution: ResolvedAgyExecutionConfig
+  readonly serializedSettings: string | null
+} => {
+  const adcAuth = validateAgyAdapterAuthConfig(adapter)
+  const rawModel = nonEmptyString(adapter.model)
+  const canonicalModel = canonicalizeAgyModelIdentifier(rawModel)
+  const needsOrchestratorObject = Boolean(
+    canonicalModel &&
+    (canonicalModel === 'gemini-pro-orchestrator-neon' ||
+      canonicalModel === 'gemini-pro-orchestrator' ||
+      canonicalModel === 'gemini-pro-orchestrator-argon'),
+  )
+  const parsedSettings = parseAgySettingsForResolution(adapter.settings, adcAuth, needsOrchestratorObject)
+  const execution = resolveAgyExecutionConfig({
+    model: adapter.model,
+    effort: adapter.effort,
+    settings: parsedSettings.parsed,
+    adcAuth,
+  })
+  if (!adcAuth && execution.settings && containsPaidSettingsKey(execution.settings)) {
+    throw new Error('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
+  }
+  const serializedSettings = execution.settings
+    ? JSON.stringify(execution.settings)
+    : (parsedSettings.rawPassthrough ?? null)
+  return { adcAuth, execution, serializedSettings }
+}
+
+export const formatAgyTurnFailureMessage = ({
+  exitCode,
+  exitSignal,
+  terminalResult,
+  stderrTail,
+}: {
+  readonly exitCode: number
+  readonly exitSignal: NodeJS.Signals | null
+  readonly terminalResult: Pick<AgyStreamResult, 'status' | 'error' | 'finishedReason'> | null
+  readonly stderrTail: string
+}): string => {
+  const stderrSummary = redactCredentials(stderrTail).replace(/\s+/g, ' ').trim()
+  const finishedReasonSuffix = terminalResult?.finishedReason
+    ? ` (finished_reason: ${terminalResult.finishedReason})`
+    : ''
+  const stderrSuffix = stderrSummary ? `: ${stderrSummary}` : ''
+  const exitDescription = exitSignal ? `signal ${exitSignal}` : `code ${exitCode}`
+
+  if (terminalResult?.error) {
+    if (terminalResult.status === 'SUCCESS' && exitCode !== 0) {
+      return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}: ${terminalResult.error}`
+    }
+    return terminalResult.error
+  }
+
+  if (terminalResult?.status === 'SUCCESS') {
+    return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}${stderrSuffix}`
+  }
+
+  if (terminalResult?.status) {
+    const codeSuffix = exitCode !== 0 ? ` (${exitDescription})` : ''
+    return `agy-cli finished with status ${terminalResult.status}${codeSuffix}${finishedReasonSuffix}${stderrSuffix}`
+  }
+
+  if (stderrSummary) {
+    return exitCode === 0
+      ? `agy-cli exited without emitting a terminal result event: ${stderrSummary}`
+      : `agy-cli exited with ${exitDescription}: ${stderrSummary}`
+  }
+
+  return exitCode === 0
+    ? 'agy-cli exited without emitting a terminal result event'
+    : `agy-cli exited with ${exitDescription}`
 }
 
 export const buildAgyArgs = (adapter: AgyCliAdapterConfig): string[] => {
-  const adcAuth = validateAgyAdapterAuthConfig(adapter)
+  const { execution, serializedSettings } = resolveAgyCliInvocation(adapter)
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
-  const model = nonEmptyString(adapter.model)
-  if (model) args.push('--model', model)
-  const effort = nonEmptyString(adapter.effort)
-  if (effort) args.push('--effort', effort)
+  if (execution.model) args.push('--model', execution.model)
+  if (execution.cliEffort) args.push('--effort', execution.cliEffort)
   const agent = nonEmptyString(adapter.agent)
   if (agent) args.push('--agent', agent)
   const mode = nonEmptyString(adapter.mode)
@@ -447,7 +546,6 @@ export const buildAgyArgs = (adapter: AgyCliAdapterConfig): string[] => {
   if (adapter.disableSlashCommands === true) {
     args.push('--disable-slash-commands')
   }
-  const serializedSettings = serializeAgySettings(adapter.settings, adcAuth)
   if (serializedSettings) {
     args.push('--settings', serializedSettings)
   }
@@ -636,10 +734,13 @@ export const runAgyCliAdapter = async (
   const binary = resolveAgyBinaryPath(adapter, baseEnv)
 
   let exitCode = 1
-  let exitSignal: string | null = null
+  let exitSignal: NodeJS.Signals | null = null
   let errorMessage: string | undefined
   let caughtError: unknown
   let conversationId: string | undefined
+  let lastFinishedReason: string | undefined
+  let resolvedExecution: ResolvedAgyExecutionConfig | undefined
+  let resolvedHomeDir: string | undefined
   let responseText = ''
   let responseTruncated = false
   let outputArtifacts = renderOutputArtifacts(spec.providerSpec?.outputArtifacts, buildTemplateContext(spec))
@@ -679,7 +780,7 @@ export const runAgyCliAdapter = async (
 
     telemetry = createRunnerTelemetry({
       cwd: adapter.cwd,
-      model: adapter.model,
+      model: canonicalizeAgyModelIdentifier(adapter.model) ?? adapter.model,
       effort: adapter.effort,
       now,
       podName: baseEnv.AGENT_RUN_POD_NAME,
@@ -716,7 +817,9 @@ export const runAgyCliAdapter = async (
       throw new Error('agent runner cancelled before start')
     }
 
-    const adcAuth = validateAgyAdapterAuthConfig(adapter)
+    const invocation = resolveAgyCliInvocation(adapter)
+    const adcAuth = invocation.adcAuth
+    resolvedExecution = invocation.execution
     const baseArgs = buildAgyArgs(adapter)
 
     const runPayload = await loadRunPayload(spec)
@@ -781,6 +884,7 @@ export const runAgyCliAdapter = async (
     childEnv.AGY_CLI_DISABLE_AUTO_UPDATE ??= 'true'
 
     const homeDir = nonEmptyString(childEnv.HOME) ?? '/root'
+    resolvedHomeDir = homeDir
     await mkdir(join(homeDir, '.gemini', 'antigravity-cli'), { recursive: true })
 
     if (options.abortSignal?.aborted) {
@@ -981,8 +1085,9 @@ export const runAgyCliAdapter = async (
       const inputDigest = computeCanonicalInputDigest({
         provider: spec.provider,
         adapter: 'agy-cli',
-        model: adapter.model ?? null,
-        effort: adapter.effort ?? null,
+        model: resolvedExecution?.model ?? adapter.model ?? null,
+        effort: resolvedExecution?.effort ?? adapter.effort ?? null,
+        ...(resolvedExecution?.orchestrator ? { orchestrator: resolvedExecution.orchestrator } : {}),
         cwd: adapter.cwd ?? null,
         operationId,
         prompt: promptText,
@@ -1190,7 +1295,7 @@ export const runAgyCliAdapter = async (
           parsed = JSON.parse(trimmed)
         } catch {
           write(
-            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stdout', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
+            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', ...runLabels, event: { type: 'stdout', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
           )
           return
         }
@@ -1395,7 +1500,7 @@ export const runAgyCliAdapter = async (
         const trimmed = line.trim()
         if (trimmed) {
           write(
-            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stderr', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
+            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', ...runLabels, event: { type: 'stderr', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
           )
         }
       }
@@ -1652,6 +1757,9 @@ ${steeringPrompt(directives)}`
         })
       }
       const terminalResult = result.terminalResult
+      if (terminalResult?.finishedReason) {
+        lastFinishedReason = terminalResult.finishedReason
+      }
       const turnFinalStatus: TurnIdentity['status'] =
         result.unfinishedToolStepCount > 0
           ? 'unknown'
@@ -1831,13 +1939,12 @@ ${continuation}`
             signal: remoteFlush.signal,
           })
         }
-        const detail =
-          terminalResult?.error ??
-          (terminalResult?.status ? `agy-cli finished with status ${terminalResult.status}` : null) ??
-          (result.stderrTail.trim() ||
-            (exitCode === 0
-              ? 'agy-cli exited without emitting a terminal result event'
-              : `agy-cli exited with code ${exitCode}`))
+        const detail = formatAgyTurnFailureMessage({
+          exitCode,
+          exitSignal,
+          terminalResult,
+          stderrTail: result.stderrTail,
+        })
         exitCode = exitCode || 1
         throw new Error(detail)
       }
@@ -1932,6 +2039,29 @@ ${continuation}`
     ]).finally(remoteFlush.dispose)
     if (options.abortSignal?.aborted) exitCode = 130
 
+    let observedOrchestrator: AgyObservedOrchestratorModels | null = null
+    if (resolvedHomeDir && conversationId && isValidAgyConversationId(conversationId)) {
+      observedOrchestrator = await readAgyObservedOrchestratorModels({
+        homeDir: resolvedHomeDir,
+        conversationId,
+      }).catch(() => null)
+    }
+
+    const orchestratorStatus: AgyOrchestratorStatus | undefined =
+      resolvedExecution?.isOrchestrator || observedOrchestrator?.handoffObserved
+        ? {
+            ...(resolvedExecution?.orchestrator?.planner ? { planner: resolvedExecution.orchestrator.planner } : {}),
+            ...(resolvedExecution?.orchestrator?.executor ? { executor: resolvedExecution.orchestrator.executor } : {}),
+            ...(observedOrchestrator?.observedPlanner ? { observedPlanner: observedOrchestrator.observedPlanner } : {}),
+            ...(observedOrchestrator?.observedExecutor
+              ? { observedExecutor: observedOrchestrator.observedExecutor }
+              : {}),
+            ...(observedOrchestrator ? { handoffObserved: observedOrchestrator.handoffObserved } : {}),
+          }
+        : undefined
+    const reportedModel = resolvedExecution?.model ?? canonicalizeAgyModelIdentifier(adapter.model) ?? adapter.model
+    const reportedEffort = resolvedExecution?.effort ?? adapter.effort
+
     const runnerStatus: AgyCliRunnerStatus = {
       provider: spec.provider,
       adapter: 'agy-cli',
@@ -1943,8 +2073,10 @@ ${continuation}`
       startedAt,
       finishedAt: timestampUtc(now),
       ...(conversationId ? { threadId: conversationId } : {}),
-      ...(adapter.model ? { model: adapter.model } : {}),
-      ...(adapter.effort ? { effort: adapter.effort } : {}),
+      ...(reportedModel ? { model: reportedModel } : {}),
+      ...(reportedEffort ? { effort: reportedEffort } : {}),
+      ...(orchestratorStatus && Object.keys(orchestratorStatus).length > 0 ? { orchestrator: orchestratorStatus } : {}),
+      ...(lastFinishedReason ? { finishedReason: lastFinishedReason } : {}),
       ...(adapter.cwd !== undefined ? { cwd: adapter.cwd } : {}),
       ...(responseText
         ? {
