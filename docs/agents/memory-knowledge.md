@@ -23,8 +23,8 @@ consolidation using their PostgreSQL operation queue. No paid external model pro
 service is required. Local Saigak provides embeddings and local Flamingo provides synthesis/consolidation.
 
 Hindsight sends `chat_template_kwargs.enable_thinking=false` to Flamingo for structured memory work. Its upstream
-30-second reflection call default is shorter than observed local responses, so production allows 180 seconds per call
-and 210 seconds for the reflection loop, inside the Agents client's 240-second synthesis deadline. Asynchronous
+30-second reflection call default is shorter than observed local responses, so production allows 300 seconds per call
+and 420 seconds for the reflection loop, inside the Agents client's 450-second synthesis deadline. Asynchronous
 consolidation allows 600 seconds per model call; its existing single-call concurrency cap still applies. Both Hindsight
 deployments carry an explicit config checksum so these environment settings take effect on rollout.
 
@@ -48,8 +48,8 @@ still require review against their evidence and current source code. Synthesis (
 pages (`memory_page`) remain strict and never degrade silently when Hindsight is unavailable.
 
 Reflection uses the low retrieval budget (five iterations with Hindsight 1.3.2's default server settings, including
-the closing synthesis) and requests at most 250 words / 1024 answer tokens. This bounds repeated searching so the
-local model can finish inside the existing deadline. Hindsight's hydrated `based_on.memories` records must map
+the closing synthesis) and requests at most 250 words, six cited sources, and 1024 answer tokens. This bounds repeated
+searching and leaves the local model time for closing synthesis. Hindsight's hydrated `based_on.memories` records must map
 back to the validated canonical revision and checksum. Native fact UUIDs in the answer are replaced with their
 canonical note UUIDs; missing or invalid provenance fails the request. All allowed sources, including uncited
 ones, remain in the saved evidence and are revalidated on every page read.

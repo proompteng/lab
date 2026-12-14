@@ -38,7 +38,7 @@ export const createHindsightClient = (fetcher: typeof fetch = fetch) => {
   const bank = encodeURIComponent(process.env.AGENTS_HINDSIGHT_BANK ?? 'agents')
   return {
     async request<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal) {
-      const timeout = path === '/reflect' ? 240_000 : 60_000
+      const timeout = path === '/reflect' ? 450_000 : 60_000
       const response = await fetcher(`${base}/v1/default/banks/${bank}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
@@ -140,7 +140,7 @@ export const reflectKnowledge = async (
   const result = await createHindsightClient().request<Reflection>(
     '/reflect',
     {
-      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite source memory IDs. Question: ${input.query}`,
+      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six source memory IDs. Question: ${input.query}`,
       budget: 'low',
       max_tokens: 1024,
       tag_groups: [
