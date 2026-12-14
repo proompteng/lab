@@ -50,6 +50,22 @@ function json(res, value, status = 200) {
   res.end(JSON.stringify(value))
 }
 
+// Keep the initial, read-only desktop usable in the isolated inspector.
+// These fixed examples never depend on a request body or workspace files.
+const root = { action: 'list-files', path: '/workspace' }
+const designSamples = {
+  results: {
+    'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
+    'codex-login-status': { active: false },
+    'active-codex-runs': [],
+    'codex-models': { models: codexModelFixtures, nextCursor: null },
+    'list-threads': { threads: examples?.sampleThreads ?? [], nextCursor: null },
+    'list-files': examples?.sampleFiles(root) ?? { entries: [], path: root.path },
+    'find-preview-apps': { ports: [], snapshot: '', path: '' },
+  },
+  histories: Object.fromEntries((examples?.sampleThreads ?? []).map(({ id }) => [id, examples.sampleHistory(id)])),
+}
+
 async function fixture(req, res, path) {
   if (req.method === 'GET') {
     if (path === '/api/telemetry/config') return json(res, {})
@@ -62,6 +78,7 @@ async function fixture(req, res, path) {
         previewGatewayOrigin: 'https://preview.invalid',
         user: sampleUser,
         agents: [sampleAgent],
+        designSamples,
       })
     }
     if (path === '/api/tengri/connections' || path === '/api/platform/provider-connections') {
@@ -96,16 +113,12 @@ async function fixture(req, res, path) {
       if (result) return json(res, { result })
     }
     const catalog = {
-      'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
-      'codex-login-status': { active: false },
-      'active-codex-runs': [],
+      ...designSamples.results,
       'list-terminals': { sessions: [] },
       'list-files': { entries: [], path: data.path },
       'search-files': { entries: [], path: data.path },
-      'list-threads': { threads: data.archived ? [] : (examples?.sampleThreads ?? []), nextCursor: null },
-      'codex-models': { models: codexModelFixtures, nextCursor: null },
+      'list-threads': data.archived ? { threads: [], nextCursor: null } : designSamples.results['list-threads'],
       'get-app-publications': { prepared: null, published: [] },
-      'find-preview-apps': { ports: [], snapshot: '', path: '' },
     }
     if (Object.hasOwn(catalog, data.action)) return json(res, { result: catalog[data.action] })
   }

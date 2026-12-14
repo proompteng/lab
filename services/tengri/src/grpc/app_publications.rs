@@ -1,3 +1,5 @@
+pub(crate) mod saved;
+
 use std::collections::HashSet;
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -99,7 +101,14 @@ pub(crate) async fn prepared(
     else {
         return Ok(None);
     };
-    let Some(revision) = app.build else {
+    registered_build(guest, &app).await
+}
+
+async fn registered_build(
+    guest: &GuestClient,
+    app: &preview_apps::Registration,
+) -> Result<Option<Build>, Status> {
+    let Some(revision) = &app.build else {
         return Ok(None);
     };
     let file = guest
@@ -109,10 +118,10 @@ pub(crate) async fn prepared(
         .await
         .map_err(map_guest_error)?;
     // GuestClient verifies the SHA-256 of every read against its returned revision.
-    if file.revision != revision {
+    if file.revision != *revision {
         return Err(invalid_build());
     }
-    validate(&file.content, revision, app.snapshot.as_deref()).map(Some)
+    validate(&file.content, revision.clone(), app.snapshot.as_deref()).map(Some)
 }
 
 impl Build {

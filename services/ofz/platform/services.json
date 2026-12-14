@@ -50,6 +50,44 @@
       "identities": ["spiffe://proompteng.ai/ns/opencode/sa/opencode"],
       "roles": ["relay.client", "platform.client"],
       "display_name": "OpenCode"
+    },
+    {
+      "id": "agents-provider-admission",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission"],
+      "roles": ["agents.admission"],
+      "display_name": "Agents provider admission"
+    },
+    {
+      "id": "agents-controllers",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-sa"],
+      "roles": ["agents.controller"],
+      "display_name": "Agents controllers"
+    },
+    {
+      "id": "agents-swarm",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-swarm"],
+      "roles": ["agents.swarm"],
+      "display_name": "Agents swarm coordination"
+    }
+  ],
+  "initial_principal_bindings": [
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "oidc:greg",
+      "github_id": "12027037",
+      "reason": "Seed existing cluster owner Kubernetes OIDC principal from platform administrator"
+    },
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "admin",
+      "github_id": "12027037",
+      "reason": "Seed existing cluster owner Kubernetes admin principal from platform administrator"
+    },
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "system:serviceaccount:argocd:argocd-application-controller",
+      "github_id": "12027037",
+      "reason": "Seed reviewed GitOps controller principal from platform administrator"
     }
   ],
   "workspaces": [
@@ -57,6 +95,17 @@
       "id": "e984074d-8b6d-5244-9fdb-59ff5d4a5836",
       "name": "Proompteng",
       "resources": [
+        {
+          "kind": "agents.provider",
+          "id": "agents/agy-ultra",
+          "name": "AGY Ultra personal provider",
+          "initial_owner_grants": [
+            {
+              "github_id": "12027037",
+              "relations": ["user", "delegator", "interactive_user", "administrator"]
+            }
+          ]
+        },
         {
           "kind": "agents.target",
           "id": "agents/lab",

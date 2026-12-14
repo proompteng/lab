@@ -37,10 +37,10 @@ rules:
     resources: [poddisruptionbudgets]
     verbs: [get, list, watch]
   - apiGroups: [argoproj.io]
-    resources: [applications, applicationsets]
+    resources: [applications, applicationsets, analysisruns]
     verbs: [get, list, watch]
   - apiGroups: [kargo.akuity.io]
-    resources: [warehouses, stages, freights, promotions]
+    resources: [projects, warehouses, stages, freights, promotions]
     verbs: [get, list, watch]
   - apiGroups: [agents.proompteng.ai]
     resources: [agentruns, agents, agentproviders, implementationspecs, implementationsources, memories, versioncontrolproviders]
@@ -78,4 +78,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: codex-auto-ontology-runner
+    namespace: agents
+  - kind: ServiceAccount
+    name: agy-ultra
     namespace: agents

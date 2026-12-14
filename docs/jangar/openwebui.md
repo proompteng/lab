@@ -37,7 +37,12 @@ The request header `x-jangar-openwebui-render-mode: rich-ui-v1` is optional and 
 ## Model & backend wiring
 
 - OpenAI backends: Flamingo first at `http://flamingo.flamingo.svc.cluster.local/v1`, then Jangar at `http://jangar.jangar.svc.cluster.local/openai/v1`. New chats default to GPT-6.3 Astra through Jangar.
-- Auth/signup remain disabled (`WEBUI_AUTH=false`, `ENABLE_SIGNUP=false`).
+- Auth/signup remain disabled (`WEBUI_AUTH=false`, `ENABLE_SIGNUP=false`), with persistent `WEBUI_SECRET_KEY` (from `openwebui-secret-key`) and `WEBUI_URL=https://openwebui.k8s.proompteng.ai` so stored MCP OAuth 2.1 tokens survive restarts.
+- External MCP tool servers (`ENABLE_TOOL_SERVERS=true`):
+  - `agents` (`http://agents.agents.svc.cluster.local/mcp`, `auth_type: none`) — lab memory retrieval/persistence (`retrieve_memory`, `persist_memory`) and AgentRun orchestration.
+  - `atlas` (`http://jangar.jangar.svc.cluster.local/mcp`, `auth_type: none`) — Atlas code search and stats.
+  - `agents-shell-openwebui` (`http://agents-shell.agents.svc.cluster.local/mcp`, `auth_type: oauth_2.1_static` using Keycloak client `agents-shell-openwebui` sealed in `openwebui-agents-shell-oauth`) — full repo/shell/git/kubectl/infra/bmc/Paperless and Hindsight/memory tools (`retrieve_context`, `memory_reflect`, `memory_page`, `memory_list`, `memory_get`). In-cluster access is scoped by `argocd/applications/agents/agents-shell-openwebui-networkpolicy.yaml`.
+  - Native OpenAI tool calls from Open WebUI MCP work on `qwen38-flash-next-flamingo` (Flamingo); `gpt-6.3-astra` via Jangar runs Codex app-server directly with its own server-side MCP config.
 - Websockets: `WEBSOCKET_MANAGER=redis`, `WEBSOCKET_REDIS_URL=redis://jangar-openwebui-redis:6379/0` (Redis provided by the operator, not the chart).
 - Database: `DATABASE_URL` from CNPG secret `jangar-db-app`; TLS root cert from `jangar-db-ca`.
 - Current code returns configured models from `/v1/models` (default `gpt-6.3-astra`); set `JANGAR_MODELS`/`JANGAR_DEFAULT_MODEL` or update `services/jangar/src/server/chat-config.ts` if this needs to change.

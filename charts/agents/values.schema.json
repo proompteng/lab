@@ -189,7 +189,8 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "type": "string", "pattern": "^publickeyv1_[1-9A-HJ-NP-Za-km-z]{43,44}$" }
-            }
+            },
+            "managedEnabled": { "type": "boolean" }
           }
         },
         "enabled": { "type": "boolean" },
@@ -1661,6 +1662,57 @@
           "properties": {
             "requests": { "type": "object", "additionalProperties": { "type": "string" } },
             "limits": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "providerAuthorization": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ofzEndpoint": { "type": "string" },
+        "ofzNamespace": { "type": "string" },
+        "spiffeTrustDomain": { "type": "string" },
+        "spiffeSocketPath": { "type": "string" },
+        "webhook": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "registerValidatingWebhook": { "type": "boolean" },
+            "replicaCount": { "type": "integer", "minimum": 1 },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "servicePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 30 },
+            "tlsSecretName": { "type": "string" },
+            "caBundle": { "type": "string" },
+            "certManagerInjectCaFrom": { "type": "string" },
+            "namespaces": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "gitopsPrincipals": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "type": "object", "additionalProperties": { "type": "string" } },
+                "limits": { "type": "object", "additionalProperties": { "type": "string" } }
+              },
+              "additionalProperties": false
+            },
+            "podDisruptionBudget": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "minAvailable": { "type": ["integer", "string"] },
+                "maxUnavailable": { "type": ["integer", "string"] }
+              },
+              "additionalProperties": false
+            }
           },
           "additionalProperties": false
         }

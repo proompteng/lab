@@ -169,7 +169,8 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     })
     await sql`UPDATE memories.entries SET embedding = '[0,0,0]'::vector WHERE id = ${note.id}::uuid`.execute(db)
 
-    const search = (query: string) => store.retrieve({ namespace, query }, undefined, { readOnly: true })
+    const search = async (query: string) =>
+      (await store.retrieve({ namespace, query }, undefined, { readOnly: true })).memories
     const matches = await search('Grafana trace receipt verifies workload attribution')
     expect(matches.map(({ id }) => id)).toEqual([note.id])
     expect(matches[0]?.distance).toBeUndefined()
@@ -198,7 +199,8 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     const args = { namespace, query: 'Kargo image digest rollout receipt' }
     await expect(offline.retrieve(args, undefined, { readOnly: true })).rejects.toThrow('embeddings offline')
 
-    const matches = await offline.retrieve(args, undefined, { readOnly: true, mode: 'lexical' })
+    const { memories: matches, status } = await offline.retrieve(args, undefined, { readOnly: true, mode: 'lexical' })
+    expect(status).toEqual({ state: 'ready', canonical: 'ready', knowledge: 'disabled' })
     expect(matches.map(({ id }) => id)).toEqual([note.id])
     expect(matches[0]?.distance).toBeUndefined()
     const row = await db
@@ -408,7 +410,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       await store.retire({ ...input, id: old.id.toUpperCase(), replacementId: replacement.id.toUpperCase() }),
     ).toEqual(first)
     expect(
-      (await store.retrieve({ query: 'MCTS old instruction', namespace: 'memory-evaluation' })).some(
+      (await store.retrieve({ query: 'MCTS old instruction', namespace: 'memory-evaluation' })).memories.some(
         (row) => row.id === old.id,
       ),
     ).toBe(false)

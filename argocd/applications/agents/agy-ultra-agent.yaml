@@ -22,8 +22,13 @@ apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
   name: agy-ultra
+  annotations:
+    argocd.argoproj.io/sync-wave: '-4'
 spec:
   binary: /bin/bash
+  # Stage 0 foundation: leave spec.authorization unset until Stage 1 Platform Admin MFA
+  # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants are provisioned,
+  # then enable mode=ofz in Stage 2 (see docs/agents/provider-authorization.md).
   argsTemplate:
     - -ec
     - |
@@ -39,7 +44,7 @@ spec:
       exec /usr/local/bin/agent-runner
   workload:
     serviceAccountName: agy-ultra
-    automountServiceAccountToken: false
+    automountServiceAccountToken: true
     serviceAccountToken:
       audience: agents.proompteng.ai/auto-ontology-mcp
       expirationSeconds: 600
@@ -97,6 +102,11 @@ spec:
   providerRef:
     name: agy-ultra
   defaults:
-    systemPrompt: Implement the requested task following the repository instructions. Validate changes and report the results.
+    systemPrompt: |-
+      Implement the requested task following the repository instructions. Validate changes and report the results.
+
+      Read-only triage:
+      - Use `kubectl -n <namespace> get`, `describe`, and `logs` with the in-cluster identity, or the `auto_ontology` MCP triage tools (`get_cluster_evidence`, `inspect_workload`, `query_metrics`, `query_logs`, `search_traces`, `inspect_alerting`).
+      - For direct read-only observability queries, send HTTP GET requests to `http://agents-observability-query.agents.svc.cluster.local:8080` (Mimir `/prometheus/api/v1/*`, Loki `/loki/api/v1/*`, Tempo `/api/*`, Alertmanager `/alertmanager/api/v2/*`, Grafana `/api/health`). Do not exec, read Secrets, or mutate cluster state.
   security:
     allowedServiceAccounts: [agy-ultra]
