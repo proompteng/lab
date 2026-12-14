@@ -127,6 +127,7 @@ export {
   type RelayPreparedExecution,
 } from './relay-boundary'
 export { createSteeringRunnerBoundary, type SteeringRunnerBoundary } from './steering-boundary'
+export { createPostgresOperationReceiptStore, type PostgresOperationReceiptStoreOptions } from './postgres-store'
 export {
   createInMemoryOperationReceiptStore,
   createInMemoryOperationResultStore,
