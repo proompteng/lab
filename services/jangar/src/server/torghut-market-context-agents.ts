@@ -22,6 +22,7 @@ import { resolveFailureCategoryFromMetadata, resolveFailureSignal } from '~/serv
 import * as runIdentity from '~/server/torghut-market-context-run-identity'
 import {
   resolveMarketContextIngestAuthConfig,
+  DEFAULT_MARKET_CONTEXT_PROVIDER,
   resolveMarketContextRuntimeConfig,
 } from '~/server/torghut-market-context-config'
 import { normalizeTorghutSymbol } from '~/server/torghut-symbols'
@@ -207,15 +208,6 @@ type MarketContextRunStatusPayload = {
 const IN_CLUSTER_SERVICE_ACCOUNT_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
 const IN_CLUSTER_SERVICE_ACCOUNT_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
 
-const parseProviderChain = (value: string | undefined, fallback: string[]) => {
-  if (!value) return fallback
-  const providers = value
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
-  return providers.length > 0 ? providers : fallback
-}
-
 const parseTimestamp = (value: unknown): Date | null => {
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
   if (typeof value !== 'string') return null
@@ -336,9 +328,7 @@ const resolveSettings = () => {
   return {
     newsMaxFreshnessSeconds: config.newsMaxFreshnessSeconds,
     batchRequireOpenSession: config.batchRequireOpenSession,
-    batchTradingStatusUrl: config.batchTradingStatusUrl,
-    batchTradingStatusTimeoutMs: config.batchTradingStatusTimeoutMs,
-    providerChain: parseProviderChain(config.providerChain.join(','), ['codex-spark', 'codex']),
+    providerChain: config.providerChain,
     providerFailureThreshold: config.providerFailureThreshold,
     providerCooldownSeconds: config.providerCooldownSeconds,
     onDemandDispatchEnabled: config.onDemandDispatchEnabled,
@@ -368,7 +358,7 @@ const buildMissingContext = (params: { domain: MarketContextProviderDomain; symb
     payload: {
       symbol: params.symbol,
       domain: params.domain,
-      provider: resolveSettings().providerChain[0] ?? 'codex-spark',
+      provider: resolveSettings().providerChain[0] ?? DEFAULT_MARKET_CONTEXT_PROVIDER,
       status: 'missing',
     },
     citations: [] as MarketContextProviderCitation[],
@@ -585,7 +575,7 @@ const buildDegradedSnapshotMetadata = (params: {
 }) => {
   const payload = { ...params.snapshot.payload }
   const riskFlags = new Set(params.snapshot.riskFlags)
-  const preferredProvider = params.providerChain[0] ?? 'codex-spark'
+  const preferredProvider = params.providerChain[0] ?? DEFAULT_MARKET_CONTEXT_PROVIDER
   payload.provider = params.snapshot.provider ?? payload.provider ?? preferredProvider
   payload.providerChain = params.providerChain
   payload.lastSuccessfulAsOfUtc = toIso(params.snapshot.asOf)
@@ -905,7 +895,7 @@ export const startMarketContextProviderRun = async (input: RunStartPayload) => {
   if (!symbol) throw new Error('symbol is required')
   const requestId = parseNonEmptyString(input.requestId) ?? randomUUID()
   const runName = parseNonEmptyString(input.runName)
-  const provider = parseNonEmptyString(input.provider) ?? 'codex-spark'
+  const provider = parseNonEmptyString(input.provider) ?? DEFAULT_MARKET_CONTEXT_PROVIDER
   const reason = parseNonEmptyString(input.reason)
   const metadata = coercePayload(input.metadata)
   const status = coerceLifecycleStatus('started', 'started')
@@ -1461,54 +1451,6 @@ const coerceBatchIngestItems = (input: IngestPayload): IngestBatchItem[] | null 
   })
 }
 
-const parseMarketOpenValue = (value: unknown): boolean | null => {
-  if (typeof value === 'boolean') return value
-  if (typeof value === 'number') {
-    if (value === 1) return true
-    if (value === 0) return false
-    return null
-  }
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase()
-    if (['true', '1', 'yes', 'on', 'open'].includes(normalized)) return true
-    if (['false', '0', 'no', 'off', 'closed'].includes(normalized)) return false
-  }
-  return null
-}
-
-const resolveMarketSessionOpenFromPayload = (value: unknown): boolean | null => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const row = value as Record<string, unknown>
-  const direct = parseMarketOpenValue(row.market_session_open)
-  if (direct !== null) return direct
-  const continuity =
-    row.signal_continuity && typeof row.signal_continuity === 'object' && !Array.isArray(row.signal_continuity)
-      ? (row.signal_continuity as Record<string, unknown>)
-      : null
-  if (!continuity) return null
-  return parseMarketOpenValue(continuity.market_session_open)
-}
-
-const resolveTradingSessionOpen = async (settings: ReturnType<typeof resolveSettings>): Promise<boolean | null> => {
-  if (!settings.batchTradingStatusUrl.trim()) return null
-
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), settings.batchTradingStatusTimeoutMs)
-  try {
-    const response = await fetch(settings.batchTradingStatusUrl, {
-      headers: { accept: 'application/json' },
-      signal: controller.signal,
-    })
-    if (!response.ok) return null
-    const payload = (await response.json().catch(() => null)) as unknown
-    return resolveMarketSessionOpenFromPayload(payload)
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timeout)
-  }
-}
-
 export const ingestMarketContextProviderResult = async (input: IngestPayload) => {
   const db = await resolveDbWithMigrations()
   if (!db) throw new Error('DATABASE_URL is not configured')
@@ -1518,7 +1460,9 @@ export const ingestMarketContextProviderResult = async (input: IngestPayload) =>
   if (!domain) throw new Error('domain must be news; fundamentals market-context runs are retired')
 
   const provider =
-    typeof input.provider === 'string' && input.provider.trim().length > 0 ? input.provider.trim() : 'codex-spark'
+    typeof input.provider === 'string' && input.provider.trim().length > 0
+      ? input.provider.trim()
+      : DEFAULT_MARKET_CONTEXT_PROVIDER
   const runName = typeof input.runName === 'string' && input.runName.trim().length > 0 ? input.runName.trim() : null
   const runStatus = coerceRunStatus(input.runStatus)
   const lifecycleStatus = coerceLifecycleStatus(input.runStatus, runStatus)
@@ -1543,66 +1487,52 @@ export const ingestMarketContextProviderResult = async (input: IngestPayload) =>
   })
   if (batchItems) {
     if (settings.batchRequireOpenSession) {
-      const marketOpen = await resolveTradingSessionOpen(settings)
-      if (marketOpen !== true) {
-        const skipped = marketOpen === false ? 'market_closed' : 'market_session_unavailable'
-        await executeDbTransaction(db, async (trx) => {
-          await upsertRunLifecycleFromIngest({
-            trx,
-            requestId,
-            symbol: '*',
-            domain,
-            runName,
-            provider,
-            lifecycleStatus: 'cancelled',
-            metadata: {
-              ...metadata,
-              batch: {
-                processedSymbols: 0,
-                updatedSymbols: 0,
-                failedSymbols: 0,
-              },
-              skipped,
-            },
-            runError: null,
-            now,
-          })
-
-          await upsertFinalizeEventFromIngest({
-            trx,
-            requestId,
-            now,
-            payload: {
-              runStatus: 'cancelled',
-              batch: {
-                processedSymbols: 0,
-                updatedSymbols: 0,
-                failedSymbols: 0,
-              },
-              skipped,
-              metadata,
-            },
-          })
+      const skipped = 'market_session_unavailable'
+      const batch = { processedSymbols: 0, updatedSymbols: 0, failedSymbols: 0 }
+      await executeDbTransaction(db, async (trx) => {
+        await upsertRunLifecycleFromIngest({
+          trx,
+          requestId,
+          symbol: '*',
+          domain,
+          runName,
+          provider,
+          lifecycleStatus: 'cancelled',
+          metadata: {
+            ...metadata,
+            batch,
+            skipped,
+          },
+          runError: null,
+          now,
         })
 
-        recordTorghutMarketContextBatchRun({ domain, outcome: `skipped_${skipped}` })
-        recordTorghutMarketContextBatchRunDurationMs(Date.now() - batchStartMs, { domain })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'processed' })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'updated' })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'failed' })
-
-        return {
-          ok: true,
-          domain,
-          runStatus,
+        await upsertFinalizeEventFromIngest({
+          trx,
           requestId,
-          batch: {
-            processedSymbols: 0,
-            updatedSymbols: 0,
-            failedSymbols: 0,
+          now,
+          payload: {
+            runStatus: 'cancelled',
+            batch,
+            skipped,
+            metadata,
           },
-          skipped,
-        }
+        })
+      })
+
+      recordTorghutMarketContextBatchRun({ domain, outcome: `skipped_${skipped}` })
+      recordTorghutMarketContextBatchRunDurationMs(Date.now() - batchStartMs, { domain })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'processed' })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'updated' })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'failed' })
+
+      return {
+        ok: true,
+        domain,
+        runStatus,
+        requestId,
+        batch,
+        skipped,
       }
     }
 

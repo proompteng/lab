@@ -2,7 +2,9 @@ import { parentPort } from 'node:worker_threads'
 import { NodeRuntime } from '@effect/platform-node'
 import { Cause, Effect, Layer, Logger, Match, Queue, Result } from 'effect'
 
+import { retainOwnedWorkerEntryTarget } from './jev/decision'
 import { constructExecutionDecision, constructObserveShadowDecision } from './shadow-decision'
+import { sampleRuntimeMemory } from './telemetry-memory'
 import type {
   DecisionConstructionJob,
   DecisionConstructionReply,
@@ -37,6 +39,14 @@ export const constructDecision = (request: DecisionConstructionRequest) =>
     }),
   )
 
+const withOwnedWorkerEntryTarget = (request: DecisionConstructionRequest): DecisionConstructionRequest => {
+  const target = retainOwnedWorkerEntryTarget(request.input.compiledDecision)
+  if (target === undefined) return request
+  return request._tag === 'Observe'
+    ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
+    : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } }
+}
+
 if (parentPort !== null) {
   const port = parentPort
   const requests = Effect.gen(function* () {
@@ -56,10 +66,14 @@ if (parentPort !== null) {
     )
     return yield* Effect.forever(
       Queue.take(queue).pipe(
-        Effect.flatMap(({ id, request }) =>
-          constructDecision(request).pipe(
+        Effect.flatMap(({ id, request, ownedEntryTarget }) =>
+          constructDecision(ownedEntryTarget === true ? withOwnedWorkerEntryTarget(request) : request).pipe(
             Effect.flatMap((response) =>
-              Effect.sync(() => port.postMessage({ id, response } satisfies DecisionConstructionReply)),
+              sampleRuntimeMemory.pipe(
+                Effect.flatMap((memory) =>
+                  Effect.sync(() => port.postMessage({ id, response, memory } satisfies DecisionConstructionReply)),
+                ),
+              ),
             ),
           ),
         ),

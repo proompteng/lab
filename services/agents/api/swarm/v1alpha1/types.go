@@ -20,22 +20,106 @@ type Swarm struct {
 	Status SwarmStatus `json:"status,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="has(self.coordination) || (has(self.owner) && has(self.domains) && has(self.objectives) && has(self.mode) && has(self.discovery) && has(self.delivery) && has(self.execution))",message="coordination or a legacy mission spec is required"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.coordination) || (has(self.coordination) && self.coordination == oldSelf.coordination)",message="coordination is immutable once set; use the swarm API to manage members"
 type SwarmSpec struct {
-	Owner        SwarmOwner         `json:"owner"`
+	Owner        *SwarmOwner        `json:"owner,omitempty"`
 	Integrations *SwarmIntegrations `json:"integrations,omitempty"`
 	// +kubebuilder:validation:MinItems=1
-	Domains []string `json:"domains"`
+	Domains []string `json:"domains,omitempty"`
 	// +kubebuilder:validation:MinItems=1
-	Objectives []string `json:"objectives"`
+	Objectives []string `json:"objectives,omitempty"`
 	// +kubebuilder:validation:Enum=assisted;lights-out
-	Mode      string         `json:"mode"`
-	Timezone  string         `json:"timezone,omitempty"`
-	Cadence   *SwarmCadence  `json:"cadence,omitempty"`
-	Discovery SwarmDiscovery `json:"discovery"`
-	Delivery  SwarmDelivery  `json:"delivery"`
-	Risk      *SwarmRisk     `json:"risk,omitempty"`
-	Mission   *SwarmMission  `json:"mission,omitempty"`
-	Execution SwarmExecution `json:"execution"`
+	Mode         string             `json:"mode,omitempty"`
+	Timezone     string             `json:"timezone,omitempty"`
+	Cadence      *SwarmCadence      `json:"cadence,omitempty"`
+	Discovery    *SwarmDiscovery    `json:"discovery,omitempty"`
+	Delivery     *SwarmDelivery     `json:"delivery,omitempty"`
+	Risk         *SwarmRisk         `json:"risk,omitempty"`
+	Mission      *SwarmMission      `json:"mission,omitempty"`
+	Execution    *SwarmExecution    `json:"execution,omitempty"`
+	Coordination *SwarmCoordination `json:"coordination,omitempty"`
+	Monitor      *SwarmMonitor      `json:"monitor,omitempty"`
+}
+
+type SwarmCoordination struct {
+	// +kubebuilder:validation:MaxLength=160
+	Title string `json:"title,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	Brief       string             `json:"brief"`
+	Coordinator SwarmWorkerProfile `json:"coordinator"`
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=31
+	Workers []SwarmWorker `json:"workers,omitempty"`
+	// Profiles are the trust boundary for delegation. Workers can use only these Agents and models.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	Providers []SwarmProvider `json:"providers"`
+	Vcs       *SwarmVcs       `json:"vcs,omitempty"`
+	// +kubebuilder:validation:MaxLength=253
+	WorkspaceStorageClassName *string `json:"workspaceStorageClassName,omitempty"`
+	SteerMentions             bool    `json:"steerMentions,omitempty"`
+}
+
+type SwarmWorkerProfile struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Provider string `json:"provider"`
+	// +kubebuilder:validation:MaxLength=128
+	Model string `json:"model,omitempty"`
+	// +kubebuilder:validation:Enum=inherit;share;branch
+	Workspace string `json:"workspace,omitempty"`
+}
+
+type SwarmWorker struct {
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9_-]{0,23}$`
+	// +kubebuilder:validation:XValidation:rule="self != 'all' && self != 'coordinator' && !self.startsWith('coordinator-') && self != 'human' && self != 'monitor'",message="reserved swarm member name"
+	Name               string `json:"name"`
+	SwarmWorkerProfile `json:",inline"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	Brief string `json:"brief"`
+}
+
+type SwarmProvider struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	AgentRef string `json:"agentRef"`
+	// The first model is the default. Omit to use the AgentProvider default only.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=128
+	Models []string `json:"models,omitempty"`
+}
+
+type SwarmVcs struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ProviderRef string `json:"providerRef"`
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$`
+	// +kubebuilder:validation:MaxLength=253
+	Repository string `json:"repository"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	BaseBranch string `json:"baseBranch"`
+}
+
+type SwarmMonitor struct {
+	Enabled *bool `json:"enabled,omitempty"`
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=86400
+	StaleAfterSeconds int `json:"staleAfterSeconds,omitempty"`
+	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=3600
+	CheckIntervalSeconds int  `json:"checkIntervalSeconds,omitempty"`
+	Steer                bool `json:"steer,omitempty"`
 }
 
 type SwarmOwner struct {
@@ -149,6 +233,10 @@ type SwarmTargetRef struct {
 }
 
 type SwarmStatus struct {
+	Title string `json:"title,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	Members                  []SwarmMemberStatus      `json:"members,omitempty"`
 	Phase                    string                   `json:"phase,omitempty"`
 	ObservedGeneration       int64                    `json:"observedGeneration,omitempty"`
 	UpdatedAt                *metav1.Time             `json:"updatedAt,omitempty"`
@@ -167,6 +255,31 @@ type SwarmStatus struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	StageStates map[string]apiextensionsv1.JSON `json:"stageStates,omitempty"`
 	Conditions  []metav1.Condition              `json:"conditions,omitempty"`
+}
+
+type SwarmMemberStatus struct {
+	Name string `json:"name"`
+	// +kubebuilder:validation:Enum=waiting;working;stopped;killed
+	State        string `json:"state"`
+	Provider     string `json:"provider"`
+	Model        string `json:"model,omitempty"`
+	AgentRunName string `json:"agentRunName,omitempty"`
+	RunPhase     string `json:"runPhase,omitempty"`
+	// +kubebuilder:validation:Enum=inherit;share;branch
+	WorkspaceMode    string `json:"workspaceMode"`
+	WorkspaceClaim   string `json:"workspaceClaim,omitempty"`
+	WorkspaceCleanup string `json:"workspaceCleanup,omitempty"`
+	Branch           string `json:"branch,omitempty"`
+	BaseBranch       string `json:"baseBranch,omitempty"`
+	SpawnedBy        string `json:"spawnedBy"`
+	ForkedFrom       string `json:"forkedFrom,omitempty"`
+	// Board int64 cursors are strings to preserve all bits in JSON clients.
+	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]{0,18})$`
+	ParkedSinceSeq string `json:"parkedSinceSeq,omitempty"`
+	// +kubebuilder:validation:Pattern=`^(0|[1-9][0-9]{0,18})$`
+	LastPostSeq string       `json:"lastPostSeq,omitempty"`
+	LastPostAt  *metav1.Time `json:"lastPostAt,omitempty"`
+	Unresolved  bool         `json:"unresolved"`
 }
 
 type SwarmRequirementsStatus struct {

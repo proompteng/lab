@@ -22,6 +22,7 @@ import {
 import { legacyReconciliationIdSchemaVersion } from '../execution/legacy-wire'
 import { Sha256Schema, StrictNonEmptyStringSchema } from '../schemas'
 import { isProtectedEntryTarget } from '../strategy/runtime-decision'
+import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { SystemAssessmentError } from './economics'
 
 export const ProtectionIntentEvidenceSchema = Schema.Struct({
@@ -73,7 +74,7 @@ export const executionPositionDirections = (plans: ReadonlyMap<string, Execution
         ? binding.positions.find((position) => position.symbol === plan.target.symbol)
         : undefined
     const short =
-      funded?.schemaVersion === 'bayn.jev-short-funded-exit-plan.v1' ||
+      (funded !== undefined && isShortExitPlan(funded)) ||
       (decision?.schemaVersion === 'bayn.jev-exit-target.v5' &&
         decision.evidence.portfolio.brokerState.positions.some(
           (position) => position.symbol === plan.target.symbol && BigInt(position.quantityAtoms) < 0n,
@@ -120,11 +121,42 @@ export const executionOrderPlans = (
   Result.gen(function* () {
     const plans = new Map<string, ExecutionOrderPlan>()
     const documents = new Map(decisions.map(({ document }) => [document.contentHash, document]))
+    // A mandate close has no entry hash. Only a unique protected entry in its cycle can own the fill.
+    const entriesByCycle = Map.groupBy(
+      [...documents.values()].filter((entry) => entry.dispatchable && isProtectedEntryTarget(entry.strategyDecision)),
+      (entry) => entry.bindings.cycleId,
+    )
     for (const { document } of decisions)
       for (const [index, intentId] of document.orderedIntentIds.entries()) {
         if (plans.has(intentId))
           return yield* Result.fail(new SystemAssessmentError({ message: 'Ambiguous execution intent ownership' }))
-        plans.set(intentId, yield* orderedExecutionPlan(document, index))
+        const plan = yield* orderedExecutionPlan(document, index)
+        const entries =
+          document.strategyDecision?.schemaVersion === 'bayn.execution-flat-target.v1'
+            ? entriesByCycle.get(document.bindings.cycleId)
+            : undefined
+        if (entries === undefined) {
+          plans.set(intentId, plan)
+          continue
+        }
+        const [entry, duplicate] = entries.filter((candidate) =>
+          candidate.targetPlan.intentTargets.some((target) => target.symbol === plan.target.symbol),
+        )
+        if (
+          entry === undefined ||
+          duplicate !== undefined ||
+          entry.bindings.accountId !== document.bindings.accountId ||
+          entry.bindings.authorityGenerationHash !== document.bindings.authorityGenerationHash ||
+          entry.bindings.strategyProtocolHash !== document.bindings.strategyProtocolHash ||
+          entry.createdAt > document.createdAt ||
+          entry.targetPlan.intentTargets.some(
+            (target) => target.symbol === plan.target.symbol && target.side === plan.target.side,
+          )
+        )
+          return yield* Result.fail(
+            new SystemAssessmentError({ message: 'Mandate close lacks a unique matching cycle entry' }),
+          )
+        plans.set(intentId, { ...plan, positionOwnerDecisionId: entry.contentHash })
       }
     for (const evidence of protectionIntents) {
       const { sourceHash, ...material } = evidence
@@ -170,12 +202,8 @@ export const executionOrderPlans = (
         plan.decisionHash !== document.bindings.strategyDecisionHash ||
         plan.policyHash !== document.bindings.policyHash ||
         plan.strategyName !== document.bindings.strategyName ||
-        plan.side !==
-          (entryPlan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1'
-            ? OrderSide.Buy
-            : OrderSide.Sell) ||
-        isEquityShortProtection(terms) !==
-          (entryPlan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1') ||
+        plan.side !== (isShortExitPlan(entryPlan) ? OrderSide.Buy : OrderSide.Sell) ||
+        isEquityShortProtection(terms) !== isShortExitPlan(entryPlan) ||
         plan.createdAt < document.createdAt ||
         risk.decidedAt < plan.createdAt ||
         risk.expiresAt <= risk.decidedAt ||

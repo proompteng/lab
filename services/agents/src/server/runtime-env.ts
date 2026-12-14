@@ -1,38 +1,11 @@
-import { Context, Data, Effect, Layer } from 'effect'
-
 export type EnvSource = Record<string, string | undefined>
-
-export class AgentsEnvConfigError extends Data.TaggedError('AgentsEnvConfigError')<{
-  readonly name: string
-  readonly value: string
-  readonly reason: 'invalid-boolean' | 'invalid-positive-int'
-}> {}
-
-export type AgentsRuntimeEnvService = {
-  read: (name: string) => Effect.Effect<string | null>
-  readRaw: (name: string) => Effect.Effect<string | undefined>
-}
-
-export class AgentsRuntimeEnv extends Context.Service<AgentsRuntimeEnv, AgentsRuntimeEnvService>()(
-  'AgentsRuntimeEnv',
-) {}
 
 export const normalizeEnvValue = (value: string | undefined | null) => {
   const normalized = value?.trim()
   return normalized && normalized.length > 0 ? normalized : null
 }
 
-export const makeAgentsRuntimeEnv = (env: EnvSource): AgentsRuntimeEnvService => ({
-  read: (name) => Effect.sync(() => normalizeEnvValue(env[name])),
-  readRaw: (name) => Effect.sync(() => env[name]),
-})
-
-export const AgentsRuntimeEnvLive = Layer.succeed(AgentsRuntimeEnv, makeAgentsRuntimeEnv(process.env))
-
-export const readAgentsEnv = (env: EnvSource, name: string) => Effect.runSync(makeAgentsRuntimeEnv(env).read(name))
-
-export const readAgentsRawEnv = (env: EnvSource, name: string) =>
-  Effect.runSync(makeAgentsRuntimeEnv(env).readRaw(name))
+export const readAgentsEnv = (env: EnvSource, name: string) => normalizeEnvValue(env[name])
 
 export const parseBooleanEnv = (value: string | undefined | null, fallback: boolean) => {
   const normalized = normalizeEnvValue(value)?.toLowerCase()

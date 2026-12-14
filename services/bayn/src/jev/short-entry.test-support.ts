@@ -4,22 +4,39 @@ import { canonicalHashV1Result } from '../hash'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, makeJevBatchResult } from './batch'
 import { decodeJevResponse, prepareJevRequest } from './contract'
 import { decideJevEntry } from './decision'
-import { entryCompletionFixture } from './entry-inference.test-support'
+import { entryCompletionFixture, fixtureShortAnswers } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevBatchResult, nativeJevFixture } from './native.test-support'
 import { makeJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
+import { defaultJevProtocolDocument } from './protocol'
 import { makeJevTradingSignalBatch } from './trading-signals'
 
 /** Synthetic provider responses exercise the actual native receipt, selection and execution contracts. */
-export const shortNativeEntryFixture = (accountId = 'jev-native-short-test') =>
+export const shortNativeEntryFixture = (
+  accountId = 'jev-native-short-test',
+  protocolDocument: unknown = defaultJevProtocolDocument,
+  momentum = true,
+) =>
   Result.gen(function* () {
-    const native = nativeJevFixture(JevPurpose.Entry, undefined, accountId)
+    const native = nativeJevFixture(
+      JevPurpose.Entry,
+      undefined,
+      accountId,
+      protocolDocument,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      momentum,
+      true,
+    )
     const observedAt = native.observation.payload.observedAt
-    const observation = (yield* makeJevObservation({
+    const ownedObservation = yield* makeJevObservation({
       ...native.input,
       equityShortEligibility: { AAPL: shortEligibilityFixture(accountId, 'AAPL', observedAt) },
-    })).payload
+    })
+    const observation = ownedObservation.payload
     const at = new Date(Date.parse(observedAt) + 100).toISOString()
     const batchPlan = yield* makeJevTradingSignalBatch({
       observation,
@@ -46,19 +63,7 @@ export const shortNativeEntryFixture = (accountId = 'jev-native-short-test') =>
       const prepared = yield* prepareJevRequest(disposition.jevRequest)
       const response = yield* decodeJevResponse(prepared.request, {
         model: prepared.request.model,
-        answers: Object.fromEntries(
-          Object.keys(prepared.request.questions).map((name) => [
-            name,
-            {
-              type: 'noul',
-              noul:
-                (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
-                !name.endsWith('_target_obstructed')
-                  ? 0.9
-                  : 0.1,
-            },
-          ]),
-        ),
+        answers: fixtureShortAnswers(prepared.request),
         usage: { input_tokens: 200, output_tokens: 0 },
       })
       const receipt = yield* makeJevEvaluationReceipt(request.request, {
@@ -97,5 +102,5 @@ export const shortNativeEntryFixture = (accountId = 'jev-native-short-test') =>
     })
     const evidence = { observation, batchPlan, batchResult, decidedAt: at }
     const decision = yield* decideJevEntry(evidence)
-    return { ...native, observation, batchPlan, batchResult, evidence, decision }
+    return { ...native, observation, ownedObservation, batchPlan, batchResult, evidence, decision }
   })

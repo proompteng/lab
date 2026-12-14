@@ -70,11 +70,15 @@ type AgentList struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Agent",type=string,JSONPath=`.spec.agentRef.name`
-// +kubebuilder:printcolumn:name="Succeeded",type=string,JSONPath=`.status.conditions[?(@.type=="Succeeded")].status`
-// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Succeeded")].reason`
-// +kubebuilder:printcolumn:name="StartTime",type=date,JSONPath=`.status.startedAt`
-// +kubebuilder:printcolumn:name="CompletionTime",type=date,JSONPath=`.status.finishedAt`
-// +kubebuilder:printcolumn:name="Runtime",type=string,JSONPath=`.spec.runtime.type`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Job",type=string,JSONPath=`.status.runtimeRef.name`,description="Backing Job name or other runtime reference"
+// +kubebuilder:printcolumn:name="Head",type=string,JSONPath=`.status.vcs.headBranch`
+// +kubebuilder:printcolumn:name="Blocked",type=string,JSONPath=`.status.conditions[?(@.type=="Blocked")].reason`
+// +kubebuilder:printcolumn:name="Succeeded",type=string,JSONPath=`.status.conditions[?(@.type=="Succeeded")].status`,priority=1
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Succeeded")].reason`,priority=1
+// +kubebuilder:printcolumn:name="StartTime",type=date,JSONPath=`.status.startedAt`,priority=1
+// +kubebuilder:printcolumn:name="CompletionTime",type=date,JSONPath=`.status.finishedAt`,priority=1
+// +kubebuilder:printcolumn:name="Runtime",type=string,JSONPath=`.spec.runtime.type`,priority=1
 type AgentRun struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -332,10 +336,20 @@ type AgentProviderWorkloadSpec struct {
 	Image string `json:"image,omitempty"`
 	// Resources are provider-owned default resource requirements for AgentRun Jobs.
 	Resources *WorkloadResources `json:"resources,omitempty"`
+	// Volumes mount provider-owned persistent volume claims into AgentRun Jobs.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(volume, volume.type == 'pvc' && has(volume.claimName) && volume.claimName != '')",message="Provider volumes must reference persistent volume claims"
+	Volumes []WorkloadVolume `json:"volumes,omitempty"`
 	// ServiceAccountName is the provider-owned default service account for AgentRun Jobs.
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	// AutomountServiceAccountToken controls the Kubernetes API token when the Job uses
+	// ServiceAccountName. Without an override, projecting a separate token disables automount.
+	AutomountServiceAccountToken *bool `json:"automountServiceAccountToken,omitempty"`
 	// ServiceAccountToken projects a short-lived, audience-bound token into runner Jobs.
 	ServiceAccountToken *AgentProviderServiceAccountTokenSpec `json:"serviceAccountToken,omitempty"`
+	// AdditionalServiceAccountTokens project other audiences at distinct mount paths.
+	// +kubebuilder:validation:MaxItems=8
+	AdditionalServiceAccountTokens []AgentProviderServiceAccountTokenSpec `json:"additionalServiceAccountTokens,omitempty"`
 }
 
 type AgentProviderServiceAccountTokenSpec struct {

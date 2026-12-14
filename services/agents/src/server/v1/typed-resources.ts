@@ -2,6 +2,7 @@ import { Context, Data, Effect, Layer } from 'effect'
 
 import { buildDeliveryIdLabels } from '../agent-resource-labels'
 import { resolvePrimitiveKind, type ControlPlaneResourceKind } from '../control-plane-primitive-kinds'
+import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { errorResponse, okResponse, parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, normalizeNamespace } from '../primitives'
@@ -44,13 +45,11 @@ export class TypedResourceKubernetesService extends Context.Service<
   TypedResourceKubernetesServiceShape
 >()('agents/TypedResourceKubernetesService') {}
 
-export type TypedResourceDeps = {
+export type TypedResourceApiDependencies = {
   kubeClient?: KubernetesClient
 }
 
-export type TypedResourceApiDependencies = TypedResourceDeps
-
-export const makeTypedResourceLayer = (deps: TypedResourceDeps = {}) =>
+export const makeTypedResourceLayer = (deps: TypedResourceApiDependencies = {}) =>
   Layer.succeed(TypedResourceKubernetesService, { client: deps.kubeClient ?? createKubernetesClient() })
 
 const parseLimit = (value: string | null) => {
@@ -197,9 +196,31 @@ const normalizeTypedResourcePayload = (expectedKind: string, payload: Record<str
     throw new TypedResourceKindMismatchError({ expectedKind, actualKind: rawKind })
   }
 
+  if (expectedKind === 'AgentRun') {
+    const spec = asRecord(payload.spec)
+    const runtime = asRecord(spec?.runtime)
+    const runtimeType = asString(runtime?.type) ?? ''
+    const rawConfig = runtime?.config
+    if (rawConfig != null && !asRecord(rawConfig)) {
+      throw new TypedResourceInvalidRequestError({ message: 'spec.runtime.config must be an object' })
+    }
+    const workflowSteps = asRecord(spec?.workflow)?.steps
+    try {
+      validateExecutionConfig({
+        runtimeType,
+        runtimeConfig: asRecord(rawConfig),
+        hasWorkflow: Array.isArray(workflowSteps) && workflowSteps.length > 0,
+      })
+    } catch (error) {
+      throw new TypedResourceInvalidRequestError({
+        message: error instanceof Error ? error.message : 'invalid runtime.config.execution',
+      })
+    }
+  }
+
   const namespace = normalizeNamespace(asString(metadataInput.namespace), 'agents')
   const labels = {
-    ...(asRecord(metadataInput.labels) ?? {}),
+    ...asRecord(metadataInput.labels),
     ...buildDeliveryIdLabels(deliveryId),
   }
 
@@ -238,7 +259,7 @@ const describeTypedResourceError = (error: TypedResourceError) => {
 
 const runTypedResourceEffect = async <A>(
   effect: Effect.Effect<A, TypedResourceError, TypedResourceKubernetesService>,
-  deps: TypedResourceDeps,
+  deps: TypedResourceApiDependencies,
 ) => Effect.runPromise(effect.pipe(Effect.provide(makeTypedResourceLayer(deps)), Effect.result))
 
 export const listTypedResourceEffect = (
@@ -373,7 +394,7 @@ export const postTypedResourceEffect = (
 
 export const typedResourceResponse = async (
   effect: Effect.Effect<Record<string, unknown>, TypedResourceError, TypedResourceKubernetesService>,
-  deps: TypedResourceDeps,
+  deps: TypedResourceApiDependencies,
   successStatus = 200,
 ) => {
   const result = await runTypedResourceEffect(effect, deps)

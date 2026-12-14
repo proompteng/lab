@@ -13,7 +13,6 @@ import { executeWorkflowCommands } from '../workflow'
 
 export interface BaseIssueParams {
   parsedPayload: unknown
-  headers: Record<string, string>
   config: WebhookConfig
   executionContext: WorkflowExecutionContext
   deliveryId: string
@@ -112,7 +111,7 @@ const hasAutomationSkipLabel = (labels: IssueOpenedPayload['issue']['labels']) =
   }) ?? false
 
 export const handleIssueOpened = async (params: BaseIssueParams): Promise<WorkflowStage | null> => {
-  const { parsedPayload, headers, config, executionContext, deliveryId, senderLogin } = params
+  const { parsedPayload, config, executionContext, deliveryId, senderLogin } = params
 
   if (!isGithubIssueEvent(parsedPayload)) {
     return null
@@ -226,7 +225,7 @@ export const handleIssueOpened = async (params: BaseIssueParams): Promise<Workfl
 }
 
 export const handleIssueCommentCreated = async (params: BaseIssueParams): Promise<WorkflowStage | null> => {
-  const { parsedPayload, headers, config, executionContext, deliveryId } = params
+  const { parsedPayload, config, executionContext, deliveryId } = params
 
   if (!isGithubIssueCommentEvent(parsedPayload)) {
     return null

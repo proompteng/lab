@@ -66,6 +66,8 @@ spec:
             - name: http
               containerPort: 4096
           env:
+            - name: AGY_CLI_DISABLE_AUTO_UPDATE
+              value: 'true'
             - name: RELAY_CLIENT_SERVICE
               value: opencode
             - name: RELAY_GRPC_TARGET

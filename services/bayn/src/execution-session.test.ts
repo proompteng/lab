@@ -3,7 +3,9 @@ import { describe, expect, test } from 'bun:test'
 
 import { Result, Schema } from 'effect'
 
-import type { MarketCalendarObservation } from './broker/alpaca/model'
+import { normalizeMarketCalendarResult } from './broker/alpaca/normalizers'
+import { makeIntradayCycleDraft, selectIntradayExecutionSession } from './cycle/runner/calendar-decisions'
+import { MarketCalendarObservationSchema, type MarketCalendarObservation } from './broker/alpaca/model'
 import { CycleState, type AutonomousCycle } from './cycle/model'
 import {
   makeCycleDraft,
@@ -20,6 +22,7 @@ import {
 } from './execution-session'
 import { canonicalHashV1Result } from './hash'
 import { strictParseOptions } from './schemas'
+import { loadSharedJevProtocol } from './strategy'
 import { intradayMomentumExecutionModel } from './strategy/intraday-momentum/protocol'
 
 const hash = (character: string): string => character.repeat(64)
@@ -106,6 +109,72 @@ const bind = (overrides: Partial<BindCycleExecutionSessionInput> = {}): Executio
   value(bindCycleExecutionSession(input(overrides)))
 
 describe('intraday execution-session binding', () => {
+  test.each(['2026-11-27', '2026-12-24'])('binds the regular half-day and stops entry at 12:55 ET: %s', (date) => {
+    const hours = value(
+      normalizeMarketCalendarResult(
+        [{ date, open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' }],
+        { start: date, end: date },
+      ),
+    )
+    const old = activeCycle()
+    const policy = old.identity.executionPolicy
+    if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected v3 policy')
+    const observedAt = `${date}T15:02:09.000Z`
+    const session = selectIntradayExecutionSession(hours, policy, observedAt)
+    if (session === undefined) throw new Error('Expected regular equity session')
+    const draft = value(
+      makeIntradayCycleDraft(
+        {
+          cycleBindingId: hash('1'),
+          strategyName: 'jev',
+          strategyProtocolHash: hash('2'),
+          accountId: 'account-1',
+          executionPolicy: policy,
+        },
+        hours,
+        session,
+      ),
+    )
+    const binding = bind({
+      cycle: { ...old, ...draft, createdAt: observedAt, updatedAt: observedAt },
+      executionSessionDate: date,
+      planningBrokerState: { observedAt, contentHash: hash('3') },
+      calendar: hours,
+    })
+    expect(binding.executionSession).toEqual({
+      date,
+      openAt: `${date}T14:30:00.000Z`,
+      closeAt: `${date}T18:00:00.000Z`,
+    })
+    expect(binding.calendar).toEqual(Schema.decodeUnknownSync(MarketCalendarObservationSchema)(hours))
+    expect(binding.submissionCutoffAt).toBe(`${date}T17:55:00.000Z`)
+    expect(selectIntradayExecutionSession(hours, policy, `${date}T17:55:00.000Z`)).toBeUndefined()
+  })
+
+  test('selects the Monday regular session for B0 after the Black Friday cutoff', () => {
+    const friday = '2026-11-27'
+    const monday = '2026-11-30'
+    const hours = value(
+      normalizeMarketCalendarResult(
+        [
+          { date: '2026-11-25', open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+          { date: friday, open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' },
+          { date: monday, open: '09:30', close: '16:00', session_open: '0400', session_close: '2000' },
+        ],
+        { start: '2026-11-25', end: monday },
+      ),
+    )
+    const sharedProtocol = value(loadSharedJevProtocol())
+    const policy = value(makeCycleExecutionPolicyFromModel(sharedProtocol.executionModel))
+    if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected v3 policy')
+    expect(selectIntradayExecutionSession(hours, policy, '2026-11-27T17:55:00.000Z')).toMatchObject({
+      date: monday,
+      openAt: '2026-11-30T14:30:00.000Z',
+      closeAt: '2026-11-30T21:00:00.000Z',
+    })
+    expect(selectIntradayExecutionSession(hours, policy, '2026-11-30T14:30:00.000Z')?.date).toBe(monday)
+  })
+
   test('binds the exact session, warmup, cutoff, broker observation, and content hash', () => {
     const binding = bind()
 

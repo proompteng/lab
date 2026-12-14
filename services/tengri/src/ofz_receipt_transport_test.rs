@@ -14,6 +14,7 @@ struct CheckService {
     concurrent: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     delay_ms: Arc<AtomicU64>,
     database_clock_offset_ms: Arc<AtomicU64>,
+    abort_next_control: Arc<AtomicBool>,
 }
 
 impl tonic::server::UnaryService<CheckRequest> for CheckService {
@@ -34,7 +35,13 @@ impl tonic::server::UnaryService<CheckRequest> for CheckService {
             } else {
                 request.stream_receipt_id.clone()
             };
+            let abort = request.action == Action::CodexControl as i32
+                && request.stream_receipt_id.is_empty()
+                && service.abort_next_control.swap(false, Ordering::SeqCst);
             service.calls.lock().await.push(request);
+            if abort {
+                return Err(Status::aborted("authorization revision changed"));
+            }
             tokio::time::sleep(Duration::from_millis(
                 service.delay_ms.load(Ordering::SeqCst),
             ))
@@ -66,6 +73,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         concurrent: Arc::new(Mutex::new(None)),
         delay_ms: Arc::new(AtomicU64::new(0)),
         database_clock_offset_ms: Arc::new(AtomicU64::new(0)),
+        abort_next_control: Arc::new(AtomicBool::new(false)),
     };
     let incoming = service.clone();
     let server = tokio::spawn(async move {
@@ -111,9 +119,10 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
-            false,
+            AuditScope::Submission,
         )
     }))
     .await;
@@ -148,9 +157,10 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
-            false,
+            AuditScope::Submission,
         )
     }));
     let parallel = tokio::time::timeout(Duration::from_secs(3), parallel)
@@ -171,10 +181,11 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                     action: Action::FilesObserve as i32,
                     resource: Some(resource.clone()),
                     target: "/workspace/file".into(),
-                    stream_receipt_id: String::new()
+                    stream_receipt_id: String::new(),
+                    skip_session_renewal: false,
                 },
                 1,
-                false
+                AuditScope::Submission,
             )
             .await
             .unwrap_err()
@@ -195,9 +206,10 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/other".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
-            false,
+            AuditScope::Submission,
         )
         .await
         .unwrap();
@@ -210,9 +222,10 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
-            false,
+            AuditScope::Submission,
         )
     }))
     .await;
@@ -238,8 +251,13 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         resource: Some(resource.clone()),
         target: "/workspace/cold".into(),
         stream_receipt_id: String::new(),
+        skip_session_renewal: false,
     };
-    let slot = client.receipts.slot(&waiting, 1).await.unwrap();
+    let slot = client
+        .receipts
+        .slot(&waiting, 1, AuditScope::Observation)
+        .await
+        .unwrap();
     let guard = slot.lock().await;
     let calls = service.calls.lock().await.len();
     let expired = tokio::time::timeout(
@@ -251,9 +269,10 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource),
                 target: "/workspace/cold".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
-            false,
+            AuditScope::Submission,
         ),
     )
     .await
@@ -308,7 +327,133 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         assert!(
             calls[before..]
                 .iter()
-                .all(|r| r.action == Action::CodexControl as i32)
+                .all(|r| r.action == Action::CodexControl as i32 && r.skip_session_renewal),
+            "control-permission observations must be passive and never renew human sessions"
+        );
+    }
+    let before_stream = service.calls.lock().await.len();
+    let terminal_principal =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::TerminalControl);
+    let stream_access = authority
+        .access(
+            &terminal_principal,
+            uid,
+            &terminal_principal.context.runtime_epoch,
+            "term-1",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(10));
+    stream_access.require().await.unwrap();
+    stream_access.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stream_access.require().await.unwrap();
+    stream_access.renew_session().await.unwrap();
+    {
+        let calls = service.calls.lock().await;
+        let stream_calls = &calls[before_stream..];
+        assert_eq!(stream_calls.len(), 4);
+        assert!(stream_calls[0].stream_receipt_id.is_empty());
+        assert!(!stream_calls[0].skip_session_renewal);
+        assert!(!stream_calls[1].stream_receipt_id.is_empty());
+        assert!(stream_calls[1].skip_session_renewal);
+        assert!(
+            stream_calls[2].stream_receipt_id.is_empty(),
+            "aged stream receipt must rotate before Ofz's 8-hour limit"
+        );
+        assert!(
+            stream_calls[2].skip_session_renewal,
+            "stream receipt rotation must stay passive"
+        );
+        assert!(
+            stream_calls[3].stream_receipt_id.is_empty() && !stream_calls[3].skip_session_renewal,
+            "explicit terminal interaction must renew session with a fresh non-passive check"
+        );
+    }
+    // Reconnecting an observational stream with a cached receipt must preserve the
+    // original receipt creation age so rotation still occurs before Ofz's 8-hour limit.
+    let before_reconnected = service.calls.lock().await.len();
+    let watch_first = authority
+        .access(
+            &observation,
+            uid,
+            &observation.context.runtime_epoch,
+            "watch-reconnect",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(60));
+    watch_first.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let watch_reconnected = authority
+        .access(
+            &observation,
+            uid,
+            &observation.context.runtime_epoch,
+            "watch-reconnect",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(60));
+    watch_reconnected.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    watch_reconnected.require().await.unwrap();
+    {
+        let calls = service.calls.lock().await;
+        let reconnected = &calls[before_reconnected..];
+        assert_eq!(reconnected.len(), 3);
+        assert!(reconnected[0].stream_receipt_id.is_empty() && reconnected[0].skip_session_renewal);
+        assert!(
+            !reconnected[1].stream_receipt_id.is_empty() && reconnected[1].skip_session_renewal,
+            "reconnected observational stream reuses cached receipt initially"
+        );
+        assert!(
+            reconnected[2].stream_receipt_id.is_empty() && reconnected[2].skip_session_renewal,
+            "reconnected observational stream must rotate based on original cached receipt age"
+        );
+    }
+    let before_preview = service.calls.lock().await.len();
+    let mut preview_obs =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::PreviewAccess);
+    preview_obs.audit_scope = AuditScope::Observation;
+    for _ in 0..2 {
+        authority
+            .access(
+                &preview_obs,
+                uid,
+                &preview_obs.context.runtime_epoch,
+                "/v1/preview/3000/items",
+            )
+            .unwrap()
+            .require()
+            .await
+            .unwrap();
+    }
+    let preview_write =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::PreviewAccess);
+    for _ in 0..2 {
+        authority
+            .access(
+                &preview_write,
+                uid,
+                &preview_write.context.runtime_epoch,
+                "/v1/preview/3000/items",
+            )
+            .unwrap()
+            .require()
+            .await
+            .unwrap();
+    }
+    {
+        let calls = service.calls.lock().await;
+        let preview_calls = &calls[before_preview..];
+        assert_eq!(preview_calls.len(), 4);
+        assert!(preview_calls[0].skip_session_renewal);
+        assert!(
+            preview_calls[1].skip_session_renewal && !preview_calls[1].stream_receipt_id.is_empty()
+        );
+        assert!(
+            preview_calls[2..4]
+                .iter()
+                .all(|r| r.stream_receipt_id.is_empty() && !r.skip_session_renewal),
+            "preview HTTP writes to the same URI must keep distinct durable audits and renew sessions"
         );
     }
     let before_controls = service.calls.lock().await.len();
@@ -343,6 +488,53 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         tonic::Code::PermissionDenied
     );
     assert_eq!(service.calls.lock().await.len(), before_controls + 5);
+    service.allowed.store(true, Ordering::SeqCst);
+
+    service.abort_next_control.store(true, Ordering::SeqCst);
+    authority
+        .access(&control, uid, &control.context.runtime_epoch, "run-status")
+        .unwrap()
+        .require()
+        .await
+        .unwrap();
+    {
+        let calls = service.calls.lock().await;
+        let attempts = &calls[before_controls + 5..];
+        assert_eq!(attempts.len(), 2, "an aborted control check gets one retry");
+        assert!(attempts[0].stream_receipt_id.is_empty());
+        assert_eq!(
+            attempts[0], attempts[1],
+            "the signed request must stay intact"
+        );
+    }
+
+    let before_run = service.calls.lock().await.len();
+    let mut first_run = control.clone();
+    first_run.audit_scope = AuditScope::RunStart(uuid::Uuid::new_v4());
+    let mut second_run = control.clone();
+    second_run.audit_scope = AuditScope::RunStart(uuid::Uuid::new_v4());
+    let check_start = |principal| {
+        authority
+            .access(principal, uid, &control.context.runtime_epoch, "run-status")
+            .unwrap()
+    };
+    check_start(&first_run).require().await.unwrap();
+    check_start(&first_run).require().await.unwrap();
+    check_start(&second_run).require().await.unwrap();
+    service.allowed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        check_start(&first_run).require().await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    {
+        let calls = service.calls.lock().await;
+        let starts = &calls[before_run..];
+        assert_eq!(starts.len(), 4);
+        assert!(starts[0].stream_receipt_id.is_empty());
+        assert!(!starts[1].stream_receipt_id.is_empty());
+        assert!(starts[2].stream_receipt_id.is_empty());
+        assert_eq!(starts[3].stream_receipt_id, starts[1].stream_receipt_id);
+    }
     service.allowed.store(true, Ordering::SeqCst);
 
     service

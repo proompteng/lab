@@ -104,18 +104,26 @@ review the Omni dry-run for unrelated changes before syncing. Read back each pro
 native KVM confinement, disk-error, lifecycle and responsiveness acceptance before releasing the new slot image.
 See the [profile contract and upstream references](../../../services/tengri/seccomp/README.md).
 
-## Ceph HDD write scheduling
+## Ceph HDD write scheduling, block read-ahead, and 100G storage tuning
 
-Turin and Altra apply `ceph-hdd-write-deadline.yaml` to their three Ceph HDDs. Its udev rules match the six verified
-OSD WWIDs, so disk renumbering cannot retarget the setting. They set the `mq-deadline` write expiry to 500 ms,
-matching the read expiry. The kernel checks these soft deadlines between request batches;
-this does not guarantee a 500 ms database commit. See the [Linux scheduler contract](https://docs.kernel.org/block/deadline-iosched.html).
+Turin and Altra apply `ceph-hdd-write-deadline.yaml` to their six verified Ceph HDD WWIDs and to kernel RBD (`rbd[0-9]*`)
+devices. For the six OSD HDDs, the rules set `mq-deadline` `write_expire=500`, `read_ahead_kb=256` (eliminating 8 MiB
+read-ahead amplification on Turin's SATA OSDs), and `nr_requests=256` (matching Altra's SAS HBA queue depth). For KRBD
+devices, the rule sets `read_ahead_kb=256` instead of Linux's 8 MiB default. The kernel checks soft deadlines between
+request batches; this does not guarantee a 500 ms database commit. See the
+[Linux scheduler contract](https://docs.kernel.org/block/deadline-iosched.html).
 
-Use the secret-safe Omni workflow above and require both targets to accept the patch with a Talos
-`--mode no-reboot --dry-run` before syncing. Read back all six scheduler values, verify Ceph recovery and synchronous
-PostgreSQL replication, then compare WAL waits and authenticated Tengri operations under the existing workload.
-Talos reloads the rules and retriggers devices when they change. Restore the rules' `write_expire` assignment to
-`5000` through Omni if the comparison fails. Removing a rule does not reset its previously assigned kernel value.
+Both 100GbE storage hosts also carry `EthernetConfig` (`enp1s0f1np1` on Altra, `ens1f1np1` on Turin) raising RX/TX rings
+from `1024` to `8192` and capping combined RSS channels from `63` to `16` (preventing 126 µs RX ring overflows on 4 MiB
+replicated writes and moving Altra `mlx5` completion IRQs off the CPU 22 `mpt3sas`/1GbE IRQ collision), paired with
+`38-*-storage-sysctls` (`64 MiB` TCP/socket buffers, `netdev_max_backlog=65536`, `netdev_budget=600`, `fq` + `bbr`,
+`vm.dirty_background_bytes=64 MiB`, `vm.dirty_bytes=512 MiB`, and `vm.swappiness=1`).
+
+Use the secret-safe Omni workflow above and require both targets to accept the patches with a Talos
+`--mode no-reboot --dry-run` before syncing. Read back all six HDD scheduler/read-ahead values, `talosctl get ethernetstatus`,
+`/proc/sys/net/*` and `/proc/sys/vm/*`, and monitor NIC `rx_out_of_buffer` / `rx_discards_phy` and TCP retransmit deltas
+under live Ceph traffic. Talos reloads udev rules and retriggers devices when they change; restore explicit prior values
+through Omni if rolling back (removing a udev rule does not reset a previously assigned kernel value).
 
 ## CI scratch reclamation
 
@@ -157,13 +165,14 @@ python3 devices/galactic/omni/podcidr_preflight.py --node talos-192-168-1-85 --m
 ```
 
 The command uses only the `galactic-lan` Kubernetes context. It checks the reviewed three-node membership, readiness,
-distinct allocator `/23` blocks, current pod addresses, Ceph monitor/OSD/PG recovery, and active/standby CephFS MDS
-placement on separate hosts. `--migrated` requires both a `/23` PodCIDR and a 500-pod cap. Without that flag, the
-preparation gate requires a 250-pod cap; retain that cap during any future Node re-registration until network and
-storage acceptance. Exit code 1 means a failed gate; exit code 2 means live evidence could not be established.
+distinct allocator blocks, current pod addresses, Ceph monitor/OSD/PG recovery, and active/standby CephFS MDS
+placement on separate hosts. Pass `--allocator-prefix` to match the verified controller-manager IPv4 mask (default
+`23`). With `--migrated`, the target must have that prefix and its final cap: 500 pods for `/23` or 1000 for `/22`.
+Without `--migrated`, the preparation gate requires a 250-pod cap throughout Node re-registration, until network
+and storage acceptance. Exit code 1 means a failed gate; exit code 2 means live evidence could not be established.
 A peer's existing address-capacity mismatch is reported separately as a warning.
 
-For a future Node re-registration, first merge a template change lowering only the selected target from 500 to 250.
+For another `/23` Node re-registration, first merge a template change lowering only the selected target from 500 to 250.
 Export fresh live credentials, render the changed template, validate it, inspect the Omni sync dry run, and sync it
 using the commands above. Verify the target's `.status.capacity.pods` is `250` before running the preparation gate or
 draining. After its replacement `/23` network and storage pass acceptance, merge the target's return to 500 and repeat
@@ -175,8 +184,11 @@ snapshot does not back up application volumes, and node membership changes must 
 
 The [Turin and Altra maintenance procedure](../../../docs/runbooks/galactic-turin-podcidr-23-migration-plan.md)
 records the rehearsed Node re-registration, workload availability decision, restoration, and recovery sequence.
+The [Turin /22 upgrade plan](../../../docs/runbooks/turin-slash22-podcidr-upgrade.md) covers a future allocator
+change; switching masks before removing the old Turin Node would make it share an allocator block with Ryzen.
 `podcidr_patch.py` renders temporary Omni patches from a drained target's snapshots; `podcidr_cleanup.py` performs
-the guarded CNI cleanup inside the maintenance static pod. Neither tool authorizes a production drain or a Talos reset.
+the guarded CNI cleanup for old `/22`, `/23` or `/24` allocations inside the maintenance static pod. Neither tool
+assigns PodCIDRs or authorizes a production drain or a Talos reset.
 The cleanup waits for asynchronous bridge detachment and fails if ports remain owned; it never removes attached ports.
 
 Check the gate's failure cases with:

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   AGENT_RUNNER_SCHEMA_VERSION,
   buildTemplateContext,
+  normalizeRunnerSpec,
   renderOutputArtifacts,
   renderTemplate,
   resolveAdapter,
@@ -10,6 +11,12 @@ import {
 } from './spec'
 
 describe('agent-runner spec', () => {
+  it('rejects malformed runner specs', () => {
+    for (const spec of [null, [], { provider: 5 }, { provider: 'codex', adapter: { type: 'typo' } }]) {
+      expect(() => normalizeRunnerSpec(spec)).toThrow('agent-runner spec')
+    }
+  })
+
   it('defaults Codex providers to the app-server adapter', () => {
     const adapter = resolveAdapter({ provider: 'codex-runner' })
 
@@ -41,6 +48,44 @@ describe('agent-runner spec', () => {
     const args = adapter.provider.argsTemplate?.map((arg) => renderTemplate(arg, buildTemplateContext(spec)))
     expect(adapter.provider.binary).toBe('/bin/sh')
     expect(args).toEqual(['-c', 'echo verify'])
+  })
+
+  it('resolves the agy-cli adapter with normalized configuration', () => {
+    const adapter = resolveAdapter({
+      provider: 'google',
+      adapter: {
+        type: 'agy-cli',
+        agy: {
+          model: 'gemini-4-neon',
+          effort: 'high',
+          adcAuth: true,
+          quotaProject: 'proompteng',
+          location: 'global',
+        },
+      },
+    })
+
+    expect(adapter).toEqual({
+      type: 'agy-cli',
+      agy: {
+        model: 'gemini-4-neon',
+        effort: 'high',
+        adcAuth: true,
+        quotaProject: 'proompteng',
+        location: 'global',
+      },
+    })
+  })
+
+  it('rejects a malformed agy-cli adapter config', () => {
+    expect(() => normalizeRunnerSpec({ provider: 'google', adapter: { type: 'agy-cli', agy: [] } })).toThrow(
+      'agent-runner spec adapter config must be an object',
+    )
+    for (const adcAuth of ['true', 'false', 1, 0, null]) {
+      expect(() => normalizeRunnerSpec({ provider: 'google', adapter: { type: 'agy-cli', agy: { adcAuth } } })).toThrow(
+        'agent-runner spec adapter.agy.adcAuth must be a boolean',
+      )
+    }
   })
 
   it('rejects providerSpec-only specs instead of silently falling back to exec', () => {

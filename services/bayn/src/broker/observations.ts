@@ -12,6 +12,7 @@ import {
   OrderType,
   PositionSchema,
   TimeInForce,
+  type Order,
 } from '../execution/contracts'
 import {
   Sha256Schema as Sha256,
@@ -47,10 +48,21 @@ const CommonEventInput = {
 export const BrokerEventInputSchema = Schema.TaggedUnion({
   Account: { ...CommonEventInput, account: AccountSnapshotSchema },
   Position: { ...CommonEventInput, position: PositionSchema },
-  Order: { ...CommonEventInput, order: OrderSchema },
+  Order: { ...CommonEventInput, sourceTimestamp: UtcOrderTimestamp, order: OrderSchema },
   Fill: { ...CommonEventInput, sourceTimestamp: UtcOrderTimestamp, fill: FillSchema },
 })
 export type BrokerEventInput = typeof BrokerEventInputSchema.Type
+
+const AccountEventInputSchema = Schema.TaggedStruct('Account', {
+  ...CommonEventInput,
+  account: AccountSnapshotSchema,
+})
+
+const OrderEventInputSchema = Schema.TaggedStruct('Order', {
+  ...CommonEventInput,
+  sourceTimestamp: UtcOrderTimestamp,
+  order: OrderSchema,
+})
 
 export const FillEventInputSchema = Schema.TaggedStruct('Fill', {
   ...CommonEventInput,
@@ -120,18 +132,17 @@ export type BrokerObservationError =
 
 const fail = <A>(error: BrokerObservationError): Result.Result<A, BrokerObservationError> => Result.fail(error)
 
-const decode =
-  <A>(target: ObservationTarget, schema: Schema.Codec<A>) =>
-  (value: unknown): Result.Result<A, BrokerObservationError> =>
+const decode = <A>(target: ObservationTarget, schema: Schema.Codec<A>) => {
+  const run = Schema.decodeUnknownResult(schema, strictParseOptions)
+  return (value: unknown): Result.Result<A, BrokerObservationError> =>
     pipe(
-      Schema.decodeUnknownResult(schema, strictParseOptions)(value),
+      run(value),
       Result.mapError((cause): BrokerObservationError => ({ _tag: 'DecodeFailed', target, cause })),
     )
+}
 
-const decodeEvent = (
-  target: Extract<ObservationTarget, 'account' | 'order'>,
-  value: unknown,
-): Result.Result<BrokerEventInput, BrokerObservationError> => decode(target, BrokerEventInputSchema)(value)
+const decodeAccount = decode('account', AccountEventInputSchema)
+const decodeOrder = decode('order', OrderEventInputSchema)
 const decodeFill = decode('fill', FillEventInputSchema)
 const decodePosition = decode('position', PositionEventInputSchema)
 const decodePositionSnapshot = decode('position-snapshot', PositionSnapshotInputSchema)
@@ -143,22 +154,28 @@ const canonicalHash = (target: ObservationTarget, value: unknown): Result.Result
   )
 
 const canonicalUnsignedIntegerPattern = /^(?:0|[1-9][0-9]*)$/
+const sourceTimestampPattern = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/
+const decodeUtcOrderTimestamp = Schema.decodeResult(UtcOrderTimestamp, strictParseOptions)
+const decodeUtcInstant = Schema.decodeResult(UtcInstant, strictParseOptions)
 
 export const sourceTimestamp = (value: string): Result.Result<string, BrokerObservationError> => {
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
+  const match = sourceTimestampPattern.exec(value)
   if (match === null) return fail({ _tag: 'TimestampInvalid', value })
   return pipe(
-    Schema.decodeResult(UtcOrderTimestamp, strictParseOptions)(`${match[1]}.${(match[2] ?? '').padEnd(9, '0')}Z`),
+    decodeUtcOrderTimestamp(`${match[1]}.${(match[2] ?? '').padEnd(9, '0')}Z`),
     Result.mapError((): BrokerObservationError => ({ _tag: 'TimestampInvalid', value })),
   )
 }
 
-const canonicalInstant = (value: string): Result.Result<string, BrokerObservationError> =>
+const sourceTimestampAndInstant = (
+  value: string,
+): Result.Result<{ readonly occurredAt: string; readonly sourceTimestamp: string }, BrokerObservationError> =>
   pipe(
     sourceTimestamp(value),
     Result.flatMap((timestamp) =>
       pipe(
-        Schema.decodeResult(UtcInstant, strictParseOptions)(`${timestamp.slice(0, 23)}Z`),
+        decodeUtcInstant(`${timestamp.slice(0, 23)}Z`),
+        Result.map((occurredAt) => ({ occurredAt, sourceTimestamp: timestamp })),
         Result.mapError((): BrokerObservationError => ({ _tag: 'TimestampInvalid', value })),
       ),
     ),
@@ -180,6 +197,16 @@ const withoutObservedAt = <A extends { readonly observedAt: string }>(value: A):
   const { observedAt: _observedAt, ...content } = value
   return content
 }
+
+export const orderSourceContentHashResult = (
+  order: Order,
+  brokerUpdatedAt: string,
+): Result.Result<string, BrokerObservationError> =>
+  canonicalHash('order', {
+    schemaVersion: 'bayn.order-source.v3',
+    order: withoutObservedAt(order),
+    brokerUpdatedAt,
+  })
 
 const accountStatus = (account: AlpacaAccount): AccountStatus => {
   if (account.status === AlpacaAccountStatus.AccountClosed) return AccountStatus.Closed
@@ -311,7 +338,7 @@ export const accountObservation = (
       }),
     }),
     Result.flatMap(({ contentHash }) =>
-      decodeEvent('account', {
+      decodeAccount({
         _tag: 'Account',
         broker: Broker.Alpaca,
         accountId: account.accountId,
@@ -443,6 +470,7 @@ export const orderObservation = (
   value: AlpacaOrder,
   evidence: ReadEvidence,
   intentId?: string,
+  verifiedReplacement?: string,
 ): Result.Result<BrokerEventInput, BrokerObservationError> =>
   pipe(
     validateOrderShape(value, evidence),
@@ -451,57 +479,76 @@ export const orderObservation = (
         Result.all({
           orderType: orderType(validated.orderType),
           timeInForce: timeInForce(validated.timeInForce),
-          status: orderStatus(validated.status, validated.filledQuantityAtoms, validated.quantityAtoms),
-          occurredAt: canonicalInstant(validated.updatedAt),
+          status:
+            validated.status === AlpacaOrderStatus.Replaced &&
+            verifiedReplacement === validated.replacedBy &&
+            verifiedReplacement !== undefined
+              ? Result.succeed(OrderStatus.Replaced)
+              : orderStatus(validated.status, validated.filledQuantityAtoms, validated.quantityAtoms),
+          timestamps: sourceTimestampAndInstant(validated.updatedAt),
         }),
-        Result.flatMap(({ occurredAt, orderType: normalizedOrderType, status, timeInForce: normalizedTimeInForce }) => {
-          const order = {
-            schemaVersion: 'bayn.order.v3' as const,
-            accountId: validated.accountId,
-            brokerOrderId: validated.brokerOrderId,
-            clientOrderId: validated.clientOrderId,
-            ...(validated.parentBrokerOrderId === undefined
-              ? {}
-              : { parentBrokerOrderId: validated.parentBrokerOrderId }),
-            ...(intentId === undefined ? {} : { intentId }),
-            symbol: validated.symbol,
-            side: side(validated.side),
+        Result.flatMap(
+          ({
+            timestamps: { occurredAt, sourceTimestamp: normalizedSourceTimestamp },
             orderType: normalizedOrderType,
-            timeInForce: normalizedTimeInForce,
-            ...(validated.quantityAtoms === undefined ? {} : { quantityAtoms: validated.quantityAtoms }),
-            ...(validated.notionalMicros === undefined ? {} : { notionalMicros: validated.notionalMicros }),
-            filledQuantityAtoms: validated.filledQuantityAtoms,
-            ...(validated.limitPriceMicros === undefined ? {} : { limitPriceMicros: validated.limitPriceMicros }),
-            ...(validated.stopPriceMicros === undefined ? {} : { stopPriceMicros: validated.stopPriceMicros }),
             status,
-            observedAt: validated.observedAt,
-          }
-          return pipe(
-            canonicalHash('order', {
-              schemaVersion: 'bayn.order-source.v3',
-              order: withoutObservedAt(order),
-              brokerUpdatedAt: validated.updatedAt,
-            }),
-            Result.flatMap((contentHash) =>
-              decodeEvent('order', {
-                _tag: 'Order',
-                broker: Broker.Alpaca,
-                accountId: order.accountId,
-                sourceEventId: `order:${order.brokerOrderId}:${validated.updatedAt}`,
-                contentHash,
-                occurredAt,
-                observedAt: order.observedAt,
-                order,
-              }),
-            ),
-          )
-        }),
+            timeInForce: normalizedTimeInForce,
+          }) => {
+            const order = {
+              schemaVersion: 'bayn.order.v3' as const,
+              accountId: validated.accountId,
+              brokerOrderId: validated.brokerOrderId,
+              clientOrderId: validated.clientOrderId,
+              ...(validated.parentBrokerOrderId === undefined
+                ? {}
+                : { parentBrokerOrderId: validated.parentBrokerOrderId }),
+              ...(intentId === undefined ? {} : { intentId }),
+              symbol: validated.symbol,
+              side: side(validated.side),
+              orderType: normalizedOrderType,
+              timeInForce: normalizedTimeInForce,
+              ...(validated.quantityAtoms === undefined ? {} : { quantityAtoms: validated.quantityAtoms }),
+              ...(validated.notionalMicros === undefined ? {} : { notionalMicros: validated.notionalMicros }),
+              filledQuantityAtoms: validated.filledQuantityAtoms,
+              ...(validated.limitPriceMicros === undefined ? {} : { limitPriceMicros: validated.limitPriceMicros }),
+              ...(validated.stopPriceMicros === undefined ? {} : { stopPriceMicros: validated.stopPriceMicros }),
+              status,
+              observedAt: validated.observedAt,
+            }
+            return pipe(
+              orderSourceContentHashResult(order, validated.updatedAt),
+              Result.flatMap((contentHash) =>
+                decodeOrder({
+                  _tag: 'Order',
+                  broker: Broker.Alpaca,
+                  accountId: order.accountId,
+                  sourceEventId: `order:${order.brokerOrderId}:${validated.updatedAt}`,
+                  contentHash,
+                  occurredAt,
+                  observedAt: order.observedAt,
+                  sourceTimestamp: normalizedSourceTimestamp,
+                  order,
+                }),
+              ),
+            )
+          },
+        ),
       ),
     ),
   )
 
 export const fillObservation = (
-  activity: FillActivity,
+  activity: Pick<
+    FillActivity,
+    | 'accountId'
+    | 'activityId'
+    | 'priceAtoms'
+    | 'quantityAtoms'
+    | 'side'
+    | 'symbol'
+    | 'transactionTime'
+    | 'brokerOrderId'
+  >,
   order: AlpacaOrder,
   evidence: ReadEvidence,
   options: { readonly intentId?: string; readonly feeMicros?: string } = {},
@@ -513,10 +560,7 @@ export const fillObservation = (
     activity.side === order.side
   return matchesOrder
     ? pipe(
-        Result.all({
-          occurredAt: canonicalInstant(activity.transactionTime),
-          sourceTimestamp: sourceTimestamp(activity.transactionTime),
-        }),
+        sourceTimestampAndInstant(activity.transactionTime),
         Result.flatMap(({ occurredAt, sourceTimestamp: normalizedSourceTimestamp }) => {
           const fill = {
             schemaVersion: 'bayn.fill.v2' as const,

@@ -1,0 +1,4 @@
+{
+  "extends": "../tsconfig.json",
+  "include": ["scripts/alpha14-inputs.ts", "scripts/alpha32-artifacts.ts"]
+}

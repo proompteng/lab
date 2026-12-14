@@ -8,6 +8,7 @@ configMapGenerator:
       - config.river=host-metrics-alloy-config.river
 
 resources:
+  - csi-addons
   - bayn-research-storage.yaml
   - bayn-research-objectbucket.yaml
   - host-metrics-alloy-daemonset.yaml
@@ -22,7 +23,7 @@ resources:
 helmCharts:
   - name: rook-ceph
     repo: https://charts.rook.io/release
-    version: 1.21.1
+    version: 1.21.3
     releaseName: rook-ceph
     namespace: rook-ceph
     includeCRDs: true
@@ -35,13 +36,23 @@ helmCharts:
     valuesFile: csi-driver-values.yaml
   - name: rook-ceph-cluster
     repo: https://charts.rook.io/release
-    version: 1.21.1
+    version: 1.21.3
     releaseName: rook-ceph-cluster
     namespace: rook-ceph
     includeCRDs: true
     valuesFile: cluster-values.yaml
 
 patches:
+  # The CSI operator watches Driver and OperatorConfig changes. Version this
+  # image set whenever the images change so all consumers reconcile.
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: rook-csi-operator-image-set-configmap
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1
   # Authorize the normalized CSI identities before the v1.20 operator can
   # reconcile the Driver resources.
   - target:

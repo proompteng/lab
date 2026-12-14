@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   parseRunnerTerminalStatus,
   runnerStatusForAgentRunStatus,
@@ -84,28 +84,68 @@ describe('runner status extraction', () => {
       })),
     }
 
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job-1', ['succeeded'])).resolves.toMatchObject({
-      status: 'succeeded',
-      threadId: 'thread-2',
+    await expect(observeJobRunner(kube, 'agents', 'job-1', 'Complete')).resolves.toMatchObject({
+      status: { status: 'succeeded', threadId: 'thread-2' },
     })
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job-1', ['failed'])).resolves.toMatchObject({
-      status: 'failed',
-      error: 'first attempt failed',
+    await expect(observeJobRunner(kube, 'agents', 'job-1', 'Failed')).resolves.toMatchObject({
+      status: { status: 'failed', error: 'first attempt failed' },
     })
   })
 
-  it('retries an unresolved status reference instead of accepting incomplete metadata', async () => {
+  it.each(['Complete', 'Failed'] as const)(
+    'retries an unresolved status reference for a %s Job without a known Pod failure',
+    async (outcome) => {
+      const kube = {
+        logs: vi.fn(async () => '{"event":{"type":"runner_terminal_status","status":{"status":"succeeded"}}}\n'),
+        list: vi.fn(async () => ({
+          items: [
+            {
+              metadata: { name: 'pod' },
+              status: {
+                containerStatuses: [
+                  {
+                    name: 'agent-runner',
+                    state: { terminated: { message: JSON.stringify({ runnerStatusDigest: 'a'.repeat(64) }) } },
+                  },
+                ],
+              },
+            },
+          ],
+        })),
+      }
+      await expect(observeJobRunner(kube, 'agents', 'job', outcome)).rejects.toThrow(
+        'runner status log reference could not be resolved',
+      )
+    },
+  )
+
+  it.each(['Evicted', 'OOMKilled'])('requires a failed Job to conclude %s when the logs have gone', async (reason) => {
+    const termination = {
+      reason: reason === 'OOMKilled' ? 'OOMKilled' : 'Error',
+      message: JSON.stringify({ runnerStatusDigest: 'b'.repeat(64) }),
+    }
     const kube = {
-      logs: vi.fn(async () => '{"event":{"type":"runner_terminal_status","status":{"status":"succeeded"}}}\n'),
+      logs: vi.fn(async (): Promise<string> => {
+        throw new Error('Pod logs unavailable')
+      }),
       list: vi.fn(async () => ({
         items: [
           {
-            metadata: { name: 'pod' },
+            metadata: { name: 'last' },
             status: {
+              reason: reason === 'Evicted' ? 'Evicted' : undefined,
+              startTime: '2026-05-19T12:01:00Z',
+              containerStatuses: [{ name: 'agent-runner', state: { terminated: termination } }],
+            },
+          },
+          {
+            metadata: { name: 'old' },
+            status: {
+              startTime: '2026-05-19T12:00:00Z',
               containerStatuses: [
                 {
                   name: 'agent-runner',
-                  state: { terminated: { message: JSON.stringify({ runnerStatusDigest: 'a'.repeat(64) }) } },
+                  state: { terminated: { message: JSON.stringify({ status: 'failed', threadId: 'old' }) } },
                 },
               ],
             },
@@ -113,9 +153,16 @@ describe('runner status extraction', () => {
         ],
       })),
     }
-    await expect(extractRunnerStatusFromJobPods(kube, 'agents', 'job')).rejects.toThrow(
-      'runner status log reference could not be resolved',
-    )
+    await expect(observeJobRunner(kube, 'agents', 'job', 'Complete')).rejects.toThrow('runner status log read failed')
+    await expect(observeJobRunner(kube, 'agents', 'job', 'Failed')).resolves.toEqual({
+      status: null,
+      podFailure: { reason, message: expect.stringContaining('runner status log read failed') },
+    })
+    termination.message = JSON.stringify({ status: 'failed', threadId: 'latest' })
+    await expect(observeJobRunner(kube, 'agents', 'job', 'Failed')).resolves.toMatchObject({
+      status: { status: 'failed', threadId: 'latest' },
+      podFailure: { reason },
+    })
   })
 
   it('maps failed and cancelled statuses to AgentRun terminal outcomes', () => {

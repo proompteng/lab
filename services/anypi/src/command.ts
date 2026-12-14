@@ -8,6 +8,7 @@ export type RunCommandOptions = {
   allowFailure?: boolean
   input?: string
   onOutput?: (chunk: string) => void | Promise<void>
+  signal?: AbortSignal
 }
 
 const buildEnv = (env?: Record<string, string | undefined>) =>
@@ -80,11 +81,16 @@ const runCommandWithNode = async (
   options: RunCommandOptions,
   started: number,
 ): Promise<CommandResult> => {
+  options.signal?.throwIfAborted()
   const subprocess = nodeSpawn(command, args, {
     cwd: options.cwd,
     env: buildEnv(options.env),
     stdio: options.input ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
   })
+  const onAbort = () => {
+    subprocess.kill('SIGTERM')
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
   if (options.input && subprocess.stdin) {
     subprocess.stdin.write(options.input)
     subprocess.stdin.end()
@@ -93,12 +99,17 @@ const runCommandWithNode = async (
     subprocess.once('error', reject)
     subprocess.once('close', (code) => resolve(code ?? 0))
   })
-  const [exitCode, stdout, stderr] = await Promise.all([
-    exited,
-    readNodeStream(subprocess.stdout, options.onOutput),
-    readNodeStream(subprocess.stderr, options.onOutput),
-  ])
-  return buildResult(command, args, options, started, exitCode, stdout, stderr)
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      exited,
+      readNodeStream(subprocess.stdout, options.onOutput),
+      readNodeStream(subprocess.stderr, options.onOutput),
+    ])
+    options.signal?.throwIfAborted()
+    return buildResult(command, args, options, started, exitCode, stdout, stderr)
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+  }
 }
 
 const runCommandWithBun = async (
@@ -107,6 +118,7 @@ const runCommandWithBun = async (
   options: RunCommandOptions,
   started: number,
 ): Promise<CommandResult> => {
+  options.signal?.throwIfAborted()
   const subprocess = Bun.spawn([command, ...args], {
     cwd: options.cwd,
     env: buildEnv(options.env),
@@ -114,16 +126,29 @@ const runCommandWithBun = async (
     stdout: 'pipe',
     stderr: 'pipe',
   })
+  const onAbort = () => {
+    try {
+      subprocess.kill()
+    } catch {
+      // Process already exited.
+    }
+  }
+  options.signal?.addEventListener('abort', onAbort, { once: true })
   if (options.input) {
     subprocess.stdin?.write(options.input)
     subprocess.stdin?.end()
   }
-  const [exitCode, stdout, stderr] = await Promise.all([
-    subprocess.exited,
-    readStream(subprocess.stdout, options.onOutput),
-    readStream(subprocess.stderr, options.onOutput),
-  ])
-  return buildResult(command, args, options, started, exitCode, stdout, stderr)
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      subprocess.exited,
+      readStream(subprocess.stdout, options.onOutput),
+      readStream(subprocess.stderr, options.onOutput),
+    ])
+    options.signal?.throwIfAborted()
+    return buildResult(command, args, options, started, exitCode, stdout, stderr)
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+  }
 }
 
 export const runCommand = async (

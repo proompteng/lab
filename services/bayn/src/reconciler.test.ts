@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Cause, Deferred, Effect, Exit, Fiber, HashSet, Result, Schema } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, HashSet, Logger, Metric, Result, Schema } from 'effect'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import { provideTestLayer } from './effect-test-support'
@@ -20,11 +21,13 @@ import {
   BrokerRead,
   type Account as BrokerAccount,
   type BrokerReadShape,
+  type FeeActivity,
   type FillActivity,
   type Order as BrokerOrder,
   type ReadEvidence,
 } from './broker/alpaca/model'
 import { BrokerReadError, BrokerReadErrorKind } from './broker/alpaca/failures'
+import { requireSettledCashFees } from './broker/alpaca/observed-snapshot'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './broker/alpaca-test-support'
 import { verifyProtectionGroup } from './broker/alpaca/protection-group'
 import { canonicalHashV1Result } from './hash'
@@ -51,10 +54,14 @@ import {
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  makeFeePageReader,
+  readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
 } from './simulation-reconciliation/broker-history'
 import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
 import { normalizeTimestamp } from './simulation-reconciliation/broker-reconciler-model'
+import { reconciliationObservationCut } from './simulation-reconciliation/broker-reconciler-program'
+import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
 const observedAt = '1970-01-01T00:00:00.000Z'
@@ -301,21 +308,19 @@ const provide = (
     Effect.provideService(ReconciliationClock, clock),
   )
 
+const firstOrderPage = {
+  rows: [],
+  ids: HashSet.empty<string>(),
+  cursor: undefined,
+  previousSubmittedAt: undefined,
+  observedAt: undefined,
+}
+
 describe('reconciliation pure decisions', () => {
   test('classifies order and fill pages without effects', () => {
     const firstOrder = order(0)
     const orderPageEvidence = evidence('order-page')
-    const orderPage = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      { value: [firstOrder], evidence: orderPageEvidence },
-    )
+    const orderPage = decideOrderPage(firstOrderPage, 500, { value: [firstOrder], evidence: orderPageEvidence })
     expect(orderPage).toEqual(
       Result.succeed({
         _tag: 'Complete',
@@ -326,20 +331,10 @@ describe('reconciliation pure decisions', () => {
       }),
     )
 
-    const missingTimestamp = decideOrderPage(
-      {
-        rows: [],
-        ids: HashSet.empty(),
-        cursor: undefined,
-        previousSubmittedAt: undefined,
-        observedAt: undefined,
-      },
-      500,
-      {
-        value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
-        evidence: orderPageEvidence,
-      },
-    )
+    const missingTimestamp = decideOrderPage(firstOrderPage, 500, {
+      value: [(({ submittedAt: _submittedAt, ...orderWithoutSubmittedAt }) => orderWithoutSubmittedAt)(firstOrder)],
+      evidence: orderPageEvidence,
+    })
     expect(missingTimestamp).toMatchObject({
       _tag: 'Failure',
       failure: {
@@ -366,13 +361,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('rejects duplicate, reversed and nonadvancing order pages', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const first = order(1)
     const last = order(0)
     const pageEvidence = evidence('descending-order-page')
@@ -408,17 +397,7 @@ describe('reconciliation pure decisions', () => {
     const secondSibling = { ...order(0), submittedAt: '2026-10-19T12:00:00.00000002Z' }
     const pageEvidence = evidence('nanosecond-order-page')
     const next = Result.getOrThrow(
-      decideOrderPage(
-        {
-          rows: [],
-          ids: HashSet.empty(),
-          cursor: undefined,
-          previousSubmittedAt: undefined,
-          observedAt: undefined,
-        },
-        3,
-        { value: [newest, firstSibling, secondSibling], evidence: pageEvidence },
-      ),
+      decideOrderPage(firstOrderPage, 3, { value: [newest, firstSibling, secondSibling], evidence: pageEvidence }),
     )
     if (next._tag !== 'Continue') throw new Error('The whole boundary group must be reread')
     expect(next.state.cursor).toBe(newest.submittedAt)
@@ -438,13 +417,7 @@ describe('reconciliation pure decisions', () => {
   })
 
   test('nested bracket children consume the page limit without ending older order history', () => {
-    const state = {
-      rows: [],
-      ids: HashSet.empty<string>(),
-      cursor: undefined,
-      previousSubmittedAt: undefined,
-      observedAt: undefined,
-    }
+    const state = firstOrderPage
     const newest: BrokerOrder = {
       ...order(3),
       orderClass: OrderClass.Bracket,
@@ -774,6 +747,91 @@ describe('reconciliation pure decisions', () => {
 })
 
 describe('execution reconciliation loop', () => {
+  test('records expected broker observation waits without completing or failing the snapshot stage', async () => {
+    const read = emptyRead()
+    const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
+    const timings = new Map<string, ExecutionStageTiming>()
+    const metrics = await Effect.runPromise(
+      Effect.gen(function* () {
+        const feeWait = yield* Effect.flip(requireSettledCashFees({ pendingCashFeeCount: 1 }))
+        const mutationWait = new BrokerReadError({
+          operation: 'preflight',
+          kind: BrokerReadErrorKind.ObservationPending,
+          retryable: true,
+          message: 'Broker observation is awaiting a fresh post-mutation cut',
+        })
+        const expectSnapshotFailure = (...errors: BrokerReadError[]) =>
+          provide(
+            {
+              ...read,
+              projection: {
+                fresh: read,
+                invalidate: Effect.void,
+                reconciliationSnapshot: Effect.failCause(Cause.fromReasons(errors.map(Cause.makeFailReason))),
+                submissionSnapshot: () => Effect.die('unexpected submission snapshot'),
+                withMutation: (effect) => effect,
+              },
+            },
+            makeStore(control),
+          ).pipe(
+            Effect.exit,
+            Effect.map((exit) => {
+              if (Exit.isSuccess(exit)) throw new Error('Expected reconciliation to fail closed')
+              expect(
+                exit.cause.reasons.map((reason) => (Cause.isFailReason(reason) ? reason.error : reason._tag)),
+              ).toEqual(errors)
+            }),
+          )
+
+        for (const error of [feeWait, mutationWait]) {
+          yield* expectSnapshotFailure(error)
+        }
+        const transport = new BrokerReadError({
+          operation: 'fee-activities',
+          kind: BrokerReadErrorKind.Transport,
+          retryable: true,
+          message: 'Broker connection unavailable',
+          cause: { _tag: 'RedactedTransportFixture' },
+        })
+        yield* expectSnapshotFailure(feeWait, transport)
+        for (const [kind, status] of [
+          [BrokerReadErrorKind.RateLimited, 429],
+          [BrokerReadErrorKind.Authentication, 401],
+          [BrokerReadErrorKind.Server, 503],
+          [BrokerReadErrorKind.AccountMismatch, 200],
+        ] as const) {
+          const error = new BrokerReadError({
+            operation: 'account',
+            kind,
+            status,
+            retryable: status === 429 || status === 503,
+            message: 'Broker read failed',
+          })
+          yield* expectSnapshotFailure(error)
+        }
+        return yield* PrometheusMetrics.format()
+      }).pipe(
+        Effect.provideService(ExecutionStageTimings, timings),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    expect(control).toEqual({
+      writes: 0,
+      reconciliations: [],
+      restrictions: ['reconciliation pass incomplete', 'reconciliation pass incomplete'],
+    })
+    const stage = 'bayn.reconciliation.broker-snapshot'
+    expect(timings.get(`${stage}:`)).toMatchObject({ count: 7, failures: 5, interruptions: 0 })
+    const counts = metrics
+      .split('\n')
+      .filter((line) => line.startsWith('bayn_operation_duration_seconds_count{') && line.includes(`stage="${stage}"`))
+    expect(counts).toHaveLength(2)
+    expect(counts.find((line) => line.includes('outcome="pending"'))).toMatch(/} 2$/)
+    expect(counts.find((line) => line.includes('outcome="failed"'))).toMatch(/} 5$/)
+  })
+
   test.each([false, true])('retains a clock failure when containment clock also fails: %s', async (persistent) => {
     const clockFailure = new ReconciliationError({
       operation: 'clock',
@@ -837,6 +895,59 @@ describe('execution reconciliation loop', () => {
     expect(control.reconciliations).toHaveLength(1)
     expect(control.restrictions).toEqual([])
   })
+
+  test.each([true, false])(
+    'advances projected stream coverage only after financially exact persistence: %s',
+    async (accountingExact) => {
+      const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
+      const baseStore = makeStore(control)
+      const store: TestStore = accountingExact
+        ? baseStore
+        : {
+            ...baseStore,
+            reconcile: (accountId, snapshot) =>
+              baseStore.reconcile(accountId, snapshot).pipe(
+                Effect.map(({ snapshot: reconciled, persisted }) => ({
+                  snapshot: reconciled,
+                  persisted: {
+                    ...persisted,
+                    metrics: { ...persisted.metrics, accountingExact: false },
+                  },
+                })),
+              ),
+          }
+      const fresh = emptyRead()
+      const stable = {
+        account: { value: account, evidence: evidence('projected-account') },
+        positions: { value: [], evidence: evidence('projected-positions') },
+        history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
+      }
+      let completions = 0
+      const cut = Symbol()
+      const read: BrokerReadShape = {
+        ...fresh,
+        projection: {
+          fresh,
+          reconciliationSnapshot: Effect.succeed({
+            snapshot: stable,
+            cut,
+            complete: Effect.sync(() => {
+              expect(control.reconciliations).toHaveLength(1)
+              completions += 1
+            }),
+          }),
+          submissionSnapshot: () => Effect.die('unexpected submission snapshot'),
+          invalidate: Effect.void,
+          withMutation: (effect) => effect,
+        },
+      }
+
+      const result = await Effect.runPromise(provide(read, store))
+      expect(completions).toBe(accountingExact ? 1 : 0)
+      expect(reconciliationObservationCut(result)).toBe(cut)
+      expect(Result.isSuccess(canonicalHashV1Result(result))).toBe(true)
+    },
+  )
 
   test('captures a complete 500-order history when the newest order has different cache and database precision', async () => {
     const cut = '2026-10-18T21:33:41.010Z'
@@ -1529,33 +1640,30 @@ describe('execution reconciliation loop', () => {
     },
   )
 
-  test('rejects duplicate fee history before accounting', async () => {
-    const fee = { accountId: account.id, activityId: 'fee-1', date: '2026-07-22', netAmountMicros: '-230000' }
-    const read: BrokerReadShape = {
-      ...emptyRead(),
-      feeActivities: () => Effect.succeed({ value: { items: [fee, fee] }, evidence: evidence('fees') }),
-    }
-    const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
-    const failure = await Effect.runPromise(provide(read, makeStore(control)).pipe(Effect.flip))
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
-    expect(control.writes).toBe(0)
-    expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
-  })
-
-  test('rejects a future UTC-day fee before accounting', async () => {
+  test.each([
+    { name: 'duplicate', date: '2026-10-15', count: 2, message: 'fee history repeated an activity identity' },
+    {
+      name: 'future UTC-day',
+      date: '2026-10-16',
+      count: 1,
+      message: 'fee history contains a date after its UTC capture cut',
+    },
+  ])('rejects $name fee history before accounting', async ({ date, count, message }) => {
+    const cut = '2026-10-15T23:59:59.999Z'
+    const fee = { accountId, activityId: 'fee-1', date, netAmountMicros: '-230000' }
     const read: BrokerReadShape = {
       ...emptyRead(),
       feeActivities: () =>
         Effect.succeed({
-          value: { items: [{ accountId, activityId: 'future-fee', date: '2026-10-16', netAmountMicros: '-200000' }] },
-          evidence: { ...evidence('future-fee'), observedAt: '2026-10-15T23:59:59.999Z' },
+          value: { items: Array.from({ length: count }, () => fee) },
+          evidence: evidence('fees', cut),
         }),
     }
     const control: StoreControl = { writes: 0, reconciliations: [], restrictions: [] }
     const failure = await Effect.runPromise(
-      provide(read, makeStore(control), fence, Effect.succeed('2026-10-15T23:59:59.999Z')).pipe(Effect.flip),
+      provide(read, makeStore(control), fence, Effect.succeed(cut)).pipe(Effect.flip),
     )
-    expect(failure).toMatchObject({ failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
+    expect(failure).toMatchObject({ message, failure: { _tag: 'Pagination', reason: 'InvalidFeeHistory' } })
     expect(control.writes).toBe(0)
     expect(control.restrictions).toEqual(['reconciliation pass incomplete'])
   })
@@ -1891,4 +1999,375 @@ describe('execution reconciliation loop', () => {
     expect(control.writes).toBe(0)
     expect(control.restrictions).toEqual([])
   })
+})
+
+describe('cursor-hint parallel order pagination', () => {
+  const makeOrderList = (count: number, baseMs = Date.parse('2026-12-10T21:00:00.000Z'), prefix = 'ord') =>
+    Array.from({ length: count }, (_, index): BrokerOrder => {
+      const submittedAt = new Date(baseMs - index * 1_000).toISOString()
+      return {
+        accountId: account.id,
+        brokerOrderId: `${prefix}-${index}`,
+        clientOrderId: `client-${prefix}-${index}`,
+        createdAt: submittedAt,
+        submittedAt,
+        assetId: 'asset-aapl',
+        symbol: 'AAPL',
+        assetClass: AssetClass.UsEquity,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        orderClass: OrderClass.Simple,
+        orderType: BrokerOrderType.Limit,
+        side: BrokerSide.Buy,
+        timeInForce: BrokerTimeInForce.Day,
+        limitPriceMicros: '100000000',
+        status: BrokerOrderStatus.Canceled,
+        extendedHours: false,
+        observedAt: submittedAt,
+      }
+    })
+
+  const makePaginatedRead = (
+    getOrders: () => readonly BrokerOrder[],
+    delayMs = 0,
+  ): {
+    readonly read: BrokerReadShape
+    readonly stats: {
+      inFlight: number
+      maxInFlight: number
+      requestedUntils: Array<string | undefined>
+      reset: () => void
+    }
+  } => {
+    const stats = {
+      inFlight: 0,
+      maxInFlight: 0,
+      requestedUntils: [] as Array<string | undefined>,
+      reset: () => {
+        stats.inFlight = 0
+        stats.maxInFlight = 0
+        stats.requestedUntils = []
+      },
+    }
+    const read: BrokerReadShape = {
+      ...emptyRead(),
+      orders: (query = {}) =>
+        Effect.gen(function* () {
+          stats.inFlight += 1
+          stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
+          stats.requestedUntils.push(query.until)
+          if (delayMs > 0) yield* Effect.sleep(delayMs)
+          const rows = getOrders()
+            .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
+            .slice(0, query.limit ?? 500)
+          stats.inFlight -= 1
+          return { value: rows, evidence: evidence(`orders-${stats.requestedUntils.length}`) }
+        }),
+    }
+    return { read, stats }
+  }
+
+  test('overlaps the entire after sweep from before cursors and matches the sequential order set', async () => {
+    const orders = makeOrderList(2_100)
+    const { read, stats } = makePaginatedRead(() => orders, 100)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 20; step++) yield* TestClock.adjust(100)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const cold = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+    expect(cold.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(cold.orderPageCursors).toHaveLength(4)
+    expect(stats.maxInFlight).toBe(5)
+
+    stats.reset()
+    const warm = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, cold.orderPageCursors)),
+      ),
+    )
+    expect(warm.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(warm.orderPageCursors).toEqual(cold.orderPageCursors)
+    expect(stats.maxInFlight).toBe(5)
+    // 5 pages for before + 5 pages for after = 10 total requests (zero speculative waste).
+    expect(stats.requestedUntils).toHaveLength(10)
+  })
+
+  test('issues zero speculative requests when page 0 boundary shifts, then parallelizes after-cut', async () => {
+    const initialOrders = makeOrderList(2_100)
+    let activeOrders = initialOrders
+    const { read, stats } = makePaginatedRead(() => activeOrders, 50)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 25; step++) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const baseline = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+
+    // Prepend a new order so page 0's cursor shifts away from baseline.orderPageCursors[0].
+    const newestOrder: BrokerOrder = {
+      ...initialOrders[0],
+      brokerOrderId: 'ord-newest',
+      clientOrderId: 'client-ord-newest',
+      createdAt: '2026-12-10T21:05:00.000Z',
+      submittedAt: '2026-12-10T21:05:00.000Z',
+      observedAt: '2026-12-10T21:05:00.000Z',
+    }
+    activeOrders = [newestOrder, ...initialOrders]
+    stats.reset()
+
+    const shifted = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, baseline.orderPageCursors),
+        ),
+      ),
+    )
+    expect(shifted.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(shifted.orderPageCursors[0]).not.toBe(baseline.orderPageCursors[0])
+    // Exact 5 pages for before + 5 pages for after = 10 total requests (0 wasted speculative calls).
+    expect(stats.requestedUntils).toHaveLength(10)
+    expect(stats.requestedUntils).not.toContain(baseline.orderPageCursors[0])
+    // `after` still ran concurrently using `before`'s newly discovered cursors.
+    expect(stats.maxInFlight).toBe(5)
+  })
+
+  test('falls back sequentially on mid-list cursor divergence and tail continuation beyond hint length', async () => {
+    const initialOrders = makeOrderList(2_100)
+    let activeOrders = initialOrders
+    const { read } = makePaginatedRead(() => activeOrders)
+
+    const baseline = await Effect.runPromise(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+        (self) => provideTestLayer(self, TestClock.layer()),
+      ),
+    )
+    expect(baseline.orderPageCursors).toHaveLength(4)
+
+    // Keep page 0 identical (same cursorHints[0]), insert an order inside page 1 to shift cursor 2,
+    // and append 600 older tail orders so total spans 6 pages (beyond 4 cursor hints).
+    const anchorOrder = initialOrders[600]
+    const lastOrder = initialOrders.at(-1)
+    if (anchorOrder?.submittedAt === undefined || lastOrder?.submittedAt === undefined) {
+      throw new Error('expected anchor and tail orders with submittedAt')
+    }
+    const insertedAt = new Date(Date.parse(anchorOrder.submittedAt) + 500).toISOString()
+    const insertedMidOrder: BrokerOrder = {
+      ...anchorOrder,
+      brokerOrderId: 'ord-mid-inserted',
+      clientOrderId: 'client-ord-mid-inserted',
+      createdAt: insertedAt,
+      submittedAt: insertedAt,
+      observedAt: insertedAt,
+    }
+    const tailBaseMs = Date.parse(lastOrder.submittedAt) - 1_000
+    const tailOrders = makeOrderList(600, tailBaseMs, 'tail')
+    activeOrders = [...initialOrders.slice(0, 600), insertedMidOrder, ...initialOrders.slice(600), ...tailOrders]
+
+    const recovered = await Effect.runPromise(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, baseline.orderPageCursors),
+        ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+      ),
+    )
+    expect(recovered.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(recovered.orderPageCursors[0]).toBe(baseline.orderPageCursors[0])
+    expect(recovered.orderPageCursors[1]).not.toBe(baseline.orderPageCursors[1])
+    expect(recovered.orderPageCursors).toHaveLength(5)
+  })
+
+  test('fetches all six hinted production order pages in one concurrent wave and enforces previousHistoryHash', async () => {
+    const orders = makeOrderList(3_029)
+    const { read, stats } = makePaginatedRead(() => orders, 50)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 30; step += 1) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const cold = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+    expect(cold.orderPageCursors).toHaveLength(6)
+    expect(cold.historyHash).toMatch(/^[a-f0-9]{64}$/)
+    stats.reset()
+
+    const warm = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(
+            read,
+            currentUtcInstant,
+            cold.snapshot.history,
+            undefined,
+            cold.orderPageCursors,
+            cold.historyHash,
+          ),
+        ),
+      ),
+    )
+    expect(warm.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(warm.historyHash).toBe(cold.historyHash)
+    // 1 first page + 6 hinted pages fetched together in a single wave.
+    expect(stats.requestedUntils).toHaveLength(7)
+    expect(stats.maxInFlight).toBe(7)
+
+    // A mismatched prior hash must still fail closed with HistoryChanged.
+    const tampered = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(
+            read,
+            currentUtcInstant,
+            cold.snapshot.history,
+            undefined,
+            cold.orderPageCursors,
+            '0'.repeat(64),
+          ).pipe(Effect.result),
+        ),
+      ),
+    )
+    expect(Result.isFailure(tampered)).toBe(true)
+    if (Result.isFailure(tampered)) {
+      expect(tampered.failure).toMatchObject({
+        _tag: 'ReconciliationError',
+        operation: 'snapshot',
+        failure: { _tag: 'Snapshot', reason: 'HistoryChanged' },
+      })
+    }
+  })
+
+  test('rejects a settled order correction on the last page across the account bracket', async () => {
+    const orders = makeOrderList(3_029)
+    const { read, stats } = makePaginatedRead(() => orders)
+    const at = '2026-12-10T22:00:00.000Z'
+    const clock = Effect.succeed(at)
+    const before = await Effect.runPromise(readBrokerSnapshotOnce(read, clock, undefined))
+    stats.reset()
+    const correction = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        {
+          ...read,
+          account: Effect.sync(() => {
+            const last = orders.length - 1
+            orders[last] = { ...orders[last]!, limitPriceMicros: '100000001' }
+          }).pipe(Effect.andThen(read.account)),
+        },
+        clock,
+        undefined,
+        undefined,
+        before.orderPageCursors,
+      ).pipe(Effect.result),
+    )
+    expect(stats.requestedUntils).toHaveLength(14)
+    expect(correction).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'HistoryChanged' } } })
+  })
+})
+
+test('fee cursor hints overlap all five requests but cannot override a shifted or invalid page chain', async () => {
+  const at = '2026-12-10T22:00:00.000Z'
+  const fees: FeeActivity[] = Array.from({ length: 401 }, (_, index) => ({
+    accountId,
+    activityId: `fee-${index}`,
+    date: '2026-12-10',
+    netAmountMicros: '-1',
+  }))
+  const oldCursors = new Set(['fee-99', 'fee-199', 'fee-299', 'fee-399'])
+  let calls = 0
+  let inFlight = 0
+  let peak = 0
+  let rejectOldCursors = false
+  let duplicate = false
+  const read: BrokerReadShape = {
+    ...emptyRead(at),
+    feeActivities: (query) =>
+      Effect.gen(function* () {
+        calls++
+        peak = Math.max(peak, ++inFlight)
+        yield* Effect.sleep(50).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlight--
+            }),
+          ),
+        )
+        const cursor = query?.pageToken
+        if (cursor !== undefined && rejectOldCursors && oldCursors.has(cursor))
+          return yield* new BrokerReadError({
+            operation: 'fee-activities',
+            kind: BrokerReadErrorKind.NotFound,
+            message: 'old fee cursor',
+            retryable: false,
+          })
+        const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+        const pageSize = query?.pageSize ?? 100
+        const items = fees.slice(start, start + pageSize)
+        if (duplicate && start > 0) items[0] = fees[0]!
+        const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+        return {
+          value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+          evidence: evidence(cursor ?? 'first', at),
+        }
+      }),
+  }
+  const load = makeFeePageReader()(read)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const sample = Effect.gen(function* () {
+        calls = peak = 0
+        const fiber = yield* load.pipe(Effect.result, Effect.forkChild({ startImmediately: true }))
+        for (let step = 0; step < 6; step++) yield* TestClock.adjust(50)
+        return yield* Fiber.join(fiber)
+      })
+      const cold = Result.getOrThrow(yield* sample)
+      expect(calls).toBe(5)
+      expect(peak).toBe(1)
+      expect(Result.getOrThrow(yield* sample)).toEqual(cold)
+      expect(calls).toBe(5)
+      expect(peak).toBe(5)
+
+      fees.unshift({ ...fees[0]!, activityId: 'backdated-fee' })
+      rejectOldCursors = true
+      expect(Result.getOrThrow(yield* sample).map(({ value }) => value)).toEqual(fees)
+      expect(peak).toBe(5)
+      expect(calls).toBe(9)
+
+      duplicate = true
+      expect(yield* sample).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'InvalidFeeHistory' } } })
+    }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+  )
 })

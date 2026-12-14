@@ -1,22 +1,43 @@
+import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
+import { prepareV48Cut } from './v48-cut'
+import type { V48Result } from './v48-decision'
+import { V48DeterministicCoreProtocolSchema, type V48DeterministicCoreProtocol } from './v48-deterministic-core-policy'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
-import { JevBatchPlanSchema, JevBatchResultSchema, usableEntryBatchInferences } from './batch'
+import {
+  JevBatchPlanSchema,
+  JevBatchResultSchema,
+  isVerifiedJevBatchPlan,
+  isVerifiedJevBatchResult,
+  usablePreparedJevBatchInferences,
+} from './batch'
 import { JevContractError } from './contract'
-import { selectSupportedEntryProposal } from './entry-questions'
+import { evaluateSupportedEntryProposals } from './entry-questions'
+import { isVerifiedRestoredJevObservation } from './observation'
 import { JevObservationSchema } from './observation-contract'
-import { JevPurpose } from './portfolio'
-import type { JevProtocol } from './protocol'
-import { jevEntryQuoteExclusion, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
+import { JevPurpose, type JevPortfolio } from './portfolio'
+import { hasPostStopCooldownProtocol, type JevProtocol, type JevProtocolMaterial } from './protocol'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
+import {
+  isPreparedJevBatch,
+  jevEntryQuoteExclusion,
+  jevTradeAnchoredQuoteExclusion,
+  reproduceJevTradingSignalBatchEvidence,
+  type PreparedJevBatch,
+} from './trading-signals'
 import { JevCandidatePlanStatus } from './batch'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
-import { nativeEntryProposalExitPlan, isShortEntryProposal } from './native-entry-proposal'
+import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
@@ -29,17 +50,144 @@ export type JevDecisionEvidence = typeof JevDecisionEvidenceSchema.Type
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 
+type SupportedEntryCandidate = {
+  readonly symbol: string
+  readonly proposalId: string
+  readonly structuralSupport: number
+  readonly compositeRank?: bigint
+  readonly modeledGainMicros?: bigint
+  readonly modeledLossMicros: bigint
+}
+
+const EV_PROBABILITY_SCALE = 10_000n
+
+const compareSupportedEntryCandidates = (
+  left: SupportedEntryCandidate,
+  right: SupportedEntryCandidate,
+  rankByModeledExpectedValue = false,
+) => {
+  if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
+    if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
+  } else if (
+    rankByModeledExpectedValue &&
+    left.modeledGainMicros !== undefined &&
+    right.modeledGainMicros !== undefined &&
+    left.modeledLossMicros > 0n &&
+    right.modeledLossMicros > 0n
+  ) {
+    const leftProb = BigInt(Math.round(left.structuralSupport * Number(EV_PROBABILITY_SCALE)))
+    const rightProb = BigInt(Math.round(right.structuralSupport * Number(EV_PROBABILITY_SCALE)))
+    const leftEvNum = leftProb * left.modeledGainMicros - (EV_PROBABILITY_SCALE - leftProb) * left.modeledLossMicros
+    const rightEvNum =
+      rightProb * right.modeledGainMicros - (EV_PROBABILITY_SCALE - rightProb) * right.modeledLossMicros
+    const crossDiff = rightEvNum * left.modeledLossMicros - leftEvNum * right.modeledLossMicros
+    if (crossDiff > 0n) return 1
+    if (crossDiff < 0n) return -1
+  }
+  const supportOrder = right.structuralSupport - left.structuralSupport
+  if (supportOrder !== 0) return supportOrder
+  if (left.modeledLossMicros < right.modeledLossMicros) return -1
+  if (left.modeledLossMicros > right.modeledLossMicros) return 1
+  const symbolOrder = left.symbol.localeCompare(right.symbol)
+  return symbolOrder !== 0 ? symbolOrder : left.proposalId.localeCompare(right.proposalId)
+}
+
+export const selectJevEntryCandidatesFromSupported = <Candidate extends SupportedEntryCandidate>(
+  candidates: readonly Candidate[],
+  maximumPositions: number,
+  rankByModeledExpectedValue = false,
+) => {
+  const selected: Candidate[] = []
+  for (const candidate of candidates.toSorted((left, right) =>
+    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue),
+  )) {
+    if (selected.some((entry) => entry.symbol === candidate.symbol)) continue
+    selected.push(candidate)
+    if (selected.length === maximumPositions) break
+  }
+  return selected
+}
+
+const decisionPreparations = new WeakMap<object, { evidence: JevDecisionEvidence; batch: PreparedJevBatch }>()
+const restoredDecisionEvidences = new WeakSet<object>()
+
+export const prepareJevDecisionEvidence = (
+  batch: PreparedJevBatch,
+  result: JevDecisionEvidence['batchResult'],
+  decidedAt: string,
+) =>
+  Result.gen(function* () {
+    if (!isPreparedJevBatch(batch)) return yield* unavailable('Jev decision requires its owned batch preparation')
+    const clock = yield* Schema.decodeUnknownResult(UtcInstantSchema, strictParseOptions)(decidedAt)
+    const detachedResult = isVerifiedJevBatchResult(batch.plan, result)
+      ? result
+      : yield* Schema.decodeUnknownResult(
+          JevBatchResultSchema,
+          strictParseOptions,
+        )(result).pipe(
+          Result.flatMap((batchResult) =>
+            Result.try({
+              try: () => structuredClone(batchResult),
+              catch: (cause) =>
+                new JevContractError({ message: 'Jev decision could not retain its exact result', cause }),
+            }),
+          ),
+        )
+    const { snapshot: _snapshot, contentHash: _contentHash, ...observation } = batch.source.verified
+    const evidence: JevDecisionEvidence = freezeEvidence({
+      observation,
+      batchPlan: batch.plan,
+      batchResult: detachedResult,
+      decidedAt: clock,
+    })
+    if (isFrozenEvidence(evidence)) decisionPreparations.set(evidence, { evidence, batch })
+    return evidence
+  })
+
+export const prepareRestoredJevDecisionEvidence = (input: {
+  readonly observation: unknown
+  readonly batchPlan: unknown
+  readonly batchResult: unknown
+  readonly decidedAt: unknown
+}) =>
+  Result.gen(function* () {
+    if (
+      isVerifiedRestoredJevObservation(input.observation) &&
+      isVerifiedJevBatchPlan(input.batchPlan) &&
+      isVerifiedJevBatchResult(input.batchPlan, input.batchResult)
+    ) {
+      const decidedAt = yield* Schema.decodeUnknownResult(UtcInstantSchema, strictParseOptions)(input.decidedAt)
+      const evidence: JevDecisionEvidence = freezeEvidence({
+        observation: input.observation,
+        batchPlan: input.batchPlan,
+        batchResult: input.batchResult,
+        decidedAt,
+      })
+      if (isFrozenEvidence(evidence)) restoredDecisionEvidences.add(evidence)
+      return evidence
+    }
+    return yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input)
+  })
+
 export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBatchPlanVersion) =>
   Result.gen(function* () {
-    const evidence = yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input)
-    const { observation, plan } = yield* reproduceJevTradingSignalBatchEvidence(
-      evidence.observation,
-      evidence.batchPlan,
-    )
+    const prepared = typeof input === 'object' && input !== null ? decisionPreparations.get(input) : undefined
+    const restored =
+      prepared === undefined && typeof input === 'object' && input !== null && restoredDecisionEvidences.has(input)
+        ? (input as JevDecisionEvidence)
+        : undefined
+    const evidence =
+      prepared?.evidence ??
+      restored ??
+      (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
+    const { observation, preparedPlan } =
+      prepared === undefined
+        ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
+        : { observation: prepared.batch.source.verified, preparedPlan: prepared.batch.preparedPlan }
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
       return yield* unavailable('Native Jev decisions require native observations')
-    const inferences = yield* usableEntryBatchInferences(
-      plan,
+    const inferences = yield* usablePreparedJevBatchInferences(
+      preparedPlan,
       evidence.batchResult,
       Date.parse(evidence.decidedAt),
       expectedVersion,
@@ -63,7 +211,8 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
 
 export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
-    readonly protocol: Pick<JevProtocol, 'maximumPositions'>
+    readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion' | 'maximumPositions'>
+    readonly portfolio?: JevPortfolio
   },
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
   requests: readonly {
@@ -73,13 +222,7 @@ export const selectJevEntryCandidates = (
 ) =>
   Result.gen(function* () {
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
-    const eligible: {
-      symbol: string
-      judgmentSupport: number
-      modeledLossMicros: bigint
-      weight: number
-      exitPlan: JevFundedExitPlan | ShortFundedExitPlan
-    }[] = []
+    const eligible: (SupportedEntryCandidate & { readonly proposal: NativeEntryProposal })[] = []
     for (const { symbol, inference } of inferences) {
       const quote = observation.snapshot.latestQuotes[symbol]
       const candidate = requests.find((entry) => entry.symbol === symbol)
@@ -92,35 +235,63 @@ export const selectJevEntryCandidates = (
       }
       if (disposition.status !== 'READY' || inference.jev.status !== 'RECEIVED')
         return yield* unavailable('Entry inference has no complete source-bound provider judgments')
-      const choice = yield* selectSupportedEntryProposal({
+      const evaluation = yield* evaluateSupportedEntryProposals({
         proposals: disposition.evaluation.proposals,
+        verifiedRequest: disposition.jevRequest,
         response: inference.jev.inference.response,
+        protocol: observation.protocol,
       })
-      if (choice.selected === null) {
+      if (evaluation.supported.length === 0) {
         entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
-      if ((yield* jevEntryQuoteExclusion(quote)) !== null) continue
-      const { proposal, judgmentSupport, modeledLossMicros } = choice.selected
-      if (proposal.symbol !== symbol) return yield* unavailable('Selected proposal belongs to another symbol')
-      eligible.push({
-        symbol,
-        judgmentSupport,
+      const quoteExclusion =
+        usesTimedAlphaFilter(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
+          ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
+          : yield* jevEntryQuoteExclusion(quote)
+      if (quoteExclusion !== null) continue
+      for (const {
+        proposal,
+        structuralSupport,
+        compositeRank,
+        modeledGainMicros,
         modeledLossMicros,
+      } of evaluation.supported) {
+        if (proposal.symbol !== symbol) return yield* unavailable('Supported proposal belongs to another symbol')
+        if (
+          hasPostStopCooldownProtocol(observation.protocol) &&
+          observation.portfolio?.purpose === JevPurpose.Entry &&
+          isSideInPostStopCooldown(
+            observation.portfolio.sessionStoppedSides,
+            symbol,
+            isShortEntryProposal(proposal) ? 'SHORT' : 'LONG',
+            postStopCooldownWindowForProtocol(observation.protocol, observation.snapshot.manifest.observedAt),
+          )
+        )
+          continue
+        eligible.push({
+          symbol,
+          proposalId: proposal.proposalId,
+          structuralSupport,
+          ...(compositeRank === undefined ? {} : { compositeRank }),
+          modeledGainMicros,
+          modeledLossMicros,
+          proposal,
+        })
+      }
+    }
+    return {
+      entryPlanRejections,
+      selected: selectJevEntryCandidatesFromSupported(
+        eligible,
+        observation.protocol.maximumPositions,
+        usesRetainedObstructionNoul(observation.protocol),
+      ).map(({ symbol, proposal }) => ({
+        symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),
         exitPlan: nativeEntryProposalExitPlan(proposal),
-      })
+      })),
     }
-    eligible.sort(
-      (left, right) =>
-        right.judgmentSupport - left.judgmentSupport ||
-        (left.modeledLossMicros < right.modeledLossMicros
-          ? -1
-          : left.modeledLossMicros > right.modeledLossMicros
-            ? 1
-            : left.symbol.localeCompare(right.symbol)),
-    )
-    return { entryPlanRejections, selected: eligible.slice(0, observation.protocol.maximumPositions) }
   })
 
 export const makeChartEntryTargetMaterial = <Evidence extends { readonly decidedAt: string }>(
@@ -181,11 +352,13 @@ export const decideJevEntry = (input: unknown) =>
       source.inferences,
       source.evidence.batchPlan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested),
     )
-    return {
+    const target = freezeEvidence({
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
-    }
+    })
+    if (isFrozenEvidence(target)) ownedEntryTargets.add(target)
+    return target
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })))
 
 export const ChartEntryTargetFields = {
@@ -212,10 +385,44 @@ const TargetBase = Schema.Struct({
   strategy: Schema.Literal('jev'),
   ...ChartEntryTargetFields,
 })
+const decodeTargetBase = Schema.decodeUnknownResult(TargetBase, strictParseOptions)
 
 // Retain only successful full-content fingerprints, never caller-owned evidence.
 // Interleaved active/recovery targets must not evict one another on every check.
 const verifiedEntryTargetHashes = new Set<string>()
+const ownedEntryTargets = new WeakSet<object>()
+const verifiedFrozenEntryTargetHashes = new WeakMap<object, string>()
+
+const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
+  verifiedEntryTargetHashes.delete(fingerprint)
+  verifiedEntryTargetHashes.add(fingerprint)
+  if (verifiedEntryTargetHashes.size > 64) {
+    const oldest = verifiedEntryTargetHashes.values().next().value
+    if (oldest !== undefined) verifiedEntryTargetHashes.delete(oldest)
+  }
+}
+
+export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =>
+  typeof value === 'object' && value !== null && isFrozenEvidence(value) && ownedEntryTargets.has(value)
+
+export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =>
+  typeof value === 'object' && value !== null && isFrozenEvidence(value)
+    ? verifiedFrozenEntryTargetHashes.get(value)
+    : undefined
+
+// Only called by the private decision-construction worker transport after the parent
+// proved `isOwnedJevEntryTarget` on its immutable `decideJevEntry` output.
+export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | undefined => {
+  const decoded = decodeTargetBase(input)
+  if (Result.isFailure(decoded)) return undefined
+  const target = freezeEvidence(decoded.success)
+  if (!isFrozenEvidence(target)) return undefined
+  const fingerprint = canonicalHashV1Result(target)
+  if (Result.isFailure(fingerprint)) return undefined
+  recordVerifiedEntryTargetHash(fingerprint.success)
+  verifiedFrozenEntryTargetHashes.set(target, fingerprint.success)
+  return target
+}
 
 export const JevEntryTargetSchema = TargetBase.check(
   Schema.makeFilter((target) => {
@@ -231,11 +438,7 @@ export const JevEntryTargetSchema = TargetBase.check(
     const supplied = canonicalHashV1Result(material)
     if (Result.isSuccess(reproduced) && Result.isSuccess(supplied) && reproduced.success === supplied.success) {
       if (Result.isSuccess(fingerprint)) {
-        verifiedEntryTargetHashes.add(fingerprint.success)
-        if (verifiedEntryTargetHashes.size > 64) {
-          const oldest = verifiedEntryTargetHashes.values().next().value
-          if (oldest !== undefined) verifiedEntryTargetHashes.delete(oldest)
-        }
+        recordVerifiedEntryTargetHash(fingerprint.success)
       }
       return []
     }
@@ -255,7 +458,7 @@ export const jevEntryQuoteMaximumAgeMs = (
   quoteAgeLimitMs: number,
 ): number => quoteAgeLimitMs
 
-export const makeJevDefinition = (
+const makeChartDefinition = (
   protocol: JevProtocol,
 ): StrategyDefinition<JevDecisionEvidence, JevContractError, JevEntryTarget, JevProtocol> => ({
   name: 'jev',
@@ -269,3 +472,27 @@ export const makeJevDefinition = (
       return yield* decideJevEntry(market)
     }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev strategy decision failed', cause }))),
 })
+
+type V48ShadowDefinition = StrategyDefinition<
+  V48ReplayInput,
+  JevContractError,
+  V48Result['decision'],
+  V48DeterministicCoreProtocol
+> & { readonly prepare: typeof prepareV48Cut }
+
+export function makeJevDefinition(protocol: JevProtocol): ReturnType<typeof makeChartDefinition>
+export function makeJevDefinition(protocol: V48DeterministicCoreProtocol): V48ShadowDefinition
+export function makeJevDefinition(
+  protocol: JevProtocol | V48DeterministicCoreProtocol,
+): ReturnType<typeof makeChartDefinition> | V48ShadowDefinition {
+  if (!isJevProtocolV48(protocol)) return makeChartDefinition(protocol)
+  const registered = Schema.is(V48DeterministicCoreProtocolSchema)(protocol)
+  return {
+    name: 'jev',
+    holdingPeriod: 'INTRADAY',
+    parameters: registered ? freezeEvidence(protocol) : protocol,
+    prepare: registered ? prepareV48Cut : () => unavailable('Unregistered v48 protocol'),
+    decide: ({ market }: { readonly market: V48ReplayInput }) =>
+      registered ? replayV48ShadowDecision(market) : unavailable('Unregistered v48 protocol'),
+  }
+}

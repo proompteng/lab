@@ -1,9 +1,11 @@
 import { Result, Schema } from 'effect'
+import { sha256 } from '../hash'
 
 import { notionalMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import { Sha256Schema } from '../schemas'
 import { reconciliationIncompleteRestrictionReason } from './authority'
+import type { OrderStatus } from './contracts'
 import { legacyAuthorityGenerationV2SchemaVersion, legacyAuthorityGenerationV3SchemaVersion } from './legacy-wire'
 
 export const QualificationBindingSchema = Schema.Struct({
@@ -29,9 +31,23 @@ export interface ExecutionMandateAllocationFacts {
   readonly maxDailyTradedNotionalMicros: bigint | null
   readonly maxAdverseSlippageBps: bigint
   readonly targetWeights: Readonly<Record<string, number>>
+  readonly signedTargetWeights?: Readonly<Record<string, number>>
+  readonly disjointEntry?: boolean
   readonly positions: readonly {
     readonly quantityAtoms: string
     readonly symbol: string
+    readonly marketValueMicros?: string
+  }[]
+  readonly openOrders?: readonly {
+    readonly symbol: string
+    readonly side: 'BUY' | 'SELL'
+    readonly status: string
+    readonly quantityAtoms?: string | undefined
+    readonly filledQuantityAtoms: string
+    readonly limitPriceMicros?: string | undefined
+    readonly stopPriceMicros?: string | undefined
+    readonly intentId?: string | undefined
+    readonly brokerOrderId: string
   }[]
   readonly referencePriceMicros: Readonly<Record<string, string>>
 }
@@ -60,6 +76,9 @@ const currentReferenceGrossExposureMicros = (
       Result.flatMap(total, (current) => {
         const price = facts.referencePriceMicros[position.symbol]
         if (price === undefined) {
+          if (facts.disjointEntry === true && position.marketValueMicros !== undefined) {
+            return Result.succeed(current + absolute(BigInt(position.marketValueMicros)))
+          }
           return Result.fail({ _tag: 'MissingPositionReferencePrice', symbol: position.symbol })
         }
         return Result.mapError(
@@ -76,6 +95,56 @@ const currentReferenceGrossExposureMicros = (
       }),
     Result.succeed(0n),
   )
+
+const currentSignedNetExposureMicros = (facts: ExecutionMandateAllocationFacts): bigint =>
+  facts.positions.reduce(
+    (total, position) => total + (position.marketValueMicros === undefined ? 0n : BigInt(position.marketValueMicros)),
+    0n,
+  )
+
+// Keep a type-only import of OrderStatus so mandate.ts and contracts.ts never form a runtime ESM cycle.
+const TERMINAL_ORDER_STATUSES = new Set<string>([
+  'REPLACED',
+  'FILLED',
+  'CANCELED',
+  'REJECTED',
+  'EXPIRED',
+] satisfies readonly `${OrderStatus}`[])
+const isTerminalOrderStatus = (status: string): boolean => TERMINAL_ORDER_STATUSES.has(status)
+const QUANTITY_SCALE = 1_000_000_000n
+
+/**
+ * Worst-case net buy/sell envelope across independently executable open orders, grouping mutually
+ * exclusive protective orders by (symbol, side, intentId) to match mutation-authority.ts.
+ */
+const existingOpenOrderNetEnvelopeMicros = (
+  facts: ExecutionMandateAllocationFacts,
+): { readonly buyMicros: bigint; readonly sellMicros: bigint } => {
+  const orders = facts.openOrders
+  if (orders === undefined || orders.length === 0) return { buyMicros: 0n, sellMicros: 0n }
+  const groupedBuys = new Map<string, bigint>()
+  const groupedSells = new Map<string, bigint>()
+  for (const order of orders) {
+    if (isTerminalOrderStatus(order.status) || order.quantityAtoms === undefined) continue
+    const remaining = BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+    if (remaining <= 0n) continue
+    const limit = order.limitPriceMicros === undefined ? 0n : BigInt(order.limitPriceMicros)
+    const stop = order.stopPriceMicros === undefined ? 0n : BigInt(order.stopPriceMicros)
+    const price = limit >= stop ? limit : stop
+    if (price <= 0n) continue
+    const notional = (remaining * price + QUANTITY_SCALE - 1n) / QUANTITY_SCALE
+    const groupKey =
+      order.intentId !== undefined ? `${order.symbol}|${order.side}|${order.intentId}` : order.brokerOrderId
+    const map = order.side === 'BUY' ? groupedBuys : groupedSells
+    const prev = map.get(groupKey) ?? 0n
+    if (notional > prev) map.set(groupKey, notional)
+  }
+  let buyMicros = 0n
+  for (const value of groupedBuys.values()) buyMicros += value
+  let sellMicros = 0n
+  for (const value of groupedSells.values()) sellMicros += value
+  return { buyMicros, sellMicros }
+}
 
 /**
  * Bounds entry target construction by a sell-plus-buy turnover upper bound. Current reference gross exposure plus
@@ -113,11 +182,46 @@ export const executionMandateAllocationCapitalMicros = (
       if (grossTargetWeight === 0n) return Result.succeed(0n)
       const capitalForNotional = (notional: bigint): bigint =>
         (nonNegative(notional) * WEIGHT_SCALE) / grossTargetWeight
+      const grossHeadroom =
+        facts.disjointEntry === true
+          ? nonNegative(facts.maxGrossExposureMicros - currentReferenceGrossExposure)
+          : facts.maxGrossExposureMicros
+      const netCapitalCap = (() => {
+        if (facts.disjointEntry !== true || facts.signedTargetWeights === undefined) {
+          return capitalForNotional(facts.maxNetExposureMicros)
+        }
+        // Bound proposed longs and shorts independently against the worst-case net envelope across
+        // co-held positions and independently executable open orders, matching validateExecutionCapitalLimits.
+        let longWeightUnits = 0n
+        let shortWeightUnits = 0n
+        for (const weight of Object.values(facts.signedTargetWeights)) {
+          const scaled = BigInt(Math.round(Math.abs(weight) * Number(WEIGHT_SCALE)))
+          if (weight > 0) longWeightUnits += scaled
+          else if (weight < 0) shortWeightUnits += scaled
+        }
+        const currentNet = currentSignedNetExposureMicros(facts)
+        const pendingEnvelope = existingOpenOrderNetEnvelopeMicros(facts)
+        const worstPositiveNet = currentNet + pendingEnvelope.buyMicros
+        const worstNegativeNet = -currentNet + pendingEnvelope.sellMicros
+        const caps: bigint[] = []
+        if (longWeightUnits > 0n) {
+          const longHeadroom = nonNegative(facts.maxNetExposureMicros - worstPositiveNet)
+          caps.push((longHeadroom * WEIGHT_SCALE) / longWeightUnits)
+        }
+        if (shortWeightUnits > 0n) {
+          const shortHeadroom = nonNegative(facts.maxNetExposureMicros - worstNegativeNet)
+          caps.push((shortHeadroom * WEIGHT_SCALE) / shortWeightUnits)
+        }
+        if (caps.length === 0) {
+          return absolute(currentNet) <= facts.maxNetExposureMicros ? facts.accountEquityMicros : 0n
+        }
+        return caps.reduce((minimum, value) => (value < minimum ? value : minimum))
+      })()
       return Result.succeed(
         [
           facts.accountEquityMicros,
-          capitalForNotional(facts.maxGrossExposureMicros),
-          capitalForNotional(facts.maxNetExposureMicros),
+          capitalForNotional(grossHeadroom),
+          netCapitalCap,
           ...(remainingReferenceTurnover === null
             ? []
             : [capitalForNotional(remainingReferenceTurnover - currentReferenceGrossExposure)]),
@@ -201,6 +305,8 @@ export type ExecutionMandateFailure = { readonly _tag: 'IdentityDrift' }
 
 export interface ExecutionMandateAuthorityFacts {
   readonly generationHash: string
+  readonly version?: number
+  readonly requestHash?: string
   readonly sourceGenerationHash: string
   readonly currentGenerationMatchesRequest: boolean
   readonly maximum: 'OBSERVE' | 'PAPER'
@@ -260,72 +366,85 @@ export const isRetiredOneShotMandateRestriction = (reason: string | undefined): 
   reason === executionActivationExpiredRestrictionReason ||
   reason === legacyExecutionActivationExpiredRestrictionReason
 
+// This approval is consumed by rotating out of the exact held generation. Migration 0244 verifies the fee settlement.
+const feeHold = {
+  generationHash: 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7',
+  discrepancy: 'cf9a4fb90ac94c80dadf4d702be8e6fd9e557e19c799fd4595b97337a9097f80',
+  requestHash: 'e9cdb9e2063adc8804b3d7bebfa90a86d960168426c035cc22fbabcef542b8dc',
+} as const
+
+export const feeRecoveryGenerationHash = sha256(
+  ['bayn.paper-fee-recovery.v1', '2006', feeHold.generationHash, feeHold.discrepancy, feeHold.requestHash].join(':'),
+)
+
+export const executionAuthorityDisposition = (
+  facts: Pick<
+    ExecutionMandateAuthorityFacts,
+    'maximum' | 'effective' | 'kill' | 'reason' | 'requestHash' | 'version'
+  > & { readonly generationHash?: string },
+) => {
+  if (facts.maximum === 'OBSERVE' && facts.effective === 'OBSERVE') {
+    if (facts.kill === 'CLEAR') return 'ObserveClear'
+    if (
+      facts.kill === 'ACTIVE' &&
+      facts.version === 2006 &&
+      facts.generationHash === feeHold.generationHash &&
+      facts.reason === `reconciliation discrepancy ${feeHold.discrepancy}` &&
+      facts.requestHash === feeHold.requestHash
+    )
+      return 'ObserveFeeRecovery'
+    return facts.reason === reconciliationIncompleteRestrictionReason ? 'ObserveIncomplete' : 'ObserveHeld'
+  }
+  if (facts.maximum !== 'PAPER') return 'Unbound'
+  if (facts.effective === 'PAPER' && facts.kill === 'CLEAR') return 'ExecutionClear'
+  if (facts.effective !== 'OBSERVE' || facts.kill !== 'ACTIVE') return 'Unbound'
+  if (isExecutionMandateRecoveryRestriction(facts.reason)) return 'ExecutionRecovery'
+  if (isRetiredOneShotMandateRestriction(facts.reason)) return 'ExecutionRetired'
+  return 'ExecutionHeld'
+}
+
 export type ExecutionMandateAuthorityDecision =
   | { readonly _tag: 'Activate' }
-  | { readonly _tag: 'Rearm' }
+  | { readonly _tag: 'Rearm'; readonly feeRecoveryGenerationHash?: string }
   | { readonly _tag: 'Resume' }
   | { readonly _tag: 'ResumeRestricted' }
 
 export const decideExecutionMandateAuthority = (
   facts: ExecutionMandateAuthorityFacts,
 ): Result.Result<ExecutionMandateAuthorityDecision, ExecutionMandateFailure> => {
-  if (
-    facts.maximum === 'OBSERVE' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'CLEAR' &&
-    facts.generationHash === facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Activate' })
-  }
-  if (
-    facts.maximum === 'OBSERVE' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'ACTIVE' &&
-    facts.reason === reconciliationIncompleteRestrictionReason &&
-    facts.generationHash === facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'PAPER' &&
-    facts.kill === 'CLEAR' &&
-    facts.currentGenerationMatchesRequest
-  ) {
-    return Result.succeed({ _tag: 'Resume' })
-  }
-  if (
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'PAPER' &&
-    facts.kill === 'CLEAR' &&
-    !facts.currentGenerationMatchesRequest &&
-    facts.generationHash !== facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  const isRestrictedPaperAuthority =
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'ACTIVE' &&
-    facts.generationHash !== facts.sourceGenerationHash
-  if (
-    isRestrictedPaperAuthority &&
-    facts.reason === strategyProtocolCutoverRestrictionReason &&
-    !facts.currentGenerationMatchesRequest
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && facts.reason === reconciliationIncompleteRestrictionReason) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isExecutionCyclePreflightStoreRestriction(facts.reason)) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isRetiredOneShotMandateRestriction(facts.reason)) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isExecutionMandateFailureRestriction(facts.reason)) {
-    return Result.succeed({ _tag: facts.currentGenerationMatchesRequest ? 'ResumeRestricted' : 'Rearm' })
+  const atSource = facts.generationHash === facts.sourceGenerationHash
+  switch (executionAuthorityDisposition(facts)) {
+    case 'ObserveClear':
+      if (atSource) return Result.succeed({ _tag: 'Activate' })
+      break
+    case 'ObserveIncomplete':
+      if (atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ObserveFeeRecovery':
+      if (atSource) return Result.succeed({ _tag: 'Rearm', feeRecoveryGenerationHash })
+      break
+    case 'ExecutionClear':
+      if (facts.currentGenerationMatchesRequest) return Result.succeed({ _tag: 'Resume' })
+      if (!atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ExecutionRetired':
+      if (!atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ExecutionRecovery':
+      if (atSource) break
+      if (
+        (facts.reason === strategyProtocolCutoverRestrictionReason && !facts.currentGenerationMatchesRequest) ||
+        facts.reason === reconciliationIncompleteRestrictionReason ||
+        isExecutionCyclePreflightStoreRestriction(facts.reason)
+      )
+        return Result.succeed({ _tag: 'Rearm' })
+      if (isExecutionMandateFailureRestriction(facts.reason))
+        return Result.succeed({ _tag: facts.currentGenerationMatchesRequest ? 'ResumeRestricted' : 'Rearm' })
+      break
+    case 'ObserveHeld':
+    case 'ExecutionHeld':
+    case 'Unbound':
+      break
   }
   return Result.fail({ _tag: 'IdentityDrift' })
 }

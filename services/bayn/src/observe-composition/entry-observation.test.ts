@@ -1,0 +1,1009 @@
+import { expect, test } from 'bun:test'
+import { Effect, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
+
+import { make as makeAlpacaRead } from '../broker/alpaca/http'
+import { BrokerRead, MarketCalendarObservationSchema, type BrokerReadShape } from '../broker/alpaca/model'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
+import { alpacaSandboxBaseUrl, BrokerProvider, decodeBrokerConnection } from '../broker/connection'
+import { AutonomousCycleSchema, CycleState, CycleTerminalReason } from '../cycle/model'
+import { hasExpiredUnusedEntryAdmission, unusedEntryExpiresAt } from '../cycle/entry-admission'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
+import { operationalError } from '../errors'
+import { advanceExecutionOnce } from '../execution/advance'
+import { BrokerEnvironment } from '../execution/authority'
+import {
+  completeExecutionControllerTick,
+  decideExecutionControllerActivation,
+  decodeExecutionControllerState,
+} from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
+import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
+import { canonicalHashV1Result } from '../hash'
+import { makeIntradayAlphaRuntime } from '../intraday-replay/strategy'
+import { JevBatchPlanVersion, decodeJevBatchPlan, decodeJevBatchResult, type JevBatchPlan } from '../jev/batch'
+import { JevBatchStore, retainJevBatchPreparation } from '../jev/batch-evaluation'
+import { JevClient } from '../jev/client'
+import { decideJevEntry, prepareRestoredJevDecisionEvidence } from '../jev/decision'
+import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
+import { JevEvaluationStore } from '../jev/evaluation'
+import { JevInferenceWorkStore } from '../jev/inference-work'
+import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { ownJevObservation, restoreJevObservation, type JevObservation } from '../jev/observation'
+import { JevPurpose } from '../jev/portfolio'
+import { strictParseOptions } from '../schemas'
+import { intradayAlphaStrategyIdentity } from '../strategy/intraday-alpha/policy'
+import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
+import { fixtureRuntime } from '../testing/runtime-fixtures'
+import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
+import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
+import { preparedAlphaBaselineFixture } from './alpha-baseline-preparation.test-support'
+import { CandidateObservationStore } from './candidate-observation'
+import { ObserveDecisionAwaitingSignal } from './decision-builder'
+import { observeNativeAlphaEntry, observeNativeEntry, type EntryObservationContext } from './entry-observation'
+import { executionAdvanceDeadline, ExecutionDeadlineReason, unusedEntryHandoffDelayMs } from './recovery-driver'
+
+const fixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:30:32.000Z')
+const evidence = nativeJevDecisionEvidence(fixture)
+const saved = { plan: evidence.batchPlan, result: evidence.batchResult }
+const restored = Result.getOrThrow(restoreJevObservation(fixture.observation.payload))
+const unused = Effect.die('Completed inference must not refresh eligibility or reload source')
+const context: EntryObservationContext = {
+  strategy: fixtureRuntime,
+  query: fixture.query,
+  observation: fixture.input,
+  calendar: Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fixture.snapshot.manifest.calendar),
+  sessionDate: fixture.draft.identity.executionSessionDate,
+  observedAt: fixture.snapshot.manifest.observedAt,
+  admissionExpiresAt: Date.parse(fixture.snapshot.manifest.observedAt) + 60_000,
+  loadSnapshot: () => unused,
+}
+const brokerReads: BrokerReadShape = {
+  account: unused,
+  accountConfiguration: unused,
+  assetBySymbol: () => unused,
+  positions: unused,
+  orders: () => unused,
+  orderById: () => unused,
+  orderByClientId: () => unused,
+  feeActivities: () => unused,
+  fillActivities: () => unused,
+  marketCalendar: () => unused,
+}
+const batches: JevBatchStore['Service'] = {
+  read: () => Effect.succeed(saved),
+  pending: () => Effect.die('Resume must not discover another batch'),
+  begin: () => Effect.die('Resume must not admit another batch'),
+  finish: () => Effect.die('Resume must not seal another batch'),
+  complete: () => Effect.die('Resume must not rewrite completed evidence'),
+}
+const inferenceWork: JevInferenceWorkStore['Service'] = {
+  pending: () => unused,
+  settleExpired: () => unused,
+  read: () => unused,
+  claim: () => unused,
+  resume: (cycleId, generation) => {
+    expect(cycleId).toBe(saved.plan.cycleId)
+    expect(generation).toBe(saved.plan.authorityGenerationHash)
+    return Effect.succeed({ batchId: saved.plan.batchId, loadSource: Effect.succeed(restored) })
+  },
+}
+const layer = Layer.mergeAll(
+  entryInferenceFixtureLayer,
+  Layer.succeed(BrokerRead, brokerReads),
+  Layer.succeed(JevBatchStore, batches),
+  Layer.succeed(JevClient, { evaluate: () => Effect.die('Resume must not repeat inference') }),
+  Layer.succeed(JevEvaluationStore, {
+    read: () => unused,
+    abandon: () => unused,
+    recordAll: () => unused,
+  }),
+  Layer.succeed(CandidateObservationStore, {
+    record: () => unused,
+    latestJevWindowEnd: () => unused,
+  }),
+  Layer.succeed(JevInferenceWorkStore, inferenceWork),
+)
+
+const runObservation = (effect: ReturnType<typeof observeNativeEntry>, now = Date.parse(evidence.decidedAt) + 1) =>
+  Effect.runPromise(
+    TestClock.setTime(now).pipe(
+      Effect.andThen(effect),
+      Effect.result,
+      Effect.provide(layer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+
+const newObservationServices = Layer.mergeAll(
+  Layer.succeed(JevInferenceWorkStore, { ...inferenceWork, resume: () => Effect.succeed(null) }),
+  Layer.succeed(JevBatchStore, { ...batches, pending: () => Effect.succeed([]) }),
+  Layer.succeed(CandidateObservationStore, {
+    record: () => unused,
+    latestJevWindowEnd: () => Effect.succeed(Option.none()),
+  }),
+)
+
+test('native completion preserves admitted evidence without discarded broker eligibility reads', async () => {
+  const resumed = Result.getOrThrow(
+    await runObservation(observeNativeEntry({ ...context, hasEntryFeature: () => unused })),
+  )
+  expect(resumed.snapshot).toBe(restored.snapshot)
+  expect<unknown>(resumed.decision.evidence.observation).toEqual(restored.observation)
+  if (resumed.decision.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected Jev entry target')
+  expect(resumed.decision.evidence.batchPlan).toEqual(saved.plan)
+  expect(resumed.decision.evidence.batchResult).toEqual(saved.result)
+})
+
+test('native completion reuses the admitted source and preserves the exact decision', async () => {
+  const source = Result.getOrThrow(ownJevObservation(fixture.observation.payload))
+  const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(source, saved.plan.expiresAt, JevBatchPlanVersion.V8))
+  const cold = Result.getOrThrow(await runObservation(observeNativeEntry(context)))
+  const warm = Result.getOrThrow(
+    await runObservation(
+      observeNativeEntry(context).pipe(
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          read: () => Effect.succeed(retainJevBatchPreparation({ ...saved }, prepared)),
+        }),
+        Effect.provideService(JevInferenceWorkStore, {
+          ...inferenceWork,
+          resume: () => Effect.succeed({ batchId: saved.plan.batchId, loadSource: unused }),
+        }),
+      ),
+    ),
+  )
+  expect(warm.decision).toEqual(cold.decision)
+  expect(warm.snapshot).toBe(source.verified.snapshot)
+  expect(warm.decision.evidence.observation.rows).toBe(source.verified.rows)
+})
+
+test.each([true, false])(
+  'new native source binds the post-eligibility cut (feature present at probe: %s)',
+  async (present) => {
+    const now = Date.parse(context.observedAt)
+    const eligibilityAt = new Date(now + 500).toISOString()
+    const fresh = nativeJevFixture(JevPurpose.Entry, eligibilityAt)
+    const reads = shortEntryBrokerReads(fresh.portfolio.brokerState.account, eligibilityAt)
+    const calls: string[] = []
+    const admitted: { readonly plan: JevBatchPlan; readonly observation: JevObservation }[] = []
+    const outcome = await runObservation(
+      observeNativeEntry({
+        ...context,
+        hasEntryFeature: (query) =>
+          Effect.sync(() => {
+            expect(query.observedAt).toBe(context.observedAt)
+            expect(query.rangeEndAt).toBe(context.query.rangeEndAt)
+            expect(query.candidateSymbols).toEqual(context.query.candidateSymbols)
+            calls.push('feature')
+            return present
+          }),
+        loadSnapshot: (query) =>
+          Effect.sync(() => {
+            if (!present && query.observedAt === context.observedAt) {
+              expect(calls).toEqual(['feature'])
+              calls.push('preflight')
+              return fixture.snapshot
+            }
+            expect(query.observedAt).toBe(eligibilityAt)
+            expect(calls).toHaveLength((present ? 3 : 4) + (context.query.candidateSymbols?.length ?? 0))
+            calls.push('snapshot')
+            return fresh.snapshot
+          }),
+      }).pipe(
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          account: TestClock.setTime(now + 500).pipe(
+            Effect.andThen(Effect.sync(() => calls.push('account'))),
+            Effect.andThen(reads.account),
+          ),
+          accountConfiguration: Effect.sync(() => calls.push('configuration')).pipe(
+            Effect.andThen(reads.accountConfiguration),
+          ),
+          assetBySymbol: (symbol, purpose) =>
+            Effect.sync(() => calls.push(symbol)).pipe(Effect.andThen(reads.assetBySymbol(symbol, purpose))),
+        }),
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan, source: { payload: observation } }) =>
+            Effect.sync(() => {
+              admitted.push({ plan, observation })
+              return { plan, result: null, dispatches: null }
+            }),
+        }),
+        Effect.provide(newObservationServices),
+      ),
+      now,
+    )
+    expect(Result.isFailure(outcome)).toBe(true)
+    if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
+      expect(outcome.failure).toMatchObject({
+        readiness: DecisionReadinessReason.DecisionPending,
+        availableAt: new Date(Date.parse(eligibilityAt) + fresh.protocol.inferenceValidityMs).toISOString(),
+      })
+    else throw new Error('Expected a durably admitted batch awaiting inference')
+    expect(admitted).toHaveLength(1)
+    const admission = admitted[0]!
+    expect(calls.filter((call) => call === 'account')).toHaveLength(1)
+    expect(calls.filter((call) => call === 'configuration')).toHaveLength(1)
+    expect(calls.filter((call) => context.query.candidateSymbols?.includes(call)).sort()).toEqual(
+      [...(context.query.candidateSymbols ?? [])].sort(),
+    )
+    expect(calls.at(-1)).toBe('snapshot')
+    expect(admission.observation.observedAt).toBe(eligibilityAt)
+    expect(admission.observation.manifest).toEqual(fresh.snapshot.manifest)
+    expect(admission.observation.portfolio).toEqual(context.observation.portfolio)
+    expect(Object.keys(admission.observation.equityShortEligibility ?? {}).sort()).toEqual(
+      [...(context.query.candidateSymbols ?? [])].sort(),
+    )
+    for (const eligibility of Object.values(admission.observation.equityShortEligibility ?? {})) {
+      expect(eligibility.accountObservedAt).toBe(eligibilityAt)
+      expect(eligibility.configurationObservedAt).toBe(eligibilityAt)
+      expect(eligibility.assetObservedAt).toBe(eligibilityAt)
+      expect(eligibility.shortingEnabled).toBe(true)
+      expect(eligibility.shortable).toBe(true)
+    }
+    expect(admission.plan.observationHash).toBe(Result.getOrThrow(canonicalHashV1Result(admission.observation)))
+    expect(Date.parse(admission.plan.expiresAt)).toBe(now + 500 + context.observation.protocol.inferenceValidityMs)
+    expect(calls.filter((call) => call === 'snapshot')).toHaveLength(1)
+  },
+)
+
+test('a missing entry feature returns the native snapshot wait without contacting the broker', async () => {
+  const wait = new ObserveDecisionAwaitingSignal({
+    message: 'No candidate has a matching rolling feature',
+    readiness: {
+      reason: DecisionReadinessReason.SnapshotUnavailable,
+      message: 'No candidate has a matching rolling feature',
+    },
+    observedAt: context.observedAt,
+    submissionCutoffAt: new Date(context.admissionExpiresAt).toISOString(),
+  })
+  const outcome = await runObservation(
+    observeNativeEntry({
+      ...context,
+      hasEntryFeature: () => Effect.succeed(false),
+      loadSnapshot: () => Effect.fail(wait),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
+  )
+  expect(outcome).toEqual(Result.fail(wait))
+})
+
+test('a stale preflight cut rejects with SnapshotStale without contacting the broker', async () => {
+  const staleAt = new Date(Date.parse(context.observedAt) + 20_000).toISOString()
+  const staleSnapshot = {
+    ...fixture.snapshot,
+    manifest: { ...fixture.snapshot.manifest, observedAt: staleAt },
+  }
+  const outcome = await runObservation(
+    observeNativeEntry({
+      ...context,
+      hasEntryFeature: () => Effect.succeed(false),
+      loadSnapshot: () => Effect.succeed(staleSnapshot),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
+    expect(outcome.failure.readiness).toBe(DecisionReadinessReason.SnapshotStale)
+  else throw new Error('Expected stale preflight pricing to wait without contacting the broker')
+})
+
+test('a failed entry feature probe stops before snapshot transfer or broker eligibility reads', async () => {
+  const shutdownFailure = operationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Kafka market projection is not ready',
+  })
+  const outcome = await runObservation(
+    observeNativeEntry({
+      ...context,
+      hasEntryFeature: () => Effect.fail(shutdownFailure),
+      loadSnapshot: () => Effect.die('Shutdown feature probe must not load a snapshot'),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
+  )
+  expect(outcome).toEqual(Result.fail(shutdownFailure))
+})
+
+test.each([
+  'original inference expiry',
+  'current admission expiry',
+  'foreign protocol',
+  'foreign cycle',
+  'foreign generation',
+])('native completion fails closed after %s without acquiring replacement evidence', async (scenario) => {
+  const now =
+    scenario === 'original inference expiry' ? Date.parse(saved.plan.expiresAt) : Date.parse(evidence.decidedAt) + 1
+  const changed = {
+    ...context,
+    ...(scenario === 'current admission expiry' ? { admissionExpiresAt: now } : {}),
+    observation: {
+      ...context.observation,
+      ...(scenario === 'foreign protocol'
+        ? {
+            protocol: {
+              ...context.observation.protocol,
+              inferenceValidityMs: context.observation.protocol.inferenceValidityMs + 1,
+            },
+          }
+        : {}),
+      ...(scenario === 'foreign cycle' ? { cycleId: 'b'.repeat(64) } : {}),
+      ...(scenario === 'foreign generation' ? { authorityGenerationHash: 'c'.repeat(64) } : {}),
+    },
+  }
+  const outcome = await runObservation(
+    observeNativeEntry(changed).pipe(
+      Effect.provideService(JevInferenceWorkStore, {
+        ...inferenceWork,
+        resume: () => Effect.succeed({ batchId: saved.plan.batchId, loadSource: Effect.succeed(restored) }),
+      }),
+    ),
+    now,
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
+    expect(outcome.failure.readiness).toBe(DecisionReadinessReason.InferenceExpired)
+  else throw new Error('Expected rejected original inference evidence')
+})
+
+test('pending native inference keeps its original deadline without refreshing broker eligibility', async () => {
+  const outcome = await runObservation(
+    observeNativeEntry(context).pipe(
+      Effect.provideService(JevBatchStore, {
+        ...batches,
+        pending: () => Effect.succeed([saved.plan.batchId]),
+        finish: () => Effect.succeed({ plan: saved.plan, result: null }),
+      }),
+      Effect.provide(newObservationServices),
+    ),
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence') {
+    expect(outcome.failure.readiness).toBe(DecisionReadinessReason.DecisionPending)
+    expect(outcome.failure.availableAt).toBe(saved.plan.expiresAt)
+  } else throw new Error('Expected the original pending inference deadline')
+})
+
+test('new native eligibility failure remains typed and does not load or admit a source', async () => {
+  const failure = new BrokerReadError({
+    operation: 'account',
+    kind: BrokerReadErrorKind.Transport,
+    message: 'Eligibility unavailable',
+    retryable: true,
+  })
+  const reads = shortEntryBrokerReads(fixture.portfolio.brokerState.account, context.observedAt)
+  const outcome = await runObservation(
+    observeNativeEntry(context).pipe(
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        ...reads,
+        account: Effect.fail(failure),
+      }),
+      Effect.provide(newObservationServices),
+    ),
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'OperationalError') {
+    expect(outcome.failure.operation).toBe('current-decision')
+    expect(outcome.failure.cause).toBe(failure)
+  } else throw new Error('Expected the original typed eligibility failure')
+})
+
+test('a deferred asset eligibility read preserves its quota deadline without reading account or configuration', async () => {
+  const now = Date.parse(context.observedAt)
+  const retryNotBefore = new Date(now + 15_000).toISOString()
+  const failure = new BrokerReadError({
+    operation: 'asset-by-symbol',
+    kind: BrokerReadErrorKind.RateLimited,
+    message: 'asset eligibility quota exhausted',
+    retryable: true,
+    retryNotBefore,
+  })
+  const outcome = await runObservation(
+    observeNativeEntry({ ...context, loadSnapshot: () => Effect.die('unexpected snapshot read') }).pipe(
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        account: Effect.die('unexpected account read during eligibility cooldown'),
+        accountConfiguration: Effect.die('unexpected account configuration read during eligibility cooldown'),
+        assetBySymbol: () => Effect.fail(failure),
+      }),
+      Effect.provide(newObservationServices),
+    ),
+    now,
+  )
+  expect(outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'JevAwaitingEvidence', availableAt: retryNotBefore },
+  })
+})
+
+const paperAccountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+const paperConnection = Result.getOrThrow(
+  decodeBrokerConnection({
+    provider: BrokerProvider.Alpaca,
+    environment: BrokerEnvironment.Sandbox,
+    baseUrl: alpacaSandboxBaseUrl,
+    expectedAccountId: paperAccountId,
+    key: Redacted.make('paper-key'),
+    secret: Redacted.make('paper-secret'),
+    proxyUrl: 'http://bayn-egress-proxy:3128',
+    operationTimeoutMs: 1_000,
+    retryAttempts: 2,
+  }),
+)
+
+const alpacaJson = (
+  request: Parameters<typeof HttpClientResponse.fromWeb>[0],
+  body: unknown,
+  status = 200,
+  headers: Record<string, string> = { 'content-type': 'application/json', 'x-request-id': 'req-native-1' },
+) => HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body), { status, headers }))
+
+const makePaperHttpClient = (
+  firstAsset429Headers: Record<string, string>,
+  counts: { asset: number; account: number; configuration: number },
+) =>
+  HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      counts.account++
+      return Effect.succeed(
+        alpacaJson(request, {
+          id: paperAccountId,
+          account_number: '010203ABCD',
+          status: 'ACTIVE',
+          currency: 'USD',
+          cash: '100000.00',
+          equity: '100000.00',
+          last_equity: '100000.00',
+          buying_power: '200000.00',
+          account_blocked: false,
+          trading_blocked: false,
+          trade_suspended_by_user: false,
+          shorting_enabled: true,
+          options_buying_power: '0',
+        }),
+      )
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      counts.configuration++
+      return Effect.succeed(alpacaJson(request, { fractional_trading: true, no_shorting: false, suspend_trade: false }))
+    }
+    if (url.pathname.startsWith('/v2/assets/')) {
+      counts.asset++
+      if (counts.asset === 1) {
+        return Effect.succeed(
+          alpacaJson(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-asset-429',
+            ...firstAsset429Headers,
+          }),
+        )
+      }
+      const symbol = decodeURIComponent(url.pathname.slice('/v2/assets/'.length))
+      return Effect.succeed(
+        alpacaJson(request, {
+          id: 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415',
+          class: 'us_equity',
+          exchange: 'NASDAQ',
+          symbol,
+          status: 'active',
+          tradable: true,
+          marginable: true,
+          shortable: true,
+          easy_to_borrow: true,
+          fractionable: true,
+          attributes: [],
+          name: symbol,
+        }),
+      )
+    }
+    return Effect.die(`Unexpected Alpaca request path: ${url.pathname}`)
+  })
+
+const controllerActivation = {
+  schemaVersion: 'bayn.execution-controller-activation.v1' as const,
+  controllerKey: 'a'.repeat(64),
+  epoch: 1,
+  firstSequence: 0,
+  planHash: 'b'.repeat(64),
+  sourceRevision: 'd'.repeat(40),
+}
+
+test('native asset 429 with short Retry-After suppresses market wakes and recovers before entry expiry', async () => {
+  const createdAt = '2026-09-04T14:30:32.000Z'
+  const createdMs = Date.parse(createdAt)
+  const throttleAtMs = createdMs + 10_000
+  const resetAtMs = throttleAtMs + 5_000
+  const resetAt = new Date(resetAtMs).toISOString()
+  const baseFixture = nativeJevFixture(JevPurpose.Entry, createdAt, paperAccountId)
+  const activeCycle = Schema.decodeUnknownSync(
+    AutonomousCycleSchema,
+    strictParseOptions,
+  )({
+    ...baseFixture.draft,
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt,
+    updatedAt: createdAt,
+  })
+  const counts = { asset: 0, account: 0, configuration: 0 }
+  const admitted: JevBatchPlan[] = []
+  const client = makePaperHttpClient({ 'retry-after': '5' }, counts)
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const realBrokerRead = yield* makeAlpacaRead(paperConnection).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      )
+      const makeEntryContext = (atMs: number): EntryObservationContext => {
+        const at = new Date(atMs).toISOString()
+        const f = nativeJevFixture(JevPurpose.Entry, at, paperAccountId)
+        return {
+          strategy: fixtureRuntime,
+          query: f.query,
+          observation: f.input,
+          calendar: Schema.decodeUnknownSync(MarketCalendarObservationSchema)(f.snapshot.manifest.calendar),
+          sessionDate: f.draft.identity.executionSessionDate,
+          observedAt: at,
+          admissionExpiresAt: unusedEntryExpiresAt(activeCycle),
+          loadSnapshot: () => Effect.succeed(f.snapshot),
+        }
+      }
+      const runWithRealBroker = (atMs: number, allowSnapshot: boolean) =>
+        TestClock.setTime(atMs).pipe(
+          Effect.andThen(
+            observeNativeEntry({
+              ...makeEntryContext(atMs),
+              ...(allowSnapshot ? {} : { loadSnapshot: () => Effect.die('unexpected snapshot load during cooldown') }),
+            }),
+          ),
+          Effect.result,
+          Effect.provideService(BrokerRead, realBrokerRead),
+          Effect.provideService(JevBatchStore, {
+            ...batches,
+            pending: () => Effect.succeed([]),
+            begin: ({ plan }) =>
+              Effect.sync(() => {
+                admitted.push(plan)
+                return { plan, result: null, dispatches: null }
+              }),
+          }),
+          Effect.provide(newObservationServices),
+        )
+
+      // 1. First pass hits 429 with Retry-After: 5 (no x-ratelimit-reset); stops before account/config/snapshot reads.
+      const first = yield* runWithRealBroker(throttleAtMs, false)
+      expect(first).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'JevAwaitingEvidence',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: resetAt,
+        },
+      })
+      expect(counts.account).toBe(0)
+      expect(counts.configuration).toBe(0)
+      const assetCallsAfterFirst429 = counts.asset
+      expect(assetCallsAfterFirst429).toBeGreaterThanOrEqual(1)
+      expect(assetCallsAfterFirst429).toBeLessThanOrEqual(4)
+
+      // 2. Controller persists canonical nextDueAt and marketEligibleAt = T+15s (well before T+60s entry expiry).
+      const readiness = {
+        reason: DecisionReadinessReason.DecisionPending,
+        message: 'Broker entry eligibility is waiting for its quota reset',
+        availableAt: resetAt,
+      } as const
+      const throttleAt = new Date(throttleAtMs).toISOString()
+      const passResult = {
+        outcome: 'RECOVERED' as const,
+        action: 'WAITING' as const,
+        cycle: activeCycle,
+        observedAt: throttleAt,
+        readiness,
+      }
+      const passObservation = {
+        result: 'SUCCESS' as const,
+        outcome: 'RECOVERED' as const,
+        recoveryAction: 'WAITING' as const,
+        observedAt: throttleAt,
+        readiness,
+      }
+      const deadline = executionAdvanceDeadline({ result: passResult, observation: passObservation }, throttleAt, {
+        recoveryDelayMs: 30_000,
+        financialFreshnessMs: 30_000,
+        sessionCloseStartLeadMs: 300_000,
+      })
+      expect(deadline).toEqual({ at: resetAt, reason: ExecutionDeadlineReason.Eligibility })
+      const advance = yield* advanceExecutionOnce(
+        {
+          controllerKey: controllerActivation.controllerKey,
+          epoch: 1,
+          sequence: 0,
+          issuedAt: throttleAt,
+          sourceRevision: controllerActivation.sourceRevision,
+        },
+        {
+          advance: Effect.succeed({
+            result: passResult,
+            observation: passObservation,
+            nextDelayMs: resetAtMs - throttleAtMs,
+            nextWakeAt: resetAt,
+          }),
+          nextDelayMs: 30_000,
+        },
+      )
+      const activated = Result.getOrThrow(decideExecutionControllerActivation(null, controllerActivation)).state
+      const waitingState = Result.getOrThrow(
+        completeExecutionControllerTick(
+          activated,
+          { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+          {
+            completedAt: throttleAt,
+            observation: advance.observation,
+            outcome: {
+              _tag: ExecutionControllerOutcome.Waiting,
+              receiptHash: advance.receiptHash,
+              nextDelayMs: advance.nextDelayMs,
+              ...(advance.nextWakeAt === undefined ? {} : { nextWakeAt: advance.nextWakeAt }),
+            },
+          },
+          controllerActivation.sourceRevision,
+        ),
+      )
+      const decodedState = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(waitingState))))
+      expect(decodedState.nextDueAt).toBe(resetAt)
+      expect(decodedState.marketEligibleAt).toBe(resetAt)
+
+      // 3. Market data wakes stay suppressed until resetAt; an early non-market wake makes zero broker HTTP calls.
+      const marketHint = inspectWakeHint(decodedState, true)
+      expect(marketHint.value).toBe('CheckEligibility')
+      expect(checkWakeEligibility(marketHint, decodedState, resetAtMs - 1).value).toBe('RetainOnly')
+      expect(inspectWakeHint(decodedState, false).value).toBe('Schedule')
+
+      const earlyBrokerWake = yield* runWithRealBroker(throttleAtMs + 2_000, false)
+      expect(earlyBrokerWake).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', availableAt: resetAt },
+      })
+      expect(counts.asset).toBe(assetCallsAfterFirst429)
+      expect(counts.account).toBe(0)
+      expect(counts.configuration).toBe(0)
+
+      // 4. At exact reset boundary, market wake is eligible and the same entry cycle recovers before expiry.
+      expect(checkWakeEligibility(marketHint, decodedState, resetAtMs).value).toBe('Schedule')
+      expect(hasExpiredUnusedEntryAdmission(activeCycle, resetAt)).toBe(false)
+      const recovered = yield* runWithRealBroker(resetAtMs, true)
+      expect(recovered).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'JevAwaitingEvidence',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: new Date(resetAtMs + baseFixture.protocol.inferenceValidityMs).toISOString(),
+        },
+      })
+      expect(admitted).toHaveLength(1)
+      expect(counts.account).toBe(1)
+      expect(counts.configuration).toBe(1)
+    }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+  )
+})
+
+test('native asset 429 spanning unused-entry expiry hands off cleanly and defers the successor until reset', async () => {
+  const createdAt = '2026-09-04T14:30:32.000Z'
+  const createdMs = Date.parse(createdAt)
+  const expiryMs = createdMs + 60_000
+  const throttleAtMs = createdMs + 45_000
+  const resetAtMs = createdMs + 75_000
+  const expiryAt = new Date(expiryMs).toISOString()
+  const resetAt = new Date(resetAtMs).toISOString()
+  const baseFixture = nativeJevFixture(JevPurpose.Entry, createdAt, paperAccountId)
+  const firstCycle = Schema.decodeUnknownSync(
+    AutonomousCycleSchema,
+    strictParseOptions,
+  )({
+    ...baseFixture.draft,
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt,
+    updatedAt: createdAt,
+  })
+  const counts = { asset: 0, account: 0, configuration: 0 }
+  const admitted: JevBatchPlan[] = []
+  const client = makePaperHttpClient({ 'x-ratelimit-reset': String(Math.floor(resetAtMs / 1_000)) }, counts)
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const realBrokerRead = yield* makeAlpacaRead(paperConnection).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      )
+      const runPass = (atMs: number, admissionExpiresAt: number, allowSnapshot: boolean) => {
+        const at = new Date(atMs).toISOString()
+        const f = nativeJevFixture(JevPurpose.Entry, at, paperAccountId)
+        return TestClock.setTime(atMs).pipe(
+          Effect.andThen(
+            observeNativeEntry({
+              strategy: fixtureRuntime,
+              query: f.query,
+              observation: f.input,
+              calendar: Schema.decodeUnknownSync(MarketCalendarObservationSchema)(f.snapshot.manifest.calendar),
+              sessionDate: f.draft.identity.executionSessionDate,
+              observedAt: at,
+              admissionExpiresAt,
+              loadSnapshot: () =>
+                allowSnapshot ? Effect.succeed(f.snapshot) : Effect.die('unexpected snapshot load during cooldown'),
+            }),
+          ),
+          Effect.result,
+          Effect.provideService(BrokerRead, realBrokerRead),
+          Effect.provideService(JevBatchStore, {
+            ...batches,
+            pending: () => Effect.succeed([]),
+            begin: ({ plan }) =>
+              Effect.sync(() => {
+                admitted.push(plan)
+                return { plan, result: null, dispatches: null }
+              }),
+          }),
+          Effect.provide(newObservationServices),
+        )
+      }
+
+      // 1. At T+45s, 429 reports reset at T+75s (after firstCycle expiry at T+60s).
+      const throttled = yield* runPass(throttleAtMs, expiryMs, false)
+      expect(throttled).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', availableAt: resetAt },
+      })
+      const assetCallsAfter429 = counts.asset
+      const throttleAt = new Date(throttleAtMs).toISOString()
+      const readiness = {
+        reason: DecisionReadinessReason.DecisionPending,
+        message: 'Broker entry eligibility is waiting for its quota reset',
+        availableAt: resetAt,
+      } as const
+      const deadline = executionAdvanceDeadline(
+        {
+          result: { outcome: 'RECOVERED', action: 'WAITING', cycle: firstCycle, observedAt: throttleAt, readiness },
+          observation: {
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            observedAt: throttleAt,
+            readiness,
+          },
+        },
+        throttleAt,
+        { recoveryDelayMs: 30_000, financialFreshnessMs: 30_000, sessionCloseStartLeadMs: 300_000 },
+      )
+      // Expiry timer fires first at T+60s while market wakes stay gated until T+75s.
+      expect(deadline).toEqual({ at: expiryAt, reason: ExecutionDeadlineReason.Expiry })
+      const activated = Result.getOrThrow(decideExecutionControllerActivation(null, controllerActivation)).state
+      const preExpiryState = Result.getOrThrow(
+        completeExecutionControllerTick(
+          activated,
+          { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+          {
+            completedAt: throttleAt,
+            observation: {
+              result: 'SUCCESS',
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              observedAt: throttleAt,
+              readiness,
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Waiting,
+              receiptHash: '1'.repeat(64),
+              nextDelayMs: expiryMs - throttleAtMs,
+              nextWakeAt: expiryAt,
+            },
+          },
+          controllerActivation.sourceRevision,
+        ),
+      )
+      expect(preExpiryState.nextDueAt).toBe(expiryAt)
+      expect(preExpiryState.marketEligibleAt).toBe(resetAt)
+      expect(checkWakeEligibility(inspectWakeHint(preExpiryState, true), preExpiryState, expiryMs - 1).value).toBe(
+        'RetainOnly',
+      )
+
+      // 2. At T+60s, expired cycle hands off in 1ms and successor defers locally with zero extra broker HTTP calls.
+      expect(
+        unusedEntryHandoffDelayMs(
+          {
+            outcome: 'RECOVERED',
+            action: 'BLOCKED',
+            observedAt: expiryAt,
+            cycle: { ...firstCycle, state: CycleState.Blocked, terminalReason: CycleTerminalReason.UnusedEntryExpired },
+          },
+          30_000,
+          expiryAt,
+        ),
+      ).toBe(1)
+      const successorStartMs = expiryMs + 1
+      const successorExpiryMs = successorStartMs + 60_000
+      const deferredSuccessor = yield* runPass(successorStartMs, successorExpiryMs, false)
+      expect(deferredSuccessor).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'JevAwaitingEvidence', availableAt: resetAt },
+      })
+      expect(counts.asset).toBe(assetCallsAfter429)
+      expect(counts.account).toBe(0)
+      expect(counts.configuration).toBe(0)
+
+      // 3. At exact T+75s reset boundary, successor recovers and admits cleanly.
+      const recovered = yield* runPass(resetAtMs, successorExpiryMs, true)
+      expect(recovered).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'JevAwaitingEvidence',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: new Date(resetAtMs + baseFixture.protocol.inferenceValidityMs).toISOString(),
+        },
+      })
+      expect(admitted).toHaveLength(1)
+      expect(counts.account).toBe(1)
+      expect(counts.configuration).toBe(1)
+    }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+  )
+})
+
+test('out-of-range x-ratelimit-reset on 429 falls back to a canonical UTC controller deadline and protects alpha entries too', async () => {
+  const nowMs = Date.parse('2026-09-04T14:35:05.000Z')
+  const nowAt = new Date(nowMs).toISOString()
+  const expectedFallbackAt = new Date(nowMs + 60_000).toISOString()
+  const counts = { asset: 0, account: 0, configuration: 0 }
+  const client = makePaperHttpClient({ 'x-ratelimit-reset': '1765140840000' }, counts)
+
+  const alphaSource = preparedAlphaBaselineFixture()
+  const policy = alphaSource.payload.policy
+  if (alphaSource.payload.calendar.schemaVersion !== 'bayn.alpaca-market-calendar-observation.v2')
+    throw new Error('Expected equity provider calendar')
+  const alphaSnapshot = makeAlphaStreamingSnapshot({
+    minutesFromOpen: 65,
+    profiles: {},
+    snapshotCalendar: alphaSource.payload.calendar,
+  })
+  const alphaPortfolio = makeFlatAlphaPortfolio(nowAt, undefined, undefined, paperAccountId)
+  const alphaIdentity = Result.getOrThrow(intradayAlphaStrategyIdentity(policy))
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const realBrokerRead = yield* makeAlpacaRead(paperConnection).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+      )
+      yield* TestClock.setTime(nowMs)
+      const alphaOutcome = yield* observeNativeAlphaEntry(
+        {
+          strategy: makeIntradayAlphaRuntime(policy, {
+            ...fixtureRuntime.provenance,
+            strategy: alphaIdentity.strategy,
+          }),
+          query: alphaSnapshot.query,
+          observation: {
+            cycleId: alphaSource.payload.cycleId,
+            authorityGenerationHash: alphaSource.payload.authorityGenerationHash,
+            protocol: policy.sharedProtocol,
+            portfolio: alphaPortfolio,
+          },
+          calendar: alphaSource.payload.calendar,
+          sessionDate: alphaSource.payload.sessionDate,
+          observedAt: nowAt,
+          admissionExpiresAt: nowMs + 60_000,
+          loadSnapshot: () => Effect.die('unexpected alpha snapshot read during asset quota cooldown'),
+        },
+        () => Effect.succeed(alphaSource.payload.acquisition.trailingBaseline),
+      ).pipe(
+        Effect.result,
+        Effect.provideService(BrokerRead, realBrokerRead),
+        Effect.provideService(CandidateObservationStore, {
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readIntradayAlphaSessionState: () =>
+            Effect.succeed({
+              morningOrbTakenSymbols: [],
+              middayReversionCompleted: false,
+              noiseAreaTakenSymbols: [],
+            }),
+          record: () => Effect.die('unexpected alpha observation record during cooldown'),
+        }),
+      )
+
+      expect(alphaOutcome).toMatchObject({
+        _tag: 'Failure',
+        failure: {
+          _tag: 'JevAwaitingEvidence',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: expectedFallbackAt,
+        },
+      })
+      expect(counts.account).toBe(0)
+      expect(counts.configuration).toBe(0)
+
+      const activated = Result.getOrThrow(decideExecutionControllerActivation(null, controllerActivation)).state
+      const nextState = Result.getOrThrow(
+        completeExecutionControllerTick(
+          activated,
+          { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+          {
+            completedAt: nowAt,
+            observation: {
+              result: 'SUCCESS',
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              observedAt: nowAt,
+              readiness: {
+                reason: DecisionReadinessReason.DecisionPending,
+                message: 'Broker entry eligibility is waiting for its quota reset',
+                availableAt: expectedFallbackAt,
+              },
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Waiting,
+              receiptHash: '2'.repeat(64),
+              nextDelayMs: 60_000,
+              nextWakeAt: expectedFallbackAt,
+            },
+          },
+          controllerActivation.sourceRevision,
+        ),
+      )
+      expect(Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(nextState))))).toMatchObject({
+        nextDueAt: expectedFallbackAt,
+        marketEligibleAt: expectedFallbackAt,
+      })
+    }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+  )
+})
+
+test('restored cold-preparation decision evidence preserves exact replay equality and fails closed on stale or mismatched inputs', () => {
+  const decodedPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(saved.plan))))
+  const decodedResult = Result.getOrThrow(decodeJevBatchResult(decodedPlan, JSON.parse(JSON.stringify(saved.result))))
+  const restoredEvidence = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: decodedPlan,
+      batchResult: decodedResult,
+      decidedAt: evidence.decidedAt,
+    }),
+  )
+  const fromRestored = Result.getOrThrow(decideJevEntry(restoredEvidence))
+  const fromRaw = Result.getOrThrow(decideJevEntry(JSON.parse(JSON.stringify(evidence))))
+  expect(fromRestored).toEqual(fromRaw)
+  expect(Result.getOrThrow(canonicalHashV1Result(fromRestored))).toBe(Result.getOrThrow(canonicalHashV1Result(fromRaw)))
+
+  // Stale / expired decidedAt still fails closed even with verified restored objects.
+  const expiredEvidence = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: decodedPlan,
+      batchResult: decodedResult,
+      decidedAt: decodedPlan.expiresAt,
+    }),
+  )
+  expect(Result.isFailure(decideJevEntry(expiredEvidence))).toBe(true)
+
+  // A valid frozen batchPlan/batchResult from a different observation still fails closed because
+  // reproduceJevTradingSignalBatchEvidence rebuilds the plan from the observation.
+  const otherFixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:31:32.000Z')
+  const otherEvidence = nativeJevDecisionEvidence(otherFixture)
+  const otherPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(otherEvidence.batchPlan))))
+  const otherResult = Result.getOrThrow(
+    decodeJevBatchResult(otherPlan, JSON.parse(JSON.stringify(otherEvidence.batchResult))),
+  )
+  const mismatched = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: otherPlan,
+      batchResult: otherResult,
+      decidedAt: otherEvidence.decidedAt,
+    }),
+  )
+  expect(Result.isFailure(decideJevEntry(mismatched))).toBe(true)
+})

@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib'
 import { describe, expect, test } from 'bun:test'
 
 import * as Undici from '@effect/platform-node/Undici'
@@ -6,13 +7,19 @@ import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result } from '../hash'
+import { UtcInstantSchema } from '../schemas'
 import { BrokerEnvironment } from '../execution/authority'
+import { BrokerObservations } from './alpaca/observed-snapshot'
+import { makeProjectedBrokerRead } from './alpaca/snapshot-cache'
 import {
   AccountStatus,
   AssetClass,
   AssetExchange,
+  AssetReadPurpose,
   AssetStatus,
   BrokerRead,
+  NonTradeActivityStatementSchema,
+  verifyNonTradeActivityStatement,
   OrderCollection,
   OrderSide,
   OrderStatus,
@@ -28,6 +35,7 @@ import { BrokerAccountPreflightError, verifyReadAccess } from './alpaca/prefligh
 import { BrokerProvider, alpacaSandboxBaseUrl, decodeBrokerConnection, type BrokerConnection } from './connection'
 import { BrokerSession, BrokerSessionAcquisitionError, BrokerSessionAcquisitionStage, layer } from './alpaca/session'
 import { make, alpacaHttpLayer } from './alpaca/http'
+import { fillActivityIdentity } from './activities'
 import { decodeOrder } from './alpaca/model'
 import { decimalToMicrosResult, normalizeOrderResult } from './alpaca/normalizers'
 import { responseEvidenceResult } from './alpaca/requests'
@@ -182,7 +190,51 @@ const withClient = <A, E>(
 
 const verifyConnectionReadAccess = (read: BrokerReadShape) => verifyReadAccess(options, read)
 
+const preflightFixture = (
+  overrides: {
+    configuration?: typeof accountConfigurationResponse
+    order?: typeof orderResponse
+  } = {},
+) => {
+  const requests: Array<{ method: string; url: URL }> = []
+  const client = HttpClient.make((request, url) => {
+    requests.push({ method: request.method, url })
+    switch (url.pathname) {
+      case '/v2/account':
+        return Effect.succeed(jsonResponse(request, accountResponse))
+      case '/v2/account/configurations':
+        return Effect.succeed(jsonResponse(request, overrides.configuration ?? accountConfigurationResponse))
+      case '/v2/positions':
+      case '/v2/account/activities/FILL':
+        return Effect.succeed(jsonResponse(request, []))
+      case '/v2/orders':
+        return Effect.succeed(jsonResponse(request, overrides.order === undefined ? [] : [overrides.order]))
+      case '/v2/orders:by_client_order_id':
+      case `/v2/orders/${overrides.order?.id ?? '00000000-0000-4000-8000-000000000000'}`:
+        return Effect.succeed(
+          overrides.order === undefined
+            ? jsonResponse(request, { code: 40410000, message: 'order not found' }, 404)
+            : jsonResponse(request, overrides.order),
+        )
+      default:
+        return Effect.die(new Error(`unexpected preflight request to ${url.pathname}`))
+    }
+  })
+  return { client, requests }
+}
+
 describe('Alpaca paper reads', () => {
+  test('preserves ledger identity across Eastern daylight time and microsecond rounding', () => {
+    expect(fillActivityIdentity(orderId, '2026-10-05T15:12:39.021034500Z')).toEqual({
+      activityId: `20261005111239021::${orderId}`,
+      transactionTime: '2026-10-05T15:12:39.021034000Z',
+    })
+    expect(fillActivityIdentity(orderId, '2026-11-05T15:12:39.999999500Z')).toEqual({
+      activityId: `20261105101239999::${orderId}`,
+      transactionTime: '2026-11-05T15:12:40.000000000Z',
+    })
+  })
+
   test('retains the broker crypto fee tier with its account response evidence', async () => {
     const raw = { ...accountResponse, crypto_status: 'ACTIVE', crypto_tier: 4 }
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, raw)))
@@ -217,6 +269,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('reads and runtime-decodes the configured paper account without leaking credentials', async () => {
+    const response = { ...accountResponse, transfers_blocked: true }
     let method = ''
     let url = ''
     let key = ''
@@ -241,7 +294,7 @@ describe('Alpaca paper reads', () => {
               }),
           ),
         )
-        return jsonResponse(request, accountResponse)
+        return jsonResponse(request, response)
       }),
     )
 
@@ -265,6 +318,7 @@ describe('Alpaca paper reads', () => {
       'feeActivities',
       'fillActivities',
       'marketCalendar',
+      'nonTradeActivityStatement',
       'orderByClientId',
       'orderById',
       'orders',
@@ -277,12 +331,13 @@ describe('Alpaca paper reads', () => {
       equityMicros: '103820560000',
       lastEquityMicros: '104000000000',
       buyingPowerMicros: '262113632000',
+      transfersBlocked: true,
       observedAt: '1970-01-01T00:00:00.000Z',
     })
     expect(result.evidence).toEqual({
       requestId: 'req-123',
       status: 200,
-      contentHash: Result.getOrThrow(canonicalHashV1Result(accountResponse)),
+      contentHash: Result.getOrThrow(canonicalHashV1Result(response)),
       observedAt: '1970-01-01T00:00:00.000Z',
       rateLimit: {
         limit: '200',
@@ -471,7 +526,9 @@ describe('Alpaca paper reads', () => {
       client,
       (read) =>
         Effect.gen(function* () {
-          const fiber = yield* read.assetBySymbol(requestedSymbol).pipe(Effect.forkChild)
+          const fiber = yield* read
+            .assetBySymbol(requestedSymbol, AssetReadPurpose.EntryEligibility)
+            .pipe(Effect.forkChild)
           yield* Effect.yieldNow
           yield* TestClock.adjust(2_000)
           releaseBody?.()
@@ -534,11 +591,15 @@ describe('Alpaca paper reads', () => {
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
     const first = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
     response = { ...assetResponse, attributes: ['has_options', 'ipo'] }
     const second = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
 
     expect(first.value.attributes).toEqual(['has_options', 'ipo'])
@@ -552,13 +613,37 @@ describe('Alpaca paper reads', () => {
     let response: unknown = withoutAttributes
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
-    const absent = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const absent = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
     response = { ...assetResponse, attributes: null }
-    const nullAttributes = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const nullAttributes = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
 
     expect(absent.value.attributes).toEqual([])
     expect(nullAttributes.value.attributes).toEqual([])
     expect(absent.value.normalizedResponseHash).toBe(nullAttributes.value.normalizedResponseHash)
+  })
+
+  test.each([
+    [{ borrow_status: 'easy_to_borrow' }, true],
+    [{ borrow_status: 'hard_to_borrow', easy_to_borrow: true }, false],
+    [{ borrow_status: 'unknown', easy_to_borrow: true }, false],
+    [{ easy_to_borrow: true }, undefined],
+    [{ borrow_status: null, easy_to_borrow: true }, undefined],
+  ] as const)('uses the current borrow field for live asset evidence %j', async (borrow, expected) => {
+    const response = { ...assetResponse, marginable: true, shortable: true, ...borrow }
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
+
+    const asset = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
+
+    expect(asset.value.tradable).toBe(true)
+    expect(asset.value.equityShort).toEqual(
+      expected === undefined ? undefined : { marginable: true, shortable: true, easyToBorrow: expected },
+    )
   })
 
   test('fails typed with post-response evidence for malformed or mismatched assets', async () => {
@@ -569,7 +654,9 @@ describe('Alpaca paper reads', () => {
       return Effect.succeed(jsonResponse(request, response))
     })
     const readFailure = (symbol: string) =>
-      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol))).pipe(Effect.provide(TestClock.layer()))
+      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility))).pipe(
+        Effect.provide(TestClock.layer()),
+      )
 
     const malformed = await Effect.runPromise(readFailure('AAPL'))
     expect(malformed).toMatchObject({
@@ -631,12 +718,410 @@ describe('Alpaca paper reads', () => {
     })
 
     const result = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL'), { ...options, retryAttempts: 1 }),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility), {
+        ...options,
+        retryAttempts: 1,
+      }),
     )
 
     expect(result.value.symbol).toBe('AAPL')
     expect(calls).toBe(2)
     expect(methods).toEqual(['GET', 'GET'])
+  })
+
+  test.each([
+    { limitHeaders: { 'x-ratelimit-reset': '3' }, resumeAt: 3_000 },
+    { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '3' }, resumeAt: 4_000 },
+    { limitHeaders: { 'retry-after': '4' }, resumeAt: 4_000 },
+    { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '0' }, resumeAt: 4_000 },
+    { limitHeaders: { 'x-ratelimit-reset': '0' }, resumeAt: 60_000 },
+    { limitHeaders: { 'x-ratelimit-reset': '1765140840000' }, resumeAt: 60_000 },
+    { limitHeaders: {}, resumeAt: 60_000 },
+  ])(
+    'defers eligibility reads until the asset quota resets while allowing execution reads',
+    async ({ limitHeaders, resumeAt }) => {
+      let assetRequests = 0
+      const client = HttpClient.make((request, url) => {
+        if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+        assetRequests++
+        return Effect.succeed(
+          assetRequests === 1
+            ? jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+                'content-type': 'application/json',
+                'x-request-id': 'req-123',
+                ...limitHeaders,
+              })
+            : jsonResponse(request, { ...assetResponse, symbol: url.pathname.endsWith('MSFT') ? 'MSFT' : 'AAPL' }),
+        )
+      })
+
+      await Effect.runPromise(
+        withClient(client, (read) =>
+          Effect.gen(function* () {
+            const throttled = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            const expectedRetryNotBefore = new Date(resumeAt).toISOString()
+            expect(Schema.is(UtcInstantSchema)(expectedRetryNotBefore)).toBe(true)
+            expect(throttled).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                status: 429,
+                retryNotBefore: expectedRetryNotBefore,
+              },
+            })
+            expect(assetRequests).toBe(1)
+
+            expect((yield* read.account).value.id).toBe(accountId)
+            yield* TestClock.setTime(resumeAt - 1)
+            const executionAsset = yield* read.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+            expect(executionAsset.value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(2)
+            const deferred = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+            expect(deferred).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: expectedRetryNotBefore,
+              },
+            })
+            if (Result.isFailure(deferred)) {
+              expect(deferred.failure.status).toBeUndefined()
+              expect(deferred.failure.requestId).toBeUndefined()
+            }
+            expect(assetRequests).toBe(2)
+
+            yield* TestClock.setTime(resumeAt)
+            expect((yield* read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility)).value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(3)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test('keeps asset eligibility quota reset monotonic across concurrent and sequential 429 boundaries', async () => {
+    let requests = 0
+    let releaseSecond: (() => void) | undefined
+    const secondReady = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    const client = HttpClient.make((request, url) => {
+      requests++
+      if (url.pathname.endsWith('/AAPL')) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-aapl',
+            'x-ratelimit-reset': '40',
+          }),
+        )
+      }
+      if (url.pathname.endsWith('/MSFT')) {
+        return Effect.promise(() => secondReady).pipe(
+          Effect.as(
+            jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+              'content-type': 'application/json',
+              'x-request-id': 'req-msft',
+              'x-ratelimit-reset': '20',
+            }),
+          ),
+        )
+      }
+      if (requests === 3) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded again' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-nvda-1',
+            'x-ratelimit-reset': '75',
+          }),
+        )
+      }
+      return Effect.succeed(jsonResponse(request, { ...assetResponse, symbol: 'NVDA' }))
+    })
+
+    await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(10_000)
+          const secondFiber = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility)).pipe(
+            Effect.forkChild,
+          )
+          yield* Effect.yieldNow
+          const first = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+          releaseSecond?.()
+          const second = yield* Fiber.join(secondFiber)
+
+          expect(first).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(40_000).toISOString(),
+            },
+          })
+          // A concurrent 429 carrying an earlier reset must never move the recorded reset backwards.
+          expect(second).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(40_000).toISOString(),
+            },
+          })
+          expect(requests).toBe(2)
+
+          for (const at of [20_000, 39_999]) {
+            yield* TestClock.setTime(at)
+            const blocked = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+            expect(blocked).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: new Date(40_000).toISOString(),
+              },
+            })
+          }
+          expect(requests).toBe(2)
+
+          yield* TestClock.setTime(40_000)
+          const rethrottled = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+          expect(rethrottled).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(75_000).toISOString(),
+            },
+          })
+          expect(requests).toBe(3)
+
+          yield* TestClock.setTime(74_999)
+          const deferredAgain = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+          expect(deferredAgain).toMatchObject({
+            failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(75_000).toISOString() },
+          })
+          expect(requests).toBe(3)
+
+          yield* TestClock.setTime(75_000)
+          const recovered = yield* read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+          expect(recovered.value.symbol).toBe('NVDA')
+          expect(requests).toBe(4)
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('isolates asset eligibility quota cooldown per broker account adapter while sharing projected fresh reads', async () => {
+    const secondAccountId = '11111111-2222-4333-8444-555555555555'
+    const secondOptions = Result.getOrThrow(
+      decodeBrokerConnection({
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        baseUrl: alpacaSandboxBaseUrl,
+        expectedAccountId: secondAccountId,
+        key: Redacted.make('sleeve-b-key'),
+        secret: Redacted.make('sleeve-b-secret'),
+        proxyUrl: 'http://bayn-egress-proxy:3128',
+        operationTimeoutMs: 1_000,
+        retryAttempts: 2,
+      }),
+    )
+    const requestsByKey: Record<string, number> = {}
+    const client = HttpClient.make((request, url) => {
+      const apiKey = request.headers['apca-api-key-id'] ?? 'unknown'
+      requestsByKey[apiKey] = (requestsByKey[apiKey] ?? 0) + 1
+      if (apiKey === 'paper-key' && requestsByKey[apiKey] === 1) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-a-429',
+            'x-ratelimit-reset': '15',
+          }),
+        )
+      }
+      const symbol = url.pathname.split('/').at(-1) ?? 'AAPL'
+      return Effect.succeed(jsonResponse(request, { ...assetResponse, symbol }))
+    })
+    const unusedObservations = Effect.die('projected asset reads must bypass observation snapshots')
+    const observationsLayer = Layer.succeed(BrokerObservations, {
+      read: unusedObservations,
+      readState: unusedObservations,
+      readForReconciliation: unusedObservations,
+      readForSubmit: () => unusedObservations,
+      invalidate: Effect.void,
+    })
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const freshA = yield* make(options)
+        const readA = yield* makeProjectedBrokerRead(freshA)
+        const readB = yield* make(secondOptions)
+        yield* TestClock.setTime(5_000)
+
+        const throttledA = yield* Effect.result(
+          (readA.projection?.fresh ?? readA).assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility),
+        )
+        expect(throttledA).toMatchObject({
+          failure: {
+            kind: BrokerReadErrorKind.RateLimited,
+            status: 429,
+            retryNotBefore: new Date(15_000).toISOString(),
+          },
+        })
+        expect(requestsByKey['paper-key']).toBe(1)
+
+        yield* TestClock.setTime(14_999)
+        const deferredDirectA = yield* Effect.result(readA.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+        const deferredFreshA = yield* Effect.result(
+          (readA.projection?.fresh ?? readA).assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility),
+        )
+        expect(deferredDirectA).toMatchObject({
+          failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(15_000).toISOString() },
+        })
+        expect(deferredFreshA).toMatchObject({
+          failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(15_000).toISOString() },
+        })
+        expect(requestsByKey['paper-key']).toBe(1)
+
+        // Another broker account sharing the same HTTP transport remains completely unblocked.
+        const assetB = yield* readB.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+        expect(assetB.value.symbol).toBe('AAPL')
+        expect(requestsByKey['sleeve-b-key']).toBe(1)
+
+        // Execution authorization on Account A remains unblocked during eligibility cooldown.
+        const execA = yield* readA.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+        expect(execA.value.symbol).toBe('MSFT')
+        expect(requestsByKey['paper-key']).toBe(2)
+
+        yield* TestClock.setTime(15_000)
+        const recoveredA = yield* readA.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+        expect(recoveredA.value.symbol).toBe('NVDA')
+        expect(requestsByKey['paper-key']).toBe(3)
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+        Effect.provide(observationsLayer),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  })
+
+  test('preserves unchanged execution authorization retries and eligibility failure recovery across 500, transport, and malformed 429 responses', async () => {
+    let phase: 'exec-429' | 'elig-500-then-429' | 'elig-transport-recover' | 'elig-503-exhaust' | 'elig-malformed-429' =
+      'exec-429'
+    let phaseCalls = 0
+    const client = HttpClient.make((request) => {
+      phaseCalls++
+      switch (phase) {
+        case 'exec-429':
+          return Effect.succeed(
+            phaseCalls <= 2
+              ? jsonResponse(request, { code: 42910000, message: 'exec throttle' }, 429)
+              : jsonResponse(request, assetResponse),
+          )
+        case 'elig-500-then-429':
+          return Effect.succeed(
+            phaseCalls === 1
+              ? jsonResponse(request, { code: 50010000, message: 'temporary error' }, 500)
+              : jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+                  'content-type': 'application/json',
+                  'x-request-id': 'req-429-after-500',
+                  'retry-after': '5',
+                }),
+          )
+        case 'elig-transport-recover':
+          return phaseCalls === 1
+            ? Effect.fail(
+                new HttpClientError.HttpClientError({
+                  reason: new HttpClientError.TransportError({ request, cause: new Error('ECONNRESET') }),
+                }),
+              )
+            : Effect.succeed(jsonResponse(request, assetResponse))
+        case 'elig-503-exhaust':
+          return Effect.succeed(jsonResponse(request, { code: 50310000, message: 'unavailable' }, 503))
+        case 'elig-malformed-429':
+          return Effect.succeed(
+            phaseCalls === 1
+              ? HttpClientResponse.fromWeb(
+                  request,
+                  new Response('Too Many Requests', {
+                    status: 429,
+                    headers: { 'content-type': 'text/plain', 'retry-after': '8' },
+                  }),
+                )
+              : jsonResponse(request, assetResponse),
+          )
+      }
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+
+            // 1. ExecutionAuthorization keeps its original transient 429 retry policy and never arms eligibility cooldown.
+            const exec429 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.ExecutionAuthorization))
+            expect(exec429).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+            if (Result.isFailure(exec429)) expect(exec429.failure.retryNotBefore).toBeUndefined()
+            expect(phaseCalls).toBe(2)
+
+            const eligAfterExec429 = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(eligAfterExec429.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(3)
+
+            // 2. EntryEligibility retries 500 once, then stops immediately on 429 without spending remaining retries.
+            phase = 'elig-500-then-429'
+            phaseCalls = 0
+            const after500 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(after500).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                status: 429,
+                retryNotBefore: new Date(15_000).toISOString(),
+              },
+            })
+            expect(phaseCalls).toBe(2)
+
+            // 3. After cooldown expiry, transient transport failures still retry and recover cleanly.
+            yield* TestClock.setTime(15_000)
+            phase = 'elig-transport-recover'
+            phaseCalls = 0
+            const recovered = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(recovered.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(2)
+
+            // 4. Exhausted 503 never arms asset quota cooldown.
+            phase = 'elig-503-exhaust'
+            phaseCalls = 0
+            const server503 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(server503).toMatchObject({ failure: { kind: BrokerReadErrorKind.Server, status: 503 } })
+            expect(phaseCalls).toBe(2)
+
+            // 5. Even a malformed-body edge 429 still arms cooldown so subsequent eligibility reads defer locally.
+            phase = 'elig-malformed-429'
+            phaseCalls = 0
+            const malformed429 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(malformed429).toMatchObject({ failure: { kind: BrokerReadErrorKind.InvalidResponse, status: 429 } })
+            expect(phaseCalls).toBe(1)
+
+            yield* TestClock.setTime(22_999)
+            const deferredAfterMalformed = yield* Effect.result(
+              read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility),
+            )
+            expect(deferredAfterMalformed).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: new Date(23_000).toISOString(),
+              },
+            })
+            expect(phaseCalls).toBe(1)
+
+            yield* TestClock.setTime(23_000)
+            const recoveredAfterMalformed = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(recoveredAfterMalformed.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(2)
+          }),
+        { ...options, retryAttempts: 1 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
   })
 
   test('reads one bounded market calendar range and returns deterministic UTC observation evidence', async () => {
@@ -704,26 +1189,19 @@ describe('Alpaca paper reads', () => {
     })
   })
 
-  test('rejects reversed or overlong market calendar ranges before broker I/O', async () => {
+  test.each([
+    { name: 'reversed', start: '2026-03-10', end: '2026-03-09' },
+    { name: 'overlong', start: '2026-01-01', end: '2026-02-01' },
+  ])('rejects a $name market calendar range before broker I/O', async ({ start, end }) => {
     let calls = 0
     const client = HttpClient.make((request) => {
       calls += 1
       return Effect.succeed(jsonResponse(request, []))
     })
-
-    const reversed = await Effect.runPromise(
-      Effect.flip(withClient(client, (read) => read.marketCalendar({ start: '2026-03-10', end: '2026-03-09' }))),
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.marketCalendar({ start, end }))),
     )
-    expect(reversed).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidRequest,
-      retryable: false,
-    })
-
-    const overlong = await Effect.runPromise(
-      Effect.flip(withClient(client, (read) => read.marketCalendar({ start: '2026-01-01', end: '2026-02-01' }))),
-    )
-    expect(overlong).toMatchObject({
+    expect(failure).toMatchObject({
       operation: 'market-calendar',
       kind: BrokerReadErrorKind.InvalidRequest,
       retryable: false,
@@ -731,32 +1209,16 @@ describe('Alpaca paper reads', () => {
     expect(calls).toBe(0)
   })
 
-  test('fails closed on malformed, duplicate, or out-of-range market calendar rows', async () => {
-    let response: unknown = [{ date: '2026-03-09', open: '9:30', close: '16:00' }]
-    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
+  const calendarRow = { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' }
+  test.each([
+    { name: 'malformed', rows: [{ date: calendarRow.date, open: '9:30', close: '16:00' }] },
+    { name: 'duplicate', rows: [calendarRow, calendarRow] },
+    { name: 'out-of-range', rows: [{ ...calendarRow, date: '2026-03-11' }] },
+  ])('fails closed on $name market calendar rows', async ({ rows }) => {
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, rows)))
     const query = { start: '2026-03-06', end: '2026-03-10' }
-
-    const malformed = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(malformed).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidResponse,
-      retryable: false,
-    })
-
-    response = [
-      { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' },
-      { session_open: '0930', session_close: '1600', date: '2026-03-09', open: '09:30', close: '16:00' },
-    ]
-    const duplicate = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(duplicate).toMatchObject({
-      operation: 'market-calendar',
-      kind: BrokerReadErrorKind.InvalidResponse,
-      retryable: false,
-    })
-
-    response = [{ session_open: '0930', session_close: '1600', date: '2026-03-11', open: '09:30', close: '16:00' }]
-    const outsideRange = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
-    expect(outsideRange).toMatchObject({
+    const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.marketCalendar(query))))
+    expect(failure).toMatchObject({
       operation: 'market-calendar',
       kind: BrokerReadErrorKind.InvalidResponse,
       retryable: false,
@@ -764,19 +1226,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('preflights the startup GET-only surface without persisting or inventing an order', async () => {
-    const requests: Array<{ method: string; url: URL }> = []
-    const client = HttpClient.make((request, url) => {
-      requests.push({ method: request.method, url })
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (url.pathname === '/v2/positions') return Effect.succeed(jsonResponse(request, []))
-      if (url.pathname === '/v2/orders' || url.pathname === '/v2/account/activities/FILL') {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-    })
+    const { client, requests } = preflightFixture()
 
     const proof = await Effect.runPromise(
       withClient(client, verifyConnectionReadAccess).pipe(Effect.provide(TestClock.layer())),
@@ -821,20 +1271,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('preflights ordinary non-empty orders whose optional Alpaca fields are null', async () => {
-    const client = HttpClient.make((request, url) => {
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, url.pathname === '/v2/orders' ? [orderResponse] : orderResponse))
-    })
+    const { client } = preflightFixture({ order: orderResponse })
 
     const proof = await Effect.runPromise(withClient(client, verifyConnectionReadAccess))
 
@@ -846,40 +1283,6 @@ describe('Alpaca paper reads', () => {
       orderByClientId: 'MATCHED',
     })
     expect(proof.ordersHash).toMatch(/^[a-f0-9]{64}$/)
-  })
-
-  test('preflights account access during a market calendar outage', async () => {
-    const requests: string[] = []
-    const client = HttpClient.make((request, url) => {
-      requests.push(url.pathname)
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (url.pathname === '/v2/calendar') {
-        return Effect.succeed(jsonResponse(request, { message: 'Internal Server Error' }, 500))
-      }
-      if (url.pathname.startsWith('/v2/orders/') || url.pathname === '/v2/orders:by_client_order_id') {
-        return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-      }
-      return Effect.succeed(jsonResponse(request, []))
-    })
-
-    const proof = await Effect.runPromise(
-      withClient(client, verifyConnectionReadAccess, { ...options, retryAttempts: 0 }),
-    )
-
-    expect(proof).toMatchObject({
-      accountId,
-      accountStatus: AccountStatus.Active,
-      positionCount: 0,
-      openOrderCount: 0,
-      recentOrderCount: 0,
-      fillCount: 0,
-      orderById: 'NOT_FOUND',
-      orderByClientId: 'NOT_FOUND',
-    })
-    expect(requests).not.toContain('/v2/calendar')
   })
 
   test('fails closed on every account permission gate before reading positions, orders, or fills', async () => {
@@ -938,20 +1341,8 @@ describe('Alpaca paper reads', () => {
   })
 
   test('keeps fractional-trading configuration as read evidence instead of rejecting the shared read session', async () => {
-    const client = HttpClient.make((request, url) => {
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, { ...accountConfigurationResponse, fractional_trading: false }))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/orders' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
+    const { client } = preflightFixture({
+      configuration: { ...accountConfigurationResponse, fractional_trading: false },
     })
 
     const proof = await Effect.runPromise(
@@ -970,12 +1361,11 @@ describe('Alpaca paper reads', () => {
     let interrupted = 0
     const client = HttpClient.make((request, url) => {
       if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      return Effect.never.pipe(
-        Effect.onInterrupt(() =>
-          Effect.sync(() => {
-            interrupted += 1
-          }),
-        ),
+      // Withhold the body so the whole-preflight deadline, rather than the earlier header-attempt bound, wins.
+      return Effect.succeed(
+        Object.defineProperty(jsonResponse(request, accountConfigurationResponse), 'json', {
+          value: Effect.never.pipe(Effect.ensuring(Effect.sync(() => interrupted++))),
+        }),
       )
     })
 
@@ -1098,6 +1488,82 @@ describe('Alpaca paper reads', () => {
       ])
     })
   }
+
+  test('nested history negotiates gzip without changing order facts, hashes or quota evidence', async () => {
+    const body = [orderResponse]
+    const query = { status: OrderCollection.All, limit: 500 }
+    const accept: Array<string | undefined> = []
+    const client = HttpClient.make((request) => {
+      accept.push(request.headers['accept-encoding'])
+      return Effect.succeed(
+        accept.length === 1
+          ? HttpClientResponse.fromWeb(
+              request,
+              new Response(gzipSync(JSON.stringify(body)), {
+                headers: { ...responseHeaders, 'content-encoding': 'GZip' },
+              }),
+            )
+          : jsonResponse(request, body),
+      )
+    })
+    const [compressed, plain] = await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.all([read.orders(query), read.orders(query), read.orders({ status: OrderCollection.Open, limit: 1 })]),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(accept).toEqual(['gzip', 'gzip', undefined])
+    expect(compressed).toEqual(plain)
+    expect(compressed.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result(body)))
+    expect(compressed.evidence.rateLimit?.remaining).toBe('199')
+  })
+
+  test.each([
+    ['truncated', () => gzipSync('[]').subarray(0, -4)],
+    ['oversized', () => gzipSync(' '.repeat(4 * 1024 * 1024) + '[]')],
+    ['invalid JSON', () => gzipSync('private-broker-value')],
+  ] as const)('fails closed on %s gzip order history without retry or payload disclosure', async (_, encode) => {
+    let attempts = 0
+    const client = HttpClient.make((request) => {
+      attempts++
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(encode(), {
+            headers: { ...responseHeaders, 'content-encoding': 'gzip' },
+          }),
+        ),
+      )
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.orders({ status: OrderCollection.All, limit: 500 }))),
+    )
+    expect(failure).toMatchObject({
+      kind: BrokerReadErrorKind.InvalidResponse,
+      retryable: false,
+      status: 200,
+      requestId: 'req-123',
+    })
+    expect(JSON.stringify(failure)).not.toContain('private-broker-value')
+    expect(attempts).toBe(1)
+  })
+
+  test('a compressed order history error retains its rate-limit classification', async () => {
+    const client = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(gzipSync(JSON.stringify({ code: 42910000, message: 'rate limit exceeded' })), {
+            status: 429,
+            headers: { ...responseHeaders, 'content-encoding': 'gzip', 'x-ratelimit-remaining': '0' },
+          }),
+        ),
+      ),
+    )
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.orders({ status: OrderCollection.All, limit: 500 }))),
+    )
+    expect(failure).toMatchObject({ kind: BrokerReadErrorKind.RateLimited, status: 429, requestId: 'req-123' })
+  })
 
   test('reads order collections and deterministic order lookups with GET only', async () => {
     const requests: Array<{ method: string; url: URL }> = []
@@ -1333,6 +1799,102 @@ describe('Alpaca paper reads', () => {
     expect(Result.getOrThrow(decimalToMicrosResult('0.01', true, 'fee refund'))).toBe('10000')
   })
 
+  test('captures all non-trade activity through empty terminal pages in both directions', async () => {
+    const bounds = { after: '2026-09-10T13:00:00.000Z', until: '2026-09-11T13:00:00.000Z' }
+    const fee = {
+      id: `20260911010000000::${orderId}`,
+      activity_type: 'FEE',
+      date: '2026-09-10',
+      net_amount: '-0.21',
+      description: 'private account detail',
+    }
+    const deposit = {
+      id: `20260910160000000::${assetId}`,
+      activity_type: 'CSD',
+      date: '2026-09-10',
+      created_at: '2026-09-10T16:00:00Z',
+      net_amount: '0.21',
+    }
+    const calls: { direction: string | null; pageToken: string | null }[] = []
+    const client = HttpClient.make((request, url) => {
+      expect(request.method).toBe('GET')
+      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+      expect(url.pathname).toBe('/v2/account/activities')
+      expect(url.searchParams.get('category')).toBe('non_trade_activity')
+      expect(url.searchParams.has('activity_types')).toBe(false)
+      expect(url.searchParams.get('after')).toBe(bounds.after)
+      expect(url.searchParams.get('until')).toBe(bounds.until)
+      const direction = url.searchParams.get('direction')
+      const pageToken = url.searchParams.get('page_token')
+      calls.push({ direction, pageToken })
+      const [first, second] = direction === 'asc' ? [deposit, fee] : [fee, deposit]
+      return Effect.succeed(
+        jsonResponse(request, pageToken === null ? [first] : pageToken === first.id ? [second] : []),
+      )
+    })
+    const result = await Effect.runPromise(
+      make(options).pipe(
+        Effect.flatMap((read) => read.nonTradeActivityStatement(bounds)),
+        Effect.provideService(HttpClient.HttpClient, client),
+      ),
+    )
+    expect(calls).toEqual([
+      { direction: 'asc', pageToken: null },
+      { direction: 'asc', pageToken: deposit.id },
+      { direction: 'asc', pageToken: fee.id },
+      { direction: 'desc', pageToken: null },
+      { direction: 'desc', pageToken: fee.id },
+      { direction: 'desc', pageToken: deposit.id },
+    ])
+    expect(result.accountIdentityHash).toBe(options.identity.identityHash)
+    expect(result.window).toEqual(bounds)
+    const statement = Result.getOrThrow(Schema.decodeUnknownResult(NonTradeActivityStatementSchema)(result))
+    expect(statement.accountBody).toEqual(accountResponse)
+    expect(
+      verifyNonTradeActivityStatement({ ...statement, accountBody: { ...accountResponse, id: assetId } }, assetId),
+    ).toMatchObject({ _tag: 'Failure' })
+    expect(Result.getOrThrow(verifyNonTradeActivityStatement(statement, accountId)).activities).toEqual([
+      {
+        activityId: deposit.id,
+        activityType: 'CSD',
+        date: deposit.date,
+        createdAt: deposit.created_at,
+        netAmount: '0.21',
+      },
+      { activityId: fee.id, activityType: 'FEE', date: fee.date, createdAt: null, netAmount: '-0.21' },
+    ])
+    expect(result.firstPass.at(-1)?.body).toEqual([])
+    expect(result.secondPass.at(-1)?.body).toEqual([])
+    expect(result.firstPass[1]?.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result([fee])))
+  })
+
+  test('withholds the non-trade statement for repeated, changing, wrong-account or out-of-window activities', async () => {
+    const bounds = { after: '2026-09-10T13:00:00.000Z', until: '2026-09-11T13:00:00.000Z' }
+    const fee = { id: `20260911010000000::${orderId}`, activity_type: 'FEE', date: '2026-09-10', net_amount: '-0.21' }
+    const scenarios = [
+      () => [fee],
+      (url: URL) =>
+        url.searchParams.has('page_token')
+          ? []
+          : [{ ...fee, net_amount: url.searchParams.get('direction') === 'asc' ? '-0.21' : '-0.22' }],
+      () => [{ ...fee, account_id: assetId }],
+      () => [{ ...fee, created_at: bounds.until }],
+    ]
+    for (const scenario of scenarios) {
+      const client = HttpClient.make((request, url) =>
+        Effect.succeed(jsonResponse(request, url.pathname === '/v2/account' ? accountResponse : scenario(url))),
+      )
+      const failure = await Effect.runPromise(
+        make(options).pipe(
+          Effect.flatMap((read) => read.nonTradeActivityStatement(bounds)),
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.flip,
+        ),
+      )
+      expect(failure).toMatchObject({ operation: 'non-trade-activities', kind: BrokerReadErrorKind.InvalidResponse })
+    }
+  })
+
   test('retains available cash CFEE through the HTTP adapter in a stable broker snapshot', async () => {
     const raw = {
       activity_type: 'CFEE',
@@ -1365,6 +1927,127 @@ describe('Alpaca paper reads', () => {
     })
     expect(snapshot.history.fees[0]?.value.coinDebit).toBeUndefined()
     expect(snapshot.history.fees[0]?.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result([raw])))
+  })
+
+  test.each([
+    ['buy', OrderSide.Buy],
+    ['sell', OrderSide.Sell],
+    ['sell_short', OrderSide.Sell],
+  ] as const)('normalizes trade activity side %s with exact fractional fill evidence', async (side, expected) => {
+    const raw = [{ ...fillResponse, side, qty: '0.625', cum_qty: '0.625' }]
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, raw)))
+    const result = await Effect.runPromise(withClient(client, (read) => read.fillActivities()))
+    expect(result.value.items).toEqual([
+      {
+        accountId,
+        activityId: fillResponse.id,
+        cumulativeQuantityAtoms: '625000000',
+        leavesQuantityAtoms: '0',
+        priceAtoms: '120125000000',
+        quantityAtoms: '625000000',
+        side: expected,
+        symbol: fillResponse.symbol,
+        transactionTime: fillResponse.transaction_time,
+        brokerOrderId: orderId,
+        type: TradeActivityType.Fill,
+        orderStatus: OrderStatus.Filled,
+      },
+    ])
+    expect(result.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result(raw)))
+  })
+
+  test.each(['sell_short_exempt', 'buy_to_cover', 'undisclosed', 'SELL_SHORT', ''])(
+    'rejects unsupported trade activity side %s with the original response evidence',
+    async (side) => {
+      const raw = [{ ...fillResponse, side }]
+      const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, raw)))
+      const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.fillActivities())))
+      expect(failure).toMatchObject({
+        operation: 'fill-activities',
+        kind: BrokerReadErrorKind.InvalidResponse,
+        retryable: false,
+        status: 200,
+        contentHash: Result.getOrThrow(canonicalHashV1Result(raw)),
+      })
+    },
+  )
+
+  test('retains a sell_short fill on a later history page through both stable snapshot reads', async () => {
+    const shortOrderId = '4bd18603-8a5c-43bb-99b6-382a43862c9b'
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+      ...fillResponse,
+      id: `20260721113406977::00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      symbol: 'MSFT',
+      qty: '1',
+      cum_qty: String(index + 1),
+      leaves_qty: String(99 - index),
+      type: index === 99 ? 'fill' : 'partial_fill',
+      order_status: index === 99 ? 'filled' : 'partially_filled',
+    }))
+    const lastPage = [
+      {
+        ...fillResponse,
+        id: `20260721113506977::${shortOrderId}`,
+        order_id: shortOrderId,
+        qty: '0.625',
+        cum_qty: '0.625',
+        side: 'sell_short',
+      },
+    ]
+    const orders = [
+      {
+        ...orderResponse,
+        symbol: 'MSFT',
+        qty: '100',
+        filled_qty: '100',
+        filled_avg_price: '120.125',
+        status: 'filled',
+      },
+      {
+        ...orderResponse,
+        id: shortOrderId,
+        side: 'sell',
+        qty: '0.625',
+        filled_qty: '0.625',
+        filled_avg_price: '120.125',
+        status: 'filled',
+      },
+    ]
+    const fillPages: (string | null)[] = []
+    const client = HttpClient.make((request, url) => {
+      expect(request.method).toBe('GET')
+      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+      if (url.pathname === '/v2/orders') return Effect.succeed(jsonResponse(request, orders))
+      if (url.pathname === '/v2/positions' || url.pathname === '/v2/account/activities')
+        return Effect.succeed(jsonResponse(request, []))
+      if (url.pathname === '/v2/account/activities/FILL') {
+        const token = url.searchParams.get('page_token')
+        fillPages.push(token)
+        return Effect.succeed(jsonResponse(request, token === null ? firstPage : lastPage))
+      }
+      return Effect.die(new Error('Unexpected broker endpoint'))
+    })
+    const snapshot = await Effect.runPromise(
+      withClient(client, (read) => readStableBrokerSnapshot(read, Effect.succeed('2026-07-21T16:00:00.000Z'))),
+    )
+    expect(fillPages).toEqual([null, firstPage[99]?.id, null, firstPage[99]?.id])
+    expect(snapshot.history.fills).toHaveLength(101)
+    expect(snapshot.history.fills.at(-1)?.value).toMatchObject({
+      activityId: lastPage[0]?.id,
+      brokerOrderId: shortOrderId,
+      side: OrderSide.Sell,
+      quantityAtoms: '625000000',
+      priceAtoms: '120125000000',
+    })
+    expect(snapshot.history.fills.at(-1)?.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result(lastPage)))
+    expect(snapshot.history.orders.rows[1]?.value.side).toBe(OrderSide.Sell)
+  })
+
+  test('keeps sell_short outside the order response side contract', async () => {
+    const raw = { ...orderResponse, side: 'sell_short' }
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, raw)))
+    const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.orderById(orderId))))
+    expect(failure).toMatchObject({ operation: 'order-by-id', kind: BrokerReadErrorKind.InvalidResponse })
   })
 
   test('rejects trade timestamp filters on daily fee queries before dispatch', async () => {
@@ -1426,6 +2109,77 @@ describe('Alpaca paper reads', () => {
       ],
       nextPageToken: fillResponse.id,
     })
+  })
+
+  test('normalizes short-sale fills and buy covers without losing surrounding fill history', async () => {
+    const quantities = ['10', '32', '273', '231', '84']
+    const cumulative = ['10', '42', '315', '231', '315']
+    const leaves = ['305', '273', '0', '84', '0']
+    const shortFills = quantities.map((qty, index) => ({
+      ...fillResponse,
+      id: `short-fill-${index}::${orderId}`,
+      side: index < 3 ? 'sell_short' : 'buy',
+      qty,
+      cum_qty: cumulative[index],
+      leaves_qty: leaves[index],
+      type: leaves[index] === '0' ? 'fill' : 'partial_fill',
+      order_status: leaves[index] === '0' ? 'filled' : 'partially_filled',
+    }))
+    const page = [fillResponse, { ...fillResponse, id: `long-sell::${orderId}`, side: 'sell' }, ...shortFills]
+    const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, page)))
+
+    const result = await Effect.runPromise(withClient(client, (read) => read.fillActivities({ pageSize: 7 })))
+
+    expect(result.value.items.map((fill) => fill.activityId)).toEqual(page.map((fill) => fill.id))
+    expect(result.value.items.map((fill) => fill.side)).toEqual([
+      OrderSide.Buy,
+      OrderSide.Sell,
+      OrderSide.Sell,
+      OrderSide.Sell,
+      OrderSide.Sell,
+      OrderSide.Buy,
+      OrderSide.Buy,
+    ])
+    expect(result.value.items.slice(2).map((fill) => fill.quantityAtoms)).toEqual(
+      quantities.map((quantity) => (BigInt(quantity) * 1_000_000_000n).toString()),
+    )
+    expect(result.value.items.slice(2).map((fill) => fill.cumulativeQuantityAtoms)).toEqual(
+      cumulative.map((quantity) => (BigInt(quantity) * 1_000_000_000n).toString()),
+    )
+    expect(result.value.items.every((fill) => fill.accountId === accountId && fill.brokerOrderId === orderId)).toBe(
+      true,
+    )
+    expect(result.value.nextPageToken).toBe(page.at(-1)?.id)
+    expect(result.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result(page)))
+  })
+
+  test.each(['short', 'sell_short_unexpected', 'BUY'])(
+    'rejects a full fill page containing unknown provider side %s',
+    async (side) => {
+      const client = HttpClient.make((request) =>
+        Effect.succeed(jsonResponse(request, [fillResponse, { ...fillResponse, side }])),
+      )
+      const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.fillActivities())))
+      expect(failure).toMatchObject({
+        operation: 'fill-activities',
+        kind: BrokerReadErrorKind.InvalidResponse,
+        retryable: false,
+      })
+    },
+  )
+
+  test('short-sale fill decoding preserves account and cumulative-quantity checks', async () => {
+    for (const invalid of [{ account_id: assetId }, { cum_qty: '4' }]) {
+      const client = HttpClient.make((request) =>
+        Effect.succeed(jsonResponse(request, [{ ...fillResponse, side: 'sell_short', ...invalid }])),
+      )
+      const failure = await Effect.runPromise(Effect.flip(withClient(client, (read) => read.fillActivities())))
+      expect(failure).toMatchObject({
+        operation: 'fill-activities',
+        kind: BrokerReadErrorKind.InvalidResponse,
+        retryable: false,
+      })
+    }
   })
 
   test('requests the default fill page size explicitly and returns a cursor for a full page', async () => {
@@ -1745,23 +2499,7 @@ describe('Alpaca paper reads', () => {
   })
 
   test('acquires one verified session and publishes its exact read capability once', async () => {
-    const paths: string[] = []
-    const client = HttpClient.make((request, url) => {
-      paths.push(url.pathname)
-      if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
-      if (url.pathname === '/v2/account/configurations') {
-        return Effect.succeed(jsonResponse(request, accountConfigurationResponse))
-      }
-      if (
-        url.pathname === '/v2/positions' ||
-        url.pathname === '/v2/orders' ||
-        url.pathname === '/v2/account/activities/FILL' ||
-        url.pathname === '/v2/calendar'
-      ) {
-        return Effect.succeed(jsonResponse(request, []))
-      }
-      return Effect.succeed(jsonResponse(request, { code: 40410000, message: 'order not found' }, 404))
-    })
+    const { client, requests } = preflightFixture()
     const testLayer = layer(options).pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, client)))
 
     const services = await Effect.runPromise(
@@ -1780,6 +2518,7 @@ describe('Alpaca paper reads', () => {
       accountStatus: AccountStatus.Active,
       fractionalTrading: true,
     })
+    const paths = requests.map(({ url }) => url.pathname)
     expect(paths).toHaveLength(8)
     expect(paths).not.toContain('/v2/calendar')
     expect(paths.filter((path) => path === '/v2/account')).toHaveLength(1)

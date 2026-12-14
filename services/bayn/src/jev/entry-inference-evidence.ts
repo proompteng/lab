@@ -1,3 +1,4 @@
+import { hasBoxChartProtocol } from './protocol-features'
 import {
   ChartStageInferenceSchema,
   ChartStageUsageSchema,
@@ -27,7 +28,9 @@ import {
 } from './decisions'
 import { deriveEntryDispositionForChart, hasFeasibleEntrySource, type EntryHandoffMaterial } from './entry-inference'
 import {
+  isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
+  type PreparedEntryInferenceSource,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
 } from './entry-inference-input'
@@ -192,7 +195,7 @@ const decodeBoxEntryHandoff = (
     )
       return yield* invalid('Box response changes its original source or clocks')
     const derived = chartStages
-      .stagedChartAssessments(chartSource, stageResponseIdentity(visual))
+      .assessPreparedChart(chartSource, initial, stageResponseIdentity(visual))
       .pipe(
         Result.flatMap((assessments) =>
           deriveEntryDispositionForChart(source.input, visual, chart, assessments, prepareJudgments),
@@ -216,10 +219,7 @@ export const decodeStagedEntryHandoff = (
   stages: ChartCheckpointCodecs & Pick<ChartStageCodecs, 'stagedChartAssessments'>,
 ) =>
   Result.gen(function* () {
-    if (
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-    )
+    if (hasBoxChartProtocol(source.input.protocol))
       return yield* decodeBoxEntryHandoff(source, input, inputHash, prepareJudgments)
     if (stages.makeSelectedBaseStartStageRequest === undefined)
       return yield* invalid('Retained staged handoff requires its original chart codec')
@@ -424,19 +424,37 @@ export const decodeEntryHandoffForChart = <H extends EntryHandoffMaterial>({
     Result.mapError((cause) => new JevContractError({ message: 'Entry handoff evidence does not reproduce', cause })),
   )
 
-export const decodeEntryInferenceCompletion = (source: EntrySource, input: unknown) =>
+const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: PreparedEntryInferenceSource) =>
   Result.gen(function* () {
     const { handoff: rawHandoff, ...completion } = yield* Schema.decodeUnknownResult(
       EntryInferenceCompletionSchema,
       strictParseOptions,
     )(input)
-    const handoff = yield* decodeEntryHandoff(source, rawHandoff)
+    const request = prepared ?? (yield* prepareEntryInferenceInput(source.input))
+    const handoff = yield* decodeBoxEntryHandoff(
+      { ...source, input: request.input },
+      rawHandoff,
+      request.requestHash,
+      makeEntryJudgmentRequest,
+    )
     return yield* verifyEntryCompletion(source, completion, handoff)
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference completion does not reproduce', cause }),
     ),
   )
+
+export const decodeEntryInferenceCompletion = (source: EntrySource, input: unknown) =>
+  decodeEntryCompletion(source, input)
+
+export const decodePreparedEntryInferenceCompletion = (
+  source: Omit<EntrySource, 'input'>,
+  request: PreparedEntryInferenceSource,
+  input: unknown,
+) =>
+  isPreparedEntryInferenceSource(request)
+    ? decodeEntryCompletion({ ...source, input: request.input }, input, request)
+    : invalid('Entry inference completion does not reproduce')
 
 export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
   source: Pick<EntrySource, 'expiresAt'> & {

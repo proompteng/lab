@@ -6,6 +6,7 @@ import { makeNativeChartEvidence } from './chart-evidence'
 import { jevEntryEconomics } from './entry-economics'
 import { entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { makeEntryProposals, makeEntrySourceCandidates } from './entry-proposals'
+import { retainedJevProtocolV41Document } from './protocol'
 import type { ChartAssessments } from './/chart-assessments'
 
 const sourceIsFeasible = (input: Parameters<typeof makeEntrySourceCandidates>[0]) =>
@@ -40,7 +41,7 @@ const check = (symbol: string, values: readonly { high: number; low: number }[],
     }),
   )
   if (economics === null) return
-  const input = { chart, economics, protocol: request.request.protocol, bidMicros: BigInt(bid) }
+  const input = { chart, economics, protocol: request.request.protocol, bidMicros: BigInt(bid), capitalMicros: capital }
   const feasible = Result.getOrThrow(sourceIsFeasible(input))
   const first = chart.bars[0]
   if (first === undefined) throw new Error('Expected source bars')
@@ -113,7 +114,7 @@ describe('pre-chart source feasibility', () => {
 
   test('retains possible input when an unselected source price cannot be represented', () => {
     const request = entryEvaluationRequestFixture()
-    const bars = request.request.chartSource.bars.map((bar, index) => (index === 3 ? { ...bar, high: 1e12 } : bar))
+    const bars = request.request.chartSource.bars.map((bar, index) => (index === 4 ? { ...bar, high: 1e12 } : bar))
     const chart = Result.getOrThrow(makeNativeChartEvidence({ ...request.request.chartSource, bars }))
     const economics = Result.getOrThrow(
       jevEntryEconomics({
@@ -127,8 +128,8 @@ describe('pre-chart source feasibility', () => {
       }),
     )
     if (economics === null) throw new Error('Expected funded quantity')
-    const support = chart.bars[0]
-    const resistance = chart.bars[2]
+    const support = chart.bars[1]
+    const resistance = chart.bars[3]
     if (support === undefined || resistance === undefined) throw new Error('Expected selectable source bars')
     const assessed = { status: 'ASSESSED', probability: 1 } as const
     const refused = { status: 'REFUSED' } as const
@@ -138,6 +139,7 @@ describe('pre-chart source feasibility', () => {
         economics,
         protocol: request.request.protocol,
         bidMicros: 104_000_000n,
+        capitalMicros: '100000000000',
         assessments: {
           schemaVersion: 'bayn.chart-assessments.v1',
           symbol: chart.symbol,
@@ -158,13 +160,14 @@ describe('pre-chart source feasibility', () => {
           economics,
           protocol: request.request.protocol,
           bidMicros: 104_000_000n,
+          capitalMicros: '100000000000',
         }),
       ),
     ).toBe(true)
   })
 
   test('does not invent base intervals across missing source minutes', () => {
-    const request = entryEvaluationRequestFixture()
+    const request = entryEvaluationRequestFixture(undefined, undefined, undefined, retainedJevProtocolV41Document)
     for (const gap of [false, true]) {
       const chart = Result.getOrThrow(
         makeNativeChartEvidence({

@@ -3,6 +3,9 @@
 Agents owns one PostgreSQL note store and its `/v1/memory-notes` API. The Bun CLI, Agent Shell and Agent Shell
 Tunnel use that API. The tunnel forwards to the same MCP server as Agent Shell.
 
+Production hybrid retrieval also uses the full-corpus [Hindsight knowledge projection](memory-knowledge.md),
+with canonical revision checks, evidence-backed reflection and maintained repository pages.
+
 ## Database and delivery
 
 Production notes live in `agents.memories.entries` on the Galactic cluster: namespace `agents`, CNPG cluster
@@ -49,6 +52,8 @@ The MCP reply budget includes structured and text content plus transport metadat
 
 Before substantial work, search for the task and its identifiers. Scope the repository and tags when known.
 Search combines semantic and lexical candidates, ranks their relevance, and can return fewer results than requested.
+Notes with zero-vector embeddings can still match when most query terms appear in the note. Those matches have
+no semantic distance.
 An unrelated request should return no notes.
 
 ```sh
@@ -61,7 +66,7 @@ For recent changes, list by creation time instead of using a semantic query:
 
 ```sh
 bun run --cwd services/memories retrieve-memory --latest \
-  --repository proompteng/lab --model qwen38-flamingo --after 2026-11-01 --limit 5 --json
+  --repository proompteng/lab --model qwen38-flash-next-flamingo --after 2026-11-01 --limit 5 --json
 ```
 
 `--after` is inclusive and `--before` is exclusive. Both accept ISO dates or timestamps with a time zone.

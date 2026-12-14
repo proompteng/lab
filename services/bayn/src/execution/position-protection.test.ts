@@ -1,13 +1,21 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
+import { getNextSnapshot } from 'xstate'
 
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
-import { alpacaEntryProtectionMethod, decidePositionProtection, type ProtectionOrderState } from './position-protection'
+import {
+  alpacaEntryProtectionMethod,
+  decidePositionProtection,
+  positionProtectionMachine,
+  protectionLookupAllowed,
+  type ProtectionOrderState,
+} from './position-protection'
 
 const fixture = nativeJevFixture(JevPurpose.Manage)
 if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected a held position')
 const plan = Result.getOrThrow(jevManagedExitPlan(fixture.portfolio))
+if (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4') throw new Error('Expected a current JEV exit plan')
 const observedAt = '2026-10-19T15:00:00.000Z'
 const armed: ProtectionOrderState = {
   _tag: 'Armed',
@@ -32,6 +40,45 @@ test('broker capabilities distinguish crypto, regular whole shares, fractions an
   expect(alpacaEntryProtectionMethod('AAPL', 5_000_000_000n, observedAt)).toBe('BRACKET')
   expect(alpacaEntryProtectionMethod('AAPL', 500_000_000n, observedAt)).toBe('STOP_LIMIT')
   expect(alpacaEntryProtectionMethod('AAPL', 5_000_000_000n, '2026-10-19T22:00:00.000Z')).toBe('APPLICATION')
+})
+
+test('a verified native group keeps exact fractional inventory after a partial profit fill', () => {
+  const quantityAtoms = 4_500_000_000n
+  for (const method of ['BRACKET', 'OCO'] as const) {
+    expect(
+      decidePositionProtection({
+        ...input,
+        quantityAtoms,
+        protection: { ...armed, method, quantityAtoms },
+      }),
+    ).toEqual({ _tag: 'Wait', reason: 'PROTECTED' })
+  }
+  expect(decidePositionProtection({ ...input, quantityAtoms, protection: { _tag: 'Absent' } })).toEqual({
+    _tag: 'Arm',
+    method: 'STOP_LIMIT',
+    quantityAtoms,
+  })
+})
+
+test('fractional native coverage still requires exact healthy terms, equity regular hours and no exit latch', () => {
+  const quantityAtoms = 4_500_000_000n
+  for (const method of ['BRACKET', 'OCO'] as const) {
+    const fractional = { ...input, quantityAtoms, protection: { ...armed, method, quantityAtoms } }
+    for (const changed of [
+      { ...fractional, protection: { ...fractional.protection, quantityAtoms: quantityAtoms - 1n } },
+      { ...fractional, protection: { ...fractional.protection, stopPriceMicros: 1n } },
+      { ...fractional, protection: { ...fractional.protection, stopLimitPriceMicros: 1n } },
+      { ...fractional, protection: { ...fractional.protection, profitLimitPriceMicros: null } },
+      { ...fractional, observedAt: '2026-10-19T22:00:00.000Z' },
+      { ...fractional, plan: { ...plan, levels: { ...plan.levels, symbol: 'BTC/USD' } } },
+      { ...fractional, exitDue: true },
+    ]) {
+      expect(decidePositionProtection(changed)).toEqual({ _tag: 'CancelProtection', intentId: 'protection' })
+    }
+    expect(
+      decidePositionProtection({ ...fractional, protection: { _tag: 'Unknown', intentId: 'protection' } }),
+    ).toEqual({ _tag: 'Recover', intentId: 'protection' })
+  }
 })
 
 test('an unknown submission or cancellation prevents every new sell', () => {
@@ -108,4 +155,81 @@ test('a negative or unbound position never becomes completed or authorizes an ex
     _tag: 'Block',
     reason: 'UNBOUND_POSITION',
   })
+})
+
+test('only a fill-anchored bracket with bounded residual and no exit can re-anchor', () => {
+  const bracket = { ...armed, method: 'BRACKET' as const, stopPriceMicros: 1n }
+  const orphan = { _tag: 'Orphaned' as const, intentId: 'protection', bracketOwner: true }
+  for (const protection of [bracket, orphan]) {
+    const facts = { ...input, fillAnchored: true, protection }
+    expect(decidePositionProtection(facts)).toEqual({ _tag: 'ReanchorProtection', intentId: 'protection' })
+    for (const change of [{ fillAnchored: false }, { exitDue: true }, { quantityAtoms: 0n }]) {
+      expect(decidePositionProtection({ ...facts, ...change })).toEqual({
+        _tag: 'CancelProtection',
+        intentId: 'protection',
+      })
+    }
+  }
+  expect(
+    decidePositionProtection({ ...input, fillAnchored: true, protection: { ...orphan, bracketOwner: false } })._tag,
+  ).toBe('CancelProtection')
+})
+
+test('overlapping owners block and an orphan order cannot reach arm, completion, or liquidation', () => {
+  for (const quantityAtoms of [0n, input.quantityAtoms]) {
+    for (const exitDue of [true, false]) {
+      expect(
+        decidePositionProtection({ ...input, quantityAtoms, exitDue, protection: { _tag: 'Overlapping' } })._tag,
+      ).toBe('Block')
+      expect(
+        decidePositionProtection({
+          ...input,
+          quantityAtoms,
+          exitDue,
+          protection: {
+            _tag: 'Orphaned',
+            intentId: 'protection',
+            bracketOwner: false,
+          },
+        })._tag,
+      ).toBe('CancelProtection')
+    }
+  }
+})
+
+test('application-only protection waits and an unsettled entry cannot arm new coverage', () => {
+  const facts = { ...input, protection: { _tag: 'Absent' as const } }
+  expect(decidePositionProtection({ ...facts, observedAt: '2026-10-19T22:00:00.000Z' })).toEqual({
+    _tag: 'Wait',
+    reason: 'APPLICATION_ONLY',
+  })
+  for (const protection of [
+    facts.protection,
+    armed,
+    { _tag: 'Orphaned', intentId: 'protection', bracketOwner: false },
+  ] as const) {
+    const waiting = { ...facts, entry: { _tag: 'Working' as const, intentId: 'entry' }, quantityAtoms: 0n, protection }
+    expect(decidePositionProtection(waiting)).toEqual({ _tag: 'Wait', reason: 'ENTRY_UNFILLED' })
+    expect(decidePositionProtection({ ...waiting, exitDue: true })).toEqual({ _tag: 'CancelEntry', intentId: 'entry' })
+  }
+})
+
+test('lookup is due only after the consistency delay, and arm/terminal decisions cannot consume lookup events', () => {
+  for (const phase of ['Unknown', 'Canceling'] as const) {
+    expect(protectionLookupAllowed(phase, false)).toBe(false)
+    expect(protectionLookupAllowed(phase, true)).toBe(true)
+  }
+  const check = { type: 'CHECK_LOOKUP', due: true } as const
+  const observe = { type: 'OBSERVE', facts: input, exposure: input.quantityAtoms, method: 'BRACKET' } as const
+  for (const state of Object.values(positionProtectionMachine.states)) {
+    const current = positionProtectionMachine.resolveState({ value: state.key })
+    if (state.type === 'final') {
+      expect(getNextSnapshot(positionProtectionMachine, current, observe)).toBe(current)
+      expect(current.can(observe)).toBe(false)
+    }
+    if (state.key !== 'Unknown' && state.key !== 'Canceling') {
+      expect(getNextSnapshot(positionProtectionMachine, current, check)).toBe(current)
+      expect(current.can(check)).toBe(false)
+    }
+  }
 })

@@ -23,10 +23,14 @@ import {
 } from './transport-evidence'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
 import { decodeRawMarketRecord, RawMarketEventKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
+import { intradayInstantNanos } from '../intraday/time'
 import {
   emptyStreamingProjection,
   incorporateMarketRecord,
   incorporateRecordedMarketValue,
+  incorporateSimulatedMarketRecord,
+  incorporateSimulatedMarketRecordWithQuote,
+  observedBarsAt,
   observedQuoteAt,
   type ObservedMarketValue,
 } from './projection'
@@ -644,9 +648,27 @@ describe('streaming raw and rolling feature projection', () => {
   test('later corrections do not mutate an earlier persisted projection and raw retention is bounded', () => {
     const initial = incorporate([...raw(), featureRecord])
     let current = initial
-    for (let index = 30; index < 200; index++)
+    for (let index = 30; index < 390; index++)
       current = incorporateMarketRecord(current, barRecord(index), universe, start + (index + 2) * 60_000)
-    expect(current.bars.get('AAPL')).toHaveLength(61)
+    const nextDayStart = start + 3 * 24 * 60 * 60_000
+    for (let index = 0; index < 20; index++) {
+      const at = nextDayStart + index * 60_000
+      current = incorporateMarketRecord(
+        current,
+        rawRecord('bars', 390 + index, at, {
+          o: 100 + index,
+          h: 102 + index,
+          l: 99 + index,
+          c: 101 + index,
+          v: 10.25,
+          vw: 100.5 + index,
+          n: 2,
+        }),
+        universe,
+        at + 120_000,
+      )
+    }
+    expect(current.bars.get('AAPL')).toHaveLength(391)
     expect(Result.isSuccess(select(initial))).toBe(true)
   })
 })
@@ -1136,5 +1158,287 @@ describe('recorded streaming cut replay', () => {
         ),
       ),
     ).toBe(true)
+  })
+})
+
+describe('streaming projection edge cases and adversarial invariants', () => {
+  test('cross-family, shared-topic and multi-universe duplicate/conflict detection preserves exact raw coordinates', () => {
+    const sharedTopic = 'torghut.shared.raw.v1'
+    const sharedUniverse: StreamingUniverse = {
+      universeId: 'shared-raw-universe',
+      universeSymbolHash: 'c'.repeat(64),
+      symbols: ['AAPL', 'MSFT'],
+      topics: {
+        bars: sharedTopic,
+        quotes: sharedTopic,
+        trades: sharedTopic,
+        features: 'torghut.shared.features.v1',
+      },
+    }
+    const sharedRecord = (
+      channel: 'bars' | 'quotes' | 'trades',
+      symbol: string,
+      offset: number,
+      at: number,
+      payload: object,
+      partition = 0,
+    ): KafkaMarketRecord => ({
+      topic: sharedTopic,
+      partition,
+      offset: String(offset),
+      value: JSON.stringify({
+        provider: 'alpaca',
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        marketSession: 'regular',
+        channel,
+        symbol,
+        eventTs: new Date(at).toISOString(),
+        ingestTs: new Date(channel === 'bars' ? at + 61_000 : at).toISOString(),
+        version: 2,
+        isFinal: true,
+        payload: { ...payload, t: new Date(at).toISOString() },
+      }),
+    })
+
+    const bar1 = sharedRecord('bars', 'AAPL', 1, start, { o: 100, h: 102, l: 99, c: 101, v: 10, vw: 100.5, n: 2 })
+    const quote1 = sharedRecord('quotes', 'AAPL', 2, end + 1000, { bp: 130, ap: 131, bs: 100, as: 100 })
+    const trade1 = sharedRecord('trades', 'MSFT', 3, end + 1500, { p: 400, s: 50 })
+    const quote2 = sharedRecord('quotes', 'AAPL', 4, end + 2000, { bp: 131, ap: 132, bs: 100, as: 100 })
+    const trade2 = sharedRecord('trades', 'MSFT', 5, end + 2500, { p: 401, s: 50 })
+
+    let state = emptyStreamingProjection('shared-topic-conflicts')
+    for (const record of [bar1, quote1, trade1, quote2, trade2]) {
+      state = incorporateMarketRecord(state, record, sharedUniverse, end + 3000)
+    }
+
+    // Exact duplicates across all three families on the shared topic return the identical projection reference.
+    for (const original of [bar1, quote1, trade1, quote2, trade2]) {
+      expect(incorporateMarketRecord(state, original, sharedUniverse, end + 4000)).toBe(state)
+    }
+    // Conflicting bytes at retained older offsets across bars, quoteHistory and tradeHistory reject cleanly.
+    for (const original of [bar1, quote1, trade1]) {
+      const conflict = incorporateMarketRecord(
+        state,
+        { ...original, value: `${original.value} ` },
+        sharedUniverse,
+        end + 4000,
+      )
+      expect(conflict.rejections.get(`${sharedTopic}:0`)?.at(-1)?.reason).toBe('conflicting-immutable-record')
+      expect(conflict.bars).toBe(state.bars)
+      expect(conflict.quotes).toBe(state.quotes)
+      expect(conflict.trades).toBe(state.trades)
+    }
+
+    // Multi-universe cross-family fallback: a second universe mapping sharedTopic to only quotes or trades
+    // must still discover the retained bar at offset 1 and reject a conflicting payload.
+    const remappedQuoteUniverse: StreamingUniverse = {
+      ...sharedUniverse,
+      universeId: 'remapped-quote-universe',
+      topics: {
+        bars: 'torghut.other.bars.v1',
+        quotes: sharedTopic,
+        trades: 'torghut.other.trades.v1',
+        features: 'torghut.other.features.v1',
+      },
+    }
+    const remappedTradeUniverse: StreamingUniverse = {
+      ...sharedUniverse,
+      universeId: 'remapped-trade-universe',
+      topics: {
+        bars: 'torghut.other.bars.v1',
+        quotes: 'torghut.other.quotes.v1',
+        trades: sharedTopic,
+        features: 'torghut.other.features.v1',
+      },
+    }
+    for (const remapped of [remappedQuoteUniverse, remappedTradeUniverse]) {
+      expect(incorporateMarketRecord(state, bar1, remapped, end + 4000)).toBe(state)
+      const conflict = incorporateMarketRecord(state, { ...bar1, value: `${bar1.value} ` }, remapped, end + 4000)
+      expect(conflict.rejections.get(`${sharedTopic}:0`)?.at(-1)?.reason).toBe('conflicting-immutable-record')
+    }
+  })
+
+  test('bounded histories, monotonic floors, sources updates and rejection caps preserve immutable snapshots', () => {
+    const first = incorporateMarketRecord(emptyStreamingProjection('bounds'), quote, universe, end + 3000)
+    // Reusing the exact universe reference avoids recreating the sources map; passing a distinct object updates it.
+    const second = incorporateMarketRecord(
+      first,
+      rawRecord('quotes', 2, end + 2500, { bp: 131, ap: 132, bs: 100, as: 100 }),
+      universe,
+      end + 3500,
+    )
+    expect(second.sources).toBe(first.sources)
+    const updatedUniverse: StreamingUniverse = { ...universe, symbols: ['AAPL', 'MSFT'] }
+    const third = incorporateMarketRecord(
+      second,
+      rawRecord('quotes', 3, end + 3000, { bp: 132, ap: 133, bs: 100, as: 100 }),
+      updatedUniverse,
+      end + 3600,
+    )
+    expect(third.sources).not.toBe(second.sources)
+    expect(third.sources.get(universe.universeId)).toBe(updatedUniverse)
+    expect(first.sources.get(universe.universeId)).toBe(universe)
+
+    // Non-monotonic availableAtMs across quote eviction keeps minimumQuoteObservationMs monotonic and reuses the map.
+    let qState = emptyStreamingProjection('quote-monotonic')
+    for (let i = 0; i < 512; i++) {
+      const availableAtMs = i === 0 ? end + 10_000 : end + 5000 + i
+      qState = incorporateMarketRecord(
+        qState,
+        rawRecord('quotes', i, end + 1000 + i, { bp: 130, ap: 131, bs: 100, as: 100 }),
+        universe,
+        availableAtMs,
+      )
+    }
+    const at512History = qState.quoteHistory.get('AAPL')!
+    Object.freeze(at512History)
+    const afterFirstEvict = incorporateMarketRecord(
+      qState,
+      rawRecord('quotes', 512, end + 1512, { bp: 130, ap: 131, bs: 100, as: 100 }),
+      universe,
+      end + 6000,
+    )
+    expect(afterFirstEvict.quoteHistory.get('AAPL')).toHaveLength(512)
+    expect(afterFirstEvict.minimumQuoteObservationMs.get('AAPL')).toBe(end + 10_000)
+    const afterSecondEvict = incorporateMarketRecord(
+      afterFirstEvict,
+      rawRecord('quotes', 513, end + 1513, { bp: 130, ap: 131, bs: 100, as: 100 }),
+      universe,
+      end + 6001,
+    )
+    // Second evicted entry had availableAtMs = end + 5001 < end + 10_000, so floor stays unchanged and map is reused.
+    expect(afterSecondEvict.minimumQuoteObservationMs.get('AAPL')).toBe(end + 10_000)
+    expect(afterSecondEvict.minimumQuoteObservationMs).toBe(afterFirstEvict.minimumQuoteObservationMs)
+    expect(at512History[0]?.value.sourceOffset).toBe('0')
+
+    // Externally oversized (>512) quote history still trims cleanly to 512 without mutating the input array.
+    const oversized = [
+      ...afterSecondEvict.quoteHistory.get('AAPL')!,
+      ...afterSecondEvict.quoteHistory.get('AAPL')!.slice(0, 3),
+    ]
+    Object.freeze(oversized)
+    const oversizedState = {
+      ...afterSecondEvict,
+      quoteHistory: new Map(afterSecondEvict.quoteHistory).set('AAPL', oversized),
+    }
+    const trimmed = incorporateMarketRecord(
+      oversizedState,
+      rawRecord('quotes', 514, end + 1514, { bp: 130, ap: 131, bs: 100, as: 100 }),
+      universe,
+      end + 6002,
+    )
+    expect(trimmed.quoteHistory.get('AAPL')).toHaveLength(512)
+    expect(trimmed.quoteHistory.get('AAPL')?.at(-1)?.value.sourceOffset).toBe('514')
+
+    // Rejection history cap (256) with non-monotonic availableAtMs preserves discardedRejectionsThroughMs monotonicity.
+    let rState = emptyStreamingProjection('reject-monotonic')
+    for (let i = 0; i < 256; i++) {
+      const availableAtMs = i === 0 ? end + 20_000 : end + 4000 + i
+      rState = incorporateMarketRecord(
+        rState,
+        { topic: universe.topics.features, partition: 0, offset: String(i), value: '{' },
+        universe,
+        availableAtMs,
+      )
+    }
+    const at256Rejections = rState.rejections.get(`${universe.topics.features}:0`)!
+    Object.freeze(at256Rejections)
+    const rEvict1 = incorporateMarketRecord(
+      rState,
+      { topic: universe.topics.features, partition: 0, offset: '256', value: '{' },
+      universe,
+      end + 5000,
+    )
+    expect(rEvict1.rejections.get(`${universe.topics.features}:0`)).toHaveLength(256)
+    expect(rEvict1.discardedRejectionsThroughMs.get(`${universe.topics.features}:0`)).toBe(end + 20_000)
+    const rEvict2 = incorporateMarketRecord(
+      rEvict1,
+      { topic: universe.topics.features, partition: 0, offset: '257', value: '{' },
+      universe,
+      end + 5001,
+    )
+    expect(rEvict2.discardedRejectionsThroughMs.get(`${universe.topics.features}:0`)).toBe(end + 20_000)
+    expect(rEvict2.discardedRejectionsThroughMs).toBe(rEvict1.discardedRejectionsThroughMs)
+    expect(at256Rejections[0]?.offset).toBe('0')
+  })
+
+  test('clock-skew boundaries, simulated steady-state mode and observedBarsAt filtering preserve exact semantics', () => {
+    // Clock skew allowance is exactly 5000ms (both equal-length and mixed 3-digit vs 9-digit timestamps).
+    const quoteWithTimestamps = (offset: number, eventTs: string, ingestTs: string): KafkaMarketRecord => ({
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      value: JSON.stringify({
+        provider: 'alpaca',
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        marketSession: 'regular',
+        channel: 'quotes',
+        symbol: 'AAPL',
+        eventTs,
+        ingestTs,
+        version: 2,
+        isFinal: true,
+        payload: { bp: 130, ap: 131, bs: 100, as: 100, t: eventTs },
+      }),
+    })
+    const base = emptyStreamingProjection('clock-skew')
+    const equalOk = incorporateMarketRecord(
+      base,
+      quoteWithTimestamps(1, '2026-09-11T14:00:05.000000000Z', '2026-09-11T14:00:00.000000000Z'),
+      universe,
+      end + 10_000,
+    )
+    expect(equalOk.rejections.size).toBe(0)
+    expect(equalOk.quotes.get('AAPL')?.value.eventAt).toBe('2026-09-11T14:00:05.000000000Z')
+    const equalTooSkewed = incorporateMarketRecord(
+      base,
+      quoteWithTimestamps(2, '2026-09-11T14:00:05.000000001Z', '2026-09-11T14:00:00.000000000Z'),
+      universe,
+      end + 10_000,
+    )
+    expect(equalTooSkewed.rejections.get(`${universe.topics.quotes}:0`)?.at(-1)?.reason).toBe('availability')
+    const mixedOk = incorporateMarketRecord(
+      base,
+      quoteWithTimestamps(3, '2026-09-11T14:00:05.000Z', '2026-09-11T14:00:00.000000000Z'),
+      universe,
+      end + 10_000,
+    )
+    expect(mixedOk.rejections.size).toBe(0)
+    const mixedTooSkewed = incorporateMarketRecord(
+      base,
+      quoteWithTimestamps(4, '2026-09-11T14:00:05.001Z', '2026-09-11T14:00:00.000000000Z'),
+      universe,
+      end + 10_000,
+    )
+    expect(mixedTooSkewed.rejections.get(`${universe.topics.quotes}:0`)?.at(-1)?.reason).toBe('availability')
+
+    // Simulated mode transitions cleanly from 'observed' and preserves identity on duplicate in steady state.
+    const sim1 = incorporateSimulatedMarketRecord(base, quote, universe, end + 3000)
+    expect(sim1.availabilityMode).toBe('simulated')
+    expect(base.availabilityMode).toBe('observed')
+    expect(incorporateSimulatedMarketRecord(sim1, quote, universe, end + 3001)).toBe(sim1)
+    const simWithQuoteDup = incorporateSimulatedMarketRecordWithQuote(sim1, quote, universe, end + 3002)
+    expect(simWithQuoteDup.projection).toBe(sim1)
+    expect(simWithQuoteDup.acceptedQuote).toBeNull()
+    const nextQuote = rawRecord('quotes', 2, end + 3000, { bp: 132, ap: 133, bs: 100, as: 100 })
+    const simWithQuoteAccepted = incorporateSimulatedMarketRecordWithQuote(sim1, nextQuote, universe, end + 3500)
+    expect(simWithQuoteAccepted.projection.availabilityMode).toBe('simulated')
+    expect(simWithQuoteAccepted.acceptedQuote).toBe(simWithQuoteAccepted.projection.quotes.get('AAPL') ?? null)
+
+    // observedBarsAt skips bars unavailable at observedAtMs and selects the highest revision per minute in order.
+    let barState = emptyStreamingProjection('observed-bars')
+    barState = incorporateMarketRecord(barState, barRecord(0), universe, end + 1000)
+    barState = incorporateMarketRecord(barState, barRecord(1), universe, end + 2000)
+    barState = incorporateMarketRecord(barState, barRecord(2), universe, end + 5000)
+    const observed = observedBarsAt(
+      barState,
+      'AAPL',
+      intradayInstantNanos(new Date(start).toISOString()),
+      intradayInstantNanos(new Date(start + 3 * 60_000).toISOString()),
+      end + 2500,
+    )
+    expect(observed.map((entry) => entry.value.sourceOffset)).toEqual(['0', '1'])
   })
 })

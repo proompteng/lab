@@ -786,6 +786,22 @@ spec:
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.containers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.3.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.3.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.4.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.4.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.5.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.5.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.6.helm.valuesObject.template.spec.initContainers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+              - key: spec.sources.6.helm.valuesObject.template.spec.containers.0.image
+                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
         - uses: git-commit
           as: commit
           config:
@@ -1051,23 +1067,42 @@ spec:
                 value: '${{ imageFrom(vars.imageRepo).Tag }}'
               - key: images.1.digest
                 value: '${{ imageFrom(vars.imageRepo).Digest }}'
+        - uses: yaml-parse
+          as: jangarDeployment
+          config:
+            path: ./src/argocd/applications/jangar/deployment.yaml
+            outputs:
+              - name: sourceHead
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_SOURCE_HEAD_SHA'))
+              - name: gitopsRevision
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_GITOPS_REVISION'))
+              - name: sourceRun
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_SOURCE_CI_RUN_ID'))
+              - name: sourceConclusion
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_SOURCE_CI_CONCLUSION'))
+              - name: manifestDigest
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_MANIFEST_IMAGE_DIGEST'))
+              - name: servingCommit
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_SERVING_BUILD_COMMIT'))
+              - name: servingDigest
+                fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'JANGAR_SERVING_IMAGE_DIGEST'))
         - uses: yaml-update
           config:
             path: ./out/argocd/applications/jangar/deployment.yaml
             updates:
-              - key: spec.template.spec.containers.0.env.2.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.sourceHead) + '.value' }}
                 value: '${{ commitFrom(vars.gitRepo).ID }}'
-              - key: spec.template.spec.containers.0.env.3.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.gitopsRevision) + '.value' }}
                 value: '${{ commitFrom(vars.gitRepo).ID }}'
-              - key: spec.template.spec.containers.0.env.129.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.sourceRun) + '.value' }}
                 value: "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-run-id']) }}"
-              - key: spec.template.spec.containers.0.env.130.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.sourceConclusion) + '.value' }}
                 value: "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-build-conclusion']) }}"
-              - key: spec.template.spec.containers.0.env.131.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.manifestDigest) + '.value' }}
                 value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.132.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.servingCommit) + '.value' }}
                 value: '${{ commitFrom(vars.gitRepo).ID }}'
-              - key: spec.template.spec.containers.0.env.133.value
+              - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.servingDigest) + '.value' }}
                 value: '${{ imageFrom(vars.imageRepo).Digest }}'
         - uses: git-commit
           as: commit
@@ -1103,111 +1138,6 @@ spec:
       value: http://jangar.jangar.svc.cluster.local/health
     - name: pattern
       value: ok|healthy
----
-apiVersion: kargo.akuity.io/v1alpha1
-kind: Stage
-metadata:
-  name: symphony
-  namespace: symphony-release
-  labels:
-    delivery.proompteng.ai/managed-by: kargo
-spec:
-  vars:
-    - name: gitRepo
-      value: git@github.com:proompteng/lab.git
-    - name: targetBranch
-      value: kargo/symphony
-    - name: srcPath
-      value: ./src
-    - name: outPath
-      value: ./out
-    - name: imageRepo
-      value: registry.ide-newton.ts.net/lab/symphony
-  requestedFreight:
-    - origin:
-        kind: Warehouse
-        name: symphony
-      sources:
-        direct: true
-        autoPromotionOptions:
-          selectionPolicy: NewestFreight
-  promotionTemplate:
-    spec:
-      steps:
-        - uses: git-clone
-          config:
-            repoURL: ${{ vars.gitRepo }}
-            author:
-              name: Kargo
-              email: kargo@proompteng.ai
-            checkout:
-              - commit: ${{ commitFrom(vars.gitRepo).ID }}
-                path: ${{ vars.srcPath }}
-              - branch: ${{ vars.targetBranch }}
-                create: true
-                path: ${{ vars.outPath }}
-        - uses: git-clear
-          config:
-            path: ${{ vars.outPath }}
-        - uses: copy
-          config:
-            inPath: ${{ vars.srcPath }}
-            outPath: ${{ vars.outPath }}
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/symphony/kustomization.yaml
-            updates:
-              - key: images.0.newTag
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: images.0.digest
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/symphony-jangar/kustomization.yaml
-            updates:
-              - key: images.0.newTag
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: images.0.digest
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-        - uses: git-commit
-          as: commit
-          config:
-            path: ${{ vars.outPath }}
-            message: |
-              kargo(symphony): promote ${{ ctx.targetFreight.name }}
-
-              Source commit: ${{ commitFrom(vars.gitRepo).ID }}
-        - uses: git-push
-          as: push
-          config:
-            path: ${{ vars.outPath }}
-            targetBranch: ${{ vars.targetBranch }}
-        - uses: argocd-update
-          as: deploy
-          retry:
-            timeout: 20m0s
-            errorThreshold: 3
-          config:
-            apps:
-              - name: symphony
-                namespace: argocd
-                sources:
-                  - repoURL: https://github.com/proompteng/lab.git
-                    desiredRevision: ${{ outputs.commit.commit }}
-              - name: symphony-jangar
-                namespace: argocd
-                sources:
-                  - repoURL: https://github.com/proompteng/lab.git
-                    desiredRevision: ${{ outputs.commit.commit }}
-  verification:
-    analysisTemplates:
-    - name: kargo-http-smoke
-      kind: ClusterAnalysisTemplate
-    args:
-    - name: url
-      value: http://symphony.jangar.svc.cluster.local:8080/api/v1/state
-    - name: pattern
-      value: '"running"|"counts"|"generatedAt"'
 ---
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Stage
@@ -1270,12 +1200,6 @@ spec:
           config:
             path: ./out/argocd/applications/torghut
             images:
-              - image: ${{ vars.imageRepo }}
-                digest: ${{ imageFrom(vars.imageRepo).Digest }}
-        - uses: kustomize-set-image
-          config:
-            path: ./out/argocd/applications/torghut
-            images:
               - image: ${{ vars.taImageRepo }}
                 digest: ${{ imageFrom(vars.taImageRepo).Digest }}
         - uses: kustomize-set-image
@@ -1318,87 +1242,7 @@ spec:
                 value: '${{ imageFrom(vars.signalImageRepo).Digest }}'
         - uses: yaml-update
           config:
-            path: ./out/argocd/applications/torghut/knative-service.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.176.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.177.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.178.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.179.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.180.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/knative-service-sim.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.213.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.214.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.215.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.216.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.217.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/scheduler-deployment.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.178.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.179.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.180.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.181.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.182.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/broker-economic-ledger-reconciliation-cronjob.yaml
-            updates:
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.12.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.13.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.14.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.15.value
-                value: linux/amd64,linux/arm64
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.16.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/order-lineage-reconciliation-cronjob.yaml
-            updates:
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.8.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.9.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.10.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.11.value
-                value: linux/amd64,linux/arm64
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.12.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
             path: ./out/argocd/applications/torghut/ta/flinkdeployment.yaml
-            updates:
-              - key: spec.image
-                value: "${{ vars.taImageRepo }}@${{ imageFrom(vars.taImageRepo).Digest }}"
-              - key: spec.podTemplate.spec.containers.0.env.10.value
-                value: '${{ imageFrom(vars.taImageRepo).Tag }}'
-              - key: spec.podTemplate.spec.containers.0.env.11.value
-                value: "${{ trimPrefix(imageFrom(vars.taImageRepo).Tag, 'kargo-sha-') }}"
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/ta-sim/flinkdeployment.yaml
             updates:
               - key: spec.image
                 value: "${{ vars.taImageRepo }}@${{ imageFrom(vars.taImageRepo).Digest }}"
@@ -1664,6 +1508,8 @@ spec:
       value: registry.ide-newton.ts.net/lab/agents-shell
     - name: agentsCodexRunnerImage
       value: registry.ide-newton.ts.net/lab/agents-codex-runner
+    - name: anypiImage
+      value: registry.ide-newton.ts.net/lab/anypi
   requestedFreight:
     - origin:
         kind: Warehouse
@@ -1677,7 +1523,7 @@ spec:
       steps:
         - uses: fail
           as: validate-image-tags
-          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag }}'
+          if: '${{ imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsControlPlaneImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsShellImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.agentsCodexRunnerImage).Tag || imageFrom(vars.agentsControllerImage).Tag != imageFrom(vars.anypiImage).Tag }}'
           config:
             message: agents images must be built from the same commit
         - uses: git-clone
@@ -1747,6 +1593,12 @@ spec:
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Tag }}'
               - key: runner.image.digest
                 value: '${{ imageFrom(vars.agentsCodexRunnerImage).Digest }}'
+        - uses: yaml-update
+          config:
+            path: ./out/argocd/applications/agents/anypi-agentprovider.yaml
+            updates:
+              - key: spec.workload.image
+                value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}'
         - uses: git-commit
           as: commit
           config:
@@ -1766,6 +1618,11 @@ spec:
           config:
             apps:
               - name: agents
+                namespace: argocd
+                sources:
+                  - repoURL: https://github.com/proompteng/lab.git
+                    desiredRevision: ${{ outputs.commit.commit }}
+              - name: atuin
                 namespace: argocd
                 sources:
                   - repoURL: https://github.com/proompteng/lab.git
@@ -2138,8 +1995,6 @@ spec:
           config:
             path: ./src/argocd/applications/bayn/deployment.yaml
             outputs:
-              - name: hasLineage
-                fromExpression: any(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')
               - name: lineageIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE'))
               - name: sourceIndex
@@ -2148,12 +2003,11 @@ spec:
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_IMAGE_DIGEST'))
         - uses: yaml-parse
           as: baynLineage
-          if: ${{ outputs.baynDeployment.hasLineage }}
           config:
-            path: ./src/argocd/applications/bayn/deployment.yaml
+            path: ./src/argocd/applications/bayn/alpaca-sealedsecret.yaml
             outputs:
-              - name: lineage
-                fromExpression: fromJSON(find(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE').value)
+              - name: mandate
+                fromExpression: metadata.annotations['proompteng.ai/bayn.mandate-identity'] ?? ''
         - uses: kustomize-set-image
           config:
             path: ./out/argocd/applications/bayn
@@ -2168,12 +2022,12 @@ spec:
                 newName: ${{ vars.brokerFeedImageRepo }}
                 digest: ${{ imageFrom(vars.brokerFeedImageRepo).Digest }}
         - uses: yaml-update
-          if: ${{ outputs.baynDeployment.hasLineage }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynDeployment.lineageIndex != nil && outputs.baynDeployment.lineageIndex != '' && outputs.baynDeployment.lineageIndex != '-1' && outputs.baynDeployment.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/deployment.yaml
             updates:
               - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.baynDeployment.lineageIndex) + '.value' }}
-                value: "${{ asJSON({schemaVersion: outputs.baynLineage.lineage.schemaVersion, requestHash: outputs.baynLineage.lineage.requestHash, authoredActivation: outputs.baynLineage.lineage.authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
+                value: "${{ asJSON({schemaVersion: 'bayn.research-capital-build-lineage.v1', requestHash: fromJSON(outputs.baynLineage.mandate).requestHash, authoredActivation: fromJSON(outputs.baynLineage.mandate).authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
         - uses: yaml-update
           config:
             path: ./out/argocd/applications/bayn/deployment.yaml
@@ -2187,8 +2041,6 @@ spec:
           config:
             path: ./src/argocd/applications/bayn/execution-controller.yaml
             outputs:
-              - name: hasLineage
-                fromExpression: any(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')
               - name: lineageIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE'))
               - name: sourceIndex
@@ -2196,12 +2048,12 @@ spec:
               - name: digestIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_IMAGE_DIGEST'))
         - uses: yaml-update
-          if: ${{ outputs.baynController.hasLineage }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynController.lineageIndex != nil && outputs.baynController.lineageIndex != '' && outputs.baynController.lineageIndex != '-1' && outputs.baynController.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/execution-controller.yaml
             updates:
               - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.baynController.lineageIndex) + '.value' }}
-                value: "${{ asJSON({schemaVersion: outputs.baynLineage.lineage.schemaVersion, requestHash: outputs.baynLineage.lineage.requestHash, authoredActivation: outputs.baynLineage.lineage.authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
+                value: "${{ asJSON({schemaVersion: 'bayn.research-capital-build-lineage.v1', requestHash: fromJSON(outputs.baynLineage.mandate).requestHash, authoredActivation: fromJSON(outputs.baynLineage.mandate).authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
         - uses: yaml-update
           config:
             path: ./out/argocd/applications/bayn/execution-controller.yaml
@@ -2217,8 +2069,6 @@ spec:
           config:
             path: ./src/argocd/applications/bayn/execution-activation.yaml
             outputs:
-              - name: hasLineage
-                fromExpression: any(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')
               - name: lineageIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE'))
               - name: sourceIndex
@@ -2228,12 +2078,12 @@ spec:
               - name: generationIndex
                 fromExpression: string(findIndex(spec.template.spec.containers[0].env, .name == 'BAYN_EXECUTION_ACTIVATION_GENERATION'))
         - uses: yaml-update
-          if: ${{ outputs.baynActivation.hasLineage }}
+          if: ${{ outputs.baynLineage.mandate != '' && outputs.baynActivation.lineageIndex != nil && outputs.baynActivation.lineageIndex != '' && outputs.baynActivation.lineageIndex != '-1' && outputs.baynActivation.lineageIndex != '<nil>' }}
           config:
             path: ./out/argocd/applications/bayn/execution-activation.yaml
             updates:
               - key: ${{ 'spec.template.spec.containers.0.env.' + string(outputs.baynActivation.lineageIndex) + '.value' }}
-                value: "${{ asJSON({schemaVersion: outputs.baynLineage.lineage.schemaVersion, requestHash: outputs.baynLineage.lineage.requestHash, authoredActivation: outputs.baynLineage.lineage.authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
+                value: "${{ asJSON({schemaVersion: 'bayn.research-capital-build-lineage.v1', requestHash: fromJSON(outputs.baynLineage.mandate).requestHash, authoredActivation: fromJSON(outputs.baynLineage.mandate).authoredActivation, activation: {sourceRevision: imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'], imageRepository: vars.imageRepo, imageDigest: imageFrom(vars.imageRepo).Digest } }) }}"
         - uses: yaml-update
           config:
             path: ./out/argocd/applications/bayn/execution-activation.yaml

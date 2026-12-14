@@ -79,7 +79,9 @@ RUN set -eux; \
   chmod +x /usr/local/bin/mise; \
   curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${tool_arch}.tar.gz" -o /tmp/helm.tar.gz; \
   tar -xzf /tmp/helm.tar.gz -C /tmp; \
-  mv "/tmp/linux-${tool_arch}/helm" /usr/local/bin/helm; \
+  install -D "/tmp/linux-${tool_arch}/helm" /opt/helm/bin/helm; \
+  ln -s /opt/helm/bin/helm /usr/local/bin/helm; \
+  mise link "helm@${HELM_VERSION}" /opt/helm; \
   curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${tool_arch}.tar.gz" -o /tmp/gh.tar.gz; \
   tar -xzf /tmp/gh.tar.gz -C /tmp; \
   mv "/tmp/gh_${GH_VERSION}_linux_${tool_arch}/bin/gh" /usr/local/bin/gh; \
@@ -94,20 +96,21 @@ RUN set -eux; \
   rg --version; \
   helm version --short; \
   kustomize version; \
-  mise exec helm@3 -- helm version --short
+  test "$(MISE_OFFLINE=1 mise exec helm@3 -- helm version --short)" = "$(helm version --short)"
 
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/package.json ./package.json
 COPY --from=deps /app/tsconfig.base.json ./tsconfig.base.json
 COPY full/services/anypi ./services/anypi
+COPY full/packages/agent-contracts ./packages/agent-contracts
 COPY --from=deps /app/services/anypi/node_modules ./services/anypi/node_modules
 
 RUN mkdir -p /workspace /app/services/anypi \
   && printf '%s\n' '#!/bin/sh' 'exec bun /app/services/anypi/src/main.ts "$@"' > /usr/local/bin/anypi-runner \
   && chmod +x /usr/local/bin/anypi-runner \
   && cd /app/services/anypi \
-  && bun -e "await import('@earendil-works/pi-coding-agent')" \
+  && bun -e "await import('./src/pi-session.ts')" \
   && test -x /usr/local/bin/anypi-runner \
   && printf '%s\n' "${LAB_GIT_SHA}" > /app/services/anypi/build-sha.txt
 

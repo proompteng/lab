@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Deferred, Effect, Fiber, Layer, Logger, ManagedRuntime, Redacted, References, Result } from 'effect'
+import { Deferred, Effect, Fiber, Layer, Logger, ManagedRuntime, Redacted, References, Result, Schema } from 'effect'
+import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
 import * as Reactivity from 'effect/reactivity/Reactivity'
 import {
   makeCycleDraft,
@@ -22,6 +23,11 @@ import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from 
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { makeIntradayCycleDraft } from '../runner/calendar-decisions'
 import { ForwardPerformanceUnavailableReason } from '../observability'
+import {
+  prepareClonedPostgres,
+  type PostgresTestDatabase,
+  type PostgresTestTemplate,
+} from '../../testing/postgres-template.test-support'
 import { config as fixtureConfig } from '../../testing/runtime-fixtures'
 import { CycleObservability, CycleObservabilityLive } from './observability'
 import { CycleStore } from './model'
@@ -39,11 +45,6 @@ const sessionDate = '2026-08-28' as const
 const acquiredAt = '2026-08-28T13:00:00.000Z'
 const activatedAt = '2026-08-28T14:31:00.000Z'
 const reconciledAt = '2026-08-28T14:30:00.000Z'
-const config = {
-  ...fixtureConfig,
-  operationTimeoutMs: 5_000,
-  postgres: { url: Redacted.make(testUrl), tls: false, caPath: '/unused' },
-}
 
 describePostgres('PostgreSQL operation diagnostics', () => {
   test('identifies a real lock wait and emits its named operation without parameters', async () => {
@@ -164,20 +165,19 @@ const draft = () => {
   return candidate
 }
 
-const makeRuntime = () =>
+const makeRuntime = (url: string) =>
   ManagedRuntime.make(
     Layer.mergeAll(CycleStoreLive, CycleObservabilityLive).pipe(
-      Layer.provideMerge(PostgresClientLive(config)),
+      Layer.provideMerge(
+        PostgresClientLive({
+          ...fixtureConfig,
+          operationTimeoutMs: 5_000,
+          postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+        }),
+      ),
       Layer.provideMerge(NodeServices.layer),
     ),
   )
-
-const resetDatabase = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
-  yield* postgresMigrations
-})
 
 const seedSafetyState = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -299,23 +299,35 @@ const seedPositionSnapshots = (
   })
 
 describePostgres('PostgreSQL intraday observability projection', () => {
+  let template: PostgresTestTemplate
+  let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
 
-  beforeAll(() => {
-    const parsed = new URL(testUrl)
-    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test')) {
-      throw new Error('BAYN_TEST_POSTGRES_URL must target a local database whose name ends in _test')
-    }
-    runtime = makeRuntime()
+  beforeAll(async () => {
+    template = await prepareClonedPostgres(testUrl, async (url) => {
+      const initializer = makeRuntime(url)
+      try {
+        await initializer.runPromise(postgresMigrations)
+      } finally {
+        await initializer.dispose()
+      }
+    })
   })
 
   beforeEach(async () => {
-    await runtime.runPromise(resetDatabase)
+    database = await template.clone()
+    runtime = makeRuntime(database.url)
   })
 
-  afterAll(async () => {
-    await runtime?.dispose()
+  afterEach(async () => {
+    try {
+      await runtime?.dispose()
+    } finally {
+      await database?.dispose()
+    }
   })
+
+  afterAll(async () => template?.dispose())
 
   test('projects the persisted continuous calendar for a native crypto admission', async () => {
     const window = value(
@@ -594,16 +606,19 @@ describePostgres('PostgreSQL intraday observability projection', () => {
             source_event_id, source_sequence, occurred_at, observed_at
           ) VALUES
             (${'e'.repeat(64)}, 'bayn.paper-broker-event.v1', ${'e'.repeat(64)}, 'ORDER', 'ALPACA', ${accountId},
-              'latency-order-observed', 1, '2026-08-28T14:32:00.350Z', '2026-08-28T14:32:01.500Z'),
+              'order:latency-order:2026-08-28T14:32:00.350000000Z', 1,
+              '2026-08-28T14:32:00.350Z', '2026-08-28T14:32:01.500Z'),
             (${'f'.repeat(64)}, 'bayn.paper-broker-event.v1', ${'f'.repeat(64)}, 'FILL', 'ALPACA', ${accountId},
               'latency-fill-observed', 2, '2026-08-28T14:32:00.800Z', '2026-08-28T14:32:02.000Z')`
               yield* sql`
           INSERT INTO orders (
             event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, symbol,
-            side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, status
+            side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, status,
+            broker_updated_at
           ) VALUES (
             ${'e'.repeat(64)}, ${accountId}, 'bayn.order.v3', 'latency-order', 'bayn-observability-unresolved',
-            ${'6'.repeat(64)}, 'SPY', 'BUY', 'LIMIT', 'IOC', 1000000, 500000, 1000000, 'CANCELED'
+            ${'6'.repeat(64)}, 'SPY', 'BUY', 'LIMIT', 'IOC', 1000000, 500000, 1000000, 'CANCELED',
+            '2026-08-28T14:32:00.350000000Z'
           )`
               yield* sql`
           INSERT INTO fills (
@@ -756,6 +771,12 @@ describePostgres('PostgreSQL intraday observability projection', () => {
         yield* seedSafetyState
         yield* seedPositionSnapshots([
           {
+            snapshotId: 'a'.repeat(64),
+            observedAt: '2026-08-28T14:31:59.000Z',
+            positionCount: 0,
+            trusted: false,
+          },
+          {
             snapshotId: 'c'.repeat(64),
             observedAt: '2026-08-28T14:32:01.000Z',
             positionCount: 1,
@@ -776,6 +797,10 @@ describePostgres('PostgreSQL intraday observability projection', () => {
       grossExposureMicros: null,
       netExposureMicros: null,
       unrealizedPnlMicros: null,
+    })
+    expect(projection.authority).toMatchObject({
+      maximum: Authority.Observe,
+      effective: Authority.Observe,
     })
   })
 
@@ -837,6 +862,123 @@ describePostgres('PostgreSQL intraday observability projection', () => {
       '(account_id, ingestion_sequence DESC)',
     )
   })
+
+  test.each([false, true])('legacy-only snapshots preserve ambiguity and future exclusion (tied=%s)', async (tied) => {
+    const projection = await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* seedSafetyState
+        yield* seedPositionSnapshots([
+          { snapshotId: 'c'.repeat(64), observedAt: '2026-08-28T14:32:00.000Z', positionCount: 0, trusted: false },
+          { snapshotId: 'd'.repeat(64), observedAt: '2099-08-28T14:32:00.000Z', positionCount: 1, trusted: false },
+          ...(tied
+            ? [{ snapshotId: 'e'.repeat(64), observedAt: '2026-08-28T14:32:00.000Z', positionCount: 1, trusted: false }]
+            : []),
+        ])
+        return yield* (yield* CycleObservability).read(qualificationRunId, accountId)
+      }),
+    )
+    expect(projection.execution).toMatchObject({
+      positionSnapshotObservedAt: tied ? null : '2026-08-28T14:32:00.000Z',
+      positionCount: tied ? null : 0,
+    })
+  })
+
+  test('trusted clock regression avoids retained history without adding an index', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* seedSafetyState
+        // Both rows precede the selected snapshot in ingestion order. Neither may reject its clock.
+        yield* seedPositionSnapshots([
+          { snapshotId: 'f'.repeat(64), observedAt: '2099-08-28T14:32:00.000Z', positionCount: 1 },
+        ])
+        yield* sql`INSERT INTO position_snapshots (
+          snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash,
+          ingestion_order_trusted
+        ) VALUES (
+          ${'e'.repeat(64)}, 'bayn.paper-position-snapshot.v1', 'foreign-account', ${'e'.repeat(64)},
+          '2026-08-28T14:32:00Z', 0, ${'e'.repeat(64)}, true
+        )`
+        // Keep every statement inside the existing deadline while retaining a substantial mixed history.
+        for (let first = 1; first <= 60000; first += 1000) {
+          yield* sql`INSERT INTO position_snapshots (
+            snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash,
+            ingestion_order_trusted
+          ) SELECT md5('snapshot-' || n) || md5(n::text), 'bayn.paper-position-snapshot.v1', ${accountId},
+              md5('source-' || n) || md5(n::text), '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second',
+              0, md5('content-' || n) || md5(n::text), n > 20000
+            FROM generate_series(${first}::integer, ${first + 999}::integer) AS n ORDER BY n`
+        }
+        expect(yield* sql`SELECT count(*)::integer AS count FROM position_snapshots`).toEqual([{ count: 60002 }])
+        yield* sql`ANALYZE position_snapshots`
+        const lookups: Statement<unknown>[] = []
+        const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              lookups.push(statement)
+              return statement
+            }),
+          ),
+        )
+        expect(projection.execution).toMatchObject({
+          positionSnapshotObservedAt: '2026-08-27T16:40:00.000Z',
+          positionCount: 0,
+        })
+        expect(lookups).toHaveLength(1)
+        const lookup = lookups[0]
+        if (lookup === undefined) throw new Error('Observability did not execute its projection query')
+        const [query, parameters] = lookup.compile()
+        const explanation = yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+        const plans = yield* Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ 'QUERY PLAN': Schema.Array(Schema.Struct({ Plan: Schema.Unknown })) })),
+        )(explanation)
+        const snapshotScans: Readonly<Record<string, unknown>>[] = []
+        const collectSnapshotScans = (node: unknown): void => {
+          if (node === null || typeof node !== 'object') return
+          if ('Relation Name' in node && node['Relation Name'] === 'position_snapshots') snapshotScans.push(node)
+          if ('Plans' in node && Array.isArray(node.Plans)) node.Plans.forEach(collectSnapshotScans)
+        }
+        collectSnapshotScans(plans[0]?.['QUERY PLAN'][0]?.Plan)
+        const visitedRows = (node: Readonly<Record<string, unknown>>): number =>
+          ['Actual Rows', 'Rows Removed by Filter', 'Rows Removed by Index Recheck'].reduce(
+            (sum, key) => sum + Number(node[key] ?? 0),
+            0,
+          ) * Number(node['Actual Loops'] ?? 0)
+        // EXPLAIN may rename repeated aliases across CTEs. This comparison uniquely identifies the clock scan.
+        const clockScans = snapshotScans.filter((node) =>
+          ['Index Cond', 'Recheck Cond', 'Filter'].some(
+            (key) => typeof node[key] === 'string' && /\bingestion_sequence"?\s*</.test(String(node[key])),
+          ),
+        )
+        yield* Effect.logInfo('Query-only snapshot scan candidates').pipe(
+          Effect.annotateLogs(
+            'scans',
+            snapshotScans.map((node) => ({
+              alias: node['Alias'],
+              index: node['Index Name'],
+              indexCondition: node['Index Cond'],
+              filter: node['Filter'],
+              loops: node['Actual Loops'],
+              visitedRows: visitedRows(node),
+            })),
+          ),
+        )
+        expect(clockScans).toHaveLength(1)
+        const clockScan = clockScans[0]
+        if (clockScan === undefined) throw new Error('PostgreSQL did not return the trusted clock regression scan')
+        expect(Number(clockScan['Actual Loops'])).toBeGreaterThan(0)
+        const clockVisitedRows = visitedRows(clockScan)
+        const clockBlocks = Number(clockScan['Shared Hit Blocks']) + Number(clockScan['Shared Read Blocks'])
+        const totalVisitedRows = snapshotScans.reduce((sum, node) => sum + visitedRows(node), 0)
+        yield* Effect.logInfo('Query-only snapshot fixture plan').pipe(
+          Effect.annotateLogs({ fixtureRows: 60002, clockVisitedRows, clockBlocks, totalVisitedRows }),
+        )
+        // Count buffer work too: a bitmap can scan index pages without reporting heap rows.
+        expect(clockVisitedRows).toBeLessThan(128)
+        expect(clockBlocks).toBeLessThan(128)
+      }),
+    )
+  }, 30000)
 
   test('ignores future-dated broker snapshots when selecting observable state', async () => {
     const candidate = draft()

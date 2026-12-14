@@ -1,10 +1,27 @@
+import { equityRiskParityMode } from './v47-equity-policy'
+import { isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
+import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { defaultMinimumShortBidDepthCoverageBps } from './alpha-gates'
 import { jevProfitTargetCrossed } from './profit-target'
-import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './entry-sizing'
-import { isShortExitPlan } from '../strategy/funded-exit-plan'
+import {
+  evaluateFundedBuySizing,
+  evaluateFundedSellSizing,
+  maximumFundedBuyQuantities,
+  maximumFundedSellQuantities,
+} from './entry-sizing'
+import { entryPlanPriceMicros, isShortExitPlan } from '../strategy/funded-exit-plan'
+import { defaultEntrySizingMode, type EntrySizingMode, type RiskParitySizingDecision } from './risk-parity-sizing'
+import {
+  evaluateTradeAnchoredEntryPrice,
+  TradeAnchoredEntryRejectionReason,
+  TradeAnchoredEntrySide,
+  type TradeAnchoredEntryDecision,
+} from './trade-anchored-entry'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
-import { MarketKind } from '../instruments'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { jevMarketForCycle, jevCycleCandidates } from './markets'
 import { isContinuousMarket, type MarketHours } from '../market-hours'
 import {
@@ -25,6 +42,7 @@ import {
 } from '../cycle/runner/readiness'
 import {
   IntradaySnapshotPurpose,
+  sameIntradaySource,
   type IntradaySnapshotQuery,
   type IntradayMarketDataService,
 } from '../market-data/intraday/model'
@@ -34,7 +52,7 @@ import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { CandidateObservationStore, candidateObservationLog } from '../observe-composition/candidate-observation'
-import { makeJevObservation } from './observation'
+import { makeOwnedJevObservation } from './observation'
 import { canonicalHashV1Result } from '../hash'
 import { JevInferenceWorkStore } from './inference-work'
 import {
@@ -48,15 +66,18 @@ import { withObservedStage } from '../telemetry'
 import {
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
+  JevEntryExclusion,
   JevSourceExclusion,
   decodeJevBatchPlan,
   decodeJevBatchResult,
   usableEntryBatchInferences,
+  usablePreparedJevBatchInferences,
 } from './batch'
 import {
   evaluateJevBatch,
   JevBatchStore,
   recoverPendingJevBatches,
+  retainedJevBatchPreparation,
   type JevBatchEvaluationOptions,
 } from './batch-evaluation'
 import { JevContractError } from './contract'
@@ -75,8 +96,10 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { type JevProtocol } from './protocol'
-import { jevEntryQuoteExclusion, jevStalePricingSymbols, makeJevTradingSignalBatch } from './trading-signals'
+import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
+import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
+
+export { makeV48ShadowRuntime, type V48ShadowFeed } from './v48-runtime'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -90,6 +113,9 @@ export class JevAwaitingFreshWindow extends Data.TaggedError('JevAwaitingFreshWi
   readonly availableAt: string
 }> {}
 
+const outsideEquitySession = (cycle: Pick<AutonomousCycle, 'window'>, calendar: MarketHours) =>
+  isContinuousMarket(calendar) || jevMarketForCycle(cycle).market !== MarketKind.Equity
+
 export const jevObservationQuery = (
   cycle: Pick<AutonomousCycle, 'identity' | 'window' | 'schemaVersion'>,
   protocol: JevProtocol,
@@ -102,6 +128,10 @@ export const jevObservationQuery = (
   if (
     cycle.identity.strategyName !== 'jev' ||
     cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
+    (isJevProtocolV47(protocol) &&
+      (outsideEquitySession(cycle, calendar) ||
+        candidates.length === 0 ||
+        candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
     observedAt < cycle.window.submissionOpenAt ||
     observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt)
   )
@@ -145,6 +175,7 @@ export const jevPricingQuery = (
     )
   if (
     cycle.identity.strategyName !== 'jev' ||
+    (isJevProtocolV47(protocol) && outsideEquitySession(cycle, calendar)) ||
     symbols.length === 0 ||
     new Set(symbols).size !== symbols.length ||
     symbols.some((symbol) => !protocol.universe.includes(symbol)) ||
@@ -179,9 +210,10 @@ export const jevPricingQuery = (
 }
 
 export const loadNativeEntryObservation = <E, R>(
-  input: Omit<Parameters<typeof makeJevObservation>[0], 'snapshot'>,
+  input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
-  loadSnapshot: Effect.Effect<Parameters<typeof makeJevObservation>[0]['snapshot'], E, R>,
+  loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
+  loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
 ) =>
   Effect.gen(function* () {
     const latest = yield* (yield* CandidateObservationStore).latestJevWindowEnd({
@@ -195,6 +227,7 @@ export const loadNativeEntryObservation = <E, R>(
           jevSignalDueAtMs(Date.parse(latest.value) + jevSignalIntervalMs, input.protocol),
         ),
       })
+    const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
     const snapshot = yield* loadSnapshot
     if (snapshot.manifest.rangeEndAt !== rangeEndAt)
       return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
@@ -205,30 +238,50 @@ export const loadNativeEntryObservation = <E, R>(
         readiness: DecisionReadinessReason.SnapshotStale,
       })
     const inputAvailableAt = yield* currentUtcInstant
-    const observation = yield* Effect.suspend(() => Effect.fromResult(makeJevObservation({ ...input, snapshot }))).pipe(
-      withObservedStage('bayn.jev.observation'),
-    )
-    return { snapshot, observation, inputAvailableAt }
+    const source = yield* Effect.suspend(() =>
+      Effect.fromResult(
+        makeOwnedJevObservation({
+          ...input,
+          ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
+          snapshot,
+        }),
+      ),
+    ).pipe(withObservedStage('bayn.jev.observation'))
+    return {
+      snapshot: source.verified.snapshot,
+      observation: { payload: source.payload, contentHash: source.verified.contentHash },
+      source,
+      inputAvailableAt,
+    }
   })
 
 // Admit the durable decision window before materializing expensive signal history.
 // The supplied effect stays lazy; position protection is evaluated by the caller first.
 export const evaluateJevObservationFromSnapshot = <E, R>(
-  input: Omit<Parameters<typeof makeJevObservation>[0], 'snapshot'>,
+  input: Omit<Parameters<typeof makeOwnedJevObservation>[0], 'snapshot'>,
   rangeEndAt: string,
-  loadSnapshot: Effect.Effect<Parameters<typeof makeJevObservation>[0]['snapshot'], E, R>,
+  loadSnapshot: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['snapshot'], E, R>,
   planVersion: JevBatchPlanVersion,
   options: JevBatchEvaluationOptions = {},
+  loadEligibility?: Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
 ) =>
   Effect.gen(function* () {
-    const { snapshot, observation, batchPlan, saved } = yield* Effect.gen(function* () {
+    const { snapshot, observation, batchPlan, saved, preparation } = yield* Effect.gen(function* () {
       const deferred = yield* Effect.serviceOption(JevInferenceWorkStore)
       if (Option.isSome(deferred)) {
         const resumed = yield* deferred.value.resume(input.cycleId, input.authorityGenerationHash)
         if (resumed !== null) {
           const batches = yield* JevBatchStore
           const retained = yield* batches.read(resumed.batchId)
-          const original = resumed.source
+          const preparation = retained === null ? undefined : retainedJevBatchPreparation(retained)
+          const original =
+            preparation === undefined
+              ? yield* resumed.loadSource
+              : {
+                  observation: preparation.source.payload,
+                  snapshot: preparation.source.verified.snapshot,
+                  contentHash: preparation.source.verified.contentHash,
+                }
           if (
             retained === null ||
             retained.result === null ||
@@ -252,6 +305,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             observation: { payload: original.observation, contentHash: original.contentHash },
             batchPlan: retained.plan,
             saved: retained,
+            preparation,
           }
         }
       }
@@ -267,33 +321,47 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           ),
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      if (options.admissionDeadlineAt !== undefined && (yield* Clock.currentTimeMillis) >= options.admissionDeadlineAt)
+      const beforeSourceAt = yield* Clock.currentTimeMillis
+      if (options.admissionDeadlineAt !== undefined && beforeSourceAt >= options.admissionDeadlineAt)
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev observation dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      const { snapshot, observation, inputAvailableAt } = yield* loadNativeEntryObservation(
+      // A nearly spent lease must leave the next minute unconsumed for its successor.
+      // Existing admitted work above retains its original, possibly shorter remaining lifetime.
+      if (
+        options.admissionDeadlineAt !== undefined &&
+        beforeSourceAt + input.protocol.inferenceValidityMs > options.admissionDeadlineAt
+      )
+        return yield* new JevAwaitingEvidence({
+          message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt),
+        })
+      const { snapshot, observation, source, inputAvailableAt } = yield* loadNativeEntryObservation(
         input,
         rangeEndAt,
         loadSnapshot,
+        loadEligibility,
       )
       if (options.admissionDeadlineAt !== undefined && (yield* Clock.currentTimeMillis) >= options.admissionDeadlineAt)
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev batch admission',
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      const batchPlan = yield* Effect.suspend(() =>
+      const inferenceExpiresAt = Date.parse(observation.payload.observedAt) + input.protocol.inferenceValidityMs
+      if (options.admissionDeadlineAt !== undefined && inferenceExpiresAt > options.admissionDeadlineAt)
+        return yield* new JevAwaitingEvidence({
+          message: 'Entry admission cannot cover the original inference interval; awaiting its successor',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: utcInstantFromEpochMillis(options.admissionDeadlineAt),
+        })
+      const batch = yield* Effect.suspend(() =>
         Effect.fromResult(
-          makeJevTradingSignalBatch({
-            observation: observation.payload,
-            expiresAt: utcInstantFromEpochMillis(
-              Date.parse(observation.payload.observedAt) + input.protocol.inferenceValidityMs,
-            ),
-            planVersion,
-          }),
+          prepareJevTradingSignalBatch(source, utcInstantFromEpochMillis(inferenceExpiresAt), planVersion),
         ),
       ).pipe(
-        Effect.tap((plan) =>
+        Effect.tap(({ plan }) =>
           Effect.gen(function* () {
             yield* Effect.annotateCurrentSpan({
               'bayn.entry_timing.batch_id': plan.batchId,
@@ -315,7 +383,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           message: 'Entry admission expired before Jev provider dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
         })
-      const saved = yield* evaluateJevBatch(batchPlan, observation.payload, options).pipe(
+      const saved = yield* evaluateJevBatch(batch, options).pipe(
         Effect.catchTag('JevBatchExpired', (cause) =>
           Effect.logWarning('Jev observation expired before batch admission').pipe(
             Effect.annotateLogs({
@@ -337,15 +405,39 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           ),
         ),
       )
-      return { snapshot, observation, batchPlan, saved }
+      return {
+        snapshot,
+        observation,
+        batchPlan: batch.plan,
+        saved,
+        preparation: saved.plan.batchId === batch.plan.batchId ? batch : undefined,
+      }
     })
     yield* Effect.logInfo(candidateObservationLog(observation))
     const decidedAt = yield* currentUtcInstant
+    const decidedAtMs = Date.parse(decidedAt)
+    const batchExpiresAtMs = Date.parse(saved.plan.expiresAt)
+    if (saved.result === null) {
+      const deadlineMs = Math.min(batchExpiresAtMs, options.admissionDeadlineAt ?? batchExpiresAtMs)
+      if (Date.parse(saved.plan.observedAt) <= decidedAtMs && decidedAtMs < deadlineMs)
+        return yield* new JevAwaitingEvidence({
+          message: 'Jev batch is awaiting its durable result',
+          availableAt: utcInstantFromEpochMillis(deadlineMs),
+          readiness: DecisionReadinessReason.DecisionPending,
+        })
+      return yield* new JevAwaitingEvidence({
+        message: jevAvailabilityMessage(JevAvailabilityReason.NotCommitted),
+        readiness:
+          decidedAtMs >= deadlineMs
+            ? DecisionReadinessReason.InferenceExpired
+            : DecisionReadinessReason.InferenceUnavailable,
+      })
+    }
     const availability =
-      saved.result === null
-        ? null
-        : usableEntryBatchInferences(saved.plan, saved.result, Date.parse(decidedAt), planVersion)
-    if (saved.result === null || availability === null || Result.isFailure(availability)) {
+      preparation !== undefined && preparation.plan.batchId === saved.plan.batchId
+        ? usablePreparedJevBatchInferences(preparation.preparedPlan, saved.result, decidedAtMs, planVersion)
+        : usableEntryBatchInferences(saved.plan, saved.result, decidedAtMs, planVersion)
+    if (Result.isFailure(availability)) {
       // Explain verified source exclusions without reclassifying expired or corrupt evidence.
       // This remains a failed observation and cannot authorize a no-entry decision or an order.
       const sourceExclusions = batchPlan.candidates.flatMap((candidate) =>
@@ -355,10 +447,9 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           : [],
       )
       if (
-        saved.result !== null &&
         saved.plan.batchId === batchPlan.batchId &&
-        Date.parse(decidedAt) >= Date.parse(saved.result.completedAt) &&
-        Date.parse(decidedAt) < Date.parse(batchPlan.expiresAt) &&
+        decidedAtMs >= Date.parse(saved.result.completedAt) &&
+        decidedAtMs < batchExpiresAtMs &&
         batchPlan.candidates.every(({ status }) => status === JevCandidatePlanStatus.Excluded) &&
         sourceExclusions.length > 0 &&
         Result.isSuccess(decodeJevBatchPlan(saved.plan)) &&
@@ -376,28 +467,15 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             : DecisionReadinessReason.SnapshotStale,
         })
       const reason =
-        availability === null
-          ? JevAvailabilityReason.NotCommitted
-          : Result.isFailure(availability) && availability.failure._tag === 'JevEvidenceError'
-            ? (availability.failure.availabilityReason ?? JevAvailabilityReason.InvalidEvidence)
-            : JevAvailabilityReason.InvalidEvidence
+        availability.failure._tag === 'JevEvidenceError'
+          ? (availability.failure.availabilityReason ?? JevAvailabilityReason.InvalidEvidence)
+          : JevAvailabilityReason.InvalidEvidence
       return yield* new JevAwaitingEvidence({
         message: jevAvailabilityMessage(reason),
-        ...(saved.result === null
-          ? {
-              availableAt: utcInstantFromEpochMillis(
-                Math.min(
-                  Date.parse(saved.plan.expiresAt),
-                  options.admissionDeadlineAt ?? Date.parse(saved.plan.expiresAt),
-                ),
-              ),
-            }
-          : {}),
         readiness:
           reason === JevAvailabilityReason.OutsideValidityWindow &&
-          saved.result !== null &&
-          Date.parse(decidedAt) >= Date.parse(saved.result.completedAt) &&
-          Date.parse(decidedAt) >= Date.parse(saved.plan.expiresAt)
+          decidedAtMs >= Date.parse(saved.result.completedAt) &&
+          decidedAtMs >= batchExpiresAtMs
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
       })
@@ -405,10 +483,11 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
     return {
       snapshot,
       evidence: { observation: observation.payload, batchPlan: saved.plan, batchResult: saved.result, decidedAt },
+      preparation,
     }
   })
 
-export const evaluateJevObservation = (input: Parameters<typeof makeJevObservation>[0]) =>
+export const evaluateJevObservation = (input: Parameters<typeof makeOwnedJevObservation>[0]) =>
   evaluateJevObservationFromSnapshot(
     input,
     input.snapshot.manifest.rangeEndAt,
@@ -416,36 +495,250 @@ export const evaluateJevObservation = (input: Parameters<typeof makeJevObservati
     JevBatchPlanVersion.V8,
   ).pipe(Effect.map(({ evidence }) => evidence))
 
+const isStaleTradeAnchoredRejection = (reason: TradeAnchoredEntryRejectionReason | null): boolean =>
+  reason === TradeAnchoredEntryRejectionReason.StaleQuote ||
+  reason === TradeAnchoredEntryRejectionReason.FutureQuote ||
+  reason === TradeAnchoredEntryRejectionReason.StaleTrade ||
+  reason === TradeAnchoredEntryRejectionReason.FutureTrade
+
 export const compileJevEntry = (
   decision: ProtectedEntryTarget,
   decisionSnapshot: StrategyMarketSnapshot,
   pricingSnapshot: StrategyMarketSnapshot,
 ) =>
   Result.gen(function* () {
+    if (!sameIntradaySource(decisionSnapshot.manifest, pricingSnapshot.manifest))
+      return yield* Result.fail(
+        new JevContractError({ message: 'Entry pricing must use the same market source as its signal' }),
+      )
     const symbols = [...decision.selectedSymbols].sort()
     const planningTargetWeights = jevPlanningTargetWeights(decision)
-    const quotePrices = yield* adverseQuotePrices(pricingSnapshot, symbols)
-    const maximumBuyQuantityAtoms = {
-      ...(yield* maximumFundedBuyQuantities({
-        plans: decision.exitPolicy.plans,
-        askPriceMicros: quotePrices.askPriceMicros,
-        targetWeights: Object.fromEntries(
-          Object.entries(planningTargetWeights).map(([symbol, weight]) => [symbol, Math.max(0, weight)]),
-        ),
-        capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
-        precision: decision.evidence.observation.protocol.executionModel.precision,
-      })),
+    const isIntradayAlpha = isIntradayAlphaTarget(decision)
+    const protocol = decision.evidence.observation.protocol
+    const usesEquityFunding =
+      !isIntradayAlpha &&
+      usesTimedAlphaFilter(protocol) &&
+      symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
+    const effectiveSizingMode: EntrySizingMode = usesEquityFunding
+      ? equityRiskParityMode(protocol)
+      : defaultEntrySizingMode
+    const useTradeAnchored = usesEquityFunding
+    const useRiskParity = usesEquityFunding
+    const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
+
+    const baseQuotePrices = isIntradayAlpha
+      ? yield* Result.gen(function* () {
+          const expectedBarMs = Date.parse(decisionSnapshot.manifest.rangeEndAt) - 60_000
+          const bidPriceMicros: Record<string, string> = {}
+          const askPriceMicros: Record<string, string> = {}
+          for (const symbol of symbols) {
+            const bar = decisionSnapshot.bars.find(
+              (entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedBarMs,
+            )
+            if (bar === undefined || !Number.isFinite(bar.close) || bar.close <= 0) {
+              return yield* Result.fail(
+                new JevContractError({ message: `Intraday alpha target ${symbol} lacks completed bar close` }),
+              )
+            }
+            const down = quantizeInstrumentPriceMicros(
+              symbol,
+              yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'DOWN'),
+              'DOWN',
+            )
+            const up = quantizeInstrumentPriceMicros(
+              symbol,
+              yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'UP'),
+              'UP',
+            )
+            if (down <= 0n || up <= 0n) {
+              return yield* Result.fail(
+                new JevContractError({
+                  message: `Intraday alpha bar close for ${symbol} is outside exact price domain`,
+                }),
+              )
+            }
+            bidPriceMicros[symbol] = down.toString()
+            askPriceMicros[symbol] = up.toString()
+          }
+          return {
+            bidPriceMicros: Object.freeze(bidPriceMicros),
+            askPriceMicros: Object.freeze(askPriceMicros),
+          }
+        })
+      : yield* adverseQuotePrices(pricingSnapshot, symbols)
+
+    let quotePrices = baseQuotePrices
+    if (useTradeAnchored) {
+      const bidPriceMicros: Record<string, string> = { ...baseQuotePrices.bidPriceMicros }
+      const askPriceMicros: Record<string, string> = { ...baseQuotePrices.askPriceMicros }
+      const expectedPricingBarMs = Date.parse(pricingSnapshot.manifest.rangeEndAt) - 60_000
+      const expectedDecisionBarMs = Date.parse(decisionSnapshot.manifest.rangeEndAt) - 60_000
+      for (const symbol of symbols) {
+        if (jevMarketForSymbol(symbol).market !== MarketKind.Equity) continue
+        const plan = decision.exitPolicy.plans[symbol]
+        const quote = pricingSnapshot.latestQuotes[symbol]
+        if (plan === undefined || quote === undefined) {
+          return yield* Result.fail(new JevContractError({ message: `Jev target ${symbol} lacks execution pricing` }))
+        }
+        const flatExclusion = yield* jevEntryQuoteExclusion(quote)
+        // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print;
+        // zero displayed size fails closed through the standard eligibility guard below.
+        if (flatExclusion === null || flatExclusion === JevEntryExclusion.DisplayedSize) continue
+        let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
+        const candidateTrades = pricingSnapshot.trades.length > 0 ? pricingSnapshot.trades : decisionSnapshot.trades
+        for (const trade of candidateTrades) {
+          if (trade.symbol !== symbol) continue
+          if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+        }
+        if (latestTrade === undefined) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev target ${symbol} lacks a fresh execution trade for trade-anchored entry`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
+        const bar =
+          pricingSnapshot.bars.find(
+            (entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedPricingBarMs,
+          ) ??
+          decisionSnapshot.bars.find(
+            (entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedDecisionBarMs,
+          )
+        if (bar === undefined || !Number.isFinite(bar.close) || bar.close <= 0) {
+          return yield* Result.fail(
+            new JevContractError({
+              message: `Jev target ${symbol} lacks completed bar close for trade-anchored entry`,
+            }),
+          )
+        }
+        const short = isShortExitPlan(plan)
+        const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+        const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+        const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
+        const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
+        const anchored = yield* Result.try({
+          try: () =>
+            evaluateTradeAnchoredEntryPrice({
+              observation: {
+                symbol,
+                side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
+                feed: pricingSnapshot.manifest.feed,
+                observedAt: pricingSnapshot.manifest.observedAt,
+                quote: {
+                  bidPriceMicros: bid.toString(),
+                  askPriceMicros: ask.toString(),
+                  eventAt: quote.eventAt,
+                  ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+                },
+                freshTrade: {
+                  priceMicros: tradeMicros.toString(),
+                  eventAt: latestTrade.eventAt,
+                  ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+                },
+                completedBarClosePriceMicros: barCloseMicros.toString(),
+                stopPriceMicros: plan.levels.stopPriceMicros,
+                takeProfitPriceMicros: plan.levels.profitLimitPriceMicros,
+              },
+            }),
+          catch: (cause) =>
+            new JevContractError({ message: `Trade-anchored entry evaluation failed for ${symbol}`, cause }),
+        })
+        if (!anchored.admitted || anchored.entryLimitPriceMicros === null) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev target ${symbol} rejected by trade-anchored entry gate: ${anchored.rejectionReason ?? 'UNKNOWN'}`,
+              readiness: isStaleTradeAnchoredRejection(anchored.rejectionReason)
+                ? DecisionReadinessReason.SnapshotStale
+                : DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
+        tradeAnchoredDecisions[symbol] = anchored
+        if (short) {
+          bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
+        } else {
+          askPriceMicros[symbol] = anchored.entryLimitPriceMicros
+        }
+      }
+      quotePrices = {
+        bidPriceMicros: Object.freeze(bidPriceMicros),
+        askPriceMicros: Object.freeze(askPriceMicros),
+      }
     }
-    const maximumSellQuantityAtoms = yield* maximumFundedSellQuantities({
+
+    const plannedEntryPriceMicros: Record<string, string> = {}
+    if (useRiskParity) {
+      for (const symbol of symbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan !== undefined) plannedEntryPriceMicros[symbol] = entryPlanPriceMicros(plan).toString()
+      }
+    }
+
+    const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
+    const buySizingInput = {
+      plans: decision.exitPolicy.plans,
+      askPriceMicros: quotePrices.askPriceMicros,
+      targetWeights: Object.fromEntries(
+        Object.entries(planningTargetWeights).map(([symbol, weight]) => [symbol, Math.max(0, weight)]),
+      ),
+      capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
+      precision: protocol.executionModel.precision,
+      ...(useRiskParity
+        ? {
+            sizingMode: effectiveSizingMode,
+            plannedEntryPriceMicros,
+          }
+        : {}),
+    }
+    const sellSizingInput = {
       bidPriceMicros: quotePrices.bidPriceMicros,
       bidSize: Object.fromEntries(
         symbols.map((symbol) => [symbol, pricingSnapshot.latestQuotes[symbol]?.bidSize ?? 0]),
       ),
       targetWeights: planningTargetWeights,
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
-      precision: decision.evidence.observation.protocol.executionModel.precision,
+      precision: protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
-    })
+      ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
+      ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
+      ...(useRiskParity
+        ? {
+            sizingMode: effectiveSizingMode,
+            plannedEntryPriceMicros,
+          }
+        : {}),
+    }
+
+    let maximumBuyQuantityAtoms: Record<string, string>
+    let maximumSellQuantityAtoms: Readonly<Record<string, string>>
+    let riskParityDecisions: Readonly<Record<string, RiskParitySizingDecision>> | undefined
+
+    if (useRiskParity) {
+      const evaluatedBuy = yield* evaluateFundedBuySizing(buySizingInput)
+      const evaluatedSell = yield* evaluateFundedSellSizing(sellSizingInput)
+      const combinedDecisions: Record<string, RiskParitySizingDecision> = {
+        ...evaluatedBuy.riskParityDecisions,
+        ...evaluatedSell.riskParityDecisions,
+      }
+      for (const [symbol, rpDecision] of Object.entries(combinedDecisions)) {
+        if (!rpDecision.effectiveStopGuard.admitted) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev target ${symbol} failed post-drift effective stop floor guard: ${rpDecision.effectiveStopGuard.rejectionReason ?? 'INVALID_BRACKET_GEOMETRY'}`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
+      }
+      maximumBuyQuantityAtoms = { ...evaluatedBuy.quantities }
+      maximumSellQuantityAtoms = evaluatedSell.quantities
+      riskParityDecisions = Object.freeze(combinedDecisions)
+    } else {
+      maximumBuyQuantityAtoms = { ...(yield* maximumFundedBuyQuantities(buySizingInput)) }
+      maximumSellQuantityAtoms = yield* maximumFundedSellQuantities(sellSizingInput)
+    }
+
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}
     for (const symbol of symbols) {
       const plan = decision.exitPolicy.plans[symbol]
@@ -453,28 +746,72 @@ export const compileJevEntry = (
       const originalQuote = decisionSnapshot.latestQuotes[symbol]
       if (plan === undefined || quote === undefined || originalQuote === undefined)
         return yield* Result.fail(new JevContractError({ message: `Jev target ${symbol} lacks execution pricing` }))
-      const exclusion = yield* jevEntryQuoteExclusion(quote)
-      const originalAsk = yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')
-      const withinCostBound =
-        BigInt(quotePrices.askPriceMicros[symbol] ?? '0') <=
-        jevMaximumEntryAskMicros(decision.evidence.observation.protocol, symbol, originalAsk)
+      const maximumAgeMs = jevEntryQuoteMaximumAgeMs(
+        decision,
+        quote.eventAt,
+        pricingSnapshot.manifest.maximumQuoteAgeMs,
+      )
+      if (
+        pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing &&
+        !jevProtectiveQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
+      )
+        return yield* Result.fail(
+          new JevAwaitingEvidence({
+            message: `Jev target ${symbol} has no fresh execution quote`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          }),
+        )
+      const short = isShortExitPlan(plan)
       const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
       const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
-      const short = isShortExitPlan(plan)
-      const requiresMarketableLimit = jevMarketForSymbol(symbol).market === MarketKind.Crypto
-      const ineligibleReason =
-        exclusion ??
-        (requiresMarketableLimit && !withinCostBound
-          ? 'entry cost price ceiling'
-          : (short ? ask >= BigInt(plan.levels.stopPriceMicros) : bid <= BigInt(plan.levels.stopPriceMicros))
-            ? 'protective stop crossed'
-            : (
-                  short
-                    ? ask <= BigInt(plan.levels.profitLimitPriceMicros)
-                    : bid >= BigInt(plan.levels.profitLimitPriceMicros)
-                )
-              ? 'profit target already reached'
-              : null)
+      let ineligibleReason: string | null = null
+      if (isIntradayAlpha) {
+        // Bar-close-anchored limits execute against consolidated NBBO; ignore wide single-exchange IEX
+        // spreads and only reject when both positive sides of the live quote cross the stop or target.
+        const stopMicros = BigInt(plan.levels.stopPriceMicros)
+        const targetMicros = BigInt(plan.levels.profitLimitPriceMicros)
+        const twoSided = bid > 0n && ask > 0n
+        if (twoSided && (short ? bid >= stopMicros && ask >= stopMicros : bid <= stopMicros && ask <= stopMicros)) {
+          ineligibleReason = 'protective stop crossed'
+        } else if (
+          twoSided &&
+          (short ? bid <= targetMicros && ask <= targetMicros : bid >= targetMicros && ask >= targetMicros)
+        ) {
+          ineligibleReason = 'profit target already reached'
+        }
+      } else if (tradeAnchoredDecisions[symbol] !== undefined) {
+        if (quote.bidSize <= 0 || quote.askSize <= 0) {
+          ineligibleReason = 'displayed size unavailable'
+        } else {
+          const stopMicros = BigInt(plan.levels.stopPriceMicros)
+          const targetMicros = BigInt(plan.levels.profitLimitPriceMicros)
+          if (short ? bid >= stopMicros && ask >= stopMicros : bid <= stopMicros && ask <= stopMicros) {
+            ineligibleReason = 'protective stop crossed'
+          } else if (short ? bid <= targetMicros && ask <= targetMicros : bid >= targetMicros && ask >= targetMicros) {
+            ineligibleReason = 'profit target already reached'
+          }
+        }
+      } else {
+        const exclusion = yield* jevEntryQuoteExclusion(quote)
+        const originalAsk = yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')
+        const withinCostBound =
+          BigInt(quotePrices.askPriceMicros[symbol] ?? '0') <=
+          jevMaximumEntryAskMicros(decision.evidence.observation.protocol, symbol, originalAsk)
+        const requiresMarketableLimit = jevMarketForSymbol(symbol).market === MarketKind.Crypto
+        ineligibleReason =
+          exclusion ??
+          (requiresMarketableLimit && !withinCostBound
+            ? 'entry cost price ceiling'
+            : (short ? ask >= BigInt(plan.levels.stopPriceMicros) : bid <= BigInt(plan.levels.stopPriceMicros))
+              ? 'protective stop crossed'
+              : (
+                    short
+                      ? ask <= BigInt(plan.levels.profitLimitPriceMicros)
+                      : bid >= BigInt(plan.levels.profitLimitPriceMicros)
+                  )
+                ? 'profit target already reached'
+                : null)
+      }
       if (ineligibleReason !== null)
         return yield* Result.fail(
           new JevAwaitingEvidence({
@@ -484,7 +821,7 @@ export const compileJevEntry = (
         )
       entryQuotes[symbol] = {
         eventAt: quote.eventAt,
-        maximumAgeMs: jevEntryQuoteMaximumAgeMs(decision, quote.eventAt, pricingSnapshot.manifest.maximumQuoteAgeMs),
+        maximumAgeMs,
       }
     }
     const dedicated = pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing
@@ -496,6 +833,10 @@ export const compileJevEntry = (
       maximumBuyQuantityAtoms,
       maximumSellQuantityAtoms,
       planningTargetWeights,
+      ...(useTradeAnchored && Object.keys(tradeAnchoredDecisions).length > 0
+        ? { tradeAnchoredDecisions: Object.freeze(tradeAnchoredDecisions) }
+        : {}),
+      ...(riskParityDecisions === undefined ? {} : { riskParityDecisions }),
       ...(dedicated
         ? {
             decisionMarketData: yield* executionMarketDataBinding(decisionSnapshot),
@@ -523,6 +864,7 @@ export const evaluateJevPositionManagement = (input: {
   readonly calendar: MarketHours
   readonly brokerState: ReconciledBrokerState
   readonly marketData: IntradayMarketDataService
+  readonly symbol?: string
 }) =>
   Effect.suspend(() => {
     // Per-evaluation only: failures before the validated portfolio read have no holding deadline.
@@ -544,16 +886,28 @@ export const evaluateJevPositionManagement = (input: {
         protocol: input.protocol,
         portfolio,
         observedAt,
+        ...(input.symbol === undefined ? {} : { symbol: input.symbol }),
       }
       if (portfolio.exitRequestedAt !== null)
         return yield* Effect.fromResult(
           decideJevExit({ ...evidence, trigger: { reason: JevExitReason.ProtectionReleased } }),
         )
-      const firstFill = portfolio.entryFills[0]
-      const position = portfolio.brokerState.positions.find(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
+      const position =
+        input.symbol === undefined
+          ? (portfolio.brokerState.positions.find(
+              (entry) => BigInt(entry.quantityAtoms) !== 0n && entry.symbol in portfolio.exitPolicy.plans,
+            ) ?? portfolio.brokerState.positions.find(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n))
+          : portfolio.brokerState.positions.find(
+              (entry) => entry.symbol === input.symbol && BigInt(entry.quantityAtoms) !== 0n,
+            )
+      const firstFill =
+        position === undefined
+          ? undefined
+          : (portfolio.entryFills.find((fill) => fill.symbol === position.symbol) ?? portfolio.entryFills[0])
       if (firstFill === undefined || position === undefined)
         return yield* new JevContractError({ message: 'Managed position is missing its validated fill or cost basis' })
-      maximumHoldDueAt = jevMaximumHoldDueAt(firstFill.occurredAt, portfolio.exitPolicy.maximumHoldingMinutes)
+      const exitPlan = yield* Effect.fromResult(jevManagedExitPlan(portfolio, position.symbol))
+      maximumHoldDueAt = jevMaximumHoldDueAt(firstFill.occurredAt, exitPlan.levels.maximumHoldingMinutes)
       maximumHoldEvaluatedAt = observedAt
       maximumHoldEvidence = { ...evidence, trigger: { reason: JevExitReason.MaximumHold } }
       if (Date.parse(observedAt) >= Date.parse(maximumHoldDueAt)) {
@@ -586,7 +940,6 @@ export const evaluateJevPositionManagement = (input: {
             message: 'Held position has no verified current quote',
             readiness: DecisionReadinessReason.SnapshotStale,
           })
-        const exitPlan = yield* Effect.fromResult(jevManagedExitPlan(portfolio))
         const short = isShortExitPlan(exitPlan)
         const bid = yield* Effect.fromResult(
           priceNumberToMicros(short ? quote.askPrice : quote.bidPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN'),
@@ -596,10 +949,10 @@ export const evaluateJevPositionManagement = (input: {
             message: 'Held position has no executable bid quantity',
             readiness: DecisionReadinessReason.SnapshotStale,
           })
-        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels)
+        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
         const reason = stopped
           ? JevExitReason.ProtectiveStop
-          : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid)))
+          : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol)))
             ? JevExitReason.ProfitTarget
             : undefined
         if (reason === undefined) {

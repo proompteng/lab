@@ -5,6 +5,7 @@ import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { intradayMomentumFeatureTopic } from '../../strategy/intraday-momentum/protocol'
 import {
   advanceHistoricalMarketCursor,
+  advanceHistoricalMarketCursorWithQuote,
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
@@ -292,4 +293,15 @@ test('new capture receipts reproduce withdrawals while prior rejection receipts 
   expect(Result.isFailure(rejected)).toBe(true)
   if (Result.isFailure(rejected))
     expect(rejected.failure.message).toContain('does not reproduce its captured reducer disposition')
+})
+
+test('advanceHistoricalMarketCursorWithQuote returns the authoritative accepted quote reference and null when unchanged', () => {
+  const { empty, deliveries, equity } = interleavedOriginalFixture([0, 1, 1])
+  const first = Result.getOrThrow(advanceHistoricalMarketCursorWithQuote(empty, deliveries[0]))
+  expect(first.acceptedQuote).toBe(first.cursor.projection.quotes.get(equity.symbol) ?? null)
+  const second = Result.getOrThrow(advanceHistoricalMarketCursorWithQuote(first.cursor, deliveries[1]))
+  expect(second.acceptedQuote).toBe(second.cursor.projection.quotes.get('BTC/USD') ?? null)
+  const redelivered = Result.getOrThrow(advanceHistoricalMarketCursorWithQuote(second.cursor, deliveries[2]))
+  expect(redelivered.acceptedQuote).toBeNull()
+  expect(redelivered.cursor).toEqual(Result.getOrThrow(advanceHistoricalMarketCursor(second.cursor, deliveries[2])))
 })

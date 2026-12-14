@@ -1,12 +1,16 @@
 import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
 import { Result } from 'effect'
-import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
+import { OrderSide, OrderType, OrderStatus, TimeInForce } from '../execution/contracts'
+import { recordedBe30Orders } from '../execution/be30-order-evidence'
 import { quantityScale } from '../quantity'
 import type { ExecutionOrderPlan } from './execution-plans'
 import { SystemAssessmentError } from './economics'
 import type { SystemSourceCut } from './source-cut'
 
-type Receipt = SystemSourceCut['orders'][number]
+type Receipt = Pick<
+  SystemSourceCut['orders'][number],
+  'intentId' | 'decisionId' | 'authorityGenerationHash' | 'order' | 'be30'
+>
 
 export const nativeOrderEvidenceAssumptions = [
   'Broker order and fill observations are authentic and retain provider timestamps and atomic units.',
@@ -20,7 +24,14 @@ export const resolveExecutionOrderTerms = (
   brokerOrderId: string,
   root: Receipt,
   children: readonly Receipt[],
-  plan: ExecutionOrderPlan,
+  plan: Pick<ExecutionOrderPlan, 'target' | 'risk' | 'intentId' | 'decisionId'> & {
+    readonly document: {
+      readonly bindings: Pick<
+        ExecutionOrderPlan['document']['bindings'],
+        'accountId' | 'authorityGenerationHash' | 'cycleId'
+      >
+    }
+  },
 ) =>
   Result.gen(function* () {
     const { target, risk, document, intentId } = plan
@@ -37,6 +48,7 @@ export const resolveExecutionOrderTerms = (
     if (
       all.some(
         (row) =>
+          (row.order.status === OrderStatus.Replaced) !== (row.be30 !== undefined) ||
           row.intentId !== intentId ||
           row.order.intentId !== intentId ||
           row.decisionId !== plan.decisionId ||
@@ -79,10 +91,36 @@ export const resolveExecutionOrderTerms = (
     const bracket = isBracketProtection(group)
     const short = isEquityShortProtection(group)
     const exitSide = short ? OrderSide.Buy : OrderSide.Sell
-    const expectedChildren = bracket ? 2 : 1
+    const amended = children.find((child) => child.order.status === OrderStatus.Replaced)
+    const command = amended?.be30
+    const replacement =
+      command === undefined
+        ? undefined
+        : recordedBe30Orders(
+            command,
+            all.map((row) => row.order),
+          )
+    if (
+      command !== undefined &&
+      (replacement === undefined ||
+        replacement.prior !== amended?.order ||
+        command.intentId !== intentId ||
+        command.cycleId !== document.bindings.cycleId ||
+        command.authorityGenerationHash !== document.bindings.authorityGenerationHash ||
+        command.entryDecisionHash !== (bracket ? plan.decisionId : group.entryDecisionHash) ||
+        command.parentBrokerOrderId !== parent.brokerOrderId ||
+        replacement.snapshot.entry.filledQuantityAtoms.toString() !== target.quantityAtoms ||
+        replacement.snapshot.side !== (short ? 'SHORT' : 'LONG') ||
+        replacement.prior.stopPriceMicros !== group.stopPriceMicros ||
+        replacement.prior.limitPriceMicros !== group.stopLimitPriceMicros)
+    )
+      return yield* Result.fail(
+        new SystemAssessmentError({ message: 'Broker stop replacement differs from its recorded BE30 plan' }),
+      )
+    const expectedChildren = (bracket ? 2 : 1) + (command === undefined ? 0 : 1)
     if (children.length < expectedChildren)
       return { _tag: 'Missing' as const, reason: 'MISSING_NATIVE_PROTECTION_LEGS' }
-    const stop = children.find((row) => row.order.orderType === OrderType.StopLimit)?.order
+    const stop = replacement?.successor ?? children.find((row) => row.order.orderType === OrderType.StopLimit)?.order
     const profit = bracket ? children.find((row) => row.order.orderType === OrderType.Limit)?.order : parent
     const maximum = BigInt(target.quantityAtoms)
     if (
@@ -106,8 +144,8 @@ export const resolveExecutionOrderTerms = (
           BigInt(leg.quantityAtoms ?? '0') <= 0n ||
           BigInt(leg.quantityAtoms ?? '0') > maximum,
       ) ||
-      stop.stopPriceMicros !== group.stopPriceMicros ||
-      stop.limitPriceMicros !== group.stopLimitPriceMicros ||
+      stop.stopPriceMicros !== (command?.stopPriceMicros ?? group.stopPriceMicros) ||
+      stop.limitPriceMicros !== (command?.stopLimitPriceMicros ?? group.stopLimitPriceMicros) ||
       profit.limitPriceMicros !== group.profitLimitPriceMicros ||
       profit.stopPriceMicros !== undefined
     )
@@ -123,7 +161,11 @@ export const resolveExecutionOrderTerms = (
         limitPriceMicros: risk.limitPriceMicros,
         protection: group._tag,
       }
-    if (order.brokerOrderId !== stop.brokerOrderId && order.brokerOrderId !== profit.brokerOrderId)
+    if (
+      order.brokerOrderId !== stop.brokerOrderId &&
+      order.brokerOrderId !== profit.brokerOrderId &&
+      order !== replacement?.prior
+    )
       return yield* Result.fail(
         new SystemAssessmentError({ message: 'Filled broker order is not a sealed protective leg' }),
       )

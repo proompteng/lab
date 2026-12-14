@@ -2,9 +2,11 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { evaluateSystemAssessment, EdgeStatus, ProfitabilityStatus, QualificationVerdict } from './assessment'
-import { JevNumericalVerdict, JevAcceptanceVersion } from '../jev/acceptance'
+import { JevNumericalVerdict, JevAcceptanceVersion, JevResearchPolicy } from '../jev/acceptance'
 import {
   assessmentFixture,
+  knownPayoffAssessmentFixture,
+  nativeRegistrationFixture,
   supportedAssessmentFixture,
   registrationFixture,
   withRegistrationCommitments,
@@ -14,8 +16,113 @@ import { assessSession, exactUsd } from './session'
 import { validateSystemRegistration, verifyStoredSystemRegistration } from './policy'
 import { OperatingCostCoverage } from '../operating-costs'
 import { ObligationClass, ReliabilityStatus } from './reliability'
+import { evaluateEconomicQualification } from './economic-qualification'
+import { preparedAlphaRegistrationFixture } from './prepared-alpha-registration.test-support'
+import { ResearchStrategyEngine } from './strategy-binding'
 
 describe('complete system qualification', () => {
+  test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
+    'native paired risk limits apply to the %s account',
+    (breachedPolicy) => {
+      const registration = preparedAlphaRegistrationFixture(
+        nativeRegistrationFixture(registrationFixture(undefined, 1)),
+        {
+          candidate: ResearchStrategyEngine.Jev,
+          incumbent: ResearchStrategyEngine.Jev,
+        },
+      )
+      const { input, verifiedSources } = supportedAssessmentFixture(1, registration)
+      const measure = (breach: boolean, incumbentExecutionBound = true) =>
+        Result.getOrThrow(
+          evaluateEconomicQualification(
+            registration,
+            input.policies.map((policy) => {
+              const definition = registration.policies.find((entry) => entry.policy === policy.policy)
+              if (definition === undefined) throw new Error('Missing registered policy')
+              const sessions = policy.sessions.map((session) => {
+                if (!breach || policy.policy !== breachedPolicy)
+                  return Result.getOrThrow(
+                    assessSession(session, registration, definition, input.asOf, verifiedSources),
+                  )
+                const opening = session.marks[0]
+                if (opening === undefined) throw new Error('Missing opening mark')
+                const sourceHash = testHash(['matched risk breach', policy.policy])
+                verifiedSources.add(sourceHash)
+                const trough = {
+                  at: new Date(Date.parse(opening.at) + 30_000).toISOString(),
+                  sourceHash,
+                  cashFlowAdjustedTradingEquityMicros: (
+                    BigInt(opening.cashFlowAdjustedTradingEquityMicros) -
+                    BigInt(definition.riskPolicy.maxDailyLossMicros) -
+                    BigInt(definition.riskPolicy.maxDrawdownMicros)
+                  ).toString(),
+                }
+                const marks = [...session.marks, trough].sort((a, b) => a.at.localeCompare(b.at))
+                return Result.getOrThrow(
+                  assessSession({ ...session, marks }, registration, definition, input.asOf, verifiedSources),
+                )
+              })
+              return { policy: policy.policy, definitionHash: testHash(definition), sessions }
+            }),
+            incumbentExecutionBound,
+          ),
+        )
+      expect(measure(false)).toMatchObject({ checks: { drawdown: true, sessionLoss: true } })
+      expect(measure(true)).toMatchObject({ checks: { drawdown: false, sessionLoss: false } })
+      if (breachedPolicy === JevResearchPolicy.Incumbent)
+        expect(measure(true, false)).toMatchObject({ checks: { drawdown: true, sessionLoss: true } })
+    },
+  )
+
+  test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
+    'native qualification rejects a rebased %s with different physical opening equity',
+    (policy) => {
+      const { input, verifiedSources } = knownPayoffAssessmentFixture('NATIVE')
+      expect(Result.getOrThrow(evaluateSystemAssessment(input, verifiedSources)).verdict).toBe(
+        QualificationVerdict.Qualified,
+      )
+      const sourceHash = testHash([policy, 'independently captured smaller opening book'])
+      const changed = {
+        ...input,
+        policies: input.policies.map((book) =>
+          book.policy !== policy
+            ? book
+            : {
+                ...book,
+                sessions: book.sessions.map((session) => {
+                  if (session.financial === null || session.operatingCosts.trading === null)
+                    throw new Error('Missing complete opening book')
+                  const bridge = session.financial.cashInventory
+                  const offset = 50_000_000_000n
+                  return {
+                    ...session,
+                    financial: {
+                      ...session.financial,
+                      sourceHash,
+                      cashInventory: {
+                        ...bridge,
+                        openingEquityMicros: (BigInt(bridge.openingEquityMicros) - offset).toString(),
+                        closingEquityMicros: (BigInt(bridge.closingEquityMicros) - offset).toString(),
+                      },
+                    },
+                    operatingCosts: {
+                      ...session.operatingCosts,
+                      trading: { ...session.operatingCosts.trading, sourceHash },
+                    },
+                  }
+                }),
+              },
+        ),
+      }
+      const result = Result.getOrThrow(evaluateSystemAssessment(changed, new Set([...verifiedSources, sourceHash])))
+      expect(result.verdict).toBe(QualificationVerdict.Rejected)
+      expect(result.violations).toContain(
+        `${policy}:${input.registration.calendar.sessions[0]?.sessionDate}:OPENING_ALLOCATION_MISMATCH`,
+      )
+      expect(result.edge.status).toBe(EdgeStatus.Undetermined)
+    },
+  )
+
   test.each(['4900', '-4900'])(
     'posted settlement rounding %s contributes once to economic profit and the cash bridge',
     (rounding) => {

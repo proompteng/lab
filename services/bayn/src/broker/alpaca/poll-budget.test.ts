@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { Clock, Effect, Fiber, Result, Schedule } from 'effect'
-import { HttpClient, HttpClientResponse } from 'effect/http'
+import { Clock, Effect, Fiber, Result, Schedule, Schema } from 'effect'
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { makeBrokerObservationBudget } from './poll-budget'
+import { UtcInstantSchema } from '../../schemas'
+import { utcInstantFromEpochMillis } from '../../time'
+import { brokerReadBackoffUntil, makeBrokerObservationBudget } from './poll-budget'
 
 const url = 'https://paper-api.alpaca.markets/v2/account'
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())))
@@ -24,6 +26,66 @@ const transport = (
 }
 
 describe('broker observation HTTP budget', () => {
+  test.each([
+    { remaining: 55, allowed: true },
+    { remaining: 54, allowed: false },
+  ])(
+    'reserves four protective reads while charging unattested responses ($remaining)',
+    async ({ remaining, allowed }) =>
+      run(
+        Effect.gen(function* () {
+          const budget = yield* makeBrokerObservationBudget
+          const source = transport((attempt) =>
+            attempt === 1
+              ? {
+                  headers: {
+                    'x-ratelimit-limit': '200',
+                    'x-ratelimit-remaining': String(remaining),
+                    'x-ratelimit-reset': '60',
+                  },
+                }
+              : {},
+          )
+          const client = budget.decorate(source.client)
+          yield* budget.beginCapture
+          expect(yield* budget.protectionReadAllowance).toBeUndefined()
+          yield* client.get(url)
+          yield* client.get(url)
+          expect(yield* budget.protectionReadAllowance).toEqual(
+            allowed ? { expiresAtMs: 60_000, requestCostMs: 600 } : undefined,
+          )
+          expect(yield* budget.nextPollNotBeforeMs).toBe(1_200)
+          yield* TestClock.adjust(60_000)
+          expect(yield* budget.protectionReadAllowance).toBeUndefined()
+        }),
+      ),
+  )
+
+  test.each(['101', '100'])(
+    'retains measured request headroom when a successful PAPER response reports reset %s',
+    async (reset) => {
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(100_754)
+          const budget = yield* makeBrokerObservationBudget
+          const source = transport(() => ({
+            headers: {
+              'x-ratelimit-limit': '200',
+              'x-ratelimit-remaining': '198',
+              'x-ratelimit-reset': reset,
+            },
+          }))
+          yield* budget.beginCapture
+          yield* budget.decorate(source.client).get(url)
+          yield* TestClock.adjust(25_000)
+          expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 160_754, requestCostMs: 600 })
+          yield* TestClock.adjust(35_000)
+          expect(yield* budget.protectionReadAllowance).toBeUndefined()
+        }),
+      )
+    },
+  )
+
   test.each([14, 33, 34, 52, 60, 62])(
     'charges every attempt in a %s-call paginated capture to its next poll',
     async (count) => {
@@ -148,6 +210,7 @@ describe('broker observation HTTP budget', () => {
       resetMs: 60_000,
     },
     { name: '429 Retry-After seconds', status: 429, headers: { 'retry-after': '75' }, resetMs: 75_000 },
+    { name: '503 Retry-After seconds', status: 503, headers: { 'retry-after': '75' }, resetMs: 75_000 },
     {
       name: '429 Retry-After HTTP date',
       status: 429,
@@ -278,5 +341,76 @@ describe('broker observation HTTP budget', () => {
         expect(replacement.starts).toEqual([60_000])
       }),
     )
+  })
+
+  test.each([
+    {
+      name: '429 Retry-After seconds shorter than the default window without x-ratelimit-reset',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '4' },
+      expected: 14_000,
+    },
+    {
+      name: '429 Retry-After HTTP date shorter than the default window without x-ratelimit-reset',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': new Date(14_000).toUTCString() },
+      expected: 14_000,
+    },
+    {
+      name: '429 future Retry-After when x-ratelimit-reset is already expired',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '4', 'x-ratelimit-reset': '10' },
+      expected: 14_000,
+    },
+    {
+      name: '429 expired x-ratelimit-reset without a future Retry-After falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '10', 'retry-after': '0' },
+      expected: 70_000,
+    },
+    {
+      name: '429 future x-ratelimit-reset when Retry-After is zero',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '15', 'retry-after': '0' },
+      expected: 15_000,
+    },
+    {
+      name: '429 millisecond epoch x-ratelimit-reset outside canonical UTC falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '1765140840000' },
+      expected: 70_000,
+    },
+    {
+      name: '429 out-of-range x-ratelimit-reset preserves a valid companion Retry-After',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '1765140840000', 'retry-after': '5' },
+      expected: 15_000,
+    },
+    {
+      name: '429 out-of-range Retry-After falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '999999999999' },
+      expected: 70_000,
+    },
+    {
+      name: '503 out-of-range Retry-After does not invent a non-canonical backoff',
+      status: 503,
+      now: 10_000,
+      headers: { 'retry-after': '999999999999' },
+      expected: 0,
+    },
+  ])('brokerReadBackoffUntil handles $name', ({ status, now, headers, expected }) => {
+    const response = HttpClientResponse.fromWeb(HttpClientRequest.get(url), new Response('{}', { status, headers }))
+    const backoffUntil = brokerReadBackoffUntil(response, now)
+    expect(backoffUntil).toBe(expected)
+    if (backoffUntil > 0) expect(Schema.is(UtcInstantSchema)(utcInstantFromEpochMillis(backoffUntil))).toBe(true)
   })
 })

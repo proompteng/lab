@@ -1,6 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "paths": { "@/*": ["./*"] },
     "noEmit": true,
     "strict": true,
     "allowUnreachableCode": false,

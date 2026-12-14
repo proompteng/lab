@@ -62,6 +62,15 @@ spec:
         - port: 22
           protocol: TCP
     - to:
+        # Keep both canonical HTTPS origins for MCP resource discovery and Better Auth.
+        - ipBlock:
+            cidr: 100.93.160.17/32 # auto-ontology-mcp.ide-newton.ts.net
+        - ipBlock:
+            cidr: 100.81.186.72/32 # auto-ontology.ide-newton.ts.net
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: relay

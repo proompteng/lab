@@ -1,16 +1,9 @@
 Jangar
 
-Production sets `JANGAR_TORGHUT_LEGACY_RETIRED=true` before removing the legacy Torghut API,
-simulation, and PostgreSQL workloads. Jangar returns HTTP 410 for their trading, decision-engine,
-simulation, and whitepaper routes, and stops quant background work and whitepaper finalization.
-The flag overrides legacy enablement flags and prevents opening the Torghut database connection.
-Market-context batches retain their open-session requirement and stop querying the retired trading
-status endpoint; an unknown session does not authorize a batch. Symbol management, TA/ClickHouse
-readers, and the other Jangar services remain available.
-
-Roll out this Jangar change through its normal Kargo stage and verify the retired routes return 410
-before pruning the Torghut workloads. Keep the flag enabled while they are absent. Recovery requires
-restoring the Torghut services and database before restoring their Jangar connection configuration.
+Jangar returns HTTP 410 for retired Torghut trading, decision-engine, simulation and whitepaper APIs.
+Trading and research handlers, database clients, session probes and background workers have been removed.
+Required open-session batches stay blocked without session evidence. Symbols, charts, market context and
+TA/ClickHouse readers remain available.
 
 OpenAI-compatible chat completions endpoint, operator UI, and control-plane surface backed by the Codex app-server.
 
@@ -22,7 +15,6 @@ Operational build/release contract: `docs/jangar/build-contract.md`.
 Runtime boot is now explicit: `src/server/app.ts` only builds the HTTP surface, while `src/server/index.ts` and
 `src/server/dev.ts` opt into startup behavior through `src/server/runtime-profile.ts`. The tech-debt program source of
 truth is the current source map in `docs/jangar/application-architecture.md`.
-The generated architecture inventory lives in `docs/jangar/architecture-inventory.md`.
 
 ```mermaid
 flowchart TD
@@ -68,45 +60,12 @@ flowchart TD
 ## Development
 
 ```bash
-bun --cwd services/jangar run dev
+bun run --cwd services/jangar dev
 ```
 
-### Local Jangar + remote cluster deps (Tilt)
-
-From the repo root, run:
-
-```bash
-tilt up
-```
-
-This runs Jangar locally (Bun) and keeps `kubectl port-forward` sessions open to the remote cluster for:
-
-- Postgres (CNPG `jangar-db`)
-- Redis (OpenWebUI thread/worktree persistence)
-- NATS (agent comms)
-- ClickHouse (Torghut visuals)
-
-Tilt uses your default kubeconfig/current context. If you need to change ports or disable optional deps:
-
-```bash
-# run Jangar on a different port
-tilt up -- --jangar_port 3001
-
-# avoid conflicts with a local Postgres
-tilt up -- --db_local_port 15433
-
-# disable optional forwards
-tilt up -- --enable_redis=false --enable_nats=false --enable_clickhouse=false
-
-# self-hosted embeddings (recommended if your DB schema uses vector(4096))
-tilt up -- --openai_api_base_url http://127.0.0.1:11434/v1 --openai_embedding_api_base_url http://127.0.0.1:11434/v1 --openai_embedding_model qwen3-embedding-saigak:8b --openai_embedding_dimension 4096
-```
-
-Troubleshooting:
-
-- If a port-forward fails with "address already in use", change the corresponding `*_local_port`.
-- If you see "lost connection to pod" on a port-forward, Tilt will automatically retry.
-- If a secret lookup fails, confirm your kube context has access to the `jangar` namespace.
+For local development against live dependencies, set the relevant [environment variables](#environment) before
+starting Jangar. For cluster-only dependencies, use `kubectl port-forward` with the verified context and an explicit
+namespace, then point Jangar at the forwarded endpoints.
 
 ### Local OpenWebUI end-to-end regression
 
@@ -164,7 +123,7 @@ Optional overrides:
 - `JANGAR_CODEX_BINARY` (defaults to `codex`)
 - `CODEX_AUTH_JSON` (defaults to `~/.codex/auth.json` when staging the isolated `CODEX_HOME`)
 - `OPENWEBUI_E2E_CODEX_HOME` (defaults to `services/jangar/output/playwright/codex-home`)
-- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6-astra`)
+- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6.3-astra`)
 
 Requirements for the default mock-Codex path:
 
@@ -212,21 +171,6 @@ Schedule/ConfigMap/CronJob resources.
 Historical stage-clearance, passport, and proof-surface design notes remain under `docs/agents/designs/` for audit
 context. Active rollout and verifier behavior must be changed in `services/agents`, `charts/agents`, or the Agents
 GitOps app, then consumed from Jangar through the typed Agents clients.
-
-## Account-scoped quant witness
-
-Jangar exposes `/api/torghut/trading/control-plane/quant/account-witness` from
-`docs/agents/designs/189-jangar-account-scoped-quant-witness-custody-and-route-reentry-2026-05-13.md`. The route
-returns `jangar.quant-account-witness.v1` for a required `account` and `window`, with optional `strategy_id` and
-account aliases. It separates aggregate latest-store health from the account/window latest store, classifies required
-pipeline stages, and emits explicit `current`, `empty`, `stale`, or `timeout` route-warrant usability.
-
-The route uses cached latest-store and pipeline-health rows only; it does not trigger on-demand materialization or start
-the quant runtime. A slow account/window read returns a timeout witness inside the service budget so repair dispatch can
-act on `quant_account_witness_timeout` without mistaking aggregate freshness for routeable account proof. The witness is
-zero-notional evidence only: `capital_safety.max_notional` remains `0`, and Torghut must still clear proof floor, TCA,
-source-serving, routeability, and live submission gates before capital can widen. Rollback is to stop consuming the
-witness route and retain existing `/quant/health` diagnostics.
 
 ## Source rollout truth exchange
 
@@ -640,9 +584,7 @@ branch and syncs the configured renderer; verify the rendered digest, rollout, `
 Do not edit image tags or digests, create a release/deployment PR, use Image Updater, or run a manual Argo sync for an
 image release. The CI/CD source of truth is [`docs/jangar/build-contract.md`](../../docs/jangar/build-contract.md).
 
-For isolated local development only, `bun run packages/scripts/src/jangar/build-image.ts` and
-`bun run packages/scripts/src/jangar/deploy-service.ts` may build/apply a local service. Never point those helpers at the
-Kargo-managed production cluster.
+For isolated image builds use `bun run packages/scripts/src/jangar/build-image.ts`.
 
 The Temporal worker starts polling, aligns its Worker Deployment to its exact configured build ID, and waits for routing
 propagation to report `COMPLETED` before readiness becomes true. The post-deploy verifier reads the worker-selected current
@@ -792,7 +734,7 @@ To use Flamingo for completions and the self-hosted embeddings model on `saigak`
 
 ```bash
 export OPENAI_API_BASE_URL='http://flamingo.flamingo.svc.cluster.local/v1'
-export JANGAR_FLAMINGO_MODEL='qwen38-flamingo'
+export JANGAR_FLAMINGO_MODEL='qwen38-flash-next-flamingo'
 export JANGAR_FLAMINGO_REASONING_EFFORT='xhigh'
 export OPENAI_EMBEDDING_API_BASE_URL='http://saigak.saigak.svc.cluster.local:11434/v1'
 export OPENAI_EMBEDDING_MODEL='qwen3-embedding-saigak:8b'
@@ -803,4 +745,4 @@ export OPENAI_EMBEDDING_DIMENSION='4096'
 Jangar selects the `flamingo` Codex provider only for `JANGAR_FLAMINGO_MODEL`, using the configured Responses
 endpoint without OpenAI authentication. Flamingo accepts `low`, `medium` or `xhigh` reasoning. Hosted web search and
 ChatGPT Apps are disabled for this provider; the configured MCP servers remain available. Other advertised models,
-including explicit Astra requests, retain the OpenAI provider.
+including GPT-6.3 Astra, retain the OpenAI provider.

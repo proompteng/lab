@@ -1,4 +1,4 @@
-import { Data, Schema } from 'effect'
+import { Data, Result, Schema } from 'effect'
 
 import {
   AccountSnapshotSchema,
@@ -12,6 +12,13 @@ import {
 import { legacyReconciliationSchemaVersion, legacyReferenceTargetPlanSchemaVersion } from '../execution/legacy-wire'
 import { IntentPlanSchema, type IntentPlan } from '../execution/intents/domain'
 import { EquityShortEligibilitySchema } from '../execution/equity-short'
+import { ProtectionCloseBasisSchema } from '../execution/protection-close-basis'
+import { ReplayEntrySizingControlSchema } from './entry-sizing-control'
+import {
+  evaluateReplayFreshAnchor,
+  ReplayFreshAnchorControlSchema,
+  ReplayFreshAnchorEvaluationSchema,
+} from './fresh-anchor-control'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -162,7 +169,7 @@ export const quoteBoundTargetPlannerInputSchemaVersion = 'bayn.target-planner-in
 
 const QuoteBoundLimitExecutionIdentityFields = {
   equityShortEntries: Schema.optionalKey(Schema.Record(SymbolSchema, EquityShortEligibilitySchema)),
-  executionPurpose: Schema.optionalKey(Schema.Literal('forced-close')),
+  executionPurpose: Schema.optionalKey(Schema.Literals(['forced-close', 'disjoint-entry'])),
   orderType: Schema.Literal(OrderType.Limit),
   timeInForce: Schema.Literals([TimeInForce.Day, TimeInForce.ImmediateOrCancel]),
   priceReference: Schema.Literals(['verified-adverse-quote-boundary', 'reconciled-broker-position-mark']),
@@ -194,6 +201,10 @@ const QuoteBoundTargetPlannerInputBase = Schema.Struct({
   ...TargetPlannerInputFields,
   allocationCapitalMicros: UnsignedMicrosSchema,
   executionTerms: QuoteBoundExecutionTermsSchema,
+  protectionClose: Schema.optionalKey(ProtectionCloseBasisSchema),
+  entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
+  freshAnchorControl: Schema.optionalKey(ReplayFreshAnchorControlSchema),
+  freshAnchorEvaluation: Schema.optionalKey(ReplayFreshAnchorEvaluationSchema),
 })
 
 const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Type): readonly Schema.FilterIssue[] => {
@@ -224,9 +235,25 @@ const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Ty
     })
   }
   const quantityIncrement = BigInt(input.precision.quantityIncrementAtoms)
-  const forcedClose = input.executionTerms.executionPurpose !== undefined
+  const forcedClose = input.executionTerms.executionPurpose === 'forced-close'
+  const disjointEntry = input.executionTerms.executionPurpose === 'disjoint-entry'
   if (input.executionTerms.priceReference === 'reconciled-broker-position-mark' && !forcedClose)
     issues.push({ path: ['executionTerms'], issue: 'a reconciled position mark can only price a forced close' })
+  if (disjointEntry) {
+    const positionQuantities = new Map(
+      input.brokerState.positions.map((position) => [position.symbol, BigInt(position.quantityAtoms)]),
+    )
+    if (
+      targetSymbols.some(
+        (symbol) => (input.targetWeights[symbol] ?? 0) !== 0 && (positionQuantities.get(symbol) ?? 0n) !== 0n,
+      )
+    ) {
+      issues.push({
+        path: ['targetWeights'],
+        issue: 'disjoint entry targets must be flat in the reconciled broker position book',
+      })
+    }
+  }
   if (forcedClose) {
     if (Object.values(input.targetWeights).some((weight) => weight !== 0)) {
       issues.push({ path: ['targetWeights'], issue: 'forced close must target a flat account' })
@@ -261,6 +288,84 @@ const quoteBoundInputIssues = (input: typeof QuoteBoundTargetPlannerInputBase.Ty
       path: ['executionTerms'],
       issue: 'buy and sell limits must use the declared quantity precision',
     })
+  }
+  if (
+    input.entrySizingControl !== undefined &&
+    (input.executionTerms.executionPurpose !== undefined ||
+      input.strategyName !== 'jev' ||
+      !input.accountId.startsWith('replay-') ||
+      input.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n))
+  ) {
+    issues.push({
+      path: ['entrySizingControl'],
+      issue: 'replay entry sizing control applies only to flat synthetic-replay Jev entries',
+    })
+  }
+  if (input.freshAnchorControl === undefined && input.freshAnchorEvaluation !== undefined) {
+    issues.push({
+      path: ['freshAnchorEvaluation'],
+      issue: 'replay fresh-anchor evaluation requires its paired freshAnchorControl',
+    })
+  }
+  if (input.freshAnchorControl !== undefined) {
+    if (
+      input.entrySizingControl !== undefined ||
+      input.executionTerms.executionPurpose !== undefined ||
+      input.strategyName !== 'jev' ||
+      !input.accountId.startsWith('replay-') ||
+      input.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    ) {
+      issues.push({
+        path: ['freshAnchorControl'],
+        issue:
+          'replay fresh-anchor control applies only to flat synthetic-replay Jev entries without entrySizingControl',
+      })
+    }
+    const nonZeroSymbols = Object.entries(input.targetWeights)
+      .filter(([, weight]) => weight !== 0)
+      .map(([symbol]) => symbol)
+    if (nonZeroSymbols.length === 0) {
+      if (input.freshAnchorEvaluation !== undefined) {
+        issues.push({
+          path: ['freshAnchorEvaluation'],
+          issue: 'fresh-anchor evaluation must be omitted when no symbol is selected',
+        })
+      }
+    } else {
+      const evaluation = input.freshAnchorEvaluation
+      if (
+        evaluation === undefined ||
+        nonZeroSymbols.length !== 1 ||
+        nonZeroSymbols[0] !== evaluation.definingBar.symbol ||
+        evaluation.sessionDate !== input.signalDate ||
+        evaluation.selectionAt > input.observedAt ||
+        (evaluation.stopWitness !== null && evaluation.stopWitness.accountId !== input.accountId)
+      ) {
+        issues.push({
+          path: ['freshAnchorEvaluation'],
+          issue: 'fresh-anchor evaluation must bind the single selected symbol, session, account and selection clock',
+        })
+      } else {
+        const reproduced = evaluateReplayFreshAnchor({
+          control: input.freshAnchorControl,
+          sessionDate: input.signalDate,
+          selectionAt: evaluation.selectionAt,
+          definingBar: evaluation.definingBar,
+          stopWitness: evaluation.stopWitness,
+        })
+        if (
+          Result.isFailure(reproduced) ||
+          reproduced.success.gateActive !== evaluation.gateActive ||
+          reproduced.success.cutoffAt !== evaluation.cutoffAt ||
+          reproduced.success.outcome !== evaluation.outcome
+        ) {
+          issues.push({
+            path: ['freshAnchorEvaluation'],
+            issue: 'fresh-anchor evaluation does not reproduce its bound control and witness',
+          })
+        }
+      }
+    }
   }
   return issues
 }

@@ -2,6 +2,15 @@
 
 ## Configuration
 
+### Pod metadata
+
+`kubernetes.podspec-fieldref` lets user containers read their own Pod metadata
+through the Downward API. Froussard uses its namespace, name, and UID to attach
+Kubernetes identity to its Tempo spans. Before promoting a revision that uses
+these fields, verify that the operator has propagated the setting to the live
+`config-features` ConfigMap and that the Knative webhook accepts the manifest
+with a server-side dry run.
+
 ### cert-manager Integration
 
 Knative Serving is configured to use cert-manager for TLS certificate provisioning through the `letsencrypt-prod` ClusterIssuer. This enables automatic HTTPS for Knative services.

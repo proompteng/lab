@@ -1,5 +1,6 @@
 import { Context, Data, Effect } from 'effect'
 
+import type { BrokerReadError } from '../../broker/alpaca/failures'
 import type { BrokerEventInput, FillEventInput, PositionSnapshotInput, ValuationInput } from '../../broker/observations'
 import type { RuntimeConfig } from '../../config/model'
 import type {
@@ -10,12 +11,8 @@ import type {
   ResearchCapitalGrantProofBinding,
   Valuation,
 } from '../../execution/contracts'
-import type {
-  BrokerSnapshot,
-  IntentBinding,
-  ReconciledBrokerSnapshot,
-  ReconciliationIngestion,
-} from '../reconciliation'
+import type { BrokerSnapshot, ReconciledBrokerSnapshot, ReconciliationIngestion } from '../reconciliation'
+import type { IntentBinding } from '../intent-bindings'
 
 export const VALUATION_SNAPSHOT_MAX_SKEW_MS = 30_000
 
@@ -23,6 +20,7 @@ export interface EventReceipt {
   readonly eventId: string
   readonly sourceSequence: string
   readonly deduplicated: boolean
+  readonly superseded?: boolean
 }
 
 export interface PositionSnapshotReceipt {
@@ -37,6 +35,7 @@ export interface EnsureAuthorityGenerationInput {
   readonly generationHash: string
   readonly maximum: Authority
   readonly preserveCyclePlanHash?: string
+  readonly feeRecoveryRequestHash?: string
 }
 
 export interface AuthorityGenerationLineage {
@@ -89,7 +88,11 @@ export interface ReconciliationStoreShape {
   readonly reconcile: <E, R>(
     accountId: string,
     ingestSnapshot: Effect.Effect<ReconciliationIngestion, E, R>,
-  ) => Effect.Effect<ReconciledBrokerSnapshot, E | ExecutionStoreError, R>
+  ) => Effect.Effect<ReconciledBrokerSnapshot, E | ExecutionStoreError | BrokerReadError, R>
+}
+
+export interface IntentBindingStoreShape {
+  readonly bindings: (accountId: string) => Effect.Effect<readonly IntentBinding[], ExecutionStoreError>
 }
 
 export interface AuthorityGenerationStoreShape {
@@ -139,6 +142,9 @@ export class ValuationStore extends Context.Service<ValuationStore, ValuationSto
 ) {}
 export class ReconciliationStore extends Context.Service<ReconciliationStore, ReconciliationStoreShape>()(
   '@proompteng/bayn/db/execution-store/contract/ReconciliationStore',
+) {}
+export class IntentBindingStore extends Context.Service<IntentBindingStore, IntentBindingStoreShape>()(
+  '@proompteng/bayn/db/execution-store/contract/IntentBindingStore',
 ) {}
 export class AuthorityGenerationStore extends Context.Service<
   AuthorityGenerationStore,

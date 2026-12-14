@@ -11,7 +11,7 @@ import {
   type CycleDraft,
 } from '../model'
 import { cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
-import { cycleDraftMatches, cycleDraftOf, isCycleStateTransitionAllowed } from '../transitions'
+import { cycleDraftMatches, cycleDraftOf, initialCycleState, nextCycleState } from '../transitions'
 import { cycleDecisionStoreEvidence } from './decision-contract'
 import { hasExpiredUnusedEntryAdmission, unusedEntryExpiresAt } from '../entry-admission'
 import type { CycleStoreDecisionFailure } from './decision-contract'
@@ -27,6 +27,7 @@ export type ActivationDecision =
   | {
       readonly _tag: 'Persist'
       readonly cycle: AutonomousCycle
+      readonly state: CycleState.Active
     }
   | {
       readonly _tag: 'Block'
@@ -89,7 +90,7 @@ const shadowDecisionEquivalent = Schema.toEquivalence(CycleDecisionDocumentSchem
 
 export const makeInitialCycle = (draft: CycleDraft, observedAt: string): AutonomousCycle => ({
   ...draft,
-  state: CycleState.Pending,
+  state: initialCycleState(),
   bindings: {},
   stateVersion: 1,
   createdAt: observedAt,
@@ -111,11 +112,9 @@ export const decideActivation = (
   cycle: AutonomousCycle,
   observedAt: string,
 ): Result.Result<ActivationDecision, CycleStoreDecisionFailure> => {
-  if (cycle.state === CycleState.Active) return Result.succeed({ _tag: 'Replay', cycle })
-  if (!isCycleStateTransitionAllowed(cycle.state, CycleState.Active)) {
-    return fail('conflict', 'only a pending cycle may become active')
-  }
-  if (observedAt >= cycle.window.submissionCutoffAt) {
+  const state = nextCycleState({ type: 'ACTIVATE', cycle, observedAt })
+  if (state === cycle.state) return Result.succeed({ _tag: 'Replay', cycle })
+  if (state === CycleState.Blocked) {
     return Result.succeed({
       _tag: 'Block',
       cycle,
@@ -124,9 +123,13 @@ export const decideActivation = (
         : CycleTerminalReason.MissedSubmission,
     })
   }
-  return observedAt < cycle.updatedAt
-    ? fail('conflict', 'cycle update time cannot move backward')
-    : Result.succeed({ _tag: 'Persist', cycle })
+  if (state === CycleState.Active) return Result.succeed({ _tag: 'Persist', cycle, state })
+  return fail(
+    'conflict',
+    cycle.state === CycleState.Pending
+      ? 'cycle update time cannot move backward'
+      : 'only a pending cycle may become active',
+  )
 }
 
 export const decideDecisionBinding = (
@@ -144,19 +147,16 @@ export const decideDecisionBinding = (
       ? Result.succeed({ _tag: 'Replay', cycle })
       : fail('conflict', 'cycle decision binding cannot be replaced')
   }
-  if (cycle.state !== CycleState.Active) {
-    return fail('conflict', 'decision may bind only while a cycle is active')
-  }
-  if (hasExpiredUnusedEntryAdmission(cycle, observedAt)) {
-    return Result.succeed({ _tag: 'Block', cycle, reason: CycleTerminalReason.UnusedEntryExpired })
-  }
-  if (observedAt >= cycle.window.submissionCutoffAt) {
+  const next = nextCycleState({ type: 'BIND_DECISION', cycle, observedAt })
+  if (next === undefined) return fail('conflict', 'decision may bind only while a cycle is active')
+  if (next === CycleState.Blocked)
     return Result.succeed({
       _tag: 'Block',
       cycle,
-      reason: CycleTerminalReason.MissedSubmission,
+      reason: hasExpiredUnusedEntryAdmission(cycle, observedAt)
+        ? CycleTerminalReason.UnusedEntryExpired
+        : CycleTerminalReason.MissedSubmission,
     })
-  }
   const executionMarketData = document.bindings.executionMarketData
   const decisionMarketData = document.bindings.decisionMarketData ?? executionMarketData
   const snapshotMatches =
@@ -192,14 +192,14 @@ export const decideCompletion = (
   observedAt: string,
 ): Result.Result<CompletionDecision, CycleStoreDecisionFailure> => {
   if (cycle.state === state) return Result.succeed({ _tag: 'Replay', cycle })
-  if (!isCycleStateTransitionAllowed(cycle.state, state)) {
+  const next = nextCycleState({ type: state === CycleState.Completed ? 'COMPLETE' : 'NO_TRADE', cycle, observedAt })
+  if (cycle.state !== CycleState.Active)
     return fail('conflict', 'only an active cycle may finish from its bound decision')
-  }
   if (observedAt < cycle.updatedAt) return fail('conflict', 'cycle update time cannot move backward')
   const decisionHash = cycle.bindings.decisionHash
-  return decisionHash === undefined
+  return decisionHash === undefined || next !== state
     ? fail('invariant', 'cycle completion requires a bound shadow decision')
-    : Result.succeed({ _tag: 'VerifyDecision', cycle, decisionHash, state })
+    : Result.succeed({ _tag: 'VerifyDecision', cycle, decisionHash, state: next })
 }
 
 export const validateCompletionDocument = (
@@ -236,7 +236,7 @@ export const decideBlock = (
   if (cycle.state === CycleState.Blocked && cycle.terminalReason === reason) {
     return Result.succeed({ _tag: 'Replay', cycle })
   }
-  if (!isCycleStateTransitionAllowed(cycle.state, CycleState.Blocked)) {
+  if (nextCycleState({ type: 'BLOCK', cycle, observedAt }) !== CycleState.Blocked) {
     return fail('conflict', `terminal cycle ${cycle.identity.cycleId} cannot be blocked again`)
   }
   if (reason === CycleTerminalReason.MissedPublication)

@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
-import { AssetClass, AssetResponseSchema } from '../broker/alpaca/model'
-import { normalizeAssetResult, normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { AssetClass, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { EmbeddedBuildMetadataSchema } from '../build'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -89,7 +89,7 @@ export const FrozenControlBacktestSchema = Schema.Struct({
   fractionalTrading: Schema.Boolean,
   calendar: Schema.Array(Schema.Struct({ date: IsoDateSchema, open: OriginalMarketTime, close: OriginalMarketTime })),
   assets: Schema.Array(
-    Schema.Struct({ ...AssetResponseSchema.fields, class: Schema.Literal(AssetClass.UsEquity) }),
+    Schema.Struct({ ...RetainedAssetResponseSchema.fields, class: Schema.Literal(AssetClass.UsEquity) }),
   ).check(Schema.isMinLength(1)),
   assetObservationAt: UtcInstantSchema,
   assetObservationPolicy: Schema.Literal('retained-as-of-session'),
@@ -228,7 +228,7 @@ export const prepareFrozenControlReplay = (raw: unknown, captureText: string, ca
       return yield* fail('Frozen replay calendar differs from the registered sessions')
     const assets = []
     for (const raw of input.backtest.assets) {
-      const normalized = yield* normalizeAssetResult(raw, raw.symbol, input.backtest.assetObservationAt)
+      const normalized = yield* normalizeRetainedAssetResult(raw, input.backtest.assetObservationAt)
       // The original asset wire predates the three instrument precision fields. Original whole-share rules stay in the pinned engine.
       const {
         minimumQuantityAtoms: _minimum,

@@ -97,12 +97,12 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(agents_agent_queue_depth_bucket[5m])) by (le))",
-          "legendFormat": "p95 queue depth",
+          "expr": "max by (namespace) (agents_agent_queue_depth{scope=\"namespace\",source=\"snapshot\"})",
+          "legendFormat": "{{namespace}}",
           "refId": "A"
         }
       ],
-      "title": "Agent Queue Depth (p95)",
+      "title": "Agent Queue Depth",
       "type": "timeseries"
     },
     {
@@ -131,6 +131,25 @@
         }
       ],
       "title": "SSE Connections",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "prom",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "sum by (reason) (increase(agents_swarm_monitor_diagnostics_total[5m]))",
+          "legendFormat": "{{reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Swarm monitor diagnostics (5m)",
       "type": "timeseries"
     }
   ],

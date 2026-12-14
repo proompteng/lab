@@ -62,8 +62,14 @@ spec:
             - name: proxy
               containerPort: 3128
               protocol: TCP
+            - name: marketdata
+              containerPort: 3130
+              protocol: TCP
             - name: opencode
               containerPort: 3129
+              protocol: TCP
+            - name: jev-replay
+              containerPort: 3131
               protocol: TCP
           resources:
             requests:
@@ -149,9 +155,17 @@ spec:
       port: 3128
       targetPort: proxy
       protocol: TCP
+    - name: marketdata
+      port: 3130
+      targetPort: marketdata
+      protocol: TCP
     - name: opencode
       port: 3129
       targetPort: opencode
+      protocol: TCP
+    - name: jev-replay
+      port: 3131
+      targetPort: jev-replay
       protocol: TCP
 ---
 apiVersion: policy/v1

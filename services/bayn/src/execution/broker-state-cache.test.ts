@@ -64,6 +64,15 @@ const fixture = (): ReconciliationPassResult => {
 const failure = (exit: Exit.Exit<unknown, unknown>) =>
   Exit.isFailure(exit) ? exit.cause.reasons.find(Cause.isFailReason)?.error : undefined
 
+const withCut = (base: ReconciliationPassResult, id: string, reconciledAt: string): ReconciliationPassResult => {
+  const reconciliation = { ...base.report.reconciliation, reconciliationId: id.repeat(64), reconciledAt }
+  return {
+    ...base,
+    report: { ...base.report, reconciliation },
+    brokerState: { ...base.brokerState, reconciliation },
+  }
+}
+
 describe('native broker state cache', () => {
   test('reserves one reconciled version before transmission and refuses replay of that version', async () => {
     const cache = makeBrokerStateCache(accountId, generation)
@@ -88,6 +97,23 @@ describe('native broker state cache', () => {
     )
     expect(results.filter(Exit.isSuccess)).toHaveLength(1)
     expect(results.filter(Exit.isFailure)).toHaveLength(1)
+  })
+  test('consuming a newer cut never makes an older cut reusable, including an equal-timestamp tie', async () => {
+    const cache = makeBrokerStateCache(accountId, generation)
+    const older = fixture()
+    const at = '2026-09-29T14:00:00.001Z'
+    const newer = withCut(older, '9', at)
+    await Effect.runPromise(cache.record(older).pipe(Effect.andThen(cache.take(now, 1000))))
+    const newest = await Effect.runPromise(
+      cache
+        .record(newer)
+        .pipe(Effect.andThen(cache.record(withCut(older, '8', at))), Effect.andThen(cache.take(at, 1000))),
+    )
+    expect(newest.version.reconciliationId).toBe(newer.report.reconciliation.reconciliationId)
+    for (const stale of [older, withCut(older, '8', at), newer]) {
+      await Effect.runPromise(cache.record(stale))
+      expect(failure(await Effect.runPromiseExit(cache.take(at, 1000)))).toMatchObject({ reason: 'consumed' })
+    }
   })
   test('invalidation requires a newly reconciled version, including after an unknown mutation or cancellation', async () => {
     const cache = makeBrokerStateCache(accountId, generation)
@@ -141,10 +167,13 @@ describe('native broker state cache', () => {
         reason: 'pending-orders',
       })
       await Effect.runPromise(
-        cache.record({
-          ...result,
-          brokerState: { ...result.brokerState, orders: [{ ...order, status: OrderStatus.Canceled }] },
-        }),
+        cache.record(
+          withCut(
+            { ...result, brokerState: { ...result.brokerState, orders: [{ ...order, status: OrderStatus.Canceled }] } },
+            '9',
+            now,
+          ),
+        ),
       )
       expect(Exit.isSuccess(await Effect.runPromiseExit(cache.take(now, 1000)))).toBe(true)
     },

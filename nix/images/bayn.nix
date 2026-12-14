@@ -12,45 +12,75 @@ let
   frozenControl = import ./bayn-frozen-control.nix { inherit pkgs lib bun nodejs; };
   imageName = if research then "bayn-research" else "bayn";
   imageRepository = "registry.ide-newton.ts.net/lab/${imageName}";
-  runtimeCommands = if research then [
-    "restate-research-server"
-    "inference-cost-command"
-    "forward-performance-command"
-    "system-assessment-command"
-    "research-command"
-    "jev-evaluation-command"
+  runtimeEntrypoints = if research then [
+    "src/restate/restate-research-server.ts"
+    "src/inference-cost-command.ts"
+    "src/forward-performance-command.ts"
+    "src/forward-performance-verification-worker.ts"
+    "src/system-assessment-command.ts"
+    "src/research-command.ts"
+    "src/jev-evaluation-command.ts"
+    "src/native-arrival-export-command.ts"
+    "src/jev-study-export-command.ts"
+    "src/webull-research-command.ts"
+    "tools/research/equities/equity-edge-screen.ts"
+    "tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts"
+    "tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts"
+    "tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts"
+    "tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts"
+    "tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts"
+    "tools/reports/scorecard/bayn-daily-scorecard.ts"
+  ] else [
+    "src/decision-construction-worker.ts"
+    "src/index.ts"
+    "src/forward-performance-command.ts"
+    "src/forward-performance-verification-worker.ts"
+    "src/control-opening-command.ts"
+    "src/restate/restate-execution-server.ts"
+    "src/restate/restate-execution-activate.ts"
+    "src/market-data/streaming/market-projection-worker.ts"
+    "src/inference-cost-command.ts"
+    "src/streaming-diagnostics-command.ts"
+    "src/glitchtip-smoke-command.ts"
+    "src/valkey-command.ts"
+  ];
+  runtimeCommands = map (entrypoint: lib.removeSuffix ".ts" (builtins.baseNameOf entrypoint)) runtimeEntrypoints ++ [
+    # Qualification verifies the replay executable against the actual trading image digest.
     "backtest-command"
+  ] ++ lib.optionals research [
+    "control-study-command"
+    "frozen-control-command"
+  ];
+  bundledEntrypoints = runtimeEntrypoints ++ [ "src/verify-build-contract.ts" ];
+  helpCommands = builtins.filter (command: builtins.elem command runtimeCommands) [
+    "backtest-command"
+    "research-command"
+    "system-assessment-command"
+    "jev-evaluation-command"
     "frozen-control-command"
     "control-study-command"
     "native-arrival-export-command"
     "jev-study-export-command"
-    "webull-research-command"
     "equity-edge-screen"
-  ] else [
-    "decision-construction-worker"
-    "index"
-    "forward-performance-command"
+    "run-macro-etf-core-rebalance"
+    "run-macro-canary-etf-rebalance"
+    "run-macro-v3-rebalance"
+    "run-equity-ktranche-shadow"
+    "bayn-daily-scorecard"
+    "webull-research-command"
     "control-opening-command"
-    "restate-execution-server"
-    "restate-execution-activate"
-    "market-projection-worker"
-    "inference-cost-command"
-    "streaming-diagnostics-command"
-    "glitchtip-smoke-command"
     "valkey-command"
-    # Qualification verifies the replay executable against the actual trading image digest.
-    "backtest-command"
   ];
   # SHA-256 identity for bayn.candidate-chart-entry.behavior.v1, verified by the production executable.
   strategyBehaviorHash = "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67";
-  # Canonical hash of the compiled bayn.jev.protocol.v41 document.
-  strategyParameterHash = "004604dcc48754ff553976d366a4d7643a6a3a1157acac4b89acc879b56c4696";
+  # Canonical hash of the compiled bayn.jev.protocol.v47 document.
+  strategyParameterHash = "d5b2f4be0b8fe985395b3921412d8550fc0ded9f799dae58a58e03909a69ce3c";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "b97dc08473946b82b89f9e4bfae09d18c4bae4ebd8b854f5a6b2b805e35a19c9";
-  # Canonical uncapped sandbox policy for the build-contract sentinel, without embedding a broker account identity.
+  strategyProtocolHash = "97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6";
+  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v6) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
-  executionRiskPolicyHash = "817efba3d61cf0c3845999988cf4507e015a60ccf3d13c7f840dac366173007e";
+  executionRiskPolicyHash = "177da276d053f1c772977ba2e7dedf583a7f64ec3c28c5b8d4b51cfb1a973bcb";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
@@ -157,40 +187,141 @@ let
   dependencySource = import ./bun-workspace-deps-source.nix { inherit lib repoRoot; };
   depsHash = import ./bayn-deps-hash.nix;
   buildCommands = [
-    "bun --cwd=services/bayn run tsc"
-    # Retained request hashes include PNG deflate bytes. Verify them with the exact production Node/zlib build.
-    "PATH=${nodejs}/bin:$PATH bun --cwd=services/bayn run test:production-runtime"
-    "bun --cwd=services/bayn run build ${buildDefines}"
-    "bun build services/bayn/src/jev-study-export-command.ts --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=services/bayn/dist ${buildDefines}"
-    "bun build services/bayn/tools/equity-edge-screen.ts --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=services/bayn/dist ${buildDefines}"
-    "bun services/bayn/tools/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}"
-    "bun services/bayn/tools/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies ${frozenControl.dependencies}/services/bayn --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js"
-    "node services/bayn/dist/verify-build-contract.js"
-    "node --check services/bayn/dist/market-projection-worker.js"
-    "node --check services/bayn/dist/decision-construction-worker.js"
-    "node services/bayn/dist/research-command.js --help"
-    "node services/bayn/dist/system-assessment-command.js --help"
-    "node services/bayn/dist/jev-evaluation-command.js --help"
-    "node services/bayn/dist/backtest-command.js --help"
-    "node services/bayn/dist/frozen-control-command.js --help"
-    "node services/bayn/dist/control-study-command.js --help"
-    "node services/bayn/dist/native-arrival-export-command.js --help"
-    "node services/bayn/dist/jev-study-export-command.js --help"
-    "node services/bayn/dist/equity-edge-screen.js --help"
-    "node services/bayn/dist/control-opening-command.js --help"
-    "node services/bayn/dist/webull-research-command.js --help"
-    "node services/bayn/dist/valkey-command.js --help"
-    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/index.js"
-    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/forward-performance-command.js"
-    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-server.js"
-    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-activate.js"
-    "grep -F -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js"
-    "grep -F -- ${lib.escapeShellArg strategyBehaviorHash} services/bayn/dist/index.js"
-    "grep -F -- ${lib.escapeShellArg strategyParameterHash} services/bayn/dist/index.js"
-    "grep -F -- ${lib.escapeShellArg strategyName} services/bayn/dist/verify-build-contract.js"
-    "grep -F -- ${lib.escapeShellArg strategyProtocolHash} services/bayn/dist/verify-build-contract.js"
-    "grep -F -- ${lib.escapeShellArg executionRiskPolicyHash} services/bayn/dist/verify-build-contract.js"
-    "rm services/bayn/dist/verify-build-contract.js"
+    ''
+      bayn_build_logs="$TMPDIR/bayn-build-logs"
+      mkdir -p "$bayn_build_logs" services/bayn/dist
+
+      # Ensure the Effect tsgo binary is executable once before concurrent typechecks.
+      find node_modules/.bun -path '*/@effect/tsgo-*/lib/tsc*' -type f ! -name '*.json' -exec chmod +x {} + 2>/dev/null || true
+
+      bayn_build_and_verify_bundles() {
+        set -eo pipefail
+
+        (
+          bun --cwd=services/bayn build ${lib.concatStringsSep " " bundledEntrypoints} --target=node --external tigerbeetle-node --external @platformatic/kafka --entry-naming '[name].js' --outdir=dist ${buildDefines}
+        ) >"$bayn_build_logs/bun-build.log" 2>&1 &
+        pid_main=$!
+
+        (
+          bun services/bayn/tools/jev/record-jev-compiler-dependencies.ts --output services/bayn/dist/backtest-command.js --source ${lib.escapeShellArg repoRevision} ${buildDefines}
+        ) >"$bayn_build_logs/jev-compiler-deps.log" 2>&1 &
+        pid_jev=$!
+
+        ${lib.optionalString research ''
+        # Stage historical dependencies outside /nix/store so Bun __filename metadata cannot retain them in the image closure.
+        (
+          set -eo pipefail
+          mkdir -p "$TMPDIR/frozen-control-deps"
+          cp -R ${frozenControl.dependencies}/. "$TMPDIR/frozen-control-deps/"
+          bun services/bayn/tools/control/compile-frozen-control.ts --frozen-source ${frozenControl.source}/services/bayn --dependencies "$TMPDIR/frozen-control-deps/services/bayn" --revision ${lib.escapeShellArg repoRevision} --output services/bayn/dist/frozen-control-command.js
+        ) >"$bayn_build_logs/frozen-control.log" 2>&1 &
+        pid_frozen=$!
+        ''}
+
+        bundle_status=0
+        if ! wait "$pid_main"; then
+          echo "Bayn bundle build failed: main entrypoints" >&2
+          bundle_status=1
+        fi
+        if ! wait "$pid_jev"; then
+          echo "Bayn bundle build failed: record-jev-compiler-dependencies" >&2
+          bundle_status=1
+        fi
+        ${lib.optionalString research ''
+        if ! wait "$pid_frozen"; then
+          echo "Bayn bundle build failed: compile-frozen-control" >&2
+          bundle_status=1
+        fi
+        ''}
+        cat "$bayn_build_logs/bun-build.log" "$bayn_build_logs/jev-compiler-deps.log" ${lib.optionalString research "\"$bayn_build_logs/frozen-control.log\""}
+        if [ "$bundle_status" -ne 0 ]; then
+          return "$bundle_status"
+        fi
+
+        node services/bayn/dist/verify-build-contract.js
+        node --check services/bayn/dist/forward-performance-verification-worker.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/forward-performance-command.js
+        grep -Fq -- ${lib.escapeShellArg strategyName} services/bayn/dist/verify-build-contract.js
+        grep -Fq -- ${lib.escapeShellArg strategyProtocolHash} services/bayn/dist/verify-build-contract.js
+        grep -Fq -- ${lib.escapeShellArg executionRiskPolicyHash} services/bayn/dist/verify-build-contract.js
+        rm services/bayn/dist/verify-build-contract.js
+
+        help_status=0
+        help_pids=()
+        help_names=()
+        for help_cmd in ${lib.concatStringsSep " " helpCommands}; do
+          node "services/bayn/dist/$help_cmd.js" --help >"$bayn_build_logs/help-$help_cmd.log" 2>&1 &
+          help_pids+=("$!")
+          help_names+=("$help_cmd")
+          if [ "''${#help_pids[@]}" -ge 4 ]; then
+            if ! wait "''${help_pids[0]}"; then
+              echo "Bayn help check failed: ''${help_names[0]}" >&2
+              cat "$bayn_build_logs/help-''${help_names[0]}.log" >&2
+              help_status=1
+            fi
+            help_pids=("''${help_pids[@]:1}")
+            help_names=("''${help_names[@]:1}")
+          fi
+        done
+        for idx in "''${!help_pids[@]}"; do
+          if ! wait "''${help_pids[$idx]}"; then
+            echo "Bayn help check failed: ''${help_names[$idx]}" >&2
+            cat "$bayn_build_logs/help-''${help_names[$idx]}.log" >&2
+            help_status=1
+          fi
+        done
+        if [ "$help_status" -ne 0 ]; then
+          return "$help_status"
+        fi
+
+        ${if research then ''
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-research-server.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-daily-sleeves-server.js
+        '' else ''
+        node --check services/bayn/dist/market-projection-worker.js
+        node --check services/bayn/dist/decision-construction-worker.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/index.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-server.js
+        grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-activate.js
+        grep -Fq -- ${lib.escapeShellArg strategyBehaviorHash} services/bayn/dist/index.js
+        grep -Fq -- ${lib.escapeShellArg strategyParameterHash} services/bayn/dist/index.js
+        ''}
+      }
+
+      (bun --cwd=services/bayn run tsc:all) >"$bayn_build_logs/tsc-all.log" 2>&1 &
+      pid_tsc_all=$!
+      (bun --cwd=services/bayn run tsc:production) >"$bayn_build_logs/tsc-production.log" 2>&1 &
+      pid_tsc_prod=$!
+      # Retained request hashes include PNG deflate bytes. Verify them with the exact production Node/zlib build.
+      (PATH=${nodejs}/bin:$PATH bun --cwd=services/bayn run test:production-runtime) >"$bayn_build_logs/production-runtime.log" 2>&1 &
+      pid_prod_rt=$!
+      (bayn_build_and_verify_bundles) >"$bayn_build_logs/bundles.log" 2>&1 &
+      pid_bundles=$!
+
+      bayn_build_status=0
+      if ! wait "$pid_tsc_all"; then
+        echo "Bayn build step failed: tsc:all" >&2
+        bayn_build_status=1
+      fi
+      if ! wait "$pid_tsc_prod"; then
+        echo "Bayn build step failed: tsc:production" >&2
+        bayn_build_status=1
+      fi
+      if ! wait "$pid_prod_rt"; then
+        echo "Bayn build step failed: test:production-runtime" >&2
+        bayn_build_status=1
+      fi
+      if ! wait "$pid_bundles"; then
+        echo "Bayn build step failed: bundles-and-checks" >&2
+        bayn_build_status=1
+      fi
+      for step_log in tsc-all tsc-production production-runtime bundles; do
+        cat "$bayn_build_logs/$step_log.log"
+      done
+      if [ "$bayn_build_status" -ne 0 ]; then
+        exit "$bayn_build_status"
+      fi
+    ''
   ];
   runtimeInstallPhase = ''
     mkdir -p "$out/app/services/bayn/dist"
@@ -219,6 +350,9 @@ let
       buildCommands
       runtimeInstallPhase
       ;
+    disallowedReferences = lib.optionals research [
+      frozenControl.dependencies
+    ];
   };
 in
 import ./bun-workspace-service.nix {

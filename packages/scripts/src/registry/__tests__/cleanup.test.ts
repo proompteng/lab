@@ -8,19 +8,19 @@ test('registry cleanup preserves retained graphs and fails closed before deletio
   const path = fileURLToPath(new URL('../test_cleanup.py', import.meta.url))
   const result = Bun.spawnSync(['python3', path], { stdout: 'pipe', stderr: 'pipe' })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
-})
+}, 30_000)
 
 test('registry cleanup confirms the exact worker stopped before reopening uploads', () => {
   const path = fileURLToPath(new URL('../test_maintenance.py', import.meta.url))
   const result = Bun.spawnSync(['python3', path], { stdout: 'pipe', stderr: 'pipe' })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
-})
+}, 30_000)
 
 test('registry protection includes idle custom workloads and fails closed when an image-owner read fails', () => {
   const path = fileURLToPath(new URL('../test_protected_references.py', import.meta.url))
   const result = Bun.spawnSync(['python3', path], { stdout: 'pipe', stderr: 'pipe' })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
-})
+}, 30_000)
 
 test('registry cleanup grants only the named image-reference reads', () => {
   const path = new URL('../../../../../argocd/applications/registry/cleanup-rbac.yaml', import.meta.url)

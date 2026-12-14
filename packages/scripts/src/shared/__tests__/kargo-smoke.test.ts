@@ -13,7 +13,9 @@ const access = read('argocd/applications/kargo/smoke-access.yaml')
 describe('Kargo release smoke verification', () => {
   it('resolves every Stage verification and isolates credentials by Project', () => {
     const projectNames = new Set(read('argocd/applications/kargo/project.yaml').map((p) => p.metadata.name))
-    expect(projectNames.size).toBe(25)
+    expect(projectNames.size).toBe(24)
+    expect(projectNames.has('symphony-release')).toBe(false)
+    expect(templates.some((t) => t.metadata.name === 'kargo-http-inactive-smoke')).toBe(false)
     expect(credentials).toHaveLength(projectNames.size)
     for (const credential of credentials) {
       expect(projectNames.has(credential.metadata.namespace)).toBe(true)
@@ -58,6 +60,7 @@ describe('Kargo release smoke verification', () => {
   it('waits for connectivity, rejects bad HTTP responses, and accepts a valid empty 204', async () => {
     const container = templates.find((t) => t.metadata.name === 'kargo-http-smoke')!.spec.metrics[0].provider.job.spec
       .template.spec.containers[0]
+    let failedRequests = 0
     const server = Bun.serve({
       port: 0,
       fetch(request) {
@@ -68,8 +71,11 @@ describe('Kargo release smoke verification', () => {
             return new Response('not initialized')
           case '/empty':
             return new Response(null, { status: 204 })
+          case '/failed':
+            // Prove curl retries a transient error, then end the retry window with a terminal error.
+            return new Response('ready', { status: ++failedRequests === 1 ? 503 : 404 })
           default:
-            return new Response('ready', { status: 503 })
+            return new Response('not found', { status: 404 })
         }
       },
     })
@@ -85,6 +91,7 @@ describe('Kargo release smoke verification', () => {
       expect(await run('/ready', '^ready$')).toBe(0)
       expect(await run('/wrong', '^ready$')).not.toBe(0)
       expect(await run('/failed', '^ready$')).not.toBe(0)
+      expect(failedRequests).toBe(2)
       expect(await run('/empty', 'HTTP_STATUS_ONLY')).toBe(0)
       expect(await run('/empty', '^ready$')).not.toBe(0)
       const reservation = Bun.serve({ port: 0, fetch: () => new Response('ready') })

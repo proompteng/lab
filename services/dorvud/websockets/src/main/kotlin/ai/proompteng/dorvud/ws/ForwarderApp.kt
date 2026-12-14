@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.POJONode
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -18,6 +19,7 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.url
+import io.ktor.http.Url
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readBytes
@@ -42,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -87,6 +90,12 @@ private const val WEBSOCKET_PING_INTERVAL_MS = 20_000L
 private const val MESSAGE_PACK_TIMESTAMP_32_UNSIGNED_MASK = 0xffffffffL
 private const val MESSAGE_PACK_TIMESTAMP_64_NANO_SHIFT = 34
 private const val MESSAGE_PACK_TIMESTAMP_64_SECONDS_MASK = 0x00000003ffffffffL
+
+private class SipAdmissionRejected(
+  val code: Int,
+  val phase: String,
+  val errorClass: ReadinessErrorClass,
+) : RuntimeException()
 
 internal data class KafkaDeliveryObservation(
   val channel: String?,
@@ -353,6 +362,7 @@ class ForwarderApp(
     config.enableTradeUpdates && !config.alpacaTradeStreamUrl.isNullOrBlank() && config.topics.tradeUpdates != null
   private val httpClient =
     httpClient ?: HttpClient(CIO) {
+      config.marketDataProxyUrl?.let { url -> engine { proxy = ProxyBuilder.http(Url(url)) } }
       install(WebSockets) { pingInterval = WEBSOCKET_PING_INTERVAL_MS }
       install(ContentNegotiation) { json(this@ForwarderApp.json) }
     }
@@ -362,17 +372,6 @@ class ForwarderApp(
   private val barRecovery = BarRecovery(Duration.ofHours(config.barsBackfillLookbackHours))
   private val rest = AlpacaRestClient(config, this.httpClient)
   private val latestMarketData = config.latestMarketData?.let { LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) }
-  private val subscriptionQualification =
-    if (config.qualifyIexSubscriptions) {
-      val latest = requireNotNull(config.latestMarketData)
-      SubscriptionQualification(
-        coreMarketDataFeed.config.desiredSymbolsByChannel(config.staticSymbols),
-        latest.symbols,
-        maximumProviderAgeMs = latest.maximumAgeMs,
-      )
-    } else {
-      null
-    }
   private val tradeUpdatesReconnectBackoff = ReconnectBackoff(config.reconnectBaseMs, config.reconnectMaxMs)
 
   fun start(): Job {
@@ -409,31 +408,38 @@ class ForwarderApp(
                       }
                     },
                   )
-                if (feed.config.core && config.enableBarsBackfill) {
-                  launch {
-                    while (isActive) {
-                      try {
-                        val completed =
-                          withTimeoutOrNull(60_000) {
-                            val symbols =
-                              normalizeSymbols(
-                                feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
-                                feed.config.symbolAllowlist,
-                              )
-                            reconcileBars(producer, feed.sequence, symbols)
-                            true
-                          }
-                        if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
-                      } catch (error: CancellationException) {
-                        throw error
-                      } catch (error: Exception) {
-                        logger.warn(error) { "bar recovery failed; unacknowledged bars remain pending" }
+                val barBackfill =
+                  if (feed.config.core && config.enableBarsBackfill) {
+                    launch {
+                      while (isActive) {
+                        try {
+                          val completed =
+                            withTimeoutOrNull(60_000) {
+                              val symbols =
+                                normalizeSymbols(
+                                  feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
+                                  feed.config.symbolAllowlist,
+                                )
+                              reconcileBars(producer, feed.sequence, symbols)
+                              true
+                            }
+                          if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
+                        } catch (error: CancellationException) {
+                          throw error
+                        } catch (error: Exception) {
+                          logger.warn(error) { "bar recovery failed; unacknowledged bars remain pending" }
+                        }
+                        delay(60_000)
                       }
-                      delay(60_000)
                     }
+                  } else {
+                    null
                   }
+                try {
+                  streamMarketDataLoop(producer, feed, symbolsTracker)
+                } finally {
+                  barBackfill?.cancel()
                 }
-                streamMarketDataLoop(producer, feed, symbolsTracker)
               }
             }.toMutableList()
 
@@ -441,8 +447,10 @@ class ForwarderApp(
           jobs +=
             launch {
               while (isActive) {
+                val startedAtMs = nowMs()
                 pollLatestMarketData(producer)
-                delay(latest.pollIntervalMs)
+                val remainingMs = latestPollDelayMs(latest.pollIntervalMs, startedAtMs, nowMs())
+                if (remainingMs > 0) delay(remainingMs) else yield()
               }
             }
         }
@@ -521,7 +529,6 @@ class ForwarderApp(
       marketDataChannels = channelSnapshot,
       marketDataFeeds = feedSnapshot,
       latestRestObservations = latestMarketData?.coverage(),
-      subscriptionQualification = subscriptionQualification?.snapshot(),
       marketDataUniverse =
         config.universeContract?.let { contract ->
           MarketDataUniverseInfo(
@@ -555,29 +562,44 @@ class ForwarderApp(
   ) {
     var attempt = 0
     while (scope.isActive) {
+      var proxyTunnelRetry = false
       try {
         ensureKafkaReady(producer, feed)
         streamMarketDataSession(producer, feed, symbolsTracker) {
           attempt = 0
         }
+      } catch (e: SipAdmissionRejected) {
+        recordMarketDataWsDisconnected(feed, e.errorClass)
+        metrics.recordWsConnectError(e.errorClass)
+        metrics.recordMarketDataWsConnectError(feed.config.feed, e.errorClass)
+        recordFeedError(feed, e.errorClass)
+        val requested =
+          feed.config
+            .desiredSymbolsByChannel(symbolsTracker.current())
+            .values
+            .sumOf { it.size }
+        logger.error {
+          "alpaca ws admission rejected feed=${feed.config.feed} code=${e.code} phase=${e.phase} " +
+            "error_class=${e.errorClass.id} requested_symbol_channels=$requested reconnect=false"
+        }
+        return
       } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
         ReadinessClassifier.classifyAlpacaHandshakeFailure(e)?.let { errorClass ->
           metrics.recordWsConnectError(errorClass)
           metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
           recordFeedError(feed, errorClass)
+          proxyTunnelRetry = errorClass == ReadinessErrorClass.AlpacaProxyTunnel
         }
         logger.warn(e) { "alpaca ws session ended feed=${feed.config.feed}" }
       } finally {
         setFeedWsReady(feed, false)
-        if (feed.config.core) {
-          subscriptionQualification?.let { qualification ->
-            qualification.sessionClosed(qualification.snapshot().generation, nowMs())
-          }
-        }
       }
 
       if (!scope.isActive) break
+      if (proxyTunnelRetry && feed.config.core) {
+        notReadyLivenessGate.recordMarketDataTunnelRetry(currentReadinessGates())
+      }
       attempt += 1
       metrics.reconnects.increment()
       metrics.recordMarketDataReconnect(feed.config.feed)
@@ -669,17 +691,10 @@ class ForwarderApp(
         header("Content-Type", "application/msgpack")
       }
     }) {
-      val qualification = subscriptionQualification?.takeIf { feed.config.core }
-      val qualificationGeneration = qualification?.sessionOpened(nowMs())
-      if (qualification != null) maxFrameSize = 1_048_576
-      var decodedFrameReceivedAtMs = nowMs()
-
-      fun regularSession(): Boolean =
-        marketSessionState(Instant.ofEpochMilli(nowMs()), AlpacaMarketType.EQUITY, config.optionsMarketHolidays) == "regular"
-
+      val consolidatedSip = feed.config.sipUniverse != null
       var authOk = false
       var subscribedOk = false
-      var admittedCryptoSymbolsByChannel = emptyMap<String, Set<String>>()
+      var admittedSymbolsByChannel = emptyMap<String, Set<String>>()
       val subscribedSince = AtomicReference<Instant?>(null)
       var lastProviderMarketDataAt: Instant? = null
       val lastOptionsMarketDataEventAt = AtomicReference<Instant?>(null)
@@ -714,14 +729,11 @@ class ForwarderApp(
 
       suspend fun decodeNextMessages(): List<AlpacaMessage> {
         while (true) {
-          val qualificationWake = qualification?.nextWakeDelayMs(requireNotNull(qualificationGeneration), nowMs())
-          val receiveDeadlineMs = minOf(config.marketDataReadIdleTimeoutMs, qualificationWake ?: Long.MAX_VALUE).coerceAtLeast(1)
           val frame =
-            withTimeoutOrNull(receiveDeadlineMs) {
+            withTimeoutOrNull(config.marketDataReadIdleTimeoutMs.coerceAtLeast(1)) {
               incoming.receive()
             }
           if (frame == null) {
-            if (qualificationWake != null && qualificationWake <= config.marketDataReadIdleTimeoutMs) return emptyList()
             updateWsReady()
             val reconnect =
               marketDataIdleRequiresReconnect(
@@ -737,24 +749,47 @@ class ForwarderApp(
             continue
           }
 
-          decodedFrameReceivedAtMs = nowMs()
           val elements = decodeMarketDataFrame(frame) ?: return emptyList()
           val messages: List<JsonElement> =
             if (elements is JsonArray) elements.toList() else listOf(elements)
-          return messages.mapNotNull { el ->
-            try {
-              if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
-                (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
-              ) {
-                decodeAlpacaCryptoMessage(el)
-              } else {
-                json.decodeFromJsonElement(AlpacaMessageSerializer, el)
+          val decoded =
+            messages.mapNotNull { el ->
+              try {
+                if (feed.config.marketType == AlpacaMarketType.CRYPTO && el is JsonObject &&
+                  (el["T"] as? JsonPrimitive)?.content in setOf("t", "q", "b", "u", "o")
+                ) {
+                  decodeAlpacaCryptoMessage(el)
+                } else {
+                  json.decodeFromJsonElement(AlpacaMessageSerializer, el)
+                }
+              } catch (e: SerializationException) {
+                logger.warn(e) { "failed to decode alpaca message; dropping" }
+                null
               }
-            } catch (e: SerializationException) {
-              logger.warn(e) { "failed to decode alpaca message; dropping" }
-              null
+            }
+          if (consolidatedSip) {
+            // Check admission errors before processing any market events in the same frame.
+            for (message in decoded) {
+              val code = (message as? AlpacaError)?.code ?: continue
+              val rejection =
+                when (code) {
+                  405 -> ReadinessErrorClass.Alpaca405SymbolLimit
+                  406 -> ReadinessErrorClass.Alpaca406SecondConnection
+                  409 -> ReadinessErrorClass.Alpaca409InsufficientSubscription
+                  else -> continue
+                }
+              val phase =
+                if (!authOk) {
+                  "auth"
+                } else if (!subscribedOk) {
+                  "subscribe"
+                } else {
+                  "stream"
+                }
+              throw SipAdmissionRejected(code, phase, rejection)
             }
           }
+          return decoded
         }
       }
 
@@ -840,15 +875,6 @@ class ForwarderApp(
               }
             }
           sendSerialized(request)
-        }
-      }
-
-      suspend fun applyQualificationCommand(command: SubscriptionQualificationCommand?) {
-        when (command) {
-          is SubscriptionQualificationCommand.Add -> applySubscription("subscribe", command.symbolsByChannel)
-          is SubscriptionQualificationCommand.Remove -> applySubscription("unsubscribe", command.symbolsByChannel)
-          is SubscriptionQualificationCommand.Close -> error("IEX qualification requires baseline reconnect: ${command.reason}")
-          null -> Unit
         }
       }
 
@@ -982,9 +1008,7 @@ class ForwarderApp(
 
       try {
         while (isActive) {
-          applyQualificationCommand(qualification?.tick(requireNotNull(qualificationGeneration), nowMs(), regularSession()))
           decodeNextMessages().forEach { msg ->
-            applyQualificationCommand(qualification?.tick(requireNotNull(qualificationGeneration), nowMs(), regularSession()))
             when (msg) {
               is AlpacaSuccess -> {
                 if (msg.msg.contains("auth", ignoreCase = true)) {
@@ -995,61 +1019,37 @@ class ForwarderApp(
                 return@forEach
               }
               is AlpacaSubscription -> {
-                val channels = feed.config.channels
-                val providerSubscribedByChannel = msg.subscribedSymbolsByChannel(channels)
-                val qualificationCommand =
-                  qualification?.onAcknowledgement(
-                    requireNotNull(qualificationGeneration),
-                    providerSubscribedByChannel.mapValues { it.value.sorted() },
-                    nowMs(),
-                    regularSession(),
-                  )
+                val actualSubscribedByChannel = msg.subscribedSymbolsByChannel(feed.config.channels)
                 val desiredSymbolsByChannel = feed.config.desiredSymbolsByChannel(symbolsTracker.current())
-                val actualSubscribedByChannel =
-                  if (qualification == null) {
-                    providerSubscribedByChannel
-                  } else {
-                    providerSubscribedByChannel.mapValues { (channel, symbols) ->
-                      symbols.filter { it in desiredSymbolsByChannel[channel].orEmpty() }.toSet()
-                    }
-                  }
+                if (consolidatedSip) {
+                  check(
+                    actualSubscribedByChannel.all { (channel, symbols) ->
+                      desiredSymbolsByChannel.getValue(channel).containsAll(symbols)
+                    },
+                  ) { "consolidated SIP acknowledgement contains unrequested symbols" }
+                }
                 val actualSubscribed = actualSubscribedByChannel.values.flatten().toSet()
-                val admittedSubscription =
-                  if (qualification == null) {
-                    msg
-                  } else {
-                    msg.copy(
-                      trades = actualSubscribedByChannel["trades"].orEmpty().toList(),
-                      quotes = actualSubscribedByChannel["quotes"].orEmpty().toList(),
-                      bars1m = actualSubscribedByChannel["bars"].orEmpty().toList(),
-                    )
-                  }
-                val admittedSubscriptionChanged =
-                  feed.websocketStatus
-                    .get()
-                    .subscribedSymbolsByChannel
-                    .mapValues { it.value.toSet() } != actualSubscribedByChannel
                 val missingByChannel =
                   missingDesiredSymbolsByChannel(desiredSymbolsByChannel, actualSubscribedByChannel)
                 val missing = missingByChannel.values.flatten().distinct()
                 val wsStatus =
-                  admittedSubscription.toMarketDataWebsocketStatus(
+                  msg.toMarketDataWebsocketStatus(
                     previous = feed.websocketStatus.get(),
                     desiredSymbolsByChannel = desiredSymbolsByChannel,
                     authOk = authOk,
                     nowMs = nowMs(),
                   )
                 feed.websocketStatus.set(wsStatus)
-                if (feed.config.marketType == AlpacaMarketType.CRYPTO) admittedCryptoSymbolsByChannel = actualSubscribedByChannel
+                if (consolidatedSip || feed.config.marketType == AlpacaMarketType.CRYPTO) {
+                  admittedSymbolsByChannel = actualSubscribedByChannel
+                }
                 subscribedLock.withLock {
                   subscribedSymbols.clear()
                   subscribedSymbols.addAll(actualSubscribed)
                 }
                 if (actualSubscribed.isNotEmpty()) {
                   subscribedSince.compareAndSet(null, Instant.ofEpochMilli(nowMs()))
-                  if (qualification == null || admittedSubscriptionChanged) {
-                    feed.channelFreshness.recordSubscriptionByChannel(actualSubscribedByChannel)
-                  }
+                  feed.channelFreshness.recordSubscriptionByChannel(actualSubscribedByChannel)
                 } else {
                   subscribedSince.set(null)
                   lastOptionsMarketDataEventAt.set(null)
@@ -1064,9 +1064,7 @@ class ForwarderApp(
                   if (subscribedOk) null else ReadinessErrorClass.Unknown,
                   if (subscribedOk) null else "subscription acknowledgement is incomplete",
                 )
-                applyQualificationCommand(qualificationCommand)
                 if (missingByChannel.isNotEmpty()) {
-                  check(qualification == null) { "IEX qualification baseline acknowledgement is incomplete; reconnecting" }
                   logger.warn {
                     val missingSummary = missingByChannel.mapValues { (_, symbols) -> symbols.size }
                     val subscribedSummary = actualSubscribedByChannel.mapValues { (_, symbols) -> symbols.size }
@@ -1091,9 +1089,6 @@ class ForwarderApp(
                 return@forEach
               }
               is AlpacaError -> {
-                if (qualification?.onProviderError(requireNotNull(qualificationGeneration), msg.code, nowMs()) == true) {
-                  return@forEach
-                }
                 authOk = false
                 subscribedOk = false
                 val errorClass = ReadinessClassifier.classifyAlpacaError(msg.code, msg.msg)
@@ -1123,46 +1118,14 @@ class ForwarderApp(
               }
               else -> {
                 val observed = observedMarketDataMessage(msg)
-                if (observed != null && feed.config.marketType == AlpacaMarketType.CRYPTO &&
+                if (consolidatedSip && observed == null) return@forEach
+                if (observed != null && (consolidatedSip || feed.config.marketType == AlpacaMarketType.CRYPTO) &&
                   (
                     !authOk || !subscribedOk ||
-                      observed.symbol !in admittedCryptoSymbolsByChannel[canonicalMarketDataChannel(observed.channel)].orEmpty()
+                      observed.symbol !in admittedSymbolsByChannel[canonicalMarketDataChannel(observed.channel)].orEmpty()
                   )
                 ) {
                   return@forEach
-                }
-                if (observed != null && qualification != null) {
-                  val qualificationChannel = canonicalMarketDataChannel(observed.channel) ?: observed.channel
-                  val providerAt =
-                    when (msg) {
-                      is AlpacaTrade -> msg.timestamp
-                      is AlpacaQuote -> msg.timestamp
-                      is AlpacaBar -> msg.timestamp
-                      else -> null
-                    }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
-                  val usable =
-                    when (msg) {
-                      is AlpacaTrade -> msg.price.isFinite() && msg.price > 0 && msg.size.isFinite() && msg.size > 0
-                      is AlpacaQuote ->
-                        listOf(msg.bidPrice, msg.askPrice, msg.bidSize, msg.askSize).all { it.isFinite() && it >= 0 } &&
-                          msg.bidPrice > 0 && msg.askPrice > 0 && msg.bidPrice <= msg.askPrice
-                      is AlpacaBar ->
-                        listOf(msg.open, msg.high, msg.low, msg.close, msg.volume).all { it.isFinite() && it >= 0 } &&
-                          msg.open > 0 && msg.close > 0 && msg.low > 0 && msg.low <= minOf(msg.open, msg.close) &&
-                          msg.high >= maxOf(msg.open, msg.close) && msg.volume >= 0
-                      else -> false
-                    }
-                  qualification.observe(
-                    requireNotNull(qualificationGeneration),
-                    qualificationChannel,
-                    observed.symbol,
-                    providerAt,
-                    decodedFrameReceivedAtMs,
-                    nowMs(),
-                    usable,
-                    regularSession(),
-                  )
-                  if (!qualification.isAdmitted(qualificationChannel, observed.symbol)) return@forEach
                 }
                 if (observed != null) {
                   lastProviderMarketDataAt = Instant.ofEpochMilli(nowMs())
@@ -1338,16 +1301,35 @@ class ForwarderApp(
   }
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
-    latestMarketData?.poll(coreMarketDataFeed.sequence::next) { envelope ->
-      val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
-      recordLag(envelope, coreMarketDataFeed)
-      val delivered = CompletableDeferred<Unit>()
-      runInterruptible(Dispatchers.IO) {
-        sendKafka(producer, topic, envelope, onCompletion = { error ->
-          if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-        })
+    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next) { envelopes, onAcknowledged ->
+      // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
+      // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
+      val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
+      for (envelope in envelopes) {
+        currentCoroutineContext().ensureActive()
+        val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
+        recordLag(envelope, coreMarketDataFeed)
+        val delivered = CompletableDeferred<Unit>()
+        runInterruptible(Dispatchers.IO) {
+          sendKafka(producer, topic, envelope, onCompletion = { error ->
+            if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+          })
+        }
+        currentCoroutineContext().ensureActive()
+        deliveries += envelope to delivered
       }
-      delivered.await()
+      var firstFailure: Throwable? = null
+      for ((envelope, delivered) in deliveries) {
+        try {
+          delivered.await()
+          onAcknowledged(envelope)
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Throwable) {
+          if (firstFailure == null) firstFailure = error
+        }
+      }
+      if (firstFailure != null) throw firstFailure
     }
   }
 
@@ -1505,6 +1487,9 @@ class ForwarderApp(
           else -> emptyList()
         }
       val remaining = maxRecords - trades.size
+      if (coreMarketDataFeed.config.sipUniverse != null) {
+        require(pageTrades.all { it.symbol in symbols }) { "consolidated SIP trade recovery returned an unrequested symbol" }
+      }
       trades += pageTrades.take(remaining)
       pageToken = response.nextPageToken
     } while (pageToken != null && trades.size < maxRecords)
@@ -1646,14 +1631,6 @@ class ForwarderApp(
     producer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
   ): String? {
-    if (feed.config.core && subscriptionQualification != null) {
-      val observed = observedMarketDataMessage(msg)
-      if (observed != null &&
-        !subscriptionQualification.isAdmitted(canonicalMarketDataChannel(observed.channel) ?: observed.channel, observed.symbol)
-      ) {
-        return null
-      }
-    }
     if (msg is AlpacaCryptoMessage) {
       val event = msg.event
       require(event.symbol in feed.config.symbols) { "unsubscribed crypto pair" }
@@ -1749,7 +1726,8 @@ class ForwarderApp(
       } else {
         null
       }
-    val payload = json.encodeToString(env)
+    val sipUniverse = feed?.config?.sipUniverse
+    val payload = sipUniverse?.encodeSipKafkaEnvelope(json, env) ?: json.encodeToString(env)
     val record = ProducerRecord(topic, env.symbol, payload)
     val start = System.nanoTime()
     try {
@@ -1846,7 +1824,11 @@ class ForwarderApp(
     value: Boolean,
   ) {
     feed.kafkaReady.set(value)
-    if (feed.config.core) setKafkaReady(value)
+    if (feed.config.core) {
+      setKafkaReady(value)
+    } else if (feed.config.marketType == AlpacaMarketType.CRYPTO) {
+      refreshReadinessFromMarketDataChannels()
+    }
   }
 
   private fun setKafkaReady(value: Boolean) {
@@ -1866,6 +1848,9 @@ class ForwarderApp(
     if (value) feed.errorClass.set(null)
     if (value && !previous) metrics.recordMarketDataWsConnectSuccess(feed.config.feed)
     if (!feed.config.core) {
+      if (feed.config.marketType == AlpacaMarketType.CRYPTO) {
+        refreshReadinessFromMarketDataChannels()
+      }
       return
     }
     setWsReady(value)
@@ -1953,6 +1938,9 @@ class ForwarderApp(
     }
 
     val errorClass = currentReadinessErrorClass(value, gates) ?: ReadinessErrorClass.Unknown
+    if (gates.alpacaWs && gates.kafka && gates.tradeUpdates && !gates.marketDataChannels) {
+      readinessErrorClass.set(errorClass)
+    }
     notReadyLivenessGate.recordReadiness(
       ready = false,
       livenessFailureEligible = errorClass.shouldEscalateToLivenessFailure(),
@@ -2026,7 +2014,7 @@ class ForwarderApp(
       kafkaErrorClass = kafkaErrorClass.get(),
       tradeUpdatesErrorClass = tradeUpdatesErrorClass.get(),
       fallbackErrorClass = readinessErrorClass.get(),
-      marketDataChannelErrorClass = readinessErrorClass.get(),
+      marketDataChannelErrorClass = ReadinessErrorClass.MarketDataChannelStarvation,
     )
 
   private suspend fun DefaultClientWebSocketSession.sendSerialized(payload: JsonObject) {

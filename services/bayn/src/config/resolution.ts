@@ -4,7 +4,8 @@ import { decodeBrokerConnection, type BrokerConnection } from '../broker/connect
 import { EmbeddedBuildMetadataSchema, type EmbeddedBuildMetadata } from '../build'
 import { BrokerAccess } from '../execution/authority'
 import { CapitalAuthoritySelection, resolveExecutionPolicy, type ExecutionPolicy } from '../execution/configuration'
-import { strictParseOptions as StrictParseOptions } from '../schemas'
+import { strictParseOptions as StrictParseOptions, UtcInstantSchema } from '../schemas'
+import { validateNativeArrivalCaptureWindows } from '../market-data/streaming/native-arrival-schedule'
 import {
   type AlpacaCredentialPresence,
   type AlpacaRuntimeConfig,
@@ -61,7 +62,6 @@ const decodeAlpaca = (
   const count = configuredCredentialCount(configured)
   if (count === 0) return fail({ _tag: 'MissingAlpacaCredentials' })
   if (count !== 3) return fail({ _tag: 'IncompleteAlpacaCredentials', configured })
-  if (parsed.authorityGenerationHash === undefined) return fail({ _tag: 'MissingAlpacaAuthorityGeneration' })
 
   const accountId = parsed.configuredAlpaca.accountId
   const key = parsed.configuredAlpaca.key
@@ -84,7 +84,7 @@ const decodeAlpaca = (
     ? fail({ _tag: 'InvalidBrokerConnection', cause: decoded.failure })
     : Result.succeed({
         ...decoded.success,
-        authorityGenerationHash: parsed.authorityGenerationHash,
+        authorityGenerationHash: parsed.authorityGenerationHash ?? decoded.success.identity.identityHash,
         reconciliationIntervalMs: parsed.configuredAlpaca.reconciliationIntervalMs,
       })
 }
@@ -123,6 +123,36 @@ const validatePostgresTls = (parsed: ParsedRuntimeConfig): Result.Result<void, R
   parsed.provenanceMode === 'production' && !parsed.postgres.tls
     ? fail({ _tag: 'ProductionPostgresRequiresTls', postgresTls: false })
     : Result.succeed(undefined)
+
+const validateNativeArrivalCapture = (
+  parsed: ParsedRuntimeConfig,
+): Result.Result<void, RuntimeConfigResolutionFailure> => {
+  if (parsed.nativeArrivalCapture === true && parsed.kafka === undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
+  }
+  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCapture !== true) {
+    return fail({ _tag: 'NativeArrivalCaptureUntilRequiresCapture' })
+  }
+  if (parsed.nativeArrivalCaptureWindows !== undefined && parsed.nativeArrivalCapture !== true) {
+    return fail({ _tag: 'NativeArrivalCaptureWindowsRequiresCapture' })
+  }
+  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCaptureWindows !== undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureBoundaryConflict' })
+  }
+  if (
+    parsed.nativeArrivalCaptureUntil !== undefined &&
+    !Schema.is(UtcInstantSchema)(parsed.nativeArrivalCaptureUntil)
+  ) {
+    return fail({ _tag: 'InvalidNativeArrivalCaptureUntil', value: parsed.nativeArrivalCaptureUntil })
+  }
+  if (parsed.nativeArrivalCaptureWindows !== undefined) {
+    const validated = validateNativeArrivalCaptureWindows(parsed.nativeArrivalCaptureWindows)
+    if (Result.isFailure(validated)) {
+      return fail({ _tag: 'InvalidNativeArrivalCaptureWindows', message: validated.failure })
+    }
+  }
+  return Result.succeed(undefined)
+}
 
 const runtimeBuildMetadata = (
   parsed: ParsedRuntimeConfig,
@@ -192,6 +222,9 @@ const baseConfig = (
   unknownMutationThresholdMs: parsed.unknownMutationThresholdMs,
   alpaca,
   kafka: parsed.kafka,
+  nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
+  nativeArrivalCaptureUntil: parsed.nativeArrivalCaptureUntil,
+  nativeArrivalCaptureWindows: parsed.nativeArrivalCaptureWindows,
   jevKey: parsed.jevKey,
   clickhouse: parsed.clickhouse,
   postgres: parsed.postgres,
@@ -228,6 +261,8 @@ export const resolveRuntimeConfig = (
   if (Result.isFailure(provenance)) return Result.fail(provenance.failure)
   const postgresTls = validatePostgresTls(parsed)
   if (Result.isFailure(postgresTls)) return Result.fail(postgresTls.failure)
+  const nativeArrivalCapture = validateNativeArrivalCapture(parsed)
+  if (Result.isFailure(nativeArrivalCapture)) return Result.fail(nativeArrivalCapture.failure)
   const build = runtimeBuildMetadata(parsed, input.embeddedBuildMetadata)
   if (Result.isFailure(build)) return Result.fail(build.failure)
   return loadedConfig(parsed, execution.success, build.success, alpaca.success)

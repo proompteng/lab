@@ -71,7 +71,9 @@ export const upsertCondition = (
 
 export const deriveStandardConditionUpdates = (conditions: Condition[], phase: string | null) => {
   const normalizedPhase = phaseCategory(phase)
-  const failureCondition = findCondition(conditions, ['Failed', 'InvalidSpec', 'Unreachable', 'Cancelled'])
+  const failureCondition = conditions.find(
+    ({ type, status }) => status === 'True' && ['Failed', 'InvalidSpec', 'Unreachable', 'Cancelled'].includes(type),
+  )
   const runningCondition = findCondition(conditions, ['Running', 'InProgress', 'Progressing'])
   const successCondition = findCondition(conditions, ['Succeeded', 'Completed'])
   const readyCondition = findCondition(conditions, ['Ready'])
@@ -106,7 +108,7 @@ export const deriveStandardConditionUpdates = (conditions: Condition[], phase: s
     degradedStatus = 'False'
     readyStatus = 'False'
     progressingReason = progressingReason ?? 'Progressing'
-  } else if (failureCondition?.status === 'True') {
+  } else if (failureCondition) {
     degradedStatus = 'True'
     progressingStatus = 'False'
     readyStatus = 'False'

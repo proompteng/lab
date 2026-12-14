@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { hasBoxChartProtocol } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { JevContractError, JevFailure } from './contract'
 import { decodeStagedEntryHandoff, verifyEntryCompletion } from './entry-inference-evidence'
@@ -31,23 +32,25 @@ import {
   RetainedJevProtocolV38Schema,
   RetainedJevProtocolV39Schema,
 } from './protocol'
-import * as retainedChartStages from './retained-filtered-staged-chart-questions'
 import * as currentChartStages from './staged-chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
-import * as observedChartStages from './retained-observed-staged-chart-questions'
-import * as retainedCandidateChartStages from './retained-candidate-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages as retainedChartStages,
+  retainedObservedChartStages as observedChartStages,
+} from './retained-chart-questions'
 import { makeEntryJudgmentRequest } from './entry-questions'
 import {
-  retainedFundedEntryJudgmentPolicy,
-  makeRetainedFundedEntryJudgmentRequest,
-} from './retained-funded-entry-questions'
+  makeRetainedEntryJudgmentRequest,
+  makeRetainedMarketEntryJudgmentRequest,
+  retainedEntryJudgmentPolicy,
+} from './retained-entry-questions'
 import { strictParseOptions } from '../schemas'
-import { makeRetainedMarketEntryJudgmentRequest } from './retained-market-entry-questions'
 
 export const retainedStagedQuestionPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
     chart: retainedChartStages.stagedChartQuestionPolicy,
-    jev: retainedFundedEntryJudgmentPolicy,
+    jev: retainedEntryJudgmentPolicy,
   }),
 )
 export const retainedMarketQuestionPolicyHash = 'abf1e97da2d6a9bdef380aa224cde4245aa332c2686976bb9d755ad9a1a60910'
@@ -187,6 +190,7 @@ export interface VisualCostStage {
   readonly handoffHash: string | null
   readonly receiptHash: string | null
   readonly resolutionHash: string | null
+  readonly notDispatchedByTerminalHash?: string
 }
 
 // This is the new-version evidence boundary, not a second financial report reader.
@@ -232,7 +236,7 @@ export const readStagedInferenceCostEvidence = (row: {
       identity.request.protocol.schemaVersion === 'bayn.jev.protocol.v39'
         ? makeEntryJudgmentRequest
         : identity.request.protocol.entryQuestionPolicyHash === retainedStagedQuestionPolicyHash
-          ? makeRetainedFundedEntryJudgmentRequest
+          ? makeRetainedEntryJudgmentRequest
           : makeRetainedMarketEntryJudgmentRequest
     const decoded = retained
       ? { _tag: 'Retained' as const, request: yield* decodeRetainedStagedEvaluationRequest(row.request) }
@@ -319,18 +323,30 @@ export const readStagedInferenceCostEvidence = (row: {
       receipt?.outcome.status === JevOutcome.Failed && receipt.outcome.failure === JevFailure.NotDispatched
     if (expiredUndispatched && checkpoint.claims.length !== 0)
       return yield* invalid('Undispatched receipt omits a committed staged provider claim')
-    const stageNames: readonly ('CHART' | 'BASE_START')[] =
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-        ? ['CHART']
-        : ['CHART', 'BASE_START']
+    const undispatchedChart = checkpoint.terminals.find(
+      (terminal) => terminal.stage === 'CHART' && terminal.outcome.status === 'NOT_DISPATCHED',
+    )
+    if (undispatchedChart !== undefined && (handoff !== null || receipt !== null))
+      return yield* invalid('Undispatched visual evidence conflicts with a provider handoff or evaluation receipt')
+    const stageNames: readonly ('CHART' | 'BASE_START')[] = hasBoxChartProtocol(request.request.protocol)
+      ? ['CHART']
+      : ['CHART', 'BASE_START']
     const visualStages = stageNames.map((stage): VisualCostStage => {
       const claim = checkpoint.claims.find((value) => value.stage === stage)
       const terminal = checkpoint.terminals.find((value) => value.stage === stage)
       const skip = stage === 'BASE_START' ? checkpoint.skips[0] : undefined
       const outcome = terminal?.outcome
-      const usage = outcome?.status === 'RECEIVED' ? outcome.inference.response.usage : (outcome?.failure.usage ?? null)
-      const zero = skip !== undefined || expiredUndispatched || handoff?.disposition.status === 'SOURCE_INFEASIBLE'
+      const usage =
+        outcome?.status === 'RECEIVED'
+          ? outcome.inference.response.usage
+          : outcome?.status === 'FAILED'
+            ? outcome.failure.usage
+            : null
+      const zero =
+        outcome?.status === 'NOT_DISPATCHED' ||
+        skip !== undefined ||
+        expiredUndispatched ||
+        handoff?.disposition.status === 'SOURCE_INFEASIBLE'
       return {
         stage,
         claimHash: claim?.claimHash ?? null,
@@ -349,7 +365,20 @@ export const readStagedInferenceCostEvidence = (row: {
         handoffHash: claim !== undefined || skip !== undefined ? null : (handoff?.handoffHash ?? null),
         receiptHash: expiredUndispatched ? receipt.receiptHash : null,
         resolutionHash: expiredUndispatched ? (resolution?.resolutionHash ?? null) : null,
+        ...(outcome?.status === 'NOT_DISPATCHED' && terminal !== undefined
+          ? { notDispatchedByTerminalHash: terminal.terminalHash }
+          : {}),
       }
     })
-    return { request, receipt, resolution, handoff, checkpoint, visualStages }
+    return {
+      request,
+      receipt,
+      resolution,
+      handoff,
+      checkpoint,
+      visualStages,
+      // Dependent Jev dispatch requires a committed READY handoff whose chart
+      // outcome is RECEIVED. This immutable terminal makes that transition impossible.
+      jevNotDispatchedByTerminalHash: undispatchedChart?.terminalHash,
+    }
   })

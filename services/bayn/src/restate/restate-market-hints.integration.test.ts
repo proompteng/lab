@@ -148,7 +148,7 @@ describeRestate('Real always-replay public market-hint admission', () => {
           expect(yield* json(`${f.targets.admin}/services/BaynExecutionController`)).toMatchObject({
             handlers: expect.arrayContaining([
               expect.objectContaining({ name: 'marketChanged', idempotency_retention: '0s', journal_retention: '0s' }),
-              expect.objectContaining({ name: 'wake', idempotency_retention: '7d' }),
+              expect.objectContaining({ name: 'wake', idempotency_retention: '7d', journal_retention: '0s' }),
             ]),
           })
           yield* json(`${f.targets.ingress}/PublicHintRetryTestBridge/start`, {})

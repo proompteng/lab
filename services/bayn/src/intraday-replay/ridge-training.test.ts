@@ -12,8 +12,9 @@ import { failureDetails } from './control-study'
 import { prepareRidgeTraining, runRidgeTraining } from './ridge-training'
 import { ridgeTrainingFixture } from './ridge-training.test-support'
 import { RidgeTrainingOutcome } from './ridge-training-selection'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 
-test('original receipts generate causal labels from partial fills with serial cash and turnover, then fit a callable command', async () => {
+test('the CLI fits causal labels from partial fills with serial cash and turnover', async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       const fixture = ridgeTrainingFixture()
@@ -21,7 +22,29 @@ test('original receipts generate causal labels from partial fills with serial ca
       const directory = yield* fs.makeTempDirectoryScoped()
       const arrivals = `${directory}/arrivals.ndjson.gz`
       yield* fs.writeFile(arrivals, fixture.body)
-      const report = yield* runRidgeTraining(fixture.input, arrivals, fixture.receipt)
+      const inputText = JSON.stringify(fixture.input)
+      yield* fs.writeFileString(`${directory}/input.json`, inputText)
+      yield* fs.writeFileString(`${directory}/receipt.json`, fixture.receiptText)
+      const output = `${directory}/report.json`
+      const args = [
+        '--input',
+        `${directory}/input.json`,
+        '--input-sha256',
+        sha256(inputText),
+        '--arrivals',
+        arrivals,
+        '--source-receipt',
+        `${directory}/receipt.json`,
+        '--source-receipt-sha256',
+        sha256(fixture.receiptText),
+        '--output',
+        output,
+      ]
+      yield* runRidgeTrainingCommand(args)
+      const reportText = yield* fs.readFileString(output)
+      const { reportHash, ...report } = JSON.parse(reportText) as Effect.Success<ReturnType<typeof runRidgeTraining>>
+      expect(reportHash).toBe(Result.getOrThrow(canonicalHashV1Result(report)))
+      expect(report.sourceReceiptHash).toBe(fixture.receipt.contentHash)
       expect(report.status).toBe('FITTED')
       expect(report.artifact).not.toBeNull()
       expect(report.chains).toHaveLength(equityMarketProfile.candidateSymbols.length)
@@ -63,27 +86,12 @@ test('original receipts generate causal labels from partial fills with serial ca
           expect(attempt.orders).toHaveLength(4)
         }
       }
-      const inputText = JSON.stringify(fixture.input)
-      yield* fs.writeFileString(`${directory}/input.json`, inputText)
-      yield* fs.writeFileString(`${directory}/receipt.json`, fixture.receiptText)
-      const args = [
-        '--input',
-        `${directory}/input.json`,
-        '--input-sha256',
-        sha256(inputText),
-        '--arrivals',
-        arrivals,
-        '--source-receipt',
-        `${directory}/receipt.json`,
-        '--source-receipt-sha256',
-        sha256(fixture.receiptText),
-        '--output',
-        `${directory}/report.json`,
-      ]
-      yield* runRidgeTrainingCommand(args)
-      const fromCommand = JSON.parse(yield* fs.readFileString(`${directory}/report.json`)) as { reportHash: string }
-      expect(fromCommand.reportHash).toBe(report.reportHash)
-      expect(Result.isFailure(yield* Effect.result(runRidgeTrainingCommand(args)))).toBeTrue()
+      const refused = yield* Effect.flip(runRidgeTrainingCommand(args))
+      expect(refused).toMatchObject({
+        _tag: 'ControlStudyFailure',
+        message: 'Training report already exists; refusing to overwrite it',
+      })
+      expect(yield* fs.readFileString(output)).toBe(reportText)
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))),
   )
 }, 150_000)
@@ -139,6 +147,19 @@ test.each(['unresolved', 'excluded'] as const)(
   60_000,
 )
 
+test('ridge training rejects an execution tape absent from its labeler', () => {
+  const { input, receipt } = ridgeTrainingFixture()
+  const withTape = {
+    ...input,
+    backtest: {
+      ...input.backtest,
+      equityExecutionTape: { sha256: 'a'.repeat(64), ...input.backtest.interval },
+    },
+  }
+
+  expect(Result.isFailure(prepareRidgeTraining(withTape, receipt))).toBe(true)
+})
+
 test('pinned calendar rejects an omitted middle training day and source reaching beyond the fit boundary', () => {
   const fixture = ridgeTrainingFixture()
   expect(Result.isSuccess(prepareRidgeTraining(fixture.input, fixture.receipt))).toBeTrue()
@@ -175,6 +196,24 @@ test('pinned calendar rejects an omitted middle training day and source reaching
   expect(
     Result.isFailure(
       prepareRidgeTraining({ ...fixture.input, fitCutoffAt: '2026-09-02T13:45:00.000Z' }, fixture.receipt),
+    ),
+  ).toBeTrue()
+  expect(
+    Result.isFailure(
+      prepareRidgeTraining(
+        {
+          ...fixture.input,
+          backtest: {
+            ...fixture.input.backtest,
+            entrySizingControl: {
+              schemaVersion: replayEntrySizingControlSchemaVersion,
+              timeZone: 'America/New_York',
+              sessions: [{ sessionDate: '2026-09-01', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+            },
+          },
+        },
+        fixture.receipt,
+      ),
     ),
   ).toBeTrue()
 })

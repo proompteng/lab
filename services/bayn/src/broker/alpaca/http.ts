@@ -1,10 +1,26 @@
+import { promisify } from 'node:util'
+import { gunzip } from 'node:zlib'
 import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
-import { Cause, Context, Effect, Layer, Redacted, Result, Scope } from 'effect'
-import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
+import {
+  Cause,
+  Clock,
+  Context,
+  Effect,
+  Layer,
+  Option,
+  Redacted,
+  Ref,
+  Result,
+  Schedule,
+  Schema,
+  Scope,
+  Stream,
+} from 'effect'
+import { Headers, HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { type BrokerConnection } from '../connection'
 import { BrokerEnvironment } from '../identity'
@@ -21,7 +37,9 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
+import { brokerReadBackoffUntil } from './poll-budget'
 import {
+  AssetReadPurpose,
   ResponseHeadersSchema,
   decodeAccount,
   decodeAccountConfiguration,
@@ -32,6 +50,8 @@ import {
   decodeFillActivities,
   decodeFeeActivities,
   decodeFeeActivitiesQuery,
+  decodeNonTradeActivityPage,
+  decodeNonTradeActivityWindow,
   decodeFillActivitiesQuery,
   decodeMarketCalendar,
   decodeMarketCalendarQuery,
@@ -41,7 +61,11 @@ import {
   decodeOrdersQuery,
   decodePositions,
   redactedHeaders,
+  NonTradeActivityStatementSchema,
+  nonTradeActivityInScope,
+  verifyNonTradeActivityStatement,
   responseParseOptions,
+  SortDirection,
   type BrokerReadShape,
   type Decoder,
   type FillActivitiesQuery,
@@ -80,15 +104,127 @@ import {
 import { makeReadDiagnostics, projectReadDiagnostic, type ReadDiagnostic } from './read-diagnostics'
 import { positionDecodeDiagnostic } from './response-decode-diagnostics'
 import {
-  readTransportInterceptor,
-  withReadTransportCoverage,
-  withReadTransportDiagnostics,
+  brokerTransportInterceptor,
+  withBrokerTransportCoverage,
+  withBrokerTransportDiagnostics,
 } from './transport-diagnostics'
+
+const decompress = promisify(gunzip)
+const maximumOrderPageBytes = 4 * 1024 * 1024
+
+// The Node dispatcher returns the compressed bytes. Hash and validate only the decoded broker document.
+const gzipOrderPage = (response: HttpClientResponse.HttpClientResponse) =>
+  response.arrayBuffer.pipe(
+    Effect.flatMap((body) =>
+      Effect.tryPromise({
+        try: async () => {
+          const bytes = await decompress(new Uint8Array(body), { maxOutputLength: maximumOrderPageBytes })
+          return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown
+        },
+        catch: () => ({ _tag: 'InvalidCompressedOrderHistory' as const }),
+      }),
+    ),
+  )
 
 const decodeResponseHeaders = HttpClientResponse.schemaHeaders(ResponseHeadersSchema, responseParseOptions)
 // Calendar discovery must leave time for the rest of the bounded recovery pass.
 const marketCalendarTimeoutMs = 5_000
+// Allow one stalled calendar header attempt to cancel and retry inside the 5s budget with time left for headers + body.
+const marketCalendarHeaderAttemptTimeoutMs = 2_500
+const marketCalendarRetryReserveMs = 2_000
+// Retry a stuck read before it consumes the observation's whole freshness lead.
+// The read below still bounds headers, retries, body decoding and validation together.
+const readAttemptTimeoutMs = 5_000
+const assetReadRetrySchedule = Schedule.forever.pipe(
+  Schedule.while(
+    ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
+  ),
+)
 
+const parseNonNegativeInteger = (value: string | undefined): number | undefined => {
+  const trimmed = value?.trim()
+  if (trimmed === undefined || !/^\d+$/.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
+const isQuotaOrBackoffResponse = (response: HttpClientResponse.HttpClientResponse, nowMs: number): boolean => {
+  if (response.status === 429 || brokerReadBackoffUntil(response, nowMs) > nowMs) return true
+  const remaining = parseNonNegativeInteger(response.headers['x-ratelimit-remaining'])
+  if (remaining === undefined) return false
+  if (remaining === 0) return true
+  const limit = parseNonNegativeInteger(response.headers['x-ratelimit-limit'])
+  return limit !== undefined && limit > 0 && remaining <= Math.max(1, Math.floor(limit / 4))
+}
+
+const releaseDiscardedResponse = (response: HttpClientResponse.HttpClientResponse): Effect.Effect<void> =>
+  Effect.scoped(Effect.asVoid(Stream.toPull(response.stream))).pipe(
+    Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void)),
+  )
+
+const calendarDeadlineError = (timeoutMs: number) =>
+  new Cause.TimeoutError(`Operation timed out after '${timeoutMs}ms'`)
+
+const executeMarketCalendarHeaders = (
+  client: HttpClient.HttpClient,
+  request: HttpClientRequest.HttpClientRequest,
+  timeoutMs: number,
+  retryAttempts: number,
+): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError | Cause.TimeoutError> => {
+  if (retryAttempts <= 0) return client.execute(request)
+  return Effect.gen(function* () {
+    const clock = yield* Clock.Clock
+    const startedAtNanos = clock.monotonicTimeNanosUnsafe()
+    let retriesUsed = 0
+    let stalledHeaderRecovered = false
+    while (true) {
+      const elapsedMs =
+        retriesUsed === 0 ? 0 : Math.max(0, Number(clock.monotonicTimeNanosUnsafe() - startedAtNanos) / 1_000_000)
+      const remainingMs = timeoutMs - elapsedMs
+      if (retriesUsed > 0 && remainingMs <= 0) return yield* calendarDeadlineError(timeoutMs)
+      const canRecoverStall =
+        !stalledHeaderRecovered &&
+        retriesUsed < retryAttempts &&
+        remainingMs >= marketCalendarHeaderAttemptTimeoutMs + marketCalendarRetryReserveMs
+      const attempt = canRecoverStall
+        ? Effect.timeoutOption(client.execute(request), marketCalendarHeaderAttemptTimeoutMs)
+        : Effect.map(client.execute(request), Option.some)
+      const outcome = yield* Effect.result(attempt)
+      if (Result.isSuccess(outcome)) {
+        if (Option.isNone(outcome.success)) {
+          stalledHeaderRecovered = true
+          retriesUsed++
+          continue
+        }
+        const response = outcome.success.value
+        if (
+          retriesUsed >= retryAttempts ||
+          !HttpClient.isTransientResponse(response) ||
+          isQuotaOrBackoffResponse(response, yield* Clock.currentTimeMillis)
+        ) {
+          return response
+        }
+        yield* releaseDiscardedResponse(response)
+        retriesUsed++
+        continue
+      }
+      const error = outcome.failure
+      const timedOut = error.reason._tag === 'TransportError' && Cause.isTimeoutError(error.reason.cause)
+      if (
+        retriesUsed >= retryAttempts ||
+        !HttpClient.isTransientError(error) ||
+        (error.reason._tag === 'StatusCodeError' &&
+          isQuotaOrBackoffResponse(error.reason.response, yield* Clock.currentTimeMillis)) ||
+        (timedOut && (!canRecoverStall || stalledHeaderRecovered))
+      ) {
+        return yield* error
+      }
+      if (error.reason._tag === 'StatusCodeError') yield* releaseDiscardedResponse(error.reason.response)
+      if (timedOut) stalledHeaderRecovered = true
+      retriesUsed++
+    }
+  })
+}
 export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClient.HttpClient>()(
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
@@ -147,10 +283,10 @@ export const alpacaHttpLayer = (
       const rawDispatcher = yield* NodeHttpClient.Dispatcher
       // Bun's compatibility dispatcher lacks interceptors; preserve that fallback and report its coverage.
       const interceptorAvailable = typeof rawDispatcher.compose === 'function'
-      const dispatcher = interceptorAvailable ? rawDispatcher.compose(readTransportInterceptor) : rawDispatcher
+      const dispatcher = interceptorAvailable ? rawDispatcher.compose(brokerTransportInterceptor) : rawDispatcher
       const client = yield* NodeHttpClient.makeUndici.pipe(Effect.provideService(NodeHttpClient.Dispatcher, dispatcher))
       // A composed dispatcher reaching this point installed the interceptor successfully, not necessarily invoked it.
-      return HttpClient.transformResponse(client, withReadTransportCoverage(interceptorAvailable))
+      return HttpClient.transformResponse(client, withBrokerTransportCoverage(interceptorAvailable))
     }),
   ).pipe(
     Layer.provide(
@@ -158,34 +294,82 @@ export const alpacaHttpLayer = (
     ),
   )
 
-export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShape, never, HttpClient.HttpClient> =>
+export const make = (connection: BrokerConnection) =>
   Effect.gen(function* () {
     const key = Redacted.value(connection.key)
     const secret = Redacted.value(connection.secret)
     const sensitiveValues = [key, secret]
     const baseClient = yield* HttpClient.HttpClient
-    const client = baseClient.pipe(HttpClient.retryTransient({ times: connection.retryAttempts }))
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
+    const assetReadNotBefore = yield* Ref.make(0)
 
-    const readJson = <A>(
+    const readResponse = <A, E extends Schema.SchemaError | BrokerReadContractFailure>(
       operation: BrokerReadOperation,
       url: URL,
-      decoder: Decoder<A>,
-      timeoutMs = connection.operationTimeoutMs,
-    ): Effect.Effect<ReadResult<A> & { readonly diagnostic?: ReadDiagnostic }, BrokerReadError> =>
-      Effect.gen(function* () {
+      decoder: (input: unknown) => Result.Result<A, E>,
+      {
+        timeoutMs = connection.operationTimeoutMs,
+        respectAssetQuota = false,
+      }: { readonly timeoutMs?: number; readonly respectAssetQuota?: boolean } = {},
+    ): Effect.Effect<ReadResult<A> & { readonly diagnostic?: ReadDiagnostic }, BrokerReadError> => {
+      // A shorter whole-read deadline owns cancellation; an equal attempt timer can race it into another retry.
+      const client =
+        operation === 'market-calendar'
+          ? undefined
+          : (timeoutMs > readAttemptTimeoutMs
+              ? baseClient.pipe(HttpClient.timeout(readAttemptTimeoutMs))
+              : baseClient
+            ).pipe(
+              HttpClient.retryTransient({
+                times: connection.retryAttempts,
+                ...(respectAssetQuota ? { schedule: assetReadRetrySchedule } : {}),
+              }),
+            )
+      return Effect.gen(function* () {
+        if (respectAssetQuota) {
+          const notBefore = yield* Ref.get(assetReadNotBefore)
+          if ((yield* Clock.currentTimeMillis) < notBefore)
+            return yield* new BrokerReadError({
+              operation,
+              kind: BrokerReadErrorKind.RateLimited,
+              message: 'Alpaca asset lookup deferred until the broker quota resets',
+              retryable: true,
+              retryNotBefore: utcInstantFromEpochMillis(notBefore),
+            })
+        }
+        const nestedOrders = operation === 'orders' && url.searchParams.get('nested') === 'true'
         const request = HttpClientRequest.get(url, {
           acceptJson: true,
           headers: {
+            ...(nestedOrders ? { 'accept-encoding': 'gzip' } : {}),
             'APCA-API-KEY-ID': key,
             'APCA-API-SECRET-KEY': secret,
           },
         })
-        const response = yield* client.execute(request).pipe(
-          withReadTransportDiagnostics(operation),
+        const executeHeaders =
+          client === undefined
+            ? executeMarketCalendarHeaders(baseClient, request, timeoutMs, connection.retryAttempts)
+            : client.execute(request)
+        const response = yield* executeHeaders.pipe(
+          withBrokerTransportDiagnostics(operation),
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
-          Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
+          Effect.mapError((cause) =>
+            Cause.isTimeoutError(cause)
+              ? timeoutError(operation, timeoutMs, cause, sensitiveValues)
+              : transportError(operation, cause, sensitiveValues),
+          ),
         )
+        const retryNotBefore =
+          respectAssetQuota && response.status === 429
+            ? yield* Clock.currentTimeMillis.pipe(
+                Effect.flatMap((now) =>
+                  Ref.updateAndGet(assetReadNotBefore, (current) =>
+                    Math.max(current, brokerReadBackoffUntil(response, now)),
+                  ),
+                ),
+                Effect.map(utcInstantFromEpochMillis),
+              )
+            : undefined
         const headers = yield* decodeResponseHeaders(response).pipe(
           Effect.mapError((cause) =>
             invalidResponse({
@@ -196,7 +380,8 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
             }),
           ),
         )
-        const raw = yield* response.json.pipe(
+        const compressed = nestedOrders && response.headers['content-encoding']?.toLowerCase() === 'gzip'
+        const raw = yield* (compressed ? gzipOrderPage(response) : response.json).pipe(
           withObservedStage('bayn.alpaca.read.body', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) =>
             invalidResponse({
@@ -253,12 +438,13 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
             evidence.observedAt,
             failure.code,
             failure.message,
+            retryNotBefore,
           )
         }
 
         const value = yield* Effect.fromResult(decoder(raw)).pipe(
           Effect.tapError((cause) => {
-            if (operation !== 'positions') return Effect.void
+            if (operation !== 'positions' || cause instanceof BrokerReadContractFailure) return Effect.void
             const diagnostic = positionDecodeDiagnostic(cause, raw)
             const annotations = {
               'broker.decode_field': diagnostic.field,
@@ -285,6 +471,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
         )
         yield* Effect.annotateCurrentSpan({
           'broker.operation': operation,
+          ...(nestedOrders ? { 'broker.order_page.gzip': compressed } : {}),
           'broker.request_id': evidence.requestId,
           'broker.status': evidence.status,
           'broker.content_hash': evidence.contentHash,
@@ -308,11 +495,14 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
         Effect.annotateLogs({ operation }),
         Effect.withSpan('broker.read', { attributes: { 'broker.system': 'alpaca', 'broker.operation': operation } }),
       )
+    }
 
-    const account = readJson('account', accountUrl(connection), decodeAccount).pipe(
+    const accountWithBody = readResponse('account', accountUrl(connection), (body) =>
+      Result.map(decodeAccount(body), (account) => ({ account, body })),
+    ).pipe(
       Effect.flatMap((result) => {
         const normalized = normalizeAccountResult(
-          result.value,
+          result.value.account,
           connection.expectedAccountId,
           result.evidence.observedAt,
         )
@@ -321,7 +511,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
             new BrokerReadError({
               operation: 'account',
               kind: BrokerReadErrorKind.AccountMismatch,
-              message: `Alpaca credential resolved account ${result.value.id}, expected ${connection.expectedAccountId}`,
+              message: `Alpaca credential resolved account ${result.value.account.id}, expected ${connection.expectedAccountId}`,
               retryable: false,
               status: result.evidence.status,
               requestId: result.evidence.requestId,
@@ -333,11 +523,13 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
         }
         return normalizeRead('account', result.evidence, normalized).pipe(
           Effect.tap(() => observeDiagnostic(result.diagnostic, result.evidence)),
+          Effect.map((read) => ({ ...read, body: result.value.body })),
         )
       }),
     )
+    const account = accountWithBody.pipe(Effect.map(({ body: _body, ...read }) => read))
 
-    const accountConfiguration = readJson(
+    const accountConfiguration = readResponse(
       'account-configuration',
       accountConfigurationUrl(connection),
       decodeAccountConfiguration,
@@ -351,7 +543,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
       ),
     )
 
-    const positions = readJson('positions', positionsUrl(connection), decodePositions).pipe(
+    const positions = readResponse('positions', positionsUrl(connection), decodePositions).pipe(
       Effect.flatMap((result) =>
         normalizeRead(
           'positions',
@@ -361,12 +553,12 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
       ),
     )
 
-    const assetBySymbol = (symbol: string) =>
+    const assetBySymbol = (symbol: string, purpose: AssetReadPurpose) =>
       decodeInput('asset-by-symbol', decodeAssetSymbol, symbol, 'invalid Alpaca asset symbol').pipe(
         Effect.flatMap((decoded) =>
-          readJson('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset).pipe(
-            Effect.map((result) => ({ decoded, result })),
-          ),
+          readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
+            respectAssetQuota: purpose === AssetReadPurpose.EntryEligibility,
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead(
@@ -380,12 +572,9 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
     const marketCalendar = (query: MarketCalendarQuery) =>
       decodeInput('market-calendar', decodeMarketCalendarQuery, query, 'invalid Alpaca market calendar query').pipe(
         Effect.flatMap((decoded) =>
-          readJson(
-            'market-calendar',
-            marketCalendarUrl(connection, decoded),
-            decodeMarketCalendar,
-            Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
-          ).pipe(Effect.map((result) => ({ decoded, result }))),
+          readResponse('market-calendar', marketCalendarUrl(connection, decoded), decodeMarketCalendar, {
+            timeoutMs: Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead('market-calendar', result.evidence, normalizeMarketCalendarResult(result.value, decoded)),
@@ -394,7 +583,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
 
     const orders = (query: OrdersQuery = {}) =>
       decodeInput('orders', decodeOrdersQuery, query, 'invalid Alpaca orders query').pipe(
-        Effect.flatMap((decoded) => readJson('orders', ordersUrl(connection, decoded), decodeOrders)),
+        Effect.flatMap((decoded) => readResponse('orders', ordersUrl(connection, decoded), decodeOrders)),
         Effect.flatMap((result) =>
           normalizeRead(
             'orders',
@@ -406,7 +595,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
 
     const orderById = (orderId: string) =>
       decodeInput('order-by-id', decodeOrderId, orderId, 'invalid Alpaca order ID').pipe(
-        Effect.flatMap((decoded) => readJson('order-by-id', orderByIdUrl(connection, decoded), decodeOrder)),
+        Effect.flatMap((decoded) => readResponse('order-by-id', orderByIdUrl(connection, decoded), decodeOrder)),
         Effect.flatMap((result) =>
           normalizeRead(
             'order-by-id',
@@ -424,7 +613,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
         'invalid Alpaca client order ID',
       ).pipe(
         Effect.flatMap((decoded) =>
-          readJson('order-by-client-id', orderByClientIdUrl(connection, decoded), decodeOrder),
+          readResponse('order-by-client-id', orderByClientIdUrl(connection, decoded), decodeOrder),
         ),
         Effect.flatMap((result) =>
           normalizeRead(
@@ -439,7 +628,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
       decodeInput('fill-activities', decodeFillActivitiesQuery, query, 'invalid Alpaca fill activities query').pipe(
         Effect.flatMap((decoded) => {
           const request = fillActivitiesRequest(connection, decoded)
-          return readJson('fill-activities', request.url, decodeFillActivities).pipe(
+          return readResponse('fill-activities', request.url, decodeFillActivities).pipe(
             Effect.map((result) => ({ result, pageSize: request.pageSize })),
           )
         }),
@@ -473,7 +662,7 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
       decodeInput('fee-activities', decodeFeeActivitiesQuery, query, 'invalid Alpaca fee activities query').pipe(
         Effect.flatMap((decoded) => {
           const request = feeActivitiesRequest(connection, decoded)
-          return readJson('fee-activities', request.url, decodeFeeActivities).pipe(
+          return readResponse('fee-activities', request.url, decodeFeeActivities).pipe(
             Effect.map((result) => ({ result, pageSize: request.pageSize })),
           )
         }),
@@ -504,6 +693,73 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
         ),
       )
 
+    const nonTradeActivityStatement = Effect.fn('bayn.alpaca.non-trade-activity-statement')(function* (window: {
+      readonly after: string
+      readonly until: string
+    }) {
+      const operation = 'non-trade-activities'
+      const bounds = yield* decodeInput(operation, decodeNonTradeActivityWindow, window, 'Invalid activity window')
+      const now = yield* currentUtcInstant
+      if (connection.environment !== BrokerEnvironment.Sandbox || bounds.until > now) {
+        return yield* invalidRequest(operation, 'Financial activity capture requires a historical PAPER window', null)
+      }
+      const verifiedAccount = yield* accountWithBody
+      const readDirection = (direction: SortDirection) =>
+        Effect.gen(function* () {
+          const pages = []
+          const seen = new Set<string>()
+          let pageToken: string | undefined
+          for (let index = 0; index < 100; index++) {
+            const request = fillActivitiesRequest(connection, {
+              ...bounds,
+              direction,
+              ...(pageToken === undefined ? {} : { pageToken }),
+            })
+            request.url.pathname = '/v2/account/activities'
+            request.url.searchParams.set('category', 'non_trade_activity')
+            const { value, evidence } = yield* readResponse(operation, request.url, decodeNonTradeActivityPage)
+            for (const row of value.rows) {
+              if (seen.has(row.id) || !nonTradeActivityInScope(row, verifiedAccount.value.id, bounds)) {
+                return yield* invalidResponse({
+                  operation,
+                  message: 'Alpaca returned an out-of-scope or repeated activity',
+                  evidence,
+                })
+              }
+              seen.add(row.id)
+            }
+            pages.push({ pageToken: pageToken ?? null, evidence, body: value.body })
+            const lastItem = value.rows.at(-1)
+            if (lastItem === undefined) return pages
+            pageToken = lastItem.id
+          }
+          return yield* invalidResponse({
+            operation,
+            message: 'Alpaca non-trade activity pagination exceeded its bound',
+          })
+        })
+      const firstPass = yield* readDirection(SortDirection.Ascending)
+      const secondPass = yield* readDirection(SortDirection.Descending)
+      const statement = yield* Schema.decodeUnknownEffect(NonTradeActivityStatementSchema)({
+        schemaVersion: 'bayn.alpaca-non-trade-activity-statement.v2' as const,
+        accountIdentityHash: connection.identity.identityHash,
+        window: bounds,
+        accountRead: verifiedAccount.evidence,
+        accountBody: verifiedAccount.body,
+        firstPass,
+        secondPass,
+        observedAt: yield* currentUtcInstant,
+      }).pipe(
+        Effect.mapError(() =>
+          invalidResponse({ operation, message: 'Alpaca activity statement has invalid structure' }),
+        ),
+      )
+      yield* Effect.fromResult(verifyNonTradeActivityStatement(statement, verifiedAccount.value.id)).pipe(
+        Effect.mapError((message) => invalidResponse({ operation, message })),
+      )
+      return statement
+    })
+
     return {
       account,
       accountConfiguration,
@@ -515,5 +771,6 @@ export const make = (connection: BrokerConnection): Effect.Effect<BrokerReadShap
       fillActivities,
       feeActivities,
       marketCalendar,
-    }
+      nonTradeActivityStatement,
+    } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
   })

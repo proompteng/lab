@@ -94,6 +94,7 @@ test('the live rejection warning carries cut reasons while healthy snapshots emi
               Layer.succeed(KafkaMarketProjection, {
                 startWakeups: () => Effect.void,
                 check: Effect.void,
+                hasEntryFeature: () => Effect.succeed(true),
                 read: () => Effect.succeed(selected),
                 status: Effect.succeed({
                   epoch: cut.projection.epoch,

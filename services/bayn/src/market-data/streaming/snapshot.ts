@@ -1,4 +1,5 @@
 import { BarPublicationPolicy } from '../intraday/bar-publication'
+import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 import {
   SimulatedSnapshotSourceSchema,
@@ -10,7 +11,8 @@ import { strictParseOptions } from '../../schemas'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
-import { canonicalHashV1Result } from '../../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../../hash'
+import { freezeEvidence } from '../../immutable-evidence'
 import type {
   IntradayMarketSnapshot,
   IntradayRecordIdentity,
@@ -22,13 +24,14 @@ import { compareRecords, lineageOf, replayedBarRow, verifyIntradaySnapshotQuery 
 import type { NativeMarketFeature } from '../features/native-feature'
 import type { KafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
-import { kafkaBootstrapComplete } from './bootstrap'
+import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
 import { selectStreamingInputs } from './inputs'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
 import { isContinuousMarket } from '../../market-hours'
+import { StrategySnapshotManifestSchema } from './manifest-schema'
 
 export interface StreamingRecordReceipt {
   readonly sourceTopic: string
@@ -87,15 +90,73 @@ export type SimulatedVerifiedMarketSnapshot = SimulatedMarketSnapshot & {
 export type StrategyMarketSnapshot = StreamingMarketSnapshot | SimulatedMarketSnapshot
 export type VerifiedStrategyMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 
+const ownedSnapshots = new WeakSet<StrategyMarketSnapshot>()
+
+export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
+  ownedSnapshots.has(snapshot)
+
+const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
+const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
+
+const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
+  Result.gen(function* () {
+    // The manifest has already passed canonical hashing and been cloned. An unchanged
+    // decode proves no fields were stripped; use the strict decoder for mismatch diagnostics.
+    const decoded = decodeGeneratedManifest(snapshot.manifest)
+    if (Result.isFailure(decoded) || !isDeepStrictEqual(decoded.success, snapshot.manifest)) {
+      const strict = yield* decodeStrictManifest(snapshot.manifest).pipe(
+        Result.mapError(() => failure('watermark', 'Market snapshot manifest violates its retained schema')),
+      )
+      if (!canonicalJsonEqualV1(strict, snapshot.manifest))
+        return yield* Result.fail(failure('watermark', 'Market snapshot manifest differs from its retained encoding'))
+    }
+    const owned = freezeEvidence(snapshot)
+    ownedSnapshots.add(owned)
+    return owned
+  })
+
 const failure = (reason: IntradaySnapshotFailure['reason'], message: string, cause?: unknown) =>
   new IntradaySnapshotFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
 const hash = (value: unknown) =>
   canonicalHashV1Result(value).pipe(
     Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
   )
-const recordReceipt = (entry: ObservedMarketValue<IntradayRecordIdentity>) =>
-  Result.map(
-    hash(entry.value),
+const hashEncoded = (body: string) =>
+  Result.try({
+    try: () => sha256(body),
+    catch: (cause) =>
+      failure('hash', 'Streaming input is not canonical', {
+        _tag: 'CanonicalJsonFailure',
+        path: '$',
+        reason: 'sha256-failed',
+        actualType: 'canonical-json',
+        operation: 'sha256',
+        cause,
+      }),
+  })
+
+const hashRecords = (records: readonly IntradayRecordIdentity[], encoded: Map<IntradayRecordIdentity, string>) =>
+  Result.gen(function* () {
+    const bodies: string[] = []
+    for (const [index, record] of records.entries()) {
+      const body = yield* canonicalJsonV1Result(record).pipe(
+        Result.mapError((cause) =>
+          failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
+        ),
+      )
+      encoded.set(record, body)
+      bodies.push(body)
+    }
+    return yield* hashEncoded(`[${bodies.join(',')}]`)
+  })
+
+const recordReceipt = (
+  entry: ObservedMarketValue<IntradayRecordIdentity>,
+  encoded: ReadonlyMap<IntradayRecordIdentity, string>,
+) => {
+  const body = encoded.get(entry.value)
+  return Result.map(
+    body === undefined ? hash(entry.value) : hashEncoded(body),
     (contentHash): StreamingRecordReceipt => ({
       sourceTopic: entry.value.sourceTopic,
       sourcePartition: entry.value.sourcePartition,
@@ -105,6 +166,26 @@ const recordReceipt = (entry: ObservedMarketValue<IntradayRecordIdentity>) =>
       contentHash,
     }),
   )
+}
+
+const snapshotHashes = (material: object) =>
+  Result.gen(function* () {
+    // The two v1 hashes differ only by the top-level contentHash field. Split at its sorted key.
+    const before: Record<string, unknown> = {}
+    const after: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(material)) (key < 'contentHash' ? before : after)[key] = value
+    const leading = yield* canonicalJsonV1Result(before).pipe(
+      Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    )
+    const trailing = yield* canonicalJsonV1Result(after).pipe(
+      Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    )
+    const prefix = leading.slice(0, -1)
+    const suffix = trailing.slice(1)
+    const contentHash = yield* hashEncoded(`${prefix},${suffix}`)
+    const snapshotId = yield* hashEncoded(`${prefix},"contentHash":"${contentHash}",${suffix}`)
+    return { contentHash, snapshotId }
+  })
 
 export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
@@ -119,6 +200,9 @@ export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: Intr
       partitions: cut.bootstrap.partitions.filter((partition) => sourceTopics.has(partition.topic)),
     }
     const sourcePositions = cut.positions.filter((position) => sourceTopics.has(position.topic))
+    yield* verifyKafkaSourceBounds(sourceBootstrap, sourcePositions).pipe(
+      Result.mapError((cause) => failure('watermark', cause.message)),
+    )
     const requiredPartitions =
       request.purpose === IntradaySnapshotPurpose.Liquidation
         ? sourceBootstrap.partitions.filter((partition) => partition.topic === request.sourceTopics.quotes)
@@ -151,7 +235,7 @@ export const constructStreamingSnapshot = (
       schemaVersion: 'bayn.streaming-market-snapshot.v1',
       streaming: { schemaVersion: 'bayn.streaming-input-cut.v1', bootstrap: sourceBootstrap },
     })
-    return Object.freeze({ ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const })
+    return yield* ownSnapshot({ ...structuredClone(snapshot), [StreamingVerifiedSnapshotTypeId]: true as const })
   })
 
 type SnapshotProvenance =
@@ -224,23 +308,45 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     const sourcePositions = new Map(
       positions.map((position) => [topicPartitionKey(position.topic, position.partition), BigInt(position.offset)]),
     )
-    for (const entry of [...entries, ...barPublications]) {
-      const maximum = sourcePositions.get(topicPartitionKey(entry.value.sourceTopic, entry.value.sourcePartition))
-      if (entry.sequence > state.sequence || maximum === undefined || BigInt(entry.value.sourceOffset) >= maximum)
-        return yield* Result.fail(failure('watermark', 'Streaming row is outside the incorporated source cut'))
-    }
-    for (const feature of [...featureReceipts, ...(technical?.features ?? [])]) {
-      const maximum = sourcePositions.get(topicPartitionKey(feature.topic, feature.partition))
-      if (feature.sequence > state.sequence || maximum === undefined || BigInt(feature.offset) >= maximum)
-        return yield* Result.fail(failure('watermark', 'Streaming feature is outside the incorporated source cut'))
-    }
-    for (const capture of webull?.captures ?? []) {
-      const maximum = sourcePositions.get(topicPartitionKey(capture.record.topic, capture.record.partition))
-      if (capture.sequence > state.sequence || maximum === undefined || BigInt(capture.record.offset) >= maximum)
-        return yield* Result.fail(failure('watermark', 'Webull capture is outside the incorporated source cut'))
+    const deliveries = [
+      ...[...entries, ...barPublications].map(({ value, sequence, availableAtMs }) => ({
+        topic: value.sourceTopic,
+        partition: value.sourcePartition,
+        offset: value.sourceOffset,
+        sequence,
+        availableAtMs,
+      })),
+      ...featureReceipts,
+      ...(technical?.features ?? []),
+      ...(webull?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
+        ...record,
+        sequence,
+        availableAtMs,
+      })),
+    ].sort((a, b) => a.sequence - b.sequence)
+    const priorOffsets = new Map<string, bigint>()
+    const observedAtMs = Date.parse(request.observedAt)
+    let priorSequence = 0
+    for (const delivery of deliveries) {
+      const partition = topicPartitionKey(delivery.topic, delivery.partition)
+      const maximum = sourcePositions.get(partition)
+      const offset = BigInt(delivery.offset)
+      if (
+        delivery.sequence <= priorSequence ||
+        delivery.sequence > state.sequence ||
+        delivery.availableAtMs > observedAtMs ||
+        maximum === undefined ||
+        offset >= maximum ||
+        offset <= (priorOffsets.get(partition) ?? -1n)
+      )
+        return yield* Result.fail(failure('watermark', 'Streaming delivery is outside the incorporated source cut'))
+      priorSequence = delivery.sequence
+      priorOffsets.set(partition, offset)
     }
     const schemaVersion: P['schemaVersion'] = provenance.schemaVersion
     const streaming: P['streaming'] = provenance.streaming
+    // Reuse the collection's canonical row bytes for the per-delivery commitments in this cut.
+    const encodedRecords = new Map<IntradayRecordIdentity, string>()
     const material = {
       schemaVersion,
       sessionDate: request.sessionDate,
@@ -278,9 +384,9 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       barCount: bars.length,
       quoteCount: quotes.length,
       tradeCount: trades.length,
-      barsContentHash: yield* hash(bars),
-      quotesContentHash: yield* hash(quotes),
-      tradesContentHash: yield* hash(trades),
+      barsContentHash: yield* hashRecords(bars, encodedRecords),
+      quotesContentHash: yield* hashRecords(quotes, encodedRecords),
+      tradesContentHash: yield* hashRecords(trades, encodedRecords),
       lineage: yield* lineageOf([...bars, ...quotes, ...trades].toSorted(compareRecords)),
       streaming: {
         ...streaming,
@@ -293,20 +399,23 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
               barPublications: yield* Result.all(
                 barPublications
                   .toSorted((a, b) => a.sequence - b.sequence)
-                  .map((entry) => Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry) })),
+                  .map((entry) =>
+                    Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry, encodedRecords) }),
+                  ),
               ),
             }),
         positions,
         sequence: state.sequence,
-        records: (yield* Result.all(entries.map(recordReceipt))).toSorted((a, b) => a.sequence - b.sequence),
+        records: (yield* Result.all(entries.map((entry) => recordReceipt(entry, encodedRecords)))).toSorted(
+          (a, b) => a.sequence - b.sequence,
+        ),
         features:
           request.candidateEvidencePolicy !== undefined
             ? featureReceipts
             : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol)),
       },
     } as const
-    const contentHash = yield* hash(material)
-    const snapshotId = yield* hash({ ...material, contentHash })
+    const { contentHash, snapshotId } = yield* snapshotHashes(material)
     return Object.freeze({
       bars: Object.freeze(bars),
       quotes: Object.freeze(quotes),
@@ -359,5 +468,5 @@ export const constructSimulatedSnapshot = (
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...provenance },
     })
-    return Object.freeze({ ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const })
+    return yield* ownSnapshot({ ...structuredClone(snapshot), [SimulatedVerifiedSnapshotTypeId]: true as const })
   })

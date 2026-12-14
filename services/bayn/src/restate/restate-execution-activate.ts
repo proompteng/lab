@@ -1,3 +1,4 @@
+import { executionServiceName, restateServicePrefixConfig } from './execution-service-names'
 import { NodeRuntime } from '@effect/platform-node'
 import { Config, Data, Effect, Layer, Redacted, Result, Schema } from 'effect'
 
@@ -7,7 +8,7 @@ import { embeddedBuildMetadata } from '../build'
 import { executionControllerConfig } from '../composition/native-execution-runtime'
 import {
   decodeExecutionControllerState,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionControllerState,
 } from '../execution/controller'
 import { sha256 } from '../hash'
@@ -35,6 +36,7 @@ export class RestateExecutionActivationError extends Data.TaggedError('RestateEx
 }> {}
 
 export interface RestateExecutionActivationConfig {
+  readonly servicePrefix?: string
   readonly activationAttemptId: string
   readonly activationGeneration: string
   readonly controllerKey: string
@@ -48,6 +50,7 @@ export const restateExecutionActivationTransportConfig = Config.all({
   activationAttemptId: Config.schema(Schema.String.check(Schema.isUUID(4)), 'BAYN_EXECUTION_ACTIVATION_ATTEMPT_ID'),
   activationGeneration: Config.schema(Sha256Schema, 'BAYN_EXECUTION_ACTIVATION_GENERATION'),
   activationToken: Config.Redacted('BAYN_EXECUTION_ACTIVATION_TOKEN'),
+  servicePrefix: restateServicePrefixConfig,
   ingressOrigin: Config.schema(InternalHttpOriginSchema, 'RESTATE_INGRESS_ORIGIN').pipe(
     Config.withDefault('http://restate.restate.svc.cluster.local:8080'),
   ),
@@ -80,7 +83,7 @@ export const restateExecutionActivationRequest = (config: RestateExecutionActiva
     sourceRevision: config.sourceRevision,
   }
   return {
-    path: `/restate/send/BaynExecutionController/${encodeURIComponent(config.controllerKey)}/activateDeployment`,
+    path: `/restate/send/${executionServiceName('controller', config.servicePrefix)}/${encodeURIComponent(config.controllerKey)}/activateDeployment`,
     body: {
       schemaVersion: 'bayn.execution-deployment-activation.v2' as const,
       ...binding,
@@ -108,13 +111,14 @@ export const verifyRestateExecutionActivation = (
     )
   }
   const state = decoded.success
-  return executionControllerSuccessorPassCompleted(state, {
+  const progress = executionDeploymentProgress(state, {
     epoch: state.epoch,
     firstSequence: state.initialSequence,
     planHash: config.planHash,
     sourceRevision: config.sourceRevision,
   })
-    ? Result.succeed(state)
+  return progress._tag === 'Completed'
+    ? Result.succeed(progress.state)
     : Result.fail(
         new RestateExecutionActivationError({
           operation: 'verify',
@@ -202,10 +206,8 @@ export const activateRestateExecutionController = (
   }).pipe(withObservedSpan('bayn.execution.activate'))
 
 export const restateExecutionActivationProgram = Effect.gen(function* () {
-  const [{ activationAttemptId, activationGeneration, activationToken, ingressOrigin }, plan] = yield* Effect.all([
-    restateExecutionActivationTransportConfig,
-    loadApplicationPlan,
-  ])
+  const [{ activationAttemptId, activationGeneration, activationToken, ingressOrigin, servicePrefix }, plan] =
+    yield* Effect.all([restateExecutionActivationTransportConfig, loadApplicationPlan])
   if (plan._tag !== 'AutonomousService') {
     return yield* new RestateExecutionActivationError({
       operation: 'configuration',
@@ -224,6 +226,7 @@ export const restateExecutionActivationProgram = Effect.gen(function* () {
   )
   const configured: RestateExecutionActivationConfig = {
     ...controller,
+    servicePrefix,
     activationAttemptId,
     activationGeneration,
     ingressOrigin,

@@ -21,3 +21,20 @@ spec:
       name: http
   selector:
     {{- include "agents.selectorLabels" . | nindent 4 }}
+{{- if .Values.swarm.coordination.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agents.swarmName" . }}
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agents.swarmSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: swarm
+      port: 8092
+      targetPort: swarm
+      protocol: TCP
+{{- end }}

@@ -2,7 +2,12 @@ import { JevResearchPolicy } from './acceptance'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { BacktestComparisonInputSchema, BacktestInputSchema, BacktestIssue } from '../intraday-replay/backtest'
+import {
+  BacktestComparisonInputSchema,
+  BacktestInputV11Schema as BacktestInputSchema,
+  BacktestIssue,
+  equityStopEvidenceIssues,
+} from '../intraday-replay/backtest'
 import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
 import { calculateReplayInferenceCosts, ReplayInferenceCostSummarySchema } from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
@@ -25,10 +30,18 @@ import { JevContractError, decodeJevResponse, prepareJevRequest } from './contra
 import { decodeDecisionsResponse, prepareDecisionsRequest } from './decisions'
 import { jevInstructions } from './instructions'
 import { JevInstructionsSchema, type JevInstructions } from './instructions-contract'
+import { compositeEvidenceVersion } from './composite-scoring'
 import { JevInstructionVariantBuildSchema } from './instruction-variant'
-import { defaultJevProtocolDocument, jevBehaviorHash } from './protocol'
+import {
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  jevInstructionVariantParameterHash,
+  retainedJevProtocolV46Document,
+} from './protocol'
+import { retainedBoxEntryInstructions } from './retained-entry-instructions'
 
 // Decode only the consumed projection after verifying the complete original document hash.
+const replayOrderFields = ReplayBrokerCheckpointSchema.fields.state.fields.orders.value.fields.order.fields
 const NativeEconomicReportSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest-report.v9'),
   comparisonInput: BacktestComparisonInputSchema,
@@ -64,7 +77,18 @@ const NativeEconomicReportSchema = Schema.Struct({
   reconciledExecutionPnlAfterCostsMicros: Schema.NullOr(SignedMicrosSchema),
   reconciledNetPnlAfterCostsMicros: Schema.NullOr(SignedMicrosSchema),
   dataCostMicros: Schema.NullOr(UnsignedMicrosSchema),
-  brokerState: Schema.Struct({ ledger: ReplayBrokerCheckpointSchema.fields.state.fields.ledger }),
+  brokerState: Schema.Struct({
+    ledger: ReplayBrokerCheckpointSchema.fields.state.fields.ledger,
+    orders: Schema.Array(
+      Schema.Struct({
+        order: Schema.Struct({
+          assetClass: replayOrderFields.assetClass,
+          orderType: replayOrderFields.orderType,
+          firstArrivedAt: replayOrderFields.firstArrivedAt,
+        }),
+      }),
+    ),
+  }),
   sessions: Schema.Array(
     Schema.Struct({
       sessionDate: IsoDateSchema,
@@ -92,7 +116,6 @@ export const JevEconomicRegistrationSchema = Schema.Struct({
   sessionDates: Schema.Array(IsoDateSchema).check(Schema.isMinLength(1), Schema.isMaxLength(366), Schema.isUnique()),
   maximumDrawdownMicros: PositiveMicrosSchema,
 })
-export type JevEconomicRegistration = typeof JevEconomicRegistrationSchema.Type
 export const JevOperatingAllocationsSchema = Schema.Array(
   Schema.Struct({
     sessionDate: IsoDateSchema,
@@ -134,11 +157,18 @@ export const jevBacktestOutcome = (input: {
     const report = yield* Schema.decodeUnknownResult(NativeEconomicReportSchema)(raw)
     if (report.comparisonInput.policy !== JevResearchPolicy.Candidate)
       return yield* invalid('Instruction-variant economics require the candidate policy')
+    if (report.comparisonInput.entrySizingControl !== undefined)
+      return yield* invalid('Instruction-variant economics cannot bind an unregistered replay entry sizing control')
+    if (report.comparisonInput.freshAnchorControl !== undefined)
+      return yield* invalid('Instruction-variant economics cannot bind an unregistered replay fresh-anchor control')
+    const retained = report.build.strategyParameterHash === (yield* hash(retainedJevProtocolV46Document))
+    const baselineInstructions = retained ? retainedBoxEntryInstructions : jevInstructions
+    const baselineParameterHash = yield* hash(retained ? retainedJevProtocolV46Document : defaultJevProtocolDocument)
     const variantBuild =
       input.variantBuild === null
         ? null
         : yield* Schema.decodeUnknownResult(JevInstructionVariantBuildSchema, strictParseOptions)(input.variantBuild)
-    if (variantBuild === null && (yield* hash(instructions)) !== (yield* hash(jevInstructions)))
+    if (variantBuild === null && (yield* hash(instructions)) !== (yield* hash(baselineInstructions)))
       return yield* invalid('Candidate native reports require their compiler build receipt')
     if (variantBuild !== null) {
       const { receiptHash, ...material } = variantBuild
@@ -151,7 +181,7 @@ export const jevBacktestOutcome = (input: {
         variantBuild.spec.baseImageDigest !== report.build.declaredImageDigest ||
         variantBuild.strategyBehaviorHash !== report.build.strategyBehaviorHash ||
         variantBuild.strategyParameterHash !== report.build.strategyParameterHash ||
-        variantBuild.baselineInstructionsHash !== (yield* hash(jevInstructions)) ||
+        variantBuild.baselineInstructionsHash !== (yield* hash(baselineInstructions)) ||
         variantBuild.instructionsHash !== (yield* hash(instructions)) ||
         (yield* hash(variantBuild.spec.instructions)) !== variantBuild.instructionsHash
       )
@@ -162,6 +192,10 @@ export const jevBacktestOutcome = (input: {
     if (report.comparisonInputHash !== (yield* hash(report.comparisonInput)))
       return yield* invalid('Native normalized replay inputs do not reproduce their comparison identity')
     const registeredDataCost = report.comparisonInput.allocatedDataCostPerSessionMicros
+    const stopIssues = equityStopEvidenceIssues(
+      report.brokerState.orders,
+      report.comparisonInput.equityExecutionTape !== undefined,
+    )
     if (
       report.sessions.some((session) => session.allocatedDataCostMicros !== registeredDataCost) ||
       report.dataCostMicros !==
@@ -175,7 +209,9 @@ export const jevBacktestOutcome = (input: {
       return yield* invalid('Native report does not bind the registered compiled Jev instructions')
     if (
       report.build.strategyBehaviorHash !== jevBehaviorHash ||
-      report.build.strategyParameterHash !== (yield* hash(defaultJevProtocolDocument))
+      (!retained &&
+        (report.build.strategyParameterHash !== (yield* jevInstructionVariantParameterHash(instructions)) ||
+          report.comparisonInput.build.strategyParameterHash !== report.build.strategyParameterHash))
     )
       return yield* invalid('Native report strategy differs from the compiled execution and cost model')
     if (report.source.runId !== report.runId) return yield* invalid('Native source belongs to another replay run')
@@ -196,12 +232,29 @@ export const jevBacktestOutcome = (input: {
           : yield* prepareDecisionsRequest(call.request)
       if (request.requestHash !== call.requestHash || call.providerCompletedAt < call.providerStartedAt)
         return yield* invalid('Replay request differs from its measured provider call')
-      if (call.stage === 'JEV')
+      if (call.stage === 'JEV' && retained) {
         for (const question of Object.values(call.request.questions)) {
           const context = Schema.decodeUnknownResult(Schema.Struct({ evidence: Schema.String }))(question.instructions)
           if (question.type !== 'noul' || Result.isFailure(context) || context.success.evidence !== instructions.entry)
             return yield* invalid('Replay used different proposal-specific Jev evidence instructions')
         }
+      } else if (call.stage === 'JEV') {
+        const context = Schema.decodeUnknownResult(
+          Schema.Struct({
+            schemaVersion: Schema.Literal(compositeEvidenceVersion),
+            instructions: Schema.String,
+          }),
+        )(call.request.state)
+        if (
+          Result.isFailure(context) ||
+          context.success.instructions !== instructions.entry ||
+          call.request.assets === undefined ||
+          call.request.questions['intraday_regime']?.type !== 'choice' ||
+          !Object.values(call.request.questions).some((question) => question.type === 'score') ||
+          !Object.values(call.request.questions).some((question) => question.type === 'noul')
+        )
+          return yield* invalid('Replay used different composite Jev evidence instructions')
+      }
       if (call.outcome.status === 'RECEIVED') {
         const inference = call.outcome.inference
         if (
@@ -291,6 +344,7 @@ export const jevBacktestOutcome = (input: {
       const complete =
         report.completion === 'COMPLETE' &&
         report.issues.length === 0 &&
+        stopIssues.length === 0 &&
         session.completion === 'COMPLETE' &&
         session.issues.length === 0 &&
         session.netEquityChangeMicros !== null &&
@@ -329,7 +383,14 @@ export const jevBacktestOutcome = (input: {
       compilerDependencyReceiptSha256: variantBuild?.spec.dependencyReceiptSha256 ?? null,
       instructionsHash: yield* hash(instructions),
       contextHash: yield* hash({
-        comparisonInputHash: report.comparisonInputHash,
+        // Only the verified instruction-dependent parameter digest may differ between v47 arms.
+        comparisonInputHash:
+          !retained && variantBuild !== null
+            ? yield* hash({
+                ...report.comparisonInput,
+                build: { ...report.comparisonInput.build, strategyParameterHash: baselineParameterHash },
+              })
+            : report.comparisonInputHash,
         source: sourceContext,
         sourceReceiptHash: report.sourceReceiptHash,
         assumptions: report.assumptions,
@@ -342,7 +403,7 @@ export const jevBacktestOutcome = (input: {
         imageDigest: report.build.declaredImageDigest,
         openingCashMicros: ledger.openingCashMicros,
         strategyBehaviorHash: report.build.strategyBehaviorHash,
-        strategyParameterHash: report.build.strategyParameterHash,
+        strategyParameterHash: baselineParameterHash,
         sessionDates: report.sessionDates,
       }),
       providerRequests: report.inference.providerDispatchCount,
@@ -351,7 +412,7 @@ export const jevBacktestOutcome = (input: {
       unresolvedModelCalls: costs.unresolvedCallCount,
       dataCostMicros: report.dataCostMicros,
       remainingPositions: ledger.positions.length,
-      issues: [...new Set([...report.issues, ...report.sessions.flatMap((session) => session.issues)])],
+      issues: [...new Set([...report.issues, ...stopIssues, ...report.sessions.flatMap((session) => session.issues)])],
       knownNetPnlMicros:
         ledger.netRealizedPnlAfterCostsMicros === null || ledger.positions.length !== 0
           ? null
@@ -392,8 +453,9 @@ export const compareJevEconomics = (
 ) =>
   Result.gen(function* () {
     const registration = yield* Schema.decodeUnknownResult(JevEconomicRegistrationSchema, strictParseOptions)(input)
-    if ((yield* hash(registration.baseline)) !== (yield* hash(jevInstructions)))
-      return yield* invalid('Economic baseline differs from the compiled live Jev instructions')
+    const baselineHash = yield* hash(registration.baseline)
+    if (baselineHash !== (yield* hash(jevInstructions)) && baselineHash !== (yield* hash(retainedBoxEntryInstructions)))
+      return yield* invalid('Economic baseline differs from the compiled Jev instructions')
     const { baseline, baselineRepeat, candidate } = arms
     if (baselineRepeat.executableSha256 !== baseline.executableSha256)
       return yield* invalid('Unchanged-prompt repeat must use the exact baseline executable')

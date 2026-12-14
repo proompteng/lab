@@ -1,11 +1,37 @@
 use crate::connector::{Normalized, allows_operation};
 use platform_client::{
+    MAX_PROTECTED_RESULT_BYTES, MAX_RESULT_RETENTION_SECS, MIN_RESULT_RETENTION_SECS,
     authz::{PlatformConnectionScope, PlatformResource},
     relay::{ConnectorOperation, ConnectorTarget},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tonic::Status;
+
+fn default_max_result_bytes() -> usize {
+    MAX_PROTECTED_RESULT_BYTES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultRecoveryPolicy {
+    pub retention_seconds: u64,
+    #[serde(default = "default_max_result_bytes")]
+    pub max_result_bytes: usize,
+}
+
+impl ResultRecoveryPolicy {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (MIN_RESULT_RETENTION_SECS..=MAX_RESULT_RETENTION_SECS)
+                .contains(&self.retention_seconds)
+                && self.max_result_bytes >= 1
+                && self.max_result_bytes <= MAX_PROTECTED_RESULT_BYTES,
+            "invalid result recovery retention or size policy"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +50,8 @@ pub struct Operation {
     pub target: Target,
     pub input_schema: Value,
     pub read_only: bool,
+    #[serde(default)]
+    pub result_recovery: Option<ResultRecoveryPolicy>,
 }
 
 pub struct RegisteredOperation {
@@ -33,13 +61,16 @@ pub struct RegisteredOperation {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Prepared {
+pub(crate) struct Prepared {
     pub operation: String,
     pub arguments: Value,
 }
 
 impl RegisteredOperation {
     pub fn new(definition: Operation) -> anyhow::Result<Self> {
+        if let Some(policy) = &definition.result_recovery {
+            policy.validate()?;
+        }
         anyhow::ensure!(
             crate::config::identifier(&definition.name)
                 && crate::config::identifier(&definition.action)
@@ -69,8 +100,16 @@ impl RegisteredOperation {
         })
     }
 
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.definition.name
+    }
+
+    pub(crate) fn action(&self) -> &str {
+        &self.definition.action
+    }
+
+    pub(crate) fn target(&self) -> &Target {
+        &self.definition.target
     }
 
     pub(crate) fn input_schema(&self) -> &Value {
@@ -79,6 +118,10 @@ impl RegisteredOperation {
 
     pub(crate) fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+
+    pub(crate) fn result_recovery(&self) -> Option<ResultRecoveryPolicy> {
+        self.definition.result_recovery
     }
 
     fn resource(&self) -> PlatformResource {

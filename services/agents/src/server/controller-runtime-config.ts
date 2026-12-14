@@ -113,13 +113,6 @@ export const resolveSupportingControllerConfig = (env: EnvSource = process.env):
     readAgentsEnv(env, 'AGENTS_SUPPORTING_CONTROLLER_ENABLED_FLAG_KEY') || 'agents.supporting_controller.enabled',
 })
 
-export const validateControllerRuntimeConfig = (env: EnvSource = process.env) => {
-  resolveControlPlaneCacheConfig(env)
-  resolveOrchestrationControllerConfig(env)
-  resolvePrimitivesReconcilerConfig(env)
-  resolveSupportingControllerConfig(env)
-}
-
 export const __private = {
   parseBooleanEnv,
   parseNamespaces,

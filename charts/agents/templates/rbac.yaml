@@ -205,16 +205,11 @@ rules:
       - get
       - list
       - watch
-      - create
-      - update
-      - patch
   - apiGroups:
       - swarm.proompteng.ai
     resources:
       - swarms/status
     verbs:
-      - get
-      - update
       - patch
   {{- end }}
   - apiGroups:
@@ -371,4 +366,82 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "agents.serviceAccountName" . }}
     namespace: {{ $namespace }}
+{{- end }}
+{{- if .Values.swarm.coordination.enabled }}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace }}
+{{- $name := include "agents.swarmName" . }}
+{{- $scope := ternary "ClusterRole" "Role" .Values.rbac.clusterScoped }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-auth
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-auth
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $scope }}
+metadata:
+  name: {{ $name }}
+  {{- if not .Values.rbac.clusterScoped }}
+  namespace: {{ $namespace }}
+  {{- end }}
+rules:
+  - apiGroups: ["swarm.proompteng.ai"]
+    resources: ["swarms"]
+    verbs: ["get", "list"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentruns", "agents"]
+    verbs: ["get"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentproviders"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $scope }}Binding
+metadata:
+  name: {{ $name }}
+  {{- if not .Values.rbac.clusterScoped }}
+  namespace: {{ $namespace }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ $scope }}
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
 {{- end }}

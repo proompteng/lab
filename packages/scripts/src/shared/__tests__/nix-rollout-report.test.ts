@@ -18,7 +18,6 @@ const entry = (overrides: Partial<EnabledAppInventoryEntry>): EnabledAppInventor
   hasHelmChart: overrides.hasHelmChart ?? false,
   repoImages: overrides.repoImages ?? [`registry.ide-newton.ts.net/lab/${overrides.name ?? 'app'}`],
   buildScriptPath: overrides.buildScriptPath,
-  deployScriptPath: overrides.deployScriptPath,
   workflowPaths: overrides.workflowPaths ?? [],
   nixImageAttr: overrides.nixImageAttr,
   deferredReason: overrides.deferredReason,
@@ -49,17 +48,21 @@ const validContract = (overrides: Partial<NixRolloutReleaseContract> = {}): NixR
 describe('Nix rollout report', () => {
   it('audits live enabled-app inventory without counting reviewed upstream mirrors as deferred', () => {
     const report = buildNixRolloutReport({})
+    const forgejo = report.manifestOnlyImageApps.find((candidate) => candidate.name === 'forgejo')
     const hermes = report.manifestOnlyImageApps.find((candidate) => candidate.name === 'hermes')
     const tigresse = report.manifestOnlyImageApps.find((candidate) => candidate.name === 'tigresse')
 
     expect(report.nixImages.length).toBeGreaterThan(0)
     expect(report.deferredApps).toEqual([])
     expect(report.missingBuildContracts).toEqual([])
+    expect(forgejo?.deferredReason).toContain('code.forgejo.org/forgejo/forgejo')
+    expect(forgejo?.repoImages).toEqual([])
     expect(hermes?.deferredReason).toContain('NousResearch/hermes-agent')
     expect(tigresse?.deferredReason).toContain('proompteng/tigresse')
+    const app = report.nixImages.find((candidate) => candidate.name === 'app')
+    expect(app?.workflowPaths).toContain('argocd/applications/kargo')
     const bayn = report.nixImages.find((candidate) => candidate.name === 'bayn')
     expect(bayn?.nixImageAttr).toBe('bayn-image')
-    expect(bayn?.deployScriptPath).toBeUndefined()
     expect(bayn?.workflowPaths).toContain('argocd/applications/kargo')
     const relay = report.nixImages.find((candidate) => candidate.name === 'relay')
     expect(relay?.nixImageAttr).toBe('relay-image')
@@ -82,6 +85,20 @@ describe('Nix rollout report', () => {
     expect(report.missingBuildContracts).toEqual([])
   })
 
+  it('requires both a publishing workflow and a Kargo target even with a local builder', () => {
+    const local = { class: 'nix-image' as const, nixImageAttr: 'example-image', buildScriptPath: 'build-image.ts' }
+    const report = buildNixRolloutReport({
+      inventory: inventory([
+        entry({ ...local, name: 'build-only', workflowPaths: ['.github/workflows/build.yml'] }),
+        entry({ ...local, name: 'promote-only', workflowPaths: ['argocd/applications/kargo'] }),
+      ]),
+    })
+    expect(report.missingBuildContracts).toEqual([
+      'build-only: missing Kargo promotion',
+      'promote-only: missing workflow',
+    ])
+  })
+
   it('reports missing build contract pieces for Nix image apps', () => {
     const report = buildNixRolloutReport({
       inventory: inventory([
@@ -93,9 +110,7 @@ describe('Nix rollout report', () => {
       ]),
     })
 
-    expect(report.missingBuildContracts).toEqual([
-      'broken: missing nix attr, manual build script, manual deploy script, workflow',
-    ])
+    expect(report.missingBuildContracts).toEqual(['broken: missing nix attr, Kargo promotion, workflow'])
   })
 
   it('reports Kargo-owned workflow images without treating them as deferred Nix migrations', () => {
@@ -127,8 +142,7 @@ describe('Nix rollout report', () => {
           class: 'nix-image',
           nixImageAttr: 'app-image',
           buildScriptPath: 'packages/scripts/src/app/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/app/deploy-service.ts',
-          workflowPaths: ['.github/workflows/product-nix-images.yml'],
+          workflowPaths: ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [validContract()],
@@ -152,8 +166,7 @@ describe('Nix rollout report', () => {
           repoImages: [`registry.ide-newton.ts.net/lab/torghut@${digest}`],
           nixImageAttr: 'torghut-image',
           buildScriptPath: 'packages/scripts/src/torghut/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/torghut/deploy-service.ts',
-          workflowPaths: ['.github/workflows/torghut-build-push.yaml'],
+          workflowPaths: ['.github/workflows/torghut-build-push.yaml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -181,8 +194,7 @@ describe('Nix rollout report', () => {
           repoImages: [`registry.ide-newton.ts.net/lab/torghut@${deployedDigest}`],
           nixImageAttr: 'torghut-image',
           buildScriptPath: 'packages/scripts/src/torghut/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/torghut/deploy-service.ts',
-          workflowPaths: ['.github/workflows/torghut-build-push.yaml'],
+          workflowPaths: ['.github/workflows/torghut-build-push.yaml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -210,8 +222,7 @@ describe('Nix rollout report', () => {
           repoImages: ['registry.ide-newton.ts.net/lab/headlamp@sha256'],
           nixImageAttr: 'headlamp-image',
           buildScriptPath: 'packages/scripts/src/headlamp/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/headlamp/deploy-service.ts',
-          workflowPaths: ['.github/workflows/headlamp-ci.yml'],
+          workflowPaths: ['.github/workflows/headlamp-ci.yml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -238,8 +249,7 @@ describe('Nix rollout report', () => {
           class: 'nix-image',
           nixImageAttr: 'app-image',
           buildScriptPath: 'packages/scripts/src/app/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/app/deploy-service.ts',
-          workflowPaths: ['.github/workflows/product-nix-images.yml'],
+          workflowPaths: ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -268,8 +278,7 @@ describe('Nix rollout report', () => {
           name: 'app',
           nixImageAttr: 'app-image',
           buildScriptPath: 'packages/scripts/src/app/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/app/deploy-service.ts',
-          workflowPaths: ['.github/workflows/product-nix-images.yml'],
+          workflowPaths: ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -294,8 +303,7 @@ describe('Nix rollout report', () => {
           ],
           nixImageAttr: 'agents-controller-image',
           buildScriptPath: 'packages/scripts/src/agents/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/agents/deploy-service.ts',
-          workflowPaths: ['.github/workflows/agents-build-push.yml'],
+          workflowPaths: ['.github/workflows/agents-build-push.yml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -321,8 +329,7 @@ describe('Nix rollout report', () => {
           class: 'nix-image',
           nixImageAttr: 'app-image',
           buildScriptPath: 'packages/scripts/src/app/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/app/deploy-service.ts',
-          workflowPaths: ['.github/workflows/product-nix-images.yml'],
+          workflowPaths: ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo'],
         }),
       ]),
     })

@@ -10,6 +10,7 @@ import {
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  UtcSourceTimestampSchema,
 } from '../schemas'
 import type { ReplayExecutionOutcome } from './execution-core'
 
@@ -27,13 +28,27 @@ export type ReplayQuoteProtocol = Pick<IntradaySnapshotQuery, 'feed' | 'delayCla
 }
 
 export const replayQuoteRejection = (
-  quote: ObservedMarketValue<IntradayQuote> | undefined,
+  quote:
+    | {
+        readonly availableAtMs: number
+        readonly value: {
+          readonly symbol: string
+          readonly feed: string
+          readonly delayClass: string
+          readonly marketSession: string
+          readonly eventAt: string
+          readonly bidPrice: number
+          readonly askPrice: number
+        }
+      }
+    | undefined,
   symbol: string,
   nowMs: number,
   protocol: ReplayQuoteProtocol,
 ): ReplayQuoteRejection | null => {
   if (quote === undefined) return ReplayQuoteRejection.Missing
   if (
+    !Schema.is(UtcSourceTimestampSchema)(quote.value.eventAt) ||
     quote.value.symbol !== symbol ||
     quote.value.feed !== protocol.feed ||
     quote.value.delayClass !== protocol.delayClass ||
@@ -76,6 +91,7 @@ export const ReplayOrderExecutionSchema = Schema.Struct({
   arrivedAt: UtcInstantSchema,
   maximumQuoteAgeMs: NonNegativeIntegerSchema,
   quote: Schema.NullOr(ArrivalQuoteSchema),
+  stopTradeIndex: Schema.optionalKey(NonNegativeIntegerSchema),
   outcome: Schema.Union([
     Schema.Struct({
       status: Schema.Literal('filled'),
@@ -105,11 +121,34 @@ export const ReplayOrderExecutionSchema = Schema.Struct({
 })
 export type ReplayOrderExecution = typeof ReplayOrderExecutionSchema.Type
 
+export const replayArrivalQuote = (
+  quote: ObservedMarketValue<IntradayQuote>,
+  arrivedAt: string,
+): typeof ArrivalQuoteSchema.Type => ({
+  symbol: quote.value.symbol,
+  feed: quote.value.feed,
+  delayClass: quote.value.delayClass,
+  marketSession: quote.value.marketSession,
+  eventAt: quote.value.eventAt,
+  ingestedAt: quote.value.ingestedAt,
+  sourceTopic: quote.value.sourceTopic,
+  sourcePartition: quote.value.sourcePartition,
+  sourceOffset: quote.value.sourceOffset,
+  recordHash: quote.recordHash,
+  availableAtMs: quote.availableAtMs,
+  ageNanos: (BigInt(Date.parse(arrivedAt)) * 1_000_000n - intradayInstantNanos(quote.value.eventAt)).toString(),
+  bidPrice: quote.value.bidPrice,
+  askPrice: quote.value.askPrice,
+  bidSize: quote.value.bidSize,
+  askSize: quote.value.askSize,
+})
+
 export const makeReplayOrderExecution = (input: {
   readonly submittedAt: string
   readonly arrivedAt: string
   readonly maximumQuoteAgeMs: number
   readonly quote: ObservedMarketValue<IntradayQuote> | undefined
+  readonly stopTradeIndex?: number
   readonly outcome:
     | ReplayExecutionOutcome
     | {
@@ -123,30 +162,8 @@ export const makeReplayOrderExecution = (input: {
     submittedAt: input.submittedAt,
     arrivedAt: input.arrivedAt,
     maximumQuoteAgeMs: input.maximumQuoteAgeMs,
-    quote:
-      quote === undefined
-        ? null
-        : {
-            symbol: quote.value.symbol,
-            feed: quote.value.feed,
-            delayClass: quote.value.delayClass,
-            marketSession: quote.value.marketSession,
-            eventAt: quote.value.eventAt,
-            ingestedAt: quote.value.ingestedAt,
-            sourceTopic: quote.value.sourceTopic,
-            sourcePartition: quote.value.sourcePartition,
-            sourceOffset: quote.value.sourceOffset,
-            recordHash: quote.recordHash,
-            availableAtMs: quote.availableAtMs,
-            ageNanos: (
-              BigInt(Date.parse(input.arrivedAt)) * 1_000_000n -
-              intradayInstantNanos(quote.value.eventAt)
-            ).toString(),
-            bidPrice: quote.value.bidPrice,
-            askPrice: quote.value.askPrice,
-            bidSize: quote.value.bidSize,
-            askSize: quote.value.askSize,
-          },
+    ...(input.stopTradeIndex === undefined ? {} : { stopTradeIndex: input.stopTradeIndex }),
+    quote: quote === undefined ? null : replayArrivalQuote(quote, input.arrivedAt),
     outcome:
       outcome.status === 'unavailable'
         ? {

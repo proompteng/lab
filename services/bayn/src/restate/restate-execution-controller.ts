@@ -1,8 +1,10 @@
+import { executionServiceName } from './execution-service-names'
 import { timingSafeEqual } from 'node:crypto'
 
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Result, Schema } from 'effect'
 
+import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
 import { maximumConsistencyDelayMs } from '../execution/mutations/model'
 import {
   completeExecutionControllerTick,
@@ -21,7 +23,7 @@ import {
   executionControllerMaximumDeliveryAttempt,
   executionControllerMaximumRecoveryWindow,
   nextExecutionControllerRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionDeploymentActivation,
@@ -29,6 +31,7 @@ import {
   type ExecutionControllerState,
   type ExecutionControllerTick,
 } from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { sha256 } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerObservationOwnerStateSchema, brokerObservationJsonSerde } from './restate-broker-observations'
@@ -39,6 +42,7 @@ import {
   marketChangedEventId,
 } from '../execution/events'
 import { projectExecutionControllerHealth } from '../execution/controller-health'
+import { startInferenceWatch } from './restate-entry-inference'
 
 const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
@@ -84,6 +88,7 @@ export const executionControllerRecoveryTickDelayMs = 30_000
 export const executionControllerDeploymentCompletionPollIntervalMs = 5_000
 
 export interface ExecutionControllerConfig {
+  readonly servicePrefix?: string
   readonly controllerKey: string
   readonly operationTimeoutMs: number
   readonly planHash: string
@@ -91,6 +96,10 @@ export interface ExecutionControllerConfig {
 }
 
 export interface NativeExecutionRuntime {
+  readonly brokerAccount?: {
+    readonly bind: (signal: AbortSignal) => Promise<string | null>
+    readonly previousController: (signal: AbortSignal) => Promise<string | null>
+  }
   readonly prepareActivation: (signal: AbortSignal) => Promise<void>
   readonly advance: (
     command: import('../execution/advance').AdvanceExecutionCommand,
@@ -140,6 +149,70 @@ const ExecutionAdvanceFailureDiagnosticSchema = Schema.fromJsonString(
   }),
 )
 
+// Capital activation may wrap a private broker/database error. Classify only exact, source-owned
+// rejection messages; never retain the nested message, payload, stack, or arbitrary cause text.
+const capitalActivationFailureCategory = (
+  cause:
+    | {
+        readonly _tag?: unknown
+        readonly operation?: unknown
+        readonly message?: unknown
+      }
+    | undefined,
+): string | undefined => {
+  if (cause?._tag !== 'OperationalError' || cause.operation !== 'capital-activation') return undefined
+  switch (cause.message) {
+    case 'capital activation request strategy protocol does not match the current strategy':
+      return 'strategy-protocol-mismatch'
+    case 'capital activation request strategy identity does not match the current strategy':
+      return 'strategy-identity-mismatch'
+    case 'research capital request image repository does not match the current runtime':
+      return 'image-repository-mismatch'
+    case 'research capital request broker identity does not match the configured sandbox account':
+      return 'sandbox-broker-identity-mismatch'
+    case 'capital activation request is not bound to the current activation build':
+      return 'activation-build-mismatch'
+    case 'research capital preflight requires the exact empty sandbox account':
+      return 'sandbox-preflight-not-exact-empty'
+    case 'source-controlled capital risk policy is invalid':
+      return 'risk-policy-invalid'
+    case 'source-controlled capital risk policy hashing failed':
+      return 'risk-policy-hashing-failed'
+    case 'research capital request uses the image build contract risk policy':
+      return 'build-contract-risk-policy'
+    case 'research capital request is not bound to the current risk policy':
+      return 'risk-policy-mismatch'
+    case 'research capital pre-activation reconciliation was not exact':
+      return 'pre-activation-reconciliation-not-exact'
+    case 'research capital pre-activation reconciliation timed out':
+      return 'pre-activation-reconciliation-timeout'
+    case 'research capital pre-activation reconciliation failed':
+      return 'pre-activation-reconciliation-failed'
+    case 'research capital authority does not match this mandate':
+      return 'authority-mandate-mismatch'
+    case 'research capital current OBSERVE generation validation failed':
+      return 'observe-generation-validation-failed'
+    case 'research capital current OBSERVE generation changed during validation':
+      return 'observe-generation-changed'
+    case 'research capital source authority rearm failed':
+      return 'source-authority-rearm-failed'
+    case 'research capital source authority rearm did not return clear OBSERVE':
+      return 'source-authority-not-clear-observe'
+    case 'durable research capital history is missing':
+      return 'durable-capital-history-missing'
+    case 'durable capital recovery requires mutation-capable authority':
+      return 'durable-capital-authority-not-mutation-capable'
+    case 'research capital generation activation failed':
+      return 'generation-activation-failed'
+    case 'research capital activation did not return clear effective mutation authority':
+      return 'activation-authority-not-clear'
+    case 'execution generation preparation timed out':
+      return 'generation-preparation-timeout'
+    default:
+      return 'unclassified-capital-activation'
+  }
+}
+
 const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFailureDiagnostic => {
   if (cause instanceof restate.TerminalError) {
     const retained = Schema.decodeUnknownResult(
@@ -164,6 +237,7 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
       ? (candidate.cause as {
           readonly _tag?: unknown
           readonly failure?: unknown
+          readonly message?: unknown
           readonly operation?: unknown
         })
       : undefined
@@ -190,12 +264,16 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
     cause instanceof Error
       ? `${cause.name}:${cause.message}:${cause.stack ?? ''}`
       : `${typeof cause}:${Object.prototype.toString.call(cause)}:${String(cause)}`
+  const failureCauseCategory =
+    capitalActivationFailureCategory(nestedCause) ??
+    capitalActivationFailureCategory(candidate) ??
+    (typeof nestedCause?.failure === 'string' ? nestedCause.failure.slice(0, 80) : undefined)
   return {
     ...(typeof nestedCause?._tag === 'string' ? { failureCauseTag: nestedCause._tag.slice(0, 80) } : {}),
     ...(typeof nestedCause?.operation === 'string'
       ? { failureCauseOperation: nestedCause.operation.slice(0, 80) }
       : {}),
-    ...(typeof nestedCause?.failure === 'string' ? { failureCauseCategory: nestedCause.failure.slice(0, 80) } : {}),
+    ...(failureCauseCategory === undefined ? {} : { failureCauseCategory }),
     failureFingerprint: sha256(fingerprintMaterial),
     failureMessage,
     failureOperation,
@@ -264,7 +342,7 @@ const verifyDeactivationBinding = (
   key: string,
   request: ExecutionControllerDeactivation,
 ): void => {
-  if (key !== config.controllerKey || request.controllerKey !== config.controllerKey) {
+  if (key !== request.controllerKey || key !== config.controllerKey) {
     throw terminal('execution controller deactivation does not match this immutable deployment')
   }
 }
@@ -356,54 +434,56 @@ export const executionControllerSourceCatchUpTickIdempotencyKey = (
   sourceRevision: string,
 ): string => `bayn-execution-controller-${epoch}-${sequence}-source-${sourceRevision}-${attempt}`
 
-const scheduleTick = (
-  ctx: restate.ObjectContext<ControllerObjectState>,
-  state: ExecutionControllerState,
-  delay: number,
-  attempt = 0,
-  issuedAt?: string,
-  sourceCatchUpRevision?: string,
-  retryWindowHash?: string,
-  recoveryWindow?: number,
-): restate.InvocationHandle => {
-  let idempotencyKey: string
-  if (retryWindowHash !== undefined) {
-    idempotencyKey = executionControllerRecoveryTickIdempotencyKey(
-      state.epoch,
-      state.nextSequence,
+const makeTickScheduler =
+  (servicePrefix: string | undefined) =>
+  (
+    ctx: restate.ObjectContext<ControllerObjectState>,
+    state: ExecutionControllerState,
+    delay: number,
+    attempt = 0,
+    issuedAt?: string,
+    sourceCatchUpRevision?: string,
+    retryWindowHash?: string,
+    recoveryWindow?: number,
+  ): restate.InvocationHandle => {
+    let idempotencyKey: string
+    if (retryWindowHash !== undefined) {
+      idempotencyKey = executionControllerRecoveryTickIdempotencyKey(
+        state.epoch,
+        state.nextSequence,
+        attempt,
+        retryWindowHash,
+      )
+    } else if (sourceCatchUpRevision !== undefined) {
+      idempotencyKey = executionControllerSourceCatchUpTickIdempotencyKey(
+        state.epoch,
+        state.nextSequence,
+        attempt,
+        sourceCatchUpRevision,
+      )
+    } else {
+      idempotencyKey = executionControllerTickIdempotencyKey(state.epoch, state.nextSequence, attempt)
+    }
+    const tick: ExecutionControllerTick = {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence,
       attempt,
-      retryWindowHash,
-    )
-  } else if (sourceCatchUpRevision !== undefined) {
-    idempotencyKey = executionControllerSourceCatchUpTickIdempotencyKey(
-      state.epoch,
-      state.nextSequence,
-      attempt,
-      sourceCatchUpRevision,
-    )
-  } else {
-    idempotencyKey = executionControllerTickIdempotencyKey(state.epoch, state.nextSequence, attempt)
+      ...(issuedAt === undefined ? {} : { issuedAt }),
+      ...(recoveryWindow === undefined ? {} : { recoveryWindow }),
+      ...(retryWindowHash === undefined ? {} : { retryWindowHash }),
+      ...(sourceCatchUpRevision === undefined ? {} : { sourceCatchUpRevision }),
+    }
+    return ctx.genericSend({
+      service: executionServiceName('controller', servicePrefix),
+      method: 'tick',
+      key: ctx.key,
+      parameter: tick,
+      inputSerde: executionTickSerde,
+      delay,
+      idempotencyKey,
+    })
   }
-  const tick: ExecutionControllerTick = {
-    schemaVersion: 'bayn.execution-controller-tick.v1',
-    epoch: state.epoch,
-    sequence: state.nextSequence,
-    attempt,
-    ...(issuedAt === undefined ? {} : { issuedAt }),
-    ...(recoveryWindow === undefined ? {} : { recoveryWindow }),
-    ...(retryWindowHash === undefined ? {} : { retryWindowHash }),
-    ...(sourceCatchUpRevision === undefined ? {} : { sourceCatchUpRevision }),
-  }
-  return ctx.genericSend({
-    service: 'BaynExecutionController',
-    method: 'tick',
-    key: ctx.key,
-    parameter: tick,
-    inputSerde: executionTickSerde,
-    delay,
-    idempotencyKey,
-  })
-}
 
 export const executionControllerHandlerTimeouts = (
   operationTimeoutMs: number,
@@ -437,8 +517,31 @@ export const makeBaynExecutionController = (
   hooks: readonly restate.HooksProvider[] = [],
   clock: Pick<Clock.Clock, 'currentTimeMillisUnsafe'> = Clock.Clock.defaultValue(),
 ) => {
+  const scheduleTick = makeTickScheduler(config.servicePrefix)
+  const bindConfiguredAccount = async (ctx: restate.ObjectContext<ControllerObjectState>): Promise<void> => {
+    const account = runtime.brokerAccount
+    if (account === undefined) return
+    const previousKey = await ctx.run(
+      'bind the configured broker account',
+      () => account.bind(ctx.request().attemptCompletedSignal),
+      { maxRetryAttempts: 0 },
+    )
+    if (previousKey === null) return
+    const client = ctx.objectClient(controller, previousKey)
+    const predecessor = await client.status(undefined)
+    if (predecessor === null || !predecessor.active) return
+    const retired = await client.deactivate({
+      schemaVersion: 'bayn.execution-controller-deactivation.v1',
+      controllerKey: previousKey,
+      epoch: predecessor.epoch,
+      planHash: predecessor.planHash,
+      sourceRevision: predecessor.sourceRevision,
+    })
+    if (retired.active) throw terminal('previous account controller is still active')
+  }
+
   const controller = restate.object({
-    name: 'BaynExecutionController',
+    name: executionServiceName('controller', config.servicePrefix),
     handlers: {
       activate: restate.handlers.object.exclusive(
         { ingressPrivate: true, retryPolicy: executionControllerCommandRetryPolicy },
@@ -449,12 +552,18 @@ export const makeBaynExecutionController = (
           )
           verifyActivationBinding(config, ctx.key, request)
           const decision = decisionOrTerminal(decideExecutionControllerActivation(await readState(ctx), request))
+          await bindConfiguredAccount(ctx)
           await ctx.run(
             'project Bayn execution controller activation',
             () => runtime.projectState(ctx.key, decision.state, ctx.request().attemptCompletedSignal),
             executionControllerAdvanceRunOptions,
           )
           if (decision._tag === 'Activated') {
+            startInferenceWatch(ctx, config.servicePrefix, {
+              controllerKey: ctx.key,
+              epoch: decision.state.epoch,
+              sourceRevision: config.sourceRevision,
+            })
             ctx.set(stateKey, decision.state)
             scheduleTick(
               ctx,
@@ -508,6 +617,7 @@ export const makeBaynExecutionController = (
           verifyDeploymentBinding(config, ctx.key, request.deployment)
           verifyDeactivationBinding(config, ctx.key, request.predecessor)
           const decision = decisionOrTerminal(decideExecutionControllerRotation(await readState(ctx), request))
+          await bindConfiguredAccount(ctx)
           await ctx.run(
             'project Bayn execution controller rotation',
             () => runtime.projectState(ctx.key, decision.state, ctx.request().attemptCompletedSignal),
@@ -515,6 +625,11 @@ export const makeBaynExecutionController = (
           )
           if (decision._tag === 'Activated') {
             await retireDeadlineTick(ctx)
+            startInferenceWatch(ctx, config.servicePrefix, {
+              controllerKey: ctx.key,
+              epoch: decision.state.epoch,
+              sourceRevision: config.sourceRevision,
+            })
             ctx.set(stateKey, decision.state)
           }
           scheduleTick(
@@ -588,7 +703,19 @@ export const makeBaynExecutionController = (
                 // with the already-durable advance instead of waiting for a separate journaled clock round trip.
                 const issuedAt = tick.issuedAt ?? new Date(clock.currentTimeMillisUnsafe()).toISOString()
                 try {
-                  return await runtime.advance({ ...decision.command, issuedAt }, ctx.request().attemptCompletedSignal)
+                  const release = state?.lastProtectionRelease
+                  const protectionRelease =
+                    release?.sequence === tick.sequence
+                      ? { proofId: release.proofId, cycleId: release.cycleId, checkedAt: release.checkedAt }
+                      : undefined
+                  return await runtime.advance(
+                    {
+                      ...decision.command,
+                      issuedAt,
+                      ...(protectionRelease === undefined ? {} : { protectionRelease }),
+                    },
+                    ctx.request().attemptCompletedSignal,
+                  )
                 } catch (cause) {
                   throw executionAdvanceRunFailure(cause, issuedAt)
                 }
@@ -679,30 +806,36 @@ export const makeBaynExecutionController = (
               result.observation.waitReason === 'PROTECTION_EXIT_COMMITTED')
           )
             ctx.genericSend({
-              service: 'BaynBrokerObservations',
+              service: executionServiceName('observations', config.servicePrefix),
               method: 'refresh',
               key: ctx.key,
-              parameter: { sourceRevision: config.sourceRevision },
+              parameter: {
+                sourceRevision: config.sourceRevision,
+                ...(result.observation.protectionReleaseCycleId === undefined
+                  ? {}
+                  : { cycleId: result.observation.protectionReleaseCycleId }),
+              },
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
             })
 
-          for (const job of result.inferenceJobs ?? []) {
-            if (job.status !== 'Prepared') continue
+          if (
+            result.outcome._tag === ExecutionControllerOutcome.Blocked &&
+            result.observation?.result === 'FAILURE' &&
+            result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT' &&
+            completed.lastBrokerSnapshotHash !== undefined
+          )
             ctx.genericSend({
-              service: 'BaynEntryInference',
-              method: 'evaluate',
+              service: executionServiceName('observations', config.servicePrefix),
+              method: 'freshness',
+              key: ctx.key,
               parameter: {
-                schemaVersion: 'bayn.inference-dispatch.v1',
-                controllerKey: ctx.key,
-                epoch: completed.epoch,
                 sourceRevision: config.sourceRevision,
-                jobId: job.jobId,
+                rejectedSnapshotHash: completed.lastBrokerSnapshotHash,
               },
               inputSerde: brokerObservationJsonSerde,
-              idempotencyKey: `bayn-inference-${job.jobId}`,
+              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}`,
             })
-          }
 
           // Transport timing must use a live clock: a journaled sample can precede a crash before the send is recorded.
           // SDK 1.16.5 converts delay to live invoke_time; core 7.0.2 excludes that field from send replay equality.
@@ -744,6 +877,7 @@ export const makeBaynExecutionController = (
         {
           ingressPrivate: true,
           idempotencyRetention: executionControllerActivationRetentionMs,
+          journalRetention: 0,
           retryPolicy: executionControllerCommandRetryPolicy,
         },
         async (ctx: restate.ObjectContext<ControllerObjectState>, candidate: unknown): Promise<void> => {
@@ -779,30 +913,35 @@ export const makeBaynExecutionController = (
             if (event.snapshotHash === state.lastBrokerSnapshotHash) return
             nextState = { ...state, lastBrokerSnapshotHash: event.snapshotHash }
           }
-          if (nextState !== state) ctx.set(stateKey, nextState)
-          // A closed owner has no quote-dependent work. Canonical broker publications still recheck
-          // its authority and calendar; source recovery and inference completion remain immediate.
-          if (
-            event._tag === 'MarketChanged' &&
-            event.reason === MarketChangeReason.Data &&
-            state.marketDataWakeSuppressed === true
-          )
-            return
-          let eligibilityCheckedAt: number | undefined
-          if (event._tag === 'MarketChanged' && state.marketEligibleAt !== undefined) {
-            eligibilityCheckedAt = await ctx.date.now()
-            if (eligibilityCheckedAt < Date.parse(state.marketEligibleAt)) {
-              await writeRuntimeLog(runtime, 'info', 'Bayn retained a market change before eligibility', {
-                controllerKey: ctx.key,
-                eventId: event.eventId,
-                producerId: event.producerId,
-                hintSequence: event.sequence,
-                marketEligibleAt: state.marketEligibleAt,
-              })
+          if (event._tag === 'ProtectionRelease') {
+            if (event.eventId !== event.proofId) throw terminal('protection release identity differs')
+            const previous = state.lastProtectionRelease
+            if (previous !== undefined && (previous.proofId === event.proofId || previous.checkedAt >= event.checkedAt))
               return
+            nextState = {
+              ...state,
+              lastProtectionRelease: {
+                proofId: event.proofId,
+                cycleId: event.cycleId,
+                checkedAt: event.checkedAt,
+                sequence: state.nextSequence,
+              },
             }
           }
-          if (state.wakeScheduledSequence === state.nextSequence) return
+          if (nextState !== state) ctx.set(stateKey, nextState)
+          // A closed owner has no quote-dependent work. Canonical broker snapshots and source events still recheck
+          // its authority and calendar; source recovery and inference completion remain immediate.
+          let scheduling = inspectWakeHint(
+            state,
+            event._tag === 'MarketChanged' && event.reason === MarketChangeReason.Data,
+          )
+          let eligibilityCheckedAt: number | undefined
+          if (scheduling.matches('CheckEligibility')) {
+            eligibilityCheckedAt = await ctx.date.now()
+            // The durable frontier already retains these hints; quote bursts need no per-hint log delivery.
+            scheduling = checkWakeEligibility(scheduling, state, eligibilityCheckedAt)
+          }
+          if (!scheduling.matches('Schedule')) return
           // The event only accelerates the serialized owner. Every account, quote, authority and deadline check
           // remains inside the native financial pass; a market or broker hint never grants mutation authority.
           ctx.set(stateKey, {
@@ -811,7 +950,7 @@ export const makeBaynExecutionController = (
             wakeAcceptedAt: new Date(eligibilityCheckedAt ?? (await ctx.date.now())).toISOString(),
           })
           ctx.genericSend({
-            service: 'BaynExecutionController',
+            service: executionServiceName('controller', config.servicePrefix),
             method: 'tick',
             key: ctx.key,
             parameter: {
@@ -866,7 +1005,7 @@ export const makeBaynExecutionController = (
           }
           // Backpressure the publisher until this small wake completes; the separate financial tick is not awaited.
           await ctx.genericCall({
-            service: 'BaynExecutionController',
+            service: executionServiceName('controller', config.servicePrefix),
             method: 'wake',
             key: ctx.key,
             parameter: event,
@@ -891,7 +1030,20 @@ export const makeBaynExecutionController = (
             decodeExecutionControllerDeactivation(candidate),
             'execution controller deactivation failed validation',
           )
-          verifyDeactivationBinding(config, ctx.key, request)
+          if (ctx.key === config.controllerKey) {
+            verifyDeactivationBinding(config, ctx.key, request)
+          } else {
+            const account = runtime.brokerAccount
+            if (request.controllerKey !== ctx.key || account === undefined) {
+              throw terminal('execution controller deactivation does not match this immutable deployment')
+            }
+            const previousKey = await ctx.run('read the previous configured controller', () =>
+              account.previousController(ctx.request().attemptCompletedSignal),
+            )
+            if (previousKey !== ctx.key) {
+              throw terminal('execution controller deactivation does not match the previous configured account')
+            }
+          }
           const decision = decisionOrTerminal(decideExecutionControllerDeactivation(await readState(ctx), request))
           await ctx.run(
             'project Bayn execution controller deactivation',
@@ -976,7 +1128,7 @@ export const makeBaynExecutionController = (
               strictParseOptions,
             )(
               await ctx.genericCall({
-                service: 'BaynBrokerObservations',
+                service: executionServiceName('observations', config.servicePrefix),
                 method,
                 key: config.controllerKey,
                 parameter: method === 'activate' ? { sourceRevision: config.sourceRevision } : {},
@@ -1044,16 +1196,27 @@ export const makeBaynExecutionController = (
                   predecessor: decision.deactivation,
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
-          if (!activated.active || !ownsControllerState(config, activated))
-            throw terminal('execution controller deployment activation did not prove the expected active binding')
           const completionBinding = {
-            epoch: activated.epoch,
-            planHash: activated.planHash,
-            sourceRevision: activated.sourceRevision,
+            epoch: expectedEpoch,
+            planHash: request.planHash,
+            sourceRevision: request.sourceRevision,
             firstSequence: Math.max(activated.initialSequence, state?.nextSequence ?? 0),
           }
           for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-            if (executionControllerSuccessorPassCompleted(activated, completionBinding)) return activated
+            const progress = executionDeploymentProgress(activated, completionBinding)
+            switch (progress._tag) {
+              case 'Completed':
+                return progress.state
+              case 'Superseded':
+                throw terminal('execution controller deployment activation was superseded before completion')
+              case 'Inactive':
+                throw terminal('execution controller deployment activation did not prove the expected active binding')
+              case 'InconsistentSequence':
+                throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
+              case 'AwaitingState':
+              case 'AwaitingPass':
+                break
+            }
             if (attempt === maximumAttempts) {
               throw terminal(
                 'execution controller deployment activation did not observe a completed durable successor pass',

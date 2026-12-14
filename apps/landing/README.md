@@ -1,7 +1,5 @@
 # landing web
 
-This app expects the shared Convex backend in `packages/backend`.
-
 Deployment: changes under `apps/landing/**` (or `packages/design/**`) merged to `main` trigger the main-branch image
 build. The web image participates in the coordinated Ofz → Tengri → Proompteng release: matching source revisions
 and schemas must pass all image and runtime qualification gates before promotion. A successful web build alone
@@ -13,29 +11,14 @@ evidence commands.
 
 ## Local setup
 
-1. Configure Convex once:
+Run the web app from the repository root.
 
-   ```sh
-   bun run dev:setup:convex
-   ```
+```sh
+bun install --frozen-lockfile
+bun run dev:landing
+```
 
-   This prompts for or creates a Convex deployment and writes `packages/backend/.env.local`.
-
-2. Copy the generated `NEXT_PUBLIC_CONVEX_URL` into `apps/landing/.env.local` (use the provided `.env.example` as a template).
-3. If you want CMS-driven content, set `LANDING_CMS_URL` to your Payload instance (for example `https://cms.proompteng.ai`).
-4. Seed the Convex models catalog once so the UI has initial data:
-
-   ```sh
-   bun run seed:models
-   ```
-
-5. Launch the Next.js app together with the Convex dev backend:
-
-   ```sh
-   bun run dev:landing
-   ```
-
-The homepage shows a “convex backend” badge once it can reach the Convex health check query.
+Use `.env.example` for the local Tengri BFF. Browser and admin tests use isolated fixtures.
 
 ## Tengri BFF development
 
@@ -183,9 +166,19 @@ native metadata owns sidebar names and ordering. A matching completed native tur
 ends response activity even if a durable status poll is late. Cancellation keeps its Stopping state until cleanup is confirmed.
 The header is
 thin, with status as muted micro text (Ready / Working / Approval needed / Reconnecting). The header and composer have
-no horizontal divider. The composer uses a soft rounded surface with model/reasoning controls beside a circular
-send/stop button. Approval, model, and reasoning selectors share the same trigger and menu styles.
-New selections use GPT-6.1 Sol with explicit High reasoning. Stored native-default selections reset to High; explicit
+no horizontal divider. Sidebar rows share one trailing position for response progress and the archive button;
+hover or keyboard focus reveals the archive action, which remains disabled during a response. Consecutive tool and
+command activity appears under a collapsed **Ran commands** disclosure, including a single command. Expanding it
+shows an indented list whose individual rows can disclose their full output. Messages, approvals, images, and AgentRun
+cards stay visible in the transcript.
+The composer uses a soft rounded surface with model/reasoning controls beside a circular
+send/stop button. The composer has one action button: a draft uses Send/Steer, and an empty input uses Stop during a
+response. During run recovery or cancellation, a draft keeps the composer action in place and Stop appears beside the
+run status.
+Approval, model, and reasoning selectors share the same trigger and menu styles, label contrast and
+inherited chevron color. Model and reasoning controls retain that contrast while disabled during a response; native
+disabled semantics, their cursor and explanatory tooltips still communicate availability.
+New selections use GPT-6.3 Astra with explicit High reasoning. Stored native-default selections reset to High; explicit
 supported reasoning choices remain selectable. Composer height updates before paint, preserves scrolling within long drafts, and
 observes width changes without restarting the observer on each keystroke. The empty state is a short line plus text-link
 starters. Commands, output, diffs, and reasoning summaries expand from compact rows without outlined cards. Approvals
@@ -194,14 +187,17 @@ for the server's message item; the canonical item replaces the local prompt with
 updates once per animation frame, unchanged message cards are memoized, and a stable content observer follows changes
 without rebuilding on every chunk. Following stops when the reader scrolls upward, so a delayed scroll event after
 content growth does not leave the viewport behind the response.
-Paste PNG, JPEG, or WebP images into the composer to attach them. Previews have individual remove controls.
+Choose **Attach images**, drop files onto the composer, or paste PNG, JPEG or WebP images.
+Each preview has a remove control. Starter prompts append to an unsent draft. **Build a web app**
+leaves the cursor at the end so you can describe the app before sending.
 Image-only messages and active-turn steering work too. Limits are four images, 4 MiB per image, and 8 MiB total.
 Messages appear immediately while the request runs. Failed sends restore the text and attachments for retry.
 Open chat windows keep their event streams and model selection when another desktop window takes focus.
 Recovered runtime restart notices disappear after a successful turn start or thread recovery; failed turns remain visible.
 Images are stored in the retained workspace under
 `/workspace/.tengri-attachments` and passed to Codex as local image inputs. Keep that folder to retain images referenced
-by saved conversations.
+by saved conversations. Both SHA-256 and earlier UUID filenames render as thumbnails in the conversation.
+Click a thumbnail to view it at full size, then press Escape to return to the message.
 
 Consecutive tools appear in compact, collapsible groups. Each row keeps its command or connector action and target;
 expanding it shows arguments and results. Terminal output removes ANSI controls and decodes JSON string wrappers while
@@ -259,14 +255,16 @@ download them before closing the tab if storage cannot be restored.
 ### Desktop design and interaction
 
 The Tengri desktop uses macOS-style unified toolbars, full-height sidebars, restrained window shadows, and a
-proximity-magnifying Dock. Apple’s original Big Sur wallpaper and application artwork are bundled locally; provenance
-is in [`public/tengri/README.md`](public/tengri/README.md). Finder, Chrome, Tengri, Code, Terminal, and Settings operate on the real guest workspace.
+proximity-magnifying Dock. The local assets include the dark Golden Gate wallpaper and the application artwork.
+See the sources in [`public/tengri/README.md`](public/tengri/README.md). Finder, Chrome, Tengri, Code, Terminal, and Settings operate on the real guest workspace.
 Chrome opens the guest's full Chromium browser. Tengri owns Codex chat and has its own generated Dock icon.
 The agent's computer tool operates the same browser, with a human takeover control.
 Browser approvals use a compact "Allow browser control?" card with request details available on demand. One-use,
 session, and deny choices retain the scopes advertised by the request.
 Questions and approvals compose the shared design controls in bounded cards. The desktop and portaled conversation
 menus use the same neutral theme and Geist typography; chat rows remain 32 px tall and menu items use 12 px text.
+The chat sidebar has its own surface and becomes a dismissible drawer in narrow windows. The view switcher appears
+when a file opens and closing the last file returns focus to chat without focusing the composer.
 See [browser architecture and research](../../docs/tengri/browser.md).
 
 Desktop, setup, and confirmation windows share their traffic-light controls: 14 px flat circles with 23 px between centers,
@@ -280,7 +278,7 @@ geometry is measured at gesture boundaries; app content is memoized independentl
 updates its own leaf component. Minimized windows retain their application sessions and finish their animation at the
 corresponding Dock icon. Reduced-motion preferences update while the desktop is open.
 
-Dock magnification reserves space between icons and expands its flat surface with transforms, using cached
+Dock magnification reserves space between icons and expands its translucent surface with transforms, using cached
 geometry and limiting expansion at narrow viewport edges. Activating a window returns keyboard focus to its last
 control; Terminal is ready for typing when opened. Minimize preserves the window's zoom state and normal bounds.
 Maximized windows fill the desktop below the menu bar with square corners and no margins. The Dock hides until the
@@ -292,6 +290,10 @@ on macOS 26.5.2. The toolbar shows the current folder; Go to Folder opens a vali
 Name, Date Modified, Size, and Kind columns share their ordering with range selection. Breadcrumbs navigate the real
 workspace, and the status bar reports selection counts. File mutations remain in the action menu with confirmation
 before permanent deletion. The sidebar only advertises the available workspace.
+Compact Finder windows keep the folder name between the window controls and the edge of the title bar.
+At narrow widths the list keeps Name and Size on screen, moves the file type and modification time below
+the name, and keeps every sort key in the action menu. Spotlight is available from the menu bar even
+on phones. Spotlight and the desktop share the same visible viewport as the keyboard moves.
 
 Dock hit areas use transforms with fixed layout dimensions. Minimize and restore animate an explicit transform
 through the browser's native animation API; drag translation stays independent. Browser coverage measures Dock
@@ -382,13 +384,14 @@ Editor launches retain the backend's cold-start budget. Completed transient fail
 seconds using the same window identity. Closing the window cancels its pending request through the editor RPC and
 clears its retry timer; authorization denials
 surface immediately, and exhausted retries expose the normal Retry control.
-Code and Chrome renew their 30-minute preview leases halfway through the server-confirmed lifetime. A hidden
-authenticated bootstrap refreshes the HttpOnly cookie on the existing window origin. Code remains mounted with its
-unsaved buffers; Chrome keeps its display, form contents and takeover state. Existing sockets retain fresh Ofz
+The [app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it), Code and Chrome renew their
+30-minute leases halfway through the server-confirmed lifetime. A hidden authenticated bootstrap refreshes the
+HttpOnly cookie on the existing window origin. The app keeps its running document and live updates, Code retains
+unsaved buffers and Chrome keeps its display, form contents and takeover state. Existing sockets retain fresh Ofz
 checks and the current bound lease. Rotated credentials cannot open new sockets. A renewal failure remains visible and
 retry uses the same origin. Renewal neither launches guest processes nor bypasses a fresh Ofz decision.
 Recoverable drafts from the previous editor remain available as downloads and never overwrite workspace files.
-Sign-out first revokes the user's editor sessions, including those opened in other desktop tabs. If revocation fails,
+Sign-out first revokes app, Code and Chrome previews for the current login, including those in other desktop tabs. If revocation fails,
 the desktop keeps the user signed in and shows the error so they can retry.
 
 Run the real integration test from the repository root:

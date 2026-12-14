@@ -1090,6 +1090,119 @@ func TestFinishExitedSessionCleansRemainingProcessSession(t *testing.T) {
 	}
 }
 
+type noopTerminalWriter struct{}
+
+func (noopTerminalWriter) Write(context.Context, *pb.TerminalOutput) error { return nil }
+func (noopTerminalWriter) Close(codes.Code, string) error                  { return nil }
+func (noopTerminalWriter) CloseNow() error                                 { return nil }
+
+func TestTerminalReapGraceStartsAtDetachAndRespectsForegroundWork(t *testing.T) {
+	root := t.TempDir()
+	ws, err := newWorkspace(root)
+	if err != nil {
+		t.Fatalf("newWorkspace: %v", err)
+	}
+	manager := newTerminalManager(ws, "/bin/sh", root)
+	manager.cleanupDelay = 20 * time.Millisecond
+	t.Cleanup(func() { manager.close() })
+
+	foreground := 700
+	var probeErr error
+	manager.foregroundGroup = func(*os.File) (int, error) {
+		return foreground, probeErr
+	}
+
+	view, _, err := manager.create("terminal-creation-grace-test", "/workspace", 80, 24)
+	if err != nil {
+		t.Fatalf("create terminal: %v", err)
+	}
+	session, found := manager.get(view.ID)
+	if !found {
+		t.Fatal("created terminal missing from manager")
+	}
+	session.mu.Lock()
+	leader := session.processSessionID
+	foreground = leader
+	session.mu.Unlock()
+
+	attached, err := session.attach(noopTerminalWriter{}, "terminal-reconnect-token-01", 0)
+	if err != nil {
+		t.Fatalf("attach terminal: %v", err)
+	}
+
+	// Simulate an attached terminal that was quiet for 3 hours before detaching.
+	session.mu.Lock()
+	session.lastActivityAt = time.Now().UTC().Add(-3 * time.Hour)
+	session.mu.Unlock()
+
+	session.detach(attached)
+	now := time.Now().UTC()
+	manager.reapIdleAt(now)
+	if _, stillPresent := manager.get(view.ID); !stillPresent {
+		t.Fatal("quiet PTY must not be reaped immediately upon detach")
+	}
+
+	// Quiet foreground job (fgPgrp != leader) inhibits both VM sleep and detached PTY reap.
+	foreground = leader + 1
+	working, _, _, unknown := manager.activitySnapshot(now.Add(3 * time.Hour))
+	if !working || unknown {
+		t.Fatalf("foreground job must report working=true, unknown=false; got working=%v unknown=%v", working, unknown)
+	}
+	manager.reapIdleAt(now.Add(3 * time.Hour))
+	if _, stillPresent := manager.get(view.ID); !stillPresent {
+		t.Fatal("detached PTY running a foreground job must not be reaped")
+	}
+
+	// Unknown foreground probe error fails closed (defers sleep and skips reap).
+	probeErr = fmt.Errorf("ioctl failed")
+	working, _, _, unknown = manager.activitySnapshot(now.Add(3 * time.Hour))
+	if working || !unknown {
+		t.Fatalf("probe error must report unknown=true; got working=%v unknown=%v", working, unknown)
+	}
+	manager.reapIdleAt(now.Add(3 * time.Hour))
+	if _, stillPresent := manager.get(view.ID); !stillPresent {
+		t.Fatal("unknown foreground state must not reap terminal")
+	}
+
+	// Returning to a bare shell prompt starts a fresh idle interval from foreground completion,
+	// then reaps once the full 2-hour detached grace period elapses.
+	probeErr = nil
+	foreground = leader
+	finishedAt := now.Add(3 * time.Hour)
+	working, idleFor, hasWork, unknown := manager.activitySnapshot(finishedAt)
+	if working || unknown || !hasWork || idleFor != 0 {
+		t.Fatalf("foreground completion must report idle=0, hasWork=true; got working=%v idle=%v hasWork=%v unknown=%v", working, idleFor, hasWork, unknown)
+	}
+	manager.reapIdleAt(finishedAt.Add(time.Hour))
+	if _, stillPresent := manager.get(view.ID); !stillPresent {
+		t.Fatal("detached PTY must survive for full 2-hour grace after foreground job finishes")
+	}
+	manager.reapIdleAt(finishedAt.Add(2*time.Hour + time.Second))
+	if _, stillPresent := manager.get(view.ID); stillPresent {
+		t.Fatal("bare idle detached PTY must be reaped after 2-hour grace period")
+	}
+	session.mu.Lock()
+	closed := session.closed
+	cleanupDone := session.processCleanupDone
+	session.mu.Unlock()
+	if !closed {
+		t.Fatal("reaped idle terminal was not marked closed")
+	}
+	if cleanupDone == nil {
+		t.Fatal("reaped idle terminal did not start process session cleanup")
+	}
+	select {
+	case <-cleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reaped idle PTY process cleanup")
+	}
+	select {
+	case <-session.processExited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reaped idle PTY shell process did not exit")
+	}
+}
+
 func writeProcStatFixture(t *testing.T, procRoot string, processID, sessionID int, startTime uint64, command string) {
 	t.Helper()
 	directory := filepath.Join(procRoot, strconv.Itoa(processID))

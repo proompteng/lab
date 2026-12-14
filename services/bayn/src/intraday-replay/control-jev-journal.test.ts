@@ -1,3 +1,4 @@
+import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import {
   persistVisualClaimFixture,
   persistVisualTransitionFixture,
@@ -84,7 +85,7 @@ const run = <A, E>(
 ) =>
   Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))))
 const seed = (journal: Effect.Success<typeof setup>['journal']) =>
-  journal.batches.begin(plan, observation).pipe(Effect.asVoid)
+  beginRecordedJevBatch(journal.batches, plan, observation).pipe(Effect.asVoid)
 const receipt = (evaluationRequest = request) =>
   Result.getOrThrow(
     makeJevEvaluationReceipt(evaluationRequest, {
@@ -171,7 +172,22 @@ test('native entry commits source and request before inference, reproduces its r
           JevClient,
           entryProviderFixture(client, {
             evaluate: (raw) =>
-              Clock.currentTimeMillis.pipe(Effect.map((at) => nativeChartInference(raw, new Date(at).toISOString()))),
+              Clock.currentTimeMillis.pipe(
+                Effect.map((at) => {
+                  const prepared = Result.getOrThrow(prepareJevRequest(raw))
+                  const { source } = Schema.decodeUnknownSync(
+                    Schema.Struct({ source: Schema.Struct({ symbol: Schema.String }) }),
+                  )(prepared.request.state)
+                  const branch = plan.candidates.find((value) => value.symbol === source.symbol)
+                  if (branch?.status !== JevCandidatePlanStatus.Requested) throw new Error('Missing chart candidate')
+                  const { chartSource, protocol, funding } = branch.request.request
+                  return nativeChartInference(raw, new Date(at).toISOString(), {
+                    chart: Result.getOrThrow(makeNativeChartEvidence(chartSource)),
+                    protocol,
+                    funding,
+                  })
+                }),
+              ),
           }),
         ),
         Effect.provideService(EntryInferenceJournal, journal.handoffs),
@@ -202,7 +218,7 @@ test('a durable pending claim forbids another call, expires once, and preserves 
       yield* seed(journal)
       yield* retainCheckpoint(journal)
       yield* persistHandoffFixture(journal.handoffs, entryCompletionFixture(request, observation.observedAt).handoff)
-      expect((yield* journal.batches.begin(plan, observation)).dispatches).toEqual([])
+      expect((yield* beginRecordedJevBatch(journal.batches, plan, observation)).dispatches).toEqual([])
       expect((yield* journal.batches.finish(plan.batchId)).result).toBeNull()
       yield* TestClock.setTime(Date.parse(plan.expiresAt))
       const expired = yield* journal.batches.finish(plan.batchId)
@@ -230,7 +246,9 @@ test.each([
       const path = `${directory}/observation-${plan.observationHash}.json`
       yield* fs.writeFileString(path, JSON.stringify(changed))
       expect(Result.isFailure(yield* Effect.result(journal.batches.read(plan.batchId)))).toBeTrue()
-      expect(Result.isFailure(yield* Effect.result(journal.batches.begin(plan, observation)))).toBeTrue()
+      expect(
+        Result.isFailure(yield* Effect.result(beginRecordedJevBatch(journal.batches, plan, observation))),
+      ).toBeTrue()
       yield* fs.writeFileString(path, JSON.stringify(observation))
       expect((yield* journal.batches.read(plan.batchId))?.plan).toEqual(plan)
     }),

@@ -1,12 +1,16 @@
 export * from './app-server/v2'
 export type { ReasoningEffort } from './app-server/ReasoningEffort'
 export type {
+  CodexApprovalLifecycleEvent,
+  CodexApprovalRequestMethod,
   CodexAppServerGoalOptions,
   CodexAppServerOptions,
   CodexAppServerTurnOptions,
+  CodexThreadRecoveryState,
+  CodexThreadToolSummary,
   StreamDelta,
 } from './app-server-client'
-export { CodexAppServerClient } from './app-server-client'
+export { CodexAppServerBootstrapTimeoutError, CodexAppServerClient } from './app-server-client'
 export { Codex } from './codex'
 export type { CodexExecArgs } from './codex-exec'
 export { CodexExec } from './codex-exec'

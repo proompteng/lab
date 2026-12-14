@@ -33,6 +33,8 @@ import {
 } from '@proompteng/agent-contracts'
 
 import { createPostgresMemoriesStore, type MemoriesStore } from './memory-notes-store'
+import { SteeringError } from '../steering/store'
+import { invokeSteeringMcp, steeringMcpDefinitions, type SteeringMcpActor } from './v1/steering-mcp'
 
 type JsonRpcId = string | number | null
 
@@ -265,6 +267,7 @@ const toolsListResult = {
         additionalProperties: false,
       },
     },
+    ...steeringMcpDefinitions,
     {
       name: 'list_agent_run_resources',
       description: 'List live Kubernetes AgentRun resources through the typed v1 resource endpoint.',
@@ -687,7 +690,13 @@ const successToolResponse = (id: JsonRpcId, baseUrl: URL, toolName: string, resu
   })
 }
 
-const handleToolCallEffect = (request: Request, id: JsonRpcId, toolName: string, args: Record<string, unknown>) =>
+const handleToolCallEffect = (
+  request: Request,
+  id: JsonRpcId,
+  toolName: string,
+  args: Record<string, unknown>,
+  steeringActor?: SteeringMcpActor,
+) =>
   Effect.gen(function* () {
     const memories = yield* MemoryNotesMcp
     const agents = yield* AgentRunsMcp
@@ -760,6 +769,21 @@ const handleToolCallEffect = (request: Request, id: JsonRpcId, toolName: string,
       if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
       const result = yield* Effect.result(agents.cancel(parsed.value))
       if (result._tag === 'Failure') return toolError(id, result.failure.message, { tool: toolName })
+      return successToolResponse(id, baseUrl, toolName, result.success)
+    }
+
+    if (toolName === 'inspect_agent_run' || toolName === 'steer_agent_run') {
+      const result = yield* Effect.result(
+        Effect.tryPromise({
+          try: () => invokeSteeringMcp(toolName, args, request, steeringActor),
+          catch: (error) =>
+            error instanceof SteeringError ? error : new SteeringError(502, 'Steering could not reach Kubernetes'),
+        }),
+      )
+      if (result._tag === 'Failure') {
+        if (result.failure.status === 400) return invalidParams(id, result.failure.message)
+        return toolError(id, result.failure.message, { tool: toolName, status: result.failure.status })
+      }
       return successToolResponse(id, baseUrl, toolName, result.success)
     }
 
@@ -967,11 +991,14 @@ export const invokeAgentRunMcpTool = async (
   name: string,
   args: Record<string, unknown>,
   requestUrl: string,
+  steeringActor?: SteeringMcpActor,
 ): Promise<CallToolResult> => {
   if (!getAgentRunMcpToolDefinitions().some((tool) => tool.name === name)) {
     throw new Error(`Unknown AgentRun tool: ${name}`)
   }
-  const response = await handlerRuntime.runPromise(handleToolCallEffect(new Request(requestUrl), 1, name, args))
+  const response = await handlerRuntime.runPromise(
+    handleToolCallEffect(new Request(requestUrl), 1, name, args, steeringActor),
+  )
   if (response.error) throw new Error(response.error.message)
   return CallToolResultSchema.parse(response.result)
 }

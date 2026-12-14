@@ -1,8 +1,14 @@
+import { isIntradayAlphaTarget } from '../../strategy/runtime-decision'
 import { PgClient } from '@effect/sql-pg'
-import { Effect } from 'effect'
+import { Effect, Schema } from 'effect'
+import { isFragment } from 'effect/sql/Statement'
 import { postgresWallClock, type DatabaseClock } from '../../db/clock'
+import { peakEquityQuery } from '../../db/risk-valuation-query'
+import { PositiveMicrosSchema } from '../../execution/contracts'
+import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
+import { Sha256Schema } from '../../schemas'
 import { isChartEntryTarget } from '../../strategy/runtime-decision'
 import {
   decodeCycleDecisionDocument,
@@ -43,6 +49,9 @@ export interface CycleQueries {
   readonly selectOldestUnfinishedCycle: (
     scope: CycleRecoveryScope,
   ) => Effect.Effect<readonly AutonomousCycle[], CycleStoreInternalError>
+  readonly selectUnfinishedCycles: (
+    scope: CycleRecoveryScope,
+  ) => Effect.Effect<readonly AutonomousCycle[], CycleStoreInternalError>
   readonly decisionEvidenceMismatch: (
     document: CycleDecisionDocument,
   ) => Effect.Effect<DecisionEvidenceMismatch | null, CycleStoreInternalError>
@@ -55,14 +64,81 @@ export interface CycleQueries {
   ) => Effect.Effect<boolean, CycleStoreInternalError>
 }
 
-export const makeCycleQueries = (
+const REPLAY_ACCOUNT_ID_PATTERN = /^replay-[0-9a-f]{64}$/
+
+export interface ReplayCycleOpeningPeak {
+  readonly clock: SimulatedExecutionClock
+  readonly openingPeakEquityMicros: string
+}
+
+export type CycleStoreClock = DatabaseClock | ReplayCycleOpeningPeak
+
+interface VerifiedReplayOpeningPeak {
+  readonly accountId: string
+  readonly sourceManifestHash: string
+  readonly peakEquityMicros: string
+}
+
+const isReplayCycleOpeningPeak = (config: CycleStoreClock | undefined): config is ReplayCycleOpeningPeak =>
+  typeof config === 'object' && config !== null && ('clock' in config || 'openingPeakEquityMicros' in config)
+
+const isReplayClockBoundToAccount = (sql: PgClient.PgClient, clock: object, accountId: string): boolean => {
+  if (!('now' in clock) || !isFragment(clock.now)) return false
+  const [actualSql, actualParams] = sql`SELECT ${clock.now}`.compile()
+  const [expectedSql, expectedParams] = sql`SELECT execution_account_now(${accountId})`.compile()
+  return (
+    actualSql === expectedSql &&
+    expectedParams.length === 1 &&
+    expectedParams[0] === accountId &&
+    actualParams.length === 1 &&
+    actualParams[0] === accountId
+  )
+}
+
+const verifyReplayOpeningPeak = (
   sql: PgClient.PgClient,
-  clock: DatabaseClock = postgresWallClock(sql),
-): CycleQueries => {
+  replay: ReplayCycleOpeningPeak,
+): VerifiedReplayOpeningPeak | undefined => {
+  const clock: unknown = replay.clock
+  if (typeof clock !== 'object' || clock === null) return undefined
+  const accountId = 'accountId' in clock ? clock.accountId : undefined
+  const sourceManifestHash = 'sourceManifestHash' in clock ? clock.sourceManifestHash : undefined
+  const peakEquityMicros: unknown = replay.openingPeakEquityMicros
+  if (
+    typeof accountId !== 'string' ||
+    typeof sourceManifestHash !== 'string' ||
+    !REPLAY_ACCOUNT_ID_PATTERN.test(accountId) ||
+    !Schema.is(Sha256Schema)(sourceManifestHash) ||
+    !Schema.is(PositiveMicrosSchema)(peakEquityMicros) ||
+    !isReplayClockBoundToAccount(sql, clock, accountId)
+  )
+    return undefined
+  return { accountId, sourceManifestHash, peakEquityMicros }
+}
+
+export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock): CycleQueries => {
+  const replay = isReplayCycleOpeningPeak(clock) ? clock : undefined
+  const verifiedReplayOpeningPeak = replay === undefined ? undefined : verifyReplayOpeningPeak(sql, replay)
+  const databaseClock: DatabaseClock = isReplayCycleOpeningPeak(clock)
+    ? verifiedReplayOpeningPeak !== undefined
+      ? { now: sql`execution_account_now(${verifiedReplayOpeningPeak.accountId})` }
+      : postgresWallClock(sql)
+    : (clock ?? postgresWallClock(sql))
   // A receipt binds a verified body to a digest computed by PostgreSQL from the
   // actual row, never its claimed contentHash. Every read refreshes live guards.
+  // Once PostgreSQL verifies the row digest, we also pin the row's MVCC tuple
+  // version (tableoid, relfilenode, ctid, xmin, cmin) so subsequent reads of an
+  // unmodified tuple avoid detoasting and re-hashing the multi-MB JSONB body,
+  // while any update, delete+insert, or temp-table shadow falls back to sha256.
   let retainedDecision:
-    | { readonly document: CycleDecisionDocument; readonly digest: string; readonly bytes: number }
+    | {
+        readonly document: CycleDecisionDocument
+        readonly digest: string
+        readonly bytes: number
+        readonly cycleId?: string
+        readonly decisionHash?: string | null
+        readonly tupleVersion?: string
+      }
     | undefined
 
   const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest) =>
@@ -145,31 +221,69 @@ export const makeCycleQueries = (
     Effect.gen(function* () {
       // Capture once: another fiber may replace the slot while this query waits.
       const retained = retainedDecision
+      const retainedTuple =
+        retained !== undefined && retained.cycleId === cycleId && retained.tupleVersion !== undefined
+          ? retained
+          : undefined
+      const tupleGuardEnabled = retainedTuple !== undefined
+      const retainedTupleCycleId = retainedTuple?.cycleId ?? null
+      const retainedTupleDecisionHash = retainedTuple?.decisionHash ?? null
+      const retainedTupleVersion = retainedTuple?.tupleVersion ?? null
+      const retainedTupleDigest = retainedTuple?.digest ?? null
       yield* Effect.annotateCurrentSpan({
         'bayn.cycle.decision-read.retained_available': retained !== undefined,
         'bayn.cycle.decision-read.retained_wire_bytes': retained?.bytes ?? 0,
+        'bayn.cycle.decision-read.tuple_guard_available': tupleGuardEnabled,
       })
       const rows = yield* sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
-          document,
-          encode(sha256(convert_to(document::text, 'UTF8')), 'hex') AS document_digest,
+          decision_hash,
+          guard.tuple_version,
+          CASE
+            WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+          END AS document_digest,
+          CASE
+            WHEN guard.tuple_matches THEN NULL
+            ELSE document
+          END AS document,
           paper_cycle_completion_evidence_matches(
             cycle_id,
             decision_hash,
-            ${clock.now}
+            ${databaseClock.now}
           ) AS execution_completion_evidence_matches,
           paper_cycle_generation_is_superseded(
             cycle_id,
             decision_hash
           ) AS execution_generation_is_superseded
         FROM autonomous_cycle_shadow_decisions
+        CROSS JOIN LATERAL (
+          SELECT
+            tv.tuple_version,
+            (
+              ${tupleGuardEnabled}::boolean
+              AND cycle_id = ${retainedTupleCycleId}::text
+              AND decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            ) AS tuple_matches
+          FROM (
+            SELECT
+              tableoid::text || ':' ||
+              pg_relation_filenode(tableoid)::text || ':' ||
+              ctid::text || ':' ||
+              xmin::text || ':' ||
+              cmin::text AS tuple_version
+          ) AS tv
+        ) AS guard
         WHERE cycle_id = ${cycleId}
       )
       SELECT
         CASE WHEN document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
         COALESCE(document_digest = ${retained?.digest ?? null}, false) AS matches_retained_document,
         document_digest,
+        decision_hash,
+        tuple_version,
         execution_completion_evidence_matches,
         execution_generation_is_superseded
       FROM decision_read
@@ -186,6 +300,27 @@ export const makeCycleQueries = (
               : yield* Effect.fromResult(decodeCycleDecisionDocument(row.document))
           if (!row.matches_retained_document) {
             yield* retainDecisionInput(document, row.document_digest)
+            if (retainedDecision !== undefined && retainedDecision.digest === row.document_digest) {
+              retainedDecision = {
+                ...retainedDecision,
+                cycleId,
+                decisionHash: row.decision_hash,
+                tupleVersion: row.tuple_version,
+              }
+            }
+          } else if (
+            retained !== undefined &&
+            retainedDecision === retained &&
+            (retained.cycleId !== cycleId ||
+              retained.decisionHash !== row.decision_hash ||
+              retained.tupleVersion !== row.tuple_version)
+          ) {
+            retainedDecision = {
+              ...retained,
+              cycleId,
+              decisionHash: row.decision_hash,
+              tupleVersion: row.tuple_version,
+            }
           }
           return attachCycleDecisionStoreEvidence(document, {
             executionCompletionEvidenceMatches: row.execution_completion_evidence_matches,
@@ -197,7 +332,7 @@ export const makeCycleQueries = (
       withObservedStage('bayn.cycle.decision-read', { dependency: 'postgresql', operation: 'read-decision-document' }),
     )
 
-  const selectOldestUnfinishedCycle: CycleQueries['selectOldestUnfinishedCycle'] = (scope) =>
+  const selectUnfinishedCycles: CycleQueries['selectUnfinishedCycles'] = (scope) =>
     sql<Record<string, unknown>>`
       WITH cycle_candidates AS (
         SELECT
@@ -309,9 +444,12 @@ export const makeCycleQueries = (
           ELSE 2
         END ASC,
         cycle.execution_session_date ASC,
+        cycle.entry_attempt_ordinal ASC,
         cycle.cycle_id ASC
-      LIMIT 1
     `.pipe(Effect.flatMap(decodeStoredCycles))
+
+  const selectOldestUnfinishedCycle: CycleQueries['selectOldestUnfinishedCycle'] = (scope) =>
+    selectUnfinishedCycles(scope).pipe(Effect.map((rows) => rows.slice(0, 1)))
 
   const decisionEvidenceMismatch: CycleQueries['decisionEvidenceMismatch'] = (document) => {
     const executionMarketData = document.bindings.executionMarketData
@@ -362,12 +500,32 @@ export const makeCycleQueries = (
               ORDER BY valuation.as_of, valuation.valuation_id COLLATE "C"
               LIMIT 1
             ) = ${riskContext.dayStartEquityMicros}
-            AND (
+            AND ${
+              replay === undefined
+                ? sql`(
               SELECT max(valuation.equity_micros)::text
               FROM valuations AS valuation
               WHERE valuation.account_id = ${document.bindings.accountId}
                 AND valuation.as_of <= reconciliation.reconciled_at
-            ) = ${riskContext.peakEquityMicros}
+            ) = ${riskContext.peakEquityMicros}`
+                : verifiedReplayOpeningPeak !== undefined &&
+                    verifiedReplayOpeningPeak.accountId === document.bindings.accountId
+                  ? sql`EXISTS (
+              SELECT 1
+              FROM simulated_execution_clocks AS replay_clock
+              WHERE replay_clock.account_id = ${document.bindings.accountId}
+                AND replay_clock.source_manifest_hash = ${verifiedReplayOpeningPeak.sourceManifestHash}
+            )
+            AND (
+              ${peakEquityQuery(
+                sql,
+                document.bindings.accountId,
+                sql`reconciliation.reconciled_at`,
+                verifiedReplayOpeningPeak.peakEquityMicros,
+              )}
+            ) = ${riskContext.peakEquityMicros}`
+                  : sql`false`
+            }
             AND (
               SELECT count(*)::integer
               FROM intents AS intent
@@ -443,7 +601,8 @@ export const makeCycleQueries = (
         : undefined
     const momentum =
       document.mode === legacyExecutionAuthorityToken &&
-      document.strategyDecision?.schemaVersion === 'bayn.repeated-momentum-target.v1'
+      (document.strategyDecision?.schemaVersion === 'bayn.repeated-momentum-target.v1' ||
+        isIntradayAlphaTarget(document.strategyDecision))
         ? document.strategyDecision.evidence.observation
         : undefined
     const momentumEvidence =
@@ -524,6 +683,7 @@ export const makeCycleQueries = (
     selectCycleByAuthoritySlot,
     selectDecisionDocuments,
     selectOldestUnfinishedCycle,
+    selectUnfinishedCycles,
     decisionEvidenceMismatch,
     executionCompletionEvidenceMatches,
     executionGenerationIsSuperseded,

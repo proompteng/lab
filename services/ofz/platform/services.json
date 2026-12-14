@@ -63,6 +63,11 @@
           "name": "Lab agents"
         },
         {
+          "kind": "atuin.history",
+          "id": "atuin/lab",
+          "name": "Shared command history"
+        },
+        {
           "kind": "kubernetes.namespace",
           "id": "galactic/f4b6e45e-cd1b-426d-acd3-41b50219182e",
           "name": "ofz"
@@ -79,8 +84,8 @@
         },
         {
           "kind": "google.project",
-          "id": "952507162578",
-          "name": "proompteng-ai"
+          "id": "37320590868",
+          "name": "proompteng"
         }
       ],
       "initial_clients": ["tengri-web", "opencode"],

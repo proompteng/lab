@@ -37,9 +37,20 @@ export const parseRunValidationCommands = (runSpec: AgentRunSpecPayload) => {
     .filter(Boolean)
 }
 
+const MEMORY_PROTOCOL_PREFIX = 'AgentRun memory protocol:\n'
+const MEMORY_PROTOCOL_TASK_MARKER = '\n\nTask:\n'
+
+const stripMemoryProtocol = (value: string | undefined) => {
+  if (!value) return value
+  const trimmed = value.trimStart()
+  if (!trimmed.startsWith(MEMORY_PROTOCOL_PREFIX)) return value
+  const markerIndex = trimmed.indexOf(MEMORY_PROTOCOL_TASK_MARKER)
+  return markerIndex >= 0 ? trimmed.slice(markerIndex + MEMORY_PROTOCOL_TASK_MARKER.length) : value
+}
+
 const taskFingerprint = (runSpec: AgentRunSpecPayload) =>
   [
-    runSpec.prompt,
+    stripMemoryProtocol(runSpec.prompt),
     runSpec.implementation?.summary,
     runSpec.implementation?.text,
     runSpec.goal?.objective,

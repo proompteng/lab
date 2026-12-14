@@ -11,6 +11,34 @@ import kotlin.test.assertNull
 
 class ForwarderConfigTest {
   @Test
+  fun `all shared equity bars stream without changing executable quote and trade paths`() {
+    val symbols = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,NVDA,QQQ,SMH,SNDK,SPY,TSLA,WDC"
+    val streamed = "AAPL,AMZN,NVDA,SPY"
+    val latest = "AMD,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,QQQ,SMH,SNDK,TSLA,WDC"
+    val parsed =
+      ForwarderConfig.fromEnv(
+        mapOf(
+          "ALPACA_KEY_ID" to "key",
+          "ALPACA_SECRET_KEY" to "secret",
+          "SYMBOLS" to symbols,
+          "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+          "ALPACA_MARKET_DATA_BARS_SYMBOLS" to symbols,
+          "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to streamed,
+          "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to streamed,
+          "ALPACA_LATEST_SYMBOLS" to latest,
+        ),
+      )
+    val channels = parsed.marketDataFeedConfigs().single().desiredSymbolsByChannel(parsed.staticSymbols)
+    assertEquals(30, channels.values.sumOf { it.size })
+    assertEquals(symbols.split(",").toSet(), channels.getValue("bars").toSet())
+    for (channel in listOf("quotes", "trades")) {
+      assertEquals(streamed.split(",").toSet(), channels.getValue(channel).toSet())
+      assertEquals(symbols.split(",").toSet(), (channels.getValue(channel) + latest.split(",")).toSet())
+    }
+    assertEquals(LatestMarketDataConfig(latest.split(","), 2000, 10_000), parsed.latestMarketData)
+  }
+
+  @Test
   fun `expanded equity source preserves thirty admitted streams and polls only missing completed bars`() {
     val old = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,IWM,LITE,MRVL,MU,NVDA,QQQ,SMH,SNDK,SPY,WDC"
     val added = "GOOGL,INTC,META,MSFT,NFLX,TSLA"
@@ -45,43 +73,6 @@ class ForwarderConfigTest {
   }
 
   @Test
-  fun `IEX qualification keeps the admitted baseline and requires its exact REST-only candidates`() {
-    val all = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,IWM,LITE,MRVL,MU,NVDA,QQQ,SMH,SNDK,SPY,WDC"
-    val admitted = "AAPL,AMZN,IWM,NVDA,QQQ,SMH,SPY"
-    val candidates = "AMD,AVGO,COHR,CRDO,LITE,MRVL,MU,SNDK,WDC"
-    val base =
-      mapOf(
-        "ALPACA_KEY_ID" to "key",
-        "ALPACA_SECRET_KEY" to "secret",
-        "SYMBOLS" to all,
-        "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
-        "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to admitted,
-        "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to admitted,
-        "ALPACA_LATEST_SYMBOLS" to candidates,
-        "ALPACA_IEX_SUBSCRIPTION_QUALIFICATION" to "true",
-      )
-    val config = ForwarderConfig.fromEnv(base)
-    assertEquals(true, config.qualifyIexSubscriptions)
-    assertEquals(candidates.split(","), requireNotNull(config.latestMarketData).symbols)
-    assertEquals(
-      mapOf("trades" to admitted.split(","), "quotes" to admitted.split(","), "bars" to all.split(",")),
-      config.marketDataFeedConfigs().single().desiredSymbolsByChannel(config.staticSymbols),
-    )
-    for (invalid in listOf(
-      mapOf("ALPACA_IEX_SUBSCRIPTION_QUALIFICATION" to "yes"),
-      mapOf("ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars,updatedBars"),
-      mapOf("SUBSCRIBE_BATCH_SIZE" to "8"),
-      mapOf("SUBSCRIBE_BATCH_SIZE" to "15"),
-      mapOf("ALPACA_MARKET_DATA_BARS_SYMBOLS" to all.split(",").reversed().joinToString(",")),
-      mapOf("ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "AAPL,AMZN,IWM,NVDA,QQQ,SMH"),
-      mapOf("ALPACA_LATEST_SYMBOLS" to "AMD,AVGO,COHR,CRDO,LITE,MRVL,MU,SNDK"),
-    )) {
-      assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(base + invalid) }
-    }
-    assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(base - "ALPACA_LATEST_SYMBOLS") }
-  }
-
-  @Test
   fun `latest observations require explicit missing symbols and a bounded single IEX producer`() {
     val base =
       mapOf(
@@ -94,6 +85,10 @@ class ForwarderConfigTest {
     assertEquals(null, ForwarderConfig.fromEnv(base).latestMarketData)
     val enabled = base + ("ALPACA_LATEST_SYMBOLS" to "AMD")
     assertEquals(LatestMarketDataConfig(listOf("AMD"), 2000, 10_000), ForwarderConfig.fromEnv(enabled).latestMarketData)
+    assertEquals(
+      LatestMarketDataConfig(listOf("AMD"), 1000, 10_000),
+      ForwarderConfig.fromEnv(enabled + ("ALPACA_LATEST_POLL_INTERVAL_MS" to "1000")).latestMarketData,
+    )
     for (invalid in listOf(
       mapOf("ALPACA_LATEST_SYMBOLS" to ""),
       mapOf("ALPACA_LATEST_SYMBOLS" to "AMD,AMD"),
@@ -102,6 +97,7 @@ class ForwarderConfigTest {
       mapOf("ALPACA_FEED" to "sip"),
       mapOf("SHARD_COUNT" to "2"),
       mapOf("JANGAR_SYMBOLS_URL" to "https://example.test"),
+      mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "999"),
       mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "100"),
       mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "bad"),
       mapOf("ALPACA_LATEST_MAX_AGE_MS" to "10001"),
@@ -110,6 +106,66 @@ class ForwarderConfigTest {
       assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(enabled + invalid) }
     }
     assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(base + ("ALPACA_LATEST_MAX_AGE_MS" to "1000")) }
+  }
+
+  @Test
+  fun `split latest quote and trade lists allow asymmetric WS channels within thirty IEX units`() {
+    val symbols = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,NVDA,QQQ,SMH,SNDK,SPY,TSLA,WDC"
+    val streamedQuotes = "AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA"
+    val streamedTrades = "NVDA"
+    val latestQuotes = "AMD,AVGO,COHR,CRDO,INTC,IWM,LITE,MRVL,MU,NFLX,QQQ,SMH,SNDK,SPY,WDC"
+    val latestTrades = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,QQQ,SMH,SNDK,SPY,TSLA,WDC"
+    val base =
+      mapOf(
+        "ALPACA_KEY_ID" to "key",
+        "ALPACA_SECRET_KEY" to "secret",
+        "SYMBOLS" to symbols,
+        "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+        "ALPACA_MARKET_DATA_BARS_SYMBOLS" to symbols,
+        "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to streamedQuotes,
+        "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to streamedTrades,
+        "ALPACA_LATEST_QUOTE_SYMBOLS" to latestQuotes,
+        "ALPACA_LATEST_TRADE_SYMBOLS" to latestTrades,
+        "ALPACA_LATEST_POLL_INTERVAL_MS" to "1000",
+      )
+    val parsed = ForwarderConfig.fromEnv(base)
+    val channels = parsed.marketDataFeedConfigs().single().desiredSymbolsByChannel(parsed.staticSymbols)
+    assertEquals(30, channels.values.sumOf { it.size })
+    assertEquals(22, channels.getValue("bars").size)
+    assertEquals(7, channels.getValue("quotes").size)
+    assertEquals(1, channels.getValue("trades").size)
+    val latest = requireNotNull(parsed.latestMarketData)
+    assertEquals(latestQuotes.split(","), latest.quoteSymbols)
+    assertEquals(latestTrades.split(","), latest.tradeSymbols)
+    assertEquals(latestTrades.split(","), latest.symbols)
+    assertEquals(1_000L, latest.pollIntervalMs)
+    assertEquals(10_000L, latest.maximumAgeMs)
+    assertEquals(symbols.split(",").toSet(), (channels.getValue("quotes") + latest.quoteSymbols).toSet())
+    assertEquals(symbols.split(",").toSet(), (channels.getValue("trades") + latest.tradeSymbols).toSet())
+
+    // Single-channel latest configuration is also allowed.
+    val quotesOnly = ForwarderConfig.fromEnv(base - "ALPACA_LATEST_TRADE_SYMBOLS")
+    assertEquals(latestQuotes.split(","), requireNotNull(quotesOnly.latestMarketData).quoteSymbols)
+    assertEquals(emptyList(), requireNotNull(quotesOnly.latestMarketData).tradeSymbols)
+    val tradesOnly = ForwarderConfig.fromEnv(base - "ALPACA_LATEST_QUOTE_SYMBOLS")
+    assertEquals(emptyList(), requireNotNull(tradesOnly.latestMarketData).quoteSymbols)
+    assertEquals(latestTrades.split(","), requireNotNull(tradesOnly.latestMarketData).tradeSymbols)
+
+    for (invalid in listOf(
+      mapOf("ALPACA_LATEST_SYMBOLS" to latestQuotes),
+      mapOf("ALPACA_LATEST_QUOTE_SYMBOLS" to ""),
+      mapOf("ALPACA_LATEST_TRADE_SYMBOLS" to ""),
+      mapOf("ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD,AMD"),
+      mapOf("ALPACA_LATEST_TRADE_SYMBOLS" to "AMD,AMD"),
+      mapOf("ALPACA_LATEST_QUOTE_SYMBOLS" to "UNREQUESTED"),
+      mapOf("ALPACA_LATEST_TRADE_SYMBOLS" to "UNREQUESTED"),
+      mapOf("ALPACA_LATEST_QUOTE_SYMBOLS" to "AAPL"),
+      mapOf("ALPACA_LATEST_TRADE_SYMBOLS" to "NVDA"),
+      mapOf("SHARD_COUNT" to "2"),
+      mapOf("JANGAR_SYMBOLS_URL" to "https://example.test"),
+    )) {
+      assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(base + invalid) }
+    }
   }
 
   private val authoritativeUniverse =
@@ -133,15 +189,10 @@ class ForwarderConfigTest {
     )
 
   @Test
-  fun `preserves the supported sip core feed when observations are disabled`() {
+  fun `configures a small consolidated sip lane without a raised budget`() {
     val cfg =
       ForwarderConfig.fromEnv(
-        mapOf(
-          "ALPACA_KEY_ID" to "key",
-          "ALPACA_SECRET_KEY" to "secret",
-          "ALPACA_FEED" to "sip",
-          "SYMBOLS" to "AAPL",
-        ),
+        sipTestEnv(listOf("AAPL")),
       )
 
     val runtime = cfg.marketDataFeedConfigs().single()
@@ -182,12 +233,8 @@ class ForwarderConfigTest {
   fun `keeps consolidated sip core data separate from delayed observation data`() {
     val cfg =
       ForwarderConfig.fromEnv(
-        mapOf(
-          "ALPACA_KEY_ID" to "key",
-          "ALPACA_SECRET_KEY" to "secret",
-          "ALPACA_FEED" to "sip",
-          "ALPACA_OBSERVATION_FEEDS" to "delayed_sip",
-        ) + authoritativeUniverse + observationTopics,
+        sipTestEnv(listOf("AAPL", "AMZN", "IWM", "NVDA", "QQQ", "SMH", "SPY")) +
+          ("ALPACA_OBSERVATION_FEEDS" to "delayed_sip") + observationTopics,
       )
 
     val runtimes = cfg.marketDataFeedConfigs()

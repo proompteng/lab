@@ -1,5 +1,8 @@
 name: dorvud-ci
 
+permissions:
+  contents: read
+
 on:
   # Run once for PRs targeting main; push runs only on main to avoid double CI for PR branches.
   pull_request:
@@ -7,6 +10,8 @@ on:
     paths:
       - 'services/dorvud/**'
       - 'services/bayn/src/market-data/features/fixtures/**'
+      - '.github/workflows/dorvud.yml'
+  workflow_call:
   push:
     branches: [main]
     paths:
@@ -15,28 +20,56 @@ on:
       - '.github/workflows/dorvud.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: dorvud-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Java 25
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 25
           cache: gradle
 
-      - name: Run ktlint
-        run: ./gradlew ktlintCheck
+      - name: Run ktlint and Dorvud tests
+        shell: bash
         working-directory: services/dorvud
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp "${RUNNER_TEMP:-/tmp}/dorvud-gradle.XXXXXX.log")"
+          trap 'rm -f "${log_file}"' EXIT
 
-      - name: Run Dorvud tests
-        run: ./gradlew :platform:test :websockets:test :technical-analysis:test :technical-analysis-flink:test :hyperliquid-feed:test :webull-feed:test
-        working-directory: services/dorvud
+          for attempt in 1 2 3; do
+            rc=0
+            ./gradlew \
+              --parallel \
+              --build-cache \
+              --max-workers=4 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000 \
+              -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+              ktlintCheck \
+              :platform:test \
+              :websockets:test \
+              :technical-analysis:test \
+              :technical-analysis-flink:test \
+              :hyperliquid-feed:test \
+              :webull-feed:test 2>&1 | tee "${log_file}" || rc=$?
+            if [[ "${rc}" -eq 0 ]]; then
+              exit 0
+            fi
+            if [[ "${attempt}" -lt 3 ]] && grep -Eq 'Received status code (429|502|503|504) from server' "${log_file}"; then
+              backoff=$((attempt * 15))
+              echo "Gradle hit a transient repository HTTP error on attempt ${attempt}; retrying in ${backoff}s..." >&2
+              sleep "${backoff}"
+              continue
+            fi
+            exit "${rc}"
+          done

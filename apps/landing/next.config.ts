@@ -6,6 +6,8 @@ const nextConfig: NextConfig = {
   output: 'standalone',
   experimental: {
     useTypeScriptCli: true,
+    // A resumed guest can have an incomplete on-disk task graph. Keep preview HMR in memory.
+    turbopackFileSystemCacheForDev: process.env.TENGRI_LOCAL_PREVIEW !== '1',
   },
   transpilePackages: ['@proompteng/design'],
   async headers() {

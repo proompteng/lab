@@ -1,3 +1,5 @@
+import { getNextSnapshot } from 'xstate'
+import { brokerConnectionMachine, projectBrokerConnection } from './connection'
 import { describe, expect, test } from 'bun:test'
 
 import { Redacted, Result } from 'effect'
@@ -171,4 +173,36 @@ describe('BrokerConnection decoding', () => {
       }
     })
   }
+})
+
+test('broker probes can recover from every prior connection state without weakening identity or permissions', () => {
+  const expectedAccountId = 'expected'
+  const available = (accountId: string, permissionError: string | null) =>
+    ({ _tag: 'Available', value: { accountId, permissionError } }) as const
+  const observations = [
+    [{ _tag: 'Unavailable', error: 'unavailable' }, 'Unavailable'],
+    [available('different', null), 'AccountMismatch'],
+    [available('different', 'permission'), 'AccountMismatch'],
+    [available(expectedAccountId, 'permission'), 'PermissionDenied'],
+    [available(expectedAccountId, null), 'Usable'],
+  ] as const
+  for (const value of ['Unchecked', 'Usable', 'Unavailable', 'AccountMismatch', 'PermissionDenied'] as const) {
+    const state = brokerConnectionMachine.resolveState({ value })
+    for (const [observation, next] of observations) {
+      expect(
+        getNextSnapshot(brokerConnectionMachine, state, { type: 'PROBE', expectedAccountId, observation }).value,
+      ).toBe(next)
+    }
+  }
+  const mismatch = projectBrokerConnection(
+    null,
+    { expectedAccountId, executionEligible: false, executionDisabledReason: null },
+    available('different', null),
+    null,
+  )
+  expect(mismatch).toMatchObject({
+    accountBound: false,
+    readAvailable: true,
+    error: 'Alpaca account identity drift detected',
+  })
 })

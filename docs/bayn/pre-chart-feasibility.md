@@ -44,7 +44,7 @@ Build the verifier for Node and run it with the pinned Node runtime. Production 
 this historical-image verification directly under Bun does not reproduce production PNG hashes.
 
 ```sh
-bun build services/bayn/tools/verify-entry-feasibility.ts \
+bun build services/bayn/tools/research/execution/verify-entry-feasibility.ts \
   --target=node --external tigerbeetle-node --external @platformatic/kafka \
   --outfile services/bayn/dist/verify-entry-feasibility.mjs
 node services/bayn/dist/verify-entry-feasibility.mjs <existing-native-export.ndjson.gz> <new-report.json>
@@ -70,7 +70,7 @@ chart request hash. Original source-infeasible handoffs and incomplete provider 
 reader before probing; a failed or absent chart result cannot count as a preserved funded proposal. All probe provider
 branches terminate at local sentinels. The probe cannot dispatch a model request or submit an order.
 
-Run `bun test tools/verify-entry-feasibility.test.ts` from `services/bayn` for current equity and crypto questions,
+Run `bun test tools/research/execution/verify-entry-feasibility.test.ts` from `services/bayn` for current equity and crypto questions,
 missing-checkpoint rejection, authenticated undispatched costs, and retained financial evidence.
 
 ## Rollout and recovery

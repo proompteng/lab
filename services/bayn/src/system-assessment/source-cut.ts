@@ -1,3 +1,4 @@
+import { Be30CommandSchema } from '../execution/be30'
 import { AccountMarkSchema } from './valuation'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
@@ -21,8 +22,41 @@ import { ProtectionIntentEvidenceSchema } from './execution-plans'
 import { ControllerPassEvidenceSchema } from './decision-work'
 import { JevBatchPlanSchema, JevBatchResultSchema } from '../jev/batch'
 import { JevObservationSchema } from '../jev/observation-contract'
+import { IntradayAlphaObservationSchema } from '../strategy/intraday-alpha/observation'
+import { RecordedAlphaBaselinePreparationSchema } from '../observe-composition/alpha-baseline-preparation'
 
-export const SystemSourceCutSchema = Schema.Struct({
+export const RetainedSystemDurableObservationSchema = Schema.Struct({
+  kind: Schema.Literals(['DECISION', 'RECONCILIATION', 'MUTATION', 'CONTROLLER', 'BATCH']),
+  sourceHash: Sha256Schema,
+  sourceAt: UtcInstantSchema,
+  witnessedAt: UtcInstantSchema,
+  correct: Schema.Boolean,
+})
+
+export const SystemDurableObservationSchema = Schema.Struct({
+  ...RetainedSystemDurableObservationSchema.fields,
+  kind: Schema.Literals(['DECISION', 'RECONCILIATION', 'MUTATION', 'CONTROLLER', 'BATCH', 'ALPHA_OBSERVATION']),
+})
+
+export const PreparedAlphaSystemDurableObservationSchema = Schema.Struct({
+  ...SystemDurableObservationSchema.fields,
+  kind: Schema.Literals([
+    'DECISION',
+    'RECONCILIATION',
+    'MUTATION',
+    'CONTROLLER',
+    'BATCH',
+    'ALPHA_OBSERVATION',
+    'ALPHA_BASELINE',
+  ]),
+})
+
+export const AlphaObservationEvidenceSchema = Schema.Struct({
+  contentHash: Sha256Schema,
+  payload: IntradayAlphaObservationSchema,
+})
+
+export const RetainedSystemSourceCutSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.system-source-cut.v4'),
   registrationHash: Sha256Schema,
   asOf: UtcInstantSchema,
@@ -76,25 +110,39 @@ export const SystemSourceCutSchema = Schema.Struct({
       sourceHash: Sha256Schema,
       eventId: Sha256Schema,
       order: OrderSchema,
+      be30: Schema.optionalKey(Be30CommandSchema),
       occurredAt: UtcInstantSchema,
     }),
   ),
   accountMarks: Schema.Array(AccountMarkSchema),
   controllerPasses: Schema.Array(ControllerPassEvidenceSchema),
-  durableObservations: Schema.Array(
-    Schema.Struct({
-      kind: Schema.Literals(['DECISION', 'RECONCILIATION', 'MUTATION', 'CONTROLLER', 'BATCH']),
-      sourceHash: Sha256Schema,
-      sourceAt: UtcInstantSchema,
-      witnessedAt: UtcInstantSchema,
-      correct: Schema.Boolean,
-    }),
-  ),
+  durableObservations: Schema.Array(RetainedSystemDurableObservationSchema),
   sourceMaterial: Schema.Unknown,
   sourceMaterialHash: Sha256Schema,
 })
 
+export const StrategyBoundSystemSourceCutSchema = Schema.Struct({
+  ...RetainedSystemSourceCutSchema.fields,
+  schemaVersion: Schema.Literal('bayn.system-source-cut.v5'),
+  alphaObservations: Schema.Array(AlphaObservationEvidenceSchema),
+  durableObservations: Schema.Array(SystemDurableObservationSchema),
+})
+
+export const PreparedAlphaSystemSourceCutSchema = Schema.Struct({
+  ...StrategyBoundSystemSourceCutSchema.fields,
+  schemaVersion: Schema.Literal('bayn.system-source-cut.v6'),
+  alphaBaselinePreparations: Schema.Array(RecordedAlphaBaselinePreparationSchema),
+  durableObservations: Schema.Array(PreparedAlphaSystemDurableObservationSchema),
+})
+
+export const SystemSourceCutSchema = Schema.Union([
+  RetainedSystemSourceCutSchema,
+  StrategyBoundSystemSourceCutSchema,
+  PreparedAlphaSystemSourceCutSchema,
+])
+
 export type SystemSourceCut = typeof SystemSourceCutSchema.Type
+export type RetainedSystemSourceCut = typeof RetainedSystemSourceCutSchema.Type
 
 export const persistSystemSourceCut = (input: unknown) =>
   Effect.gen(function* () {

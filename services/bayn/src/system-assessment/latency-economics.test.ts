@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import { AssetClass, AssetExchange, AssetStatus } from '../broker/alpaca/model'
+import { AssetClass, AssetExchange, AssetStatus, OrderStatus } from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
 import { makeReplayBroker } from '../intraday-replay/broker'
@@ -11,13 +11,17 @@ import { makeReplayBrokerCheckpoint, type ReplayBrokerEvidenceConfig } from '../
 import { createReplayLedger } from '../intraday-replay/ledger'
 import { type ReplayInferenceCall } from '../intraday-replay/inference-timing'
 import { equityMarketProfile } from '../jev/markets'
-import { JevResearchPolicy, JevAcceptanceVersion } from '../jev/acceptance'
+import { JevResearchPolicy, JevAcceptanceVersion, retainedJevResearchPolicies } from '../jev/acceptance'
 import { nativeJevInference } from '../jev/native.test-support'
 import { prepareJevRequest } from '../jev/contract'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
 import { assessmentFixture, registrationFixture, testHash } from './fixtures.test-support'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
-import { ReplaySessionCostsSchema, reproduceReplaySessionEconomics } from './latency-economics'
+import {
+  ReplaySessionCostsSchema,
+  reproduceReplaySessionEconomics,
+  reproduceSessionEconomics,
+} from './latency-economics'
 import { CostAllocationPlanSchema } from './cost-allocation'
 
 const fixture = (policy: JevResearchPolicy = JevResearchPolicy.Candidate, historical = false) => {
@@ -140,8 +144,38 @@ const fixture = (policy: JevResearchPolicy = JevResearchPolicy.Candidate, histor
   return { input, registration, config, checkpoint, costs, call, evaluate, verifiedSources }
 }
 
+test('only BE30 replays settle a superseded stop, never a working successor', () => {
+  const f = fixture()
+  const at = f.registration.calendar.sessions[0]?.openAt
+  if (at === undefined) throw new Error('Missing opening session')
+  const evaluate = (status: OrderStatus, be30: boolean) =>
+    reproduceSessionEconomics(
+      f.registration,
+      {
+        openingCashMicros: f.config.openingCashMicros,
+        feeModel: f.config.protocol.executionModel,
+        feeMultiplierPpm: f.config.assumptions.feeMultiplierPpm,
+        ...(be30 ? { stopReplacement: 'BE30' as const } : {}),
+      },
+      {
+        ...f.checkpoint,
+        state: {
+          ...f.checkpoint.state,
+          orders: [OrderStatus.Replaced, status].map((status) => ({
+            order: { status, submittedAt: at, updatedAt: at },
+          })),
+        },
+      },
+      f.costs,
+      f.verifiedSources,
+    )
+  expect(Result.isFailure(evaluate(OrderStatus.Canceled, false))).toBe(true)
+  expect(Result.isFailure(evaluate(OrderStatus.New, true))).toBe(true)
+  expect(Result.getOrThrow(evaluate(OrderStatus.Canceled, true)).complete).toBe(true)
+})
+
 test('zero-trade stress retains every registered session and produces a fully costed operating loss', () => {
-  for (const policy of Object.values(JevResearchPolicy)) {
+  for (const policy of retainedJevResearchPolicies) {
     const f = fixture(policy)
     const result = Result.getOrThrow(f.evaluate())
     expect(result.complete).toBe(true)

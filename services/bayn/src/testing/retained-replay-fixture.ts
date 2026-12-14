@@ -35,6 +35,7 @@ export const retainReplayArrivals = (
 ) => {
   const events = arrivals.toSorted((a, b) => compareArrivalPositions(arrivalPosition(a), arrivalPosition(b)))
   const body = events.map((event) => JSON.stringify(event)).join('\n') + '\n'
+  const gzipped = gzipSync(body)
   const positions = new Map<
     string,
     { topic: string; partition: number; startOffset: string; endOffsetExclusive: string }
@@ -53,7 +54,7 @@ export const retainReplayArrivals = (
     schemaVersion: 'bayn.backtest-source.v2',
     encoding: 'ndjson-gzip',
     transport: 'captured-kafka',
-    dataSha256: sha256(gzipSync(body)),
+    dataSha256: sha256(gzipped),
     recordCount: events.length,
     firstAvailableAtMs: events[0]?.availableAtMs ?? 0,
     lastAvailableAtMs: events.at(-1)?.availableAtMs ?? 0,
@@ -73,7 +74,7 @@ export const retainReplayArrivals = (
         positions.get(`${topic}:${partition}`) ?? { topic, partition, startOffset: '0', endOffsetExclusive: '0' },
     ),
   }
-  return { body, manifest: complete, capture: retainedReplayCaptureFixture(complete), events }
+  return { body, gzipped, manifest: complete, capture: retainedReplayCaptureFixture(complete), events }
 }
 
 const retainedReplayFromSimulation = <

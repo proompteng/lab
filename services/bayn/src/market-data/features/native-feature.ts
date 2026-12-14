@@ -15,6 +15,17 @@ import { MarketFeatureFailure } from './feature-core'
 export const NativeMarketFeatureSchema = Schema.Union([RollingMarketFeatureSchema, CryptoMarketFeatureSchema])
 export type NativeMarketFeature = RollingMarketFeature | CryptoMarketFeature
 
+const decodeRetainedCryptoBar = Schema.decodeUnknownResult(
+  Schema.Struct({
+    o: Schema.Finite,
+    h: Schema.Finite,
+    l: Schema.Finite,
+    c: Schema.Finite,
+    v: Schema.Finite,
+    vw: Schema.optionalKey(Schema.Finite),
+  }),
+)
+
 export const rollingWindowStartMs = (feature: NativeMarketFeature) =>
   isCryptoMarketFeature(feature) ? feature.material.windowEndMs - 30 * 60_000 : feature.material.windowStartMs
 
@@ -58,18 +69,7 @@ export const nativeFeatureMatchesBars = (
         catch: (cause) =>
           new MarketFeatureFailure({ reason: 'schema', message: 'retained crypto payload is not JSON', cause }),
       }).pipe(
-        Result.flatMap(
-          Schema.decodeUnknownResult(
-            Schema.Struct({
-              o: Schema.Finite,
-              h: Schema.Finite,
-              l: Schema.Finite,
-              c: Schema.Finite,
-              v: Schema.Finite,
-              vw: Schema.optionalKey(Schema.Finite),
-            }),
-          ),
-        ),
+        Result.flatMap(decodeRetainedCryptoBar),
         Result.mapError(
           (cause) => new MarketFeatureFailure({ reason: 'schema', message: 'invalid retained crypto bar', cause }),
         ),

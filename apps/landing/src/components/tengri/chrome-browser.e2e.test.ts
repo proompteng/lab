@@ -122,6 +122,7 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
       const response = await request.post('http://127.0.0.1:18082/_test/revoke', { data: action })
       expect(response.ok()).toBeTruthy()
     } else if (action.action === 'list-files') result = { path: action.path, entries: [] }
+    else if (action.action === 'find-preview-apps') result = { ports: [], path: '', snapshot: '' }
     else if (action.action === 'codex-account')
       result = { authenticated: true, email: 'browser@example.test', plan: 'pro' }
     else if (action.action === 'codex-login-status') result = { active: false }
@@ -215,17 +216,26 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   await expect.poll(async () => (await state()).submitted?.message).toBe('Human input works')
   await frame.getByRole('button', { name: 'Let agent use browser', exact: true }).click()
   await expect(frame.getByRole('button', { name: 'Take control', exact: true })).toBeVisible()
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const desktopOrigin = new URL(page.url()).origin
+  await context.grantPermissions(['clipboard-write'], { origin: desktopOrigin })
+  await context.grantPermissions(['clipboard-write'], { origin: browserOrigin })
   await page.evaluate(() => navigator.clipboard.writeText('Clipboard input works'))
   await page.keyboard.press(`${modifier}+a`)
   await page.keyboard.press(`${modifier}+v`)
   await expect.poll(async () => (await state()).input?.message).toBe('Clipboard input works')
   await page.keyboard.press('Enter')
   await expect.poll(async () => (await state()).submitted?.message).toBe('Clipboard input works')
+  await context.grantPermissions(['clipboard-read'], { origin: desktopOrigin })
+  await page.evaluate(() => navigator.clipboard.writeText('Host clipboard before guest copy'))
+  await page.keyboard.press(`${modifier}+a`)
+  await page.keyboard.type('Copied from guest Chrome')
+  await expect.poll(async () => (await state()).input?.message).toBe('Copied from guest Chrome')
   await page.keyboard.press(`${modifier}+a`)
   await page.keyboard.press(`${modifier}+c`)
-  await frame.getByRole('button', { name: 'Copy selected text', exact: true }).click()
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Clipboard input works')
+  const copySelection = frame.getByRole('button', { name: 'Copy selected text', exact: true })
+  await expect(copySelection).toBeVisible()
+  await copySelection.click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Copied from guest Chrome')
   const screenshot = await computer({ action: 'screenshot' })
   expect(screenshot.isError, screenshot.isError ? JSON.stringify(screenshot.content) : undefined).not.toBe(true)
   expect(screenshot.structuredContent.width).toBeGreaterThan(500)
@@ -235,6 +245,31 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
   const bytes = Buffer.from(image.data, 'base64')
   expect(bytes.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   await testInfo.attach('agent-sees-shared-chromium', { body: bytes, contentType: 'image/png' })
+
+  const passwordUrl = `http://127.0.0.1:8080/_test/site?password=1&run=${Date.now()}`
+  const passwordPage = await computer({ action: 'navigate', url: passwordUrl })
+  expect(passwordPage.isError, JSON.stringify(passwordPage.content)).not.toBe(true)
+  await expect.poll(async () => (await state()).loaded).toMatchObject({ url: passwordUrl, inputType: 'password' })
+  await context.clearPermissions()
+  await context.grantPermissions(['clipboard-write'], { origin: desktopOrigin })
+  await context.grantPermissions(['clipboard-write'], { origin: browserOrigin })
+  await canvas.focus()
+  await expect(
+    frame.locator('#screen').evaluate(async () => {
+      try {
+        await navigator.clipboard.readText()
+        return null
+      } catch (error) {
+        return (error as DOMException).name
+      }
+    }),
+  ).resolves.toBe('NotAllowedError')
+  const testPassword = 'fixture-only 密碼! ☕'
+  await page.evaluate((text) => navigator.clipboard.writeText(text), testPassword)
+  await page.keyboard.press(`${modifier}+v`)
+  await expect.poll(async () => (await state()).input?.message).toBe(testPassword)
+  await expect(frame.locator('#status')).toBeHidden()
+
   const agentUrl = `http://127.0.0.1:8080/_test/site?agent=1&language=世界&run=${Date.now()}`
   const navigated = await computer({ action: 'navigate', url: agentUrl })
   expect(navigated.isError, JSON.stringify(navigated.content)).not.toBe(true)
@@ -359,6 +394,14 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
     await externalRequest.dispose()
   }
   await expect.poll(() => sockets.length > 0 && sockets.every((socket) => socket.isClosed())).toBe(true)
+  await agent.getByRole('button', { name: 'Show app preview', exact: true }).click()
+  const sidebarUrl = 'http://side-browser.test:8080/_test/site?from=NewTab&run=' + Date.now()
+  const search = agent.getByRole('textbox', { name: 'Search files or enter a URL' })
+  await search.fill(sidebarUrl)
+  await search.press('Enter')
+  await expect.poll(async () => (await state()).loaded?.url, { timeout: 45_000 }).toBe(sidebarUrl)
+  await agent.getByRole('button', { name: 'Close preview', exact: true }).click()
+  await expect.poll(() => sockets.every((socket) => socket.isClosed())).toBe(true)
   await page.getByRole('button', { name: 'Open Chrome', exact: true }).click()
   await expect(frame.locator('#screen')).toHaveAttribute('data-connected', 'true')
   await computer({ action: 'navigate', url: 'http://127.0.0.1:8080/_test/site?reopened=1' })

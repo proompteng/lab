@@ -51,10 +51,21 @@ spec:
               admin_password = require_env('KEYCLOAK_ADMIN_PASSWORD')
               client_id = require_env('AGENTS_SHELL_OIDC_CLIENT_ID')
               client_secret = require_env('AGENTS_SHELL_OIDC_CLIENT_SECRET')
+              local_client_id = require_env('AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID')
               resource_audience = require_env('AGENTS_SHELL_RESOURCE_AUDIENCE')
               chatgpt_username = require_env('AGENTS_SHELL_CHATGPT_USERNAME')
               chatgpt_email = require_env('AGENTS_SHELL_CHATGPT_EMAIL')
               chatgpt_password = require_env('AGENTS_SHELL_CHATGPT_PASSWORD')
+              local_offline_usernames = [
+                value.strip()
+                for value in os.environ.get('AGENTS_SHELL_LOCAL_OFFLINE_USERNAMES', '').split(',')
+                if value.strip()
+              ]
+              local_offline_emails = [
+                value.strip()
+                for value in os.environ.get('AGENTS_SHELL_LOCAL_OFFLINE_EMAILS', '').split(',')
+                if value.strip()
+              ]
 
 
               def request(method, path, token=None, data=None, expected=(200,)):
@@ -119,45 +130,6 @@ spec:
                   time.sleep(5)
 
               clients_path = f'/admin/realms/{realm_path}/clients'
-              client_doc = {
-                'clientId': client_id,
-                'name': 'ChatGPT agents-shell',
-                'description': 'OAuth client for the ChatGPT agents-shell MCP connector.',
-                'enabled': True,
-                'protocol': 'openid-connect',
-                'publicClient': False,
-                'clientAuthenticatorType': 'client-secret',
-                'secret': client_secret,
-                'standardFlowEnabled': True,
-                'directAccessGrantsEnabled': False,
-                'implicitFlowEnabled': False,
-                'serviceAccountsEnabled': False,
-                'fullScopeAllowed': False,
-                'redirectUris': ['https://chatgpt.com/connector_platform_oauth_redirect'],
-                'webOrigins': ['https://chatgpt.com'],
-                'attributes': {
-                  'access.token.lifespan': '28800',
-                  'client.session.idle.timeout': '28800',
-                  'client.session.max.lifespan': '86400',
-                  'pkce.code.challenge.required': 'true',
-                  'pkce.code.challenge.method': 'S256',
-                },
-              }
-
-              query_client_id = urllib.parse.quote(client_id, safe='')
-              clients = request('GET', f'{clients_path}?clientId={query_client_id}', token=token)
-              if clients:
-                client_resource_id = clients[0]['id']
-                existing_client = request('GET', f'{clients_path}/{client_resource_id}', token=token)
-                existing_client.update(client_doc)
-                request('PUT', f'{clients_path}/{client_resource_id}', token=token, data=existing_client, expected=(204,))
-              else:
-                request('POST', clients_path, token=token, data=client_doc, expected=(201, 204))
-                clients = request('GET', f'{clients_path}?clientId={query_client_id}', token=token)
-                if not clients:
-                  raise RuntimeError(f'Failed to resolve Keycloak client resource ID for {client_id}')
-                client_resource_id = clients[0]['id']
-
               client_scopes_path = f'/admin/realms/{realm_path}/client-scopes'
               existing_scopes = request('GET', client_scopes_path, token=token)
               scope_ids = {}
@@ -180,29 +152,6 @@ spec:
                 scope_ids[scope_name] = match['id']
 
               default_scope_names = {'agents-shell.read', 'agents-shell.write', 'offline_access'}
-              for scope_name, scope_id in scope_ids.items():
-                scope_path_kind = 'default-client-scopes' if scope_name in default_scope_names else 'optional-client-scopes'
-                other_scope_path_kind = 'optional-client-scopes' if scope_name in default_scope_names else 'default-client-scopes'
-                scope_id_quoted = urllib.parse.quote(scope_id, safe='')
-                request(
-                  'DELETE',
-                  f'{clients_path}/{client_resource_id}/{other_scope_path_kind}/{scope_id_quoted}',
-                  token=token,
-                  expected=(204, 404),
-                )
-                request(
-                  'PUT',
-                  f'{clients_path}/{client_resource_id}/{scope_path_kind}/{scope_id_quoted}',
-                  token=token,
-                  expected=(204, 409),
-                )
-
-              mapper_path = f'{clients_path}/{client_resource_id}/protocol-mappers/models'
-              for mapper in request('GET', mapper_path, token=token):
-                if mapper.get('name') == 'agents-shell-audience':
-                  mapper_id = urllib.parse.quote(mapper['id'], safe='')
-                  request('DELETE', f'{mapper_path}/{mapper_id}', token=token, expected=(204,))
-
               mapper_doc = {
                 'name': 'agents-shell-audience',
                 'protocol': 'openid-connect',
@@ -217,15 +166,111 @@ spec:
                   'lightweight.claim': 'false',
                 },
               }
-              request('POST', mapper_path, token=token, data=mapper_doc, expected=(201, 204))
 
-              configured = [
-                mapper
-                for mapper in request('GET', mapper_path, token=token)
-                if mapper.get('name') == 'agents-shell-audience'
-              ]
-              if len(configured) != 1 or configured[0].get('config', {}) != mapper_doc['config']:
-                raise RuntimeError(f'Failed to configure agents-shell audience mapper: {configured!r}')
+              def reconcile_client(client_doc):
+                target_client_id = client_doc['clientId']
+                query_client_id = urllib.parse.quote(target_client_id, safe='')
+                clients = request('GET', f'{clients_path}?clientId={query_client_id}', token=token)
+                if clients:
+                  client_resource_id = clients[0]['id']
+                  existing_client = request('GET', f'{clients_path}/{client_resource_id}', token=token)
+                  existing_client.update(client_doc)
+                  if client_doc.get('publicClient'):
+                    existing_client.pop('secret', None)
+                  request('PUT', f'{clients_path}/{client_resource_id}', token=token, data=existing_client, expected=(204,))
+                else:
+                  request('POST', clients_path, token=token, data=client_doc, expected=(201, 204))
+                  clients = request('GET', f'{clients_path}?clientId={query_client_id}', token=token)
+                  if not clients:
+                    raise RuntimeError(f'Failed to resolve Keycloak client resource ID for {target_client_id}')
+                  client_resource_id = clients[0]['id']
+
+                for scope_name, scope_id in scope_ids.items():
+                  scope_path_kind = 'default-client-scopes' if scope_name in default_scope_names else 'optional-client-scopes'
+                  other_scope_path_kind = 'optional-client-scopes' if scope_name in default_scope_names else 'default-client-scopes'
+                  scope_id_quoted = urllib.parse.quote(scope_id, safe='')
+                  request(
+                    'DELETE',
+                    f'{clients_path}/{client_resource_id}/{other_scope_path_kind}/{scope_id_quoted}',
+                    token=token,
+                    expected=(204, 404),
+                  )
+                  request(
+                    'PUT',
+                    f'{clients_path}/{client_resource_id}/{scope_path_kind}/{scope_id_quoted}',
+                    token=token,
+                    expected=(204, 409),
+                  )
+
+                mapper_path = f'{clients_path}/{client_resource_id}/protocol-mappers/models'
+                for mapper in request('GET', mapper_path, token=token):
+                  if mapper.get('name') == 'agents-shell-audience':
+                    mapper_id = urllib.parse.quote(mapper['id'], safe='')
+                    request('DELETE', f'{mapper_path}/{mapper_id}', token=token, expected=(204,))
+
+                request('POST', mapper_path, token=token, data=mapper_doc, expected=(201, 204))
+
+                configured = [
+                  mapper
+                  for mapper in request('GET', mapper_path, token=token)
+                  if mapper.get('name') == 'agents-shell-audience'
+                ]
+                if len(configured) != 1 or configured[0].get('config', {}) != mapper_doc['config']:
+                  raise RuntimeError(
+                    f'Failed to configure agents-shell audience mapper for {target_client_id}: {configured!r}',
+                  )
+
+              reconcile_client(
+                {
+                  'clientId': client_id,
+                  'name': 'ChatGPT agents-shell',
+                  'description': 'OAuth client for the ChatGPT agents-shell MCP connector.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': False,
+                  'clientAuthenticatorType': 'client-secret',
+                  'secret': client_secret,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': ['https://chatgpt.com/connector_platform_oauth_redirect'],
+                  'webOrigins': ['https://chatgpt.com'],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
+
+              reconcile_client(
+                {
+                  'clientId': local_client_id,
+                  'name': 'Local agents-shell',
+                  'description': 'Public PKCE OAuth client for local workstation agents-shell MCP bridges.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': True,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': ['http://127.0.0.1/callback'],
+                  'webOrigins': [],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
 
               users_path = f'/admin/realms/{realm_path}/users'
               query_username = urllib.parse.urlencode({'username': chatgpt_username, 'exact': 'true'})
@@ -270,21 +315,39 @@ spec:
                 f'/admin/realms/{realm_path}/roles/offline_access',
                 token=token,
               )
-              assigned_realm_roles = request(
-                'GET',
-                f'{users_path}/{urllib.parse.quote(user_resource_id, safe="")}/role-mappings/realm',
-                token=token,
-              )
-              if not any(role.get('name') == 'offline_access' for role in assigned_realm_roles):
-                request(
-                  'POST',
-                  f'{users_path}/{urllib.parse.quote(user_resource_id, safe="")}/role-mappings/realm',
-                  token=token,
-                  data=[{'id': offline_access_role['id'], 'name': offline_access_role['name']}],
-                  expected=(204,),
-                )
 
-              print(f'Configured Keycloak client {client_id} and user {chatgpt_username} in realm {realm}')
+              def ensure_offline_access_role(target_user_id):
+                assigned_realm_roles = request(
+                  'GET',
+                  f'{users_path}/{urllib.parse.quote(target_user_id, safe="")}/role-mappings/realm',
+                  token=token,
+                )
+                if not any(role.get('name') == 'offline_access' for role in assigned_realm_roles):
+                  request(
+                    'POST',
+                    f'{users_path}/{urllib.parse.quote(target_user_id, safe="")}/role-mappings/realm',
+                    token=token,
+                    data=[{'id': offline_access_role['id'], 'name': offline_access_role['name']}],
+                    expected=(204,),
+                  )
+
+              ensure_offline_access_role(user_resource_id)
+
+              local_user_ids = set()
+              for username in local_offline_usernames:
+                query = urllib.parse.urlencode({'username': username, 'exact': 'true'})
+                for user in request('GET', f'{users_path}?{query}', token=token):
+                  local_user_ids.add(user['id'])
+              for email in local_offline_emails:
+                query = urllib.parse.urlencode({'email': email, 'exact': 'true'})
+                for user in request('GET', f'{users_path}?{query}', token=token):
+                  local_user_ids.add(user['id'])
+              for local_user_id in sorted(local_user_ids):
+                ensure_offline_access_role(local_user_id)
+
+              print(
+                f'Configured Keycloak clients {client_id} and {local_client_id} and user {chatgpt_username} in realm {realm}',
+              )
               PY
           securityContext:
             allowPrivilegeEscalation: false
@@ -304,6 +367,12 @@ spec:
               value: master
             - name: AGENTS_SHELL_RESOURCE_AUDIENCE
               value: https://agents-shell.proompteng.ai
+            - name: AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID
+              value: agents-shell-local
+            - name: AGENTS_SHELL_LOCAL_OFFLINE_USERNAMES
+              value: admin
+            - name: AGENTS_SHELL_LOCAL_OFFLINE_EMAILS
+              value: greg@proompteng.ai
             - name: AGENTS_SHELL_CHATGPT_USERNAME
               value: agents-shell-chatgpt
             - name: AGENTS_SHELL_CHATGPT_EMAIL

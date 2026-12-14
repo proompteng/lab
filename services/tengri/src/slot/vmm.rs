@@ -369,7 +369,7 @@ pub async fn guest_command(path: &Path, command: &Value) -> anyhow::Result<Value
         .instrument(span.clone()),
     )
     .await
-    .context("guest lifecycle timed out")
+    .context(super::GUEST_LIFECYCLE_TIMEOUT)
     .and_then(|result| result);
     if result.is_err() {
         span.set_status(opentelemetry::trace::Status::error("Operation failed"));
@@ -391,18 +391,33 @@ async fn wait_guest(path: &Path, allowance: Duration) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn evict_memory(path: &Path) -> anyhow::Result<()> {
+fn advise_dontneed(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(path)?;
-    let size = usize::try_from(file.metadata()?.len())?;
-    ensure!(size > 0, "empty memory snapshot");
-    let fd = file.as_raw_fd();
-    let result = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED) };
+    let result = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     if result != 0 {
-        return Err(std::io::Error::from_raw_os_error(result))
-            .context("evict sleeping snapshot pages");
+        return Err(std::io::Error::from_raw_os_error(result));
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn shed_clean_pages(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open {} for cache release", path.display()))?;
+    advise_dontneed(&file).with_context(|| {
+        format!(
+            "advise kernel to drop clean cache pages for {}",
+            path.display()
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn resident_bytes(file: &std::fs::File, size: usize) -> anyhow::Result<usize> {
+    use std::os::fd::AsRawFd;
+    ensure!(size > 0, "empty file has no resident pages");
     let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    ensure!(page_size > 0, "invalid host page size");
     let mut residency = vec![0_u8; size.div_ceil(page_size)];
     unsafe {
         let mapping = libc::mmap(
@@ -410,20 +425,30 @@ pub fn evict_memory(path: &Path) -> anyhow::Result<()> {
             size,
             libc::PROT_NONE,
             libc::MAP_PRIVATE,
-            fd,
+            file.as_raw_fd(),
             0,
         );
         if mapping == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error()).context("map snapshot residency");
+            return Err(std::io::Error::last_os_error()).context("map file residency");
         }
         let result = libc::mincore(mapping, size, residency.as_mut_ptr());
         let error = std::io::Error::last_os_error();
         libc::munmap(mapping, size);
         if result != 0 {
-            return Err(error).context("inspect sleeping snapshot residency");
+            return Err(error).context("inspect file residency");
         }
     }
-    let resident_bytes = residency.iter().filter(|p| **p & 1 != 0).count() * page_size;
+    Ok(residency.iter().filter(|p| **p & 1 != 0).count() * page_size)
+}
+
+#[cfg(target_os = "linux")]
+pub fn evict_memory(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::open(path)?;
+    let size = usize::try_from(file.metadata()?.len())?;
+    ensure!(size > 0, "empty memory snapshot");
+    advise_dontneed(&file).context("evict sleeping snapshot pages")?;
+    let resident_bytes =
+        resident_bytes(&file, size).context("inspect sleeping snapshot residency")?;
     ensure!(
         resident_bytes == 0,
         "sleep retained {resident_bytes} snapshot bytes in RAM"
@@ -434,6 +459,67 @@ pub fn evict_memory(path: &Path) -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub fn evict_memory(_: &Path) -> anyhow::Result<()> {
     bail!("snapshot RAM release requires Linux")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn resident_bytes_at(path: &Path) -> anyhow::Result<usize> {
+    let file = std::fs::File::open(path)?;
+    let size = usize::try_from(file.metadata()?.len())?;
+    resident_bytes(&file, size)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct CacheTestDir(std::path::PathBuf);
+
+#[cfg(all(test, target_os = "linux"))]
+impl CacheTestDir {
+    pub(super) fn new(prefix: &str) -> anyhow::Result<Self> {
+        let mut candidates = vec![std::env::temp_dir(), std::path::PathBuf::from("/var/tmp")];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.to_path_buf());
+        }
+        for base in candidates {
+            if !is_page_cache_backed(&base) {
+                continue;
+            }
+            let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            if std::fs::create_dir(&dir).is_ok() {
+                return Ok(Self(dir));
+            }
+        }
+        anyhow::bail!(
+            "no writable disk-backed temporary directory is available for page cache tests"
+        )
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for CacheTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn is_page_cache_backed(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const TMPFS_MAGIC: u32 = 0x0102_1994;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let fs_type = unsafe { stat.assume_init() }.f_type as u32;
+    fs_type != TMPFS_MAGIC && fs_type != RAMFS_MAGIC
 }
 
 #[cfg(test)]
@@ -637,7 +723,8 @@ mod tests {
     #[test]
     fn eviction_rejects_empty_snapshots_and_releases_synced_pages() {
         use std::io::Write;
-        let path = std::env::temp_dir().join(format!("tengri-memory-{}", uuid::Uuid::new_v4()));
+        let dir = CacheTestDir::new("tengri-memory").unwrap();
+        let path = dir.path().join("memory.bin");
         let mut file = std::fs::File::create(&path).unwrap();
         assert!(evict_memory(&path).is_err());
         file.write_all(&[1_u8; 4096]).unwrap();
@@ -645,7 +732,6 @@ mod tests {
         drop(file);
         evict_memory(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), [1_u8; 4096]);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

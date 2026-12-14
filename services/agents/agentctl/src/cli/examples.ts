@@ -3,12 +3,14 @@ export const renderExamples = (topic?: string) => {
   if (!normalized) {
     return `Examples:
   agentctl status
+  agentctl fleet
   agentctl get agent
   agentctl init impl --apply
   agentctl run submit --agent demo --impl demo --runtime job --wait
-  agentctl get run --phase Succeeded
+  agentctl run list --active -o wide
   agentctl run logs demo-xxxx --follow
-  agentctl run codex --prompt "Summarize repo" --agent demo --runtime workflow --wait
+  agentctl run codex --inline-prompt "Summarize repo" --repo owner/repo --base main --head codex/summary
+  agentctl run submit --agent agy-ultra --runtime job --inline-prompt "Summarize repo" --vcs-mode none
   agentctl completion install zsh
 `
   }
@@ -16,7 +18,8 @@ export const renderExamples = (topic?: string) => {
   if (normalized === 'run') {
     return `Run examples:
   agentctl run submit --agent demo --impl demo --runtime workflow --wait
-  agentctl get run --phase Succeeded
+  agentctl run submit --agent agy-ultra --runtime job --prompt-file task.md --repo owner/repo --base main --head codex/task --verify
+  agentctl run list --active -o wide
   agentctl run logs demo-xxxx --follow
 `
   }

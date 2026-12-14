@@ -10,6 +10,7 @@ metadata:
     app.kubernetes.io/part-of: lab
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -96,6 +97,12 @@ spec:
               value: otlp
             - name: TEMPORAL_METRICS_ENDPOINT
               value: http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID)
             - name: OTEL_SERVICE_NAME
               value: bumba
             - name: OTEL_SERVICE_NAMESPACE
@@ -160,7 +167,7 @@ spec:
             - name: OPENAI_API_BASE_URL
               value: http://flamingo.flamingo.svc.cluster.local/v1
             - name: OPENAI_COMPLETION_MODEL
-              value: qwen38-flamingo
+              value: qwen38-flash-next-flamingo
             - name: OPENAI_COMPLETION_REASONING_EFFORT
               value: none
             - name: OPENAI_COMPLETION_TEMPERATURE

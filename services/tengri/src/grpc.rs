@@ -39,6 +39,9 @@ use crate::{
     tickets::TicketStore,
 };
 
+pub(crate) mod app_publications;
+pub(crate) mod preview_apps;
+
 pub mod proto {
     tonic::include_proto!("proompteng.runtime.v1");
 }
@@ -224,8 +227,16 @@ impl ControlPlane {
         target: &str,
     ) -> Result<(MicroVM, GuestClient, WorkspaceAccess), Status> {
         let (agent, access) = self.agent_access(principal, id, target).await?;
-        if agent.spec.desired_state != MicroVMDesiredState::Running
-            || !agent_ready_for_guest(&agent)
+        let guest = self.guest_from_access(&agent, &access).await?;
+        Ok((agent, guest, access))
+    }
+
+    pub(crate) async fn guest_from_access(
+        &self,
+        agent: &MicroVM,
+        access: &WorkspaceAccess,
+    ) -> Result<GuestClient, Status> {
+        if agent.spec.desired_state != MicroVMDesiredState::Running || !agent_ready_for_guest(agent)
         {
             return Err(Status::failed_precondition(
                 "workspace is sleeping or unavailable; resume it explicitly",
@@ -233,11 +244,11 @@ impl ControlPlane {
         }
         let guest = self
             .guests
-            .for_microvm(&agent, self.guest_authority.user(access.clone()))
+            .for_microvm(agent, self.guest_authority.user(access.clone()))
             .await
             .map_err(map_guest_error)?;
         access.require().await?;
-        Ok((agent, guest, access))
+        Ok(guest)
     }
 
     pub fn guest_pool(&self) -> GuestPool {
@@ -533,13 +544,47 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<ReadFileResponse>, Status> {
         let principal = self.authorize(&request, "ReadFile").await?;
         let request = request.into_inner();
-        let result = self
+        let guest = self
             .guest(&principal, &request.agent_id, &request.path)
-            .await?
+            .await?;
+        if let Some(range) = request.download {
+            if !request.path.starts_with("/workspace/Downloads/")
+                || range.length == 0
+                || range.length > (4 << 20)
+                || (!range.version.is_empty() && !crate::guest::is_file_revision(&range.version))
+            {
+                return Err(Status::invalid_argument("invalid download range"));
+            }
+            let chunk = guest
+                .rpc
+                .download(
+                    &request.path,
+                    crate::guest::rpc::proto::DownloadRange {
+                        offset: range.offset,
+                        length: range.length,
+                        version: range.version,
+                    },
+                )
+                .await
+                .map_err(map_guest_error)?;
+            return Ok(Response::new(ReadFileResponse {
+                path: request.path,
+                content: chunk.content,
+                content_type: chunk.content_type,
+                revision: chunk.revision,
+                download: chunk.download.map(|info| proto::DownloadInfo {
+                    offset: info.offset,
+                    size: info.size,
+                    version: info.version,
+                }),
+            }));
+        }
+        let result = guest
             .read_file(&request.path)
             .await
             .map_err(map_guest_error)?;
         Ok(Response::new(ReadFileResponse {
+            download: None,
             path: result.path,
             content: result.content,
             content_type: result.content_type,
@@ -1071,20 +1116,17 @@ impl MicroVmControlPlane for ControlPlane {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         if !request.images.is_empty() {
-            match crate::runs::read(
-                &principal,
-                &input.id,
-                Some(crate::runs::input_digest(&input)?),
-            )
-            .await
-            {
-                Ok(snapshot) => return Ok(Response::new(codex_run(snapshot)?)),
-                Err(error)
-                    if matches!(
-                        error.code(),
-                        tonic::Code::Unavailable | tonic::Code::NotFound
-                    ) => {}
-                Err(error) => return Err(error),
+            let digest = crate::runs::input_digest(&input)?;
+            match crate::runs::preflight_read(&principal, &input.id, digest.clone()).await? {
+                crate::runs::reader::SnapshotLookup::Found(snapshot) => {
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::Pending => {
+                    let snapshot =
+                        crate::runs::read_committed(&principal, &input.id, digest).await?;
+                    return Ok(Response::new(codex_run(snapshot)?));
+                }
+                crate::runs::reader::SnapshotLookup::NotFound => {}
             }
             let guest = self
                 .guest(&principal, &request.agent_id, &request.thread_id)
@@ -1293,9 +1335,12 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueEditorSession").await?;
+        let mut principal = self.authorize(&request, "IssueEditorSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
+        if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
+        }
         let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
         if !request.renewal {
             self.guests
@@ -1305,7 +1350,6 @@ impl MicroVmControlPlane for ControlPlane {
                 .open_editor()
                 .await
                 .map_err(map_guest_error)?;
-            self.activity.touch(&request.agent_id);
         }
         let issued = self
             .tickets
@@ -1320,24 +1364,131 @@ impl MicroVmControlPlane for ControlPlane {
         }))
     }
 
+    async fn get_app_publications(
+        &self,
+        request: Request<proto::GetAppPublicationsRequest>,
+    ) -> Result<Response<proto::AppPublications>, Status> {
+        let mut principal = self.authorize(&request, "GetAppPublications").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        let prepared = if request.registration_id.is_empty() && request.port == 0 {
+            None
+        } else {
+            let port = validate_preview_port(request.port)?;
+            let guest = self.guest_from_access(&agent, &access).await?;
+            app_publications::prepared(&guest, &request.registration_id, port)
+                .await?
+                .map(|build| build.summary)
+        };
+        let published = crate::publications::list(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(proto::AppPublications {
+            prepared,
+            published,
+        }))
+    }
+
+    async fn publish_app(
+        &self,
+        request: Request<proto::PublishAppRequest>,
+    ) -> Result<Response<proto::AppPublication>, Status> {
+        let principal = self.authorize(&request, "PublishApp").await?;
+        let request = request.into_inner();
+        let port = validate_preview_port(request.port)?;
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let build = app_publications::prepared(&guest, &request.registration_id, port)
+            .await?
+            .filter(|b| b.summary.revision == request.revision)
+            .ok_or_else(|| Status::aborted("The build changed. Refresh before publishing."))?;
+        let site = build.load(&guest).await?;
+        let publication = crate::publications::publish(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+            &access,
+            site,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(publication))
+    }
+
+    async fn unpublish_app(
+        &self,
+        request: Request<proto::UnpublishAppRequest>,
+    ) -> Result<Response<proto::Empty>, Status> {
+        let principal = self.authorize(&request, "UnpublishApp").await?;
+        let request = request.into_inner();
+        let (_, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        crate::publications::unpublish(
+            self.tickets.database(),
+            &principal.context.workspace_uid,
+            &access,
+            &request.app_key,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(proto::Empty {}))
+    }
+
+    async fn find_preview_apps(
+        &self,
+        request: Request<proto::FindPreviewAppsRequest>,
+    ) -> Result<Response<proto::PreviewApps>, Status> {
+        let mut principal = self.authorize(&request, "FindPreviewApps").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        if !request.registration_id.is_empty() {
+            validate_codex_id(&request.registration_id)?;
+        }
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let apps = preview_apps::find(
+            &guest,
+            &request.registration_id,
+            request.include_dev_servers,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(apps))
+    }
+
     async fn issue_preview_session(
         &self,
         request: Request<IssuePreviewSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssuePreviewSession").await?;
+        let mut principal = self.authorize(&request, "IssuePreviewSession").await?;
         let request = request.into_inner();
+        validate_desktop_window_id(&request.window_id)?;
         let port = validate_preview_port(request.port)?;
         let path = validate_preview_path(&request.path)?;
         let fragment = validate_preview_fragment(&request.fragment)?;
-        let (agent, _, _) = self.guest_access(&principal, &request.agent_id, "").await?;
-        let claim = crate::slot::client::claim_for(&agent)
-            .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
-        self.activity
-            .admit_control(&claim, crate::activity::ControlActivity::Interaction)
-            .await?;
+        if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
+            self.authorized_agent(&principal, &request.agent_id).await?;
+        } else {
+            let (agent, _, _) = self.guest_access(&principal, &request.agent_id, "").await?;
+            let claim = crate::slot::client::claim_for(&agent)
+                .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
+            self.activity
+                .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+                .await?;
+        }
         let issued = self
             .tickets
-            .issue_preview(&principal, &request.agent_id, port, &path, &fragment)
+            .issue_preview(
+                &principal,
+                &request.agent_id,
+                port,
+                &path,
+                &fragment,
+                &request.window_id,
+            )
             .await?;
         metrics::global().record_preview_session();
         let preview_origin = self.preview_origin.origin(&issued.id);
@@ -1353,10 +1504,11 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssueDesktopSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssueBrowserSession").await?;
+        let mut principal = self.authorize(&request, "IssueBrowserSession").await?;
         let request = request.into_inner();
         validate_desktop_window_id(&request.window_id)?;
         if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
             self.authorized_agent(&principal, &request.agent_id).await?;
         } else {
             self.guest(&principal, &request.agent_id, "")
@@ -2595,7 +2747,7 @@ fn codex_attachment(image: &CodexImage) -> Result<crate::runs::Image, Status> {
     })
 }
 
-fn validate_preview_port(value: u32) -> Result<u16, Status> {
+pub(crate) fn validate_preview_port(value: u32) -> Result<u16, Status> {
     u16::try_from(value)
         .ok()
         .filter(|port| {
@@ -2616,16 +2768,23 @@ fn validate_preview_port(value: u32) -> Result<u16, Status> {
         })
 }
 
-fn validate_preview_path(value: &str) -> Result<String, Status> {
+pub(crate) fn validate_preview_path(value: &str) -> Result<String, Status> {
     let value = if value.is_empty() { "/" } else { value };
-    if !value.starts_with('/') || value.len() > 4_096 || value.contains(['\0', '\r', '\n', '#']) {
+    if !value.starts_with('/')
+        || value.len() > 4_096
+        || value.contains(['\0', '\r', '\n', '#', '\\'])
+    {
         return Err(Status::invalid_argument(
             "preview path must be an absolute path without a fragment and at most 4096 bytes",
         ));
     }
     let parsed = reqwest::Url::parse(&format!("http://guest.invalid{value}"))
         .map_err(|_| Status::invalid_argument("preview path is invalid"))?;
-    if parsed.host_str() != Some("guest.invalid") || parsed.fragment().is_some() {
+    if parsed.host_str() != Some("guest.invalid")
+        || parsed.fragment().is_some()
+        || parsed.path().starts_with("//")
+        || parsed.path().starts_with("/_tengri/")
+    {
         return Err(Status::invalid_argument("preview path is invalid"));
     }
     let mut normalized = parsed.path().to_owned();
@@ -2636,7 +2795,7 @@ fn validate_preview_path(value: &str) -> Result<String, Status> {
     Ok(normalized)
 }
 
-fn validate_preview_fragment(value: &str) -> Result<String, Status> {
+pub(crate) fn validate_preview_fragment(value: &str) -> Result<String, Status> {
     if value.is_empty() {
         return Ok(String::new());
     }
@@ -3187,6 +3346,8 @@ pub(crate) mod tests {
                             port: 3000,
                             path: "/".into(),
                             fragment: String::new(),
+                            window_id: "app-preview-window".into(),
+                            renewal: false,
                         },
                         &principal,
                         &format!("/{CONTROL_PLANE_SERVICE}/IssuePreviewSession"),
@@ -3295,7 +3456,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn preview_renewal_obeys_current_ofz_denial_before_tickets_or_guest_calls() {
-        for editor in [true, false] {
+        use crate::ofz::proto::Action;
+        for (method, action) in [
+            ("IssueEditorSession", Action::EditorOpen),
+            ("IssueBrowserSession", Action::BrowserControl),
+            ("IssuePreviewSession", Action::PreviewAccess),
+        ] {
             let (service, mut handle) =
                 tower_test::mock::pair::<http::Request<KubeBody>, HttpResponse<KubeBody>>();
             let fixture = crate::authz::tests::OfzFixture::new().await;
@@ -3304,28 +3470,39 @@ pub(crate) mod tests {
             let mut control = test_control_plane(Client::new(service, "tengri"));
             control.authorization = fixture.authorization;
             let agent = provisional_terminal_test_agent(Utc::now());
-            let (method, action) = if editor {
-                ("IssueEditorSession", crate::ofz::proto::Action::EditorOpen)
-            } else {
-                (
-                    "IssueBrowserSession",
-                    crate::ofz::proto::Action::BrowserControl,
-                )
-            };
             let principal =
                 Principal::fixture(&owner_hash("github:43"), &agent.uid().unwrap(), action);
-            let request = crate::auth::signed_fixture_request(
-                IssueDesktopSessionRequest {
-                    agent_id: agent.name_any(),
-                    window_id: "desktop-window-01".into(),
-                    renewal: true,
-                },
-                &principal,
-                &format!("/{CONTROL_PLANE_SERVICE}/{method}"),
-                control.request_audience(),
-            );
+            let agent_id = agent.name_any();
+            let target = format!("/{CONTROL_PLANE_SERVICE}/{method}");
             let task = tokio::spawn(async move {
-                if editor {
+                let window_id = "desktop-window-01".to_owned();
+                if action == Action::PreviewAccess {
+                    let request = crate::auth::signed_fixture_request(
+                        IssuePreviewSessionRequest {
+                            agent_id,
+                            window_id,
+                            renewal: true,
+                            port: 5173,
+                            path: "/".into(),
+                            fragment: String::new(),
+                        },
+                        &principal,
+                        &target,
+                        control.request_audience(),
+                    );
+                    return control.issue_preview_session(request).await;
+                }
+                let request = crate::auth::signed_fixture_request(
+                    IssueDesktopSessionRequest {
+                        agent_id,
+                        window_id,
+                        renewal: true,
+                    },
+                    &principal,
+                    &target,
+                    control.request_audience(),
+                );
+                if action == Action::EditorOpen {
                     control.issue_editor_session(request).await
                 } else {
                     control.issue_browser_session(request).await
@@ -4003,6 +4180,15 @@ pub(crate) mod tests {
             projected.idle_deadline,
             (activity_at + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
         );
+
+        agent.annotations_mut().insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.to_owned(),
+            r#"["11111111-1111-4111-8111-111111111111"]"#.to_owned(),
+        );
+        assert!(
+            agent_from_microvm(&agent).idle_deadline.is_empty(),
+            "pinned active run must not project an expiring idle countdown"
+        );
     }
 
     #[test]
@@ -4413,6 +4599,9 @@ pub(crate) mod tests {
         assert_eq!(validate_preview_path("").expect("default path"), "/");
         assert!(validate_preview_path("https://private.example").is_err());
         assert!(validate_preview_path("/app#stolen").is_err());
+        assert!(validate_preview_path("//elsewhere.test").is_err());
+        assert!(validate_preview_path("/path/../_tengri/preview/open").is_err());
+        assert!(validate_preview_path(r"/\elsewhere.test").is_err());
         assert!(validate_preview_path("/app\r\nX-Injected: 1").is_err());
     }
 

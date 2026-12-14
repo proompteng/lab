@@ -1,7 +1,6 @@
 package ai.proompteng.dorvud.ws
 
 import ai.proompteng.dorvud.platform.Metrics
-import ai.proompteng.dorvud.platform.buildProducer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.ProxyBuilder
 import io.ktor.client.plugins.HttpTimeout
@@ -14,25 +13,65 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import io.micrometer.core.instrument.Gauge
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.runInterruptible
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import mu.KotlinLogging
-import org.apache.kafka.clients.producer.ProducerRecord
-import java.time.Duration
-import java.util.concurrent.atomic.AtomicInteger
 import io.ktor.client.engine.cio.CIO as ClientCIO
 
 private val brokerFeedLogger = KotlinLogging.logger {}
+
+internal enum class BrokerFeedStage {
+  ACCOUNT,
+  ACTIVITY_STREAM,
+  CURSOR,
+  NOTIFY,
+  INGEST,
+  CATCHUP,
+  HEARTBEAT,
+}
+
+internal enum class BrokerFeedReason {
+  HTTP_REJECTED,
+  ACCOUNT_MISMATCH,
+  IDLE_TIMEOUT,
+  STREAM_ENDED,
+  INVALID_RECEIPT,
+  SOURCE_REVISION_MISMATCH,
+  PROJECTION_CONTRACT_MISMATCH,
+  EVENT_MISMATCH,
+}
+
+internal class BrokerFeedRejection(
+  val stage: BrokerFeedStage,
+  val reason: BrokerFeedReason,
+  val status: Int,
+) : IllegalStateException("$stage: $reason ($status)")
+
+// Transport and parser messages can contain credentials or entire response bodies.
+internal fun brokerFeedFailureLog(
+  stream: String,
+  failure: Exception,
+): String {
+  val context =
+    when (failure) {
+      is BrokerFeedRejection ->
+        "stage=${failure.stage.name.lowercase()} reason=${failure.reason.name.lowercase()} http_status=${failure.status}"
+      is BrokerIngressUnavailable -> "stage=${failure.stage.name.lowercase()} reason=unavailable http_status=${failure.status}"
+      is BrokerStreamAuthenticationException -> "stage=websocket_auth reason=unauthorized"
+      is BrokerStreamEstablishmentTimeoutException -> "stage=websocket_establishment reason=timeout"
+      else -> "stage=session"
+    }
+  return "Verified broker feed session ended stream=$stream failure_class=${failure.javaClass.simpleName} $context"
+}
 
 object BrokerFeedMain {
   @JvmStatic
@@ -52,75 +91,132 @@ object BrokerFeedMain {
   }
 }
 
-internal suspend fun runVerifiedBrokerFeed(settings: BrokerFeedSettings) {
-  val ready = AtomicInteger()
-  Metrics.registry.gauge("dorvud_broker_feed_ready", ready) { it.get().toDouble() }
+internal suspend fun runVerifiedBrokerFeed(
+  settings: BrokerFeedSettings,
+  healthPort: Int = 8080,
+  onHealthStarted: (Int) -> Unit = {},
+) {
+  val streams = BrokerStreams()
+
+  fun gauge(
+    name: String,
+    ready: () -> Boolean,
+  ) = Gauge.builder(name) { if (ready()) 1.0 else 0.0 }.register(Metrics.registry)
+  val gauges =
+    listOf(
+      gauge("dorvud_broker_feed_ready", streams::ready),
+      gauge("dorvud_broker_trade_updates_ready") { streams.ready(BrokerStream.TRADE_UPDATES) },
+      gauge("dorvud_broker_activities_ready") { streams.ready(BrokerStream.ACTIVITIES) },
+    )
   val publications = Metrics.registry.counter("dorvud_broker_feed_publications")
+  val activityHeartbeats = Metrics.registry.counter("dorvud_broker_activity_heartbeats")
   val failures = Metrics.registry.counter("dorvud_broker_feed_session_failures")
-  val producer = buildProducer(settings.kafka)
+  val brokerClient =
+    HttpClient(ClientCIO) {
+      engine { proxy = ProxyBuilder.http(Url(settings.proxyUrl)) }
+      install(WebSockets) {
+        pingInterval = 20_000
+        maxFrameSize = ALPACA_TRADE_UPDATE_MAX_FRAME_BYTES
+      }
+      install(HttpTimeout) {
+        connectTimeoutMillis = 10_000
+        requestTimeoutMillis = 10_000
+      }
+    }
+  val restateClient =
+    HttpClient(ClientCIO) {
+      install(HttpTimeout) {
+        connectTimeoutMillis = 2_000
+        requestTimeoutMillis = 10_000
+      }
+    }
+  val publisher = RestateBrokerPublisher(restateClient, settings.restateIngressUrl, settings.connection.sourceRevision)
   try {
-    val client =
-      HttpClient(ClientCIO) {
-        engine { proxy = ProxyBuilder.http(Url(settings.proxyUrl)) }
-        install(WebSockets) {
-          pingInterval = 20_000
-          maxFrameSize = ALPACA_TRADE_UPDATE_MAX_FRAME_BYTES
-        }
-        install(HttpTimeout) {
-          connectTimeoutMillis = 10_000
-          requestTimeoutMillis = 10_000
+    val health =
+      embeddedServer(CIO, port = healthPort) {
+        routing {
+          get("/healthz") { call.respondText("ok") }
+          get("/readyz") {
+            val current = streams.ready()
+            call.respondText(
+              if (current) "ready" else "not_ready",
+              status = if (current) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable,
+            )
+          }
+          get("/metrics") {
+            call.respondText((Metrics.registry as? PrometheusMeterRegistry)?.scrape().orEmpty())
+          }
         }
       }
-    try {
-      val health =
-        embeddedServer(CIO, port = 8080) {
-          routing {
-            get("/healthz") { call.respondText("ok") }
-            get("/readyz") {
-              val current = ready.get() == 1
-              call.respondText(
-                if (current) "ready" else "not_ready",
-                status = if (current) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable,
-              )
-            }
-            get("/metrics") {
-              call.respondText((Metrics.registry as? PrometheusMeterRegistry)?.scrape().orEmpty())
-            }
-          }
-        }
-      var attempt = 0
-      val backoff = ReconnectBackoff(1000, 30_000)
-      val feed =
-        VerifiedBrokerFeed(settings.connection, client, publish = { key, notification ->
-          val record = ProducerRecord(settings.topic, key, Json.encodeToString(notification))
-          runInterruptible(Dispatchers.IO) { producer.send(record).get() }
+    val backoff = ReconnectBackoff(1000, 30_000)
+    val tradeFeed =
+      VerifiedBrokerFeed(settings.connection, brokerClient, publish = { key, delivery, notification ->
+        publisher.publish(key, delivery, notification)
+        publications.increment()
+      }, onReady = { streams.acknowledged(BrokerStream.TRADE_UPDATES) })
+    val activityFeed =
+      VerifiedBrokerActivityFeed(
+        settings.connection,
+        brokerClient,
+        cursor = publisher::activityCursor,
+        publish = { key, delivery, activity ->
+          val receipt = publisher.publishActivity(key, delivery, activity)
           publications.increment()
-          ready.set(1)
-          attempt = 0
-        })
+          receipt
+        },
+        completeCatchup = { key, delivery, activity ->
+          val receipt = publisher.completeActivityCatchup(key, delivery, activity)
+          activityHeartbeats.increment()
+          receipt
+        },
+        heartbeat = { key, delivery, activity ->
+          val receipt = publisher.publishActivityHeartbeat(key, delivery, activity)
+          activityHeartbeats.increment()
+          receipt
+        },
+        onReady = { streams.acknowledged(BrokerStream.ACTIVITIES) },
+      )
+
+    suspend fun reconnect(
+      stream: BrokerStream,
+      collect: suspend () -> Unit,
+    ) {
       try {
-        health.start(wait = false)
         while (currentCoroutineContext().isActive) {
-          try {
-            feed.collect()
-          } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
+          val failure =
+            try {
+              collect()
+              null
+            } catch (error: Exception) {
+              if (error is CancellationException) throw error
+              error
+            }
+          val attempt = streams.disconnected(stream)
+          if (failure != null) {
             failures.increment()
-            brokerFeedLogger.warn { "Verified broker feed session ended failure_class=${failure.javaClass.simpleName}" }
-          } finally {
-            ready.set(0)
+            brokerFeedLogger.warn { brokerFeedFailureLog(stream.name.lowercase(), failure) }
           }
-          attempt = (attempt + 1).coerceAtMost(16)
           delay(backoff.nextDelay(attempt))
+          streams.reconnect(stream)
         }
       } finally {
-        ready.set(0)
-        health.stop(0, 1000)
+        streams.stop(stream)
+      }
+    }
+
+    try {
+      health.start(wait = false)
+      onHealthStarted(health.resolvedConnectors().single().port)
+      coroutineScope {
+        launch { reconnect(BrokerStream.TRADE_UPDATES, tradeFeed::collect) }
+        launch { reconnect(BrokerStream.ACTIVITIES, activityFeed::collect) }
       }
     } finally {
-      client.close()
+      health.stop(0, 1000)
     }
   } finally {
-    producer.close(Duration.ofSeconds(5))
+    gauges.forEach { Metrics.registry.remove(it) }
+    restateClient.close()
+    brokerClient.close()
   }
 }

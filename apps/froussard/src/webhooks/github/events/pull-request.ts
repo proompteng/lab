@@ -1,4 +1,5 @@
 import { Schema } from 'effect'
+import { riskRepository } from '@/approvals/contracts'
 import { deriveRepositoryFullName, type GithubRepository } from '@/github-payload'
 import type { WebhookConfig } from '../../types'
 import { shouldHandlePullRequestAction } from '../helpers'
@@ -51,18 +52,105 @@ export const handlePullRequestEvent = async (params: PullRequestBaseParams): Pro
     return
   }
 
-  await executionContext.enqueueApproval({ repositoryFullName: repoFullName, pullNumber })
+  const target = { repositoryFullName: repoFullName, pullNumber }
+  const deliveries = [executionContext.enqueueApproval(target)]
+  if (
+    !skipActionCheck &&
+    repoFullName.toLowerCase() === riskRepository &&
+    ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited', 'review_requested'].includes(actionValue ?? '')
+  )
+    deliveries.push(executionContext.enqueueRiskReview(target))
+  const results = await Promise.allSettled(deliveries)
+  for (const result of results) if (result.status === 'rejected') throw result.reason
 }
+
+const PullRequestRefSchema = Schema.Struct({
+  number: Schema.Int.check(Schema.isGreaterThan(0)),
+  url: Schema.optional(Schema.NullOr(Schema.String)),
+  base: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        repo: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              url: Schema.optional(Schema.NullOr(Schema.String)),
+              full_name: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+})
+
+const ReviewMetaSchema = Schema.Struct({
+  state: Schema.optional(Schema.NullOr(Schema.String)),
+  user: Schema.optional(Schema.NullOr(Schema.Struct({ login: Schema.optional(Schema.NullOr(Schema.String)) }))),
+})
 
 const ReadinessEventSchema = Schema.Struct({
   repository: Schema.Struct({ full_name: Schema.String }),
   issue: Schema.optional(Schema.Struct({ number: Schema.Number, pull_request: Schema.optional(Schema.Unknown) })),
   pull_request: Schema.optional(Schema.Struct({ number: Schema.Number })),
   comment: Schema.optional(Schema.Struct({ user: Schema.Struct({ login: Schema.String }) })),
-  check_run: Schema.optional(Schema.Struct({ head_sha: Schema.String })),
-  check_suite: Schema.optional(Schema.Struct({ head_sha: Schema.String })),
+  review: Schema.optional(Schema.Unknown),
+  check_run: Schema.optional(
+    Schema.Struct({
+      head_sha: Schema.String,
+      pull_requests: Schema.optional(Schema.Unknown),
+      check_suite: Schema.optional(Schema.NullOr(Schema.Struct({ pull_requests: Schema.optional(Schema.Unknown) }))),
+    }),
+  ),
+  check_suite: Schema.optional(
+    Schema.Struct({
+      head_sha: Schema.String,
+      pull_requests: Schema.optional(Schema.Unknown),
+    }),
+  ),
   sha: Schema.optional(Schema.String),
 })
+
+const matchesRepository = (ref: typeof PullRequestRefSchema.Type, repositoryFullName: string): boolean => {
+  const expected = repositoryFullName.toLowerCase()
+  const baseFullName = ref.base?.repo?.full_name
+  if (typeof baseFullName === 'string' && baseFullName.length > 0) {
+    return baseFullName.toLowerCase() === expected
+  }
+  const baseUrl = ref.base?.repo?.url
+  if (typeof baseUrl === 'string' && baseUrl.length > 0) {
+    try {
+      return new URL(baseUrl).pathname.replace(/\/+$/, '').toLowerCase().endsWith(`/repos/${expected}`)
+    } catch {
+      return false
+    }
+  }
+  if (typeof ref.url === 'string' && ref.url.length > 0) {
+    try {
+      return new URL(ref.url).pathname
+        .replace(/\/+$/, '')
+        .toLowerCase()
+        .endsWith(`/repos/${expected}/pulls/${ref.number}`)
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+const extractPayloadPullNumbers = (raw: unknown, repositoryFullName: string): number[] | null => {
+  const decoded = Schema.decodeUnknownResult(Schema.Array(PullRequestRefSchema))(raw)
+  if (decoded._tag === 'Failure' || decoded.success.length === 0) return null
+  if (!decoded.success.every((ref) => matchesRepository(ref, repositoryFullName))) return null
+  return decoded.success.map((ref) => ref.number)
+}
+
+const isSelfApprovedReview = (rawReview: unknown): boolean => {
+  const decoded = Schema.decodeUnknownResult(ReviewMetaSchema)(rawReview)
+  if (decoded._tag === 'Failure') return false
+  return (
+    decoded.success.user?.login?.toLowerCase() === 'tuslagch' && decoded.success.state?.toLowerCase() === 'approved'
+  )
+}
 
 export const handleReadinessEvent = async (params: PullRequestBaseParams & { eventName: string }): Promise<void> => {
   const { eventName, actionValue } = params
@@ -80,21 +168,31 @@ export const handleReadinessEvent = async (params: PullRequestBaseParams & { eve
     (payload.issue?.pull_request === undefined || payload.comment?.user.login !== 'chatgpt-codex-connector[bot]')
   )
     return
+  if (isReview && actionValue === 'submitted' && isSelfApprovedReview(payload.review)) return
   let pullNumbers: readonly number[]
   if (isCheck || isStatus) {
-    const headSha = payload.check_run?.head_sha ?? payload.check_suite?.head_sha ?? payload.sha
-    if (!headSha) return
-    const result = await params.executionContext.runGithub(() =>
-      params.executionContext.githubService.listCommitPullRequests({
-        repositoryFullName: payload.repository.full_name,
-        headSha,
-        token: params.config.github.token,
-        apiBaseUrl: params.config.github.apiBaseUrl,
-        userAgent: params.config.github.userAgent,
-      }),
-    )
-    if (!result.ok) throw new Error(`Could not resolve pull requests for completed checks: ${result.reason}`)
-    pullNumbers = result.pullNumbers
+    const payloadPullNumbers = isCheck
+      ? (extractPayloadPullNumbers(payload.check_run?.pull_requests, payload.repository.full_name) ??
+        extractPayloadPullNumbers(payload.check_run?.check_suite?.pull_requests, payload.repository.full_name) ??
+        extractPayloadPullNumbers(payload.check_suite?.pull_requests, payload.repository.full_name))
+      : null
+    if (payloadPullNumbers !== null) {
+      pullNumbers = payloadPullNumbers
+    } else {
+      const headSha = payload.check_run?.head_sha ?? payload.check_suite?.head_sha ?? payload.sha
+      if (!headSha) return
+      const result = await params.executionContext.runGithub(() =>
+        params.executionContext.githubService.listCommitPullRequests({
+          repositoryFullName: payload.repository.full_name,
+          headSha,
+          token: params.config.github.token,
+          apiBaseUrl: params.config.github.apiBaseUrl,
+          userAgent: params.config.github.userAgent,
+        }),
+      )
+      if (!result.ok) throw new Error(`Could not resolve pull requests for completed checks: ${result.reason}`)
+      pullNumbers = result.pullNumbers
+    }
   } else {
     const number = isComment ? payload.issue?.number : payload.pull_request?.number
     pullNumbers = number === undefined ? [] : [number]

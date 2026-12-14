@@ -1,13 +1,13 @@
-import { isContinuousMarket } from '../market-hours'
+import { hasRiskSymmetryProtocol, usesTimedAlphaFilter } from './protocol-features'
+import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevEntryEconomics } from './entry-economics'
-import { entryCompletionFixture, chartAssessmentsFixture } from './entry-inference.test-support'
+import { entryCompletionFixture, chartAssessmentsFixture, fixtureEntryAnswers } from './entry-inference.test-support'
 import { EntrySetup, makeEntryProposals } from './entry-proposals'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { entryProposalExitPlan } from './strategy-exit-plan'
 import { makeJevTradingSignalRequest } from './trading-signals'
 import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { exchangeSessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { IsoDateSchema } from '../schemas'
 
@@ -24,16 +24,22 @@ import {
 } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument, retainedJevProtocolV40Document } from './protocol'
+import {
+  decodeChartJevProtocol,
+  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV40Document,
+  type JevProtocol,
+} from './protocol'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { jevBehaviorHash } from './protocol'
-import { prepareJevRequest, decodeJevResponse, type JevResponse } from './contract'
+import { prepareJevRequest, decodeJevResponse } from './contract'
 import {
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
@@ -46,30 +52,75 @@ import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { makeJevTradingSignalBatch } from './trading-signals'
 import { jevHistoryStartMs } from './observation-query'
 
-export const nativeJevFixture = (
-  purpose: JevPurpose = JevPurpose.Entry,
-  observedAt?: string,
-  accountId = 'jev-native-test',
+export const withObservedEntryBars = <
+  Raw extends {
+    readonly bars: readonly {
+      readonly symbol: string
+      readonly eventAt: string
+      readonly open: number
+      readonly high: number
+      readonly low: number
+    }[]
+    readonly latestQuotes: Readonly<Record<string, { readonly bidPrice: number; readonly askPrice: number }>>
+  },
+>(
+  raw: Raw,
+  protocol: Pick<{ readonly schemaVersion: string }, 'schemaVersion'>,
+  shortFavored = false,
+): Raw => {
+  const firstMinute = raw.bars[0]?.eventAt
+  return {
+    ...raw,
+    bars: raw.bars.map((bar) => {
+      const quote = raw.latestQuotes[bar.symbol]
+      return bar.symbol !== 'SPY' && bar.eventAt === firstMinute
+        ? {
+            ...bar,
+            high: Math.max(
+              bar.high,
+              hasRiskSymmetryProtocol(protocol) && quote !== undefined
+                ? quote.askPrice *
+                    (shortFavored
+                      ? 1.04
+                      : protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+                          protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+                          protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+                          usesTimedAlphaFilter(protocol)
+                        ? 1.045
+                        : 1.035)
+                : bar.open * 1.05,
+            ),
+            low: Math.min(
+              bar.low,
+              hasRiskSymmetryProtocol(protocol) && quote !== undefined
+                ? quote.bidPrice * (shortFavored ? 0.94 : 0.97)
+                : bar.open * 0.95,
+            ),
+          }
+        : bar
+    }),
+  }
+}
+
+export const nativeJevMarketInputs = (
+  purpose: JevPurpose,
+  observedAt: string | undefined,
   protocolDocument: unknown = defaultJevProtocolDocument,
-  cycleBindingId = 'a'.repeat(64),
-  returns: Readonly<Record<string, number>> = { AAPL: 0.02, AMZN: 0.01 },
-  calendar?: ReturnType<typeof streamingFixture>['query']['calendar'],
-  observedPriceChoices = true,
+  calendar?: ReturnType<typeof streamingFixtureRequest>['calendar'],
   momentum = true,
 ) => {
-  const base = streamingFixture()
-  const protocol = Result.getOrThrow(decodeJevProtocol(protocolDocument))
+  const base = streamingFixtureRequest()
+  const protocol = Result.getOrThrow(decodeChartJevProtocol(protocolDocument))
   const equity = protocol.marketProfiles.find((profile) => profile.feed === 'iex')
   if (equity === undefined) throw new Error('Expected the exact equity source profile')
-  const selectedCalendar = calendar ?? base.query.calendar
+  const selectedCalendar = calendar ?? base.calendar
   const selectedDate = Schema.decodeUnknownSync(IsoDateSchema)(
-    calendar === undefined ? base.query.sessionDate : (exchangeSessions(calendar)[0]?.date ?? base.query.sessionDate),
+    calendar === undefined ? base.sessionDate : (exchangeSessions(calendar)[0]?.date ?? base.sessionDate),
   )
   const end =
-    Math.floor((Date.parse(observedAt ?? base.query.observedAt) - protocol.decisionDelaySeconds * 1000) / 60_000) *
-    60_000
+    Math.floor((Date.parse(observedAt ?? base.observedAt) - protocol.decisionDelaySeconds * 1000) / 60_000) * 60_000
   const timedQuery = {
-    ...base.query,
+    ...base,
     universeId: equity.universeId,
     universeSymbolHash: equity.universeSymbolHash,
     universe: equity.universe,
@@ -78,7 +129,7 @@ export const nativeJevFixture = (
     ...(protocol.candidateEvidencePolicy === undefined
       ? {}
       : { candidateEvidencePolicy: protocol.candidateEvidencePolicy }),
-    observedAt: observedAt ?? base.query.observedAt,
+    observedAt: observedAt ?? base.observedAt,
     rangeStartAt: new Date(
       jevHistoryStartMs(
         selectedCalendar,
@@ -104,6 +155,54 @@ export const nativeJevFixture = (
           ),
         }
       : { ...timedQuery, symbols: ['AAPL', 'SPY'], candidateSymbols: ['AAPL'] }
+  return { protocol, query }
+}
+
+export const nativeJevCycleDraft = (
+  protocol: JevProtocol,
+  calendar: MarketHours,
+  accountId: string,
+  cycleBindingId: string,
+) => {
+  const session = exchangeSessions(calendar)[0]
+  const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (session === undefined || executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+    throw new Error('Native fixture requires an intraday session')
+  return Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId,
+        strategyName: 'jev',
+        strategyProtocolHash: Result.getOrThrow(
+          makeStrategyProtocolHashResult({
+            name: 'jev',
+            behaviorHash: jevBehaviorHash,
+            parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+            parameterSchemaVersion: protocol.schemaVersion,
+          }),
+        ),
+        accountId,
+        executionPolicy,
+      },
+      calendar,
+      session,
+    ),
+  )
+}
+
+export const nativeJevFixture = (
+  purpose: JevPurpose = JevPurpose.Entry,
+  observedAt?: string,
+  accountId = 'jev-native-test',
+  protocolDocument: unknown = defaultJevProtocolDocument,
+  cycleBindingId = 'a'.repeat(64),
+  returns: Readonly<Record<string, number>> = { AAPL: 0.02, AMZN: 0.01 },
+  calendar?: ReturnType<typeof streamingFixtureRequest>['calendar'],
+  observedPriceChoices = true,
+  momentum = true,
+  shortFavored = false,
+) => {
+  const { protocol, query } = nativeJevMarketInputs(purpose, observedAt, protocolDocument, calendar, momentum)
   const {
     cut,
     query: snapshotQuery,
@@ -112,18 +211,12 @@ export const nativeJevFixture = (
     (() => {
       const raw = makeIntradayMomentumTestSnapshot(
         protocol,
-        { ...query, archiveWatermarks: base.archive.manifest.archiveWatermarks },
+        query,
         returns,
+        undefined,
+        shortFavored ? { AAPL: 250 } : {},
       )
-      const firstMinute = raw.bars[0]?.eventAt
-      return {
-        ...raw,
-        bars: raw.bars.map((bar) =>
-          observedPriceChoices && bar.symbol !== 'SPY' && bar.eventAt === firstMinute
-            ? { ...bar, high: Math.max(bar.high, bar.open * 1.05), low: Math.min(bar.low, bar.open * 0.95) }
-            : bar,
-        ),
-      }
+      return observedPriceChoices ? withObservedEntryBars(raw, protocol, shortFavored) : raw
     })(),
     query,
   )
@@ -242,8 +335,8 @@ export const nativeJevFixture = (
                   symbol: 'AAPL',
                   windowEndAt: new Date(Math.floor(Date.parse(at) / 60_000) * 60_000 - 3 * 60_000).toISOString(),
                   bars: [
-                    { minuteBeforeWindowEnd: 27, open: 102, high: 103, low: 99.01, close: 102, volume: 100 },
-                    { minuteBeforeWindowEnd: 2, open: 102, high: 105.01, low: 101, close: 102, volume: 100 },
+                    { minuteBeforeWindowEnd: 27, open: 102, high: 103, low: 99.75, close: 102, volume: 100 },
+                    { minuteBeforeWindowEnd: 2, open: 102, high: 105.05, low: 101, close: 102, volume: 100 },
                     { minuteBeforeWindowEnd: 1, open: 102, high: 103, low: 101, close: 102, volume: 100 },
                   ],
                 }),
@@ -265,6 +358,7 @@ export const nativeJevFixture = (
                   economics,
                   protocol,
                   bidMicros: 102_000_000n,
+                  capitalMicros: material.account.equityMicros,
                 }),
               )
               const proposal = proposals.find((value) => value.source.setup === EntrySetup.SupportRecovery)
@@ -281,30 +375,7 @@ export const nativeJevFixture = (
           },
     ),
   )
-  const session = exchangeSessions(snapshot.manifest.calendar)[0]
-  const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
-  if (session === undefined || executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
-    throw new Error('Native fixture requires an intraday session')
-  const draft = Result.getOrThrow(
-    makeIntradayCycleDraft(
-      {
-        cycleBindingId,
-        strategyName: 'jev',
-        strategyProtocolHash: Result.getOrThrow(
-          makeStrategyProtocolHashResult({
-            name: 'jev',
-            behaviorHash: jevBehaviorHash,
-            parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
-            parameterSchemaVersion: protocol.schemaVersion,
-          }),
-        ),
-        accountId,
-        executionPolicy,
-      },
-      snapshot.manifest.calendar,
-      session,
-    ),
-  )
+  const draft = nativeJevCycleDraft(protocol, snapshot.manifest.calendar, accountId, cycleBindingId)
   const input = {
     cycleId: draft.identity.cycleId,
     authorityGenerationHash: 'b'.repeat(64),
@@ -319,12 +390,8 @@ export const nativeJevFixture = (
 
 export const nativeJevInference = (input: unknown, at: string, supportsEntry = true, probability = 0.9) => {
   const { request, requestHash } = Result.getOrThrow(prepareJevRequest(input))
-  const answers: Record<string, JevResponse['answers'][string]> = {}
-  for (const [key, question] of Object.entries(request.questions)) {
-    if (question.type !== 'noul') throw new Error('Native entry judgments must be atomic Nouls')
-    const support = supportsEntry ? probability : 1 - probability
-    answers[key] = { type: 'noul', noul: key.endsWith('_target_obstructed') ? 1 - support : support }
-  }
+  const support = supportsEntry ? probability : 1 - probability
+  const answers = fixtureEntryAnswers(request, (key) => (key.endsWith('_target_obstructed') ? 1 - support : support))
   const response = Result.getOrThrow(
     decodeJevResponse(request, { model: request.model, answers, usage: { input_tokens: 100, output_tokens: 25 } }),
   )
@@ -404,7 +471,12 @@ export const nativeJevBatchResult = (
     }),
   )
 
-export const jevObservationForSnapshot = (snapshot: VerifiedStrategyMarketSnapshot) =>
+export const jevObservationForSnapshot = (
+  snapshot: VerifiedStrategyMarketSnapshot,
+  equityProtocol:
+    | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
+) =>
   Result.gen(function* () {
     const prior = nativeJevFixture().portfolio.brokerState
     const observedAt = snapshot.manifest.observedAt
@@ -428,9 +500,11 @@ export const jevObservationForSnapshot = (snapshot: VerifiedStrategyMarketSnapsh
     const sourceProtocol =
       snapshot.manifest.universeId === 'torghut-core-equity-v2'
         ? retainedJevProtocolV40Document
-        : defaultJevProtocolDocument
+        : isContinuousMarket(snapshot.manifest.calendar)
+          ? retainedJevProtocolV46Document
+          : equityProtocol
     const { candidateEvidencePolicy: _policy, ...parameters } = sourceProtocol
-    const protocol = yield* decodeJevProtocol({
+    const protocol = yield* decodeChartJevProtocol({
       ...parameters,
       maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
       ...(snapshot.manifest.candidateEvidencePolicy === undefined

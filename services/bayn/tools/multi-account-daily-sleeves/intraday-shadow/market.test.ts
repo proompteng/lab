@@ -1,0 +1,835 @@
+import { expect, test } from 'bun:test'
+import { ConfigProvider, Context, Effect, Exit, Layer } from 'effect'
+import { FetchHttpClient, Headers, HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
+
+import {
+  intradayLimits,
+  type IntradayBar,
+  type IntradayTape,
+  type Panel,
+} from '@/src/strategy/deterministic-intraday-core/model'
+import { replayIntradayCore } from '@/src/strategy/deterministic-intraday-core/replay'
+import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { utcInstantFromEpochMillis } from '@/src/time'
+import { nyTime } from '@/tools/macro-canary-runner/market'
+
+import { ShadowMarketError, shadowBars, shadowCalendar, shadowCloses, type ShadowSession } from './market'
+
+const coreKey = 'SENTINEL_CORE_KEY_ID_9f82c'
+const coreSecret = 'SENTINEL_CORE_SECRET_7b31a'
+const v47Key = 'SENTINEL_V47_KEY_SHOULD_NOT_BE_USED'
+const v47Secret = 'SENTINEL_V47_SECRET_SHOULD_NOT_BE_USED'
+
+const expectedOneSymbols = [...new Set([...openingStocks, ...intradayLimits.benchmarks])]
+const expectedFiveSymbols = [...new Set(catchupGroups.flatMap((group) => [...group.leaders, ...group.followers]))]
+
+const defaultEnv: Readonly<Record<string, string>> = {
+  BAYN_MACRO_CORE_ALPACA_KEY_ID: coreKey,
+  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
+  BAYN_ALPACA_KEY_ID: v47Key,
+  BAYN_ALPACA_SECRET_KEY: v47Secret,
+  BAYN_ALPACA_BASE_URL: 'https://api.alpaca.markets',
+}
+
+interface RecordedRequest {
+  readonly method: string
+  readonly url: URL
+  readonly keyHeader: string | undefined
+  readonly secretHeader: string | undefined
+  readonly redirect: RequestRedirect | undefined
+  readonly redactedNames: readonly (string | RegExp)[]
+}
+
+type MockHandler = (url: URL, recorded: RecordedRequest) => Response | { readonly transportError: string }
+
+const runWithMock = <A>(
+  effect: Effect.Effect<A, ShadowMarketError, HttpClient.HttpClient>,
+  handler: MockHandler,
+  env: Readonly<Record<string, string>> = defaultEnv,
+) => {
+  const requests: RecordedRequest[] = []
+  const http = HttpClient.make((request, url, _signal, fiber) => {
+    const requestInit = Context.getOrUndefined(fiber.context, FetchHttpClient.RequestInit)
+    const redactedNames = fiber.getRef(Headers.CurrentRedactedNames)
+    const recorded: RecordedRequest = {
+      method: request.method,
+      url,
+      keyHeader: request.headers['apca-api-key-id'],
+      secretHeader: request.headers['apca-api-secret-key'],
+      redirect: requestInit?.redirect,
+      redactedNames,
+    }
+    requests.push(recorded)
+    const outcome = handler(url, recorded)
+    if (!(outcome instanceof Response)) {
+      return Effect.fail(
+        new HttpClientError.HttpClientError({
+          reason: new HttpClientError.TransportError({
+            request,
+            description: outcome.transportError,
+          }),
+        }),
+      )
+    }
+    return Effect.succeed(HttpClientResponse.fromWeb(request, outcome))
+  })
+
+  const layer = Layer.merge(
+    Layer.succeed(HttpClient.HttpClient, http),
+    ConfigProvider.layer(ConfigProvider.fromUnknown(env)),
+  )
+
+  return Effect.runPromiseExit(
+    effect.pipe(
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test boundary
+      Effect.provide(layer),
+    ),
+  ).then((exit) => ({ exit, requests }))
+}
+
+const expectFailure = async (
+  effect: Effect.Effect<unknown, ShadowMarketError, HttpClient.HttpClient>,
+  handler: MockHandler = () => Response.json({}),
+  env: Readonly<Record<string, string>> = defaultEnv,
+) => {
+  const { exit, requests } = await runWithMock(effect, handler, env)
+  expect(Exit.isFailure(exit)).toBe(true)
+  if (!Exit.isFailure(exit)) throw new Error('Expected failure')
+  const reason = exit.cause.reasons[0]
+  if (reason === undefined || reason._tag !== 'Fail') throw new Error('Expected typed Fail cause')
+  return { error: reason.error, requests }
+}
+
+const wireBar = (t: string, base: number, volume = 1_500) => ({
+  t,
+  o: base,
+  h: base + 1.5,
+  l: base - 0.5,
+  c: base + 1,
+  vw: base + 0.4,
+  v: volume,
+  n: 25,
+})
+
+const toIntradayBar = (bar: ReturnType<typeof wireBar>): IntradayBar => ({
+  open: bar.o,
+  high: bar.h,
+  low: bar.l,
+  close: bar.c,
+  vwap: bar.vw,
+  volume: bar.v,
+})
+
+const regularDay: ShadowSession = {
+  session: '2026-03-09',
+  openMs: nyTime('2026-03-09', '09:30'),
+  minutes: 390,
+}
+
+const halfDay: ShadowSession = {
+  session: '2026-11-27',
+  openMs: nyTime('2026-11-27', '09:30'),
+  minutes: 210,
+}
+
+test('shadowCalendar validates DST transitions, half days, and regular 09:30 Eastern opens', async () => {
+  const { exit, requests } = await runWithMock(shadowCalendar('2025-07-03', '2026-11-27'), (url) => {
+    expect(url.origin).toBe('https://paper-api.alpaca.markets')
+    expect(url.pathname).toBe('/v2/calendar')
+    expect(url.searchParams.get('start')).toBe('2025-07-03')
+    expect(url.searchParams.get('end')).toBe('2026-11-27')
+    expect(url.searchParams.get('date_type')).toBe('TRADING')
+    return Response.json([
+      { date: '2025-07-03', open: '09:30', close: '13:00', session_open: '0400', session_close: '1700' },
+      { date: '2026-03-06', open: '09:30', close: '16:00', settlement_date: '2026-03-09' },
+      { date: '2026-03-09', open: '09:30', close: '16:00' },
+      { date: '2026-10-30', open: '09:30', close: '16:00' },
+      { date: '2026-11-02', open: '09:30', close: '16:00' },
+      { date: '2026-11-27', open: '09:30', close: '13:00' },
+    ])
+  })
+
+  expect(Exit.isSuccess(exit)).toBe(true)
+  if (!Exit.isSuccess(exit)) throw new Error('Expected success')
+  expect(requests).toHaveLength(1)
+  expect(exit.value).toEqual([
+    { session: '2025-07-03', openMs: Date.parse('2025-07-03T13:30:00.000Z'), minutes: 210 },
+    { session: '2026-03-06', openMs: Date.parse('2026-03-06T14:30:00.000Z'), minutes: 390 },
+    { session: '2026-03-09', openMs: Date.parse('2026-03-09T13:30:00.000Z'), minutes: 390 },
+    { session: '2026-10-30', openMs: Date.parse('2026-10-30T13:30:00.000Z'), minutes: 390 },
+    { session: '2026-11-02', openMs: Date.parse('2026-11-02T14:30:00.000Z'), minutes: 390 },
+    { session: '2026-11-27', openMs: Date.parse('2026-11-27T14:30:00.000Z'), minutes: 210 },
+  ])
+})
+
+test('shadowCalendar returns empty list for weekend/holiday span and rejects invalid calendar inputs or responses', async () => {
+  const empty = await runWithMock(shadowCalendar('2026-12-12', '2026-12-13'), () => Response.json([]))
+  expect(Exit.isSuccess(empty.exit) && empty.exit.value.length === 0).toBe(true)
+
+  const invalidRange = await expectFailure(shadowCalendar('2026-03-10', '2026-03-09'))
+  expect(invalidRange.error.stage).toBe('calendar')
+  expect(invalidRange.requests).toHaveLength(0)
+
+  const invalidDate = await expectFailure(shadowCalendar('2026-02-29', '2026-03-01'))
+  expect(invalidDate.error.stage).toBe('calendar')
+  expect(invalidDate.requests).toHaveLength(0)
+
+  const badResponses: readonly (readonly [string, readonly object[]])[] = [
+    ['out of range', [{ date: '2026-03-11', open: '09:30', close: '16:00' }]],
+    [
+      'misordered dates',
+      [
+        { date: '2026-03-10', open: '09:30', close: '16:00' },
+        { date: '2026-03-09', open: '09:30', close: '16:00' },
+      ],
+    ],
+    [
+      'duplicate dates',
+      [
+        { date: '2026-03-09', open: '09:30', close: '16:00' },
+        { date: '2026-03-09', open: '09:30', close: '16:00' },
+      ],
+    ],
+    ['non-regular open', [{ date: '2026-03-09', open: '09:31', close: '16:00' }]],
+    ['invalid close', [{ date: '2026-03-09', open: '09:30', close: '15:00' }]],
+    ['weekend date', [{ date: '2026-03-08', open: '09:30', close: '16:00' }]],
+  ]
+  for (const [, payload] of badResponses) {
+    const failed = await expectFailure(shadowCalendar('2026-03-06', '2026-03-10'), () => Response.json(payload))
+    expect(failed.error.stage).toBe('calendar')
+  }
+})
+
+test('shadowCloses returns exchange-aligned split-adjusted IEX daily closes without filling gaps and supports pagination', async () => {
+  const { exit, requests } = await runWithMock(shadowCloses('2026-03-06', '2026-03-09'), (url) => {
+    expect(url.origin).toBe('https://data.alpaca.markets')
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('symbols')).toBe(openingStocks.join(','))
+    expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('adjustment')).toBe('split')
+    expect(url.searchParams.get('asof')).toBe('-')
+    expect(url.searchParams.get('feed')).toBe('iex')
+    expect(url.searchParams.get('sort')).toBe('asc')
+    expect(url.searchParams.get('limit')).toBe('10000')
+    expect(url.searchParams.get('start')).toBe('2026-03-06T05:00:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-03-09T04:00:00.000Z')
+
+    const token = url.searchParams.get('page_token')
+    if (token === null) {
+      return Response.json({
+        bars: {
+          NVDA: [wireBar('2026-03-06T05:00:00Z', 120)],
+          TSLA: [wireBar('2026-03-06T05:00:00Z', 240)],
+        },
+        next_page_token: 'page-2',
+        feed: 'iex',
+        adjustment: 'split',
+        timeframe: '1Day',
+      })
+    }
+    expect(token).toBe('page-2')
+    return Response.json({
+      bars: {
+        // NVDA continues on page 2; TSLA is intentionally missing on 2026-03-09 (must not be forward-filled).
+        NVDA: [wireBar('2026-03-09T04:00:00Z', 125)],
+        AMD: [wireBar('2026-03-09T04:00:00Z', 160)],
+      },
+      next_page_token: null,
+      feed: 'iex',
+      adjustment: 'split',
+      timeframe: '1Day',
+    })
+  })
+
+  expect(Exit.isSuccess(exit)).toBe(true)
+  if (!Exit.isSuccess(exit)) throw new Error('Expected success')
+  expect(requests).toHaveLength(2)
+  expect(exit.value).toEqual({
+    '2026-03-06': { NVDA: 121, TSLA: 241 },
+    '2026-03-09': { NVDA: 126, AMD: 161 },
+  })
+  expect(Object.hasOwn(exit.value['2026-03-09'] ?? {}, 'TSLA')).toBe(false)
+  expect(Object.hasOwn(exit.value['2026-03-06'] ?? {}, 'AMD')).toBe(false)
+
+  // Caller performs prior-session join from ordered ShadowSessions + shadowCloses
+  const sessions: readonly ShadowSession[] = [
+    { session: '2026-03-06', openMs: nyTime('2026-03-06', '09:30'), minutes: 390 },
+    { session: '2026-03-09', openMs: nyTime('2026-03-09', '09:30'), minutes: 390 },
+  ]
+  const priorForMonday = exit.value[sessions[0]!.session] ?? {}
+  expect(priorForMonday).toEqual({ NVDA: 121, TSLA: 241 })
+})
+
+test('shadowCloses supports single-day span, empty sparse span, and rejects misaligned or invalid daily bars', async () => {
+  const reversed = await expectFailure(shadowCloses('2026-03-09', '2026-03-06'))
+  expect(reversed.error.stage).toBe('closes')
+  expect(reversed.requests).toHaveLength(0)
+
+  const singleDay = await runWithMock(shadowCloses('2026-12-10', '2026-12-10'), (url) => {
+    expect(url.searchParams.get('start')).toBe('2026-12-10T05:00:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-10T05:00:00.000Z')
+    return Response.json({
+      bars: { META: [wireBar('2026-12-10T05:00:00Z', 500)] },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(singleDay.exit)).toBe(true)
+  if (Exit.isSuccess(singleDay.exit)) {
+    expect(singleDay.exit.value).toEqual({ '2026-12-10': { META: 501 } })
+  }
+
+  const sparse = await runWithMock(shadowCloses('2026-11-27', '2026-11-27'), () =>
+    Response.json({ bars: {}, next_page_token: null }),
+  )
+  expect(Exit.isSuccess(sparse.exit)).toBe(true)
+  if (Exit.isSuccess(sparse.exit)) expect(sparse.exit.value).toEqual({})
+
+  const badPayloads: readonly object[] = [
+    // Wrong DST offset (EDT 04:00Z in winter EST)
+    { bars: { NVDA: [wireBar('2026-03-06T04:00:00Z', 100)] }, next_page_token: null },
+    // UTC midnight instead of New York midnight
+    { bars: { NVDA: [wireBar('2026-03-06T00:00:00Z', 100)] }, next_page_token: null },
+    // Non-midnight minute
+    { bars: { NVDA: [wireBar('2026-03-06T05:01:00Z', 100)] }, next_page_token: null },
+    // Weekend date
+    { bars: { NVDA: [wireBar('2026-03-08T05:00:00Z', 100)] }, next_page_token: null },
+    // Future date outside requested span
+    { bars: { NVDA: [wireBar('2026-03-10T04:00:00Z', 100)] }, next_page_token: null },
+    // Duplicate timestamps
+    {
+      bars: { NVDA: [wireBar('2026-03-06T05:00:00Z', 100), wireBar('2026-03-06T05:00:00Z', 101)] },
+      next_page_token: null,
+    },
+    // Misordered timestamps
+    {
+      bars: { NVDA: [wireBar('2026-03-09T04:00:00Z', 101), wireBar('2026-03-06T05:00:00Z', 100)] },
+      next_page_token: null,
+    },
+    // Foreign symbol outside openingStocks
+    { bars: { QQQ: [wireBar('2026-03-06T05:00:00Z', 400)] }, next_page_token: null },
+    // Non-positive close
+    { bars: { NVDA: [{ ...wireBar('2026-03-06T05:00:00Z', 100), c: 0 }] }, next_page_token: null },
+    // Low above close
+    { bars: { NVDA: [{ ...wireBar('2026-03-06T05:00:00Z', 100), l: 102 }] }, next_page_token: null },
+    // Wrong feed
+    { bars: { NVDA: [wireBar('2026-03-06T05:00:00Z', 100)] }, next_page_token: null, feed: 'sip' },
+    // Wrong adjustment
+    { bars: { NVDA: [wireBar('2026-03-06T05:00:00Z', 100)] }, next_page_token: null, adjustment: 'raw' },
+  ]
+  for (const payload of badPayloads) {
+    const failed = await expectFailure(shadowCloses('2026-03-06', '2026-03-09'), () => Response.json(payload))
+    expect(failed.error.stage).toBe('closes')
+  }
+})
+
+test('shadowBars after=3 through=4 appends minute 4 (1Min) and bar 0 (5Min) with exact universes and dense holes', async () => {
+  const m4 = wireBar('2026-03-09T13:34:00Z', 130)
+  const b0 = wireBar('2026-03-09T13:30:00Z', 220, 9_000)
+
+  const { exit, requests } = await runWithMock(shadowBars(regularDay, 3, 4), (url) => {
+    expect(url.origin).toBe('https://data.alpaca.markets')
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('adjustment')).toBe('split')
+    expect(url.searchParams.get('asof')).toBe('-')
+    expect(url.searchParams.get('feed')).toBe('iex')
+    expect(url.searchParams.get('sort')).toBe('asc')
+    expect(url.searchParams.get('limit')).toBe('10000')
+
+    const tf = url.searchParams.get('timeframe')
+    if (tf === '1Min') {
+      expect(url.searchParams.get('symbols')).toBe(expectedOneSymbols.join(','))
+      expect(url.searchParams.get('start')).toBe('2026-03-09T13:34:00.000Z')
+      expect(url.searchParams.get('end')).toBe('2026-03-09T13:34:00.000Z')
+      return Response.json({ bars: { NVDA: [m4], QQQ: [m4] }, next_page_token: null, feed: 'iex' })
+    }
+    expect(tf).toBe('5Min')
+    expect(url.searchParams.get('symbols')).toBe(expectedFiveSymbols.join(','))
+    expect(url.searchParams.get('start')).toBe('2026-03-09T13:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-03-09T13:30:00.000Z')
+    return Response.json({ bars: { SMH: [b0], XBI: [b0] }, next_page_token: null, feed: 'iex' })
+  })
+
+  expect(Exit.isSuccess(exit)).toBe(true)
+  if (!Exit.isSuccess(exit)) throw new Error('Expected success')
+  expect(requests).toHaveLength(2)
+
+  const { one, five } = exit.value
+  expect(Object.keys(one)).toEqual(expectedOneSymbols)
+  expect(Object.keys(five)).toEqual(expectedFiveSymbols)
+  expect(Object.hasOwn(one, 'XBI')).toBe(false)
+  expect(Object.hasOwn(five, 'META')).toBe(false)
+
+  for (const symbol of expectedOneSymbols) expect(one[symbol]).toHaveLength(1)
+  for (const symbol of expectedFiveSymbols) expect(five[symbol]).toHaveLength(1)
+
+  expect(one['NVDA']).toEqual([toIntradayBar(m4)])
+  expect(one['QQQ']).toEqual([toIntradayBar(m4)])
+  expect(one['TSLA']).toEqual([null])
+  expect(five['SMH']).toEqual([toIntradayBar(b0)])
+  expect(five['XBI']).toEqual([toIntradayBar(b0)])
+  expect(five['NVDA']).toEqual([null])
+})
+
+test('shadowBars skips unnecessary HTTP calls on timeframe boundaries and preserves holes without synthetic reaggregation', async () => {
+  // Session start before first 5m completion: after=-1, through=3 -> 4 1Min bars, 0 5Min bars (no 5Min call)
+  const early = await runWithMock(shadowBars(regularDay, -1, 3), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('start')).toBe('2026-03-09T13:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-03-09T13:33:00.000Z')
+    return Response.json({
+      bars: {
+        NVDA: [wireBar('2026-03-09T13:30:00Z', 100), wireBar('2026-03-09T13:32:00Z', 102)],
+      },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(early.exit)).toBe(true)
+  expect(early.requests).toHaveLength(1)
+  if (Exit.isSuccess(early.exit)) {
+    expect(early.exit.value.one['NVDA']).toEqual([
+      toIntradayBar(wireBar('2026-03-09T13:30:00Z', 100)),
+      null,
+      toIntradayBar(wireBar('2026-03-09T13:32:00Z', 102)),
+      null,
+    ])
+    expect(early.exit.value.five['NVDA']).toEqual([])
+  }
+
+  // Straddling 120m opening cutoff: after=115, through=124 -> 4 1Min bars (116..119), 2 5Min bars (23, 24)
+  const straddle = await runWithMock(shadowBars(regularDay, 115, 124), (url) => {
+    const tf = url.searchParams.get('timeframe')
+    if (tf === '1Min') {
+      expect(url.searchParams.get('start')).toBe('2026-03-09T15:26:00.000Z')
+      expect(url.searchParams.get('end')).toBe('2026-03-09T15:29:00.000Z')
+      return Response.json({ bars: { NVDA: [wireBar('2026-03-09T15:29:00Z', 140)] }, next_page_token: null })
+    }
+    expect(tf).toBe('5Min')
+    expect(url.searchParams.get('start')).toBe('2026-03-09T15:25:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-03-09T15:30:00.000Z')
+    // Return empty 5Min bars even though 1Min had prints -> must NOT synthesize 5Min from 1Min
+    return Response.json({ bars: {}, next_page_token: null })
+  })
+  expect(Exit.isSuccess(straddle.exit)).toBe(true)
+  expect(straddle.requests).toHaveLength(2)
+  if (Exit.isSuccess(straddle.exit)) {
+    expect(straddle.exit.value.one['NVDA']).toEqual([
+      null,
+      null,
+      null,
+      toIntradayBar(wireBar('2026-03-09T15:29:00Z', 140)),
+    ])
+    expect(straddle.exit.value.five['NVDA']).toEqual([null, null])
+  }
+
+  // Past 120m cutoff on 5m completion: after=119, through=124 -> 0 1Min calls, 1 5Min bar (index 24)
+  const postOpening = await runWithMock(shadowBars(regularDay, 119, 124), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('5Min')
+    expect(url.searchParams.get('start')).toBe('2026-03-09T15:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-03-09T15:30:00.000Z')
+    return Response.json({ bars: { QQQ: [wireBar('2026-03-09T15:30:00Z', 450)] }, next_page_token: null })
+  })
+  expect(Exit.isSuccess(postOpening.exit)).toBe(true)
+  expect(postOpening.requests).toHaveLength(1)
+  if (Exit.isSuccess(postOpening.exit)) {
+    expect(postOpening.exit.value.one['NVDA']).toEqual([])
+    expect(postOpening.exit.value.five['QQQ']).toEqual([toIntradayBar(wireBar('2026-03-09T15:30:00Z', 450))])
+  }
+
+  // Quiet minute past 120m cutoff with no 5m completion: after=120, through=121 -> 0 HTTP calls
+  const quiet = await runWithMock(shadowBars(regularDay, 120, 121), () => {
+    throw new Error('Unexpected HTTP call on quiet minute')
+  })
+  expect(Exit.isSuccess(quiet.exit)).toBe(true)
+  expect(quiet.requests).toHaveLength(0)
+  if (Exit.isSuccess(quiet.exit)) {
+    expect(quiet.exit.value.one['NVDA']).toEqual([])
+    expect(quiet.exit.value.five['QQQ']).toEqual([])
+  }
+})
+
+test('shadowBars normal and half-day incremental concatenation builds a valid IntradayTape for deterministic core', async () => {
+  const assemble = async (day: ShadowSession, cuts: readonly number[]) => {
+    const oneAcc = new Map<string, (IntradayBar | null)[]>(expectedOneSymbols.map((s) => [s, []]))
+    const fiveAcc = new Map<string, (IntradayBar | null)[]>(expectedFiveSymbols.map((s) => [s, []]))
+
+    let after = -1
+    for (const through of cuts) {
+      const { exit } = await runWithMock(shadowBars(day, after, through), (url) => {
+        const tf = url.searchParams.get('timeframe')
+        const stepMs = tf === '1Min' ? 60_000 : 300_000
+        const startMs = Date.parse(url.searchParams.get('start') ?? '')
+        const endMs = Date.parse(url.searchParams.get('end') ?? '')
+        const bars: Record<string, ReturnType<typeof wireBar>[]> = {}
+        const target = tf === '1Min' ? ['NVDA', 'QQQ', 'SMH', 'TLT'] : ['SMH', 'NVDA', 'AMD', 'XBI']
+        for (const sym of target) {
+          const rows: ReturnType<typeof wireBar>[] = []
+          for (let t = startMs; t <= endMs; t += stepMs) {
+            // Preserve a deterministic gap every 7th bar
+            if (((t - day.openMs) / stepMs) % 7 === 3) continue
+            rows.push(wireBar(utcInstantFromEpochMillis(t), 100 + ((t - day.openMs) / stepMs) * 0.1))
+          }
+          bars[sym] = rows
+        }
+        return Response.json({ bars, next_page_token: null })
+      })
+      expect(Exit.isSuccess(exit)).toBe(true)
+      if (!Exit.isSuccess(exit)) throw new Error('Expected incremental bars success')
+      for (const sym of expectedOneSymbols) oneAcc.get(sym)?.push(...(exit.value.one[sym] ?? []))
+      for (const sym of expectedFiveSymbols) fiveAcc.get(sym)?.push(...(exit.value.five[sym] ?? []))
+      after = through
+    }
+
+    const one: Panel = Object.fromEntries(oneAcc)
+    const five: Panel = Object.fromEntries(fiveAcc)
+    return { one, five }
+  }
+
+  const full = await assemble(regularDay, [3, 4, 8, 9, 119, 209, 389])
+  expect(full.one['NVDA']).toHaveLength(120)
+  expect(full.five['SMH']).toHaveLength(78)
+  expect(full.one['NVDA']?.[3]).toBeNull()
+  expect(full.five['SMH']?.[3]).toBeNull()
+
+  const short = await assemble(halfDay, [4, 119, 209])
+  expect(short.one['NVDA']).toHaveLength(120)
+  expect(short.five['SMH']).toHaveLength(42)
+
+  // Verify direct compatibility with deterministic-intraday-core replayIntradayCore (no wrapper needed)
+  const tape: IntradayTape = {
+    session: halfDay.session,
+    minutes: halfDay.minutes,
+    previousClose: { NVDA: 120 },
+    one: short.one,
+    core: short.five,
+    sectors: short.five,
+  }
+  const replay = replayIntradayCore(tape, [], halfDay.minutes - 1)
+  expect(replay.streams).toHaveLength(210)
+})
+
+test('shadowBars supports multi-page pagination and rejects cyclic, empty, or unbounded pagination', async () => {
+  const paged = await runWithMock(shadowBars(regularDay, -1, 4), (url) => {
+    const tf = url.searchParams.get('timeframe')
+    const token = url.searchParams.get('page_token')
+    if (tf === '1Min') {
+      if (token === null) {
+        return Response.json({
+          bars: { NVDA: [wireBar('2026-03-09T13:30:00Z', 100)] },
+          next_page_token: 'one-p2',
+        })
+      }
+      expect(token).toBe('one-p2')
+      return Response.json({
+        bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 104)], TLT: [wireBar('2026-03-09T13:31:00Z', 90)] },
+        next_page_token: null,
+      })
+    }
+    return Response.json({ bars: { SMH: [wireBar('2026-03-09T13:30:00Z', 200)] }, next_page_token: null })
+  })
+  expect(Exit.isSuccess(paged.exit)).toBe(true)
+  expect(paged.requests).toHaveLength(3)
+  if (Exit.isSuccess(paged.exit)) {
+    expect(paged.exit.value.one['NVDA']).toEqual([
+      toIntradayBar(wireBar('2026-03-09T13:30:00Z', 100)),
+      null,
+      null,
+      null,
+      toIntradayBar(wireBar('2026-03-09T13:34:00Z', 104)),
+    ])
+    expect(paged.exit.value.one['TLT']?.[1]).toEqual(toIntradayBar(wireBar('2026-03-09T13:31:00Z', 90)))
+  }
+
+  // Real 30-symbol 5Min responses paginate (>3 pages) even when total bars < 2340; preserve exact native slot alignment.
+  const decDay: ShadowSession = {
+    session: '2026-12-10',
+    openMs: nyTime('2026-12-10', '09:30'),
+    minutes: 390,
+  }
+  const fivePages: readonly (readonly [string | null, string | null, Record<string, ReturnType<typeof wireBar>[]>])[] =
+    [
+      [
+        null,
+        'five-p2',
+        {
+          SMH: [wireBar('2026-12-10T16:30:00Z', 240)],
+          NVDA: [wireBar('2026-12-10T16:30:00Z', 135)],
+        },
+      ],
+      [
+        'five-p2',
+        'five-p3',
+        {
+          NVDA: [wireBar('2026-12-10T16:40:00Z', 137)],
+          QQQ: [wireBar('2026-12-10T16:35:00Z', 510)],
+        },
+      ],
+      [
+        'five-p3',
+        'five-p4',
+        {
+          XBI: [wireBar('2026-12-10T16:30:00Z', 95), wireBar('2026-12-10T16:45:00Z', 96)],
+        },
+      ],
+      [
+        'five-p4',
+        null,
+        {
+          MRNA: [wireBar('2026-12-10T16:45:00Z', 42)],
+        },
+      ],
+    ]
+  const multiPageFive = await runWithMock(shadowBars(decDay, 119, 139), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('5Min')
+    expect(url.searchParams.get('symbols')).toBe(expectedFiveSymbols.join(','))
+    expect(url.searchParams.get('start')).toBe('2026-12-10T16:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-10T16:45:00.000Z')
+    const token = url.searchParams.get('page_token')
+    const entry = fivePages.find(([expected]) => expected === token)
+    expect(entry).toBeDefined()
+    return Response.json({ bars: entry![2], next_page_token: entry![1], feed: 'iex', adjustment: 'split' })
+  })
+  expect(Exit.isSuccess(multiPageFive.exit)).toBe(true)
+  expect(multiPageFive.requests).toHaveLength(4)
+  if (Exit.isSuccess(multiPageFive.exit)) {
+    expect(multiPageFive.exit.value.one['NVDA']).toEqual([])
+    expect(multiPageFive.exit.value.five['NVDA']).toEqual([
+      toIntradayBar(wireBar('2026-12-10T16:30:00Z', 135)),
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:40:00Z', 137)),
+      null,
+    ])
+    expect(multiPageFive.exit.value.five['XBI']).toEqual([
+      toIntradayBar(wireBar('2026-12-10T16:30:00Z', 95)),
+      null,
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:45:00Z', 96)),
+    ])
+    expect(multiPageFive.exit.value.five['MRNA']).toEqual([
+      null,
+      null,
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:45:00Z', 42)),
+    ])
+    expect(multiPageFive.exit.value.five['DDOG']).toEqual([null, null, null, null])
+  }
+
+  // Cross-page descending timestamps for the same symbol rejected
+  const crossPageOrder = await expectFailure(shadowBars(regularDay, -1, 4), (url) =>
+    url.searchParams.get('page_token') === null
+      ? Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 104)] }, next_page_token: 'p2' })
+      : Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:31:00Z', 101)] }, next_page_token: null }),
+  )
+  expect(crossPageOrder.error.stage).toBe('bars')
+
+  // Repeated token cycle
+  const cycle = await expectFailure(shadowBars(regularDay, -1, 0), () =>
+    Response.json({
+      bars: { NVDA: [wireBar('2026-03-09T13:30:00Z', 100)] },
+      next_page_token: 'loop',
+    }),
+  )
+  expect(cycle.error.stage).toBe('bars')
+
+  // Empty continuation with non-null token
+  const emptyContinue = await expectFailure(shadowBars(regularDay, -1, 0), () =>
+    Response.json({ bars: {}, next_page_token: 'empty-next' }),
+  )
+  expect(emptyContinue.error.stage).toBe('bars')
+
+  // Empty second page
+  const emptySecond = await expectFailure(shadowBars(regularDay, -1, 0), (url) =>
+    url.searchParams.get('page_token') === null
+      ? Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:30:00Z', 100)] }, next_page_token: 'p2' })
+      : Response.json({ bars: {}, next_page_token: null }),
+  )
+  expect(emptySecond.error.stage).toBe('bars')
+
+  // Unbounded pagination (> 64 pages)
+  let pageNum = 0
+  const unbounded = await expectFailure(shadowBars(regularDay, -1, 119), () => {
+    const t = utcInstantFromEpochMillis(regularDay.openMs + pageNum * 60_000)
+    pageNum += 1
+    return Response.json({
+      bars: { NVDA: [wireBar(t, 100 + pageNum)] },
+      next_page_token: `tok-${pageNum}`,
+    })
+  })
+  expect(unbounded.error.stage).toBe('bars')
+  expect(unbounded.requests).toHaveLength(64)
+})
+
+test('shadowBars rejects invalid sessions, invalid indices, future/incomplete/off-grid/misordered bars, and wrong feed', async () => {
+  // Invalid sessions and indices fail before any HTTP call
+  const invalidCalls = [
+    shadowBars({ session: '2026-03-09', openMs: nyTime('2026-03-09', '09:30') + 60_000, minutes: 390 }, -1, 0),
+    shadowBars({ session: '2026-03-08', openMs: nyTime('2026-03-08', '09:30'), minutes: 390 }, -1, 0),
+    shadowBars(regularDay, -2, 0),
+    shadowBars(regularDay, -1, -1),
+    shadowBars(regularDay, 4, 4),
+    shadowBars(regularDay, 5, 4),
+    shadowBars(regularDay, 0.5, 4),
+    shadowBars(regularDay, -1, Number.NaN),
+    shadowBars(halfDay, 208, 210),
+    shadowBars(regularDay, 388, 390),
+  ]
+  for (const call of invalidCalls) {
+    const failed = await expectFailure(call)
+    expect(failed.error.stage).toBe('bars')
+    expect(failed.requests).toHaveLength(0)
+  }
+
+  const badIntradayPayloads: readonly [string, MockHandler][] = [
+    // Bar before interval start (09:33 when after=3 starts at 09:34)
+    [
+      'earlier 1m bar',
+      () => Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:33:00Z', 100)] }, next_page_token: null }),
+    ],
+    // Non-symbol key with empty array must not be silently stripped
+    ['non-symbol key', () => Response.json({ bars: { lowercase_bad: [] }, next_page_token: null })],
+    // Future/incomplete 1Min bar (09:35 when through=4 only closes through 09:34)
+    [
+      'future 1m bar',
+      () => Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:35:00Z', 100)] }, next_page_token: null }),
+    ],
+    // Future/incomplete 5Min bar (09:35 when through=4 only closes 09:30 5m bar)
+    [
+      'future 5m bar',
+      (url) =>
+        url.searchParams.get('timeframe') === '1Min'
+          ? Response.json({ bars: {}, next_page_token: null })
+          : Response.json({ bars: { SMH: [wireBar('2026-03-09T13:35:00Z', 200)] }, next_page_token: null }),
+    ],
+    // Off-grid 5Min timestamp (09:31)
+    [
+      'off-grid 5m bar',
+      (url) =>
+        url.searchParams.get('timeframe') === '1Min'
+          ? Response.json({ bars: {}, next_page_token: null })
+          : Response.json({ bars: { SMH: [wireBar('2026-03-09T13:31:00Z', 200)] }, next_page_token: null }),
+    ],
+    // Non-zero seconds on 1Min bar
+    [
+      'sub-minute 1m bar',
+      () => Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:34:30Z', 100)] }, next_page_token: null }),
+    ],
+    // Duplicate / misordered bars across pages
+    [
+      'misordered 1m bars',
+      () =>
+        Response.json({
+          bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 100), wireBar('2026-03-09T13:34:00Z', 101)] },
+          next_page_token: null,
+        }),
+    ],
+    // Zero volume (violates deterministic-intraday-core checkPanel)
+    [
+      'zero volume bar',
+      () => Response.json({ bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 100, 0)] }, next_page_token: null }),
+    ],
+    // VWAP outside [low, high]
+    [
+      'vwap outside range',
+      () =>
+        Response.json({
+          bars: { NVDA: [{ ...wireBar('2026-03-09T13:34:00Z', 100), vw: 105 }] },
+          next_page_token: null,
+        }),
+    ],
+    // Foreign symbol in 1Min response (XBI is 5m-only)
+    [
+      'foreign symbol in 1m',
+      () => Response.json({ bars: { XBI: [wireBar('2026-03-09T13:34:00Z', 90)] }, next_page_token: null }),
+    ],
+    // Foreign symbol in 5Min response (META is 1m-only)
+    [
+      'foreign symbol in 5m',
+      (url) =>
+        url.searchParams.get('timeframe') === '1Min'
+          ? Response.json({ bars: {}, next_page_token: null })
+          : Response.json({ bars: { META: [wireBar('2026-03-09T13:30:00Z', 500)] }, next_page_token: null }),
+    ],
+    // Wrong feed
+    [
+      'wrong feed',
+      () =>
+        Response.json({
+          bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 100)] },
+          next_page_token: null,
+          feed: 'sip',
+        }),
+    ],
+    // Wrong timeframe echoed by server
+    [
+      'wrong timeframe',
+      () =>
+        Response.json({
+          bars: { NVDA: [wireBar('2026-03-09T13:34:00Z', 100)] },
+          next_page_token: null,
+          timeframe: '5Min',
+        }),
+    ],
+  ]
+
+  for (const [, handler] of badIntradayPayloads) {
+    const failed = await expectFailure(shadowBars(regularDay, 3, 4), handler)
+    expect(failed.error.stage).toBe('bars')
+  }
+})
+
+test('enforces credential, endpoint, method, redirect isolation and leaks no secrets or response bodies in errors', async () => {
+  // Missing BAYN_MACRO_CORE_ALPACA_* must NOT fall back to active PAPER v47 BAYN_ALPACA_* credentials
+  const noFallback = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {
+    BAYN_ALPACA_KEY_ID: v47Key,
+    BAYN_ALPACA_SECRET_KEY: v47Secret,
+    BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
+    BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
+  })
+  expect(noFallback.error.stage).toBe('config')
+  expect(noFallback.requests).toHaveLength(0)
+
+  // Blank core credentials fail before HTTP
+  const blankCreds = await expectFailure(
+    shadowBars(regularDay, 3, 4),
+    () => Response.json({ bars: {}, next_page_token: null }),
+    {
+      BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
+      BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
+    },
+  )
+  expect(blankCreds.error.stage).toBe('config')
+  expect(blankCreds.requests).toHaveLength(0)
+
+  // Verify fixed GET-only origins, redirect='error', header redaction, and CORE credential usage
+  const ok = await runWithMock(shadowCalendar('2026-03-09', '2026-03-09'), () =>
+    Response.json([{ date: '2026-03-09', open: '09:30', close: '16:00' }]),
+  )
+  expect(Exit.isSuccess(ok.exit)).toBe(true)
+  expect(ok.requests).toHaveLength(1)
+  expect(ok.requests[0]?.method).toBe('GET')
+  expect(ok.requests[0]?.url.origin).toBe('https://paper-api.alpaca.markets')
+  expect(ok.requests[0]?.keyHeader).toBe(coreKey)
+  expect(ok.requests[0]?.secretHeader).toBe(coreSecret)
+  expect(ok.requests[0]?.redirect).toBe('error')
+  expect(ok.requests[0]?.redactedNames).toContain('apca-api-key-id')
+  expect(ok.requests[0]?.redactedNames).toContain('apca-api-secret-key')
+
+  // Verify no secrets or provider response bodies leak in thrown errors across HTTP/JSON/Schema/Feed/Transport failures
+  const bodySecret = 'SENTINEL_PROVIDER_BODY_SECRET_4410d'
+  const errorCases: readonly MockHandler[] = [
+    () => new Response(bodySecret, { status: 302, headers: { location: 'https://evil.example/steal' } }),
+    () => new Response(`{"error":"${bodySecret}"}`, { status: 500 }),
+    () => new Response(`not-json-${bodySecret}`, { status: 200 }),
+    () => Response.json({ bars: { [bodySecret]: 'malformed' }, next_page_token: null }),
+    () => Response.json({ bars: {}, next_page_token: null, feed: bodySecret }),
+    () => ({ transportError: `dial tcp ${bodySecret} ${coreKey} ${coreSecret}` }),
+  ]
+
+  for (const handler of errorCases) {
+    const failed = await expectFailure(shadowBars(regularDay, 3, 4), handler)
+    const rendered = `${failed.error.message} ${JSON.stringify(failed.error)}`
+    expect(rendered).not.toContain(coreKey)
+    expect(rendered).not.toContain(coreSecret)
+    expect(rendered).not.toContain(bodySecret)
+  }
+})

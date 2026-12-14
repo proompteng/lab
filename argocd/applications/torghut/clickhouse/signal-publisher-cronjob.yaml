@@ -14,13 +14,13 @@ spec:
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
   suspend: false
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
       backoffLimit: 3
       activeDeadlineSeconds: 3600
-      ttlSecondsAfterFinished: 86400
+      ttlSecondsAfterFinished: 1800
       template:
         metadata:
           labels:
@@ -92,12 +92,12 @@ spec:
                 - name: APCA_API_KEY_ID
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_KEY_ID
                 - name: APCA_API_SECRET_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_SECRET_KEY
                 - name: SIGNAL_CALENDAR_VERSION
                   value: alpaca-us-equity-calendar-v1

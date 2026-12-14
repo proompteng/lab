@@ -1,0 +1,9 @@
+apiVersion: builtin
+kind: NamespaceTransformer
+metadata:
+  name: default-agents-namespace
+  namespace: agents
+unsetOnly: true
+fieldSpecs:
+  - path: metadata/namespace
+    create: true

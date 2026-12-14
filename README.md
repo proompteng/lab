@@ -15,7 +15,7 @@ The repository centers on:
 ### Apps
 
 - `apps/` mixes browser apps, desktop apps, runtime services, and a few templates/config-only directories
-- `apps/landing`: Next.js marketing site backed by the shared Convex project in `packages/backend`
+- `apps/landing`: Next.js site, Tengri desktop and workspace administration
 - `apps/app`: TanStack Start control-plane UI
 - `apps/cms`: Payload CMS for landing content
 - `apps/docs`: Fumadocs-based documentation app
@@ -27,12 +27,12 @@ The repository centers on:
 
 ### Shared packages
 
-- `packages/backend`: Convex backend, codegen, and seed flows used by frontend apps
+- `packages/backend`: Standalone Convex functions, codegen and seed tools
 - `packages/scripts`: typed Bun deploy/build/reseal automation used across services
 - `packages/temporal-bun-sdk`: Temporal SDK and examples for Bun-based workers
 - `packages/codex`: Codex client/runtime package
-- `packages/design`, `packages/atelier`, `packages/cloutt`, `packages/cx-tools`, `packages/discord`,
-  `packages/otel`, `packages/schematic`: shared libraries and tooling
+- `packages/design`, `packages/cx-tools`, `packages/discord`, `packages/otel`, `packages/schematic`: shared libraries
+  and tooling
 
 ### Services
 
@@ -84,12 +84,14 @@ toolchain-doctor
 bun install
 ```
 
+With mise installed, `bun run hooks:install` sets up the repository's Git hooks. If this clone already uses the old
+Lefthook setup, run `bunx lefthook@2.1.9 uninstall` once before installing hk. Commits run formatting and linting on
+staged files. Pushes run the same workspace lint as CI.
+
 Common entry points from the repo root:
 
 ```bash
-# Landing site + shared Convex backend
-bun run dev:setup:convex
-bun run seed:models
+# Landing site
 bun run dev:landing
 
 # Control-plane UI
@@ -101,13 +103,14 @@ bun run dev:cms
 # Docs app
 bun run dev:docs
 
-# Convex backend only
+# Convex backend
+bun run dev:setup:convex
 bun run dev:convex
 ```
 
 Service-specific local workflows live in the nearest README. Two important examples:
 
-- `services/jangar/README.md`: local Jangar development, Tilt port-forwards, worker split, and gRPC notes
+- `services/jangar/README.md`: local Jangar development, worker split, and gRPC notes
 - `services/torghut/README.md`: `uv`-based Python setup, migration checks, whitepaper workflow, and rollout automation
 
 ## Common Commands
@@ -173,7 +176,6 @@ pending fail-closed removal in `docs/repository-cleanup-todo.md`; do not use the
 | `proto/`         | Protobuf definitions                                                                                     |
 | `schemas/`       | SQL and schema assets                                                                                    |
 | `scripts/`       | Repository-level helpers                                                                                 |
-| `skills/`        | Agent skill definitions                                                                                  |
 
 ## Recommended Starting Points
 

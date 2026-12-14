@@ -1,0 +1,105 @@
+{{- if .Values.swarm.coordination.enabled }}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace }}
+{{- $name := include "agents.swarmName" . }}
+{{- $image := .Values.controllers.image }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "agents.swarmSelectorLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.swarm.coordination.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agents.swarmSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents.swarmSelectorLabels" . | nindent 8 }}
+      {{- with (include "agents.rolloutChecksumAnnotations" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- with ($image.pullSecrets | default .Values.image.pullSecrets) }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: coordination
+          image: "{{ $image.repository | default .Values.image.repository }}:{{ $image.tag | default .Values.image.tag }}{{- with ($image.digest | default .Values.image.digest) }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy | default .Values.image.pullPolicy }}
+          command: ["bun", "run", "src/server/controller-entrypoint.ts"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: AGENTS_SWARM_PRIMITIVE_ENABLED
+              value: "true"
+            - name: AGENTS_SWARM_RUNNER_PORT
+              value: "8092"
+            - name: AGENTS_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: AGENTS_SUPPORTING_CONTROLLER_NAMESPACES
+              value: {{ include "agents.supportingNamespaces" . | quote }}
+            - name: AGENTS_RBAC_CLUSTER_SCOPED
+              value: {{ .Values.rbac.clusterScoped | quote }}
+            - name: AGENTS_MIGRATIONS
+              value: "skip"
+            - name: AGENTS_DB_POOL_MAX
+              value: "4"
+            - name: DATABASE_URL
+              {{- if .Values.database.url }}
+              value: {{ .Values.database.url | quote }}
+              {{- else }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agents.databaseSecretName" . }}
+                  key: {{ include "agents.databaseSecretKey" . }}
+              {{- end }}
+            {{- if .Values.database.caSecret.name }}
+            - name: PGSSLROOTCERT
+              value: "/etc/agents/ca/{{ .Values.database.caSecret.key | default "ca.crt" }}"
+          volumeMounts:
+            - name: db-ca
+              mountPath: /etc/agents/ca
+              readOnly: true
+            {{- end }}
+          ports:
+            - name: swarm
+              containerPort: 8092
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: swarm
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: swarm
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 512Mi }
+      {{- if .Values.database.caSecret.name }}
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: {{ .Values.database.caSecret.name }}
+      {{- end }}
+{{- end }}

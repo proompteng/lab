@@ -10,8 +10,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
 import java.time.Instant
@@ -35,7 +35,24 @@ internal class BrokerFeedConnection(
   val sourceRevision: String,
   val accountUrl: String = "https://paper-api.alpaca.markets/v2/account",
   val streamUrl: String = "wss://paper-api.alpaca.markets/stream",
-)
+  val activityUrl: String = "https://paper-api.alpaca.markets/v2beta1/events/activities",
+) {
+  suspend fun verifyAccount(client: HttpClient): JsonObject {
+    val response =
+      client.get(accountUrl) {
+        header("APCA-API-KEY-ID", keyId)
+        header("APCA-API-SECRET-KEY", secretKey)
+      }
+    if (response.status != HttpStatusCode.OK) {
+      throw BrokerFeedRejection(BrokerFeedStage.ACCOUNT, BrokerFeedReason.HTTP_REJECTED, response.status.value)
+    }
+    val account = Json.parseToJsonElement(response.body<String>()) as? JsonObject
+    if (account?.get("id") != JsonPrimitive(accountId)) {
+      throw BrokerFeedRejection(BrokerFeedStage.ACCOUNT, BrokerFeedReason.ACCOUNT_MISMATCH, response.status.value)
+    }
+    return account
+  }
+}
 
 @Serializable
 internal data class VerifiedBrokerSession(
@@ -87,7 +104,7 @@ internal data class SignedBrokerNotification(
 internal fun brokerFeedSha256(value: String): String =
   MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).toHex()
 
-private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
+internal fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
 // This is the existing bayn.broker-identity.v2 canonical material, not a new routing identity.
 internal fun brokerFeedIdentityHash(accountId: String): String =
@@ -115,19 +132,13 @@ internal fun signBrokerNotification(
 internal class VerifiedBrokerFeed(
   private val connection: BrokerFeedConnection,
   private val client: HttpClient,
-  private val publish: suspend (String, SignedBrokerNotification) -> Unit,
+  private val publish: suspend (String, BrokerDeliveryIdentity, SignedBrokerNotification) -> Unit,
   private val now: () -> Instant = Instant::now,
   private val newSessionId: () -> String = { UUID.randomUUID().toString() },
+  private val onReady: () -> Unit = {},
 ) {
   suspend fun collect() {
-    val response =
-      client.get(connection.accountUrl) {
-        header("APCA-API-KEY-ID", connection.keyId)
-        header("APCA-API-SECRET-KEY", connection.secretKey)
-      }
-    check(response.status == HttpStatusCode.OK) { "broker session account verification failed" }
-    val account = Json.parseToJsonElement(response.body<String>()) as? JsonObject
-    check(account?.get("id")?.jsonPrimitive?.content == connection.accountId) { "broker session account mismatch" }
+    connection.verifyAccount(client)
     val verifiedAt = now()
     val identityHash = brokerFeedIdentityHash(connection.accountId)
     val sessionId = newSessionId()
@@ -153,11 +164,13 @@ internal class VerifiedBrokerFeed(
             authenticatedAt = brokerFeedTime.format(subscription.authenticatedAt),
             subscribedAt = brokerFeedTime.format(subscription.subscribedAt),
           )
+        val eventId = brokerFeedSha256("$identityHash\n$sessionId\nready")
         publish(
           identityHash,
+          brokerDeliveryIdentity(connection.sourceRevision, proof.credentialHash, sessionId, "notify", eventId),
           signBrokerNotification(
             BrokerFeedNotification.SessionReady(
-              eventId = brokerFeedSha256("$identityHash\n$sessionId\nready"),
+              eventId = eventId,
               session = proof,
               receivedAt = brokerFeedTime.format(subscription.subscribedAt),
             ),
@@ -165,6 +178,7 @@ internal class VerifiedBrokerFeed(
           ),
         )
         session = proof
+        onReady()
       },
       onUpdate = { update ->
         val proof = checkNotNull(session) { "broker session proof was not published" }
@@ -178,7 +192,17 @@ internal class VerifiedBrokerFeed(
           )
         // Publication must finish durably before consuming the next update. A failure ends the
         // session; its replacement publishes a new verified readiness event for canonical gap repair.
-        publish(identityHash, signBrokerNotification(notification, connection.secretKey))
+        publish(
+          identityHash,
+          brokerDeliveryIdentity(
+            connection.sourceRevision,
+            proof.credentialHash,
+            proof.sessionId,
+            "notify",
+            notification.eventId,
+          ),
+          signBrokerNotification(notification, connection.secretKey),
+        )
       },
     )
   }

@@ -1,11 +1,13 @@
 import { Effect } from 'effect'
 
-import type { BrokerReadShape } from '../broker/alpaca/model'
+import { isBrokerObservationPending } from '../broker/alpaca/failures'
+import type { BrokerReadShape, BrokerReconciliationCut } from '../broker/alpaca/model'
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { WriterFenceService } from '../execution/writer-fence'
+import { ReconciliationStatus } from '../execution/contracts'
 import { withObservedSpan, withObservedStage } from '../telemetry'
 import { containRuntimeFailure } from './broker-containment'
-import { readStableBrokerSnapshot } from './broker-history'
+import { readReconciliationSnapshot } from './broker-history'
 import { persistStableSnapshot } from './broker-persistence'
 import {
   ReconciliationError,
@@ -20,14 +22,33 @@ export interface ReconciliationDependencies {
   readonly now: Effect.Effect<string, ReconciliationError>
 }
 
+// Reconciliation results are also hashed into durable replay evidence.
+const reconciliationCuts = new WeakMap<ReconciliationPassResult, BrokerReconciliationCut>()
+export const reconciliationObservationCut = (result: ReconciliationPassResult) => reconciliationCuts.get(result)
+
 const run = (
   dependencies: ReconciliationDependencies,
 ): Effect.Effect<ReconciliationPassResult, ReconciliationPassError> =>
-  readStableBrokerSnapshot(dependencies.read, dependencies.now).pipe(
-    withObservedStage('bayn.reconciliation.broker-snapshot', { dependency: 'broker' }),
-    Effect.flatMap((snapshot) =>
+  readReconciliationSnapshot(dependencies.read, dependencies.now).pipe(
+    withObservedStage('bayn.reconciliation.broker-snapshot', {
+      dependency: 'broker',
+      isPendingError: isBrokerObservationPending,
+    }),
+    Effect.flatMap(({ snapshot, complete, cut }) =>
       persistStableSnapshot(dependencies.store, snapshot, dependencies.now).pipe(
-        withObservedStage('bayn.reconciliation.persist'),
+        withObservedStage('bayn.reconciliation.persist', { isPendingError: isBrokerObservationPending }),
+        Effect.tap((result) =>
+          result.report.reconciliation.status === ReconciliationStatus.Exact && result.report.metrics.accountingExact
+            ? complete
+            : Effect.void,
+        ),
+        Effect.tap((result) =>
+          cut === undefined
+            ? Effect.void
+            : Effect.sync(() => {
+                reconciliationCuts.set(result, cut)
+              }),
+        ),
       ),
     ),
     Effect.withLogSpan('reconciliation'),

@@ -8,6 +8,7 @@ use relay::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
 use std::{
+    fs::{File, TryLockError},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -26,6 +27,14 @@ impl Directory {
         let path = self.0.join(name);
         std::fs::write(&path, value).unwrap();
         path.to_str().unwrap().to_owned()
+    }
+    fn child_lock(&self) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.0.join("child.lock"))
+            .unwrap()
     }
 }
 impl Drop for Directory {
@@ -49,6 +58,43 @@ fn failure<T>(result: Result<T, Failure>) -> Failure {
         Ok(_) => panic!("expected driver failure"),
     }
 }
+
+async fn assert_descendant_cancelled<T>(
+    directory: &Directory,
+    child_lock: File,
+    task: tokio::task::JoinHandle<T>,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !directory.0.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("descendant did not report holding the lock");
+    assert!(matches!(
+        child_lock.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    tokio::time::timeout(Duration::from_millis(1200), async {
+        loop {
+            match child_lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(TryLockError::Error(error)) => {
+                    panic!("cannot check the descendant lock: {error}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("cancelled process left its descendant holding the lock");
+}
+
 fn python() -> String {
     let result = std::process::Command::new("python3")
         .args(["-c", "import sys; print(sys.executable)"])
@@ -101,6 +147,7 @@ fn mcp(directory: &Directory, mode: &str) -> relay::mcp::Mcp {
             relay_context: false,
             operation: operation(),
             tool: "fixture_read".into(),
+            reconcile: None,
         }],
     )
     .unwrap()
@@ -172,6 +219,7 @@ async fn upstream_mcp_rejects_tool_changes_before_dispatch_and_never_repeats_a_l
 #[tokio::test]
 async fn upstream_mcp_cancellation_terminates_the_server_and_its_children() {
     let directory = Directory::new();
+    let child_lock = directory.child_lock();
     let adapter = mcp(&directory, "hang");
     let task = tokio::spawn(async move {
         adapter
@@ -181,17 +229,7 @@ async fn upstream_mcp_cancellation_terminates_the_server_and_its_children() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !directory.0.join("calls.jsonl").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    task.abort();
-    assert!(matches!(task.await,Err(error) if error.is_cancelled()));
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!directory.0.join("calls.escaped").exists());
+    assert_descendant_cancelled(&directory, child_lock, task).await;
 }
 
 async fn mcp_http_fixture(
@@ -269,6 +307,7 @@ fn mcp_http_operation(
                 ..operation()
             },
             tool: "fixture_read".into(),
+            reconcile: None,
         }],
     )
     .unwrap()
@@ -482,23 +521,22 @@ async fn cli_preserves_process_failures_and_rejects_unbounded_or_invalid_output(
 #[tokio::test]
 async fn cli_cancellation_terminates_descendants() {
     let directory = Directory::new();
-    let adapter = Arc::new(cli(
+    let child_lock = directory.child_lock();
+    let adapter = cli(
         &directory,
-        "import os,sys,time\npid=os.fork()\nif pid==0:\n time.sleep(1)\n open('escaped','w').write('escaped')\n time.sleep(5)\nelse:\n open('started','w').write(str(pid))\n time.sleep(30)\n",
-    ));
+        r#"import fcntl, os, time
+if os.fork() == 0:
+    with open('child.lock', 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        open('started', 'w').close()
+        time.sleep(6)
+else:
+    time.sleep(30)
+"#,
+    );
     let request = adapter.normalize("read", br#"{"query":"ok"}"#).unwrap();
     let task = tokio::spawn(async move { adapter.execute(&request, None).await });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !directory.0.join("started").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    task.abort();
-    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!directory.0.join("escaped").exists());
+    assert_descendant_cancelled(&directory, child_lock, task).await;
 }
 
 #[tokio::test]
@@ -882,4 +920,296 @@ async fn mutations_require_declared_write_semantics_and_authenticated_invocation
             assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
+}
+
+fn agents_start_and_get_operations(
+    retention_seconds: u64,
+    reconcile: Option<relay::mcp::Reconciliation>,
+) -> Vec<relay::mcp::McpOperation> {
+    let target = relay::registered::Target {
+        name: "Lab agents".into(),
+        kind: "agents.target".into(),
+        id: "agents/lab".into(),
+    };
+    vec![
+        relay::mcp::McpOperation {
+            operation: Operation {
+                name: "start_run".into(),
+                description: "Start one AgentRun".into(),
+                action: "agents.runs.start".into(),
+                target: target.clone(),
+                read_only: false,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "task": { "type": "string", "minLength": 1 } },
+                    "required": ["task"],
+                    "additionalProperties": false
+                }),
+                result_recovery: Some(relay::registered::ResultRecoveryPolicy {
+                    retention_seconds,
+                    max_result_bytes: platform_client::MAX_PROTECTED_RESULT_BYTES,
+                }),
+            },
+            tool: "start_run".into(),
+            relay_context: true,
+            reconcile,
+        },
+        relay::mcp::McpOperation {
+            operation: Operation {
+                name: "get_run".into(),
+                description: "Read AgentRun state".into(),
+                action: "agents.runs.read".into(),
+                target,
+                read_only: true,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "runId": { "type": "string" } },
+                    "required": ["runId"],
+                    "additionalProperties": false
+                }),
+                result_recovery: None,
+            },
+            tool: "get_run".into(),
+            relay_context: true,
+            reconcile: None,
+        },
+    ]
+}
+
+#[test]
+fn opt_in_result_recovery_and_narrow_reconciliation_reject_unsafe_registrations() {
+    for invalid_policy in [
+        relay::registered::ResultRecoveryPolicy {
+            retention_seconds: 0,
+            max_result_bytes: 1024,
+        },
+        relay::registered::ResultRecoveryPolicy {
+            retention_seconds: platform_client::MAX_RESULT_RETENTION_SECS + 1,
+            max_result_bytes: 1024,
+        },
+        relay::registered::ResultRecoveryPolicy {
+            retention_seconds: 60,
+            max_result_bytes: 0,
+        },
+        relay::registered::ResultRecoveryPolicy {
+            retention_seconds: 60,
+            max_result_bytes: platform_client::MAX_PROTECTED_RESULT_BYTES + 1,
+        },
+    ] {
+        let mut def = operation();
+        def.result_recovery = Some(invalid_policy);
+        assert!(RegisteredOperation::new(def).is_err());
+    }
+
+    let transport = relay::mcp::Transport::Http {
+        endpoint: "https://agents.example.test/mcp/relay/lab".into(),
+        ca_file: None,
+        authentication: relay::credentials::Authentication::BearerFile {
+            path: "/var/run/relay/token".into(),
+        },
+    };
+    let valid_ops = agents_start_and_get_operations(
+        300,
+        Some(relay::mcp::Reconciliation::AgentsStartRun {
+            tool: "get_run".into(),
+        }),
+    );
+    let adapter = relay::mcp::Mcp::new("agents".into(), transport.clone(), valid_ops.clone())
+        .expect("narrowly typed agents start_run reconciliation should validate");
+    assert_eq!(
+        adapter.reconciliation_spec("start_run"),
+        Some(relay::connector::ReconciliationSpec {
+            action: "agents.runs.read".into()
+        })
+    );
+    assert_eq!(adapter.reconciliation_spec("get_run"), None);
+    assert!(adapter.result_recovery("start_run").is_some());
+    assert!(adapter.result_recovery("get_run").is_none());
+
+    // Wrong readback tool name fails closed.
+    let wrong_tool = agents_start_and_get_operations(
+        300,
+        Some(relay::mcp::Reconciliation::AgentsStartRun {
+            tool: "list_runs".into(),
+        }),
+    );
+    assert!(relay::mcp::Mcp::new("agents".into(), transport.clone(), wrong_tool).is_err());
+
+    // Missing paired read-only get_run operation fails closed.
+    let missing_reader = vec![valid_ops[0].clone()];
+    assert!(relay::mcp::Mcp::new("agents".into(), transport.clone(), missing_reader).is_err());
+
+    // Effectful readback tool fails closed.
+    let mut non_readonly_reader = valid_ops.clone();
+    non_readonly_reader[1].operation.read_only = false;
+    assert!(relay::mcp::Mcp::new("agents".into(), transport.clone(), non_readonly_reader).is_err());
+
+    // Mismatched target ID fails closed.
+    let mut wrong_target = valid_ops.clone();
+    wrong_target[1].operation.target.id = "agents/other".into();
+    assert!(relay::mcp::Mcp::new("agents".into(), transport.clone(), wrong_target).is_err());
+
+    // Wrong operation name fails closed.
+    let mut wrong_name = valid_ops;
+    wrong_name[0].operation.name = "cancel_run".into();
+    assert!(relay::mcp::Mcp::new("agents".into(), transport, wrong_name).is_err());
+}
+
+#[tokio::test]
+async fn upstream_mcp_agents_start_run_reconciliation_observes_without_repeating_write() {
+    let start_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode = Arc::new(Mutex::new("running"));
+    let expected_op = "11111111-1111-4111-8111-111111111111";
+    let start_schema = agents_start_and_get_operations(300, None)[0]
+        .operation
+        .input_schema
+        .clone();
+    let get_schema = agents_start_and_get_operations(300, None)[1]
+        .operation
+        .input_schema
+        .clone();
+
+    let start_counter = start_calls.clone();
+    let get_counter = get_calls.clone();
+    let shared_mode = mode.clone();
+    let fixture = HttpFixture::serve(move |raw| {
+        let response = |status: u16, body: String| {
+            format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nMcp-Session-Id: fixture-session\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        if raw.starts_with("GET ") {
+            return response(405, String::new());
+        }
+        if raw.starts_with("DELETE ") {
+            return response(204, String::new());
+        }
+        let input: serde_json::Value =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if input.get("id").is_none() {
+            return response(202, String::new());
+        }
+        let result = match input["method"].as_str().unwrap() {
+            "initialize" => json!({
+                "protocolVersion": input["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "agents-fixture", "version": "1" }
+            }),
+            "tools/list" => json!({
+                "tools": [
+                    { "name": "start_run", "inputSchema": start_schema, "annotations": { "readOnlyHint": false } },
+                    { "name": "get_run", "inputSchema": get_schema, "annotations": { "readOnlyHint": true } }
+                ]
+            }),
+            "tools/call" => match input["params"]["name"].as_str().unwrap() {
+                "start_run" => {
+                    start_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return String::new();
+                }
+                "get_run" => {
+                    get_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let current = *shared_mode.lock().unwrap();
+                    if current == "lost" {
+                        return String::new();
+                    }
+                    if current == "error" {
+                        json!({ "isError": true, "content": [{ "type": "text", "text": "run not found" }] })
+                    } else {
+                        let (run_id, status) = match current {
+                            "running" => (expected_op, "Running"),
+                            "rejected" => (expected_op, "Rejected"),
+                            "unconfirmed" => (expected_op, "Unconfirmed"),
+                            "wrong-run" => ("22222222-2222-4222-8222-222222222222", "Running"),
+                            _ => unreachable!(),
+                        };
+                        json!({
+                            "isError": false,
+                            "content": [{ "type": "text", "text": "Lab agents" }],
+                            "structuredContent": {
+                                "kind": "agent-run",
+                                "targetId": "agents/lab",
+                                "run": { "runId": run_id, "status": status }
+                            }
+                        })
+                    }
+                }
+                other => panic!("unexpected MCP tool {other}"),
+            },
+            other => panic!("unexpected MCP method {other}"),
+        };
+        response(
+            200,
+            json!({ "jsonrpc": "2.0", "id": input["id"], "result": result }).to_string(),
+        )
+    })
+    .await;
+
+    let token = fixture.directory.file("token", "fixture-spiffe-jwt");
+    let adapter = relay::mcp::Mcp::new(
+        "agents".into(),
+        relay::mcp::Transport::Http {
+            endpoint: fixture.endpoint.clone(),
+            ca_file: Some(
+                fixture
+                    .directory
+                    .0
+                    .join("cert.pem")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            ),
+            authentication: relay::credentials::Authentication::BearerFile { path: token },
+        },
+        agents_start_and_get_operations(
+            300,
+            Some(relay::mcp::Reconciliation::AgentsStartRun {
+                tool: "get_run".into(),
+            }),
+        ),
+    )
+    .unwrap();
+
+    let mut normalized = adapter
+        .normalize("start_run", br#"{"task":"durable test"}"#)
+        .unwrap();
+    normalized.invocation = Some(relay::connector::Invocation {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        client_service: "opencode".into(),
+        actor: "workload:fixture".into(),
+        authorization_receipt_id: uuid::Uuid::new_v4().to_string(),
+        action: "agents.runs.read".into(),
+        resources: normalized.resources.clone(),
+    });
+
+    for (case, expect_kind) in [
+        ("running", "succeeded"),
+        ("rejected", "failed"),
+        ("unconfirmed", "unconfirmed"),
+        ("wrong-run", "unconfirmed"),
+        ("error", "unconfirmed"),
+        ("lost", "unconfirmed"),
+    ] {
+        *mode.lock().unwrap() = case;
+        let outcome = adapter
+            .reconcile("start_run", expected_op, &normalized, None)
+            .await
+            .unwrap_or_else(|err| panic!("{case}: {}", err.status));
+        match (expect_kind, outcome) {
+            ("succeeded", relay::connector::ReconciliationOutcome::ConfirmedSucceeded(out)) => {
+                let parsed: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+                assert_eq!(parsed["structuredContent"]["run"]["runId"], expected_op);
+                assert_eq!(parsed["structuredContent"]["run"]["status"], "Running");
+            }
+            (
+                "failed",
+                relay::connector::ReconciliationOutcome::ConfirmedFailed { upstream_status: 0 },
+            ) => {}
+            ("unconfirmed", relay::connector::ReconciliationOutcome::Unconfirmed) => {}
+            _ => panic!("unexpected reconciliation classification for {case}"),
+        }
+    }
+    assert_eq!(start_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(get_calls.load(std::sync::atomic::Ordering::SeqCst), 6);
 }

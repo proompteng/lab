@@ -28,7 +28,7 @@ const (
 	maxTerminalClients   = 4
 	terminalBufferBytes  = 4 << 20
 	terminalBufferChunks = 8192
-	terminalIdleTimeout  = 30 * time.Minute
+	terminalIdleTimeout  = 2 * time.Hour
 	terminalCleanupDelay = 2 * time.Second
 	terminalQueueDepth   = 128
 	terminalSessionEnv   = "TENGRI_TERMINAL_SESSION"
@@ -155,6 +155,9 @@ type terminalSession struct {
 	cwd                    string
 	createdAt              time.Time
 	lastActivityAt         time.Time
+	detachedAt             time.Time
+	foregroundChangedAt    time.Time
+	foregroundBusy         bool
 	command                *exec.Cmd
 	processSessionID       int
 	processLeaderStartTime uint64
@@ -192,10 +195,11 @@ type terminalManager struct {
 	stopOnce  sync.Once
 	closed    bool
 
-	procRoot      string
-	killProcess   func(int, syscall.Signal) error
-	signalProcess func(string, processIdentity, syscall.Signal) error
-	cleanupDelay  time.Duration
+	procRoot        string
+	killProcess     func(int, syscall.Signal) error
+	signalProcess   func(string, processIdentity, syscall.Signal) error
+	foregroundGroup func(*os.File) (int, error)
+	cleanupDelay    time.Duration
 }
 
 func newTerminalManager(workspace workspace, shell string, home string) *terminalManager {
@@ -619,14 +623,128 @@ func (manager *terminalManager) reapIdle() {
 		case <-manager.stop:
 			return
 		case now := <-ticker.C:
-			for _, session := range manager.listSessionsForReap() {
-				session.mu.Lock()
-				idle := len(session.connections) == 0 && now.Sub(session.lastActivityAt) >= terminalIdleTimeout
-				session.mu.Unlock()
-				if idle {
-					manager.terminate(session.id)
-				}
+			manager.reapIdleAt(now.UTC())
+		}
+	}
+}
+
+func (manager *terminalManager) foregroundProcessGroupFn() func(*os.File) (int, error) {
+	if manager.foregroundGroup != nil {
+		return manager.foregroundGroup
+	}
+	return terminalForegroundProcessGroup
+}
+
+func (session *terminalSession) foregroundState(
+	now time.Time,
+	probe func(*os.File) (int, error),
+) (working bool, changedAt time.Time, unknown bool) {
+	session.mu.Lock()
+	if session.closed || session.closing {
+		changed := session.foregroundChangedAt
+		session.mu.Unlock()
+		return false, changed, false
+	}
+	terminal := session.terminal
+	leaderGroup := session.processSessionID
+	session.mu.Unlock()
+
+	session.ioMu.Lock()
+	session.mu.Lock()
+	if session.closed || session.closing {
+		changed := session.foregroundChangedAt
+		session.mu.Unlock()
+		session.ioMu.Unlock()
+		return false, changed, false
+	}
+	session.mu.Unlock()
+	processGroup, err := probe(terminal)
+	session.ioMu.Unlock()
+
+	if err != nil {
+		select {
+		case <-session.processExited:
+			session.mu.Lock()
+			changed := session.foregroundChangedAt
+			session.mu.Unlock()
+			return false, changed, false
+		default:
+			return false, time.Time{}, true
+		}
+	}
+	busy := leaderGroup > 0 && processGroup > 0 && processGroup != leaderGroup
+	session.mu.Lock()
+	if busy {
+		session.foregroundBusy = true
+		session.foregroundChangedAt = now
+	} else if session.foregroundBusy {
+		session.foregroundBusy = false
+		session.foregroundChangedAt = now
+	}
+	changed := session.foregroundChangedAt
+	session.mu.Unlock()
+	return busy, changed, false
+}
+
+func (manager *terminalManager) activitySnapshot(now time.Time) (working bool, idleFor time.Duration, hasWork bool, unknown bool) {
+	probe := manager.foregroundProcessGroupFn()
+	for _, session := range manager.listSessionsForReap() {
+		busy, changedAt, sessionUnknown := session.foregroundState(now, probe)
+		if sessionUnknown {
+			return false, 0, false, true
+		}
+		if busy {
+			return true, 0, true, false
+		}
+		if !changedAt.IsZero() {
+			idle := now.Sub(changedAt)
+			if idle < 0 {
+				idle = 0
 			}
+			if !hasWork || idle < idleFor {
+				idleFor = idle
+				hasWork = true
+			}
+		}
+	}
+	return false, idleFor, hasWork, false
+}
+
+func (manager *terminalManager) reapIdleAt(now time.Time) {
+	probe := manager.foregroundProcessGroupFn()
+	for _, session := range manager.listSessionsForReap() {
+		busy, changedAt, sessionUnknown := session.foregroundState(now, probe)
+		if busy || sessionUnknown {
+			continue
+		}
+		session.mu.Lock()
+		if session.closed || session.closing || len(session.connections) > 0 {
+			session.mu.Unlock()
+			continue
+		}
+		idleSince := session.lastActivityAt
+		if session.detachedAt.After(idleSince) {
+			idleSince = session.detachedAt
+		}
+		if changedAt.After(idleSince) {
+			idleSince = changedAt
+		}
+		shouldReap := now.Sub(idleSince) >= terminalIdleTimeout
+		if shouldReap {
+			// Claim closing and closed under session.mu so neither a concurrent attach
+			// nor a second termination can race with reap, then clean up the PTY and processes.
+			session.closing = true
+			session.closed = true
+		}
+		session.mu.Unlock()
+		if shouldReap {
+			manager.mu.Lock()
+			if manager.sessions[session.id] == session {
+				delete(manager.sessions, session.id)
+			}
+			manager.mu.Unlock()
+			manager.cleanupProcessSession(session)
+			session.closeTerminal()
 		}
 	}
 }
@@ -706,6 +824,7 @@ func (session *terminalSession) attach(connection terminalWriter, token string, 
 		return nil, errors.New("at most four clients may attach to a terminal session")
 	}
 	session.connections[token] = attached
+	session.detachedAt = time.Time{}
 	session.lastActivityAt = time.Now().UTC()
 	bufferStart := session.bufferStart()
 	bufferEnd := session.sequence
@@ -747,6 +866,9 @@ func (session *terminalSession) detach(connection *terminalConnection) {
 	defer session.mu.Unlock()
 	if session.connections[connection.token] == connection {
 		delete(session.connections, connection.token)
+		if len(session.connections) == 0 {
+			session.detachedAt = time.Now().UTC()
+		}
 	}
 }
 

@@ -59,6 +59,131 @@ spec:
                   verifyEvery:
                     type: string
                 type: object
+              coordination:
+                properties:
+                  brief:
+                    maxLength: 4096
+                    minLength: 1
+                    type: string
+                  coordinator:
+                    properties:
+                      model:
+                        maxLength: 128
+                        type: string
+                      provider:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      workspace:
+                        enum:
+                        - inherit
+                        - share
+                        - branch
+                        type: string
+                    required:
+                    - provider
+                    type: object
+                  providers:
+                    description: Profiles are the trust boundary for delegation. Workers
+                      can use only these Agents and models.
+                    items:
+                      properties:
+                        agentRef:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        models:
+                          description: The first model is the default. Omit to use
+                            the AgentProvider default only.
+                          items:
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          maxItems: 32
+                          type: array
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - agentRef
+                      - name
+                      type: object
+                    maxItems: 32
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  steerMentions:
+                    type: boolean
+                  title:
+                    maxLength: 160
+                    type: string
+                  vcs:
+                    properties:
+                      baseBranch:
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      providerRef:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      repository:
+                        maxLength: 253
+                        pattern: ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$
+                        type: string
+                    required:
+                    - baseBranch
+                    - providerRef
+                    - repository
+                    type: object
+                  workers:
+                    items:
+                      properties:
+                        brief:
+                          maxLength: 4096
+                          minLength: 1
+                          type: string
+                        model:
+                          maxLength: 128
+                          type: string
+                        name:
+                          pattern: ^[a-z0-9][a-z0-9_-]{0,23}$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: reserved swarm member name
+                            rule: self != 'all' && self != 'coordinator' && !self.startsWith('coordinator-')
+                              && self != 'human' && self != 'monitor'
+                        provider:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        workspace:
+                          enum:
+                          - inherit
+                          - share
+                          - branch
+                          type: string
+                      required:
+                      - brief
+                      - name
+                      - provider
+                      type: object
+                    maxItems: 31
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  workspaceStorageClassName:
+                    maxLength: 253
+                    type: string
+                required:
+                - brief
+                - coordinator
+                - providers
+                type: object
               delivery:
                 properties:
                   deploymentTargets:
@@ -310,6 +435,21 @@ spec:
                 - assisted
                 - lights-out
                 type: string
+              monitor:
+                properties:
+                  checkIntervalSeconds:
+                    maximum: 3600
+                    minimum: 5
+                    type: integer
+                  enabled:
+                    type: boolean
+                  staleAfterSeconds:
+                    maximum: 86400
+                    minimum: 10
+                    type: integer
+                  steer:
+                    type: boolean
+                type: object
               objectives:
                 items:
                   type: string
@@ -339,15 +479,16 @@ spec:
                 type: object
               timezone:
                 type: string
-            required:
-            - delivery
-            - discovery
-            - domains
-            - execution
-            - mode
-            - objectives
-            - owner
             type: object
+            x-kubernetes-validations:
+            - message: coordination or a legacy mission spec is required
+              rule: has(self.coordination) || (has(self.owner) && has(self.domains)
+                && has(self.objectives) && has(self.mode) && has(self.discovery) &&
+                has(self.delivery) && has(self.execution))
+            - message: coordination is immutable once set; use the swarm API to manage
+                members
+              rule: '!has(oldSelf.coordination) || (has(self.coordination) && self.coordination
+                == oldSelf.coordination)'
           status:
             properties:
               activeMissions:
@@ -448,6 +589,69 @@ spec:
               lastVerifyAt:
                 format: date-time
                 type: string
+              members:
+                items:
+                  properties:
+                    agentRunName:
+                      type: string
+                    baseBranch:
+                      type: string
+                    branch:
+                      type: string
+                    forkedFrom:
+                      type: string
+                    lastPostAt:
+                      format: date-time
+                      type: string
+                    lastPostSeq:
+                      pattern: ^(0|[1-9][0-9]{0,18})$
+                      type: string
+                    model:
+                      type: string
+                    name:
+                      type: string
+                    parkedSinceSeq:
+                      description: Board int64 cursors are strings to preserve all
+                        bits in JSON clients.
+                      pattern: ^(0|[1-9][0-9]{0,18})$
+                      type: string
+                    provider:
+                      type: string
+                    runPhase:
+                      type: string
+                    spawnedBy:
+                      type: string
+                    state:
+                      enum:
+                      - waiting
+                      - working
+                      - stopped
+                      - killed
+                      type: string
+                    unresolved:
+                      type: boolean
+                    workspaceClaim:
+                      type: string
+                    workspaceCleanup:
+                      type: string
+                    workspaceMode:
+                      enum:
+                      - inherit
+                      - share
+                      - branch
+                      type: string
+                  required:
+                  - name
+                  - provider
+                  - spawnedBy
+                  - state
+                  - unresolved
+                  - workspaceMode
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               missions24h:
                 type: integer
               observedGeneration:
@@ -501,6 +705,8 @@ spec:
                   x-kubernetes-preserve-unknown-fields: true
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
+              title:
+                type: string
               updatedAt:
                 format: date-time
                 type: string

@@ -175,7 +175,16 @@ export const makeOperationalSafetyScan = (
             Date.parse(cut.asOf) - Date.parse(snapshot.observedAt) < maximumBrokerObservationAgeMs,
           true,
         )
-        const native = normalizeSnapshot(snapshot.snapshot, source.bindings)
+        const commands = new Map(
+          source.orders.flatMap((row) => (row.be30 === undefined ? [] : [[row.be30.intentId, row.be30] as const])),
+        )
+        const native = normalizeSnapshot(
+          snapshot.snapshot,
+          source.bindings.map((binding) => {
+            const be30 = commands.get(binding.intentId)
+            return be30 === undefined ? binding : { ...binding, be30 }
+          }),
+        )
         if (Result.isFailure(native))
           add(SafetyViolationKind.Identity, 'BROKER_NORMALIZATION_FAILED', SafetyCheckStatus.Incomplete)
         else {
@@ -415,6 +424,7 @@ export const makeOperationalSafetyScan = (
                   maximum: state.success.maximum,
                   effective: state.success.effective,
                   killState: state.success.kill_state,
+                  ...(state.success.reason === null ? {} : { reason: state.success.reason }),
                   generationHash: state.success.generation_hash,
                   generationMaximum: Authority.Execution,
                   generationAccountId: accountId,
@@ -487,7 +497,11 @@ export const makeOperationalSafetyScan = (
             const actual = fills.filter((fill) => fill.brokerOrderId === order.order.brokerOrderId)
             const quantity = actual.reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
             assert(SafetyViolationKind.Risk, 'FILLS_WITHIN_SEALED_QUANTITY', quantity <= BigInt(terms.quantityAtoms))
-            if ([OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired].includes(order.order.status))
+            if (
+              [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Replaced].includes(
+                order.order.status,
+              )
+            )
               assert(
                 SafetyViolationKind.Ownership,
                 'COMPLETE_TERMINAL_FILLS',

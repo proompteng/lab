@@ -5,7 +5,13 @@ import { makeStrategyProtocolHashResult, makeRuntimeProvenanceResult } from '../
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
 import { decodeJevProtocol, defaultJevProtocolDocument } from '../jev/protocol'
-import type { StrategyRuntime } from '../strategy'
+import {
+  activeStrategyBehaviorHash,
+  activeStrategyName,
+  loadActiveStrategyProtocol,
+  makeJevStrategyRuntime,
+  type StrategyRuntime,
+} from '../strategy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { prepareObserveStartup } from './startup'
 
@@ -18,13 +24,24 @@ const prepare = (strategy: StrategyRuntime) =>
     strategy,
   })
 
-test('autonomous startup admits the exact source-selected model trade-plan identity', () => {
-  expect(fixtureRuntime.definition.parameters.schemaVersion).toBe('bayn.jev.protocol.v41')
-  const result = Result.getOrThrow(prepare(fixtureRuntime))
-  expect(result.strategyProtocolHash).toBe(
-    Result.getOrThrow(makeStrategyProtocolHashResult(fixtureRuntime.provenance.strategy)),
+test('autonomous startup admits the exact source-selected JEV active identity', () => {
+  const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v47')
+  const provenance = Result.getOrThrow(
+    makeRuntimeProvenanceResult({
+      ...fixtureRuntime.provenance,
+      strategy: {
+        name: activeStrategyName,
+        behaviorHash: activeStrategyBehaviorHash,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(activePolicy)),
+        parameterSchemaVersion: activePolicy.schemaVersion,
+      },
+    }),
   )
-  expect(result.strategyProtocolHash).toBe('b97dc08473946b82b89f9e4bfae09d18c4bae4ebd8b854f5a6b2b805e35a19c9')
+  const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
+  const result = Result.getOrThrow(prepare(activeRuntime))
+  expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
+  expect(result.strategyProtocolHash).toBe('97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

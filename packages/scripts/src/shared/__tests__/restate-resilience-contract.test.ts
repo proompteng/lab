@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 import { expect, test } from 'bun:test'
@@ -11,7 +12,6 @@ test('Restate image promotion requires native build proofs and uploaded release 
   const workflow = YAML.parse(readRepoFile('.github/workflows/restate-images.yml'))
   const build = workflow.jobs.build
   const publish = workflow.jobs.publish
-  const mainOnly = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
   expect(workflow.on.push.branches).toEqual(['main'])
   expect(workflow.on.pull_request.paths).toEqual([
     '.github/actions/affected-inputs/**',
@@ -19,7 +19,8 @@ test('Restate image promotion requires native build proofs and uploaded release 
     ...workflow.on.push.paths,
   ])
   expect(build.needs).toBe('changes')
-  expect(build.if).toBe("needs.changes.outputs.changed == 'true' && needs.changes.outputs.reuse != 'true'")
+  expect(build.if).toContain("needs.changes.outputs.changed == 'true'")
+  expect(build.if).toContain("needs.changes.outputs.reuse != 'true'")
   expect(build.strategy.matrix.include.map((entry: { architecture: string }) => entry.architecture).sort()).toEqual([
     'amd64',
     'arm64',
@@ -29,19 +30,24 @@ test('Restate image promotion requires native build proofs and uploaded release 
   expect(runtime.with.load).toBeUndefined()
   expect(workflow.on.push.paths).not.toContain('packages/scripts/src/shared/cli.ts')
   expect(workflow.on.push.paths).not.toContain('packages/scripts/src/shared/docker.ts')
-  expect(publish.if).toContain(mainOnly)
+  expect(publish.if).toContain("github.ref == 'refs/heads/main'")
   expect(publish.if).toContain('!cancelled()')
   expect(publish.if).toContain("needs.changes.result == 'success'")
   expect(publish.if).toContain("needs.build.result == 'success'")
   expect(publish.if).toContain("needs.build.result == 'skipped' && needs.changes.outputs.reuse == 'true'")
   expect(publish.needs).toEqual(['changes', 'build', 'cache-proof'])
-  const releaseSteps = publish.steps as { name?: string; uses?: string }[]
+  const releaseSteps = publish.steps as { name?: string; uses?: string; if?: string }[]
   const uploaded = releaseSteps.findIndex((step) => step.uses === 'actions/upload-artifact@v4')
   expect(uploaded).toBeGreaterThan(0)
   expect(releaseSteps.findIndex((step) => step.name === 'Expose the validated digest to Kargo')).toBeGreaterThan(
     uploaded,
   )
   expect(publish.steps.at(-1).run).toContain('test "$existing" = "$DIGEST"')
+  expect(releaseSteps.slice(uploaded - 1).map((step) => step.if)).toEqual([
+    "github.event_name == 'push'",
+    "github.event_name == 'push'",
+    "github.event_name == 'push'",
+  ])
 
   const warehouses = YAML.parseAllDocuments(readRepoFile('argocd/applications/kargo/warehouses.yaml')).map((document) =>
     document.toJSON(),
@@ -80,7 +86,7 @@ test.each([
   expect(matchesPaths(path, workflow.on.push.paths)).toBe(affected)
 })
 
-test('Restate 1.8.1 preserves retained HA state while Kargo owns runtime image selection', () => {
+test('Restate 1.8.1-hotfix.3 preserves retained HA state while Kargo owns runtime image selection', () => {
   const statefulSet = YAML.parse(readRepoFile('argocd/applications/restate/statefulset.yaml')) as Record<string, any>
   const env = new Map(
     statefulSet.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
@@ -96,8 +102,8 @@ test('Restate 1.8.1 preserves retained HA state while Kargo owns runtime image s
     {
       name: 'restate-runtime',
       newName: 'docker.restate.dev/restatedev/restate',
-      newTag: '1.8.1',
-      digest: 'sha256:cd5ee1abb1b3f91e813e327a024779280938aaff991ccdc5b241a3a3a4bddce1',
+      newTag: '1.8.1-hotfix.3',
+      digest: 'sha256:a08ba07bd867dff3b2b399ccb0575ce8c8c0ca32e47e17c1f023533c8a9a7b69',
     },
   ])
   expect(env.get('RESTATE_METADATA_SERVER__RAFT_ELECTION_TICK')).toBe('450')
@@ -148,10 +154,48 @@ test('Restate uses generic NVMe claims and native worker roles', () => {
     },
   ])
   const roles = YAML.parse(readRepoFile('argocd/applications/restate/node-roles-configmap.yaml')).data
+  const service = YAML.parse(readRepoFile('argocd/applications/restate/service.yaml'))
+  expect(service.spec.trafficDistribution).toBe('PreferSameNode')
+  const expectedConfigHash = createHash('sha256')
+    .update(
+      JSON.stringify(
+        Object.keys(roles)
+          .sort()
+          .map((key) => [key, roles[key]]),
+      ),
+    )
+    .digest('hex')
+  expect(statefulSet.spec.template.metadata.annotations['restate.proompteng.ai/node-config-sha256']).toBe(
+    expectedConfigHash,
+  )
   expect(roles['node-0.toml']).toContain('"worker"')
   expect(roles['node-1.toml']).not.toContain('"worker"')
   expect(roles['node-2.toml']).toContain('"worker"')
+  for (const config of [roles['node-0.toml'], roles['node-1.toml'], roles['node-2.toml']]) {
+    expect(config).toContain('disable-compression = true')
+    expect(config).toContain('rocksdb-disable-wal-compression = true')
+    expect(config).toContain('rocksdb-disable-l0-l1-compression = true')
+    expect(config).not.toContain('rocksdb-disable-wal-fsync = true')
+    expect(config).not.toContain('rocksdb-disable-wal = true')
+  }
+  for (const workerConfig of [roles['node-0.toml'], roles['node-2.toml']]) {
+    expect(workerConfig).toContain('rocksdb-total-memory-size = "3Gi"')
+    expect(workerConfig).toContain('rocksdb-total-memtables-ratio = 0.4')
+    expect(workerConfig).toContain('cleanup-interval = "10m"')
+    expect(workerConfig).toContain('trim-delay-interval = "2m"')
+    expect(workerConfig).toContain('record-cache-memory-size = "512Mi"')
+    expect(workerConfig).toContain('readahead-records = 64')
+    expect(workerConfig).toContain('read-batch-size = "128KiB"')
+    expect(workerConfig).toContain('rocksdb-max-background-compactions = 4')
+  }
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memory-size = "1Gi"')
+  expect(roles['node-1.toml']).toContain('rocksdb-total-memtables-ratio = 0.5')
   const env = spec.containers[0].env
+  expect(env.find((entry: { name: string }) => entry.name === 'RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE')).toBeUndefined()
+  expect(spec.containers[0].resources).toEqual({
+    requests: { cpu: '500m', memory: '2Gi' },
+    limits: { cpu: '6', memory: '8Gi' },
+  })
   expect(env.find((entry: { name: string }) => entry.name === 'POD_INDEX').valueFrom.fieldRef.fieldPath).toBe(
     "metadata.labels['apps.kubernetes.io/pod-index']",
   )
@@ -238,17 +282,56 @@ test('Restate recovery proof opens all snapshots offline without exposing OBC cr
   expect(kustomization).toContain('- snapshot-restore-drill-cronjob.yaml')
 })
 
-test('Restate recovery proof never accepts success markers from a failed doctor command', () => {
+const largeRestorePadding = 'partition checkpoint verified 0123456789abcdef\n'.repeat(1600)
+
+test.each([
+  {
+    name: 'failed doctor with positive markers retries until status zero',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+    ],
+  },
+  {
+    name: 'missing markers retry until both markers appear',
+    responses: [
+      { status: 0, output: 'Found 24 partition(s): 0-23\n' },
+      { status: 0, output: 'INVOCATION_ROWS\n' },
+      { status: 0, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+    ],
+  },
+  {
+    name: 'large multi-line output after partitions marker succeeds without pipefail retry',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: `Found 24 partition(s): 0-23\nINVOCATION_ROWS\n${largeRestorePadding}` },
+    ],
+  },
+  {
+    name: 'large multi-line output after invocation_rows marker succeeds without pipefail retry',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: `INVOCATION_ROWS\n${largeRestorePadding}Found 24 partition(s): 0-23\n` },
+    ],
+  },
+])('Restate recovery proof enforces doctor status and markers without pipefail retries: $name', ({ responses }) => {
   const configMap = YAML.parse(readRepoFile('argocd/applications/restate/resilience-scripts-configmap.yaml')) as {
     data: Record<string, string>
   }
   const script = configMap.data['snapshot-restore.sh']
+  expect(script).toContain('/tmp/restate-snapshot-restore')
   const tempDir = mkdtempSync('/tmp/restate-restore-status-')
+  const isolatedScript = script.replaceAll('/tmp/restate-snapshot-restore', `${tempDir}/cache`)
   const doctor = `${tempDir}/restate-doctor`
   const sleep = `${tempDir}/sleep`
   const attempts = `${tempDir}/attempts`
 
   try {
+    expect(isolatedScript).not.toContain('/tmp/restate-snapshot-restore')
+    responses.forEach((response, index) => {
+      writeFileSync(`${tempDir}/out-${index + 1}`, response.output)
+      writeFileSync(`${tempDir}/rc-${index + 1}`, `${response.status}\n`)
+    })
     writeFileSync(
       doctor,
       `#!/bin/sh
@@ -256,25 +339,36 @@ set -eu
 n=$(cat "${attempts}" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" >"${attempts}"
+if [ -f "${tempDir}/out-$n" ]; then
+  cat "${tempDir}/out-$n"
+  exit "$(cat "${tempDir}/rc-$n")"
+fi
 echo 'Found 24 partition(s): 0-23'
 echo 'INVOCATION_ROWS'
-[ "$n" -gt 1 ] || exit 17
 `,
     )
     writeFileSync(sleep, '#!/bin/sh\nexit 0\n')
     chmodSync(doctor, 0o755)
     chmodSync(sleep, 0o755)
 
-    const result = Bun.spawnSync(['/bin/bash', '-ceu', script], {
-      env: { ...process.env, AWS_REGION: 'us-east-1', PATH: `${tempDir}:${process.env.PATH ?? ''}` },
+    const result = Bun.spawnSync(['/bin/bash', '-ceu', isolatedScript], {
+      env: {
+        ...process.env,
+        AWS_REGION: 'us-east-1',
+        TMPDIR: tempDir,
+        PATH: `${tempDir}:${process.env.PATH ?? ''}`,
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     })
 
+    const retryMatches =
+      result.stderr.toString().match(/Snapshot repository is not complete yet; retrying isolated restore proof/g) ?? []
     expect(result.exitCode).toBe(0)
-    expect(readFileSync(attempts, 'utf8').trim()).toBe('2')
-    expect(result.stderr.toString()).toContain(
-      'Snapshot repository is not complete yet; retrying isolated restore proof',
+    expect(readFileSync(attempts, 'utf8').trim()).toBe(String(responses.length))
+    expect(retryMatches).toHaveLength(responses.length - 1)
+    expect(result.stdout.toString()).toContain(
+      'All 24 latest Restate partition snapshots opened in an isolated read-only store',
     )
   } finally {
     rmSync(tempDir, { recursive: true, force: true })

@@ -7,11 +7,12 @@ and must not be used as current acceptance checks. See
 
 ## Overview
 
-Use this runbook for alerts tied to the Jangar quant control-plane (near-real-time strategy performance) and its
-upstream Torghut trading signals. This covers data freshness, decision activity, execution quality proxies, and
-control-plane stream health.
+Jangar has retired the quant dashboard, SSE stream, compute loop and associated alert group.
+The trading and quant health APIs return HTTP 410. The procedures below document historical
+trading operations. For current market-data checks, follow the
+[active pipeline inventory](../../argocd/applications/torghut/runtime-retirement.md).
 
-This runbook is aligned with the current March 21 architecture contracts:
+Historical March 21 architecture contracts are listed below.
 
 - `docs/agents/designs/65-jangar-recovery-warrants-and-runtime-proof-cells-contract-2026-03-21.md`
 - `docs/torghut/design-system/v6/64-torghut-hypothesis-vaults-and-post-cost-profit-tapes-contract-2026-03-21.md`
@@ -51,10 +52,6 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
 - **TorghutQuantLlmUnavailableRejectRatioHigh**: `llm_unavailable_*` reject share >2% over 30 minutes.
 - **TorghutQuantLLMErrorRateHigh**: Trading LLM errors >10% of requests for 10 minutes.
 - **TorghutClickHouseFreshnessQueryFallbacks**: ClickHouse guardrails freshness checks repeatedly fall back to low-memory mode for 15 minutes.
-- **JangarQuantControlPlaneStreamErrors**: Control-plane SSE errors >0.05/sec for 10 minutes.
-- **JangarTorghutQuantFramesMissingDuringMarketHours**: No computed `1d` frames for 5 minutes during market hours.
-- **JangarTorghutQuantComputeErrors**: Quant compute loop errors >0 for 10 minutes.
-- **JangarTorghutQuantStaleFramesDuringMarketHours**: Stale `1d` frames observed for 10 minutes during market hours.
 
 ## Triage checklist
 
@@ -122,8 +119,9 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
    - After merge migrations reduce the graph back within tolerance, remove
      `TRADING_DB_SCHEMA_GRAPH_ALLOW_DIVERGENCE_ROOTS=true` from GitOps and confirm warnings clear from `/db-check`.
 3. Validate signal freshness and TA pipeline health.
-   - `kubectl -n torghut get deploy torghut-clickhouse-guardrails-exporter torghut-ws torghut-ta`
-   - `kubectl -n torghut port-forward svc/torghut-ws 19090:9090`
+   - `kubectl -n torghut get deploy torghut-clickhouse-guardrails-exporter torghut-ta`
+   - `kubectl -n bayn get deploy torghut-ws`
+   - `kubectl -n bayn port-forward svc/torghut-ws 19090:9090`
    - `curl -fsS http://127.0.0.1:19090/metrics | rg '^torghut_ws_desired_symbols_fetch_(degraded|failures_total|success_total|last_.*_ts_seconds)'`
    - `kubectl -n torghut port-forward svc/torghut-clickhouse-guardrails-exporter 19108:9108`
    - `curl -fsS http://127.0.0.1:19108/metrics | rg '^torghut_clickhouse_guardrails_(ta_signals_max_event_ts_seconds|ta_microbars_max_window_end_seconds|freshness_low_memory_mode|freshness_fallback_total)'`
@@ -171,10 +169,7 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
      - DB auth or bootstrap crashes
      - missing readiness explanation from the options services
      - open options firebreak or expired options capital lease once the March 20 architecture lands
-7. Check Jangar SSE health for control-plane dashboards.
-   - Review Jangar logs for `torghut-quant` stream errors.
-   - Verify the quant control-plane UI connection in Jangar (`/torghut/control-plane`).
-8. Verify domain event metrics and execution correlation continuity.
+7. Verify domain event metrics and execution correlation continuity.
    - `curl -fsS "http://127.0.0.1:8081/trading/status" | jq '.control_plane_contract | {last_autonomy_recommendation_trace_id, domain_telemetry_event_total, domain_telemetry_dropped_total}'`
    - `curl -fsS "http://127.0.0.1:8081/trading/executions?limit=20" | jq '[.[] | {id, trade_decision_id, execution_correlation_id, execution_idempotency_key}]'`
    - Pass criteria:
@@ -184,7 +179,7 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
    - Fail criteria:
      - correlation IDs are absent on newly-created execution rows.
      - telemetry drops grow with reasons other than expected operational modes (for example `disabled` during planned disablement).
-9. Verify recovery gate thresholds before canary progression.
+8. Verify recovery gate thresholds before canary progression.
    - `curl -fsS "http://127.0.0.1:8081/metrics" | rg 'torghut_trading_(execution_clean_ratio|execution_reject_ratio|decision_reject_reason_total|llm_unavailable_reject_reason_total)'`
    - Acceptance thresholds for progression:
      - `torghut_trading_execution_clean_ratio >= 0.75`
@@ -240,9 +235,6 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
 - Canary rollback gate:
   - Revert Torghut/Jangar manifests via GitOps if any hard rollback trigger persists beyond alert window.
   - Keep rollout paused until all three gate metrics recover for at least one full market session.
-- If SSE errors persist, restart Jangar and verify `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` connectivity.
-- As a rollback, disable quant control-plane compute:
-  - Set `JANGAR_TORGHUT_QUANT_CONTROL_PLANE_ENABLED=false` in GitOps and sync the Jangar app.
 
 ## Routine drills
 
@@ -258,13 +250,3 @@ Alert rules are defined in `argocd/applications/observability/graf-mimir-rules.y
    - Confirm the saved control-plane contract includes `alpha_readiness_hypotheses_total`,
      `alpha_readiness_shadow_total`, `alpha_readiness_blocked_total`, and
      `alpha_readiness_dependency_quorum_decision`.
-
-## Notes
-
-- Jangar emits quant control-plane counters for frame cadence and error monitoring:
-  - `jangar_torghut_quant_frames_total{window}`
-  - `jangar_torghut_quant_stale_frames_total{window}`
-  - `jangar_torghut_quant_compute_errors_total{stage}`
-- Threshold-based quant alerts (drawdown/Sharpe/etc.) are computed inside Jangar and exposed via the control-plane
-  alert API. Before enabling paging on those, validate thresholds in paper mode and ensure session-suppression is
-  correct for your market calendar.

@@ -56,22 +56,25 @@ are excluded from metric labels.
 
 - `bayn.valkey.put` includes queueing, connection readiness, SET and the complete required replica acknowledgement.
   `bayn.valkey.queue` ends when the single connection permit is acquired; `bayn.valkey.connect` covers checking
-  the existing connection and connecting when closed. Their bounded `operation` label distinguishes get/put/remove.
+  the existing connection and connecting when closed. Their bounded `operation` label distinguishes get/exists/put/remove.
   An interrupted queue phase with no connect phase means the command never owned the connection. An interrupted
   connect phase with no SET means connection readiness did not finish, not a slow SET or replica acknowledgement.
   An already-open connection still records a successful readiness check; it is not a reconnect count.
   The `bayn.valkey.set` and `bayn.valkey.replica-ack` child spans/histograms separate the write components. The original single
   one-second command deadline, cancellation and one-replica requirement remain in force.
-- `bayn_valkey_reads_total` counts successful GET results as `hit` or `miss`. A required materialization miss still
+- `bayn_valkey_reads_total` counts successful reads as `hit` or `miss`, including tracked reads that use
+  `bayn.valkey.exists` without fetching the body. A required materialization miss still
   fails closed. Transport failures are counted separately in `bayn_valkey_failures_total` by bounded category.
 - `bayn_valkey_last_failure_timestamp_seconds` records the failure's wall-clock time with the same bounded labels.
   It is created only by a command failure, never by startup, success or invalid input. This catches a first failure
   whose counter is already one at its first export; preinitializing zero cannot cover failures before that export.
 - `bayn_valkey_unacknowledged_waits_total` counts WAIT replies below one acknowledgement, including eventual
   successful retries. It is not a count of failed publications.
-- Materialization latency includes GET, JSON decoding, schema checks and content hashing; payload-byte histograms
-  distinguish full snapshots from compact state. Writer fencing, commit, broker publication and reconciliation
-  retain separate measurements. Parent and child timings overlap and must not be summed.
+- Materialization latency includes the Valkey presence check or GET, plus decoding, schema checks and hashing when a
+  body is read. Payload-byte histograms distinguish full snapshots from compact state. Use the materialization span's
+  `bayn.broker.payload_transferred_bytes` to distinguish a payload fetched over the network from a reused decode.
+  Writer fencing, commit, broker publication and reconciliation retain separate measurements. Parent and child timings
+  overlap and must not be summed.
 - `bayn.postgres.generation-settlement` measures the actual named SQL statement outside the surrounding commit.
   CNPG's read-only catalog query exports validity, readiness and cumulative activity for the exact generation
   expression index. Zero scans can be correct when no eligible restricted generation exists. An index scan counter
@@ -90,6 +93,29 @@ than the one-second command deadline can reflect delayed local timer processing 
 sampler measures local scheduling delay, not a specific CPU, garbage-collection, network or Valkey cause; a stall can
 overlap multiple operations. It does not change operation deadlines, the required replica acknowledgment, polling
 quota, freshness or authority. Confirm subsequent successful replicated publication separately.
+
+### Controller memory and retained evidence
+
+The collapsed **Controller memory** row separates process RSS from per-isolate heap and external memory.
+`bayn_runtime_process_resident_memory_bytes` is sampled by the parent only; RSS already includes its worker threads.
+`bayn_runtime_memory_bytes` exposes `heap_used`, `heap_total`, `heap_limit`, `external` and `array_buffers` for the
+bounded `main`, `market-projection` and `decision-construction` isolates. ArrayBuffers are part of external memory;
+heap-used is part of heap-total. Keep these measurements separate when identifying ownership.
+
+`bayn_runtime_memory_sample_timestamp_seconds` records when each isolate was sampled. Worker samples follow their
+existing health/decision boundaries; an idle decision worker can have an older observation. The dashboard shows
+sample age and withholds worker bytes when the timestamp is zero, including stopped or never-sampled workers.
+Compare source revision, instance, sample age, RSS and the Kubernetes memory limit before attributing a restart.
+A rising heap or RSS alone does not identify a leak.
+
+The PostgreSQL details row compares the complete database with
+`cnpg_bayn_native_arrivals_total_bytes`, the retained arrival table's heap, TOAST and index size. The primary-only
+query uses `pg_total_relation_size` for one known relation under existing `pg_monitor` privileges; it scans no
+arrival rows and leaves a missing relation unknown. Replica values are never summed into retained storage size.
+Use actual filesystem/PVC free-space measurements and the existing `PersistentVolumeFreeLowWarning` (15%) and
+`PersistentVolumeFreeLowCritical` (5%) alerts for capacity. A local-path PVC request is not its filesystem quota.
+Backup retention does not prune live arrival evidence. Archive, restore and replay verification must precede a
+retention change; these observations authorize no deletion or weaker replication.
 
 ## Alerts and diagnosis
 
@@ -176,7 +202,7 @@ kubectl --context galactic-tailscale -n observability port-forward svc/observabi
 From another terminal run the read-only verifier, using the full deployed source SHA:
 
 ```sh
-python3 services/bayn/tools/verify-cache-observability.py --source <40-character-source-sha>
+python3 services/bayn/tools/operations/verify-cache-observability.py --source <40-character-source-sha>
 ```
 
 It checks both exporter/server pairs, required replication, at least two fresh source-bound native heartbeats per

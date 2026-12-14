@@ -9,27 +9,36 @@ import {
   Deferred,
   Effect,
   Exit,
-  Fiber,
   FiberMap,
   FiberSet,
   Layer,
   Logger,
   Redacted,
+  Result,
   Scope,
 } from 'effect'
 
 import { PostgresClientLive } from '../../db/postgres-client'
 import { makeNativeArrivalStore } from '../../db/native-arrival-postgres'
 import { initializeErrorTracking } from '../../error-tracking'
-import { makeConfiguredTelemetryRuntimeLayer } from '../../telemetry'
-import { KafkaMarketFailure, makeKafkaMarketProjection } from './kafka'
+import { sampleRuntimeMemory } from '../../telemetry-memory'
+import {
+  KafkaMarketFailure,
+  makeKafkaMarketProjection,
+  type KafkaProjectionTransportFactory,
+  type NativeArrivalCaptureDeadline,
+  type NativeArrivalCaptureWindowSchedule,
+} from './kafka'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
 import { compactStreamingProjection } from './query-cut'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
-import { nativeArrivalCaptureId } from './native-arrival'
-import type { NativeArrivalEpoch } from './native-arrival'
-import { makeCaptureHealth } from './capture-health'
-import { makeNativeArrivalJournal } from './native-arrival-journal'
+import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
+import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
+import {
+  activeNativeArrivalCaptureWindow,
+  hasRemainingNativeArrivalCaptureWindows,
+  resolveNativeArrivalCaptureWindows,
+} from './native-arrival-schedule'
 import { makeMarketHints } from './readiness'
 import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorkerResponse } from './worker'
 
@@ -41,11 +50,14 @@ export const serveProjectionWorker = (
   Effect.gen(function* () {
     const run = yield* FiberSet.makeRuntime()
     const requests = yield* FiberMap.make<number>()
+    let stopping = false
     const send = (reply: ProjectionWorkerResponse) => Effect.sync(() => port.postMessage(reply))
+    const stoppedFailure = () =>
+      new KafkaMarketFailure({ operation: 'read', message: 'Kafka projection thread is stopped' })
     yield* send({ _tag: 'Ready', value: yield* projection.status })
     return yield* Effect.callback<void>((_resume) => {
       const onMessage = (request: ProjectionWorkerRequest) => {
-        if (request.operation === 'health-ack' || request.operation === 'market-changed-ack') return
+        if (request.operation === 'memory-ack' || request.operation === 'market-changed-ack') return
         if (request.operation === 'cancel') {
           run(FiberMap.remove(requests, request.id))
           return
@@ -59,13 +71,22 @@ export const serveProjectionWorker = (
                 Effect.gen(function* () {
                   switch (request.operation) {
                     case 'check':
+                      if (stopping) return yield* stoppedFailure()
                       yield* projection.check
                       return {
                         _tag: 'Checked',
                         id: request.id,
                         status: yield* projection.status,
                       } satisfies ProjectionWorkerResponse
+                    case 'entry-feature':
+                      if (stopping) return yield* stoppedFailure()
+                      return {
+                        _tag: 'EntryFeature',
+                        id: request.id,
+                        available: yield* projection.hasEntryFeature(request.query),
+                      } satisfies ProjectionWorkerResponse
                     case 'read': {
+                      if (stopping) return yield* stoppedFailure()
                       const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
                         ? projection.readForLiquidation
                         : projection.read
@@ -84,13 +105,18 @@ export const serveProjectionWorker = (
                         status: yield* projection.status,
                       } satisfies ProjectionWorkerResponse
                     }
-                    case 'status':
+                    case 'status': {
+                      const status = yield* projection.status
                       return {
                         _tag: 'Status',
                         id: request.id,
-                        value: yield* projection.status,
+                        value: stopping
+                          ? { ...status, ready: false, failure: status.failure ?? 'Kafka projection thread is stopped' }
+                          : status,
                       } satisfies ProjectionWorkerResponse
+                    }
                     case 'stop':
+                      stopping = true
                       yield* close
                       return { _tag: 'Stopped', id: request.id } satisfies ProjectionWorkerResponse
                   }
@@ -131,81 +157,155 @@ export const serveProjectionWorker = (
     })
   })
 
-export const projectionWorkerProgram = (options: ProjectionWorkerOptions, port: NonNullable<typeof parentPort>) =>
+export const projectionWorkerProgram = (
+  options: ProjectionWorkerOptions,
+  port: NonNullable<typeof parentPort>,
+  transportFactory?: KafkaProjectionTransportFactory,
+) =>
   Effect.gen(function* () {
     initializeErrorTracking('bayn-market-projection')
     const scope = yield* Scope.make()
     yield* Effect.addFinalizer((exit) => Scope.close(scope, exit))
-    const health = makeCaptureHealth()
-    const hints = yield* makeMarketHints(options.build.sourceRevision, yield* Effect.sync(randomUUID))
+    const hints = yield* makeMarketHints(options.sourceRevision, yield* Effect.sync(randomUUID))
     let pending: { readonly eventId: string; readonly acknowledged: Deferred.Deferred<void> } | undefined
-    let awaitingHealthAck = false
+    let awaitingMemoryAck = false
     const acknowledge = (request: ProjectionWorkerRequest) => {
-      if (request.operation === 'health-ack') awaitingHealthAck = false
+      if (request.operation === 'memory-ack') awaitingMemoryAck = false
       if (request.operation === 'market-changed-ack' && pending?.eventId === request.eventId)
         Deferred.doneUnsafe(pending.acknowledged, Exit.void)
     }
     port.on('message', acknowledge)
-    const reportHealth = Effect.gen(function* () {
-      const monotonic = Number(yield* Clock.monotonicTimeNanos) / 1_000_000_000
-      const now = (yield* Clock.currentTimeMillis) / 1000
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.sync(() => port.off('message', acknowledge)),
+    )
+    const reportMemory = Effect.gen(function* () {
       port.postMessage({
-        _tag: 'CaptureHealth',
-        health: health.sample(monotonic, now),
+        _tag: 'Memory',
+        memory: yield* sampleRuntimeMemory,
       } satisfies ProjectionWorkerResponse)
-      awaitingHealthAck = true
-    }).pipe(Effect.catchDefect(() => Effect.logWarning('Native capture health delivery failed')))
-    const sampler = yield* Effect.forever(
-      Effect.suspend(() => (awaitingHealthAck ? Effect.void : reportHealth)).pipe(
+      awaitingMemoryAck = true
+    }).pipe(Effect.catchDefect(() => Effect.logWarning('Projection memory sample delivery failed')))
+    yield* Effect.forever(
+      Effect.suspend(() => (awaitingMemoryAck ? Effect.void : reportMemory)).pipe(
         Effect.andThen(Effect.sleep('15 seconds')),
       ),
     ).pipe(Effect.forkIn(scope))
-    // One final bounded frame follows journal finalization, before the stop acknowledgement.
-    yield* Scope.addFinalizer(
-      scope,
-      Fiber.interrupt(sampler).pipe(
-        Effect.andThen(reportHealth),
-        Effect.ensuring(Effect.sync(() => port.off('message', acknowledge))),
-      ),
-    )
-    const database = PostgresClientLive(
-      {
-        ...options.database,
-        postgres: { ...options.database.postgres, url: Redacted.make(options.database.postgres.url) },
-      },
-      { maxConnections: 1, applicationName: 'bayn-native-arrival' },
-    )
     const parent = yield* Effect.context<never>()
-    const outerScope = yield* Effect.scope
-    const context = yield* Layer.buildWithScope(
-      database.pipe(
-        Layer.provideMerge(NodeServices.layer),
-        Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-market-projection')),
-      ),
-      scope,
-    )
-    const services = Context.add(Context.merge(parent, context), Scope.Scope, scope)
-    const sql = Context.get(context, PgClient.PgClient)
+    let captureFactory: NativeArrivalCaptureFactory | undefined
+    let captureDeadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule | undefined
+    if (options.nativeArrivalCapture !== undefined) {
+      const captureConfig = options.nativeArrivalCapture
+      if (captureConfig.build.sourceRevision !== options.sourceRevision)
+        return yield* new KafkaMarketFailure({
+          operation: 'bootstrap',
+          message: 'Native arrival capture build differs from projection worker source revision',
+        })
+      const resolvedSchedule = resolveNativeArrivalCaptureWindows({
+        until: captureConfig.until,
+        windows: captureConfig.windows,
+      })
+      if (Result.isFailure(resolvedSchedule))
+        return yield* new KafkaMarketFailure({
+          operation: 'bootstrap',
+          message: resolvedSchedule.failure,
+        })
+      const resolvedWindows = resolvedSchedule.success
+      const observedAtMs = yield* Clock.currentTimeMillis
+      if (resolvedWindows !== undefined && !hasRemainingNativeArrivalCaptureWindows(resolvedWindows, observedAtMs)) {
+        yield* Effect.logInfo('Native arrival capture deadline already reached; starting projection without capture', {
+          captureUntil: captureConfig.until ?? captureConfig.windows?.at(-1)?.until,
+          observedAtMs,
+        })
+      } else {
+        const buildCaptureDatabase = (targetScope: Scope.Scope) =>
+          Layer.buildWithScope(
+            PostgresClientLive(
+              {
+                ...captureConfig.database,
+                postgres: {
+                  ...captureConfig.database.postgres,
+                  url: Redacted.make(captureConfig.database.postgres.url),
+                },
+              },
+              { maxConnections: 1, applicationName: 'bayn-native-arrival' },
+            ).pipe(Layer.provide(NodeServices.layer)),
+            targetScope,
+          ).pipe(Effect.map((captureContext) => Context.get(captureContext, PgClient.PgClient)))
+        const activeAtBoot =
+          resolvedWindows === undefined || activeNativeArrivalCaptureWindow(resolvedWindows, observedAtMs) !== undefined
+        let initialPool: { readonly scope: Scope.Closeable; readonly sql: PgClient.PgClient } | undefined
+        if (activeAtBoot) {
+          const initialPoolScope = yield* Scope.fork(scope)
+          const initialSql = yield* buildCaptureDatabase(initialPoolScope)
+          initialPool = { scope: initialPoolScope, sql: initialSql }
+        } else {
+          // Validate capture PostgreSQL configuration fail-closed at boot without holding an idle off-window connection.
+          const probeScope = yield* Scope.fork(scope)
+          yield* buildCaptureDatabase(probeScope).pipe(Effect.ensuring(Scope.close(probeScope, Exit.void)))
+        }
+        const releaseUnusedInitialPool = Effect.suspend(() => {
+          const unused = initialPool
+          if (unused === undefined) return Effect.void
+          initialPool = undefined
+          return Scope.close(unused.scope, Exit.void)
+        })
+        captureFactory = (bootstrap, sources) =>
+          Effect.gen(function* () {
+            let sql: PgClient.PgClient
+            if (initialPool !== undefined) {
+              const adopted = initialPool
+              initialPool = undefined
+              // Close the adopted pool after journal finalization runs (LIFO) so end markers flush first.
+              yield* Effect.addFinalizer((exit) => Scope.close(adopted.scope, exit))
+              sql = adopted.sql
+            } else {
+              const captureScope = yield* Effect.scope
+              sql = yield* buildCaptureDatabase(captureScope).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new NativeArrivalCaptureError({
+                      message: 'Native arrival capture PostgreSQL connection failed',
+                      cause,
+                    }),
+                ),
+              )
+            }
+            const captureId = yield* Effect.fromResult(nativeArrivalCaptureId(captureConfig.build, bootstrap, sources))
+            const epoch: NativeArrivalEpoch = {
+              schemaVersion: 'bayn.native-arrival-epoch.v1',
+              captureId,
+              build: captureConfig.build,
+              bootstrap,
+              sources,
+            }
+            return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
+              chunkBytes: 256 * 1024,
+              queueBytes: 128 * 1024 * 1024,
+              overflow: 'fail-incomplete',
+            })
+          })
+        if (resolvedWindows !== undefined) {
+          captureDeadline = {
+            windows: resolvedWindows.map((window) => ({
+              ...(window.startMs === undefined ? {} : { startMs: window.startMs }),
+              untilMs: window.untilMs,
+            })),
+            onWindowClosed: releaseUnusedInitialPool,
+            onAllExpired: releaseUnusedInitialPool,
+          }
+        }
+      }
+    }
     const projection = yield* makeKafkaMarketProjection(
       { ...options.kafka, password: Redacted.make(options.kafka.password) },
       options.sources,
+      transportFactory,
       undefined,
-      undefined,
-      health.wrap((bootstrap, sources) =>
-        Effect.gen(function* () {
-          const captureId = yield* Effect.fromResult(nativeArrivalCaptureId(options.build, bootstrap, sources))
-          const epoch: NativeArrivalEpoch = {
-            schemaVersion: 'bayn.native-arrival-epoch.v1',
-            captureId,
-            build: options.build,
-            bootstrap,
-            sources,
-          }
-          return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql))
-        }),
-      ),
+      captureFactory,
       hints,
-    ).pipe(Effect.provideContext(services))
+      captureDeadline,
+    ).pipe(Effect.provideContext(Context.add(parent, Scope.Scope, scope)))
     const publish = hints.serve((event) =>
       Effect.gen(function* () {
         const acknowledged = yield* Deferred.make<void>()
@@ -221,14 +321,10 @@ export const projectionWorkerProgram = (options: ProjectionWorkerOptions, port: 
         pending = undefined
       }),
     )
-    return yield* Effect.raceFirst(
-      serveProjectionWorker(projection, Scope.close(scope, Exit.void), port),
-      publish,
-    ).pipe(Effect.provideContext(Context.add(services, Scope.Scope, outerScope)))
+    return yield* Effect.raceFirst(serveProjectionWorker(projection, Scope.close(scope, Exit.void), port), publish)
   })
 
 if (import.meta.main && parentPort !== null) {
-  // The parent passes only the existing Kafka/PostgreSQL credentials and public source identity.
   const options = workerData as ProjectionWorkerOptions
   NodeRuntime.runMain(
     Layer.effectDiscard(

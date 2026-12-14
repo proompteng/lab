@@ -12,10 +12,13 @@ on:
       - 'services/ofz/**'
       - 'proto/proompteng/authz/**'
       - 'proto/proompteng/relay/**'
+      - '.github/workflows/relay.yml'
       - 'argocd/applications/relay/**'
       - 'nix/packages/relay.nix'
       - 'nix/images/relay.nix'
+      - 'nix/images/ofz-fixture-tools.nix'
       - 'nix/images/agentrun-tools.nix'
+  workflow_call:
   push:
     branches: [main]
     paths:
@@ -80,7 +83,7 @@ jobs:
         with:
           bun-version: 1.4.2
       - name: Install client fixture dependencies
-        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/backend --filter @proompteng/design --filter @proompteng/agents
+        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/design --filter @proompteng/agents
       - name: Verify connector registrations
         run: |
           bun services/relay/generate.ts --check

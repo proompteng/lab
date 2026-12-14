@@ -1,5 +1,5 @@
 import type Undici from '@effect/platform-node/Undici'
-import { Context, DateTime, Effect, Option, Schema, SchemaTransformation, type Result } from 'effect'
+import { Context, DateTime, Effect, Option, Result, Schema, SchemaTransformation } from 'effect'
 
 import type { BrokerEnvironment } from '../../execution/authority'
 import {
@@ -11,8 +11,10 @@ import {
 } from '../../schemas'
 import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 import { BrokerReadError } from './failures'
-import type { ObservedBrokerState } from './observed-snapshot'
+import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
@@ -146,6 +148,11 @@ export enum AssetStatus {
   Inactive = 'inactive',
 }
 
+export enum AssetBorrowStatus {
+  EasyToBorrow = 'easy_to_borrow',
+  HardToBorrow = 'hard_to_borrow',
+}
+
 export type AssetObservationExchange = Exclude<AssetExchange, AssetExchange.Empty>
 
 export enum PositionSide {
@@ -172,6 +179,12 @@ export enum OrderType {
 export enum OrderSide {
   Buy = 'buy',
   Sell = 'sell',
+}
+
+export enum TradeActivitySide {
+  Buy = 'buy',
+  Sell = 'sell',
+  SellShort = 'sell_short',
 }
 
 export enum TimeInForce {
@@ -259,6 +272,7 @@ export interface Account {
   readonly buyingPowerMicros: string
   readonly accountBlocked: boolean
   readonly tradingBlocked: boolean
+  readonly transfersBlocked?: boolean
   readonly tradeSuspendedByUser: boolean
   readonly shortingEnabled?: boolean
   readonly observedAt: string
@@ -367,6 +381,11 @@ export interface MarketCalendarQuery {
   readonly end: string
 }
 
+export enum AssetReadPurpose {
+  EntryEligibility = 'entry-eligibility',
+  ExecutionAuthorization = 'execution-authorization',
+}
+
 export interface AssetObservation {
   readonly schemaVersion: typeof assetObservationSchemaVersion
   readonly source: typeof assetObservationSource
@@ -471,9 +490,23 @@ export interface BrokerSubmissionSnapshot {
   readonly openOrders: ReadResult<readonly Order[]>
 }
 
+/** Replay brokers retain their observation cut in process. */
+export type BrokerReconciliationCut = BrokerObservationCut | symbol
+
 export interface BrokerReadProjection {
   readonly healthSnapshot?: Effect.Effect<ObservedBrokerState, BrokerReadError>
-  readonly snapshot: Effect.Effect<StableBrokerSnapshot, BrokerReadError>
+  readonly reconciliationSnapshot: Effect.Effect<
+    {
+      readonly snapshot: StableBrokerSnapshot
+      readonly complete: Effect.Effect<void, BrokerReadError>
+      readonly cut?: BrokerReconciliationCut
+    },
+    BrokerReadError
+  >
+  readonly isReconciliationCurrent?: (
+    cut: BrokerReconciliationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>
@@ -484,16 +517,25 @@ export interface BrokerReadShape {
   readonly projection?: BrokerReadProjection
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
-  readonly assetBySymbol: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
+  readonly assetBySymbol: (
+    symbol: string,
+    purpose: AssetReadPurpose,
+  ) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly positions: Effect.Effect<ReadResult<readonly Position[]>, BrokerReadError>
   readonly orders: (query?: OrdersQuery) => Effect.Effect<ReadResult<readonly Order[]>, BrokerReadError>
   readonly orderById: (orderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
   readonly orderByClientId: (clientOrderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
   readonly feeActivities: (query?: FeeActivitiesQuery) => Effect.Effect<ReadResult<FeeActivityPage>, BrokerReadError>
   readonly fillActivities: (query?: FillActivitiesQuery) => Effect.Effect<ReadResult<FillActivityPage>, BrokerReadError>
+  readonly accountActivity?: Effect.Effect<import('../activities').AccountActivityCut, BrokerReadError>
+  readonly retainedFeeWitnesses?: Effect.Effect<import('../activities').RetainedFeeWitnesses, BrokerReadError>
   readonly marketCalendar: (
     query: MarketCalendarQuery,
   ) => Effect.Effect<ReadResult<MarketCalendarObservation>, BrokerReadError>
+}
+
+export interface FillExecution extends Omit<FillActivity, 'activityId'> {
+  readonly executionId: string
 }
 
 export class BrokerRead extends Context.Service<BrokerRead, BrokerReadShape>()(
@@ -537,6 +579,7 @@ export const AccountResponseSchema = Schema.Struct({
   crypto_tier: Schema.optionalKey(Schema.NullOr(CryptoFeeTierSchema)),
   account_blocked: Schema.Boolean,
   trading_blocked: Schema.Boolean,
+  transfers_blocked: Schema.optionalKey(Schema.Boolean),
   trade_suspended_by_user: Schema.Boolean,
   shorting_enabled: Schema.optionalKey(Schema.Boolean),
 })
@@ -584,11 +627,16 @@ export const AssetResponseSchema = Schema.Struct({
   fractionable: Schema.Boolean,
   marginable: Schema.optionalKey(Schema.Boolean),
   shortable: Schema.optionalKey(Schema.Boolean),
-  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
+  borrow_status: Schema.optionalKey(Schema.NullOr(Schema.String)),
   min_order_size: Schema.optionalKey(Decimal),
   min_trade_increment: Schema.optionalKey(Decimal),
   price_increment: Schema.optionalKey(Decimal),
   attributes: Schema.optionalKey(Schema.NullOr(Schema.Array(NonEmptyString))),
+})
+
+export const RetainedAssetResponseSchema = Schema.Struct({
+  ...AssetResponseSchema.fields,
+  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
 })
 
 const OrderLeafResponseSchema = Schema.Struct({
@@ -661,6 +709,151 @@ export const decodeFeeActivities = Schema.decodeUnknownResult(
   responseParseOptions,
 )
 
+// Preserve unfamiliar non-trade activity types so a financial proof can reject unsupported movements.
+const decodeNonTradeActivities = Schema.decodeUnknownResult(
+  Schema.Array(
+    Schema.Struct({
+      id: ActivityId,
+      account_id: Schema.optionalKey(Uuid),
+      activity_type: Schema.String.check(Schema.isPattern(/^[A-Z][A-Z_0-9]{0,31}$/)),
+      date: Schema.optionalKey(Schema.Union([IsoDate, Timestamp])),
+      created_at: Schema.optionalKey(Timestamp),
+      net_amount: Schema.optionalKey(Schema.NullOr(Decimal)),
+    }),
+  ).check(Schema.isMaxLength(defaultFillActivitiesPageSize)),
+  responseParseOptions,
+)
+
+const ActivityPageBody = Schema.Array(Schema.Unknown).check(Schema.isMaxLength(defaultFillActivitiesPageSize))
+const decodeActivityPageBody = Schema.decodeUnknownResult(ActivityPageBody)
+export const decodeNonTradeActivityPage = (input: unknown) =>
+  Result.gen(function* () {
+    const body = yield* decodeActivityPageBody(input)
+    const rows = yield* decodeNonTradeActivities(body)
+    return { body, rows }
+  })
+
+const NonTradeActivityWindow = Schema.Struct({ after: UtcInstantSchema, until: UtcInstantSchema }).check(
+  Schema.makeFilter((window) => window.after < window.until || 'must be an ordered creation-time window'),
+)
+export const decodeNonTradeActivityWindow = Schema.decodeUnknownResult(NonTradeActivityWindow, inputParseOptions)
+
+const ActivityRead = Schema.Struct({
+  requestId: RequestId,
+  status: Schema.Literal(200),
+  contentHash: Sha256Schema,
+  observedAt: UtcInstantSchema,
+  rateLimit: Schema.optionalKey(
+    Schema.Struct({
+      limit: Schema.optionalKey(Schema.String),
+      remaining: Schema.optionalKey(Schema.String),
+      reset: Schema.optionalKey(Schema.String),
+      retryAfter: Schema.optionalKey(Schema.String),
+    }),
+  ),
+})
+
+const ActivityPass = Schema.NonEmptyArray(
+  Schema.Struct({
+    pageToken: Schema.NullOr(ActivityId),
+    evidence: ActivityRead,
+    body: ActivityPageBody,
+  }),
+).check(Schema.isMaxLength(100))
+
+export const NonTradeActivityStatementSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.alpaca-non-trade-activity-statement.v2'),
+  accountIdentityHash: Sha256Schema,
+  window: NonTradeActivityWindow,
+  accountRead: ActivityRead,
+  accountBody: Schema.Unknown,
+  firstPass: ActivityPass,
+  secondPass: ActivityPass,
+  observedAt: UtcInstantSchema,
+})
+const decodeStatementAccount = Schema.decodeUnknownResult(Schema.Struct({ id: NonEmptyString }))
+
+export const nonTradeActivityInScope = (
+  row: Result.Result.Success<ReturnType<typeof decodeNonTradeActivities>>[number],
+  accountId: string,
+  window: typeof NonTradeActivityWindow.Type,
+) => {
+  const createdAt = row.created_at === undefined ? null : Date.parse(row.created_at)
+  return (
+    row.activity_type !== 'FILL' &&
+    (row.account_id === undefined || row.account_id === accountId) &&
+    (createdAt === null || (createdAt >= Date.parse(window.after) && createdAt < Date.parse(window.until)))
+  )
+}
+
+export const verifyNonTradeActivityStatement = (
+  statement: typeof NonTradeActivityStatementSchema.Type,
+  accountId: string,
+) =>
+  Result.gen(function* () {
+    const account = decodeStatementAccount(statement.accountBody)
+    const accountBodyHash = canonicalHashV1Result(statement.accountBody)
+    if (
+      Result.isFailure(account) ||
+      account.success.id !== accountId ||
+      Result.isFailure(accountBodyHash) ||
+      accountBodyHash.success !== statement.accountRead.contentHash
+    )
+      return yield* Result.fail('Alpaca account body differs from its recorded response or registered account')
+    if (statement.accountRead.observedAt < statement.window.until)
+      return yield* Result.fail('Alpaca account read predates the activity window')
+    let observedAt = statement.accountRead.observedAt
+    const scan = (pass: typeof ActivityPass.Type) => {
+      const seen = new Set<string>()
+      const activities = []
+      let token: string | null = null
+      for (const [index, page] of pass.entries()) {
+        const hash = canonicalHashV1Result(page.body)
+        const rows = decodeNonTradeActivities(page.body)
+        if (Result.isFailure(hash) || hash.success !== page.evidence.contentHash || Result.isFailure(rows))
+          return Result.fail('Alpaca activity page body differs from its recorded response')
+        const last = rows.success.at(-1)
+        if (
+          page.pageToken !== token ||
+          page.evidence.observedAt < observedAt ||
+          page.evidence.observedAt > statement.observedAt ||
+          (last === undefined) !== (index === pass.length - 1)
+        )
+          return Result.fail('Alpaca activity page cursors, clocks or terminal page differ')
+        observedAt = page.evidence.observedAt
+        token = last?.id ?? null
+        for (const row of rows.success) {
+          if (seen.has(row.id) || !nonTradeActivityInScope(row, accountId, statement.window))
+            return Result.fail('Alpaca activity page contains an out-of-scope or repeated activity')
+          seen.add(row.id)
+          activities.push({
+            activityId: row.id,
+            activityType: row.activity_type,
+            date: row.date ?? null,
+            netAmount: row.net_amount ?? null,
+            createdAt: row.created_at ?? null,
+          })
+        }
+      }
+      return Result.succeed(activities.sort((left, right) => left.activityId.localeCompare(right.activityId)))
+    }
+    const activities = yield* scan(statement.firstPass)
+    const descending = yield* scan(statement.secondPass)
+    if (!canonicalJsonEqualV1(activities, descending))
+      return yield* Result.fail('Alpaca activity history changed between pagination passes')
+    const sourceHash = yield* Result.mapError(
+      canonicalHashV1Result(statement),
+      () => 'Alpaca activity statement cannot be canonically hashed',
+    )
+    return {
+      accountIdentityHash: statement.accountIdentityHash,
+      window: statement.window,
+      observedAt: statement.observedAt,
+      sourceHash,
+      activities,
+    }
+  })
+
 export const FillActivityResponseSchema = Schema.Struct({
   activity_type: Schema.Literal('FILL'),
   id: ActivityId,
@@ -669,7 +862,7 @@ export const FillActivityResponseSchema = Schema.Struct({
   leaves_qty: Decimal,
   price: Decimal,
   qty: Decimal,
-  side: Schema.Enum(OrderSide),
+  side: Schema.Enum(TradeActivitySide),
   symbol: ResponseSymbol,
   transaction_time: Timestamp,
   order_id: Uuid,

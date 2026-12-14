@@ -1,0 +1,85 @@
+import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+
+type Report = ReturnType<typeof analyzeProfitability>
+export const renderAuditJson = (report: Report) => JSON.stringify(report, null, 2)
+const money = (micros: string | null) => (micros === null ? '—' : (Number(micros) / 1_000_000).toFixed(2))
+const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
+const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
+
+export const renderAuditMarkdown = ({ sessions }: Report) =>
+  [
+    '# Bayn live profitability audit',
+    ...sessions.flatMap((session) => {
+      const { slippageGate: gate, evidence, decisionPriceSensitivity: sensitivity } = session
+      const { sipFillSensitivity: sip, extraCostSensitivity: cost } = session
+      const window = session.controller.window
+      const coverage =
+        window === null
+          ? 'No regular hours or controller schedule retained.'
+          : `${window.passes} passes during ${window.source === 'REGULAR_SESSION' ? 'regular hours' : 'the scheduled observation window'} (${window.startAt} to ${window.endAt}). ${window.longestGapMs === null ? 'Window has yet to start.' : `Longest gap through the cut was ${window.longestGapMs / 1_000} seconds.`}`
+      const rows = [
+        { name: 'Session', ...session.metrics },
+        ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
+        ...session.bySymbol.map((row) => ({ name: row.symbol, ...row })),
+      ]
+      return [
+        '',
+        `## ${session.date} — ${session.verdict}`,
+        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}.`,
+        '',
+        '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
+        ...rows.map(
+          (row) =>
+            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
+        ),
+        '',
+        `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
+        `- Decision quotes cover ${sensitivity.coveredFills}/${session.metrics.fills} fills ($${money(sensitivity.coveredTradedNotionalMicros)} traded). Signed slippage in USD ${money(sensitivity.referenceSlippageMicros)}. Net in USD at those quotes ${money(sensitivity.repricedNetRealizedMicros)}. Other fills, sizes and fees stay fixed.`,
+        `- Break-even cost on recorded fills is ${bps(cost.breakEvenBpsPerSide)} bp per side. Net after another 1 bp per side is USD ${money(cost.netAfterOneBpPerSideMicros)}. Both exclude operating costs.`,
+        `- Prior SIP quotes cover ${sip.coveredFills}/${session.metrics.fills} fills (USD ${money(sip.coveredTradedNotionalMicros)} traded). Signed slippage is USD ${money(sip.touchSlippageMicros)}. Holding other prices, sizes and fees fixed gives USD ${money(sip.repricedNetRealizedMicros)} net. Fills exceeded displayed size on ${sip.overdrawnQuoteSides} quote sides by USD ${money(sip.excessNotionalMicros)}. Prices for ${sip.outsideRecordedLimitFills} fills were outside their recorded order limits.`,
+        `- Controller completed ${session.controller.passes} passes across the day. ${coverage}`,
+        `- Passes with NO_ADMISSIBLE_CUT (${session.controller.noAdmissibleCut}), CLOSE_MARKET_DATA_UNAVAILABLE (${session.controller.closeMarketDataUnavailable}) or CLOSE_WINDOW_EXPIRED (${session.controller.closeWindowExpired}).`,
+        `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
+        `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
+        ...session.positions
+          .filter(
+            (row) =>
+              row.openingQuantity !== '0' ||
+              row.lastLedgerQuantity !== '0' ||
+              (row.regularCloseQuantity !== null && row.regularCloseQuantity !== '0') ||
+              (row.lastBrokerQuantity !== null && row.lastBrokerQuantity !== '0'),
+          )
+          .map(
+            (row) =>
+              `- **${row.symbol} inventory:** opening ${row.openingQuantity}; regular close ${row.regularCloseQuantity ?? 'unknown'}; last ledger / broker ${row.lastLedgerQuantity} / ${row.lastBrokerQuantity ?? 'unknown'}.`,
+          ),
+        ...session.timedExitBreaches.map(
+          (row) => `- **${row.symbol} timed exit:** due ${row.dueAt}; flat ${row.flatAt ?? 'not observed'}.`,
+        ),
+        ...session.protectiveStops.flatMap((row) => {
+          const gap = row.gapThrough
+          if (gap === null) return []
+          const price =
+            gap.source === 'QUOTE'
+              ? `${gap.feed.toUpperCase()} opposite quote $${money(gap.oppositePriceMicros)}`
+              : `non-executable broker position mark $${money(gap.markPriceMicros)}`
+          return [
+            `- **${row.symbol} stop-limit gap-through:** stop $${money(row.stopMicros)} / limit $${money(row.limitMicros)}; ${price} at ${gap.at} with unfilled quantity.`,
+          ]
+        }),
+        `- IEX − SIP matched minute close drift: ${
+          session.marketDrift.some(({ samples }) => samples > 0)
+            ? session.marketDrift
+                .filter(({ samples }) => samples > 0)
+                .map(
+                  (row) =>
+                    `${row.symbol} ${bps(row.medianBps)} bp signed / ${bps(row.absolute.medianBps)} bp absolute median (n=${row.samples})`,
+                )
+                .join('; ')
+            : 'unavailable (no same-symbol, same-minute pairs)'
+        }.`,
+      ]
+    }),
+    ...(sessions.length === 0 ? ['', 'No sessions in the selected evidence.'] : []),
+  ].join('\n')

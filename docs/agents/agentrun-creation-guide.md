@@ -113,6 +113,59 @@ Notes:
   `agents.proompteng.ai/agent-run=<run-name>` labels, so names longer than 63 characters can fail reconciliation.
 - Prefer omitting `spec.workload.image` unless you intentionally pin a known-good runner image.
 
+## Run Antigravity With Personal Google AI
+
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. Submit directly with
+`agentctl run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in without
+user-supplied model secrets.
+
+```bash
+agentctl --kube --context galactic-tailscale -n agents run submit \
+  --agent agy-ultra --runtime job --vcs-mode none \
+  --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
+```
+
+The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
+the session into their own writable CLI home before launch. Each job can refresh its access token in that home.
+The controller exempts the exact `agents/agy-ultra` Agent from active-run ceilings. Parallel runs share the owner's
+subscription quota and available Kubernetes capacity.
+If Google revokes the session, use `agy acp --login` in an owner-controlled terminal and install the resulting
+`~/.gemini/antigravity-cli/antigravity-oauth-token` as `antigravity-oauth-token` on the claim with mode `0600`.
+Pause new Ultra submissions while replacing the seed. Flush the file and verify authentication from a fresh pod
+before resuming runs. Keep the token out of logs, run specifications, and Git.
+
+For rollout acceptance, verify a new Job uses the `agy-ultra` workload service account, mounts the claim, and answers a
+prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
+refresh an expired access token using its own home.
+
+### Retaining Selected Artifacts Without Pod S3 Credentials
+
+To privately retain selected files staged outside Git without mounting the `agents-artifacts` secret into runner Pods,
+declare them per run in the operator-owned `spec.parameters.outputArtifacts` JSON array (and optionally require
+`outputArtifacts` in `ImplementationSpec.spec.contract.requiredKeys`):
+
+```yaml
+parameters:
+  outputArtifacts: >-
+    [
+      {
+        "name": "canonical-scores",
+        "path": "/tmp/handoff/canonical-scores.json",
+        "key": "canonical-scores.json"
+      }
+    ]
+```
+
+The controller scopes each declared object key to `agentruns/<namespace>/<agentRun.name>/<agentRun.uid>/<key>`. Before
+Pod exit, `agent-runner` uploads each declared regular file over the existing Pod-authenticated runner listener
+(`AGENTS_STEERING_RUNNER_URL` on port `8091`) without exposing S3 credentials to the Pod or model subprocess. The
+controller verifies the Pod -> Job -> AgentRun ownership chain and operator declaration, writes conditionally to the
+namespace's `agents-artifacts` bucket with `If-None-Match: *`, performs an independent `GET` readback to confirm the
+SHA-256 digest and byte length, and returns the verified receipt (`url`, `sha256`, `bytes`, `verifiedReadback: true`)
+recorded in terminal runner status (`status.runner.artifacts.outputArtifacts` and `status.artifacts`). Runs that omit
+keyed artifacts perform no upload; missing files, unauthorized targets, storage outages, or readback mismatches fail the
+run closed before exit.
+
 ## Create An AgentRun With A Codex Goal
 
 Use `spec.goal` when the run should carry a persistent Codex goal in addition to the task prompt. The prompt still comes
@@ -127,7 +180,7 @@ metadata:
   namespace: agents
 spec:
   agentRef:
-    name: codex-spark-agent
+    name: codex-agent
   implementation:
     inline:
       text: |
@@ -184,7 +237,7 @@ metadata:
   namespace: agents
 spec:
   agentRef:
-    name: codex-spark-agent
+    name: codex-agent
   implementation:
     inline:
       text: |
@@ -335,6 +388,12 @@ Resource resolution order for Job containers (lowest to highest precedence):
 Use `spec.workload.resources` for normal per-run sizing. `spec.runtime.config.resources` is accepted for runtime-level
 submissions and is overridden by explicit workload resources.
 
+Jobs using the standard runner image default to memory-backed scratch. Standard GitHub Lab Codex Jobs with an
+8 GiB or larger `ephemeral-storage` request and 16 GiB or larger limit use disk for their generated `/workspace`
+and writable Bun cache instead, regardless of node cache availability. `/tmp` and the controller-created Codex
+home are still memory-backed. Use an explicit `spec.workload.volumes` mount for workspace data that must persist
+across Jobs. See [workspace cache](workspace-cache.md) for verification.
+
 ## Verify The Run Is Using The Spec Text
 
 After `kubectl apply`:
@@ -401,6 +460,53 @@ kubectl logs -n agents job/<job-name> -f
 kubectl -n agents get pod -l job-name=<job-name>
 kubectl -n agents describe pod <pod-name>
 ```
+
+## Durable Execution With Restate (Opt-In)
+
+Standalone `runtime.type: job` runs can opt into provider-neutral Restate activation and a per-run resumable checkout
+volume by setting `spec.runtime.config.execution: restate`:
+
+```yaml
+apiVersion: agents.proompteng.ai/v1alpha1
+kind: AgentRun
+metadata:
+  name: durable-job-example
+  namespace: agents
+spec:
+  agentRef:
+    name: codex-agent
+  implementation:
+    inline:
+      text: Implement the requested change and validate tests.
+  runtime:
+    type: job
+    config:
+      execution: restate
+```
+
+Contract and requirements:
+
+- Supported value: only `spec.runtime.config.execution: restate` is accepted; any other non-null value is rejected by
+  both the API and controller with no silent fallback.
+- Incompatible combinations: `execution: restate` requires `runtime.type: job` and rejects `spec.workflow`, Swarm
+  coordination runs, custom `spec.runtime.config.backoffLimit`, or user mounts/env colliding with `/workspace/lab` or
+  `AGENTS_DURABLE_WORKSPACE`.
+- Workspace isolation: the controller creates one `16Gi` `ReadWriteOncePod` `Filesystem` PVC on the cluster default
+  dynamic CSI `StorageClass` per immutable `AgentRun` UID, owned by the `AgentRun` for garbage collection, pinned in
+  `status.runtimeRef.workspaceUid`, and mounted at `/workspace/lab` using `subPath: checkout` only (never credentials).
+- Activation and recovery: the controller dispatches to Restate (`AgentRunExecution/<uid>/run/send`) before creating the
+  suspended Job (`spec.suspend: true`). Transient Restate outages or lost HTTP receipts keep the run `Pending` for safe
+  requeue with the same `AgentRun` UID without stranding a suspended Job. The versioned `RestateDeployment` worker runs
+  unprivileged (`automountServiceAccountToken: false`, no Kubernetes API credentials) and forwards Restate's Ed25519
+  request identity JWT (`x-restate-jwt-v1`) to `agents-controllers` (`Service/agents-controllers-execution:8093`). The
+  controller verifies the signed Restate JWT against `RESTATE_REQUEST_IDENTITY_KEYS` and releases the Job once via
+  compare-and-swap only after verifying the `AgentRun` UID, spec hash, invocation ID, Job owner/UID label, and live
+  workspace PVC identity. No prompts, provider responses, or credentials enter the Restate journal.
+- Provider retry and side-effect limitations: the Job uses `backoffLimit: 1`, `podReplacementPolicy: Failed`, and
+  `podFailurePolicy` so Kubernetes replaces a Pod once on `DisruptionTarget` eviction while failing immediately on any
+  non-zero container exit. Provider invocations are **not** automatically retried after non-zero exits, and **external
+  side effects (such as git pushes, API mutations, or external tool writes) are not guaranteed exactly-once** across
+  evictions or restarts. Keep task-level external writes idempotent.
 
 ## Loop Workflow Examples
 

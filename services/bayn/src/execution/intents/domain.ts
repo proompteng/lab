@@ -1,3 +1,4 @@
+import type { Be30Command } from '../be30'
 import { intentIdentitySchemaVersion } from '../contracts'
 import { executionIntentSchemaVersion, intentPlanSchemaVersion, referenceIntentSchemaVersion } from '../contracts'
 import { Context, Data, Effect, Option, Result, Schema } from 'effect'
@@ -31,6 +32,7 @@ import {
   UtcInstantSchema as UtcInstant,
   strictParseOptions,
 } from '../../schemas'
+import { initialIntentState, nextIntentState } from './lifecycle'
 import { WriterFenceError } from '../writer-fence'
 import type { JevExitTarget } from '../../jev/exit'
 
@@ -223,7 +225,7 @@ export const makeReferenceIntentResult = (
       accountId: decoded.accountId,
       clientOrderId: clientOrderIdForIntentId(intentId.success),
       ...orderTerms(decoded),
-      state: IntentState.Planned,
+      state: initialIntentState(),
       createdAt: decoded.createdAt,
     }),
     (cause): IntentConstructionFailure => ({ _tag: 'ConstructedIntentDecodeFailed', intentKind: 'reference', cause }),
@@ -249,7 +251,7 @@ export const makeExecutionIntentFromDecodedPlan = (
       clientOrderId: clientOrderIdForIntentId(intentId.success),
       ...orderTerms(decoded),
       ...(decoded.replanGenerationHash === undefined ? {} : { replanGenerationHash: decoded.replanGenerationHash }),
-      state: IntentState.Planned,
+      state: initialIntentState(),
       createdAt: decoded.createdAt,
     }),
     (cause): IntentConstructionFailure => ({ _tag: 'ConstructedIntentDecodeFailed', intentKind: 'execution', cause }),
@@ -366,11 +368,16 @@ export interface IntentStoreService {
   ) => Effect.Effect<IntentReceipt, IntentStoreError | WriterFenceError>
   readonly read: (intentId: string) => Effect.Effect<Option.Option<StoredIntent>, IntentStoreError>
   readonly protectionForCycle: (cycleId: string) => Effect.Effect<readonly StoredIntent[], IntentStoreError>
+  readonly transmitBe30?: <A, E>(
+    command: Be30Command,
+    transmit: Effect.Effect<A, E>,
+  ) => Effect.Effect<A | undefined, E | IntentStoreError | WriterFenceError>
   readonly beginProtectionCancel: (
     intentId: string,
     brokerOrderId: string,
     observedAt: string,
     exitTarget: JevExitTarget | undefined,
+    reanchor?: boolean,
   ) => Effect.Effect<ProtectionCancelAdmission, IntentStoreError | WriterFenceError>
   readonly recordProtectionCancelAccepted: (
     command: NativeProtectionCancelCommand,
@@ -638,6 +645,13 @@ export type ExistingCommitDisposition =
   | { readonly _tag: 'CompleteIntent'; readonly record: StoredIntent }
   | { readonly _tag: 'ExactReplay'; readonly receipt: IntentReceipt }
 
+export const decideRiskTransition = (intent: Intent, decision: RiskDecision) => {
+  const state = nextIntentState(intent.state, { type: 'RISK_DECIDED', outcome: decision.outcome })
+  return state === undefined
+    ? undefined
+    : { state, terminalOutcome: state === IntentState.Terminal ? TerminalOutcome.Blocked : null }
+}
+
 const decisionStateMatches = (record: StoredIntent, decision: RiskDecision): boolean =>
   decision.outcome === RiskOutcome.Approved
     ? record.intent.state !== IntentState.Planned
@@ -675,7 +689,10 @@ export const classifyExistingCommit = (
       receipt: { record, deduplicated: true },
     })
   }
-  if (record.intent.state !== IntentState.Planned || record.intent.riskDecisionId !== undefined) {
+  if (
+    decideRiskTransition(record.intent, prepared.decision) === undefined ||
+    record.intent.riskDecisionId !== undefined
+  ) {
     return Result.fail({
       _tag: 'IncompleteIntentState',
       intentId: prepared.intent.intentId,

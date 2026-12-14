@@ -33,8 +33,17 @@ transaction. An acknowledged hint alone does not pin the sender's opportunity. K
 receipt clocks; it cannot recover a lost, unselected pre-crash arrival time or guarantee every historical opportunity.
 
 The audit journal independently keeps its existing 256 KiB size batching and one-second short-tail durability timer;
-quotes do not create individual database commits. Its bounded queue, exact-chunk retries and backpressure remain in
-force. Audit records retain their original bytes and availability without becoming an advisory delivery queue.
+quotes do not create individual database commits. Default lossless callers retain bounded-queue backpressure and
+exact-chunk retries; the live execution worker uses `overflow: 'fail-incomplete'` with bounded uncompressed staging
+(16 MiB), off-thread `zlib.gzip` compression, and the 128 MiB compressed queue so a stalled database or extreme IEX burst
+marks capture `INCOMPLETE` and releases buffered chunks immediately instead of blocking live market projection. Audit
+records retain their original bytes and availability without becoming an advisory delivery queue.
+The first failure preserves the observed and durable sequence, compressed queue occupancy and limit, staged bytes,
+and pending/in-flight chunk counts before releasing buffers. These bounded diagnostics appear in the failure log
+and subsequent capture measurements; continued projection or a final successful append cannot rewrite them.
+Slow append logs include the capture ID, batch bytes, chunk count, and sequence bounds, so write throughput can be
+measured per capture instead of attributing a long write to an unknown batch. These diagnostics do not qualify an
+incomplete capture or change the queue, durability, or trading behavior.
 
 Kafka incorporation and SDK fetch/offset progress now trigger bootstrap checks directly. The original per-epoch
 bootstrap deadline remains a timer; there is no one-second readiness-discovery loop. A replacement epoch still
@@ -73,49 +82,29 @@ so it does not write OffsetCommit requests. An offset-coordinator write failure 
 projection. Assignment, heartbeat and fetch failures still invalidate the epoch and require reconstruction.
 Durable decision snapshots retain their source cuts and PostgreSQL references independently of the ephemeral consumer.
 
-The native worker also retains the original consumer deliveries in PostgreSQL. `native_arrival_epochs` binds the
-embedded build, both market sources and the actual bootstrap bounds. `native_arrival_chunks` holds hash-linked gzip
-chunks of exact Kafka value bytes, transport timestamps, local availability times, consumer and projection sequences,
-and reducer dispositions. Repeated deliveries, rejected inputs, tombstones and invalidated assignments retain their
-own receipts. The global consumer sequence spans equities and crypto; filtering out another market cannot claim a
-complete original prefix.
+The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_ARRIVAL_CAPTURE=false`). Setting
+`BAYN_NATIVE_ARRIVAL_CAPTURE=true` on a Kafka-configured execution worker opts that worker into the existing scoped
+single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
+outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
+upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
+Optionally setting `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` to a canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`) bounds
+that single capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or
+after the deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without
+stalling Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable
+raw-byte capture on later deliveries, reconnects, or post-expiry boots. Alternatively, setting
+`BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS` (mutually exclusive with `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`) to comma-separated
+canonical UTC intervals (`<startAt>/<until>`, strictly ordered, disjoint, and at most 24 hours each) arms bounded
+multi-session capture without restarting the trading service: outside every window the worker keeps live projection
+running with zero `bayn-native-arrival` database connections and zero arrival writes; when an upcoming window starts,
+the worker cleanly rotates its Kafka consumer into a fresh epoch with fresh bootstrap bounds, empty projection state,
+and a new `captureId` so every sealed epoch preserves exact original-capture provenance (never labeling a mid-stream
+journal on an older consumer epoch as a full original source); at each window's `until`, it seals that epoch and closes
+its archive pool while keeping live projection uninterrupted; after the final window ends, capture remains permanently
+disabled. Absent both `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` and `BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS`, opt-in capture
+runs until worker shutdown. Historical research can use original delivery files that were exported from these tables,
+preserving consumer order, bytes, and availability times.
 
-Chunk appends and replay reads use the `(capture_id, ordinal)` primary key. Migration 0142 removes the unused global
-content-hash unique index, which caused random reads across unrelated captures on every append. Header and compressed
-byte hash checks, ordered-prefix guards and immutable-row triggers remain enforced. The header hash includes the capture
-ID and ordinal, so a repeated valid header is already rejected by the primary key and prefix guard.
-
-The capture owns one database connection outside the trading writer fence. It compresses batches at 256 KiB, bounds
-each uncompressed chunk to 4 MiB and queued compressed bytes to 64 MiB, and flushes a short tail every second.
-Compression batches yield to Node I/O; the writer groups up to 8 MiB or 256 chunks into one atomic database append.
-Within that transaction, PostgreSQL inserts at most 1 MiB or 16 chunks per statement. This bounds each SQL statement
-while sharing one synchronous durable commit across the append. A failed statement rolls back the whole append.
-An individual valid chunk above the SQL byte target is written whole under the existing chunk and queue bounds.
-Database writes run in a scoped background fiber. A full compressed queue backpressures the consumer until the
-writer acknowledges space. The ticker and consumer share one buffer permit, so a waiting flush cannot reorder
-chunks or grow the open buffer. Existing quote freshness and bootstrap deadlines still apply while consumption waits.
-Connection failures, statement timeouts and PostgreSQL `57P03` startup refusals retry the identical append with
-exponential delays capped at 30 seconds while the capture scope remains alive. Each SQL and socket attempt retains
-its existing deadline. The pinned driver classifies `57P03` as an unknown
-SQL error, so the append policy recognizes that exact code without retrying other unknown errors. A failed COMMIT
-acknowledgement reported as a SQL defect follows the same policy. Each retry reads the existing ordinals and verifies their
-exact hashes and headers before inserting anything, so an already committed batch is acknowledged once.
-If every chunk already exists, a [transactional WAL acknowledgement](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-REPLICATION) makes the retry's COMMIT wait for the configured
-synchronous durability; a locally visible row alone does not prove that its lost COMMIT acknowledgement was durable.
-Other defects, interruptions, invalid evidence and exhausted connection retries retain their failures. Query, socket,
-queue and shutdown deadlines remain unchanged. A failed write, invalid delivery or individually oversized chunk
-permanently marks the epoch incomplete; the
-warning/error retains its capture ID and the periodic projection log reports its observed and acknowledged
-delivery counts. Native capture failures also use the error-only GlitchTip boundary; collector failures do not
-interrupt journal finalization. Shutdown drains queued chunks before flushing its remaining observed tail, retries an interrupted
-chunk by exact content and records `native_arrival_ends` only after
-the stored prefix is confirmed. An unsealed or incomplete epoch cannot assert complete capture coverage.
-`readNativeArrivalEpoch` and bounded `readNativeArrivalChunks` verify stored identities and original bytes for research.
-These native records still require interval, source-cut and strategy qualification. They do not recover missing older
-study sessions or authorize an entry, and the current single-universe backtest manifest cannot label a filtered mixed
-market epoch as a complete original capture.
-
-The projection retains 61 bar minutes, 512
+The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
 remain partition-specific: liquidation checks quote partitions, while entry and feature selection check all partitions.
 Windows that need the applicable discarded rejection history fail verification. Liquidation checks quote retention
@@ -136,12 +125,18 @@ The transport owns each SDK stream in the consume callback, before Node can run 
 error listener immediately and destroys any stream delivered after consumer shutdown. Constructor errors invalidate
 the projection and still reject iteration. Node subprocess tests cover late delivery, constructor failure, consumption
 after close, and normal shutdown using the real Kafka SDK streams.
-The pinned Kafka 2.12.1 package patch incrementally deserializes fetched responses into the Readable queue, stopping
+The pinned Kafka 2.12.1 package patch also prevents a late SASL callback or post-failure socket reset from emitting
+a second connection error after the socket is closing, closed, or already failed, and clears any reauthentication
+timer on close. A closed, reset, or timed-out socket still rejects connection readiness and invalidates the affected
+delivery epoch. Node regressions cover TCP closure during version negotiation, SASL authentication/handshake failure
+followed by TCP reset, readiness timeout, and real local SCRAM-SHA-512 reconnect recovery without an unhandled event.
+
+The package patch incrementally deserializes fetched responses into the Readable queue, stopping
 at its high-water mark. A broker's response remains in flight until drained, so buffer pressure cannot trigger more
 fetches for that broker. Offsets advance after the batch is delivered, including control-only batches. Node tests
 exercise multiple brokers, oversized responses, duplicate offsets, control markers, interruption and decoder errors.
 The bounded response fix is submitted as [upstream PR #426](https://github.com/platformatic/kafka/pull/426).
-Remove the patch when a published release contains both changes and passes the retained Node regressions.
+Remove the patch when a published release includes the fixes and passes the retained Node regressions.
 The patch also backports upstream [offset-refresh invalidation](https://github.com/platformatic/kafka/pull/422).
 Responses suspended by backpressure retain their fetch epoch; a rebalance discards their undelivered records.
 Delayed deserialization hooks release their broker and resume fetching from the restored offsets.
@@ -281,7 +276,7 @@ decision reproduction in addition to infrastructure readiness. The protocol bind
 clock allowance, bootstrap policy and exact-window freshness rule. Reverting the runtime requires a reviewed source
 and protocol change through the same delivery path; retaining archived feature history is required.
 
-Bar history retains at most four winning revisions for each of 61 minutes per symbol. As-of joins select the latest revision received by the observation time. If revision eviction removes the history needed for a cut, the projection rejects that observation.
+Bar history retains at most four winning revisions for each of 391 equity minutes (121 crypto minutes) per symbol. As-of joins select the latest revision received by the observation time. If revision eviction removes the history needed for a cut, the projection rejects that observation.
 
 ## Technical indicator evidence
 
@@ -411,8 +406,9 @@ consumption, and the receipt hash remains part of the run identity and report.
 
 Archive reconstruction uses `bayn.archive-reconstruction-receipt.v2`. It retains original query and response hashes,
 source coordinates and explicit `NOT_OBSERVED` original availability. Partitions without retained records remain
-`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v3`,
-with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement.
+`archiveUnobservedPartitions`; no empty Kafka offsets are invented. REST uses `bayn.alpaca-rest-replay-receipt.v4`,
+with the dataset, raw chunk and feature receipt hashes, acquired symbols and their exact unacquired complement,
+and the shares-per-lot map for acquired symbols when the export includes sessions before 2025-11-03.
 Those transports retain their modeled availability and cannot qualify as original native captures. See the
 [historical data workflow](../../../README.md#historical-data-workflow) for acquisition and feature production.
 
@@ -471,48 +467,8 @@ and `INCOMPLETE`, even with zero failed passes and exact flat accounting. Lookba
 and expected order/reconciliation lifecycle waits do not count as missing decision evidence. These counters measure
 scheduled observations; they do not establish profitability or replace a complete retained source capture.
 
-The research `native:export` command now exports a pinned original consumer prefix from the separate PostgreSQL
-archive. It preserves compressed journal members and validates the resulting source with the same whole-file
-reader used by independent controls. See [the control portfolio export procedure](../../../../../docs/bayn/control-portfolios.md#export-original-deliveries-for-the-controls).
+The research `native:export` command exports a pinned consumer prefix from a database that contains
+previously captured arrivals. See [the control portfolio export procedure](../../../../../docs/bayn/control-portfolios.md#export-original-deliveries-for-the-controls).
 
-## Native capture health transport
-
-The isolated projection worker samples its scoped journals every 15 seconds without waiting on Kafka offsets,
-arrivals or PostgreSQL. One health frame may await acknowledgement on the existing worker MessagePort; stalled
-parents cannot accumulate an unbounded health queue. A final frame follows journal finalization before the normal
-stop acknowledgement. Health delivery has no persistence, retry, readiness or trading authority effect.
-
-The controller aggregates all locally owned projection workers into its existing OTLP exporter and existing
-service, source revision and instance resource identity. No exporter is added to the isolated worker. The metrics
-contain operational counts and times only, never capture IDs, epochs, hashes, markets, payloads or failure strings:
-
-- `bayn_capture_workers_expected`: currently owned worker scopes, including startup and shutdown.
-- `bayn_capture_workers_unobserved`: owned workers with no frame, a frame older than 45 seconds or more than five
-  seconds ahead of the parent's clock. A healthy sibling cannot satisfy another worker's observation.
-- `bayn_capture_active` and `bayn_capture_incomplete`: sums from fresh worker frames only. Missing workers are
-  excluded from these sums and remain explicitly unknown in `workers_unobserved`.
-- `bayn_capture_pending_stagnant_seconds`: maximum sampled duration with observed deliveries still awaiting durable
-  acknowledgement and no durable sequence advance. The monotonic timer begins at the first pending observation,
-  resets on acknowledged progress or no pending work, and excludes incomplete journals. Quiet markets alone cannot
-  increase it. Pending work during normal bounded retry is not itself a terminal failure.
-- `bayn_capture_terminal_failures_total`: each observed incomplete journal once, including failed final sealing.
-- `bayn_capture_last_failure_observed_timestamp_seconds`: parent wall-clock time of the latest newly observed
-  terminal failure. This is detection time, not the original failure time. It can retain a brief failure between
-  periodic samples; a later healthy capture does not repair that historical failure.
-- `bayn_capture_observation_timestamp_seconds`: parent aggregation time. This is not the worker's freshness proof;
-  always inspect `workers_unobserved` too. Retiring the final owner publishes zero expected workers, then stops its
-  sampler. A finite capture or orderly rollout is not an error.
-
-This change supplies instrumentation, not an activated capture alert or verified notification delivery. Existing
-GlitchTip retention-failure reporting remains in place. Before activating rules, prove per-live-instance ownership,
-source revision adoption, OTLP-to-Prometheus instance labels and telemetry freshness. Do not aggregate a healthy
-pod or newer revision over a failed sibling. Missing families or stale parent observations mean unknown, never
-healthy. Zero incomplete or pending values are meaningful only with fresh parent observation and no unobserved
-expected worker. Old-version pods during staged deployment and retired instances must not acquire an invented
-capture expectation. Conservative pending-work alerts must allow ordinary bounded retry and preserve the distinction
-between stagnation, terminal failure and unavailable telemetry. Rules, native PromQL regression cases and verified
-notification delivery are a separate activation boundary.
-
-These observations do not establish source authenticity, complete market coverage, durable suffix recovery,
-profitability or historical archive repair. An interrupted process can leave an unsealed capture; telemetry cannot
-fabricate its end receipt.
+The projection worker samples isolate memory every 15 seconds and sends it through the controller's existing
+telemetry path. It allows one sample to await acknowledgement so a stalled parent cannot grow the message queue.

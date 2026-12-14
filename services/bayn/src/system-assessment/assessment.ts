@@ -12,7 +12,12 @@ import {
 } from '../jev/acceptance'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { SystemAssessmentError } from './economics'
-import { SystemRegistrationSchema, validateSystemRegistration, retainedAssessmentTerms } from './policy'
+import {
+  SystemRegistrationSchema,
+  validateSystemRegistration,
+  retainedAssessmentTerms,
+  nativeBrokerRecoveryClose,
+} from './policy'
 import { RealismEvidenceSchema, RealismStatus, measureRealism } from './realism'
 import { ReliabilityInputSchema, ReliabilityStatus, measureReliability } from './reliability'
 import { SessionEvidenceSchema, assessSession } from './session'
@@ -59,6 +64,7 @@ export const SystemAssessmentInputSchema = Schema.Struct({
   asOf: UtcInstantSchema,
   registrationReceiptHash: Sha256Schema,
   sourceCutHash: Sha256Schema,
+  incumbentExecutionSourceHash: Schema.optionalKey(Sha256Schema),
   calendarEvidence: Schema.NullOr(SnapshotCalendarSchema),
   entryTimingSources: EntryTimingSourcesSchema,
   latencyStressSources: LatencyStressSourcesSchema,
@@ -127,6 +133,7 @@ export const evaluateSystemAssessment = (
     }
     requireSource(data.registrationReceiptHash)
     requireSource(data.sourceCutHash)
+    if (data.incumbentExecutionSourceHash !== undefined) requireSource(data.incumbentExecutionSourceHash)
     if (data.registrationReceiptHash !== registrationHash) violations.push('REGISTRATION_RECEIPT_MISMATCH')
     requireSource(registration.obligations.decisionScheduleHash)
     requireSource(registration.obligations.reconciliationScheduleHash)
@@ -157,7 +164,7 @@ export const evaluateSystemAssessment = (
     requireSource(data.obligationCoverageHash)
     if (data.calendarEvidence === null) missing.push('MISSING_BROKER_CALENDAR')
     else {
-      const observed = qualificationCalendar(data.calendarEvidence)
+      const observed = qualificationCalendar(data.calendarEvidence, registration.calendar.operatingHours)
       if (Result.isFailure(observed)) violations.push('INVALID_BROKER_CALENDAR')
       else {
         requireSource(observed.success.sourceHash)
@@ -173,6 +180,9 @@ export const evaluateSystemAssessment = (
     }
     if (Date.parse(data.asOf) < Date.parse(registration.registeredAt))
       violations.push('ASSESSMENT_PREDATES_REGISTRATION')
+    const recoveryClose = nativeBrokerRecoveryClose(registration)
+    if (recoveryClose !== undefined && Date.parse(data.asOf) < Date.parse(recoveryClose))
+      missing.push('NATIVE_BROKER_RECOVERY_WINDOW_OPEN')
     const evaluated = []
     const expectedDecisions: string[] = []
     const expectedFills: string[] = []
@@ -289,7 +299,7 @@ export const evaluateSystemAssessment = (
       requireSource(violation.sourceHash)
       violations.push(`SAFETY:${violation.kind}`)
     }
-    if (registration.schemaVersion === 'bayn.system-registration.v4')
+    if ('statisticalPlan' in registration)
       for (const support of registration.statisticalPlan.supports) requireSource(support.sourceHash)
     type NumericalEvaluation =
       | ReturnType<typeof evaluateEconomicQualification>
@@ -298,7 +308,7 @@ export const evaluateSystemAssessment = (
       Result.Result.Success<NumericalEvaluation>,
       Result.Result.Failure<NumericalEvaluation>
     > = version === JevAcceptanceVersion.Current
-      ? evaluateEconomicQualification(registration, evaluated)
+      ? evaluateEconomicQualification(registration, evaluated, data.incumbentExecutionSourceHash !== undefined)
       : evaluateRetainedJevAcceptance(
           {
             schemaVersion: 'bayn.jev-acceptance-input.v1',
@@ -385,7 +395,7 @@ export const evaluateSystemAssessment = (
         status: edge,
         confidence,
         statisticalAssumptions:
-          registration.schemaVersion === 'bayn.system-registration.v4'
+          'statisticalPlan' in registration
             ? [
                 ...registration.statisticalAssumptions,
                 ...conditionalStatisticalAssumptions,

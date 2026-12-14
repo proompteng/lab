@@ -1,6 +1,8 @@
+import { types } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
+import { isOwnedJevEntryTarget } from './jev/decision'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -9,6 +11,7 @@ import {
 } from './shadow-decision-contract'
 import { Authority } from './execution/contracts'
 import { withObservedStage } from './telemetry'
+import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from './telemetry-memory'
 
 export type DecisionConstructionRequest =
   | { readonly _tag: 'Observe'; readonly input: ObserveShadowDecisionInput }
@@ -25,8 +28,16 @@ export type DecisionConstructionResponse =
     }
   | { readonly _tag: 'Defect'; readonly cause: unknown }
 
-export type DecisionConstructionJob = { readonly id: number; readonly request: DecisionConstructionRequest }
-export type DecisionConstructionReply = { readonly id: number; readonly response: DecisionConstructionResponse }
+export type DecisionConstructionJob = {
+  readonly id: number
+  readonly request: DecisionConstructionRequest
+  readonly ownedEntryTarget?: boolean
+}
+export type DecisionConstructionReply = {
+  readonly id: number
+  readonly response: DecisionConstructionResponse
+  readonly memory: RuntimeMemorySample | undefined
+}
 
 export type DecisionConstructionShape = {
   readonly observe: (
@@ -36,6 +47,25 @@ export type DecisionConstructionShape = {
 }
 
 const failed = (message: string, cause?: unknown) => new ShadowDecisionError({ failure: 'contract', message, cause })
+
+const prepareWorkerJob = (id: number, request: DecisionConstructionRequest): DecisionConstructionJob => {
+  const input: unknown = request.input
+  if (typeof input !== 'object' || input === null || types.isProxy(input)) return { id, request }
+  const descriptor = Object.getOwnPropertyDescriptor(input, 'compiledDecision')
+  if (
+    descriptor === undefined ||
+    descriptor.enumerable !== true ||
+    !('value' in descriptor) ||
+    !isOwnedJevEntryTarget(descriptor.value)
+  )
+    return { id, request }
+  const compiledDecision = descriptor.value
+  const safeRequest: DecisionConstructionRequest =
+    request._tag === 'Observe'
+      ? { _tag: 'Observe', input: { ...request.input, compiledDecision } }
+      : { _tag: 'Execution', input: { ...request.input, compiledDecision } }
+  return { id, request: safeRequest, ownedEntryTarget: true }
+}
 
 export const makeDecisionConstruction = (
   spawn = () =>
@@ -50,6 +80,7 @@ export const makeDecisionConstruction = (
     ),
 ) =>
   Effect.gen(function* () {
+    const memory = yield* observeWorkerMemory(RuntimeIsolate.DecisionConstruction)
     // Both modes share one permit, including termination of interrupted synchronous work.
     const permit = Semaphore.makeUnsafe(1)
     let worker: Worker | undefined
@@ -58,9 +89,11 @@ export const makeDecisionConstruction = (
     let nextId = 0
     const onError = () => {
       unhealthy = true
+      memory.clear()
     }
     const onExit = () => {
       unhealthy = true
+      memory.clear()
     }
     const dispose = () =>
       Effect.promise(async () => {
@@ -72,6 +105,7 @@ export const makeDecisionConstruction = (
           previous.off('exit', onExit)
         }
         unhealthy = false
+        memory.clear()
       })
     yield* Effect.addFinalizer(() => {
       closed = true
@@ -104,31 +138,38 @@ export const makeDecisionConstruction = (
           (worker) =>
             Effect.callback<DecisionConstructionResponse, ShadowDecisionError>((resume) => {
               const id = nextId++
-              const onMessage = (reply: DecisionConstructionReply) =>
-                resume(
+              const cleanup = () => {
+                worker.off('message', onMessage)
+                worker.off('error', onError)
+                worker.off('exit', onExit)
+              }
+              const settle = (result: Effect.Effect<DecisionConstructionResponse, ShadowDecisionError>) => {
+                cleanup()
+                resume(result)
+              }
+              const onMessage = (reply: DecisionConstructionReply) => {
+                if (reply?.id === id) memory.receive(reply.memory)
+                settle(
                   reply?.id === id
                     ? Effect.succeed(reply.response)
                     : Effect.fail(failed('Decision construction worker returned a different request')),
                 )
+              }
               const onError = (cause: Error) =>
-                resume(Effect.fail(failed('Decision construction worker failed', cause)))
+                settle(Effect.fail(failed('Decision construction worker failed', cause)))
               const onExit = (code: number) =>
-                resume(Effect.fail(failed('Decision construction worker exited without a result', { code })))
+                settle(Effect.fail(failed('Decision construction worker exited without a result', { code })))
               worker.once('message', onMessage)
               worker.once('error', onError)
               worker.once('exit', onExit)
               try {
                 if (unhealthy || worker.threadId === -1)
-                  resume(Effect.fail(failed('Decision construction worker is unavailable')))
-                else worker.postMessage({ id, request } satisfies DecisionConstructionJob)
+                  settle(Effect.fail(failed('Decision construction worker is unavailable')))
+                else worker.postMessage(prepareWorkerJob(id, request))
               } catch (cause) {
-                resume(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
+                settle(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
               }
-              return Effect.sync(() => {
-                worker.off('message', onMessage)
-                worker.off('error', onError)
-                worker.off('exit', onExit)
-              })
+              return Effect.sync(cleanup)
             }).pipe(
               Effect.flatMap((reply) =>
                 Match.value(reply).pipe(

@@ -1,9 +1,10 @@
 import { Data, Result, Schema } from 'effect'
+import { assign, getNextSnapshot, setup } from 'xstate'
 
 import type { AdvanceExecutionCommand } from './advance'
 import { ExecutionControllerOutcome } from './controller-status'
-import { JevInferenceJobSchema } from '../jev/inference-work'
 import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
+import { ProtectionReleaseReferenceSchema } from './events'
 import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
 const CounterSchema = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }))
@@ -99,13 +100,15 @@ export const ExecutionControllerStateSchema = Schema.Struct({
     }),
   ),
   lastBrokerSnapshotHash: Schema.optionalKey(Sha256Schema),
+  lastProtectionRelease: Schema.optionalKey(
+    Schema.Struct({ ...ProtectionReleaseReferenceSchema.fields, sequence: CounterSchema }),
+  ),
 })
 export type ExecutionControllerState = typeof ExecutionControllerStateSchema.Type
 
 export const ExecutionAdvanceStepResultSchema = Schema.Struct({
   completedAt: UtcInstantSchema,
   observation: Schema.optionalKey(RetainedAutonomousCyclePassObservationSchema),
-  inferenceJobs: Schema.optionalKey(Schema.Array(JevInferenceJobSchema)),
   outcome: Schema.Struct({
     _tag: Schema.Enum(ExecutionControllerOutcome),
     receiptHash: Sha256Schema,
@@ -144,6 +147,109 @@ const sameBinding = (
   request: Pick<ExecutionControllerActivation, 'planHash' | 'sourceRevision'>,
 ): boolean => state.planHash === request.planHash && state.sourceRevision === request.sourceRevision
 
+type ControllerEvent =
+  | { readonly type: 'ACTIVATE'; readonly request: ExecutionControllerActivation }
+  | { readonly type: 'DEACTIVATE'; readonly request: ExecutionControllerDeactivation }
+  | { readonly type: 'CHECK_ROTATION_REPLAY'; readonly request: ExecutionControllerRotation }
+  | { readonly type: 'ROTATE_DEPLOYMENT'; readonly request: ExecutionDeploymentActivation }
+  | {
+      readonly type: 'TICK' | 'COMPLETE'
+      readonly tick: ExecutionControllerTick
+      readonly workerSourceRevision: string
+    }
+
+type TickDisposition = ExecutionControllerTickDecision['_tag'] | 'WrongSource' | 'StaleEpoch' | 'StaleSequence'
+
+interface ControllerContext {
+  readonly row: ExecutionControllerState | null
+  readonly tickDisposition: TickDisposition
+}
+
+const ignoresTick = { actions: { type: 'recordTick', params: { disposition: 'Ignored' } } } as const
+
+export const executionControllerMachine = setup({
+  types: { context: {} as ControllerContext, events: {} as ControllerEvent },
+  actions: {
+    recordTick: assign({
+      tickDisposition: (_, params: { readonly disposition: TickDisposition }) => params.disposition,
+    }),
+  },
+  guards: {
+    activationReplay: ({ context: { row }, event }) =>
+      event.type === 'ACTIVATE' &&
+      row !== null &&
+      row.epoch === event.request.epoch &&
+      row.initialSequence === event.request.firstSequence &&
+      sameBinding(row, event.request),
+    activationEpoch: ({ context: { row }, event }) =>
+      event.type === 'ACTIVATE' && row !== null && row.epoch === event.request.epoch,
+    deactivationReplay: ({ context: { row }, event }) =>
+      event.type === 'DEACTIVATE' &&
+      row !== null &&
+      row.epoch === event.request.epoch + 1 &&
+      sameBinding(row, event.request),
+    deactivationOwner: ({ context: { row }, event }) =>
+      event.type === 'DEACTIVATE' &&
+      row !== null &&
+      row.epoch === event.request.epoch &&
+      sameBinding(row, event.request),
+    rotationReplay: ({ context: { row }, event }) =>
+      event.type === 'CHECK_ROTATION_REPLAY' &&
+      row !== null &&
+      row.epoch === event.request.predecessor.epoch + 1 &&
+      sameBinding(row, event.request.deployment),
+    differentDeployment: ({ context: { row }, event }) =>
+      event.type === 'ROTATE_DEPLOYMENT' && row !== null && !sameBinding(row, event.request),
+    staleEpoch: ({ context: { row }, event }) => event.type === 'TICK' && row?.epoch !== event.tick.epoch,
+    staleSequence: ({ context: { row }, event }) => event.type === 'TICK' && row?.nextSequence !== event.tick.sequence,
+    wrongSource: ({ context: { row }, event }) =>
+      event.type === 'TICK' && row?.sourceRevision !== event.workerSourceRevision,
+    ownsCompletion: ({ context: { row }, event }) =>
+      event.type === 'COMPLETE' &&
+      row !== null &&
+      row.epoch === event.tick.epoch &&
+      row.nextSequence === event.tick.sequence &&
+      row.sourceRevision === event.workerSourceRevision,
+  },
+}).createMachine({
+  id: 'executionController',
+  initial: 'Uninitialized',
+  context: { row: null, tickDisposition: 'Ignored' },
+  states: {
+    Uninitialized: {
+      on: { ACTIVATE: 'Active', TICK: ignoresTick },
+    },
+    Inactive: {
+      on: {
+        ACTIVATE: { guard: 'activationEpoch', target: 'Active' },
+        DEACTIVATE: { guard: 'deactivationReplay', target: 'Inactive' },
+        TICK: ignoresTick,
+      },
+    },
+    Active: {
+      on: {
+        ACTIVATE: { guard: 'activationReplay', target: 'Active' },
+        DEACTIVATE: { guard: 'deactivationOwner', target: 'Inactive' },
+        CHECK_ROTATION_REPLAY: { guard: 'rotationReplay', target: 'Active' },
+        ROTATE_DEPLOYMENT: { guard: 'differentDeployment', target: 'Active' },
+        TICK: [
+          { guard: 'staleEpoch', actions: { type: 'recordTick', params: { disposition: 'StaleEpoch' } } },
+          { guard: 'staleSequence', actions: { type: 'recordTick', params: { disposition: 'StaleSequence' } } },
+          { guard: 'wrongSource', actions: { type: 'recordTick', params: { disposition: 'WrongSource' } } },
+          { actions: { type: 'recordTick', params: { disposition: 'Advance' } } },
+        ],
+        COMPLETE: { guard: 'ownsCompletion', target: 'Active' },
+      },
+    },
+  },
+})
+
+const controllerSnapshot = (row: ExecutionControllerState | null) =>
+  executionControllerMachine.resolveState({
+    value: row === null ? 'Uninitialized' : row.active ? 'Active' : 'Inactive',
+    context: { row, tickDisposition: 'Ignored' },
+  })
+
 const conflict = (
   operation: ExecutionControllerDecisionError['operation'],
   message: string,
@@ -163,50 +269,30 @@ export const decideExecutionControllerActivation = (
       }),
     )
   }
-  if (state === null) {
-    return Result.succeed({
-      _tag: 'Activated',
-      state: {
-        schemaVersion: 1,
-        active: true,
-        epoch: request.epoch,
-        planHash: request.planHash,
-        sourceRevision: request.sourceRevision,
-        initialSequence: request.firstSequence,
-        nextSequence: request.firstSequence,
-      },
-    })
-  }
-  if (
-    state.active &&
-    state.epoch === request.epoch &&
-    state.initialSequence === request.firstSequence &&
-    sameBinding(state, request)
-  ) {
-    return Result.succeed({ _tag: 'Replayed', state })
-  }
-  if (!state.active && request.epoch === state.epoch) {
-    return Result.succeed({
-      _tag: 'Activated',
-      state: {
-        schemaVersion: 1,
-        active: true,
-        epoch: request.epoch,
-        planHash: request.planHash,
-        sourceRevision: request.sourceRevision,
-        initialSequence: request.firstSequence,
-        nextSequence: request.firstSequence,
-      },
-    })
-  }
-  return conflict('activate', 'execution controller activation conflicts with durable controller state')
+  const snapshot = controllerSnapshot(state)
+  if (!snapshot.can({ type: 'ACTIVATE', request }))
+    return conflict('activate', 'execution controller activation conflicts with durable controller state')
+  return state !== null && snapshot.matches('Active')
+    ? Result.succeed({ _tag: 'Replayed', state })
+    : Result.succeed({
+        _tag: 'Activated',
+        state: {
+          schemaVersion: 1,
+          active: true,
+          epoch: request.epoch,
+          planHash: request.planHash,
+          sourceRevision: request.sourceRevision,
+          initialSequence: request.firstSequence,
+          nextSequence: request.firstSequence,
+        },
+      })
 }
 
 export const decideExecutionDeploymentActivation = (
   state: ExecutionControllerState | null,
   request: ExecutionDeploymentActivation,
 ): Result.Result<ExecutionDeploymentActivationDecision, ExecutionControllerDecisionError> => {
-  if (state === null || sameBinding(state, request) || !state.active) {
+  if (state === null || !controllerSnapshot(state).can({ type: 'ROTATE_DEPLOYMENT', request })) {
     return Result.succeed({ _tag: 'Activate', state })
   }
   return Result.succeed({
@@ -227,10 +313,15 @@ export const decideExecutionControllerTick = (
   controllerKey: string,
   workerSourceRevision: string,
 ): Result.Result<ExecutionControllerTickDecision, ExecutionControllerDecisionError> => {
-  if (state === null || !state.active) return Result.succeed({ _tag: 'Ignored', reason: 'Inactive' })
-  if (tick.epoch !== state.epoch) return Result.succeed({ _tag: 'Ignored', reason: 'StaleEpoch' })
-  if (tick.sequence !== state.nextSequence) return Result.succeed({ _tag: 'Ignored', reason: 'StaleSequence' })
-  if (state.sourceRevision !== workerSourceRevision)
+  const { tickDisposition } = getNextSnapshot(executionControllerMachine, controllerSnapshot(state), {
+    type: 'TICK',
+    tick,
+    workerSourceRevision,
+  }).context
+  if (tickDisposition === 'Ignored' || state === null) return Result.succeed({ _tag: 'Ignored', reason: 'Inactive' })
+  if (tickDisposition === 'StaleEpoch' || tickDisposition === 'StaleSequence')
+    return Result.succeed({ _tag: 'Ignored', reason: tickDisposition })
+  if (tickDisposition === 'WrongSource')
     return conflict('tick', 'execution controller worker does not own the active source')
   if (state.nextSequence === Number.MAX_SAFE_INTEGER) {
     return Result.fail(
@@ -258,12 +349,7 @@ export const completeExecutionControllerTick = (
   result: ExecutionAdvanceStepResult,
   workerSourceRevision: string,
 ): Result.Result<ExecutionControllerState, ExecutionControllerDecisionError> => {
-  if (
-    !state.active ||
-    tick.epoch !== state.epoch ||
-    tick.sequence !== state.nextSequence ||
-    state.sourceRevision !== workerSourceRevision
-  ) {
+  if (!controllerSnapshot(state).can({ type: 'COMPLETE', tick, workerSourceRevision })) {
     return conflict('complete', 'execution controller completion does not match durable controller state')
   }
   if (state.nextSequence === Number.MAX_SAFE_INTEGER) {
@@ -275,11 +361,47 @@ export const completeExecutionControllerTick = (
       }),
     )
   }
-  const brokerReconciliationRetry =
+  const schedule = executionControllerSuccessorSchedule(state, result)
+  if (Result.isFailure(schedule)) return Result.fail(schedule.failure)
+  const {
+    nextDueAt: _previousDeadline,
+    marketEligibleAt: _previousEligibility,
+    marketDataWakeSuppressed: _previousMarketSuppression,
+    wakeScheduledSequence: _previousWake,
+    wakeAcceptedAt: _previousWakeAcceptedAt,
+    ...completedState
+  } = state
+  return Result.succeed({
+    ...completedState,
+    nextSequence: state.nextSequence + 1,
+    lastCompletion: {
+      sequence: tick.sequence,
+      outcome: result.outcome._tag,
+      receiptHash: result.outcome.receiptHash,
+      completedAt: result.completedAt,
+    },
+    ...schedule.success,
+  })
+}
+
+/** Shared by the durable controller and versioned replay; a legacy delay never invents a timer. */
+export const executionControllerSuccessorSchedule = (
+  state: Pick<ExecutionControllerState, 'nextDueAt'>,
+  result: Pick<ExecutionAdvanceStepResult, 'completedAt' | 'observation'> & {
+    readonly outcome: Pick<ExecutionAdvanceStepResult['outcome'], '_tag' | 'nextWakeAt'>
+  },
+): Result.Result<
+  Pick<ExecutionControllerState, 'nextDueAt' | 'marketEligibleAt' | 'marketDataWakeSuppressed'>,
+  ExecutionControllerDecisionError
+> => {
+  const reconciliationOrAuthorityRetry =
     result.outcome._tag === ExecutionControllerOutcome.Blocked &&
     result.observation?.result === 'FAILURE' &&
-    result.observation.operation === 'reconcile' &&
-    result.observation.failure === 'market-data'
+    (result.observation.operation === 'reconcile' ||
+      (result.observation.operation === 'read-authority-slot' && result.observation.failure === 'context') ||
+      (result.observation.operation === 'build-decision' &&
+        result.observation.failure === 'market-data' &&
+        result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
   const nextDueAt = Result.try({
     try: () => {
       if (result.outcome.nextWakeAt === undefined) return undefined
@@ -304,39 +426,36 @@ export const completeExecutionControllerTick = (
       }),
     )
   }
-  const {
-    nextDueAt: _previousDeadline,
-    marketEligibleAt: _previousEligibility,
-    marketDataWakeSuppressed: _previousMarketSuppression,
-    wakeScheduledSequence: _previousWake,
-    wakeAcceptedAt: _previousWakeAcceptedAt,
-    ...completedState
-  } = state
-  // Market bursts cannot repair failed broker reconciliation. Honor its existing retry deadline,
-  // without inventing polling from a legacy delay; broker observations can still wake promptly.
-  const availableAt = brokerReconciliationRetry
-    ? decodedNextDueAt.success
+  const brokerObservationPending =
+    result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
+  // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
+  // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
+  const dueAt =
+    (reconciliationOrAuthorityRetry || brokerObservationPending) &&
+    state.nextDueAt !== undefined &&
+    state.nextDueAt > result.completedAt &&
+    decodedNextDueAt.success !== undefined &&
+    state.nextDueAt < decodedNextDueAt.success
+      ? state.nextDueAt
+      : decodedNextDueAt.success
+  // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
+  // without inventing polling from a legacy delay; broker and control events can still wake promptly.
+  const availableAt = reconciliationOrAuthorityRetry
+    ? dueAt
     : result.observation?.result !== 'SUCCESS'
       ? undefined
       : result.observation.outcome === 'WINDOW_CLOSED' ||
           result.observation.waitReason === 'BROKER_OBSERVATION_PENDING' ||
+          result.observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           result.observation.waitReason === 'POST_MUTATION_RECONCILIATION'
-        ? result.outcome.nextWakeAt
+        ? dueAt
         : result.observation.readiness?.availableAt
   return Result.succeed({
-    ...completedState,
-    nextSequence: state.nextSequence + 1,
-    lastCompletion: {
-      sequence: tick.sequence,
-      outcome: result.outcome._tag,
-      receiptHash: result.outcome.receiptHash,
-      completedAt: result.completedAt,
-    },
-    ...(decodedNextDueAt.success === undefined ? {} : { nextDueAt: decodedNextDueAt.success }),
+    ...(dueAt === undefined ? {} : { nextDueAt: dueAt }),
     ...(availableAt !== undefined && availableAt > result.completedAt ? { marketEligibleAt: availableAt } : {}),
     ...(result.observation?.result === 'SUCCESS' &&
-    result.observation.outcome === 'WINDOW_CLOSED' &&
-    decodedNextDueAt.success === undefined
+    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||
+      (result.observation.outcome === 'WINDOW_CLOSED' && decodedNextDueAt.success === undefined))
       ? { marketDataWakeSuppressed: true as const }
       : {}),
   })
@@ -351,22 +470,10 @@ export const decideExecutionControllerDeactivation = (
   request: ExecutionControllerDeactivation,
 ): Result.Result<ExecutionControllerDeactivationDecision, ExecutionControllerDecisionError> => {
   if (state === null) return conflict('deactivate', 'execution controller has no durable state')
-  if (
-    !state.active &&
-    state.epoch === request.epoch + 1 &&
-    state.planHash === request.planHash &&
-    state.sourceRevision === request.sourceRevision
-  ) {
-    return Result.succeed({ _tag: 'Replayed', state })
-  }
-  if (
-    !state.active ||
-    state.epoch !== request.epoch ||
-    state.planHash !== request.planHash ||
-    state.sourceRevision !== request.sourceRevision
-  ) {
+  const snapshot = controllerSnapshot(state)
+  if (!snapshot.can({ type: 'DEACTIVATE', request }))
     return conflict('deactivate', 'execution controller deactivation conflicts with durable controller state')
-  }
+  if (snapshot.matches('Inactive')) return Result.succeed({ _tag: 'Replayed', state })
   if (state.epoch === Number.MAX_SAFE_INTEGER) {
     return Result.fail(
       new ExecutionControllerDecisionError({
@@ -393,14 +500,10 @@ export const decideExecutionControllerRotation = (
 ): Result.Result<ExecutionControllerActivationDecision, ExecutionControllerDecisionError> => {
   if (request.deployment.controllerKey !== request.predecessor.controllerKey)
     return conflict('activate', 'execution controller rotation account bindings differ')
-  if (
-    state !== null &&
-    state.active &&
-    state.epoch === request.predecessor.epoch + 1 &&
-    sameBinding(state, request.deployment)
-  )
+  const snapshot = controllerSnapshot(state)
+  if (state !== null && snapshot.can({ type: 'CHECK_ROTATION_REPLAY', request }))
     return Result.succeed({ _tag: 'Replayed', state })
-  if (state === null || !state.active)
+  if (state === null || !snapshot.matches('Active'))
     return conflict('activate', 'execution controller rotation cannot resume a deactivated predecessor')
   // Derive the existing fenced transition without ever persisting its inactive intermediate state.
   return Result.flatMap(decideExecutionControllerDeactivation(state, request.predecessor), ({ state: inactive }) =>
@@ -444,17 +547,26 @@ export const decodeExecutionAdvanceStepResult = Schema.decodeUnknownResult(
   strictParseOptions,
 )
 
-export const executionControllerSuccessorPassCompleted = (
+type ExecutionDeploymentProgress =
+  | { readonly _tag: 'AwaitingState' | 'AwaitingPass' | 'Superseded' | 'Inactive' | 'InconsistentSequence' }
+  | { readonly _tag: 'Completed'; readonly state: ExecutionControllerState }
+
+export const executionDeploymentProgress = (
   state: ExecutionControllerState | null,
   activation: Pick<ExecutionControllerActivation, 'epoch' | 'firstSequence' | 'planHash' | 'sourceRevision'>,
-): state is ExecutionControllerState & {
-  readonly lastCompletion: NonNullable<ExecutionControllerState['lastCompletion']>
-} =>
-  state !== null &&
-  state.active &&
-  state.epoch === activation.epoch &&
-  state.planHash === activation.planHash &&
-  state.sourceRevision === activation.sourceRevision &&
-  state.lastCompletion !== undefined &&
-  state.lastCompletion.sequence >= activation.firstSequence &&
-  state.nextSequence === state.lastCompletion.sequence + 1
+): ExecutionDeploymentProgress => {
+  if (state === null) return { _tag: 'AwaitingState' }
+  if (
+    state.epoch !== activation.epoch ||
+    state.planHash !== activation.planHash ||
+    state.sourceRevision !== activation.sourceRevision
+  )
+    return { _tag: 'Superseded' }
+  if (!state.active) return { _tag: 'Inactive' }
+  const completion = state.lastCompletion
+  if (completion === undefined) return { _tag: 'AwaitingPass' }
+  if (completion.sequence < state.initialSequence || state.nextSequence !== completion.sequence + 1)
+    return { _tag: 'InconsistentSequence' }
+  if (completion.sequence < activation.firstSequence) return { _tag: 'AwaitingPass' }
+  return { _tag: 'Completed', state }
+}

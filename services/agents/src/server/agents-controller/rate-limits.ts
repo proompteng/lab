@@ -1,4 +1,6 @@
-import type { RateBucket } from './mutable-state'
+import { normalizeRepository } from './run-utils'
+
+type RateBucket = { count: number; resetAt: number }
 
 export type ControllerRateState = {
   cluster: RateBucket
@@ -13,84 +15,95 @@ export type RateLimits = {
   cluster: number
 }
 
-export type RateLimitDecision =
-  | { ok: true }
-  | { ok: false; scope: 'cluster' | 'namespace' | 'repo'; retryAfterSeconds: number; message: string }
+export type RateLimitBlock = { ok: false; scope: 'cluster' | 'namespace' | 'repo'; retryAt: number; message: string }
 
-export const getRateBucket = (map: Map<string, RateBucket>, key: string) => {
-  const existing = map.get(key)
-  if (existing) return existing
-  const created = { count: 0, resetAt: 0 }
-  map.set(key, created)
-  return created
-}
+export type RateLimitDecision = { ok: true; release: () => void } | RateLimitBlock
 
-export const checkRateLimit = (bucket: RateBucket, limit: number, windowMs: number, now: number) => {
-  if (limit <= 0) return { ok: true as const }
-  if (now >= bucket.resetAt) {
-    bucket.count = 0
-    bucket.resetAt = now + windowMs
-  }
-  if (bucket.count >= limit) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))
-    return { ok: false as const, retryAfterSeconds }
-  }
-  bucket.count += 1
-  return { ok: true as const }
-}
-
-export const resetControllerRateState = (state: ControllerRateState) => {
-  state.cluster.count = 0
-  state.cluster.resetAt = 0
-  state.perNamespace.clear()
-  state.perRepo.clear()
-}
-
-export const checkControllerRateLimits = (input: {
+type RateLimitInput = {
   namespace: string
   repository: string | null
   state: ControllerRateState
   limits: RateLimits
   now: number
-  normalizeRepository: (value: string) => string
-}): RateLimitDecision => {
-  const { namespace, repository, state, limits, now, normalizeRepository } = input
-  const windowMs = limits.windowSeconds * 1000
+}
 
-  const clusterResult = checkRateLimit(state.cluster, limits.cluster, windowMs, now)
-  if (!clusterResult.ok) {
-    return {
-      ok: false,
-      scope: 'cluster',
-      retryAfterSeconds: clusterResult.retryAfterSeconds,
-      message: 'Cluster rate limit reached',
-    }
+const getRetryAt = (bucket: RateBucket | undefined, limit: number, now: number) =>
+  limit > 0 && bucket && now < bucket.resetAt && bucket.count >= limit ? bucket.resetAt : null
+
+const consume = (bucket: RateBucket | undefined, windowMs: number, now: number) => {
+  // A failed start can release its reservation after a new window has opened.
+  if (!bucket || now >= bucket.resetAt || bucket.count === 0) return { count: 1, resetAt: now + windowMs }
+  bucket.count += 1
+  return bucket
+}
+
+const emptyBucket = (): RateBucket => ({ count: 0, resetAt: 0 })
+
+export const resetControllerRateState = (state: ControllerRateState) => {
+  state.cluster = emptyBucket()
+  state.perNamespace.clear()
+  state.perRepo.clear()
+}
+
+export const getControllerRateLimitBlock = (input: RateLimitInput): RateLimitBlock | null => {
+  const { namespace, repository, state, limits, now } = input
+  const clusterRetry = getRetryAt(state.cluster, limits.cluster, now)
+  if (clusterRetry !== null) {
+    return { ok: false, scope: 'cluster', retryAt: clusterRetry, message: 'Cluster rate limit reached' }
   }
 
-  const namespaceBucket = getRateBucket(state.perNamespace, namespace)
-  const namespaceResult = checkRateLimit(namespaceBucket, limits.perNamespace, windowMs, now)
-  if (!namespaceResult.ok) {
+  const namespaceBucket = state.perNamespace.get(namespace)
+  const namespaceRetry = getRetryAt(namespaceBucket, limits.perNamespace, now)
+  if (namespaceRetry !== null) {
     return {
       ok: false,
       scope: 'namespace',
-      retryAfterSeconds: namespaceResult.retryAfterSeconds,
+      retryAt: namespaceRetry,
       message: `Namespace ${namespace} rate limit reached`,
     }
   }
 
-  if (repository) {
-    const repoKey = normalizeRepository(repository)
-    const repoBucket = getRateBucket(state.perRepo, repoKey)
-    const repoResult = checkRateLimit(repoBucket, limits.perRepo, windowMs, now)
-    if (!repoResult.ok) {
-      return {
-        ok: false,
-        scope: 'repo',
-        retryAfterSeconds: repoResult.retryAfterSeconds,
-        message: `Repository ${repository} rate limit reached`,
-      }
+  const repoKey = repository ? normalizeRepository(repository) : ''
+  const repoBucket = repoKey ? state.perRepo.get(repoKey) : undefined
+  const repoRetry = getRetryAt(repoBucket, limits.perRepo, now)
+  if (repoRetry !== null) {
+    return {
+      ok: false,
+      scope: 'repo',
+      retryAt: repoRetry,
+      message: `Repository ${repository} rate limit reached`,
     }
   }
+  return null
+}
 
-  return { ok: true }
+export const reserveControllerRateLimit = (input: RateLimitInput): RateLimitDecision => {
+  // Recheck and reserve all scopes synchronously; a preflight check does not grant a slot.
+  const blocked = getControllerRateLimitBlock(input)
+  if (blocked) return blocked
+  const { namespace, repository, state, limits, now } = input
+  const windowMs = limits.windowSeconds * 1000
+  const reserved: RateBucket[] = []
+  if (limits.cluster > 0) {
+    state.cluster = consume(state.cluster, windowMs, now)
+    reserved.push(state.cluster)
+  }
+  if (limits.perNamespace > 0) {
+    const bucket = consume(state.perNamespace.get(namespace), windowMs, now)
+    state.perNamespace.set(namespace, bucket)
+    reserved.push(bucket)
+  }
+  const repoKey = repository ? normalizeRepository(repository) : ''
+  if (repoKey && limits.perRepo > 0) {
+    const bucket = consume(state.perRepo.get(repoKey), windowMs, now)
+    state.perRepo.set(repoKey, bucket)
+    reserved.push(bucket)
+  }
+  return {
+    ok: true,
+    release: () => {
+      for (const bucket of reserved) bucket.count -= 1
+      reserved.length = 0
+    },
+  }
 }

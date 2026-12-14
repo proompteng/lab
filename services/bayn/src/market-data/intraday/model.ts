@@ -18,10 +18,13 @@ export type IntradayDelayClass =
 export enum IntradaySnapshotPurpose {
   EntryPricing = 'ENTRY_PRICING',
   Liquidation = 'LIQUIDATION',
+  PositionCheckpoint = 'POSITION_CHECKPOINT',
+  ProtectionExcursion = 'PROTECTION_EXCURSION',
 }
 
 export enum IntradayBenchmarkEvidencePolicy {
   CompletedBars = 'bayn.benchmark-evidence.completed-bars.v1',
+  OptionalSpyBars = 'bayn.benchmark-evidence.optional-spy-bars.v1',
 }
 
 export enum IntradayCandidateEvidencePolicy {
@@ -66,6 +69,22 @@ export interface IntradayArchiveWatermark {
   readonly inclusiveLastOffset: string
 }
 
+type IntradaySource = Pick<
+  IntradaySnapshotQuery,
+  'universeId' | 'universeSymbolHash' | 'universe' | 'feed' | 'delayClass' | 'sourceTopics'
+>
+
+export const sameIntradaySource = (left: IntradaySource, right: IntradaySource): boolean =>
+  left.universeId === right.universeId &&
+  left.universeSymbolHash === right.universeSymbolHash &&
+  left.universe.length === right.universe.length &&
+  left.universe.every((symbol, index) => symbol === right.universe[index]) &&
+  left.feed === right.feed &&
+  left.delayClass === right.delayClass &&
+  left.sourceTopics.bars === right.sourceTopics.bars &&
+  left.sourceTopics.quotes === right.sourceTopics.quotes &&
+  left.sourceTopics.trades === right.sourceTopics.trades
+
 export const usesWindowTradeEvidence = (
   request: Pick<IntradaySnapshotQuery, 'candidateEvidencePolicy' | 'candidateSymbols'>,
   symbol: string,
@@ -82,6 +101,11 @@ export const usesOptionalTradeEvidence = (
   (request.candidateEvidencePolicy === IntradayCandidateEvidencePolicy.MarketQuotes ||
     request.candidateEvidencePolicy === IntradayCandidateEvidencePolicy.MarketQuotesV2) &&
   instrumentMarket(symbol) === MarketKind.Crypto
+
+export const usesOptionalSpyBars = (
+  request: Pick<IntradaySnapshotQuery, 'benchmarkEvidencePolicy'>,
+  symbol: string,
+): boolean => request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars && symbol === 'SPY'
 
 export const usesCompletedBarBenchmark = (
   request: Pick<IntradaySnapshotQuery, 'benchmarkEvidencePolicy' | 'benchmarkSymbols' | 'candidateSymbols'>,
@@ -199,6 +223,7 @@ export type MarketSnapshotReference = StreamingVerifiedSnapshotReference | Simul
 
 export interface IntradayMarketDataService {
   readonly check: Effect.Effect<void, OperationalError>
+  readonly hasEntryFeature?: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, OperationalError>
   readonly loadSnapshot: (query: IntradaySnapshotQuery) => Effect.Effect<VerifiedMarketSnapshot, OperationalError>
   readonly verifyReference: (
     snapshot: StreamingMarketSnapshot | SimulatedMarketSnapshot,

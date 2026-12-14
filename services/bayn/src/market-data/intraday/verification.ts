@@ -5,10 +5,9 @@ import {
   marketHoursAreCanonical,
 } from '../../market-hours'
 import { InstrumentSymbolSchema, MarketKind } from '../../instruments'
-import { marketHistoryMinutes } from '../history'
+import { equitySessionHistoryMinutes, marketHistoryMinutes } from '../history'
 import { maximumBarPublicationDelayMs } from './bar-publication'
 import { Result, Schema } from 'effect'
-import { equityClockSession } from '../../equity-hours'
 
 import { canonicalHashV1Result, sha256 } from '../../hash'
 import { marketCalendarSchemaVersion, marketCalendarSource } from '../../broker/alpaca/model'
@@ -30,6 +29,7 @@ import type {
 import {
   IntradayBenchmarkEvidencePolicy,
   usesCompletedBarBenchmark,
+  usesOptionalSpyBars,
   IntradayCandidateEvidencePolicy,
   IntradayIngestionDelayDirection,
   IntradaySnapshotFailure,
@@ -40,12 +40,19 @@ import {
 } from './model'
 import type { IntradayArchiveWatermarkRow, IntradayBarRow, IntradayQuoteRow, IntradayTradeRow } from './rows'
 import {
+  decodeGeneratedIntradayBarRows,
   decodeIntradayArchiveWatermarkRows,
   decodeIntradayBarRows,
   decodeIntradayQuoteRows,
   decodeIntradayTradeRows,
 } from './rows'
-import { compareIntradayInstants, intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from './time'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayEquityClockSession,
+  intradayInstantNanos,
+  millisecondsAsNanos,
+} from './time'
 
 const minuteMs = 60_000
 export const maximumIntradayObservationLagMs = 20 * minuteMs
@@ -58,7 +65,7 @@ const isIsoDate = Schema.is(IsoDateSchema)
 const isInstrumentSymbol = Schema.is(InstrumentSymbolSchema)
 const isIntradaySnapshotPurpose = Schema.is(Schema.Enum(IntradaySnapshotPurpose))
 const maximumNonNegativeInt32 = 2_147_483_647
-const maximumNonNegativeInt64 = 9_223_372_036_854_775_807n
+const maximumNonNegativeInt64Text = '9223372036854775807'
 
 const ReplayArchiveWatermarkSchema = Schema.Struct({
   sourceTopic: Schema.String,
@@ -141,8 +148,20 @@ const decodeReplaySnapshotEnvelope = Schema.decodeUnknownResult(ReplaySnapshotEn
 // are restricted to Kafka's ASCII name domain, so code-unit comparison is the
 // exact in-process equivalent and cannot vary with the host locale.
 const compareCanonicalText = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
+
+const isCanonicalUnsignedInt = (value: string): boolean => {
+  if (typeof value !== 'string') return false
+  const length = value.length
+  if (length === 0 || (length > 1 && value.charCodeAt(0) === 48)) return false
+  for (let index = 0; index < length; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 48 || code > 57) return false
+  }
+  return true
+}
+
 const isCanonicalNonNegativeInt64 = (value: string): boolean =>
-  /^\d+$/.test(value) && String(BigInt(value)) === value && BigInt(value) <= maximumNonNegativeInt64
+  isCanonicalUnsignedInt(value) && (value.length < 19 || (value.length === 19 && value <= maximumNonNegativeInt64Text))
 
 const failure = (
   reason: IntradaySnapshotFailureReason,
@@ -259,7 +278,14 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   ) {
     return Result.fail(failure('request', 'intraday range and observation must remain within the declared session'))
   }
-  const maximumWindowMinutes = marketHistoryMinutes[request.feed === 'us' ? MarketKind.Crypto : MarketKind.Equity]
+  const maximumWindowMinutes =
+    request.feed === 'us'
+      ? marketHistoryMinutes[MarketKind.Crypto]
+      : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
+        ? 45
+        : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
+          ? equitySessionHistoryMinutes
+          : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
   if (
     duration <= 0 ||
@@ -324,8 +350,20 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
     )
   }
   if (request.purpose !== undefined && request.symbols === undefined) {
-    return Result.fail(failure('request', 'quote-only snapshots require an explicit canonical symbol subset'))
+    return Result.fail(failure('request', 'pricing snapshots require an explicit canonical symbol subset'))
   }
+  if (
+    request.purpose === IntradaySnapshotPurpose.ProtectionExcursion &&
+    (request.feed !== 'iex' || requestedSymbols.length !== 1 || observed - end >= minuteMs)
+  )
+    return Result.fail(failure('request', 'protection excursion requires one current IEX symbol'))
+  if (
+    request.purpose === IntradaySnapshotPurpose.PositionCheckpoint &&
+    (request.feed !== 'iex' ||
+      requestedSymbols.length !== 1 ||
+      epoch(request.rangeEndAt) - epoch(request.rangeStartAt) !== minuteMs)
+  )
+    return Result.fail(failure('request', 'position checkpoint requires one completed IEX minute and symbol'))
   if (
     request.candidateEvidencePolicy !== undefined &&
     (!Object.values(IntradayCandidateEvidencePolicy).includes(request.candidateEvidencePolicy) ||
@@ -336,12 +374,18 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   }
   if (
     request.benchmarkEvidencePolicy !== undefined &&
-    (request.benchmarkEvidencePolicy !== IntradayBenchmarkEvidencePolicy.CompletedBars ||
-      request.feed !== 'us' ||
+    ((request.benchmarkEvidencePolicy !== IntradayBenchmarkEvidencePolicy.CompletedBars &&
+      !(
+        request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars &&
+        request.feed === 'iex' &&
+        request.benchmarkSymbols?.join() === 'SPY' &&
+        request.candidateSymbols?.includes('SPY') === false
+      )) ||
+      (request.feed !== 'us' && request.feed !== 'iex') ||
       request.candidateEvidencePolicy === undefined ||
       request.purpose !== undefined)
   )
-    return Result.fail(failure('request', 'completed-bar benchmarks require an independent crypto decision query'))
+    return Result.fail(failure('request', 'completed-bar benchmarks require an independent real-time decision query'))
   if (request.benchmarkSymbols !== undefined || request.benchmarkEvidencePolicy !== undefined) {
     const benchmarks = request.benchmarkSymbols ?? []
     const canonical = [...new Set(benchmarks)].sort()
@@ -411,17 +455,13 @@ export const verifyIntradaySnapshotQuery = (
     }),
   )
 
-const numberValue = (
-  value: string | number,
-  field: string,
-  positive: boolean,
-): Result.Result<number, IntradaySnapshotFailure> => {
+const parseNumericField = (value: string | number, positive: boolean): number => {
   const parsed = typeof value === 'number' ? value : numericStringPattern.test(value) ? Number(value) : Number.NaN
-  const valid = Number.isFinite(parsed) && (positive ? parsed > 0 : parsed >= 0)
-  return valid
-    ? Result.succeed(parsed)
-    : Result.fail(failure('rows', `intraday ${field} must be ${positive ? 'positive' : 'non-negative'} and finite`))
+  return Number.isFinite(parsed) && (positive ? parsed > 0 : parsed >= 0) ? parsed : Number.NaN
 }
+
+const invalidNumericField = (field: string, positive: boolean): IntradaySnapshotFailure =>
+  failure('rows', `intraday ${field} must be ${positive ? 'positive' : 'non-negative'} and finite`)
 
 const booleanValue = (value: 0 | 1 | '0' | '1'): boolean => value === 1 || value === '1'
 
@@ -513,54 +553,72 @@ export const verifyIntradaySnapshotRequest = (
     })
   })
 
-const recordIdentity = (
+const parseRowSourcePartition = (
   row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
-): Result.Result<IntradayRecordIdentity, IntradaySnapshotFailure> => {
+): number | IntradaySnapshotFailure => {
   const sourcePartition = typeof row.source_partition === 'number' ? row.source_partition : Number(row.source_partition)
   if (!Number.isSafeInteger(sourcePartition) || sourcePartition < 0 || sourcePartition > maximumNonNegativeInt32) {
-    return Result.fail(failure('lineage', 'intraday source partition must be a non-negative Kafka Int32'))
+    return failure('lineage', 'intraday source partition must be a non-negative Kafka Int32')
   }
   if (!isCanonicalNonNegativeInt64(row.source_offset)) {
-    return Result.fail(failure('lineage', 'intraday source offset must be a canonical Kafka Int64'))
+    return failure('lineage', 'intraday source offset must be a canonical Kafka Int64')
   }
-  return Result.succeed({
-    provider: row.provider,
-    universeId: row.universe_id,
-    universeSymbolHash: row.universe_symbol_hash,
-    feed: row.feed,
-    marketSession: row.market_session,
-    delayClass: row.delay_class,
-    symbol: row.symbol,
-    eventAt: row.event_at,
-    ingestedAt: row.ingested_at,
-    sourceTopic: row.source_topic,
-    sourcePartition,
-    sourceOffset: row.source_offset,
-    schemaVersion: 1,
-    ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
-  })
+  return sourcePartition
 }
 
-export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const open = yield* numberValue(row.open, 'bar open', true)
-    const high = yield* numberValue(row.high, 'bar high', true)
-    const low = yield* numberValue(row.low, 'bar low', true)
-    const close = yield* numberValue(row.close, 'bar close', true)
-    const volume = yield* numberValue(row.volume, 'bar volume', false)
-    const vwap = row.vwap === null ? null : yield* numberValue(row.vwap, 'bar VWAP', true)
-    if (row.trade_count !== null && !isCanonicalNonNegativeInt64(row.trade_count)) {
-      return yield* Result.fail(failure('rows', 'intraday bar trade count must be a canonical non-negative Int64'))
-    }
-    if (high < Math.max(open, low, close) || low > Math.min(open, high, close)) {
-      return yield* Result.fail(failure('rows', 'intraday bar OHLC values are inconsistent'))
-    }
-    if (vwap !== null && (vwap < low || vwap > high)) {
-      return yield* Result.fail(failure('rows', 'intraday bar VWAP must remain within its low/high range'))
-    }
-    return Object.freeze({
-      ...identity,
+const normalizedIdentity = (
+  row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
+  sourcePartition: number,
+): IntradayRecordIdentity => ({
+  provider: row.provider,
+  universeId: row.universe_id,
+  universeSymbolHash: row.universe_symbol_hash,
+  feed: row.feed,
+  marketSession: row.market_session,
+  delayClass: row.delay_class,
+  symbol: row.symbol,
+  eventAt: row.event_at,
+  ingestedAt: row.ingested_at,
+  sourceTopic: row.source_topic,
+  sourcePartition,
+  sourceOffset: row.source_offset,
+  schemaVersion: 1,
+  ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+})
+
+export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const open = parseNumericField(row.open, true)
+  if (Number.isNaN(open)) return Result.fail(invalidNumericField('bar open', true))
+  const high = parseNumericField(row.high, true)
+  if (Number.isNaN(high)) return Result.fail(invalidNumericField('bar high', true))
+  const low = parseNumericField(row.low, true)
+  if (Number.isNaN(low)) return Result.fail(invalidNumericField('bar low', true))
+  const close = parseNumericField(row.close, true)
+  if (Number.isNaN(close)) return Result.fail(invalidNumericField('bar close', true))
+  const volume = parseNumericField(row.volume, false)
+  if (Number.isNaN(volume)) return Result.fail(invalidNumericField('bar volume', false))
+  let vwap: number | null
+  if (row.vwap === null) {
+    vwap = null
+  } else {
+    const parsedVwap = parseNumericField(row.vwap, true)
+    if (Number.isNaN(parsedVwap)) return Result.fail(invalidNumericField('bar VWAP', true))
+    vwap = parsedVwap
+  }
+  if (row.trade_count !== null && !isCanonicalNonNegativeInt64(row.trade_count)) {
+    return Result.fail(failure('rows', 'intraday bar trade count must be a canonical non-negative Int64'))
+  }
+  if (high < Math.max(open, low, close) || low > Math.min(open, high, close)) {
+    return Result.fail(failure('rows', 'intraday bar OHLC values are inconsistent'))
+  }
+  if (vwap !== null && (vwap < low || vwap > high)) {
+    return Result.fail(failure('rows', 'intraday bar VWAP must remain within its low/high range'))
+  }
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
       channel: row.channel,
       final: booleanValue(row.is_final),
       open,
@@ -570,30 +628,56 @@ export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, In
       volume,
       vwap,
       tradeCount: row.trade_count,
-    })
-  })
+    }),
+  )
+}
 
-export const normalizeQuote = (row: IntradayQuoteRow): Result.Result<IntradayQuote, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const bidPrice = yield* numberValue(row.bid_price, 'quote bid price', false)
-    const bidSize = yield* numberValue(row.bid_size, 'quote bid size', false)
-    const askPrice = yield* numberValue(row.ask_price, 'quote ask price', false)
-    const askSize = yield* numberValue(row.ask_size, 'quote ask size', false)
-    if (bidPrice > 0 && askPrice > 0 && bidPrice > askPrice)
-      return yield* Result.fail(failure('rows', 'intraday quote is crossed'))
-    return Object.freeze({ ...identity, bidPrice, bidSize, askPrice, askSize })
-  })
+export const normalizeQuote = (row: IntradayQuoteRow): Result.Result<IntradayQuote, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const bidPrice = parseNumericField(row.bid_price, false)
+  if (Number.isNaN(bidPrice)) return Result.fail(invalidNumericField('quote bid price', false))
+  const bidSize = parseNumericField(row.bid_size, false)
+  if (Number.isNaN(bidSize)) return Result.fail(invalidNumericField('quote bid size', false))
+  const askPrice = parseNumericField(row.ask_price, false)
+  if (Number.isNaN(askPrice)) return Result.fail(invalidNumericField('quote ask price', false))
+  const askSize = parseNumericField(row.ask_size, false)
+  if (Number.isNaN(askSize)) return Result.fail(invalidNumericField('quote ask size', false))
+  if (bidPrice > 0 && askPrice > 0 && bidPrice > askPrice) {
+    return Result.fail(failure('rows', 'intraday quote is crossed'))
+  }
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
+      bidPrice,
+      bidSize,
+      askPrice,
+      askSize,
+    }),
+  )
+}
 
-export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTrade, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const price = yield* numberValue(row.price, 'trade price', true)
-    const size = yield* numberValue(row.size, 'trade size', true)
-    return Object.freeze({ ...identity, price, size })
-  })
+export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTrade, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const price = parseNumericField(row.price, true)
+  if (Number.isNaN(price)) return Result.fail(invalidNumericField('trade price', true))
+  const size = parseNumericField(row.size, true)
+  if (Number.isNaN(size)) return Result.fail(invalidNumericField('trade size', true))
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
+      price,
+      size,
+    }),
+  )
+}
 
 const compareOffsets = (left: string, right: string): number => {
+  if (isCanonicalUnsignedInt(left) && isCanonicalUnsignedInt(right)) {
+    if (left.length !== right.length) return left.length < right.length ? -1 : 1
+    return left < right ? -1 : left > right ? 1 : 0
+  }
   const leftOffset = BigInt(left)
   const rightOffset = BigInt(right)
   if (leftOffset < rightOffset) return -1
@@ -629,6 +713,7 @@ export const validateIdentity = (
   const start = intradayInstantNanos(request.rangeStartAt)
   const eventEnd = intradayInstantNanos(eventWindowEndAt)
   const observed = intradayInstantNanos(request.observedAt)
+  let skew: bigint | undefined
   for (const record of records) {
     if (
       record.universeId !== request.universeId ||
@@ -638,7 +723,7 @@ export const validateIdentity = (
         (request.feed === 'us'
           ? 'continuous'
           : request.feed === 'iex'
-            ? equityClockSession(record.eventAt)
+            ? intradayEquityClockSession(record.eventAt)
             : 'regular') ||
       record.delayClass !== request.delayClass ||
       !symbols.has(record.symbol)
@@ -655,12 +740,15 @@ export const validateIdentity = (
     const eventAt = intradayInstantNanos(record.eventAt)
     const ingestedAt = intradayInstantNanos(record.ingestedAt)
     const eventAfterWindow = inclusiveEnd ? eventAt > eventEnd : eventAt >= eventEnd
-    const watermark = watermarkByPartition.get(`${record.sourceTopic}\u0000${record.sourcePartition}`)
+    const watermark =
+      sourceWatermarks === undefined
+        ? undefined
+        : watermarkByPartition.get(`${record.sourceTopic}\u0000${record.sourcePartition}`)
     if (
       eventAt < start ||
       eventAfterWindow ||
-      ingestedAt + millisecondsAsNanos(clockSkewMs) < eventAt ||
-      ingestedAt > observed + millisecondsAsNanos(clockSkewMs) ||
+      ingestedAt + (skew ??= millisecondsAsNanos(clockSkewMs)) < eventAt ||
+      ingestedAt > observed + skew ||
       (sourceWatermarks !== undefined && (watermark === undefined || BigInt(record.sourceOffset) > watermark))
     ) {
       return Result.fail(
@@ -691,7 +779,7 @@ export const validateBarStructure = (
   const minimumAvailabilityDelay = millisecondsAsNanos(
     (request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0) + minuteMs - clockSkewMs,
   )
-  const observed = new Set<string>()
+  const observed = new Map<string, Set<bigint>>()
   for (const bar of bars) {
     if (!bar.final) {
       return Result.fail(
@@ -702,7 +790,10 @@ export const validateBarStructure = (
         }),
       )
     }
-    if (intradayAgeNanos(bar.ingestedAt, bar.eventAt) < minimumAvailabilityDelay) {
+    const ingestedAt = intradayInstantNanos(bar.ingestedAt)
+    const eventAt = intradayInstantNanos(bar.eventAt)
+    const publicationDelay = ingestedAt - eventAt
+    if (publicationDelay < minimumAvailabilityDelay) {
       return Result.fail(
         new IntradaySnapshotFailure({
           reason: 'freshness',
@@ -714,13 +805,12 @@ export const validateBarStructure = (
             delayClass: request.delayClass,
             eventAt: bar.eventAt,
             ingestedAt: bar.ingestedAt,
-            publicationDelayMs: Number(intradayAgeNanos(bar.ingestedAt, bar.eventAt)) / 1_000_000,
+            publicationDelayMs: Number(publicationDelay) / 1_000_000,
             minimumPublicationDelayMs: Number(minimumAvailabilityDelay) / 1_000_000,
           },
         }),
       )
     }
-    const eventAt = intradayInstantNanos(bar.eventAt)
     if ((eventAt - rangeStart) % minuteNanos !== 0n) {
       return Result.fail(
         failure('coverage', 'intraday bar is not aligned to the requested one-minute grid', {
@@ -729,8 +819,12 @@ export const validateBarStructure = (
         }),
       )
     }
-    const key = `${bar.symbol}\u0000${eventAt}`
-    if (observed.has(key)) {
+    let observedMinutes = observed.get(bar.symbol)
+    if (observedMinutes === undefined) {
+      observedMinutes = new Set()
+      observed.set(bar.symbol, observedMinutes)
+    }
+    if (observedMinutes.has(eventAt)) {
       return Result.fail(
         failure('coverage', 'intraday snapshot duplicates a one-minute bar', {
           symbol: bar.symbol,
@@ -738,7 +832,7 @@ export const validateBarStructure = (
         }),
       )
     }
-    observed.add(key)
+    observedMinutes.add(eventAt)
   }
   if (bars.length > maximumCount) {
     return Result.fail(
@@ -756,12 +850,17 @@ export const validateBarCoverage = (
   bars: readonly IntradayBar[],
   clockSkewMs = 0,
 ): Result.Result<void, IntradaySnapshotFailure> => {
+  const completedSymbols = new Set<string>()
+  let completionEventAt: bigint | undefined
   for (const bar of bars) {
     // Historical inputs retain their actual recovery time. Only the current completed
     // minute needs timely publication; executable quote freshness is checked separately.
-    if (intradayInstantNanos(bar.eventAt) < intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n) continue
+    const eventAt = intradayInstantNanos(bar.eventAt)
+    completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
+    if (eventAt < completionEventAt) continue
     const maximumAvailabilityDelay = millisecondsAsNanos(maximumBarPublicationDelayMs(bar) + clockSkewMs)
-    if (intradayAgeNanos(bar.ingestedAt, bar.eventAt) > maximumAvailabilityDelay) {
+    const publicationDelay = intradayInstantNanos(bar.ingestedAt) - eventAt
+    if (publicationDelay > maximumAvailabilityDelay) {
       return Result.fail(
         new IntradaySnapshotFailure({
           reason: 'freshness',
@@ -773,17 +872,18 @@ export const validateBarCoverage = (
             delayClass: request.delayClass,
             eventAt: bar.eventAt,
             ingestedAt: bar.ingestedAt,
-            publicationDelayMs: Number(intradayAgeNanos(bar.ingestedAt, bar.eventAt)) / 1_000_000,
+            publicationDelayMs: Number(publicationDelay) / 1_000_000,
             maximumPublicationDelayMs: Number(maximumAvailabilityDelay) / 1_000_000,
           },
         }),
       )
     }
+    if (eventAt === completionEventAt) completedSymbols.add(bar.symbol)
   }
   if (request.purpose === undefined) {
-    const completionEventAt = intradayInstantNanos(request.rangeEndAt) - millisecondsAsNanos(minuteMs)
+    completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
     for (const symbol of intradaySnapshotSymbols(request)) {
-      if (!bars.some((bar) => bar.symbol === symbol && intradayInstantNanos(bar.eventAt) === completionEventAt)) {
+      if (!usesOptionalSpyBars(request, symbol) && !completedSymbols.has(symbol)) {
         return Result.fail(
           failure('not-ready', 'intraday snapshot lacks a per-symbol range-completion bar', {
             symbol,
@@ -802,11 +902,10 @@ export const validateSourceTopics = (
   quotes: readonly IntradayQuote[],
   trades: readonly IntradayTrade[],
 ): Result.Result<void, IntradaySnapshotFailure> => {
-  const mismatched = [
-    ...bars.filter((record) => record.sourceTopic !== request.sourceTopics.bars),
-    ...quotes.filter((record) => record.sourceTopic !== request.sourceTopics.quotes),
-    ...trades.filter((record) => record.sourceTopic !== request.sourceTopics.trades),
-  ][0]
+  const mismatched =
+    bars.find((record) => record.sourceTopic !== request.sourceTopics.bars) ??
+    quotes.find((record) => record.sourceTopic !== request.sourceTopics.quotes) ??
+    trades.find((record) => record.sourceTopic !== request.sourceTopics.trades)
   return mismatched === undefined
     ? Result.succeed(undefined)
     : Result.fail(
@@ -878,7 +977,7 @@ export const latestQuotes = (
   const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
   const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
   for (const symbol of intradaySnapshotSymbols(request)) {
-    if (usesCompletedBarBenchmark(request, symbol)) continue
+    if (usesCompletedBarBenchmark(request, symbol) || usesOptionalSpyBars(request, symbol)) continue
     const quote = latest[symbol]
     const trade = latestTrades[symbol]
     const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)
@@ -969,7 +1068,7 @@ export const latestQuotes = (
 export const lineageOf = (
   records: readonly (IntradayBar | IntradayQuote | IntradayTrade)[],
 ): Result.Result<readonly IntradayLineage[], IntradaySnapshotFailure> => {
-  const groups = new Map<string, { topic: string; partition: number; offsets: bigint[] }>()
+  const groups = new Map<string, { topic: string; partition: number; first: bigint; last: bigint; count: number }>()
   const seen = new Set<string>()
   for (const record of records) {
     const identity = `${record.sourceTopic}\u0000${record.sourcePartition}\u0000${record.sourceOffset}`
@@ -978,27 +1077,33 @@ export const lineageOf = (
     }
     seen.add(identity)
     const key = `${record.sourceTopic}\u0000${record.sourcePartition}`
-    const group = groups.get(key) ?? { topic: record.sourceTopic, partition: record.sourcePartition, offsets: [] }
-    group.offsets.push(BigInt(record.sourceOffset))
-    groups.set(key, group)
+    const offset = BigInt(record.sourceOffset)
+    const group = groups.get(key)
+    if (group === undefined) {
+      groups.set(key, {
+        topic: record.sourceTopic,
+        partition: record.sourcePartition,
+        first: offset,
+        last: offset,
+        count: 1,
+      })
+    } else {
+      if (offset < group.first) group.first = offset
+      if (offset > group.last) group.last = offset
+      group.count++
+    }
   }
   const lineage: IntradayLineage[] = []
   for (const group of [...groups.values()].sort(
     (left, right) => compareCanonicalText(left.topic, right.topic) || left.partition - right.partition,
   )) {
-    const offsets = group.offsets.toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-    const firstOffset = offsets[0]
-    const lastOffset = offsets.at(-1)
-    if (firstOffset === undefined || lastOffset === undefined) {
-      return Result.fail(failure('lineage', 'intraday lineage group cannot be empty'))
-    }
     lineage.push(
       Object.freeze({
         sourceTopic: group.topic,
         sourcePartition: group.partition,
-        firstOffset: String(firstOffset),
-        lastOffset: String(lastOffset),
-        recordCount: offsets.length,
+        firstOffset: String(group.first),
+        lastOffset: String(group.last),
+        recordCount: group.count,
       }),
     )
   }
@@ -1034,18 +1139,18 @@ export const candidateAvailability = (
 > =>
   Result.gen(function* () {
     const candidates = new Set(request.candidateSymbols)
+    const barsBySymbol = Map.groupBy(bars, (bar) => bar.symbol)
+    const quotesBySymbol = Map.groupBy(quotes, (quote) => quote.symbol)
+    const tradesBySymbol = Map.groupBy(trades, (trade) => trade.symbol)
     const exclusions: IntradayCandidateExclusion[] = []
     const latest: Record<string, IntradayQuote> = {}
     for (const quote of quotes) latest[quote.symbol] = quote
     for (const symbol of intradaySnapshotSymbols(request)) {
+      if (usesOptionalSpyBars(request, symbol)) continue
       const symbolRequest = { ...request, symbols: [symbol] }
-      const symbolQuotes = quotes.filter((quote) => quote.symbol === symbol)
-      const symbolTrades = trades.filter((trade) => trade.symbol === symbol)
-      const coverage = validateBarCoverage(
-        symbolRequest,
-        bars.filter((bar) => bar.symbol === symbol),
-        clockSkewMs,
-      )
+      const symbolQuotes = quotesBySymbol.get(symbol) ?? []
+      const symbolTrades = tradesBySymbol.get(symbol) ?? []
+      const coverage = validateBarCoverage(symbolRequest, barsBySymbol.get(symbol) ?? [], clockSkewMs)
       if (request.benchmarkSymbols?.includes(symbol) === true && Result.isFailure(coverage))
         return yield* Result.fail(coverage.failure)
       const available = Result.flatMap(coverage, () =>
@@ -1278,7 +1383,7 @@ const replaySnapshotEnvelope = (snapshot: unknown): Result.Result<IntradayMarket
 export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, IntradaySnapshotFailure> =>
   Result.gen(function* () {
     const candidate = yield* Result.try({
-      try: () => ({
+      try: (): IntradayBarRow => ({
         ...archiveIdentityRow(bar),
         channel: bar.channel,
         is_final: bar.final ? 1 : 0,
@@ -1292,7 +1397,7 @@ export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, 
       }),
       catch: (cause) => failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
     })
-    const decoded = yield* decodeIntradayBarRows([candidate]).pipe(
+    const decoded = yield* decodeGeneratedIntradayBarRows([candidate]).pipe(
       Result.mapError((cause) =>
         failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
       ),

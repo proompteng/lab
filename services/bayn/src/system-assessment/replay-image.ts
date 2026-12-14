@@ -12,6 +12,12 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { GitSourceRevisionSchema, ImageDigestSchema, ImageRepositorySchema, Sha256Schema } from '../schemas'
 import { SystemAssessmentError } from './economics'
 import type { SystemRegistration } from './policy'
+import {
+  ResearchStrategyEngine,
+  researchStrategyEngineMatchesRole,
+  validateResearchStrategyBinding,
+  type ResearchStrategyBinding,
+} from './strategy-binding'
 
 import { ReplayImagePlatform } from './replay-image-platform'
 import {
@@ -82,9 +88,24 @@ export const ReplayImageReceiptSchema = Schema.Struct({
 })
 
 const failure = (message: string, cause?: unknown) => new SystemAssessmentError({ message, cause })
-type Policy = SystemRegistration['policies'][number]
+export type ReplayImagePolicy =
+  | SystemRegistration['policies'][number]
+  | {
+      readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
+      readonly sourceRevision: string
+      readonly imageDigest: string
+      readonly strategyHash: string
+      readonly parametersHash: string
+      readonly protocolHash: string
+      readonly strategyBinding: ResearchStrategyBinding
+    }
+type Policy = ReplayImagePolicy
 
-export const bindFrozenReplayImagePolicy = (raw: unknown, policy: Policy, executableSha256: string) =>
+export const bindFrozenReplayImagePolicy = (
+  raw: unknown,
+  policy: SystemRegistration['policies'][number],
+  executableSha256: string,
+) =>
   Result.gen(function* () {
     const compiler = yield* Schema.decodeUnknownResult(FrozenCompiler)(raw)
     if (
@@ -115,9 +136,48 @@ export const bindReplayImagePolicy = (
   policy: Policy,
 ) =>
   Result.gen(function* () {
+    if (dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v5') {
+      const root = yield* validateResearchStrategyBinding(dependencies.applicationStrategyBinding)
+      const entries = yield* Result.all(dependencies.compiledReplayStrategies.map(validateResearchStrategyBinding))
+      const explicit =
+        'strategyBinding' in policy ? yield* validateResearchStrategyBinding(policy.strategyBinding) : null
+      const engine =
+        explicit?.engine ??
+        (policy.policy === JevResearchPolicy.Ablation
+          ? ResearchStrategyEngine.EntryAblation
+          : policy.policy === JevResearchPolicy.Momentum
+            ? ResearchStrategyEngine.RepeatedMomentum
+            : ResearchStrategyEngine.Jev)
+      const selected = entries.find((entry) => entry.engine === engine)
+      const compiledRoot = entries.find((entry) => entry.engine === root.engine)
+      const expectedEngineCount = entries.some((entry) => entry.engine === ResearchStrategyEngine.PureEtf) ? 5 : 4
+      if (
+        entries.length !== expectedEngineCount ||
+        new Set(entries.map((entry) => entry.engine)).size !== entries.length ||
+        entries.some((entry) => entry.engine === ResearchStrategyEngine.FrozenDeployed) ||
+        selected === undefined ||
+        compiledRoot === undefined ||
+        !researchStrategyEngineMatchesRole(policy.policy, engine) ||
+        (yield* canonicalHashV1Result(root)) !== (yield* canonicalHashV1Result(compiledRoot)) ||
+        (explicit !== null && (yield* canonicalHashV1Result(explicit)) !== (yield* canonicalHashV1Result(selected))) ||
+        labels['proompteng.ai/bayn.strategy-behavior-hash'] !== root.strategy.behaviorHash ||
+        labels['proompteng.ai/bayn.strategy-parameter-hash'] !== root.strategy.parameterHash ||
+        labels['proompteng.ai/bayn.strategy-protocol-hash'] !== root.protocolHash ||
+        selected.strategy.behaviorHash !== policy.strategyHash ||
+        selected.strategy.parameterHash !== policy.parametersHash ||
+        selected.protocolHash !== policy.protocolHash
+      )
+        return yield* Result.fail(
+          failure('Compiled replay engine manifest differs from the image root or registered complete policy'),
+        )
+      return
+    }
+    if ('strategyBinding' in policy)
+      return yield* Result.fail(failure('Explicit research engines require the versioned compiled engine manifest'))
     const entries = dependencies.nativeReplayPolicies
     const root = entries.find((entry) => entry.policy === JevResearchPolicy.Candidate)
-    const selected = entries.find((entry) => entry.policy === policy.policy)
+    const compiledPolicy = policy.policy === JevResearchPolicy.Incumbent ? JevResearchPolicy.Candidate : policy.policy
+    const selected = entries.find((entry) => entry.policy === compiledPolicy)
     if (
       entries.length !== 3 ||
       new Set(entries.map((entry) => entry.policy)).size !== entries.length ||
@@ -159,10 +219,15 @@ export const verifiedManifestBytes = (bytes: Uint8Array, digest: string, size?: 
     : Result.succeed(matched)
 }
 
-export const runReplayEvidenceCommand = (executable: string, args: readonly string[], limit = 4 * 1024 * 1024) =>
+export const runReplayEvidenceCommand = (
+  executable: string,
+  args: readonly string[],
+  env?: ChildProcess.CommandOptions['env'],
+) =>
   Effect.gen(function* () {
+    const limit = 4 * 1024 * 1024
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-    const child = yield* spawner.spawn(ChildProcess.make(executable, args, { stdin: 'ignore' }))
+    const child = yield* spawner.spawn(ChildProcess.make(executable, args, { stdin: 'ignore', env, extendEnv: true }))
     let size = 0
     const output = child.stdout.pipe(
       Stream.runFoldEffect(
@@ -302,6 +367,8 @@ export class VerifiedReplayImage {
       if (members.executableSha256 !== executableSha256)
         return yield* failure('Replay executable or compiler dependency receipt differs from the registered image')
       if (policy.policy === JevResearchPolicy.Deployed) {
+        if (!('executionModelHash' in policy))
+          return yield* failure('Frozen control policy lacks its registered execution model hash')
         yield* Effect.fromResult(bindFrozenReplayImagePolicy(members.dependencies, policy, executableSha256))
       } else {
         const dependencies = yield* Schema.decodeUnknownEffect(JevCompilerDependencyReceiptSchema)(members.dependencies)

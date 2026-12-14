@@ -16,6 +16,12 @@ Bayn remains fail-closed. A healthy pod, a clear alert, or a terminal cycle does
    ownership, not session readiness. `RECOVERY_ONLY`, `BLOCKED`, `INPUT_UNAVAILABLE`, `EVALUATION_UNAVAILABLE` and
    `DECISION_LAGGING` require investigation; ordinary `ABSTAINING` does not imply a system failure.
 
+For the Pure ETF strategy, distinguish an expired unused-entry lease from a missed signal. The 60-second lease still
+expires on its original deadline. Successor admission reuses the strategy's eligible checkpoint and the fresh broker
+calendar, so `ALREADY_TERMINAL` with `NO_ELIGIBLE_CANDIDATE` can wait until the next checkpoint without creating
+another minute-long attempt. `SIGNAL_WINDOW_OBSERVED` specifically identifies retained consumption. Source arrival
+is verified again when a new decision is built; this admission wait does not defer order, position or mutation recovery.
+
 ## Bounded session-opening verification
 
 Resolve the broker calendar's exact session date and opening instant in `America/New_York`, then convert each
@@ -184,10 +190,29 @@ no-trade records remain readable for investigation; reading one grants no permis
 2. Inspect `bayn.execution.submit` with `bayn.operation=entry` or `close`. Slow and failed submission logs include
    `intentId` and `closeOnly`. Use the durable intent/mutation history to bind its request and order afterward.
    Keep the identifiers in log payloads and persisted evidence, not Prometheus or Loki labels.
-3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`, whose
-   `bayn.operation` is `SUBMIT` or `CANCEL`. The broker stage includes response-body completion and classification.
-   Its duration is not time from signal to order acknowledgement. An interrupted or unknown response still needs
-   durable recovery; do not transmit a replacement order from a timing diagnosis.
+3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`. Its `bayn.operation`
+   and `broker.operation` are `SUBMIT` or `CANCEL`. Join traces to durable `mutation_events` or
+   `native_protection_cancel_receipts` using exact request and receipt identity: `broker.operation`,
+   `broker.mutation.request_hash`, `broker.request_id`, `broker.status`, and `broker.content_hash`. Do not join
+   repeated `CANCEL` attempts by `broker.mutation.request_hash` alone (cancels on the same `brokerOrderId` share
+   one hash) or by `bayn.native_wall.started_at` (which can drift from `routing.startedAt`). Attribute builds with
+   `mutation_events.execution_build` / `execution_build_digest` (`readMutationExecutionBuildWitnesses` and
+   `matchedMutationExecutionBuild`, leaving pre-`0237` rows unknown) and cross-check trace resource
+   `service.version`, `bayn.execution_build.image_repository`, and `bayn.execution_build.image_digest` (when
+   present) against the running pod image digest. `bayn.alpaca.mutation` annotates observed response attributes,
+   `broker.mutation.response_observed_at`, and monotonic `broker.mutation.after_response_ms` inside `Effect.onExit`,
+   so post-response defects (such as PostgreSQL failover in projection invalidation) and external interruptions
+   retain observed response facts while `bayn.stage.outcome` stays `failed` or `interrupted`; fields before an
+   earlier cancellation, header failure, or stalled body remain absent. Keep clocks separate:
+   `bayn.alpaca.mutation.headers` (`broker.transport.phase`, `last_pre_dispatch_ms`, `last_response_wait_ms`)
+   reports Undici event-loop transport boundaries (`before_dispatch` with `started=0` can occur even when durable
+   `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
+   and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
+   `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
+   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
+   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
+   another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
    Broker persistence reuses its owned writer transaction; healthy native snapshot passes need no nested savepoints.
    Standalone store mutations acquire their own fence. A held-lock check remains a real database round trip.
@@ -259,6 +284,34 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynEgressProxyReplicaTargetMissed`: compare the `bayn-egress-proxy` Deployment's desired and available replicas.
   Preserve both stateless proxy replicas and their hostname spread so one node loss does not remove broker read
   connectivity. Do not bypass the proxy or broaden broker egress.
+- `BaynBrokerEgressTunnelFailures`: inspect `kubectl -n bayn logs -l app.kubernetes.io/name=bayn-egress-proxy -c squid --since=15m --tail=-1 --prefix`
+  for `TCP_TUNNEL/503` and compare the affected hosts and pods. TCP readiness does not prove upstream connectivity.
+  The native access fields are followed by Squid's `error` code and `dns_ms`, the DNS lookup time in milliseconds.
+  In `bayn_egress_proxy_connect_failures_total`, `ERR_DNS_FAIL` and `ERR_CONNECT_FAIL` identify the failure Squid
+  reported; `other` includes all other codes and logs predating the added fields. A 503 alone does not identify the
+  underlying cause. Correlate with broker-feed and execution-controller logs and provider status. Alloy seeds a zero
+  at the creation time of each counter, so the first scrape can count a burst. The alert excludes logs older than
+  five minutes at collection time; recent replay can still count. Use the original timestamps in Loki for incident
+  timelines, not the counter.
+  Verify fresh authenticated broker reads, exact reconciliation, and the next controller deadline after recovery.
+  Do not bypass egress restrictions or alter execution authority to recover connectivity.
+- `BaynBrokerFeedUnavailable`: verify the single `bayn-broker-feed` pod's account check, authenticated WebSocket,
+  exact source revision, and `bayn.broker-source-projection.v1` acknowledgement. Readiness proves connection and
+  durable source acceptance only; use PostgreSQL source/projection evidence and canonical reconciliation before
+  declaring order, fill, or accounting recovery. Do not restore the deleted Kafka adapter or add a second socket.
+- `BaynBrokerSourceProjectionFallbackHigh`: group `bayn_broker_source_projection_total` by `reason` for the exact
+  deployed source. Preserve fail-closed reconciliation for invalid, unsupported, unbound, conflicting, or gapped
+  events. Repair the responsible parser, binding, or session boundary; do not convert a fallback into fabricated
+  broker state or relax the gate to clear the ratio.
+- `BaynBrokerSourceProjectionLatencyHigh`: compare Restate projector queue time with PostgreSQL writer-fence spans and
+  database latency over the same completed-event window. The projector owns source evidence only and has no
+  TigerBeetle dependency. Remove the measured queue or database bottleneck; do not move money posting onto the
+  WebSocket path or claim a latency gain from a restarted or empty histogram.
+- `BaynBrokerSourceProjectionStalled`: inspect pending count, oldest age, and
+  `bayn_broker_source_projection_observation_success`. The query covers retained events from every source revision;
+  a zero or absent observation-success gauge means the backlog itself is unknown. Trace the exact immutable event into
+  its Restate projector invocation and first projection receipt, then repair or resume that owner. Do not delete the
+  event, forge a terminal receipt, or hide a retired-revision backlog.
 - `BaynExecutionWorkerObservationUnavailable`: the current worker count is **unknown**, not zero or healthy.
   Inspect the `bayn/bayn-execution-controller` RestateDeployment, its observed versus metadata generation, and the
   existing kube-state-metrics/Alloy path. All four scalar observations and scrape health must be less than 90 seconds
@@ -288,9 +341,11 @@ Confirm the current Restate registration's label selector before comparing worke
   source rotates the controller epoch through the existing activation hook. Do not carry an old multi-hour
   recovery timer into the new epoch.
 
-- `BaynExecutionWindowUnready`: inspect the current ACTIVE cycle, its immutable `submissionOpenAt`, and
-  `executionSession.condition`. From ten minutes before submission opens until its cutoff, readiness
-  requires the realized capital activation, durable execution authority with clear kill state, exact reconciliation
+- `BaynExecutionWindowUnready`: inspect `executionSession.condition` and the active cycle or the opening projected
+  from the controller's retained broker calendar. With a verified opening and no cycle, failed prerequisites can
+  alert from ten minutes before submission opens. If prerequisites are ready, allow the first observation and the
+  configured decision-lag budget before treating a missing cycle as unready. The window ends at submission cutoff.
+  Readiness requires the realized capital activation, durable execution authority with clear kill state, exact reconciliation
   covering the latest mutation, zero unresolved mutations, an account-bound/readable broker, and an active readable
   Restate controller with a matching plan and a durable completion. No snapshot binding is required before the first
   full observation. After warmup, unavailable signal inputs or inference also close readiness; input-window failures
@@ -331,6 +386,12 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+- `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
+  When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
+  without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
+  are still required to resume submissions. The execution-window alert still checks readiness for a verified
+  submission window. If the wait persists, inspect the broker observation and the account activities; never
+  bypass the fee gate. A broker-snapshot wait is recorded as `outcome="pending"`, not a failure.
 - `BaynRepeatedEntryExpiry`: inspect the last ten minutes of durable cycle outcomes and their original deadlines.
   This alert observes at least five changes to a replica's latest terminal timestamp while all sampled terminal
   reasons remain `BLOCKED_UNUSED_ENTRY_EXPIRED`, within its current submission window and with fresh projection

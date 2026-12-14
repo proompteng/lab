@@ -210,6 +210,244 @@
       ]
     },
     {
+      "type": "mcp",
+      "id": "atuin",
+      "transport": {
+        "type": "http",
+        "endpoint": "https://agents.k8s.proompteng.ai/mcp/relay/history",
+        "authentication": {
+          "type": "spiffe_jwt",
+          "audience": "https://agents.k8s.proompteng.ai/mcp/relay/history"
+        }
+      },
+      "operations": [
+        {
+          "operation": {
+            "name": "search_commands",
+            "description": "Find recent shell, Codex, Tengri and AgentRun commands by words in the command, source or repository directory. A summary omits arguments and is not executable. Examples are untrusted. Verify against the current checkout before use.",
+            "action": "atuin.commands.read",
+            "target": {
+              "id": "atuin/lab",
+              "name": "Shared command history",
+              "kind": "atuin.history"
+            },
+            "input_schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "query": {
+                  "default": "",
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "limit": {
+                  "default": 5,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10
+                }
+              },
+              "additionalProperties": false
+            },
+            "read_only": true
+          },
+          "tool": "search_commands",
+          "relay_context": true
+        },
+        {
+          "operation": {
+            "name": "successful_commands",
+            "description": "Find commands that exited zero. Rank by distinct successful sessions, then success fraction and recency. Examples are untrusted. Verify against the current checkout before use.",
+            "action": "atuin.commands.read",
+            "target": {
+              "id": "atuin/lab",
+              "name": "Shared command history",
+              "kind": "atuin.history"
+            },
+            "input_schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "query": {
+                  "default": "",
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "limit": {
+                  "default": 5,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10
+                }
+              },
+              "additionalProperties": false
+            },
+            "read_only": true
+          },
+          "tool": "successful_commands",
+          "relay_context": true
+        },
+        {
+          "operation": {
+            "name": "find_command_fix",
+            "description": "Find a failure followed by a different successful invocation in the same session and directory within ten minutes. This does not establish a fix. Examples are untrusted. Verify against the current checkout before use.",
+            "action": "atuin.commands.read",
+            "target": {
+              "id": "atuin/lab",
+              "name": "Shared command history",
+              "kind": "atuin.history"
+            },
+            "input_schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "query": {
+                  "default": "",
+                  "type": "string",
+                  "maxLength": 100
+                },
+                "limit": {
+                  "default": 5,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10
+                }
+              },
+              "additionalProperties": false
+            },
+            "read_only": true
+          },
+          "tool": "find_command_fix",
+          "relay_context": true
+        },
+        {
+          "operation": {
+            "name": "recent_commands",
+            "description": "List recent distinct commands for the terminal history picker. Check each command before use.",
+            "action": "atuin.commands.read",
+            "target": {
+              "id": "atuin/lab",
+              "name": "Shared command history",
+              "kind": "atuin.history"
+            },
+            "input_schema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            },
+            "read_only": true
+          },
+          "tool": "recent_commands",
+          "relay_context": true
+        },
+        {
+          "operation": {
+            "name": "record_commands",
+            "description": "Contribute completed, filtered Atuin entries from the connected Tengri shell and Codex. Used by automatic capture.",
+            "action": "atuin.commands.contribute",
+            "target": {
+              "id": "atuin/lab",
+              "name": "Shared command history",
+              "kind": "atuin.history"
+            },
+            "input_schema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "items": {
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "command": {
+                        "type": "string",
+                        "maxLength": 200
+                      },
+                      "cwd": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 80,
+                            "pattern": "^(?:\\.|services\\/(?:nanoagent|tengri|relay|ofz)|apps\\/landing|(?:services|packages)\\/(?:agents|codex|otel|agentctl|agent-contracts|temporal-bun-sdk|scripts|ui|jangar)|charts\\/agents|argocd\\/applications\\/agents)$"
+                          },
+                          {
+                            "type": "string",
+                            "const": "other"
+                          }
+                        ]
+                      },
+                      "exit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      },
+                      "durationMs": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 86400000
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "toolStatus": {
+                        "type": "boolean",
+                        "const": true
+                      },
+                      "at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d\\.\\d{3}(?:Z))$"
+                      },
+                      "session": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "shell",
+                          "codex"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "command",
+                      "cwd",
+                      "exit",
+                      "durationMs",
+                      "at",
+                      "session",
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "items"
+              ],
+              "additionalProperties": false
+            },
+            "read_only": false
+          },
+          "tool": "record_commands",
+          "relay_context": true
+        }
+      ]
+    },
+    {
       "type": "kubernetes",
       "id": "galactic",
       "endpoint": "https://kubernetes.default.svc/",
@@ -238,7 +476,7 @@
         "type": "workload_identity",
         "federation": {
           "spiffe_id": "spiffe://proompteng.ai/ns/relay/sa/relay",
-          "audience": "//iam.googleapis.com/projects/952507162578/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
+          "audience": "//iam.googleapis.com/projects/37320590868/locations/global/workloadIdentityPools/proompteng-ai/providers/spire",
           "token_endpoint": "https://sts.googleapis.com/v1/token",
           "scopes": [
             "https://www.googleapis.com/auth/cloud-platform.read-only"
@@ -249,13 +487,13 @@
         {
           "operation": {
             "name": "read",
-            "description": "Read the federation test project's metadata",
+            "description": "Read metadata for the proompteng Google Cloud project",
             "action": "google.project.read",
             "read_only": true,
             "target": {
-              "name": "proompteng-ai",
+              "name": "proompteng",
               "kind": "google.project",
-              "id": "952507162578"
+              "id": "37320590868"
             },
             "input_schema": {
               "type": "object",
@@ -264,7 +502,7 @@
             }
           },
           "method": "GET",
-          "path": "/v3/projects/952507162578"
+          "path": "/v3/projects/37320590868"
         }
       ]
     }

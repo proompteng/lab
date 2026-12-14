@@ -5,7 +5,7 @@ import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime, Redacted } from 'eff
 import { TestClock } from 'effect/testing'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
 import { BrokerEnvironment } from '../broker/identity'
-import type { FillEventInput } from '../broker/observations'
+import { sourceTimestamp, type FillEventInput } from '../broker/observations'
 import { CycleStore } from '../cycle/store/model'
 import { CycleStoreLive } from '../cycle/store/postgres'
 import { DecisionConstruction } from '../decision-construction'
@@ -27,8 +27,7 @@ import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevClient } from '../jev/client'
-import { decodeJevResponse, prepareJevRequest } from '../jev/contract'
-import { entryProviderFixture } from '../jev/entry-inference.test-support'
+import { shortEntryInferenceFixture, entryProviderFixture } from '../jev/entry-inference.test-support'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
@@ -55,7 +54,18 @@ import { CycleObservability, CycleObservabilityLive } from '../cycle/store/obser
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const testUrl = baynTestPostgresUrl ?? 'postgresql://agent@127.0.0.1:55432/bayn_v41_test'
 const accountId = `replay-${sha256(crypto.randomUUID())}`
-const native = nativeJevFixture(undefined, undefined, accountId)
+const native = nativeJevFixture(
+  undefined,
+  undefined,
+  accountId,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  true,
+)
 const at = native.snapshot.manifest.observedAt
 const generation = native.input.authorityGenerationHash
 
@@ -205,6 +215,8 @@ integration('native equity short PostgreSQL execution', () => {
                             native.protocol,
                             { ...query, archiveWatermarks: [] },
                             { AAPL: 0.02 },
+                            undefined,
+                            { AAPL: 250 },
                           ),
                           query,
                         ).snapshot
@@ -260,6 +272,7 @@ integration('native equity short PostgreSQL execution', () => {
           }
           yield* insert(target.side, target.quantityAtoms, risk.protection)
           const cancellationAt = new Date(Date.parse(document.createdAt) + 1).toISOString()
+          const providerUpdatedAt = yield* Effect.fromResult(sourceTimestamp(cancellationAt))
           for (const side of [OrderSide.Buy, OrderSide.Sell]) {
             const brokerOrderId = `short-protective-${side}`
             const eventId = yield* Effect.fromResult(canonicalHashV1Result({ intentId, brokerOrderId }))
@@ -268,15 +281,34 @@ integration('native equity short PostgreSQL execution', () => {
                 yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
                 source_event_id,source_sequence,occurred_at,observed_at)
                 VALUES(${eventId},'bayn.paper-broker-event.v1',${eventId},'ORDER','ALPACA',${accountId},
-                  ${brokerOrderId},${side === OrderSide.Buy ? 1 : 2},${cancellationAt},${cancellationAt})`
+                  ${`order:${brokerOrderId}:${providerUpdatedAt}`},${side === OrderSide.Buy ? 1 : 2},${cancellationAt},${cancellationAt})`
                 yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
-                symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status)
+                symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+                broker_updated_at)
                 VALUES(${eventId},${accountId},'bayn.order.v3',${brokerOrderId},${brokerOrderId},${intentId},
                   ${target.symbol},${side},'STOP_LIMIT','DAY',${target.quantityAtoms},0,
-                  ${shortProtection.stopLimitPriceMicros},${shortProtection.stopPriceMicros},'NEW')`
+                  ${shortProtection.stopLimitPriceMicros},${shortProtection.stopPriceMicros},'NEW',${providerUpdatedAt})`
               }),
             )
             const store = yield* IntentStore
+            if (side === OrderSide.Buy) {
+              const beforeObservation = new Date(yield* Clock.currentTimeMillis).toISOString()
+              expect(Date.parse(beforeObservation)).toBeLessThan(Date.parse(cancellationAt))
+              expect(
+                (yield* store.beginProtectionCancel(intentId, brokerOrderId, beforeObservation, undefined))._tag,
+              ).toBe('NotEligible')
+              yield* TestClock.setTime(Date.parse(cancellationAt))
+              yield* sql`UPDATE simulated_execution_clocks SET observed_at=${cancellationAt}::timestamptz
+                WHERE account_id=${accountId}`
+              const futureCallerAt = new Date(Date.parse(cancellationAt) + 1).toISOString()
+              expect(
+                (yield* store.beginProtectionCancel(intentId, brokerOrderId, futureCallerAt, undefined))._tag,
+              ).toBe('NotEligible')
+              expect(
+                yield* sql`SELECT count(*)::int AS count FROM native_protection_cancel_commands
+                  WHERE intent_id=${intentId}`,
+              ).toEqual([{ count: 0 }])
+            }
             const admission = yield* store.beginProtectionCancel(intentId, brokerOrderId, cancellationAt, undefined)
             expect(admission._tag).toBe(side === OrderSide.Buy ? 'New' : 'NotEligible')
             if (side === OrderSide.Buy)
@@ -489,41 +521,7 @@ integration('native equity short PostgreSQL execution', () => {
           Effect.provideService(
             JevClient,
             entryProviderFixture({
-              evaluate: (raw) =>
-                Effect.gen(function* () {
-                  const prepared = yield* Effect.fromResult(prepareJevRequest(raw))
-                  const state = prepared.request.state
-                  const selected =
-                    typeof state === 'object' && state !== null && 'symbol' in state && state['symbol'] === 'AAPL'
-                  const response = yield* Effect.fromResult(
-                    decodeJevResponse(prepared.request, {
-                      model: prepared.request.model,
-                      answers: Object.fromEntries(
-                        Object.keys(prepared.request.questions).map((name) => [
-                          name,
-                          {
-                            type: 'noul',
-                            noul:
-                              selected &&
-                              (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
-                              !name.endsWith('_target_obstructed')
-                                ? 0.9
-                                : 0.1,
-                          },
-                        ]),
-                      ),
-                      usage: { input_tokens: 200, output_tokens: 0 },
-                    }),
-                  )
-                  const completedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
-                  return {
-                    requestHash: prepared.requestHash,
-                    responseHash: yield* Effect.fromResult(canonicalHashV1Result(response)),
-                    startedAt: completedAt,
-                    completedAt,
-                    response,
-                  }
-                }).pipe(Effect.orDie),
+              evaluate: shortEntryInferenceFixture,
             }),
           ),
           Effect.provide(TestClock.layer()),

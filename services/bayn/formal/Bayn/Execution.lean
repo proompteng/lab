@@ -9,18 +9,27 @@ namespace Bayn
 -- day is the already-normalized New York session date encoded as YYYYMMDD.
 def datedEquityTafRate (retained : Bool) (day rate : Nat) : Option Nat :=
   if retained then some rate
+  else if 20230101 ≤ day ∧ day < 20240101 then some 145
   else if day < 20260701 ∨ 20290101 ≤ day then none
   else some (if 20261001 ≤ day ∧ day < 20270101 then 0 else rate)
 
 theorem retained_fee_rate_is_unchanged (day rate : Nat) :
     datedEquityTafRate true day rate = some rate := by simp [datedEquityTafRate]
 
+theorem documented_2023_taf_rate (day rate : Nat) (opening : 20230101 ≤ day) (closing : day < 20240101) :
+    datedEquityTafRate false day rate = some 145 := by
+  simp [datedEquityTafRate, opening, closing]
+
 theorem documented_taf_pause_is_zero (day rate : Nat) (opening : 20261001 ≤ day) (closing : day < 20270101) :
     datedEquityTafRate false day rate = some 0 := by
-  simp [datedEquityTafRate, show ¬ (day < 20260701 ∨ 20290101 ≤ day) by omega, opening, closing]
+  have pastHistorical : ¬ day < 20240101 := by omega
+  have supported : ¬ (day < 20260701 ∨ 20290101 ≤ day) := by omega
+  simp [datedEquityTafRate, pastHistorical, supported, opening, closing]
 
 theorem unsupported_future_fee_is_unknown (day rate : Nat) (future : 20290101 ≤ day) :
-    datedEquityTafRate false day rate = none := by simp [datedEquityTafRate, future]
+    datedEquityTafRate false day rate = none := by
+  have pastHistorical : ¬ day < 20240101 := by omega
+  simp [datedEquityTafRate, pastHistorical, future]
 
 def quantizeDown (value increment : Nat) : Nat := value / increment * increment
 def ceilingDivide (value divisor : Nat) : Nat := if value = 0 then 0 else (value - 1) / divisor + 1
@@ -116,8 +125,8 @@ theorem later_arrival_is_not_available (availableAt decisionAt : Int) (h : decis
 
 inductive ExecutionPricingBasis where
   | spotQuote (source : String) (availableAt freshUntil : Int)
-  | nativeProtection (source : String) (availableAt : Int)
-  | reconciledLiquidation (source : String) (availableAt : Int)
+  | nativeProtection (source : String) (availableAt : Int) (short : Bool := false)
+  | reconciledLiquidation (source : String) (availableAt : Int) (short : Bool := false)
   deriving Repr
 
 def executionPricingSource : ExecutionPricingBasis → String
@@ -128,8 +137,8 @@ def supportedExecutionPricing (basis : ExecutionPricingBasis) (kind side : Strin
   executionPricingSource basis ∈ verifiedSources ∧
   match basis with
   | .spotQuote _ availableAt freshUntil => availableAt ≤ dispatchedAt ∧ dispatchedAt ≤ freshUntil
-  | .nativeProtection _ availableAt | .reconciledLiquidation _ availableAt =>
-    availableAt ≤ dispatchedAt ∧ kind = "BROKER_RECEIPT" ∧ side = "SELL"
+  | .nativeProtection _ availableAt short | .reconciledLiquidation _ availableAt short =>
+    availableAt ≤ dispatchedAt ∧ kind = "BROKER_RECEIPT" ∧ side = (if short then "BUY" else "SELL")
 
 instance (basis : ExecutionPricingBasis) (kind side : String) (sources : List String) (dispatched : Int) :
     Decidable (supportedExecutionPricing basis kind side sources dispatched) := by
@@ -172,14 +181,29 @@ theorem unverified_pricing_cannot_establish_support (t : ExecutionTiming)
   intro h
   exact missing h.2.2.2.1.1
 
+theorem conditional_protection_requires_actual_exit (source kind side : String) (available dispatched : Int)
+    (short : Bool) (sources : List String)
+    (h : supportedExecutionPricing (.nativeProtection source available short) kind side sources dispatched) :
+    kind = "BROKER_RECEIPT" ∧ side = (if short then "BUY" else "SELL") := h.2.2
+
 theorem conditional_protection_requires_actual_sell (source kind side : String) (available dispatched : Int)
     (sources : List String)
-    (h : supportedExecutionPricing (.nativeProtection source available) kind side sources dispatched) :
+    (h : supportedExecutionPricing (.nativeProtection source available false) kind side sources dispatched) :
     kind = "BROKER_RECEIPT" ∧ side = "SELL" := h.2.2
+
+theorem short_conditional_protection_requires_actual_buy (source kind side : String) (available dispatched : Int)
+    (sources : List String)
+    (h : supportedExecutionPricing (.nativeProtection source available true) kind side sources dispatched) :
+    kind = "BROKER_RECEIPT" ∧ side = "BUY" := h.2.2
+
+theorem reconciled_liquidation_requires_actual_exit (source kind side : String) (available dispatched : Int)
+    (short : Bool) (sources : List String)
+    (h : supportedExecutionPricing (.reconciledLiquidation source available short) kind side sources dispatched) :
+    kind = "BROKER_RECEIPT" ∧ side = (if short then "BUY" else "SELL") := h.2.2
 
 theorem reconciled_liquidation_requires_actual_sell (source kind side : String) (available dispatched : Int)
     (sources : List String)
-    (h : supportedExecutionPricing (.reconciledLiquidation source available) kind side sources dispatched) :
+    (h : supportedExecutionPricing (.reconciledLiquidation source available false) kind side sources dispatched) :
     kind = "BROKER_RECEIPT" ∧ side = "SELL" := h.2.2
 
 theorem expired_admission_cannot_route (t : ExecutionTiming)
@@ -190,6 +214,9 @@ theorem execution_timing_has_reachable_success : supportedExecutionTiming
     ⟨0, 1, 2, 3, .spotQuote "quote" 0 4, "BROKER_RECEIPT", "BUY", ["quote"], 5, 4, 10⟩ := by decide
 
 theorem conditional_protection_has_reachable_success : supportedExecutionTiming
-    ⟨0, 1, 2, 3, .nativeProtection "approval" 0, "BROKER_RECEIPT", "SELL", ["approval"], 5, 8, 10⟩ := by decide
+    ⟨0, 1, 2, 3, .nativeProtection "approval" 0 false, "BROKER_RECEIPT", "SELL", ["approval"], 5, 8, 10⟩ := by decide
+
+theorem short_conditional_protection_has_reachable_success : supportedExecutionTiming
+    ⟨0, 1, 2, 3, .nativeProtection "approval" 0 true, "BROKER_RECEIPT", "BUY", ["approval"], 5, 8, 10⟩ := by decide
 
 end Bayn

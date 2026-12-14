@@ -63,6 +63,7 @@ systemExtensions:
 patches:
   - file: tengri-runner-arm64.json
   - file: ceph-hdd-write-deadline.yaml
+  - file: cpu-performance-governor.yaml
   - idOverride: 35-12345678-9abc-deff-1234-56789abcdeff-workload-placement
     annotations:
       name: Advertise 100G workload capacity
@@ -193,6 +194,7 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -267,6 +269,33 @@ patches:
       src: 10.244.4.0/23
       dst: 100.100.244.190/32
       table: "100"
+      ---
+      apiVersion: v1alpha1
+      kind: EthernetConfig
+      name: enp1s0f1np1
+      rings:
+        rx: 8192
+        tx: 8192
+      channels:
+        combined: 16
+  - idOverride: 38-12345678-9abc-deff-1234-56789abcdeff-storage-sysctls
+    annotations:
+      description: 100GbE socket buffers, BBR/FQ pacing, and bounded VM dirty writeback on Altra
+      name: Altra 100G network and VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          net.core.rmem_max: "67108864"
+          net.core.wmem_max: "67108864"
+          net.ipv4.tcp_rmem: "4096 131072 67108864"
+          net.ipv4.tcp_wmem: "4096 131072 67108864"
+          net.core.netdev_max_backlog: "65536"
+          net.core.netdev_budget: "600"
+          net.core.default_qdisc: "fq"
+          net.ipv4.tcp_congestion_control: "bbr"
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "536870912"
+          vm.swappiness: "1"
 ---
 kind: Machine
 name: 8bf7ec00-171c-11f1-8000-7cc255f16774
@@ -349,6 +378,14 @@ patches:
       ---
       cluster:
         allowSchedulingOnControlPlanes: true
+        apiServer:
+          extraArgs:
+            oidc-client-id: kubernetes
+            oidc-groups-claim: groups
+            oidc-groups-prefix: 'oidc:'
+            oidc-issuer-url: https://auth.proompteng.ai/realms/master
+            oidc-username-claim: preferred_username
+            oidc-username-prefix: 'oidc:'
         controlPlane: {}
         etcd:
           advertisedSubnets:
@@ -405,6 +442,9 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageGCHighThresholdPercent: 60
+            imageGCLowThresholdPercent: 45
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -458,6 +498,33 @@ patches:
       src: 10.244.0.0/23
       dst: 100.100.244.142/32
       table: "100"
+      ---
+      apiVersion: v1alpha1
+      kind: EthernetConfig
+      name: ens1f1np1
+      rings:
+        rx: 8192
+        tx: 8192
+      channels:
+        combined: 16
+  - idOverride: 38-8bf7ec00-171c-11f1-8000-7cc255f16774-storage-sysctls
+    annotations:
+      description: 100GbE socket buffers, BBR/FQ pacing, and bounded VM dirty writeback on Turin
+      name: Turin 100G network and VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          net.core.rmem_max: "67108864"
+          net.core.wmem_max: "67108864"
+          net.ipv4.tcp_rmem: "4096 131072 67108864"
+          net.ipv4.tcp_wmem: "4096 131072 67108864"
+          net.core.netdev_max_backlog: "65536"
+          net.core.netdev_budget: "600"
+          net.core.default_qdisc: "fq"
+          net.ipv4.tcp_congestion_control: "bbr"
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "536870912"
+          vm.swappiness: "1"
   - idOverride: 36-8bf7ec00-171c-11f1-8000-7cc255f16774-tigerbeetle-storage
     annotations:
       name: Retained Turin TigerBeetle directory
@@ -479,6 +546,7 @@ systemExtensions:
   - proompteng/talos-kata-runtimes
 patches:
   - file: tengri-runner-amd64.json
+  - file: cpu-performance-governor.yaml
   - idOverride: 35-ff115a00-c307-11f0-a28f-648eab3e4100-workload-placement
     annotations:
       name: Reserve Ryzen for compute and local storage
@@ -616,6 +684,7 @@ patches:
           extraConfig:
             featureGates:
               RuntimeClassInImageCriApi: true
+            imageMaximumGCAge: 168h
             maxPods: 500
           nodeIP:
             validSubnets:
@@ -646,6 +715,16 @@ patches:
       auto: 'off'
       hostname: talos-192-168-1-194
       kind: HostnameConfig
+  - idOverride: 38-ff115a00-c307-11f0-a28f-648eab3e4100-storage-sysctls
+    annotations:
+      description: Bounded VM dirty writeback on Ryzen control-plane node
+      name: Ryzen VM writeback sysctls
+    inline: |
+      machine:
+        sysctls:
+          vm.dirty_background_bytes: "67108864"
+          vm.dirty_bytes: "268435456"
+          vm.swappiness: "1"
 kernelArgs:
   - amd_iommu=off
   - amdgpu.gttsize=131072

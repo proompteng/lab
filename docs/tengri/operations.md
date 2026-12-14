@@ -29,11 +29,17 @@ by [the service README](../../services/tengri/README.md) and [slot code](../../s
 The [KVM/TAP design](kvm-tap-design.md) records the acceptance contract. A source merge is not a live cutover.
 
 Each 8 GiB guest uses a 12 GiB host runner reservation, including charged disk/snapshot cache and VMM overhead.
-The former 9 GiB limit killed an awake runner with 2.1 GiB of file cache. Artifact-copy initialization has a separate
-3 GiB limit and a 2 GiB volume. The namespace admits 75 GiB of memory requests and 81 GiB of limits for six runners,
-supervisors, controllers and retained workers. Repeated unchanged lifecycle failures retain their condition transition
-time and wait for the
-controller's retry interval instead of creating another Kubernetes status event.
+The former 9 GiB limit killed an awake runner with 2.1 GiB of file cache. Under sustained buffered home-disk I/O,
+unbounded block-device page cache can still exhaust the 12 GiB cgroup limit during `GFP_NOIO` allocations. On Linux,
+the runner monitors `/sys/fs/cgroup/memory.current` once per second in a non-overlapping background task outside the
+async lifecycle and readiness paths; when usage reaches 10 GiB (leaving 2 GiB for writeback bursts and VMM/kernel
+overhead), it advises `POSIX_FADV_DONTNEED` on only its own private home device (`/dev/tengri-private-home`). This
+sheds clean home-device pages without dropping global caches, changing privileges, or discarding dirty writes.
+Limitations: `POSIX_FADV_DONTNEED` does not evict dirty or writeback pages, anonymous RAM, or non-home file cache, so
+bursts whose non-clean usage still exceeds 12 GiB can still trigger a cgroup OOM. Artifact-copy initialization has a
+separate 3 GiB limit and a 2 GiB volume. The namespace admits 75 GiB of memory requests and 81 GiB of limits for six
+runners, supervisors, controllers and retained workers. Repeated unchanged lifecycle failures retain their condition
+transition time and wait for the controller's retry interval instead of creating another Kubernetes status event.
 
 Never drain, cordon, reboot, relabel, change scheduling on, or reconfigure shared nodes for this migration. Only the
 specifically approved Tengri Pods may be stopped. Leave global Kata RuntimeClasses/extensions and unrelated workloads
@@ -64,14 +70,30 @@ and KVM acceptance pass. No operator-created image alias or digest promotion PR 
 Preserve the MicroVM UID, home PVC UID, filesystem and native operation history. Never submit the accepted input
 again. A Ready pod, journal activity, or a recorded `turn/start` result does not prove the turn completed.
 
-`authorization_required` retains the turn ID and waits for **Resume recovery** or a renewed Stop from the current
-signed-in session. Both controls update authority for the existing run. `needs_reconciliation` retains the same
-identity and backs off to one observation per minute. Neither state releases its conversation or sleep pin.
+`authorization_required` retains the run identity and waits for **Reconnect** or Stop from the current signed-in
+session. Both controls update authority for the existing run. `needs_reconciliation` retains the same identity and
+backs off to one observation per minute. Neither state releases its conversation or sleep pin. A durable rejection
+recorded before the native request was sent lets the existing workflow settle and release both pins.
+If the operation records a kernel boot ID and the retained guest now has a different boot ID, reconciliation can
+settle an unconfirmed outcome after reading native history and receipts. The original operation remains in the
+journal and cannot be resent. The conversation and sleep pins can be released so the user can continue in the same
+chat. The runner records the same proof for older receipts when it replaces the guest binary after reaping the VMM.
+When item history is unavailable, Nanoagent checks the exact thread for a missing native rollout. A temporary history
+failure leaves the original run protected.
 Run-worker probes use HTTP `/healthz` on 8080; the Restate HTTP/2 listener remains on 9080.
 
 The `TengriRunStatusFailures` alert counts reads that exhausted their recovery budget. `TengriRunRecoveryBlocked`
 counts actual blocked observations, excluding workflow replay. Check Ofz audit-commit and Restate WAL-fsync latency
 alongside end-to-end reads; healthy storage and pod readiness do not establish responsive product behavior.
+
+For an authorized rebind to a journal-compatible worker, verify the replacement deployment was registered through
+the normal release and test replay against the previous worker first. Record the original invocation and deployment
+IDs, exact workspace/home/operation binding, and dispatch command count. Pause only the affected invocation, read
+back `Paused` or `Suspended`, then resume the same invocation on the explicit replacement deployment ID. Prefer
+the durable workflow to settle its own run and release its pins. Verify the original invocation and journal remain,
+the dispatch count is unchanged, and the exact conversation claim and sleep pin are released after settlement.
+The [Restate versioning procedure](https://docs.restate.dev/services/versioning#pause-invocations-and-resume-on-a-new-deployment)
+preserves journaled results across compatible deployments.
 
 Before deploying a changed workflow journal, settle existing accepted work on its pinned worker. If native terminal
 receipts cannot be recovered after confirmed VMM termination, an authorized incident repair must:
@@ -196,10 +218,13 @@ requests stay reserved; resident guest RAM is released.
 
 Power & Sleep settings save immediately when the timeout menu changes. Background Codex reads and event-stream
 reconnects, terminal heartbeats, and empty terminal frames do not reset the idle clock. Their control-admission CAS
-still excludes an already claimed sleep. User commands, terminal input/output, and active agent work keep the workspace
-awake. An accepted durable run remains a sleep inhibitor until it reaches a terminal state. A timeout update
-replaces the old deadline atomically. If automatic sleep has already claimed the running workspace, the update fails
-rather than reporting a saved timeout while the committed sleep proceeds; resume before retrying.
+still excludes an already claimed sleep. User commands, terminal input/output, active foreground shell jobs, and active
+agent work keep the workspace awake, and a resumed or recovered workspace receives its full configured idle interval
+after becoming `Ready` (and after the final durable run pin clears). An accepted durable run remains a sleep inhibitor
+until it reaches a terminal state. A timeout update replaces the old deadline atomically. If automatic sleep has already
+claimed the running workspace, the update fails rather than reporting a saved timeout while the committed sleep proceeds;
+resume before retrying. Human sessions use a 2-hour idle timeout and 12-hour absolute cap aligned across Ofz, Keycloak,
+and the BFF, with live terminal input renewing active sessions and passive/background checks excluded from renewal.
 
 A temporary authorization veto pauses an active workspace without clearing its running intent. Execution stays
 stopped while permission is denied; a fresh Ofz permit is required before the saved snapshot resumes automatically.
@@ -516,10 +541,19 @@ proof. Infrastructure health, unit tests, or a fast Firecracker API call do not 
 
 ## Recovery
 
+A lifecycle that loses leadership while a command is in flight fences and reaps Firecracker. If the original
+slot Pod and its disks are still attached, the controller can cold-boot those disks when Ofz again authorizes
+the workspace to run. The runner requires its fenced journal and the same slot allocation. It leaves the Pod,
+home, root disk, and accepted run records in place and discards unusable memory snapshots. A cold boot restarts
+processes, so it does not count as snapshot resume or prove that an interrupted Codex turn completed.
+
 A controller restart leaves existing slot Pods and owned homes intact. A sleeping runner can reopen its committed
-journal only with matching pins and identity. An active runner restart, missing Pod, partition, or incompatible snapshot
-fails closed and retains the claim/home. Fence only that affected old VMM and establish exclusive storage access before
-an explicitly authorized cold replacement. No node drain/reboot or age-based Lease stealing is allowed.
+journal only with matching pins and identity. An active runner restart (including after a runner cgroup OOM kills
+Firecracker and `tengri` while `Awake`), missing Pod, partition, or incompatible snapshot fails closed on every restart
+and retains the claim/home. Never trust an awake journal on restart, skip explicit fencing, or re-submit an accepted
+turn; fence only that affected old VMM, establish exclusive storage access, preserve the original MicroVM and home PVC
+UIDs, and recover only through an explicitly authorized retained-home cold replacement. No node drain/reboot or
+age-based Lease stealing is allowed.
 
 For stuck deletion, inspect the current slot binding, stop receipt, exact Pod UID, home UID, and remaining assets.
 Do not remove the finalizer or claim while VMM termination or writer exclusivity is unproven. Repair the owning source

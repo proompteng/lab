@@ -4,14 +4,16 @@ namespace: forgejo
 resources:
   - server-upgrade-backup.yaml
   - kargo-upgrade-backup.yaml
+  - server-17-backup.yaml
   - postgres-upgrade-backup.yaml
   - admin-sealedsecret.yaml
+  - forgejo-oidc-sealedsecret.yaml
   - postgres-cluster.yaml
   - ingressroute-forgejo-k8s-private.yaml
 helmCharts:
   - name: forgejo
     repo: oci://code.forgejo.org/forgejo-helm
-    version: 17.1.5
+    version: 17.3.3
     releaseName: forgejo
     namespace: forgejo
     valuesFile: values.yaml

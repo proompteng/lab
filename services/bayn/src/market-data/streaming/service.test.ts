@@ -34,6 +34,7 @@ test('readiness validates the owner without transferring a retained cut and pres
           return fail ? Effect.fail(unavailable) : Effect.void
         }),
         read: () => Effect.die('Readiness must not transfer the retained projection'),
+        hasEntryFeature: () => Effect.die('Service readiness must not check entry features'),
         status: Effect.succeed({ epoch: 'source-epoch', ready: false, sequence: 0, bootstrapDeadlineAtMs: null }),
       }),
     ),
@@ -72,6 +73,7 @@ test('reuses an exact captured cut without reconstructing it again and still rej
                 startWakeups: () => Effect.void,
                 check: Effect.void,
                 read: () => Effect.succeed(fixture.cut),
+                hasEntryFeature: () => Effect.succeed(true),
                 status: Effect.succeed({
                   epoch: 'fixture-epoch',
                   ready: true,
@@ -111,6 +113,16 @@ test('reuses an exact captured cut without reconstructing it again and still rej
             const rejected = yield* market.verifyReference(changed).pipe(Effect.result)
             expect(Result.isFailure(rejected)).toBe(true)
             expect(reproduce).toHaveBeenCalledTimes(1)
+
+            const latest = Object.entries(restored.latestQuotes)[0]
+            if (latest === undefined) throw new Error('Missing fixture latest quote')
+            const [symbol, quote] = latest
+            const changedPricing = {
+              ...restored,
+              latestQuotes: { ...restored.latestQuotes, [symbol]: { ...quote, bidPrice: quote.bidPrice + 1 } },
+            }
+            const rejectedPricing = yield* market.verifyReference(changedPricing).pipe(Effect.result)
+            expect(Result.isFailure(rejectedPricing)).toBe(true)
           }).pipe(Effect.provide(live))
         }),
       ).pipe(Effect.provide(Reactivity.layer)),

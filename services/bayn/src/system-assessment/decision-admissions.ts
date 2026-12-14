@@ -29,11 +29,15 @@ export const indexDecisionAdmissionMutations = (mutations: SystemSourceCut['muta
   return { events, routing }
 }
 
-/** A committed admission followed by routing supplies an upper bound, not an invented commit timestamp. */
+/**
+ * A committed admission followed by routing supplies an upper bound, not an invented commit timestamp.
+ * Replay can bound database receipt time separately from simulated routing time.
+ */
 export const decisionAdmissionWitnesses = (
   cut: Pick<SystemSourceCut, 'decisions' | 'protectionIntents' | 'decisionAdmissions' | 'asOf'>,
   generationHash: string,
   { events, routing }: ReturnType<typeof indexDecisionAdmissionMutations>,
+  admissionObservedAsOf = cut.asOf,
 ) =>
   Result.gen(function* () {
     const plans = yield* executionOrderPlans(cut.decisions, cut.protectionIntents)
@@ -50,7 +54,7 @@ export const decisionAdmissionWitnesses = (
       if (
         retained.has(key) ||
         sourceHash !== (yield* canonicalHashV1Result(material)) ||
-        receipt.observedAt > cut.asOf ||
+        receipt.observedAt > admissionObservedAsOf ||
         document === undefined ||
         admitted === undefined ||
         admitted.event.eventType !== MutationEventType.SubmitStarted ||
@@ -81,7 +85,7 @@ export const decisionAdmissionWitnesses = (
         outcome.event.requestHash !== admitted.event.requestHash ||
         outcome.event.sequence <= admitted.event.sequence ||
         route.startedAt < admitted.event.occurredAt ||
-        route.startedAt > cut.asOf
+        route.completedAt > cut.asOf
       )
         return yield* Result.fail(
           new SystemAssessmentError({ message: 'Decision admission does not precede its routed mutation' }),

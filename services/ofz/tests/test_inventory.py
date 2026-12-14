@@ -29,6 +29,41 @@ class InventoryTests(unittest.TestCase):
             ):
                 inventory.main()
 
+    def test_browser_mcp_uses_only_classified_shared_methods(self):
+        read_text = Path.read_text
+        for filename, anchor, change, error in [
+            (
+                "mcp.go",
+                'case "ping":',
+                'case "ping", "test/method":',
+                "browser_mcp: unclassified=.*test/method",
+            ),
+            (
+                "browser_mcp.go",
+                "browserMCP.response(message,",
+                "anotherServer.response(message,",
+                "browser MCP dispatch requires inventory review",
+            ),
+            (
+                "browser_mcp.go",
+                "{computerTool()}",
+                "{computerTool(), previewTool()}",
+                "browser HTTP must expose only the computer tool",
+            ),
+        ]:
+            with self.subTest(filename=filename):
+
+                def inject(path, *args, **kwargs):
+                    content = read_text(path, *args, **kwargs)
+                    if str(path).endswith(f"nanoagent/{filename}"):
+                        self.assertIn(anchor, content)
+                        content = content.replace(anchor, change, 1)
+                    return content
+
+                with patch.object(Path, "read_text", inject):
+                    with self.assertRaisesRegex(AssertionError, error):
+                        inventory.main()
+
     def test_browser_prevalidation_actions_are_classified(self):
         read_text = Path.read_text
         for branch in [
@@ -69,19 +104,34 @@ class InventoryTests(unittest.TestCase):
 
     def test_schema_only_changes_trigger_inventory_for_prs_and_main(self):
         workflow = (inventory.ROOT / ".github/workflows/ofz.yaml").read_text()
-        sections = re.findall(
-            r"(?ms)^  (?:pull_request|push):\n(.*?)(?=^  \w+:)", workflow
+        push_sections = re.findall(r"(?ms)^  push:\n(.*?)(?=^  \w+:|\Z)", workflow)
+        self.assertEqual(len(push_sections), 1)
+        push_paths = re.findall(r"^      - '([^']+)'$", push_sections[0], re.M)
+        self.assertTrue(
+            any(
+                fnmatchcase("apps/landing/src/lib/tengri/schemas.ts", pattern)
+                for pattern in push_paths
+            ),
+            "inventory schema dependency must trigger Ofz validation on main",
         )
-        self.assertEqual(len(sections), 2)
-        for section in sections:
-            paths = re.findall(r"^      - '([^']+)'$", section, re.M)
-            self.assertTrue(
-                any(
-                    fnmatchcase("apps/landing/src/lib/tengri/schemas.ts", pattern)
-                    for pattern in paths
-                ),
-                "inventory schema dependency must trigger Ofz validation",
-            )
+        self.assertRegex(workflow, r"(?m)^  workflow_call:\s*$")
+
+        pr_workflow = (inventory.ROOT / ".github/workflows/pull-request.yml").read_text()
+        pr_ofz_filter = re.search(
+            r"(?ms)^            ofz:\n(.*?)(?=^            \w+:|^\s*\n\s*- name:)",
+            pr_workflow,
+        )
+        self.assertIsNotNone(pr_ofz_filter, "pull-request.yml must define ofz filter")
+        assert pr_ofz_filter is not None
+        pr_paths = re.findall(r"^              - '([^']+)'$", pr_ofz_filter.group(1), re.M)
+        self.assertTrue(
+            any(
+                fnmatchcase("apps/landing/src/lib/tengri/schemas.ts", pattern)
+                for pattern in pr_paths
+            ),
+            "inventory schema dependency must trigger Ofz validation on PRs",
+        )
+        self.assertIn("uses: ./.github/workflows/ofz.yaml", pr_workflow)
 
     def test_new_rpc_fails_before_it_can_be_shipped(self):
         read_text = Path.read_text

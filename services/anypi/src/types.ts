@@ -1,3 +1,5 @@
+import type { AnypiTelemetrySnapshot } from './steering'
+
 export type JsonRecord = Record<string, unknown>
 
 export type PromptVariant = 'minimal' | 'finish-gated' | 'repair-loop' | 'strict-repo'
@@ -116,6 +118,7 @@ export type AnypiStatus = {
   headBranch?: string
   worktree?: string
   model: string
+  effort?: string
   providerModel: string
   thinkingLevel: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
   contextWindow: number
@@ -125,6 +128,7 @@ export type AnypiStatus = {
   promptHash: string
   tools: string[]
   requiredTools: string[]
+  sessionId?: string
   sessionFile?: string
   sessionFiles?: string[]
   commit?: string
@@ -136,5 +140,6 @@ export type AnypiStatus = {
   agentAttempts: number
   validationAttempts: number
   promptChars: number
+  telemetry?: AnypiTelemetrySnapshot
   error?: string
 }

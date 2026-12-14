@@ -4,7 +4,11 @@ import { Result, Schema } from 'effect'
 import { OrderStatus } from '../broker/alpaca/model'
 import { canonicalHashV1Result } from '../hash'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerEvidenceConfig } from '../intraday-replay/broker-checkpoint'
-import { calculateReplayInferenceCosts, registeredReplayInferenceTariff } from '../intraday-replay/inference-costs'
+import {
+  calculateReplayInferenceCosts,
+  registeredReplayInferenceTariff,
+  registeredStrategyReplayInferenceTariff,
+} from '../intraday-replay/inference-costs'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
 import { validateReplayInferenceCalls } from '../intraday-replay/recorded-inference'
 import {
@@ -19,23 +23,39 @@ import { makeOperatingCostReport, OperatingCostEvidenceSchema } from '../operati
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { SystemAssessmentError } from './economics'
-import { validateFrozenCostAllocations } from './cost-allocation'
-import { registeredAllocationMicros, type SystemRegistration, verifyStoredSystemRegistration } from './policy'
+import { validateFrozenCostAllocations, type CostAllocationPlanSchema } from './cost-allocation'
+import {
+  registeredAllocationMicros,
+  isStrategyBoundSystemRegistration,
+  type SystemRegistration,
+  verifyStoredSystemRegistration,
+} from './policy'
 
-export const ReplaySessionCostsSchema = Schema.Struct({
-  policy: Schema.Enum(JevResearchPolicy),
+export const ReplaySessionCostEvidenceSchema = Schema.Struct({
   allocationRuleHash: Sha256Schema,
   asOf: UtcInstantSchema,
   inferenceCalls: Schema.Array(ReplayInferenceCallSchema),
   inferenceTariff: InferenceRateCardSchema,
   sessions: Schema.Array(OperatingCostEvidenceSchema).check(Schema.isMinLength(1)),
 })
+export const ReplaySessionCostsSchema = Schema.Struct({
+  policy: Schema.Enum(JevResearchPolicy),
+  ...ReplaySessionCostEvidenceSchema.fields,
+})
 
 interface ReplayEconomicConfig {
+  readonly stopReplacement?: 'BE30'
   readonly openingCashMicros: string
   readonly feeModel: Pick<ExecutionModel, 'fees'>
   readonly feeMultiplierPpm: number
 }
+
+export const replayEconomicConfig = (config: ReplayBrokerEvidenceConfig): ReplayEconomicConfig => ({
+  openingCashMicros: config.openingCashMicros,
+  feeModel: config.protocol.executionModel,
+  feeMultiplierPpm: config.assumptions.feeMultiplierPpm,
+  ...(config.protocol.stopReplacement === undefined ? {} : { stopReplacement: config.protocol.stopReplacement }),
+})
 
 export interface ReplayFinancialCheckpoint {
   readonly checkpointHash: string
@@ -66,11 +86,7 @@ export const reproduceReplaySessionEconomics = (
     const retained = yield* restoreReplayBrokerCheckpoint(checkpoint, config)
     return yield* reproduceSessionEconomics(
       registration,
-      {
-        openingCashMicros: config.openingCashMicros,
-        feeModel: config.protocol.executionModel,
-        feeMultiplierPpm: config.assumptions.feeMultiplierPpm,
-      },
+      replayEconomicConfig(config),
       retained,
       rawCosts,
       verifiedSources,
@@ -89,22 +105,91 @@ export const reproduceSessionEconomics = (
     const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
     const { registrationHash } = yield* verifyStoredSystemRegistration(registration)
     const costs = yield* Schema.decodeUnknownResult(ReplaySessionCostsSchema, strictParseOptions)(rawCosts)
-    yield* validateOperatingCostWindow(costs.sessions)
-    for (const session of costs.sessions)
-      for (const source of yield* validateFrozenCostAllocations(registration.costAllocationPlans, session))
-        if (!verifiedSources.has(source))
-          return yield* fail('Replay cost allocation basis source has not been verified')
-    yield* validateReplayInferenceCalls(costs.inferenceCalls)
     const definition = registration.policies.find((policy) => policy.policy === costs.policy)
-    if (
-      definition === undefined ||
-      definition.costAllocationRuleHash !== costs.allocationRuleHash ||
-      !verifiedSources.has(costs.allocationRuleHash) ||
-      config.openingCashMicros !== registeredAllocationMicros(registration)
-    )
+    if (definition === undefined)
       return yield* fail('Replay economics differs from the registered allocation or cost rule')
     const first = registration.calendar.sessions[0]
     const last = registration.calendar.sessions.at(-1)
+    if (first === undefined || last === undefined)
+      return yield* fail('Replay accounting does not cover the registered evaluation window')
+    const interval = { startAt: first.openAt, endAt: last.closeAt }
+    const strategyBinding = isStrategyBoundSystemRegistration(registration)
+      ? registration.policies.find((policy) => policy.policy === costs.policy)?.strategyBinding
+      : undefined
+    if (isStrategyBoundSystemRegistration(registration) && strategyBinding === undefined)
+      return yield* fail('Native replay economics requires its registered strategy binding')
+    const tariff = yield* strategyBinding !== undefined
+      ? registeredStrategyReplayInferenceTariff(definition.inferenceRateCard, interval, strategyBinding)
+      : registeredReplayInferenceTariff(
+          definition.inferenceRateCard,
+          interval,
+          costs.policy,
+          registration.obligations.configuration.protocol,
+        )
+    const sessions = yield* reproduceScopedReplayEconomics(
+      {
+        sessions: registration.calendar.sessions,
+        costAllocationPlans: registration.costAllocationPlans,
+        allocationMicros: registeredAllocationMicros(registration),
+        accountBindingHash: definition.accountBindingHash,
+        allocationRuleHash: definition.costAllocationRuleHash,
+        tariff,
+      },
+      config,
+      retained,
+      costs,
+      verifiedSources,
+    )
+    const material = {
+      schemaVersion: 'bayn.replay-session-economics.v1',
+      environment: 'PAPER',
+      evidenceMode: 'COUNTERFACTUAL',
+      registrationHash,
+      definitionHash: yield* canonicalHashV1Result(definition),
+      checkpointHash: retained.checkpointHash,
+      costEvidenceHash: yield* canonicalHashV1Result(costs),
+      asOf: costs.asOf,
+      sessions,
+      complete: sessions.every((session) => session.complete),
+    }
+    return { ...material, evidenceHash: yield* canonicalHashV1Result(material) }
+  }).pipe(
+    Result.mapError(
+      (cause) => new SystemAssessmentError({ message: 'Replay session economics could not be reproduced', cause }),
+    ),
+  )
+
+/** The same fee, ledger and operating-cost proof applies to any independently authenticated replay. */
+export const reproduceScopedReplayEconomics = (
+  scope: {
+    readonly sessions: SystemRegistration['calendar']['sessions']
+    readonly costAllocationPlans: readonly (typeof CostAllocationPlanSchema.Type)[]
+    readonly allocationMicros: string
+    readonly accountBindingHash: string
+    readonly allocationRuleHash: string
+    readonly tariff: typeof InferenceRateCardSchema.Type
+  },
+  config: ReplayEconomicConfig,
+  retained: ReplayFinancialCheckpoint,
+  costs: typeof ReplaySessionCostEvidenceSchema.Type,
+  verifiedSources: ReadonlySet<string>,
+) =>
+  Result.gen(function* () {
+    const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
+    yield* validateOperatingCostWindow(costs.sessions)
+    for (const session of costs.sessions)
+      for (const source of yield* validateFrozenCostAllocations(scope.costAllocationPlans, session))
+        if (!verifiedSources.has(source))
+          return yield* fail('Replay cost allocation basis source has not been verified')
+    yield* validateReplayInferenceCalls(costs.inferenceCalls)
+    if (
+      scope.allocationRuleHash !== costs.allocationRuleHash ||
+      !verifiedSources.has(costs.allocationRuleHash) ||
+      config.openingCashMicros !== scope.allocationMicros
+    )
+      return yield* fail('Replay economics differs from the registered allocation or cost rule')
+    const first = scope.sessions[0]
+    const last = scope.sessions.at(-1)
     if (
       first === undefined ||
       last === undefined ||
@@ -113,24 +198,13 @@ export const reproduceSessionEconomics = (
       retained.state.createdAt > first.openAt
     )
       return yield* fail('Replay accounting does not cover the registered evaluation window')
-    const tariff = yield* registeredReplayInferenceTariff(
-      definition.inferenceRateCard,
-      {
-        startAt: first.openAt,
-        endAt: last.closeAt,
-      },
-      costs.policy,
-      registration.obligations.configuration.protocol,
-    )
-    if ((yield* canonicalHashV1Result(tariff)) !== (yield* canonicalHashV1Result(costs.inferenceTariff)))
+    if ((yield* canonicalHashV1Result(scope.tariff)) !== (yield* canonicalHashV1Result(costs.inferenceTariff)))
       return yield* fail('Replay accounting changed the registered inference tariff')
     const closes = retained.state.sessionCloses
     if (
-      closes.length !== registration.calendar.sessions.length ||
-      closes.some((close, index) => close.sessionDate !== registration.calendar.sessions[index]?.sessionDate) ||
-      costs.sessions.some(
-        (session, index) => session.sessionDate !== registration.calendar.sessions[index]?.sessionDate,
-      )
+      closes.length !== scope.sessions.length ||
+      closes.some((close, index) => close.sessionDate !== scope.sessions[index]?.sessionDate) ||
+      costs.sessions.some((session, index) => session.sessionDate !== scope.sessions[index]?.sessionDate)
     )
       return yield* fail('Replay economics omits, substitutes or reorders registered sessions')
     const fills = retained.state.ledger.fills
@@ -146,7 +220,9 @@ export const reproduceSessionEconomics = (
       OrderStatus.Expired,
       OrderStatus.Rejected,
     ])
-    for (const [index, window] of registration.calendar.sessions.entries()) {
+    // The native checkpoint has already authenticated both links and the zero-fill prior stop.
+    if (config.stopReplacement === 'BE30') terminalStatuses.add(OrderStatus.Replaced)
+    for (const [index, window] of scope.sessions.entries()) {
       const openingCash = BigInt(ledger.cashMicros)
       const firstFill = nextFill
       while (nextFill < fills.length) {
@@ -188,7 +264,7 @@ export const reproduceSessionEconomics = (
         expense === undefined ||
         expense.asOf < window.closeAt ||
         expense.asOf > costs.asOf ||
-        expense.accountBindingHash !== definition.accountBindingHash ||
+        expense.accountBindingHash !== scope.accountBindingHash ||
         (expense.trading !== null &&
           (expense.trading.sourceHash !== financialSourceHash ||
             expense.trading.netPnlAfterExecutionFeesMicros !== executionPnlMicros))
@@ -196,7 +272,7 @@ export const reproduceSessionEconomics = (
         return yield* fail('Replay operating costs have a different policy, evidence cut or trading result')
       const basis = {
         schemaVersion: 'bayn.replay-inference-cost-basis.v1',
-        accountBindingHash: definition.accountBindingHash,
+        accountBindingHash: scope.accountBindingHash,
         sessionDate: window.sessionDate,
         asOf: expense.asOf,
         evidenceHash: yield* canonicalHashV1Result(calls),
@@ -232,21 +308,5 @@ export const reproduceSessionEconomics = (
       return yield* fail('Replay fills or inference charges fall outside the registered session coverage')
     if ((yield* canonicalHashV1Result(ledger)) !== (yield* canonicalHashV1Result(retained.state.ledger)))
       return yield* fail('Replay session aggregation does not reproduce the complete ledger')
-    const material = {
-      schemaVersion: 'bayn.replay-session-economics.v1',
-      environment: 'PAPER',
-      evidenceMode: 'COUNTERFACTUAL',
-      registrationHash,
-      definitionHash: yield* canonicalHashV1Result(definition),
-      checkpointHash: retained.checkpointHash,
-      costEvidenceHash: yield* canonicalHashV1Result(costs),
-      asOf: costs.asOf,
-      sessions,
-      complete: sessions.every((session) => session.complete),
-    }
-    return { ...material, evidenceHash: yield* canonicalHashV1Result(material) }
-  }).pipe(
-    Result.mapError(
-      (cause) => new SystemAssessmentError({ message: 'Replay session economics could not be reproduced', cause }),
-    ),
-  )
+    return sessions
+  })

@@ -16,6 +16,10 @@ if grep -R -n -E "handleClusterAuthError|navigate\\(createRouteURL\\('login'" "$
   exit 1
 fi
 
+if ! grep -Fq "window.open(url, '_blank')" "$WORK_DIR/frontend/src/components/oidcauth/OauthPopup.tsx"; then
+  echo "expected OIDC sign-in to open in a new tab without popup window features" >&2
+  exit 1
+fi
+
 cd "$WORK_DIR/backend"
-go test ./cmd -run 'Test(GetOrCreateConnection|EstablishClusterConnection|GetOrCreateConnection_HTTPWatchStream|Reconnect|Reconnect_WithToken|OIDCTokenRefreshMiddleware|MakeStaticIndexWritable)'
-go test ./pkg/auth -run 'Test(GetCookiePath|GetWebSocketCookiePath|GetBaseCookiePath|SetAndGetAuthCookie|GetAuthCookieChunked|ClearAuthCookie|SetTokenCookieClearsLegacyRootPathChunks|SetTokenCookie_KeepsSessionTTLPastTokenExpiry|GetNewToken_PreHTTPFailures|OIDCTokenRefreshMiddleware)'
+go test ./cmd ./pkg/auth

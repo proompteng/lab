@@ -1,31 +1,45 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: agents
+transformers:
+  - namespace-transformer.yaml
 resources:
   - postgres-upgrade-backup.yaml
+  - agents-audit-ro-db-sealedsecret.yaml
+  - agents-ci-audit-writer-db-sealedsecret.yaml
+  - bayn-research-writer-db-sealedsecret.yaml
+  - ci-audit-db-access.yaml
+  - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
+  - memory-knowledge.yaml
+  - atuin-shared-sealedsecret.yaml
+  - command-history-relay.yaml
+  - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
+  - codex-auth-refresher.yaml
+  - colab-mcp-adc-externalsecret.yaml
+  - workspace-cache-daemonset.yaml
   - hf-router-token-sealedsecret.yaml
   - agents-shell-tunnel-runtime-sealedsecret.yaml
   - agents-shell-tunnel-deployment.yaml
   - agents-shell-tunnel-networkpolicy.yaml
   - agents-shell-omni-externalsecret.yaml
   - agents-shell-bmc-externalsecret.yaml
+  - agents-shell-paperless-secret.yaml
   - codex-secretbinding.yaml
   - codex-agent.yaml
-  - graf-codex-agentprovider.yaml
-  - graf-codex-agent.yaml
-  - codex-spark-agent.yaml
-  - codex-spark-smoke-agentprovider.yaml
-  - codex-spark-smoke-agent.yaml
-  - codex-spark-smoke-agent-system-prompt-configmap.yaml
-  - codex-spark-smoke-implspec.yaml
+  - codex-smoke-agentprovider.yaml
+  - codex-smoke-agent.yaml
+  - codex-smoke-agent-system-prompt-configmap.yaml
+  - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
-  - anypi-eval-agentprovider.yaml
   - anypi-agent.yaml
-  - anypi-eval-agent.yaml
+  - agy-ultra-admission.yaml
+  - agy-ultra-agent.yaml
   - codex-agentprovider.yaml
-  - codex-spark-agentprovider.yaml
+  - runner-steering-service.yaml
+  - agentrun-triage-rbac.yaml
+  - agentrun-triage-networkpolicy.yaml
+  - observability-query.yaml
   - codex-agent-system-prompt-configmap.yaml
   - codex-versioncontrolprovider.yaml
   - codex-orchestrations.yaml
@@ -51,10 +65,40 @@ resources:
   - ingressroute-agents-api.yaml
   - tailscale-service.yaml
   - tailscale-networkpolicy.yaml
+  - auto-ontology-mcp-token-sealedsecret.yaml
+  - ../../../docs/agents/ontology
+  - auto-ontology-networkpolicy.yaml
+  - colab-mcp-networkpolicy.yaml
+  - auto-ontology-db-networkpolicy.yaml
+  - auto-ontology-sync-cronjob.yaml
+  - ci-release-evidence-implspec.yaml
+  - fleet-observability-evidence-implspec.yaml
+  - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
   - alloy-configmap.yaml
   - alloy-deployment.yaml
 replacements:
+  - source:
+      kind: Deployment
+      name: agents-controllers
+      fieldPath: spec.template.spec.containers.0.env.[name=AGENTS_AGENT_RUNNER_IMAGE].value
+    targets:
+      - select:
+          kind: DaemonSet
+          name: agents-workspace-cache
+        fieldPaths:
+          - spec.template.spec.containers.[name=refresh].image
+  - source:
+      kind: Deployment
+      name: agents-controllers
+      fieldPath: spec.template.spec.containers.[name=agents-controllers].image
+    targets:
+      - select:
+          kind: CronJob
+          name: auto-ontology-sync
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.containers.[name=sync].image
   - source:
       kind: SealedSecret
       name: agents-shell-tunnel-runtime
@@ -68,6 +112,49 @@ replacements:
         options:
           create: true
 patches:
+  - target:
+      kind: Deployment
+      name: agents-memory-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-memory-mcp-gateway
+      spec:
+        template:
+          spec:
+            securityContext:
+              fsGroup: 1000
+            # Reach the SPIRE discovery service over the private TLS ingress.
+            hostAliases:
+              - ip: 100.100.244.181
+                hostnames: [oidc.proompteng.ai]
+            containers:
+              - name: gateway
+                ports:
+                  - name: history-relay
+                    containerPort: 8081
+                env:
+                  - name: AGENTS_ATUIN_RELAY
+                    value: enabled
+                  - name: AGENTS_ATUIN_HOME
+                    value: /var/lib/atuin
+                  - name: AGENTS_ATUIN_URL
+                    value: http://atuin.atuin.svc.cluster.local:8888
+                volumeMounts:
+                  - name: atuin
+                    mountPath: /var/lib/atuin
+                  - name: atuin-account
+                    mountPath: /var/run/secrets/atuin-account
+                    readOnly: true
+            volumes:
+              - name: atuin
+                emptyDir:
+                  sizeLimit: 1Gi
+              - name: atuin-account
+                secret:
+                  secretName: atuin-shared
+                  defaultMode: 0440
   - target:
       kind: Deployment
       name: agents-shell
@@ -88,6 +175,9 @@ patches:
                   - name: bmc
                     mountPath: /var/run/secrets/agents-shell-bmc
                     readOnly: true
+                  - name: paperless
+                    mountPath: /var/run/secrets/agents-shell-paperless
+                    readOnly: true
             volumes:
               - name: omni
                 secret:
@@ -100,6 +190,10 @@ patches:
                 secret:
                   secretName: agents-shell-bmc
                   defaultMode: 0440
+              - name: paperless
+                secret:
+                  secretName: agents-shell-paperless
+                  defaultMode: 0440
 helmGlobals:
   chartHome: ../../../charts
 helmCharts:
@@ -110,6 +204,12 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: agents-observability-query
+    files:
+      - nginx.conf=observability-query.nginx.conf
+  - name: agents-workspace-cache-refresh
+    files:
+      - refresh.sh=workspace-cache-refresh.sh
   - name: agents-relay-targets
     files:
       - relay-targets.json
