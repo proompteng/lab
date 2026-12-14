@@ -310,9 +310,31 @@ export type AgentRunDurableOperations = {
   updated_at: Generated<Timestamp>
 }
 
+export type DurableWorkflowStepCheckpoints = {
+  agent_run_uid: string
+  logical_operation_id: string
+  namespace: string
+  agent_run_name: string
+  step_index: number
+  step_name: string
+  iteration: number
+  input_digest: string
+  workspace_uid: string
+  attempt_generation: number
+  phase: string
+  write_outcome: string
+  job_name: string | null
+  job_namespace: string | null
+  job_uid: string | null
+  restate_invocation_id: string | null
+  result_ref_json: JsonValue | null
+  updated_at: Timestamp
+}
+
 export type AgentsDatabase = {
   agent_run_durable_checkpoints: AgentRunDurableCheckpoints
   agent_run_durable_operations: AgentRunDurableOperations
+  durable_workflow_step_checkpoints: DurableWorkflowStepCheckpoints
   agent_swarm_boards: {
     uid: string
     namespace: string
