@@ -18,7 +18,7 @@ const DEFAULT_MEMBER_LEASE_TTL_MS: u64 = 1_800_000;
 const MAX_MEMBER_LEASE_TTL_MS: u64 = 3_600_000;
 const LAUNCH_RECEIPT_TTL_MS: u64 = 120_000;
 
-const RESERVED_CONTROL_PLANE_PRINCIPALS: &[&str] = &[
+pub(crate) const RESERVED_CONTROL_PLANE_PRINCIPALS: &[&str] = &[
     "system:serviceaccount:agents:agents-sa",
     "system:serviceaccount:agents:agents-swarm",
     "system:serviceaccount:agents:agents-provider-admission",

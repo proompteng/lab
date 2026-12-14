@@ -140,6 +140,19 @@ spec:
           podSelector:
             matchLabels:
               tailscale.com/parent-resource: kubernetes-subnet-router
+        # Host-level Tailscale subnet router SNAT addresses (local cni0 .1, Flannel VTEP .0, and 100G inter-node links).
+        - ipBlock:
+            cidr: 10.244.0.0/31
+        - ipBlock:
+            cidr: 10.244.3.0/31
+        - ipBlock:
+            cidr: 10.244.4.0/31
+        - ipBlock:
+            cidr: 10.244.5.0/31
+        - ipBlock:
+            cidr: 10.100.0.11/32
+        - ipBlock:
+            cidr: 10.100.0.12/32
       ports:
         - port: 5432
           protocol: TCP
