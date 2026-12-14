@@ -421,7 +421,7 @@ export const inspectAgyNativeSession = async ({
         ? 'failed'
         : lastStatus === 'CANCELED' || lastStatus === 'INTERRUPTED'
           ? 'interrupted'
-          : lastType === 'PLANNER_RESPONSE' || lastStatus === 'DONE'
+          : lastType === 'PLANNER_RESPONSE' && !lastPlannerHadToolCalls && lastStatus === 'DONE'
             ? 'completed'
             : 'unknown'
 
@@ -604,6 +604,119 @@ export const restoreAgyNativeSessionState = async ({
   }
 
   return { restoredFiles }
+}
+
+export type AgyObservedOrchestratorModels = {
+  readonly observedPlanner?: string
+  readonly observedExecutor?: string
+  readonly handoffObserved: boolean
+}
+
+const EXECUTION_HANDOFF_MARKER = 'Plan mode is off: this turn runs on the execution model'
+
+export const readAgyObservedOrchestratorModels = async ({
+  homeDir,
+  conversationId,
+  signal,
+}: {
+  readonly homeDir: string
+  readonly conversationId: string
+  readonly signal?: AbortSignal
+}): Promise<AgyObservedOrchestratorModels | null> => {
+  signal?.throwIfAborted()
+  if (!isSafeAgyConversationFileId(conversationId)) return null
+
+  const cliHome = resolveAgyCliHome(homeDir)
+  const transcriptPath = assertSafeRelativePath(
+    cliHome,
+    conversationId,
+    `brain/${conversationId}/.system_generated/logs/transcript.jsonl`,
+  )
+  const stat = await lstatOrNull(transcriptPath)
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null
+
+  let rawTranscript: string
+  try {
+    rawTranscript = await readFile(transcriptPath, { encoding: 'utf8', signal })
+  } catch {
+    return null
+  }
+
+  let observedPlanner: string | undefined
+  let observedExecutor: string | undefined
+  let handoffObserved = false
+  let inExecutionPhase = false
+  let sawPlanExitInConversation = false
+
+  for (const rawLine of rawTranscript.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const entryType = asString(parsed.type)
+    if (entryType === 'USER_INPUT') {
+      inExecutionPhase = false
+      continue
+    }
+    if (entryType === 'SYSTEM_MESSAGE') {
+      const content = asString(parsed.content) ?? ''
+      if (content.includes(EXECUTION_HANDOFF_MARKER)) {
+        inExecutionPhase = true
+        sawPlanExitInConversation = true
+      }
+      continue
+    }
+    if (entryType !== 'PLANNER_RESPONSE') continue
+
+    const model = asString(parsed.model)?.trim() || undefined
+    const toolCalls = Array.isArray(parsed.tool_calls) ? parsed.tool_calls.filter(isRecord) : []
+    const toolNames = toolCalls.map((call) => asString(call.name)).filter((name): name is string => Boolean(name))
+    const exitedPlanMode = toolNames.includes('exit_plan_mode')
+    const enteredPlanMode = toolNames.includes('enter_plan_mode')
+
+    if (!inExecutionPhase) {
+      if (
+        sawPlanExitInConversation &&
+        !exitedPlanMode &&
+        !enteredPlanMode &&
+        model &&
+        observedPlanner &&
+        model !== observedPlanner
+      ) {
+        observedExecutor ??= model
+        handoffObserved = true
+        inExecutionPhase = true
+        continue
+      }
+      if (model && (exitedPlanMode || !observedPlanner)) {
+        observedPlanner = model
+      }
+      if (exitedPlanMode) {
+        inExecutionPhase = true
+        sawPlanExitInConversation = true
+      }
+    } else {
+      if (model) {
+        observedExecutor ??= model
+        handoffObserved = true
+      }
+      if (enteredPlanMode) {
+        inExecutionPhase = false
+      }
+    }
+  }
+
+  if (!observedPlanner && !observedExecutor) return null
+  return {
+    ...(observedPlanner ? { observedPlanner } : {}),
+    ...(observedExecutor ? { observedExecutor } : {}),
+    handoffObserved,
+  }
 }
 
 export const resolveAgyRecoveryCapabilities = (options?: AgySessionRecoveryOptions) => ({
