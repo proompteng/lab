@@ -85,6 +85,11 @@ are embedded again. Repeated new inputs are embedded once and mapped back to the
 still requires the full Git manifest and embedding coverage; reuse never publishes a partial corpus. Worker logs report
 `reusedChunks`, `generatedInputs`, and `invalidStored` for each file that reuses or rejects stored vectors.
 
+Reconciliation also checks stored embeddings for unchanged Git files. Missing, mismatched, or zero vectors force
+repair, and final publication and `atlas:verify` require a valid nonzero embedding for every chunk. Fresh provider
+responses containing zero vectors fail immediately. The activity heartbeats during stored-vector validation and
+tags committed file versions with its build ID so retries retain accurate progress when discovering more repairs.
+
 Both MCP and `GET /api/search` use the same fail-closed code-search implementation. The only agent search tool is
 `atlas_code_search`; direct indexing tools, partial backfill CLIs, and the legacy enrichment-search tool are not production
 entrypoints.

@@ -3,7 +3,7 @@ import type { TengriCodexModel } from '@/lib/tengri/codex-models'
 export const codexModelFixtures = [
   {
     model: 'gpt-6.3-astra',
-    displayName: 'GPT-6.3-Astra',
+    displayName: 'GPT-6.3 Astra',
     description: 'Coding and everyday work',
     defaultReasoningEffort: 'low',
     supportedReasoningEfforts: [
@@ -17,8 +17,8 @@ export const codexModelFixtures = [
     ],
   },
   {
-    model: 'gpt-5.6-luna',
-    displayName: 'GPT-5.6 Luna',
+    model: 'gpt-6.2-sol',
+    displayName: 'GPT-6.2 Sol',
     description: 'Focused work',
     defaultReasoningEffort: 'low',
     supportedReasoningEfforts: [

@@ -1,8 +1,8 @@
 # Auto Ontology MCP for AgentRuns
 
-The Agents gateway exposes read-only catalog and observability tools over Streamable HTTP. Codex and Google use
-`/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the 12 catalog tools directly through MCP
-and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
+The Agents gateway exposes read-only catalog and observability tools over Streamable HTTP. Codex and AGY Ultra
+(`agy-ultra`) use `/usr/local/bin/auto-ontology-mcp-bridge` over stdio. AnyPi discovers the 12 catalog tools directly
+through MCP and registers the tools in Pi with the `auto_ontology_` prefix. Each runner sends a rotating projected
 Kubernetes token. The gateway checks the token's audience, provider-specific service account, Pod/Job/AgentRun
 ownership, and active phase. The runner never receives the Auto Ontology API key.
 
@@ -29,8 +29,8 @@ Large responses fail explicitly instead of returning partial data.
 
 ## Galactic observability
 
-Codex and Google AgentRuns with the existing triage identities can investigate any Galactic workload with
-observable signals. Discover the following tools under the same `auto_ontology` MCP server.
+Codex and AGY Ultra (`agy-ultra`) AgentRuns with the existing triage identities can investigate any Galactic workload
+with observable signals. Discover the following tools under the same `auto_ontology` MCP server.
 `get_trace` reports observed service dependencies when a child span and its parent belong to different services.
 The links describe the spans present in that trace and include Kubernetes namespaces when available.
 

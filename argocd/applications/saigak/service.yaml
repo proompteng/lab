@@ -14,3 +14,7 @@ spec:
       port: 11434
       protocol: TCP
       targetPort: 11434
+    - name: interactive
+      port: 11436
+      protocol: TCP
+      targetPort: 11436

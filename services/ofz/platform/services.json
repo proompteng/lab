@@ -76,6 +76,11 @@
       "name": "Proompteng",
       "resources": [
         {
+          "kind": "agents.provider",
+          "id": "agents/agy-ultra",
+          "name": "AGY Ultra personal provider"
+        },
+        {
           "kind": "agents.target",
           "id": "agents/lab",
           "name": "Lab agents"

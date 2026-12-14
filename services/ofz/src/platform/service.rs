@@ -745,6 +745,24 @@ impl PlatformAuthorizationService for Service {
             .await
             .map(Response::new)
     }
+    async fn list_principal_bindings(
+        &self,
+        request: Request<proto::ListPrincipalBindingsRequest>,
+    ) -> Result<Response<proto::ListPrincipalBindingsResponse>, Status> {
+        let peer = transport::peer(&request)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("principal binding administration is busy"))?;
+        agent_providers::list_principal_bindings(
+            &self.database,
+            &self.native,
+            &peer,
+            request.into_inner(),
+        )
+        .await
+        .map(Response::new)
+    }
     async fn put_principal_binding(
         &self,
         request: Request<proto::PutPrincipalBindingRequest>,

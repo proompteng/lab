@@ -245,7 +245,7 @@ does not perform automatic rollback; that feature requires Kargo Enterprise.
 
 Projects use dedicated release namespaces; application workload namespaces do not move. Ofz, Tengri and Proompteng
 share `ofz-release` because their ordered Stages consume one four-image Freight. Torghut and its Webull feed share
-`torghut-release`. Symphony and Symphony-Jangar remain one `symphony-release` Stage. Other apps have independent
+`torghut-release`. Other apps have independent
 Projects, credentials, automatic policies and Freight histories. Stage names and `kargo/<stage>` branches stay stable.
 
 Every Stage runs an Argo Rollouts AnalysisRun after promotion. HTTP checks make read-only requests to the app's
