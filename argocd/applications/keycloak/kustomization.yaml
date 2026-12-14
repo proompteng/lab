@@ -19,6 +19,7 @@ resources:
   - certificate.yaml
   - network-policy.yaml
   - pod-disruption-budget.yaml
+  - kubernetes-cli
   - platform
   - tengri
 configMapGenerator:
