@@ -558,7 +558,10 @@ export const createPostgresAtlasStore = (options: PostgresAtlasStoreOptions = {}
         await ensureMigrations(db)
         await ensureEmbeddingDimensionMatches()
         await ensureChunkEmbeddingDimensionMatches()
-      })()
+      })().catch((error) => {
+        schemaReady = null
+        throw error
+      })
     }
     await schemaReady
   }

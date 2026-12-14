@@ -324,15 +324,17 @@ the new path, size, and revision.
 
 Opening a conversation reads persisted native history with `thread/read` and `includeTurns: false`; it does not
 resume a model session or change its settings. History loading proceeds independently of the model catalog.
-Paginated conversations then load `thread/items/list` and metadata-only
-`thread/turns/list` in ascending pages. Each item carries the event cursor captured with its page; the desktop uses
-that cursor to discard covered replay while retaining updates that arrive after an earlier page. The initial read
-cursor remains the baseline for new items. The controller streams metadata, item pages, and turn pages through `ResumeCodexThread`; the BFF forwards bounded
-NDJSON records and the desktop assembles the complete snapshot. Retrieval is bounded to 90 seconds, 256 pages,
-10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the same aggregate byte budget before
-parsing each page. An explicit completion record is required, and any
-failed or interrupted page fails the restore instead of displaying incomplete history. Threads explicitly marked `legacy` retain the
-single full-history snapshot and cursor contract required by their reconstructed item identities.
+For paginated conversations, `ResumeCodexThread` requests the newest 100 items with `thread/items/list` in
+descending order. It reverses that page for display and returns the native continuation as `olderCursor`.
+**Load earlier messages** sends that cursor on the same thread and prepends the preceding page. The desktop
+keeps the current draft and live turn state. Each read also validates the items against metadata-only
+`thread/turns/list` pages, including active turns without items. Each item keeps its event cursor for replay
+reconciliation. The initial thread read remains the baseline for new items.
+
+The BFF forwards NDJSON records. Each window requires an explicit completion record and is limited to
+90 seconds, 256 pages, 10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the
+aggregate byte budget before parsing each page. A failed page leaves previously loaded messages in place.
+Threads marked `legacy` require a single snapshot because their item identities are reconstructed.
 History retains `control_codex` authorization and fresh policy checks, while reusing bounded observation audit receipts.
 
 The guest pins Codex 0.177.3 in `services/nanoagent/bootstrap-codex.sh` so ChatGPT-backed guests can use
