@@ -133,15 +133,18 @@ extraInitContainers: |
                     'sslmode': 'verify-full',
                     'sslrootcert': 'system',
                     'oauth_issuer': 'https://auth.proompteng.ai/realms/platform',
+                    'oauth_client_id': 'pgadmin',
+                    'oauth_scope': 'openid email',
                 },
             }
             index += 1
 
-        # Remove any legacy plaintext .pgpass files from prior password-based releases.
+        # Remove any legacy plaintext pgpass files from prior password-based releases.
         storage_root = Path('/var/lib/pgadmin/storage')
         if storage_root.exists():
-            for legacy_pgpass in storage_root.rglob('.pgpass'):
-                legacy_pgpass.unlink(missing_ok=True)
+            for legacy_pgpass in storage_root.rglob('*pgpass*'):
+                if legacy_pgpass.is_file():
+                    legacy_pgpass.unlink(missing_ok=True)
 
         output_dir = Path('/var/lib/pgadmin/servers')
         output_dir.mkdir(parents=True, exist_ok=True)
