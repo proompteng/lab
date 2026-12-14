@@ -8,38 +8,11 @@ import { codexThreadTitle, type TengriCodexThreadSummary } from '@/lib/tengri/co
 import { codexModelFixtures } from './codex-models.fixture'
 import { codexEvent } from './codex.fixture'
 
-export const user = {
-  id: '424242',
-  name: 'Ada Lovelace',
-  email: 'ada@example.test',
-  image: null,
-}
+import { readyAgent, user } from './desktop.fixture'
+export { readyAgent, user }
 
 export const desktopOrigin =
   process.env.TENGRI_PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${process.env.TENGRI_PLAYWRIGHT_PORT ?? '3000'}`
-
-export const readyAgent = {
-  id: 'microvm-ada',
-  displayName: 'Tengri',
-  phase: 'ready',
-  architecture: 'amd64',
-  cpuMillis: 4_000,
-  memoryMib: 8_192,
-  workspaceGib: 32,
-  uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-  runtimeEpoch: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-  policyVersion: '1',
-  power: { idleTimeoutMinutes: 60 },
-  nodeName: 'ryzen',
-  message: '',
-  createdAt: '2026-08-26T12:00:00.000Z',
-  readyAt: '2026-08-26T12:00:08.000Z',
-  lastActivityAt: '2026-08-26T12:30:00.000Z',
-  idleDeadline: '2026-08-26T13:30:00.000Z',
-  conditions: [
-    { type: 'Ready', status: 'True', reason: 'GuestReady', message: '', lastTransitionAt: '2026-08-26T12:00:08.000Z' },
-  ],
-}
 
 const workspaceEntries = [
   fileEntry('/workspace/README.md', 418, '2026-08-26T12:02:00.000Z'),
@@ -303,6 +276,12 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
       case 'create-agent':
         agent = { ...readyAgent, displayName: String(action.displayName) }
         result = agent
+        break
+      case 'get-app-publications':
+        result = { prepared: null, published: [] }
+        break
+      case 'find-preview-apps':
+        result = { ports: [], snapshot: '' }
         break
       case 'stat-file': {
         const path = String(action.path)

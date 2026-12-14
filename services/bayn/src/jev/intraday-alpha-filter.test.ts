@@ -2,7 +2,6 @@ import { describe, expect, it } from 'bun:test'
 import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
-import { type Fill, type Order, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import {
@@ -19,25 +18,21 @@ import {
   evaluateSetupEligibilityGate,
   evaluateTimedPostStopCooldownGate,
   intradayAlphaFilterPolicyHash,
-  latestSameSideStopTimestamp,
   timedCooldownIntradayAlphaFilterPolicy,
-  timedCooldownIntradayAlphaFilterPolicyHash,
 } from './intraday-alpha-filter'
 
 describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
   it('validates default and timed-cooldown presets with deterministic SHA-256 hashes', () => {
     const decodedDefault = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(defaultIntradayAlphaFilterPolicy))
     const decodedTimed = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(timedCooldownIntradayAlphaFilterPolicy))
+    const timedHash = Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedTimed))
 
     expect(decodedDefault).toEqual(defaultIntradayAlphaFilterPolicy)
     expect(decodedTimed).toEqual(timedCooldownIntradayAlphaFilterPolicy)
     expect(defaultIntradayAlphaFilterPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(timedCooldownIntradayAlphaFilterPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(defaultIntradayAlphaFilterPolicyHash).not.toBe(timedCooldownIntradayAlphaFilterPolicyHash)
+    expect(timedHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(defaultIntradayAlphaFilterPolicyHash).not.toBe(timedHash)
     expect(Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedDefault))).toBe(defaultIntradayAlphaFilterPolicyHash)
-    expect(Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedTimed))).toBe(
-      timedCooldownIntradayAlphaFilterPolicyHash,
-    )
   })
 
   it('rejects malformed policies (unsorted or duplicate setups, inverted RR bounds, out-of-range fields)', () => {
@@ -235,7 +230,7 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
     })
   })
 
-  describe('evaluateTimedPostStopCooldownGate & latestSameSideStopTimestamp', () => {
+  describe('evaluateTimedPostStopCooldownGate', () => {
     it('enforces exact nanosecond 15m cooldown boundaries and fails closed on future timestamps', () => {
       const stopAt = '2026-12-11T15:46:10.000000000Z'
 
@@ -282,125 +277,6 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
       })
       expect(futureStop.admitted).toBe(false)
       expect(futureStop.rejectionReason).toBe(IntradayAlphaFilterRejectionReason.InvalidCooldownTimestamp)
-    })
-
-    it('derives latest same-session same-side STOP_LIMIT timestamp while ignoring opposite side, limit exits, and prior sessions', () => {
-      const accountId = 'acct-1'
-      const observedAt = '2026-12-11T17:00:00.000Z'
-      const orders: readonly Order[] = [
-        makeOrder({
-          accountId,
-          brokerOrderId: 'stop-long-1',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          orderType: OrderType.StopLimit,
-          observedAt,
-        }),
-        makeOrder({
-          accountId,
-          brokerOrderId: 'stop-long-2',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          orderType: OrderType.StopLimit,
-          observedAt,
-        }),
-        makeOrder({
-          accountId,
-          brokerOrderId: 'stop-short-1',
-          symbol: 'INTC',
-          side: OrderSide.Buy,
-          orderType: OrderType.StopLimit,
-          observedAt,
-        }),
-        makeOrder({
-          accountId,
-          brokerOrderId: 'limit-long-tp',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          orderType: OrderType.Limit,
-          observedAt,
-        }),
-        makeOrder({
-          accountId,
-          brokerOrderId: 'stop-long-prev-day',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          orderType: OrderType.StopLimit,
-          observedAt,
-        }),
-      ]
-      const fills: readonly Fill[] = [
-        makeFill({
-          accountId,
-          fillId: 'f1',
-          brokerOrderId: 'stop-long-1',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          occurredAt: '2026-12-11T15:46:10.000Z',
-        }),
-        makeFill({
-          accountId,
-          fillId: 'f2',
-          brokerOrderId: 'stop-long-2',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          occurredAt: '2026-12-11T16:12:05.123Z',
-        }),
-        makeFill({
-          accountId,
-          fillId: 'f3',
-          brokerOrderId: 'stop-short-1',
-          symbol: 'INTC',
-          side: OrderSide.Buy,
-          occurredAt: '2026-12-11T16:30:00.000Z',
-        }),
-        makeFill({
-          accountId,
-          fillId: 'f4',
-          brokerOrderId: 'limit-long-tp',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          occurredAt: '2026-12-11T16:45:00.000Z',
-        }),
-        makeFill({
-          accountId,
-          fillId: 'f5',
-          brokerOrderId: 'stop-long-prev-day',
-          symbol: 'INTC',
-          side: OrderSide.Sell,
-          occurredAt: '2026-12-10T20:10:00.000Z',
-        }),
-      ]
-
-      expect(
-        latestSameSideStopTimestamp({
-          orders,
-          fills,
-          sessionDate: '2026-12-11',
-          symbol: 'INTC',
-          side: IntradayAlphaSide.Long,
-        }),
-      ).toBe('2026-12-11T16:12:05.123Z')
-
-      expect(
-        latestSameSideStopTimestamp({
-          orders,
-          fills,
-          sessionDate: '2026-12-11',
-          symbol: 'INTC',
-          side: IntradayAlphaSide.Short,
-        }),
-      ).toBe('2026-12-11T16:30:00.000Z')
-
-      expect(
-        latestSameSideStopTimestamp({
-          orders,
-          fills,
-          sessionDate: '2026-12-11',
-          symbol: 'NVDA',
-          side: IntradayAlphaSide.Short,
-        }),
-      ).toBeNull()
     })
   })
 
@@ -666,50 +542,4 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
       )
     })
   })
-})
-
-// Helpers
-const makeOrder = (input: {
-  readonly accountId: string
-  readonly brokerOrderId: string
-  readonly symbol: string
-  readonly side: OrderSide
-  readonly orderType: OrderType
-  readonly observedAt: string
-}): Order => ({
-  schemaVersion: 'bayn.order.v3',
-  accountId: input.accountId,
-  brokerOrderId: input.brokerOrderId,
-  clientOrderId: `cid-${input.brokerOrderId}`,
-  symbol: input.symbol,
-  side: input.side,
-  orderType: input.orderType,
-  timeInForce: TimeInForce.Day,
-  quantityAtoms: '100000000000',
-  filledQuantityAtoms: '100000000000',
-  limitPriceMicros: '55000000',
-  ...(input.orderType === OrderType.StopLimit ? { stopPriceMicros: '55100000' } : {}),
-  status: OrderStatus.Filled,
-  observedAt: input.observedAt,
-})
-
-const makeFill = (input: {
-  readonly accountId: string
-  readonly fillId: string
-  readonly brokerOrderId: string
-  readonly symbol: string
-  readonly side: OrderSide
-  readonly occurredAt: string
-}): Fill => ({
-  schemaVersion: 'bayn.fill.v2',
-  accountId: input.accountId,
-  fillId: input.fillId,
-  brokerOrderId: input.brokerOrderId,
-  clientOrderId: `cid-${input.brokerOrderId}`,
-  symbol: input.symbol,
-  side: input.side,
-  quantityAtoms: '100000000000',
-  priceAtoms: '55000000000',
-  feeMicros: '0',
-  occurredAt: input.occurredAt,
 })

@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,6 +33,7 @@ func TestAppPreviewMCP(t *testing.T) {
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"show_app","arguments":{"port":%d,"path":"/menu"}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"show_app","arguments":{"port":8080}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"computer","arguments":{}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reply_guide","arguments":{}}}
 `, port)
 	var output bytes.Buffer
 	if err := runAppPreviewMCP(strings.NewReader(rpc), &output); err != nil {
@@ -40,12 +43,13 @@ func TestAppPreviewMCP(t *testing.T) {
 		t.Fatalf("unexpected preview activity: %d requests, %s", requests.Load(), output.String())
 	}
 	decoder := json.NewDecoder(&output)
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 6; i++ {
 		var response struct {
 			ID     int
 			Result struct {
 				Instructions      string
 				Tools             []struct{ Name string }
+				Content           []struct{ Text string }
 				StructuredContent *struct {
 					Port int
 					Path string
@@ -63,11 +67,11 @@ func TestAppPreviewMCP(t *testing.T) {
 		result := response.Result
 		switch i {
 		case 1:
-			if !strings.Contains(result.Instructions, "show_app") {
+			if !strings.Contains(result.Instructions, "show_app") || !strings.Contains(result.Instructions, "reply_guide") {
 				t.Fatal("missing preview instructions")
 			}
 		case 2:
-			if len(result.Tools) != 1 || result.Tools[0].Name != "show_app" {
+			if len(result.Tools) != 4 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" || result.Tools[2].Name != "navigate_app" || result.Tools[3].Name != "reply_guide" {
 				t.Fatal("unexpected preview tools")
 			}
 		case 3:
@@ -77,6 +81,10 @@ func TestAppPreviewMCP(t *testing.T) {
 		case 4:
 			if !result.IsError || result.StructuredContent != nil {
 				t.Fatal("failed call advertised an app")
+			}
+		case 6:
+			if result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, "calculator") || result.StructuredContent != nil {
+				t.Fatal("guide must contain examples without advertising an app")
 			}
 		case 5:
 			if response.Error == nil {
@@ -126,5 +134,159 @@ func TestAppPreviewOnlyAnnouncesLocalHTML(t *testing.T) {
 	app.Close()
 	if _, err := showApp(args); err == nil {
 		t.Error("announced a stopped app")
+	}
+}
+
+func TestInspectRejectsNonLocalAndUnboundedInput(t *testing.T) {
+	for _, input := range []string{
+		`{"port":8080}`, `{"port":13337}`, `{"port":13338}`, `{"port":13339}`, `{"port":8443}`, `{"port":5173,"path":"//a.example/"}`,
+		`{"port":5173,"path":"/?token=abc"}`, `{"port":5173,"x":99}`, `{"port":5173,"x":1280,"y":200}`, `{"port":5173,"width":32768}`, `{"port":5173,"height":1}`,
+		`{"port":5173,"javascript":"doSomething()"}`, `{"port":5173,"scrollY":-1}`,
+	} {
+		if _, err := inspectApp(json.RawMessage(input)); err == nil || strings.Contains(err.Error(), "not responding") || strings.Contains(err.Error(), "browser") {
+			t.Errorf("expected request validation for %s, got %v", input, err)
+		}
+	}
+}
+
+func TestSnapshotOnlyUsesBoundedWorkspaceHTML(t *testing.T) {
+	root := t.TempDir()
+	content := []byte("<!doctype html><title>My app</title>")
+	hash := revisionForContent(content)
+	if err := os.WriteFile(filepath.Join(root, "build.html"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := persistPreview(root, 5173, "/menu", "/workspace/build.html", "")
+	if err != nil {
+		t.Fatalf("persist: %s %v", key, err)
+	}
+	registry := filepath.Join(root, ".tengri-previews")
+	manifest, err := os.ReadFile(filepath.Join(registry, key+".json"))
+	var registration struct {
+		Build, Path, Snapshot string
+		Port                  int
+	}
+	if err != nil || key != revisionForContent(manifest)+"-5173" || json.Unmarshal(manifest, &registration) != nil || registration.Path != "/menu" || registration.Port != 5173 || registration.Snapshot != hash || len(registration.Build) != 64 {
+		t.Fatalf("registration: %q %v", manifest, err)
+	}
+	other, err := persistPreview(root, 5173, "/cart", "/workspace/build.html", "")
+	if err != nil || key == other {
+		t.Fatal("distinct app routes cannot share a registration")
+	}
+	file, err := os.ReadFile(filepath.Join(registry, hash+".html"))
+	if err != nil || !bytes.Equal(content, file) {
+		t.Fatalf("snapshot: %q %v", file, err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "out.html"), filepath.Join(root, "escape.html")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/etc/secret.html", "/workspace/../outside.html", "/workspace/escape.html", "/workspace/.tengri/config.html", "/workspace/.env"} {
+		if _, err := persistPreview(root, 5173, "/menu", path, ""); err == nil {
+			t.Fatal("accepted invalid build: " + path)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "build.html"), []byte("SECRET_KEY=hidden"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistPreview(root, 5173, "/menu", "/workspace/build.html", ""); err == nil {
+		t.Fatal("accepted non-HTML build")
+	}
+}
+
+func TestPreparedStaticBuildIsScopedStableAndBounded(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "galaxy", "dist")
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	build := func(port int) (string, staticBuild) {
+		t.Helper()
+		reg, err := persistPreview(root, port, "/", "", "/workspace/galaxy/dist")
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func(path string) []byte {
+			data, err := os.ReadFile(filepath.Join(root, previewFolder, path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		var entry struct {
+			Build    string
+			Snapshot string
+		}
+		if err := json.Unmarshal(read(reg+".json"), &entry); err != nil || entry.Snapshot != "" {
+			t.Fatal("unexpected standalone registration", err)
+		}
+		data := read(entry.Build + ".build.json")
+		var m staticBuild
+		if revisionForContent(data) != entry.Build || json.Unmarshal(data, &m) != nil || m.Name != "galaxy" || len(m.Files) != 2 {
+			t.Fatalf("invalid build: %s", data)
+		}
+		for _, file := range m.Files {
+			ext := ".asset"
+			if file.Path == "index.html" {
+				ext = ".html"
+			}
+			content := read(file.Revision + ext)
+			if len(content) != file.Size || revisionForContent(content) != file.Revision {
+				t.Fatal("unverified asset")
+			}
+		}
+		return entry.Build, m
+	}
+	write("index.html", `<!doctype html><script type="module" src="/assets/app.js"></script>`)
+	write("assets/app.js", "export default 1")
+	v1, b1 := build(5173)
+	same, _ := build(4173)
+	write("assets/app.js", "export default 2")
+	v2, b2 := build(5173)
+	if v1 != same || v1 == v2 || b1.Key != b2.Key || len(b1.Key) != 64 {
+		t.Fatal("the project key must survive a rebuild and the version must track its content")
+	}
+	if _, err := persistPreview(root, 5173, "/", "/workspace/galaxy/dist/index.html", "/workspace/galaxy/dist"); err == nil {
+		t.Fatal("ambiguous build")
+	}
+	for _, folder := range []string{"/workspace", "/workspace/galaxy", "/workspace/galaxy/dist/assets", "/workspace/../dist"} {
+		if _, err := persistPreview(root, 5173, "/", "", folder); err == nil {
+			t.Fatal("accepted source directory", folder)
+		}
+	}
+	for _, name := range []string{".env", "assets/.private.json", "app.js.map", "package.json", "config.yaml", "secrets.json", "data with spaces.js", "too-large.js", "link.js"} {
+		if name == "link.js" {
+			if err := os.Symlink("assets/app.js", filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		} else if name == "too-large.js" {
+			write(name, strings.Repeat("a", maxFileBytes+1))
+		} else {
+			write(name, "no")
+		}
+		if _, err := persistPreview(root, 5173, "/", "", "/workspace/galaxy/dist"); err == nil {
+			t.Fatal("accepted private or unsupported file", name)
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistPreview(root, 5173, "/", "", "/workspace/galaxy/dist"); err == nil {
+		t.Fatal("missing index.html")
+	}
+	write("index.html", "<html></html>")
+	for i := 0; i < maxBuildFiles; i++ {
+		write(fmt.Sprintf("assets/%d.png", i), "x")
+	}
+	if _, err := persistPreview(root, 5173, "/", "", "/workspace/galaxy/dist"); err == nil {
+		t.Fatal("too many assets")
 	}
 }

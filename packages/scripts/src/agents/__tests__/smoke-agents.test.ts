@@ -568,8 +568,9 @@ describe('scheduled AgentRun templates', () => {
 
   it('mounts audience-bound tokens for both providers and configures agy without Colab ADC', () => {
     const dir = 'argocd/applications/agents'
-    for (const name of ['codex', 'google']) {
-      const provider = readYamlObjects(`${dir}/${name}-agentprovider.yaml`)[0]
+    for (const name of ['codex', 'agy-ultra']) {
+      const file = name === 'codex' ? 'codex-agentprovider.yaml' : 'agy-ultra-agent.yaml'
+      const provider = readYamlObjects(`${dir}/${file}`).find((doc) => objectAt(doc, 'kind') === 'AgentProvider')
       const spec = objectAt(provider, 'spec')
       const workload = objectAt(spec, 'workload')
       expect(objectAt(workload, 'serviceAccountToken')).toMatchObject({
@@ -592,7 +593,7 @@ describe('scheduled AgentRun templates', () => {
           : []),
       ])
       expect(JSON.stringify(spec)).not.toContain('colab-mcp-adc')
-      if (name === 'google') {
+      if (name === 'agy-ultra') {
         const input = (objectAt(spec, 'inputFiles') as unknown[]).find(
           (file) => objectAt(file, 'path') === '/root/.gemini/config/mcp_config.json',
         )
@@ -602,20 +603,16 @@ describe('scheduled AgentRun templates', () => {
               command: '/usr/local/bin/auto-ontology-mcp-bridge',
               env: {
                 AGENTS_MCP_IDENTITY_TOKEN_PATH: '/var/run/secrets/agents-auto-ontology-mcp/token',
-                AUTO_ONTOLOGY_MCP_GATEWAY_URL:
-                  'http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp',
               },
             },
             colab: {
               command: '/usr/local/bin/colab-mcp-bridge',
               timeoutSeconds: 990,
-              env: { COLAB_MCP_GATEWAY_URL: 'http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp' },
             },
           },
         })
-        expect(objectAt(spec, 'secretEnv')).toEqual([
-          { name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON', secretName: 'google-adc-auth', key: 'credentials.json' },
-        ])
+        expect(objectAt(spec, 'secretEnv')).toBeUndefined()
+        expect(objectAt(spec, 'adapter')).toMatchObject({ type: 'agy-cli', agy: { adcAuth: false } })
       }
     }
     const kustomization = readYamlObjects(`${dir}/kustomization.yaml`)[0]

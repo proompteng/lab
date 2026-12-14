@@ -50,6 +50,12 @@ const server = createServer((request, response) => {
     response.end(content.subarray(start))
     return
   }
+  if (!request.headers.range) {
+    const full = '{"event":"first"}\n{"event":"last"}\n'
+    response.writeHead(200, { 'content-length': String(Buffer.byteLength(full)) })
+    response.end(full)
+    return
+  }
   response.writeHead(206, { 'content-range': 'bytes 100-199/200' })
   response.end('partial-record\n{"event":"first"}\n{"event":"last"}\n')
 })
@@ -185,7 +191,8 @@ describe('retained runner log transport', () => {
     const f = fixture()
     const key = 'agentruns/agents/run-1/uid-1/logs/runner.log'
     const url = `s3://agents-artifacts/${key}`
-    const sha256 = createHash('sha256').update('{"event":"last"}\n').digest('hex')
+    const fullLog = '{"event":"first"}\n{"event":"last"}\n'
+    const sha256 = createHash('sha256').update(fullLog).digest('hex')
     const deps = {
       ...f.deps,
       storeFactory: () => ({
@@ -225,7 +232,7 @@ describe('retained runner log transport', () => {
                         key,
                         url,
                         sha256,
-                        bytes: 17,
+                        bytes: Buffer.byteLength(fullLog),
                         verifiedReadback: true,
                       },
                     ],
@@ -248,17 +255,70 @@ describe('retained runner log transport', () => {
       logs: '{"event":"last"}\n',
       truncated: true,
       pod: 'run-1-job-pod',
-      artifact: { name: 'runner-log', key, url },
+      artifact: { name: 'runner-log', key, url, sha256 },
     })
     expect(f.kube.get).toHaveBeenCalledWith('secret', 'agents-artifacts', 'agents')
     expect(requests).toEqual([
       {
         path: `/agents-artifacts/${key}`,
         authorization: expect.stringContaining('AWS4-HMAC-SHA256 Credential=test-access/'),
-        range: 'bytes=-524288',
+        range: undefined,
       },
     ])
     expect(f.kube.logs).not.toHaveBeenCalled()
+  })
+
+  it('fails closed when retained runner-log bytes do not match verified receipt sha256', async () => {
+    const f = fixture()
+    const key = 'agentruns/agents/run-1/uid-1/logs/runner.log'
+    const url = `s3://agents-artifacts/${key}`
+    const wrongSha256 = createHash('sha256').update('different-content').digest('hex')
+    const deps = {
+      ...f.deps,
+      storeFactory: () => ({
+        ready: Promise.resolve(),
+        close: f.close,
+        getAgentRunByExternalRunId: async () => ({
+          id: 'record-cred-free-corrupt',
+          agentName: 'agy-ultra',
+          deliveryId: 'delivery-cred-free-corrupt',
+          provider: 'job',
+          status: 'Succeeded',
+          externalRunId: 'run-1',
+          payload: {
+            request: { namespace: 'agents' },
+            resource: {
+              metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+              status: {
+                artifacts: [{ name: 'runner-log', key, url }],
+                runner: {
+                  status: 'succeeded',
+                  telemetry: { podName: 'run-1-job-pod' },
+                  artifacts: {
+                    outputArtifacts: [
+                      {
+                        name: 'runner-log',
+                        key,
+                        url,
+                        sha256: wrongSha256,
+                        bytes: 17,
+                        verifiedReadback: true,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      }),
+    }
+
+    const response = await getAgentRunLogsHandler(
+      new Request('http://test/v1/control-plane/logs?name=run-1&namespace=agents&tailLines=1'),
+      deps,
+    )
+    expect(response.status).toBe(502)
   })
 
   it('rejects unverified declared keys, unknown/mismatched keys, cross-run keys, and out-of-scope namespaces for credential-free runs without reading credentials or S3', async () => {

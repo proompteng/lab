@@ -1,3 +1,4 @@
+import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
 const run = z.strictObject({ runId: z.uuid() })
@@ -63,7 +64,7 @@ export const relayRunToolDefinitions = () =>
   Object.entries(relayRunTools).map(([name, tool]) => ({
     name,
     description: tool.description,
-    inputSchema: z.toJSONSchema(tool.schema, { target: 'draft-7' }),
+    inputSchema: z.toJSONSchema(tool.schema, { target: 'draft-7' }) as Tool['inputSchema'],
     annotations: {
       readOnlyHint: tool.readOnly,
       destructiveHint: name === 'cancel_run',

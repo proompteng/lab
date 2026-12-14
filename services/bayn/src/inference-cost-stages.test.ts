@@ -23,10 +23,10 @@ import {
 import { JevFailure } from './jev/contract'
 import { JevOutcome } from './jev/evidence'
 import {
-  entryCompletionFixture,
-  entryEvaluationRequestFixture,
-  makeConditionalEvaluationReceipt,
-} from './jev/conditional-entry.test-support'
+  conditionalEntryCompletionFixture as entryCompletionFixture,
+  conditionalEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeConditionalEvaluationReceipt,
+} from './jev/retained-sequential-entry.test-support'
 import { readSequentialInferenceCostEvidence } from './jev/sequential-inference-cost-evidence'
 import { JevResolutionStatus, makeJevResolution } from './jev/resolution'
 import { summarizeForwardInferenceExpenses } from './forward-performance/inference-expenses'

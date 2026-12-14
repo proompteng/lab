@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Option, Result, Schema } from 'effect'
+import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
 import { IntentState, OrderSide, OrderType } from '../execution/contracts'
@@ -51,6 +51,54 @@ const FrontierRows = Schema.Array(
     notifications: StrictNonEmptyStringSchema,
   }),
 )
+
+type ReleaseFrontier = typeof FrontierRows.value.Type
+
+const frontierReasons = [
+  ['authorityGenerationHash', 'frontier-authority-generation'],
+  ['authorityVersion', 'frontier-authority-version'],
+  ['cycleVersion', 'frontier-cycle-version'],
+  ['reconciliationId', 'frontier-reconciliation'],
+  ['observationGeneration', 'frontier-observation-generation'],
+  ['brokerEvents', 'frontier-broker-events'],
+  ['mutations', 'frontier-mutations'],
+  ['protectionCommands', 'frontier-protection-commands'],
+  ['latestCommand', 'frontier-latest-command'],
+  ['notifications', 'frontier-notifications'],
+] as const
+
+const readbackRejectionReason = (
+  age: number,
+  maximumObservationAgeMs: number,
+  basis: RetainedReleaseBasis,
+  verified: typeof VerifiedProtectionReleaseSchema.Type,
+) => {
+  if (!Number.isFinite(age)) return 'invalid-age'
+  if (age < 0) return 'clock-skew'
+  if (age >= maximumObservationAgeMs) return 'stale-readback'
+  if (!canonicalJsonEqualV1(basis.command, verified.command)) return 'command-mismatch'
+  if (basis.acceptedAt !== verified.acceptedAt) return 'accepted-at-mismatch'
+  return undefined
+}
+
+const firstFrontierMismatchReason = (expected: ReleaseFrontier, current: ReleaseFrontier) => {
+  for (const [field, reason] of frontierReasons) {
+    const equal =
+      field === 'latestCommand'
+        ? canonicalJsonEqualV1(expected.latestCommand, current.latestCommand)
+        : expected[field] === current[field]
+    if (!equal) return reason
+  }
+  return 'frontier-canonical'
+}
+
+const annotateProtectionReleaseRecord = (outcome: 'recorded' | 'replayed' | 'rejected', reason?: string) =>
+  Effect.suspend(() =>
+    Effect.annotateCurrentSpan({
+      'bayn.protection_release.record.outcome': outcome,
+      ...(reason === undefined ? {} : { 'bayn.protection_release.record.reason': reason }),
+    }),
+  ).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void)))
 
 const ProtectionReleaseEvidence = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.protection-release-proof.v1'),
@@ -213,19 +261,23 @@ export const recordProtectionReleaseProof = (
   withWriterFence(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
-      const { command, acceptedAt, trigger, frontier } = basis
+      const { command, trigger, frontier } = basis
       const age = (yield* Clock.currentTimeMillis) - Date.parse(verified.root.evidence.observedAt)
-      if (
-        !Number.isFinite(age) ||
-        age < 0 ||
-        age >= maximumObservationAgeMs ||
-        !canonicalJsonEqualV1(command, verified.command) ||
-        acceptedAt !== verified.acceptedAt
-      )
+      const rejection = readbackRejectionReason(age, maximumObservationAgeMs, basis, verified)
+      if (rejection !== undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', rejection)
         return undefined
+      }
       const reconciliation = trigger.evidence.portfolio.brokerState.reconciliation
       const current = yield* readReleaseFrontier(sql, command.accountId, trigger.cycleId, reconciliation.reconciledAt)
-      if (current === undefined || !canonicalJsonEqualV1(frontier, current)) return undefined
+      if (current === undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', 'frontier-unavailable')
+        return undefined
+      }
+      if (!canonicalJsonEqualV1(frontier, current)) {
+        yield* annotateProtectionReleaseRecord('rejected', firstFrontierMismatchReason(frontier, current))
+        return undefined
+      }
       const evidence = {
         schemaVersion: 'bayn.protection-release-proof.v1',
         cycleId: trigger.cycleId,
@@ -246,9 +298,20 @@ export const recordProtectionReleaseProof = (
         ON CONFLICT DO NOTHING
         RETURNING proof_id
       `
-      if (inserted !== undefined) return proofId
+      if (inserted !== undefined) {
+        yield* annotateProtectionReleaseRecord('recorded')
+        return proofId
+      }
       const existing = yield* readProtectionReleaseReference(command.accountId, trigger.cycleId, claimId)
-      return existing?.proofId === proofId ? proofId : undefined
+      if (existing?.proofId === proofId) {
+        yield* annotateProtectionReleaseRecord('replayed')
+        return proofId
+      }
+      yield* annotateProtectionReleaseRecord(
+        'rejected',
+        existing === undefined ? 'claim-unavailable' : 'claim-conflict',
+      )
+      return undefined
     }),
   )
 

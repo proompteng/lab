@@ -111,10 +111,12 @@ test('IEX capacity fails closed on bad history and keeps the strongest eligible 
   const one = allocateIntradayPortfolio(risk, all.toReversed(), { ...account, reservedSymbols })
   expect(one.streams.symbols).toHaveLength(10)
   expect(one.entries.map((e) => e.decision.candidate)).toEqual([all[0].candidate])
+  const first = account.streams[0]
+  if (first == null) throw new Error('Expected an acknowledged opening stream')
   for (const malformed of [
-    { ...account.streams[0], channels: 33 },
-    { ...account.streams[0], symbols: [...account.streams[0].symbols, 'QQQ'] },
-    { ...account.streams[0], symbols: ['SPY'] },
+    { ...first, channels: 33 },
+    { ...first, symbols: [...first.symbols, 'QQQ'] },
+    { ...first, symbols: ['SPY'] },
   ])
     expect(() =>
       allocateIntradayPortfolio(risk, all, { ...account, streams: [malformed, ...account.streams.slice(1)] }),
@@ -173,6 +175,52 @@ test('an incomplete return history cannot borrow a future day; a cap veto cannot
   const toxic = decisions(five.screened, { ...clean, intact: 0.3 })
   expect(allocateIntradayPortfolio(risk, toxic, five.account).entries).toEqual([])
   expect(() => allocateIntradayPortfolio(risk, [], { ...five.account, grossCapBps: 20_001 })).toThrow()
+  const openingDecision = decisions(opening.screened)[0]!
+  if (openingDecision.candidate.intentUnits !== 'shares') throw new Error('Expected opening candidate')
+  expect(
+    allocateIntradayPortfolio(
+      opening.risk,
+      [{ ...openingDecision, candidate: { ...openingDecision.candidate, leaders: [] } }],
+      opening.account,
+    ).entries,
+  ).toEqual([])
+  expect(
+    allocateIntradayPortfolio(
+      opening.risk,
+      [{ ...openingDecision, candidate: { ...openingDecision.candidate, qqqIntentShares: 1 } }],
+      opening.account,
+    ).entries,
+  ).toEqual([])
+  expect(() => allocateIntradayPortfolio(opening.risk, [openingDecision, openingDecision], opening.account)).toThrow()
+  expect(() =>
+    allocateIntradayPortfolio(
+      opening.risk,
+      [{ ...openingDecision, verdict: 'neutral', jevMultiplierBps: 12_500 }],
+      opening.account,
+    ),
+  ).toThrow()
+  expect(() =>
+    allocateIntradayPortfolio({ ...opening.risk, weights: [0.25, 0.25, 0.25, Number.NaN] }, [], opening.account),
+  ).toThrow()
+  // Simultaneous opposing LONG and SHORT slots on the same symbol never co-allocate in one netting cohort.
+  const fiveLong = decisions(five.screened)[0]!
+  const fiveShort = decisions(checkpoint(14, -1).screened).find(
+    (d) => d.candidate.symbol === fiveLong.candidate.symbol,
+  )!
+  const opposing = allocateIntradayPortfolio(
+    five.risk,
+    [
+      { ...fiveLong, compositePriority: 200 },
+      {
+        ...fiveShort,
+        candidate: { ...fiveShort.candidate, slot: fiveLong.candidate.slot + 1 },
+        compositePriority: 100,
+      },
+    ],
+    five.account,
+  )
+  expect(opposing.entries).toHaveLength(1)
+  expect(opposing.entries[0]!.decision.candidate.side).toBe('LONG')
 })
 
 test('property: aggregate weight per symbol never exceeds 20%, including repeated hedges, working orders and Jev tilt', () => {

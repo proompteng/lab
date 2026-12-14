@@ -23,12 +23,15 @@ import expenseSourceQueue from '../../migrations/0173_inference_expense_source_q
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import jevOnlyInference from '../../migrations/0172_jev_only_inference'
 import datedExecutionFees from '../../migrations/0171_dated_execution_fees'
-import * as observedChartStages from '../jev/retained-observed-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages as retainedChartStages,
+  retainedObservedChartStages as observedChartStages,
+} from '../jev/retained-chart-questions'
 import { retainedIntradayExecutionModel } from '../strategy/intraday-market'
 import candidateEntryEvidence from '../../migrations/0166_candidate_entry_evidence'
 import chartStructureBeforeFunding from '../../migrations/0167_chart_structure_before_funding'
 import observedResistance from '../../migrations/0165_observed_resistance'
-import * as retainedCandidateChartStages from '../jev/retained-candidate-staged-chart-questions'
 import {
   jevProtocolSchemaForQuestionPolicy,
   RetainedJevProtocolV30Schema,
@@ -39,7 +42,6 @@ import {
   RetainedJevProtocolV35Schema,
   RetainedJevProtocolV36Schema,
 } from '../jev/protocol'
-import * as retainedChartStages from '../jev/retained-filtered-staged-chart-questions'
 import focusedEntryEvidence from '../../migrations/0164_focused_entry_evidence'
 import equityBenchmarkContext from '../../migrations/0162_equity_benchmark_context'
 import cryptoHistoryContext from '../../migrations/0161_crypto_history_context'
@@ -72,11 +74,14 @@ import { CycleStoreLive } from '../cycle/store/postgres'
 import { EntryInferenceJournal, type EntryHandoff } from '../jev/entry-inference'
 import { makeChartDispatchClaim, makeChartTerminalReceipt } from '../jev/chart-checkpoint'
 import {
+  conditionalEntryCompletionFixture as conditionalCompletionFixture,
+  decodeSequentialEvaluationRequest,
+  fundedChartInferenceFixture,
+  fundedEntryCompletionFixture as fundedCompletionFixture,
   makeFundedEvaluationRequest,
-  entryCompletionFixture as fundedCompletionFixture,
-  chartInferenceFixture as fundedChartInferenceFixture,
-  makeFundedEvaluationReceipt,
-} from '../jev/funded-entry.test-support'
+  makeSequentialEvaluationReceipt as makeConditionalEvaluationReceipt,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from '../jev/retained-sequential-entry.test-support'
 import {
   entryEvaluationRequestFixture,
   nativeChartInference,
@@ -99,14 +104,7 @@ import { JevPurpose } from '../jev/portfolio'
 import { makeNativeChartEvidence } from '../jev/chart-evidence'
 import { makeInitialChartStageRequest } from '../jev/staged-chart-questions'
 import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
-import {
-  entryCompletionFixture as conditionalCompletionFixture,
-  makeConditionalEvaluationReceipt,
-} from '../jev/conditional-entry.test-support'
-import {
-  decodeConditionalEvaluationRequest,
-  retainedConditionalQuestionPolicyHash,
-} from '../jev/sequential-inference-cost-evidence'
+import { retainedConditionalQuestionPolicyHash } from '../jev/sequential-inference-cost-evidence'
 import { verifyEntryInferenceSource } from '../jev/entry-inference-input'
 import { JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { nativeJevFixture, nativeJevInference } from '../jev/native.test-support'
@@ -195,10 +193,13 @@ const conditionalMaterial = {
   requestHash: Result.getOrThrow(verifyEntryInferenceSource(conditionalInput)).requestHash,
 }
 const conditionalRequest = Result.getOrThrow(
-  decodeConditionalEvaluationRequest({
-    ...conditionalMaterial,
-    requestId: Result.getOrThrow(canonicalHashV1Result(conditionalMaterial)),
-  }),
+  decodeSequentialEvaluationRequest(
+    {
+      ...conditionalMaterial,
+      requestId: Result.getOrThrow(canonicalHashV1Result(conditionalMaterial)),
+    },
+    'bayn.entry-inference-input.v3',
+  ),
 )
 const conditionalCompletion = conditionalCompletionFixture(conditionalRequest)
 const conditionalReceipt = Result.getOrThrow(

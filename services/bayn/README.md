@@ -599,6 +599,11 @@ failed cut is memoized across passes. Unprojected broker health retains its inde
 Individual order recovery, filtered historical queries, asset metadata and calendar requests retain direct read access.
 There is no refresh-on-miss path for normal submission.
 
+Bayn requests gzip for nested order history pages. The Node client decodes a compressed page inside the
+original read deadline and rejects corrupt responses or pages that expand beyond 4 MiB. Both compressed
+and plain responses use the same JSON content hash, schema checks and quota evidence. The read span
+records `broker.order_page.gzip`. Open-order checks, individual lookups and writes keep their original transport.
+
 Order history uses descending submission timestamps with an exclusive `until` cursor. A full page retains only
 the complete newer timestamp groups and rereads its entire oldest group on the next page, including any siblings
 hidden beyond the provider's page boundary. Original timestamp precision and response evidence remain intact.
@@ -2020,6 +2025,12 @@ retries keep an earlier outstanding deadline. Broker publications, inference com
 startup, readiness or recovery events can still wake the owner immediately. Provider timeouts and
 unrelated decision failures do not acquire this marker from their message text, and every retry
 performs the normal fresh financial checks.
+
+A blocked pass with that marker and a known broker snapshot also asks the observation owner to
+refresh the rejected snapshot. The owner accepts only the current revision and snapshot hash.
+It keeps the existing projection and broker quota deadline, coalesces requests behind any pending
+capture and leaves the controller's recovery deadline intact. Only a new publication can trigger
+a broker wake through this path.
 
 For equities, the first observation is one minute and two seconds after the exchange opens, bounded below
 by submission opening. Continuous crypto admissions immediately use their completed rolling history; their first

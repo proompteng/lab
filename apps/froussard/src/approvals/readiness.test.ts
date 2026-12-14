@@ -57,29 +57,48 @@ describe('durable approval readiness', () => {
     )
     expect(await api.run()).toMatchObject({ headSha: pull.headSha })
   })
-  it.each([{ draft: true }, { state: 'closed' }, { merged: true }, { mergeableState: 'dirty' }, { headSha: '' }])(
-    'blocks unsafe pull state %j',
-    async (change) => {
+  it.each([
+    { draft: true },
+    { state: 'closed' },
+    { merged: true },
+    { mergeableState: 'dirty' },
+    { mergeableState: 'behind' },
+    { authorLogin: 'tuslagch' },
+    { headSha: '' },
+  ])('blocks unsafe pull state %j without reading threads, checks, or reactions', async (change) => {
+    const api = fixture()
+    api.service.fetchPullRequest.mockReturnValue(Effect.succeed({ ok: true, pullRequest: { ...pull, ...change } }))
+    expect(await api.run()).toBeNull()
+    expect(api.service.listPullRequestReviewThreads).not.toHaveBeenCalled()
+    expect(api.service.listPullRequestBlockingChecks).not.toHaveBeenCalled()
+    expect(api.service.issueHasReaction).not.toHaveBeenCalled()
+  })
+  it.each(['queued', 'in_progress', 'failure'])(
+    'blocks CI that is %s without reading reactions',
+    async (conclusion) => {
       const api = fixture()
-      api.service.fetchPullRequest.mockReturnValue(Effect.succeed({ ok: true, pullRequest: { ...pull, ...change } }))
+      api.service.listPullRequestBlockingChecks.mockReturnValue(
+        Effect.succeed({ ok: true, checks: [{ name: 'CI', conclusion }] }),
+      )
       expect(await api.run()).toBeNull()
+      expect(api.service.listPullRequestBlockingChecks).toHaveBeenCalledWith(
+        expect.objectContaining({ stopOnBlockingCheck: true }),
+      )
+      expect(api.service.issueHasReaction).not.toHaveBeenCalled()
     },
   )
-  it.each(['queued', 'in_progress', 'failure'])('blocks CI that is %s', async (conclusion) => {
-    const api = fixture()
-    api.service.listPullRequestBlockingChecks.mockReturnValue(
-      Effect.succeed({ ok: true, checks: [{ name: 'CI', conclusion }] }),
-    )
-    expect(await api.run()).toBeNull()
-  })
-  it('blocks unresolved threads and a missing thumbs-up reaction', async () => {
+  it('blocks unresolved threads without reading checks or reactions and still enforces thumbs-up', async () => {
     const api = fixture()
     api.service.listPullRequestReviewThreads.mockReturnValueOnce(
       Effect.succeed({ ok: true, threads: [{ summary: 'Fix this' }] }),
     )
     expect(await api.run()).toBeNull()
+    expect(api.service.listPullRequestBlockingChecks).not.toHaveBeenCalled()
+    expect(api.service.issueHasReaction).not.toHaveBeenCalled()
     api.service.issueHasReaction.mockReturnValue(Effect.succeed({ ok: true, hasReaction: false }))
     expect(await api.run()).toBeNull()
+    expect(api.service.listPullRequestBlockingChecks).toHaveBeenCalledTimes(1)
+    expect(api.service.issueHasReaction).toHaveBeenCalledTimes(1)
   })
   it.each([
     'fetchPullRequest',

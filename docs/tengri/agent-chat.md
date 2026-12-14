@@ -44,24 +44,132 @@ Chat, Finder, Code, Terminal, and the app preview share the guest home and `/wor
 ## Preview an app while Codex builds it
 
 Ask Codex to build or edit a web app. Once the development server serves HTML, Codex can open the app beside
-the conversation with `tengri_preview.show_app`. Its **Preview** link stays in the transcript. Only a successful
-tool result for the current thread opens the pane automatically. Restoring a saved conversation leaves its links
-available for you to open. URLs in ordinary messages and command output do not launch apps.
+the conversation with `tengri_preview.show_app`. The successful tool result also leaves a **Preview** link in the
+transcript. Ask Codex to switch apps or revisit a route with `tengri_preview.navigate_app` (for example,
+`localhost:5174/play`). Only a verified local HTML response can open. URLs in ordinary messages and command
+output never launch apps.
+
+A recognized development server launch or an explicit **Preview** request can check ports 5173, 5174, 5175, 3000 and
+4173 in the signed-in workspace. A single confirmed app opens automatically. If you already have an app open,
+a new launch can switch to one newly discovered server. When there are several, use **Switch app** beside the
+address to choose a port. A conversation can contain more than one project. Keep a separate build folder
+for each app. When you switch back to an app opened with a prepared build, its publication controls stay
+with that build. If you switch desktop windows during discovery, the check resumes when you return.
+
+When a thread has a registered app, restoring the conversation checks just that app. If the server is offline and
+Codex saved a self-contained HTML build, the pane opens it as **Saved preview**. Use **Check live app** to reconnect.
+Saved builds stay private inside the workspace. They contain the UI and its bundled assets. API routes, external
+resources and live updates require the server. A historical link alone never launches a stale port.
 
 - To open a server yourself, choose **Preview** in the chat header, enter a port such as `5173` or a local HTTP
   address such as `localhost:5173/menu`, and press Enter. The port belongs to the workspace. The app stays private.
 - Drag the divider or focus it and use the arrow keys. Double-click it to reset the split. Choose **Desktop**,
   **Tablet**, or **Phone** to check a fixed viewport. Choose the same size again to fit the pane. A narrow window
   shows one pane at a time and uses a size menu.
+- Choose **Comment on preview**. Click an element or drag over any area. Use the arrow keys and Enter to
+  position a pin with the keyboard. Open **Selection details** to review the local route, viewport size, coordinates,
+  structural selector and label. Enter sends the comment, Shift+Enter inserts a line break and Escape cancels.
+  A separate chat draft stays intact. Comments can steer an active turn. Form values, query strings, fragments and
+  raw HTML stay out of this context.
 - Choose **Select element**, then click part of the app to attach it to your draft. Press Escape to cancel.
   Expand the attachment to review the CSS selector, local port and preview width, or remove it with **×**.
   Describe the change and send when ready. The selection includes no page text or form values.
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
 - Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
-  connection renewals leave the idle timer unchanged.
+  connection renewals leave the idle timer unchanged. Open **Settings → Power & Sleep** to see the current
+  interval, last reported activity and next scheduled idle check. Work in progress can defer the check.
+  The sleeping screen reports inactivity only when the controller recorded an idle stop for this runtime.
+  A saved interval or a past deadline alone cannot establish why a workspace stopped.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
-  If the server stops, restart it in the workspace and choose **Retry preview**.
+  If the server stops, the preview briefly retries the current route while you restart it. Choose **Retry preview**
+  to try again immediately. If a local stylesheet or script fails to load, the page stays open with a reload option.
+
+### Publish a static app
+
+**Publish** in the preview toolbar puts the prepared build on a public HTTPS subdomain with one click.
+Anyone with the link can open it. Use the arrow beside the button to review the app name, files and
+total size before publishing. Check for private data, credentials and third-party keys in the compiled
+files. When no build is ready, **Ask Codex to prepare** sends a build request and keeps the result private.
+
+The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
+same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
+site online. To revoke the link, open **Live** or **Published apps** and confirm **Unpublish**. Publishing
+again after removal creates a different address. You can manage existing sites in Settings under
+the workspace details or from the sleeping workspace screen. Sleep preserves published sites. Deleting the
+workspace removes its sites and files.
+
+For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
+For a multi-file app, run the production build and supply `buildDir` instead, for example
+`{"port":5173,"buildDir":"/workspace/gallery/dist"}`. Use a generated `dist`, `out` or `build` folder with
+an `index.html` at the root. The entry file path identifies the project even if its port changes.
+The guest saves a private, content-addressed file list. Only an explicit publish action copies that
+revision to the controller's publication store. No inbound connection to the guest is required.
+
+Sites support local JavaScript modules, CSS, fonts, images, audio, video and model assets. Use site-relative
+paths with URL-safe names. Hidden files, links, source maps, package metadata and private routes are
+excluded from the accepted formats. Builds that contain them are rejected. Each workspace can host
+12 sites, each up to 128 files, 4 MiB per file and 12 MiB total. The public host serves static files
+with an isolated browser origin. Backend processes, cookies, persistent browser storage, forms, workers
+and external network dependencies are unavailable. A live workspace preview can use features that the
+public host restricts. Test a self-contained build before sharing its link.
+
+### Use the right pane
+
+Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
+Choose a result with the arrow keys and Enter. A local address opens in the private preview. A web address
+opens in the workspace's Chrome browser. Use its address bar and tabs as usual. The **…** menu opens the
+browser without entering a URL or checks for running apps again.
+
+- **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
+- **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
+- **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
+- **Files** opens a reader alongside the conversation. Expand folders in **All files** or filter the
+  workspace by name. Selecting a file opens it in a tab. Use the folder button to hide or reopen the tree.
+  Read highlighted source, switch Markdown between source and preview, or inspect images and media.
+  **Changed files** and **Show changes** use the latest file patches in this conversation. They can include
+  deleted files and do not represent the whole Git working tree. The desktop's Finder remains separate.
+
+Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the **×** inside
+its tab. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+
+### Develop Tengri inside Tengri
+
+In a checkout with dependencies installed, run `bun run --cwd apps/landing dev:preview`. The local UI
+preview binds to `127.0.0.1:4173`. Pass a different port as the last argument if needed. Wait for the first
+page to compile, then open `4173` in the outer chat's **Preview**. Codex can open it with
+`tengri_preview.show_app`. The general-purpose `inspect_app` tool blocks sockets and writes. For the local
+Tengri desktop, use `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --selector '[aria-label="New conversation"]'`.
+This starts an isolated browser, waits for the desktop, and prints a screenshot path, bounds and computed styles.
+Use `--x` and `--y` in place of the selector to check a point at the same viewport size as the comment.
+
+The inner desktop runs the checkout's actual Next.js UI with sample identity and workspace data. It has
+no production session. Guest commands, real messages and account changes are unavailable there.
+Use **Comment on preview** in the outer window to select an inner control and send feedback to the
+agent editing the checkout. Save a change in `apps/landing/src`, wait for Fast Refresh, and inspect
+the same control again. Stop the development preview with Ctrl+C.
+
+To exercise real chat rendering with local sample history, start
+`bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
+Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
+The special route and the three conversations exist only in this development mode. To inspect the
+first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+
+## Interactive responses
+
+Ask for a comparison, a chart, a calculator or a checklist in the conversation. The assistant can read
+`tengri_preview.reply_guide` for the supported [reply formats](../../services/nanoagent/reply-guide.md).
+Use Markdown for headings, links, task lists, tables, code, equations, image galleries and Mermaid diagrams.
+Tables support filtering, sorting and downloading the current rows as CSV. For a chart, focus the plot
+and press the arrow keys to inspect values, or choose **Data** to see the measurements as a table.
+
+Interactive blocks require a closed `tengri` fence in an assistant message with a supported JSON object.
+Unfinished and invalid blocks retain their original data. Controls work locally while the response is
+mounted. Save or copy edits before leaving the chat. A suggested question appends to your draft and
+waits for you to send it. External links require a click. These blocks do not execute scripts, connect to
+live feeds or publish apps. Information cards and maps show the data in the response. The map uses
+a bundled outline from [Natural Earth](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/).
 
 ## Model and reasoning selection
 
@@ -171,6 +279,10 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
 - If the requested sequence is older than the replay window, Nanoagent emits `tengri/replayWarning`. The browser then
   resumes the authoritative thread, restores its transcript, and recovers any still-active turn before accepting more
   input.
+- If a parsed event is too large for desktop replay, the browser refreshes saved history for a gap newer than its
+  snapshot. It skips gaps the snapshot already covers. Protocol input errors and approval requests remain visible.
+- When a run needs fresh authorization, choose **Reconnect**. You can edit your draft or stop the run while waiting.
+  Tengri leaves the draft unsent until you submit it after reconnecting.
 - Completed item notifications replace their streamed deltas. Full plan and aggregate diff notifications replace the
   prior snapshot for the same thread and turn.
 - A resolved approval removes the matching pending approval card. The UI presents only the decisions advertised by the
@@ -222,6 +334,14 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
   the existing conversation-history contract, verifies PNG/JPEG/WebP content within 4 MiB, and retains history's
   retrieval bounds. It does not read arbitrary files from the Codex home. Markdown image previews share the four-image
   budget with workspace images.
+- For a private download, save a regular file in `/workspace/Downloads` and link it in an assistant reply,
+  for example `[Review](sandbox:/workspace/Downloads/motion.mp4)`. Encode spaces in filenames as `%20`.
+  A paragraph containing only file links becomes a file list. Supported audio and video open on request.
+  Downloading and seeking require a running workspace and the signed-in owner's access. The file is read from
+  the current workspace, so moving it or deleting it breaks the link. The link does not publish a copy.
+- The desktop reads download ranges in 2 MiB chunks. It checks the content digest and pins one guest file
+  version per transfer. If the file changes, restart the download. Hidden paths and symlinks are excluded.
+  HTML and SVG files download as attachments. The editor, saved preview and publication limits stay separate.
 - Unscoped native SQLite diagnostic-log loss notices are recorded as operational warnings, once per event-stream
   connection. Their native events and cursors are retained; conversation rendering omits the CLI-only guidance.
   Scoped warnings, provider warnings and turn failures remain visible.

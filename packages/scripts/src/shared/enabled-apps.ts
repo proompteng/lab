@@ -63,8 +63,6 @@ const earlyNixImageApps = new Set([
   'proompteng',
   'relay',
   'sag',
-  'symphony',
-  'symphony-jangar',
   'synthesis',
   'torghut',
 ])
@@ -85,16 +83,12 @@ const appToNixAttr = new Map<string, string>([
   ['proompteng', 'proompteng-image'],
   ['relay', 'relay-image'],
   ['sag', 'sag-image'],
-  ['symphony', 'symphony-image'],
-  ['symphony-jangar', 'symphony-image'],
   ['synthesis', 'synthesis-image'],
   ['agents', 'agents-codex-runner-image'],
   ['torghut', 'torghut-image'],
 ])
 
-const appToBuildScriptPath = new Map<string, string>([
-  ['symphony-jangar', 'packages/scripts/src/symphony/build-image.ts'],
-])
+const appToBuildScriptPath = new Map<string, string>()
 
 const appToWorkflowPaths = new Map<string, string[]>([
   [
@@ -115,7 +109,6 @@ const appToWorkflowPaths = new Map<string, string[]>([
   ['opencode', ['.github/workflows/opencode-build-push.yml']],
   ['relay', ['.github/workflows/relay.yml']],
   ['tengri', ['.github/workflows/tengri-images.yml']],
-  ['symphony-jangar', ['.github/workflows/symphony-build-push.yaml']],
 ])
 
 const manifestOnlyRepoImageApps = new Map<string, string>([

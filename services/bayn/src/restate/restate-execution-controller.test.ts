@@ -989,6 +989,70 @@ test.each([
   },
 )
 
+test.each([
+  { operation: 'reconcile', absent: true, snapshot: true },
+  { operation: 'build-decision', absent: true, snapshot: true },
+  { operation: 'reconcile', absent: true, snapshot: false },
+  { operation: 'reconcile', absent: false, snapshot: true },
+] as const)(
+  'broker refresh for $operation requires a rejected cut and known publication ($absent, $snapshot)',
+  async ({ operation, absent, snapshot }) => {
+    const hash = '9'.repeat(64)
+    const completedAt = '2026-08-13T18:00:00.000Z'
+    const nextWakeAt = '2026-08-13T18:00:30.000Z'
+    let state = controllerStateFixture(snapshot ? { lastBrokerSnapshotHash: hash } : {})
+    const deliveries: Delivery[] = []
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt,
+        observation: {
+          result: 'FAILURE',
+          observedAt: completedAt,
+          operation,
+          failure: 'market-data',
+          message: 'Broker reconciliation unavailable',
+          ...(absent ? { brokerObservationFailure: 'NO_ADMISSIBLE_CUT' as const } : {}),
+        },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Blocked,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt,
+        },
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        request: () => ({ id: 'rejected-cut', attemptCompletedSignal: new AbortController().signal }),
+        date: { now: async () => Date.parse(completedAt) },
+      },
+    )
+    const tick = { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 }
+    await object.tick(context, tick)
+    await object.tick(context, tick)
+    expect(state.nextDueAt).toBe(nextWakeAt)
+    expect(state.marketEligibleAt).toBe(nextWakeAt)
+    expect(deliveries.filter(({ method }) => method === 'tick')).toHaveLength(1)
+    expect(deliveries.filter(({ method }) => method !== 'tick')).toEqual(
+      absent && snapshot
+        ? [
+            expect.objectContaining({
+              service: 'BaynBrokerObservations',
+              method: 'freshness',
+              key: controllerKey,
+              parameter: { sourceRevision, rejectedSnapshotHash: hash },
+              idempotencyKey: `broker-rejected:${sourceRevision}:${hash}`,
+            }),
+          ]
+        : [],
+    )
+  },
+)
+
 test.each(['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const)(
   'an accepted %s outcome requests one quota-bound canonical refresh',
   async (waitReason) => {

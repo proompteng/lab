@@ -23,6 +23,8 @@ export const accessRequestMutationSchema = z.discriminatedUnion('kind', [
 export type AccessRequestMutation = z.infer<typeof accessRequestMutationSchema>
 
 const actionNames: Record<string, string> = {
+  'atuin.commands.read': 'Read shared command history',
+  'atuin.commands.contribute': 'Contribute to shared command history',
   'kubernetes.status.read': 'Pod status',
   'kubernetes.logs.read': 'Pod logs',
   'kubernetes.events.read': 'Namespace events',

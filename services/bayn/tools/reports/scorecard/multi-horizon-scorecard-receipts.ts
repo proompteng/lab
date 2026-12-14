@@ -41,6 +41,7 @@ export enum AuditVerdict {
 }
 
 export enum AuditAlert {
+  NoSessionPasses = 'NO_SESSION_CONTROLLER_PASSES',
   NoCut = 'NO_ADMISSIBLE_CUT',
   CloseData = 'CLOSE_MARKET_DATA_UNAVAILABLE',
   CloseExpired = 'CLOSE_WINDOW_EXPIRED',
@@ -198,6 +199,15 @@ const AuditSession = Schema.Struct({
   alerts: Schema.Array(Schema.Enum(AuditAlert)),
   controller: Schema.Struct({
     passes: Count,
+    window: Schema.NullOr(
+      Schema.Struct({
+        source: Schema.Literals(['REGULAR_SESSION', 'CONTROLLER_SCHEDULE']),
+        startAt: At,
+        endAt: At,
+        passes: Count,
+        longestGapMs: Schema.NullOr(Count),
+      }),
+    ),
     noAdmissibleCut: Count,
     closeMarketDataUnavailable: Count,
     closeWindowExpired: Count,
@@ -228,7 +238,7 @@ const AuditSession = Schema.Struct({
   protectiveStops: Schema.Array(Stop),
 })
 export const AuditReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v3'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v4'),
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type

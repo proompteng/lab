@@ -119,8 +119,29 @@ not imply rollback. Retaining the PVC across sleep and releases does not replace
 
 Codex also starts `nanoagent preview-mcp` over local stdio, independently of Chrome. Its `show_app` tool checks
 for an HTML response on a non-reserved workspace HTTP port and optional path. It never follows redirects or returns
-the page body. The structured result contains only the port and path. The desktop exchanges these for its own
-authenticated [app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it) session.
+the page body. The desktop uses the port and path to obtain its own authenticated
+[app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it) session.
+
+Use `navigate_app` with an `address` such as `5174` or `localhost:5174/play` to switch apps or revisit a local
+route. Include the matching `registration` from `show_app` to keep its prepared build available. A Codex process
+without this MCP tool can run `nanoagent preview 5174/play [registration]` with the current `CODEX_THREAD_ID`.
+After the command succeeds, the desktop resolves the conversation's private pointer to a registration
+for that exact route and build. Switching back to the app can still recover and publish its prepared files
+after another command changes the pointer. The desktop ignores command arguments and output when deciding
+which page to show.
+
+Supply `snapshot` with an absolute path to a self-contained HTML build under `/workspace` (up to 4 MiB) to save
+a private, content-addressed copy. The structured result includes its registration key. The desktop can restore
+it after a cold start. For guests predating the tool, write `{"port":5173}` to
+`/workspace/.tengri-previews/$CODEX_THREAD_ID.json` after starting a server. A registration can include the verified app `path`
+(such as `/menu`, without query or fragment, default `/`) and a `snapshot` field containing the lowercase SHA-256 of `/workspace/.tengri-previews/<sha256>.html`. The controller
+checks file access separately and verifies the digest before serving a saved build on a leased origin.
+
+Use `inspect_app` with the port, optional path, viewport width and height, and a selector or x/y coordinates.
+It uses the pinned headless browser in a fresh profile, masks form fields in the image, limits requests to local
+GET and HEAD resources and returns a screenshot, element geometry, computed styles and error counts.
+Interactive state from an existing Chrome session is unavailable. For canvas picking, handle the synchronous
+`tengri:pick` event on the canvas and set `event.detail.label` from `detail.clientX` and `detail.clientY`.
 The browser's HTTP MCP endpoint exposes only `computer`.
 
 Preview requests can reach only `127.0.0.1`, reject privileged and reserved ports, strip credentials and hop-by-hop or

@@ -39,6 +39,9 @@ use crate::{
     tickets::TicketStore,
 };
 
+pub(crate) mod app_publications;
+pub(crate) mod preview_apps;
+
 pub mod proto {
     tonic::include_proto!("proompteng.runtime.v1");
 }
@@ -541,13 +544,47 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<ReadFileResponse>, Status> {
         let principal = self.authorize(&request, "ReadFile").await?;
         let request = request.into_inner();
-        let result = self
+        let guest = self
             .guest(&principal, &request.agent_id, &request.path)
-            .await?
+            .await?;
+        if let Some(range) = request.download {
+            if !request.path.starts_with("/workspace/Downloads/")
+                || range.length == 0
+                || range.length > (4 << 20)
+                || (!range.version.is_empty() && !crate::guest::is_file_revision(&range.version))
+            {
+                return Err(Status::invalid_argument("invalid download range"));
+            }
+            let chunk = guest
+                .rpc
+                .download(
+                    &request.path,
+                    crate::guest::rpc::proto::DownloadRange {
+                        offset: range.offset,
+                        length: range.length,
+                        version: range.version,
+                    },
+                )
+                .await
+                .map_err(map_guest_error)?;
+            return Ok(Response::new(ReadFileResponse {
+                path: request.path,
+                content: chunk.content,
+                content_type: chunk.content_type,
+                revision: chunk.revision,
+                download: chunk.download.map(|info| proto::DownloadInfo {
+                    offset: info.offset,
+                    size: info.size,
+                    version: info.version,
+                }),
+            }));
+        }
+        let result = guest
             .read_file(&request.path)
             .await
             .map_err(map_guest_error)?;
         Ok(Response::new(ReadFileResponse {
+            download: None,
             path: result.path,
             content: result.content,
             content_type: result.content_type,
@@ -1325,6 +1362,100 @@ impl MicroVmControlPlane for ControlPlane {
             expires_at: issued.expires_at,
             preview_origin,
         }))
+    }
+
+    async fn get_app_publications(
+        &self,
+        request: Request<proto::GetAppPublicationsRequest>,
+    ) -> Result<Response<proto::AppPublications>, Status> {
+        let mut principal = self.authorize(&request, "GetAppPublications").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        let prepared = if request.registration_id.is_empty() && request.port == 0 {
+            None
+        } else {
+            let port = validate_preview_port(request.port)?;
+            let guest = self.guest_from_access(&agent, &access).await?;
+            app_publications::prepared(&guest, &request.registration_id, port)
+                .await?
+                .map(|build| build.summary)
+        };
+        let published = crate::publications::list(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(proto::AppPublications {
+            prepared,
+            published,
+        }))
+    }
+
+    async fn publish_app(
+        &self,
+        request: Request<proto::PublishAppRequest>,
+    ) -> Result<Response<proto::AppPublication>, Status> {
+        let principal = self.authorize(&request, "PublishApp").await?;
+        let request = request.into_inner();
+        let port = validate_preview_port(request.port)?;
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let build = app_publications::prepared(&guest, &request.registration_id, port)
+            .await?
+            .filter(|b| b.summary.revision == request.revision)
+            .ok_or_else(|| Status::aborted("The build changed. Refresh before publishing."))?;
+        let site = build.load(&guest).await?;
+        let publication = crate::publications::publish(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+            &access,
+            site,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(publication))
+    }
+
+    async fn unpublish_app(
+        &self,
+        request: Request<proto::UnpublishAppRequest>,
+    ) -> Result<Response<proto::Empty>, Status> {
+        let principal = self.authorize(&request, "UnpublishApp").await?;
+        let request = request.into_inner();
+        let (_, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        crate::publications::unpublish(
+            self.tickets.database(),
+            &principal.context.workspace_uid,
+            &access,
+            &request.app_key,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(proto::Empty {}))
+    }
+
+    async fn find_preview_apps(
+        &self,
+        request: Request<proto::FindPreviewAppsRequest>,
+    ) -> Result<Response<proto::PreviewApps>, Status> {
+        let mut principal = self.authorize(&request, "FindPreviewApps").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        if !request.registration_id.is_empty() {
+            validate_codex_id(&request.registration_id)?;
+        }
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let apps = preview_apps::find(
+            &guest,
+            &request.registration_id,
+            request.include_dev_servers,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(apps))
     }
 
     async fn issue_preview_session(

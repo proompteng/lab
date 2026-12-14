@@ -2,13 +2,15 @@ import { DecisionConstruction } from '../decision-construction'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { afterAll, afterEach, beforeAll, beforeEach, describe } from 'bun:test'
-import { PgClient } from '@effect/sql-pg'
+import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { migrationLoader } from './migrations'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 import { CycleStore } from '../cycle/store/model'
 import { CycleStoreLive } from '../cycle/store/postgres'
-import { OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
+import { equityShortAccountingSchemaVersion } from '../accounting/schema'
+import { OrderSide, OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
@@ -41,8 +43,19 @@ const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_j
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 export const replayAccountId = `replay-${'e'.repeat(64)}`
 export const premiums = Object.fromEntries(equityMarketProfile.candidateSymbols.map((symbol) => [symbol, 0.02]))
-export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observedAt?: string) =>
-  fixtureForAccount(purpose, observedAt, replayAccountId, defaultJevProtocolDocument, 'a'.repeat(64), premiums)
+export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observedAt?: string, shortFavored = false) =>
+  fixtureForAccount(
+    purpose,
+    observedAt,
+    replayAccountId,
+    defaultJevProtocolDocument,
+    'a'.repeat(64),
+    premiums,
+    undefined,
+    true,
+    true,
+    shortFavored,
+  )
 export const fixture = nativeJevFixture()
 
 // Persist and recover retained v1 cycles with their original identity even after active composition changes.
@@ -185,31 +198,37 @@ export const seedManagedPosition = (
         ),
       },
     }
+    const target = options.entryDocument?.targetPlan.intentTargets[0]
+    const risk = options.entryDocument?.deltaRisk[0]
+    const side = target?.side ?? OrderSide.Buy
+    const short = side === OrderSide.Sell
+    const sign = short ? -1n : 1n
+    if (options.completeNativeEntry && (!target || !risk)) throw new Error('Expected a funded entry')
+    if (short && !options.completeNativeEntry) throw new Error('Short fixture requires a complete fill')
     if (options.entryDocument !== undefined) {
       const entryId = options.entryDocument.orderedIntentIds[0]
       if (entryId === undefined) throw new Error('Expected an entry intent')
       const clientId = clientOrderIdForIntentId(entryId)
-      const fullQuantity = options.completeNativeEntry
-        ? options.entryDocument.targetPlan.intentTargets[0]?.quantityAtoms
-        : undefined
-      const originalQuantity = portfolio.entryFills.reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
+      const fullQuantity = options.completeNativeEntry ? target?.quantityAtoms : undefined
+      const fillMicros = short ? 102_000_000n : 100_000_000n
+      const markMicros = short ? 100_200_000n : 102_000_000n
       const state = {
         ...portfolio.brokerState,
-        positions: portfolio.brokerState.positions.map((position) =>
-          fullQuantity === undefined
-            ? position
-            : {
-                ...position,
-                quantityAtoms: fullQuantity,
-                costBasisMicros: String((BigInt(position.costBasisMicros) * BigInt(fullQuantity)) / originalQuantity),
-                marketValueMicros: String(
-                  (BigInt(position.marketValueMicros) * BigInt(fullQuantity)) / originalQuantity,
-                ),
-                unrealizedPnlMicros: String(
-                  (BigInt(position.unrealizedPnlMicros) * BigInt(fullQuantity)) / originalQuantity,
-                ),
-              },
-        ),
+        positions: portfolio.brokerState.positions.map((position) => {
+          if (fullQuantity === undefined) return position
+          const quantity = BigInt(fullQuantity) * sign
+          const cost = (quantity * fillMicros) / 1_000_000_000n
+          const value = (quantity * markMicros) / 1_000_000_000n
+          return {
+            ...position,
+            quantityAtoms: String(quantity),
+            averageEntryPriceMicros: String(fillMicros),
+            marketPriceMicros: String(markMicros),
+            costBasisMicros: String(cost),
+            marketValueMicros: String(value),
+            unrealizedPnlMicros: String(value - cost),
+          }
+        }),
         orders: portfolio.brokerState.orders.map((order) => ({
           ...order,
           intentId: entryId,
@@ -219,6 +238,8 @@ export const seedManagedPosition = (
             : {
                 quantityAtoms: fullQuantity,
                 filledQuantityAtoms: fullQuantity,
+                side,
+                limitPriceMicros: risk?.limitPriceMicros ?? order.limitPriceMicros,
                 status: OrderStatus.Filled,
                 timeInForce: TimeInForce.Day,
               }),
@@ -240,7 +261,11 @@ export const seedManagedPosition = (
             clientOrderId: clientId,
             ...(fullQuantity === undefined
               ? {}
-              : { quantityAtoms: index === 0 ? String(BigInt(fullQuantity) - 2_000_000_000n) : '2000000000' }),
+              : {
+                  side,
+                  priceAtoms: String(fillMicros * 1000n),
+                  quantityAtoms: index === 0 ? String(BigInt(fullQuantity) - 2_000_000_000n) : '2000000000',
+                }),
           })),
           brokerState: {
             ...state,
@@ -292,14 +317,13 @@ export const seedManagedPosition = (
       ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
     for (const intentId of portfolio.entryIntentIds) {
       const levels = portfolio.exitPolicy.plans[options.symbol ?? 'AAPL']?.levels
-      const boundTarget =
-        options.nativeProtection === undefined ? undefined : options.entryDocument?.targetPlan.intentTargets[0]
-      const boundRisk = options.nativeProtection === undefined ? undefined : options.entryDocument?.deltaRisk[0]
+      const boundTarget = options.nativeProtection === undefined ? undefined : target
+      const boundRisk = options.nativeProtection === undefined ? undefined : risk
       const protection =
         options.nativeProtection === undefined || levels === undefined
           ? null
           : {
-              _tag: 'Bracket',
+              _tag: short ? 'EquityShortBracket' : 'Bracket',
               stopPriceMicros:
                 options.nativeProtection === 'tampered'
                   ? (BigInt(levels.stopPriceMicros) + 1n).toString()
@@ -310,7 +334,7 @@ export const seedManagedPosition = (
       yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
         time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at, cycle_id,
         strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
-        VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, 'BUY', 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
+        VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, ${side}, 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
         ${boundTarget?.quantityAtoms ?? '10000000000'}, ${boundRisk?.notionalLimitMicros ?? '1000000000'}, ${boundRisk?.limitPriceMicros ?? '100000000'}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
         ${document.bindings.strategyDecisionHash}, ${boundRisk === undefined ? '3'.repeat(64) : document.bindings.policyHash}, ${nativeInput.authorityGenerationHash}, ${protection === null ? null : sql.json(protection)})`
     }
@@ -349,9 +373,9 @@ export const seedManagedPosition = (
           yield* sql`INSERT INTO accounting_transactions (transaction_id, schema_version, broker_event_id, intent_id, account_id,
         symbol, side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
         quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at)
-        VALUES (${eventId}, 'bayn.accounting-transaction.v2', ${eventId}, ${fill.intentId ?? null}, ${r.accountId},
+        VALUES (${eventId}, ${short ? equityShortAccountingSchemaVersion : 'bayn.accounting-transaction.v2'}, ${eventId}, ${fill.intentId ?? null}, ${r.accountId},
         ${fill.symbol}, ${fill.side}, ${fill.quantityAtoms}, ${fill.priceAtoms}, ${notional}, '0', ${notional}, '0',
-        ${fill.quantityAtoms}, ${notional}, ${'-' + notional}, ${eventId}, ${eventId}, ${fill.occurredAt})`
+        ${String(sign * BigInt(fill.quantityAtoms))}, ${String(sign * BigInt(notional))}, ${String(-sign * BigInt(notional))}, ${eventId}, ${eventId}, ${fill.occurredAt})`
           if (!options.omitReceipt || index !== 0)
             yield* sql`INSERT INTO accounting_receipts (receipt_id, schema_version, intent_id, broker_event_id,
           tigerbeetle_cluster_id, tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros,
@@ -373,7 +397,11 @@ export type NativeJevPostgres = {
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
-export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostgres) => void, paper = false) => {
+export const describeNativeJevPostgres = (
+  defineTests: (postgres: NativeJevPostgres) => void,
+  paper = false,
+  throughMigration?: number,
+) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
     let database: PostgresTestDatabase
@@ -385,7 +413,12 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              yield* postgresMigrations
+              if (throughMigration === undefined) yield* postgresMigrations
+              else
+                yield* PgMigrator.run({
+                  loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= throughMigration))),
+                  table: 'schema_migrations',
+                })
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
               const initial = new Date(

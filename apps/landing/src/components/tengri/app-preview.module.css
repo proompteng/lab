@@ -3,6 +3,7 @@
   align-items: center;
   gap: 4px;
   flex: none;
+  background: #101012;
   min-height: 44px;
   padding: 4px 6px;
   border-bottom: 1px solid rgb(255 255 255 / 9%);
@@ -48,7 +49,7 @@
   align-items: center;
   width: 100%;
   min-width: 0;
-  border-radius: 9px;
+  border-radius: 16px;
   border: 1px solid rgb(255 255 255 / 9%);
   background: rgb(255 255 255 / 4%);
 }
@@ -62,7 +63,7 @@
   min-width: 0;
   flex: 1;
   background: transparent;
-  padding: 0 8px;
+  padding: 0 10px;
   outline: none;
   font-variant-numeric: tabular-nums;
 }
@@ -71,20 +72,25 @@
   width: 28px;
   height: 28px;
   margin: 1px;
-  border-radius: 6px;
+  border-radius: 50%;
+}
+
+.address .switcher {
+  position: relative;
+}
+
+.address .switcher:hover {
+  background: rgb(255 255 255 / 9%);
+  color: var(--color-zinc-100);
+}
+
+.switcher + input {
+  padding-inline-start: 1px;
 }
 
 .address .control svg {
   width: 14px;
   height: 14px;
-}
-
-.address .submit {
-  width: 34px;
-  height: 34px;
-  margin: 4px;
-  color: var(--color-zinc-950);
-  background: var(--color-zinc-100);
 }
 
 .toolbar .address {
@@ -123,11 +129,6 @@
   .sizeMenu:hover {
     background-color: rgb(255 255 255 / 9%);
     color: white;
-  }
-
-  .address .submit:hover {
-    color: black;
-    background-color: white;
   }
 }
 
@@ -169,7 +170,36 @@
   }
 }
 
-@container preview (width < 31rem) {
+.comment > span {
+  display: none;
+}
+
+@container preview (width >= 36rem) {
+  .comment {
+    display: inline-flex;
+    width: auto;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding-inline: 11px;
+    border-radius: 999px;
+    background-color: rgb(255 255 255 / 7%);
+    color: #dadadd;
+    font-size: 0.78125rem;
+    font-weight: 500;
+  }
+
+  .comment > span {
+    display: inline;
+  }
+
+  .comment[aria-pressed='true'] {
+    background-color: rgb(99 163 255 / 20%);
+    color: #b7d9ff;
+  }
+}
+
+@container preview (width < 41rem) {
   .sizes {
     display: none;
   }
@@ -179,7 +209,7 @@
   }
 }
 
-@container preview (width < 24rem) {
+@container preview (width < 32rem) {
   .toolbar {
     flex-wrap: wrap;
     gap: 4px;
@@ -192,7 +222,7 @@
     margin: 0;
   }
 
-  .inspect {
+  .comment {
     margin-inline-start: auto;
   }
 }
