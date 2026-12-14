@@ -70,7 +70,7 @@ describe('staged GitOps retirement of Symphony and Symphony-Jangar', () => {
     },
   )
 
-  it('disconnects Symphony apps from Kargo, removes symphony-torghut/base, and retires Kargo and observability config', () => {
+  it('promotes PVC-only pruning overlays via git-only Kargo stage while retiring runtime alerts, scrapes, and symphony-torghut/base', () => {
     expect(existsSync(resolve(root, 'argocd/applications/symphony-base'))).toBe(false)
     expect(existsSync(resolve(root, 'argocd/applications/symphony-torghut'))).toBe(false)
 
@@ -85,25 +85,19 @@ describe('staged GitOps retirement of Symphony and Symphony-Jangar', () => {
         name: appName,
         path: `argocd/applications/${appName}`,
         namespace: 'jangar',
+        targetRevision: 'kargo/symphony',
+        annotations: {
+          'kargo.akuity.io/authorized-stage': 'symphony-release:symphony',
+        },
         automation: 'auto',
         enabled: 'true',
       })
-      expect(element?.targetRevision).toBeUndefined()
-      expect(element?.annotations?.['kargo.akuity.io/authorized-stage']).toBeUndefined()
     }
 
-    for (const kargoFile of [
-      'argocd/applications/kargo/project.yaml',
-      'argocd/applications/kargo/project-config.yaml',
-      'argocd/applications/kargo/git-credentials.yaml',
-      'argocd/applications/kargo/warehouses.yaml',
-      'argocd/applications/kargo/stages.yaml',
-      'argocd/applications/kargo/smoke-verification.yaml',
-    ]) {
-      expect(readRepoFile(kargoFile).toLowerCase()).not.toContain('symphony')
-      expect(readRepoFile(kargoFile)).not.toContain('kargo-http-inactive-smoke')
-    }
-
+    expect(readRepoFile('argocd/applications/kargo/smoke-verification.yaml')).not.toContain('kargo-http-inactive-smoke')
+    expect(readRepoFile('argocd/applications/kargo/warehouses.yaml')).not.toContain(
+      'registry.ide-newton.ts.net/lab/symphony',
+    )
     expect(readRepoFile('argocd/applications/observability/graf-mimir-rules.yaml').toLowerCase()).not.toContain(
       'symphony',
     )
