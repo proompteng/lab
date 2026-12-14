@@ -41,6 +41,15 @@ The `offline_access` client scope alone is not enough for durable ChatGPT connec
 also have the realm `offline_access` role, otherwise Keycloak can issue ordinary access/refresh tokens but will not
 issue offline refresh tokens for long-lived reconnect-free sessions.
 
+### Open WebUI client (`agents-shell-openwebui`)
+
+The same bootstrap job reconciles a confidential PKCE (`S256`) client `agents-shell-openwebui` for the in-cluster
+Open WebUI MCP integration (`argocd/applications/keycloak/agents-shell-openwebui-client-sealedsecret.yaml`). It shares
+the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and the `agents-shell.read`,
+`agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, with callbacks restricted to
+`https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback` (and
+`mcp:agents-shell/callback`).
+
 ### Local workstation client (`agents-shell-local`)
 
 The same bootstrap job also reconciles a public PKCE (`S256`) client `agents-shell-local` for local workstation MCP
