@@ -149,7 +149,7 @@ function ToolPanels({
   if (tab === 'start') add('start')
   return (
     <>
-      <div className={styles.strip}>
+      <div className={styles.strip} data-browser={tab === 'browser' || undefined}>
         {preview.compact && (
           <button type="button" className={styles.icon} onClick={onChat} aria-label="Back to chat" title="Back to chat">
             <ChevronLeft aria-hidden />
