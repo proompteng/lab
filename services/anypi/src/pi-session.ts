@@ -102,7 +102,12 @@ const formatKeyValue = (args: unknown, key: string) => {
 }
 
 export const formatToolExecutionSummary = (toolName: string, args: unknown) => {
-  if (toolName.startsWith('auto_ontology_') || toolName.startsWith('agents_memory_')) return ''
+  if (
+    toolName.startsWith('auto_ontology_') ||
+    toolName.startsWith('agents_memory_') ||
+    toolName.startsWith('deployment_')
+  )
+    return ''
   if (!args || typeof args !== 'object') return ''
 
   if (toolName === 'bash') {
@@ -219,6 +224,7 @@ export const runPiAgent = async (
     ? await connectAutoOntology(config.autoOntologyTokenPath)
     : undefined
   let memory: Awaited<ReturnType<typeof connectMcpGateway>> | undefined
+  let deployment: Awaited<ReturnType<typeof connectMcpGateway>> | undefined
   try {
     if (config.memoryMcp) {
       try {
@@ -231,12 +237,20 @@ export const runPiAgent = async (
         await log('AgentRun memory MCP is unavailable.')
       }
     }
+    if (config.deploymentMcp) {
+      deployment = await connectMcpGateway({
+        name: 'deployment',
+        tokenPath: config.deploymentMcp.tokenPath,
+        url: new URL(config.deploymentMcp.url),
+      })
+    }
     const customTools = config.swarmBridge ? await loadSwarmTools(config.swarmBridge) : []
     if (autoOntology) customTools.push(...autoOntology.tools)
     if (memory) customTools.push(...memory.tools)
+    if (deployment) customTools.push(...deployment.tools)
     return await runPiSession(config, prompt, log, options, customTools)
   } finally {
-    await Promise.all([autoOntology?.close(), memory?.close()])
+    await Promise.all([autoOntology?.close(), memory?.close(), deployment?.close()])
   }
 }
 

@@ -3,6 +3,14 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { BodyTooLargeError, readBoundedText } from '../../auto-ontology-mcp/body'
 import { canonicalizeAgyModelIdentifier } from '../../agy-model'
+import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
+import {
+  DeploymentScopeError,
+  findForbiddenDeploymentAuthorityParameters,
+  hasAgentRunDeploymentScope,
+  parseAgentRunDeploymentScope,
+  rawAgentRunDeploymentScopeAnnotation,
+} from '../../deployment-mcp/scope'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG } from '../../swarm/schema'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
@@ -36,6 +44,9 @@ const parseSwarmMemberLabel = (value: string): string => {
   const match = /^m-([a-z0-9][a-z0-9_-]{0,23})-m$/.exec(value.trim())
   return match ? match[1] : ''
 }
+
+const isForbiddenPersonalPrincipal = (username: string): boolean =>
+  username.startsWith('system:') || username.toLowerCase() === 'admin'
 
 export type AdmissionReviewRequest = {
   uid: string
@@ -227,8 +238,11 @@ const authorizePrincipalPermission = async (
   username: string,
   dryRun = false,
 ) => {
-  if (!username) {
-    throw new ProviderAuthorizationError(403, 'Authenticated principal required')
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Verified personal identity required; shared service accounts and generic admin principals are denied',
+    )
   }
   const decision = await deps.authorizer.authorize({
     stage,
@@ -396,45 +410,37 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
   if (req.operation === 'DELETE') {
     const oldObj = asRecord(req.oldObject)
     if (!oldObj) return
-    const { auths } = await collectSwarmProtectedScopes(deps.kube, namespace, oldObj)
+    const { scopes, auths } = await collectSwarmProtectedScopes(deps.kube, namespace, oldObj)
     if (auths.length === 0) return
     const swarmName = asString(readNested(oldObj, ['metadata', 'name'])) || req.name || 'swarm'
+    const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
     if (username !== AGENTS_CONTROLLER_SA && !gitops.has(username)) {
-      if (!username) {
-        throw new ProviderAuthorizationError(403, 'Authenticated principal required to delete a protected Swarm')
+      if (!username || isForbiddenPersonalPrincipal(username)) {
+        throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected Swarm')
       }
-      for (const auth of auths) {
-        const adminCheck = await deps.authorizer.authorize({
-          stage: AgentProviderStage.PROVIDER_ADMIN,
-          action: 'administer',
-          namespace,
-          resourceName: swarmName,
-          providerResourceId: auth.resourceId,
-          providerAccount: auth.account,
-          principal: { issuerNamespace: 'kubernetes', principal: username },
-          dryRun,
-        })
-        if (!adminCheck.allowed) {
-          const useCheck = await deps.authorizer.authorize({
-            stage: AgentProviderStage.INTERACTIVE_ACCESS,
-            action: 'interactive',
-            namespace,
-            resourceName: swarmName,
-            providerResourceId: auth.resourceId,
-            providerAccount: auth.account,
-            principal: { issuerNamespace: 'kubernetes', principal: username },
-            dryRun,
-          })
-          if (!useCheck.allowed) {
-            throw new ProviderAuthorizationError(
-              403,
-              'Only an authorized provider owner or administrator may delete a protected Swarm',
-            )
-          }
-        }
+      if (!swarmUid) {
+        throw new ProviderAuthorizationError(400, 'Swarm deletion requires immutable metadata.uid')
+      }
+      const deleteDecision = await deps.authorizer.authorize({
+        stage: AgentProviderStage.SWARM_ADMISSION,
+        action: 'delete',
+        namespace,
+        resourceName: swarmName,
+        resourceUid: swarmUid,
+        swarmScopes: scopes,
+        principal: { issuerNamespace: 'kubernetes', principal: username },
+        dryRun,
+      })
+      if (!deleteDecision.allowed) {
+        throw new ProviderAuthorizationError(
+          403,
+          deleteDecision.reason ||
+            'Only the originating Swarm owner or a provider administrator may delete a protected Swarm',
+          'ProviderAuthorizationDenied',
+          deleteDecision.auditReceiptId || undefined,
+        )
       }
     }
-    const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
     if (!dryRun && swarmUid) {
       await deps.authorizer.revoke({
         subjectKind: 'swarm',
@@ -486,6 +492,12 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
       'Shared Agents controller cannot authorize a Swarm for Ofz-protected providers',
     )
   }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Swarm creation for Ofz-protected providers requires a verified personal identity',
+    )
+  }
   const swarmName = asString(readNested(obj, ['metadata', 'name'])) || req.name || ''
   const swarmUid = asString(readNested(obj, ['metadata', 'uid'])) || (dryRun ? `dryrun-${req.uid}` : '')
   if (!swarmName || !swarmUid) {
@@ -511,10 +523,67 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
   }
 }
 
+const enforceAgentRunDeploymentScopeAdmission = (
+  req: AdmissionReviewRequest,
+  targetObj: Record<string, unknown>,
+  username: string,
+) => {
+  if (req.operation === 'DELETE') return
+  const forbiddenParams = findForbiddenDeploymentAuthorityParameters(targetObj)
+  if (forbiddenParams.length > 0) {
+    throw new ProviderAuthorizationError(
+      403,
+      `AgentRun spec.parameters may not grant or expand deployment authority (${forbiddenParams.join(', ')})`,
+      'DeploymentAuthorityEscalation',
+    )
+  }
+  if (req.operation === 'UPDATE') {
+    const oldObj = asRecord(req.oldObject)
+    if (oldObj && rawAgentRunDeploymentScopeAnnotation(targetObj) !== rawAgentRunDeploymentScopeAnnotation(oldObj)) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun deployment scope annotation is immutable after admission',
+        'DeploymentScopeImmutable',
+      )
+    }
+    return
+  }
+  // CREATE
+  if (!hasAgentRunDeploymentScope(targetObj)) return
+  if (
+    !username ||
+    username === AGENTS_CONTROLLER_SA ||
+    username.startsWith('system:serviceaccount:') ||
+    isForbiddenPersonalPrincipal(username)
+  ) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Deployment scope annotation requires direct authenticated human owner submission, never a service account, generic admin, or system principal',
+      'DeploymentScopeOwnerRequired',
+    )
+  }
+  let scope
+  try {
+    scope = parseAgentRunDeploymentScope(targetObj, { requirePresent: true })
+  } catch (error) {
+    const message = error instanceof DeploymentScopeError ? error.message : 'Invalid deployment scope annotation'
+    throw new ProviderAuthorizationError(403, message, 'InvalidDeploymentScope')
+  }
+  if (!scope || scope.approvedBy !== username) {
+    throw new ProviderAuthorizationError(
+      403,
+      `Deployment scope approvedBy (${scope?.approvedBy ?? 'missing'}) must match the authenticated submitting principal (${username})`,
+      'DeploymentScopePrincipalMismatch',
+    )
+  }
+}
+
 const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: string, deps: AdmissionWebhookDeps) => {
   const username = req.userInfo?.username ?? ''
   const targetObj = req.operation === 'DELETE' ? asRecord(req.oldObject) : asRecord(req.object)
   if (!targetObj) throw new ProviderAuthorizationError(400, 'AgentRun admission object required')
+
+  enforceAgentRunDeploymentScopeAdmission(req, targetObj, username)
 
   const agentName = asString(readNested(targetObj, ['spec', 'agentRef', 'name']))?.trim()
   if (!agentName) return
@@ -547,7 +616,12 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         throw new ProviderAuthorizationError(403, 'Protected AgentRun swarm labels are immutable')
       }
     }
-    const immutableAnnotations = [SWARM_RUN_CONFIG, PROVIDER_AUTH_LEASE_ANNOTATION, PROVIDER_AUTH_MODEL_ANNOTATION]
+    const immutableAnnotations = [
+      SWARM_RUN_CONFIG,
+      PROVIDER_AUTH_LEASE_ANNOTATION,
+      PROVIDER_AUTH_MODEL_ANNOTATION,
+      DEPLOYMENT_SCOPE_ANNOTATION,
+    ]
     for (const key of immutableAnnotations) {
       if (
         readNested(targetObj, ['metadata', 'annotations', key]) !== readNested(oldObj, ['metadata', 'annotations', key])
@@ -582,34 +656,34 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         'Agents controller may only delete terminal or Swarm-managed protected AgentRuns',
       )
     }
-    // Non-controller deletion requires active provider use or administer authority.
-    const adminCheck = await deps.authorizer.authorize({
-      stage: AgentProviderStage.PROVIDER_ADMIN,
-      action: 'administer',
+    // Non-controller deletion requires originating AgentRun/Swarm owner or provider administrator authority.
+    if (!username || isForbiddenPersonalPrincipal(username)) {
+      throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected AgentRun')
+    }
+    if (!runUid) {
+      throw new ProviderAuthorizationError(400, 'Protected AgentRun deletion requires immutable metadata.uid')
+    }
+    const deleteDecision = await deps.authorizer.authorize({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      action: 'delete',
       namespace,
       resourceName: runName,
+      resourceUid: runUid,
+      swarmUid: asString(swarmOwner?.uid)?.trim() || undefined,
+      agentRef: agentName,
       providerResourceId: auth.resourceId,
       providerAccount: auth.account,
       principal: { issuerNamespace: 'kubernetes', principal: username },
       dryRun,
     })
-    if (!adminCheck.allowed) {
-      const useCheck = await deps.authorizer.authorize({
-        stage: AgentProviderStage.INTERACTIVE_ACCESS,
-        action: 'interactive',
-        namespace,
-        resourceName: runName,
-        providerResourceId: auth.resourceId,
-        providerAccount: auth.account,
-        principal: { issuerNamespace: 'kubernetes', principal: username },
-        dryRun,
-      })
-      if (!useCheck.allowed) {
-        throw new ProviderAuthorizationError(
-          403,
-          'Only an authorized provider owner or administrator may delete a protected AgentRun',
-        )
-      }
+    if (!deleteDecision.allowed) {
+      throw new ProviderAuthorizationError(
+        403,
+        deleteDecision.reason ||
+          'Only the originating AgentRun owner or a provider administrator may delete a protected AgentRun',
+        'ProviderAuthorizationDenied',
+        deleteDecision.auditReceiptId || undefined,
+      )
     }
     if (!dryRun && runUid && !swarmOwner) {
       await deps.authorizer.revoke({
@@ -707,13 +781,19 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     return
   }
 
-  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations.
+  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations and non-personal principals.
   if (
     swarmOwner ||
     readNested(targetObj, ['metadata', 'labels', SWARM_LABEL]) ||
     readNested(targetObj, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION])
   ) {
     throw new ProviderAuthorizationError(403, 'Direct AgentRun submission cannot assert Swarm ownership or leases')
+  }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Standalone AgentRun creation for Ofz-protected providers requires a verified personal identity',
+    )
   }
 
   const decision = await deps.authorizer.authorize({

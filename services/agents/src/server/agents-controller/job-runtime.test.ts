@@ -1273,23 +1273,9 @@ describe('agents controller job-runtime module', () => {
       new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
-    const stage0Provider = parseAllDocuments(manifests)
+    const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const provider = {
-      ...stage0Provider,
-      spec: {
-        ...stage0Provider.spec,
-        authorization: {
-          mode: 'ofz',
-          resourceId: 'agents/agy-ultra',
-          account: 'personal-google-ai',
-          allowSwarmDelegation: true,
-          requireJobRuntime: true,
-          protectedVolumes: ['agy-ultra-shared-session'],
-        },
-      },
-    }
     const authorize = vi.fn(async () => ({
       allowed: true,
       auditReceiptId: 'audit-launch-1',
@@ -1407,23 +1393,9 @@ describe('agents controller job-runtime module', () => {
       new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
-    const stage0Provider = parseAllDocuments(manifests)
+    const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const provider = {
-      ...stage0Provider,
-      spec: {
-        ...stage0Provider.spec,
-        authorization: {
-          mode: 'ofz',
-          resourceId: 'agents/agy-ultra',
-          account: 'personal-google-ai',
-          allowSwarmDelegation: true,
-          requireJobRuntime: true,
-          protectedVolumes: ['agy-ultra-shared-session'],
-        },
-      },
-    }
 
     const denied = captureJobManifests()
     setProviderAuthorizerForTest({
