@@ -181,24 +181,35 @@ describe.skipIf(!url)('Canonical knowledge projection on PostgreSQL', () => {
     const uncitedItem = knowledgeRetainItem(uncitedEvent)
     const first = { id: crypto.randomUUID(), document_id: item.document_id, metadata: item.metadata }
     const second = { ...first, id: crypto.randomUUID() }
-    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      if (String(url).endsWith('/memories/recall')) return Response.json({ results: [first, uncitedItem] })
-      const body = JSON.parse(String(init?.body))
-      expect(body.budget).toBe('low')
-      expect(body.max_tokens).toBe(1024)
-      expect(body.include).toEqual({ facts: {} })
-      expect(body.tag_groups[1]).toEqual({ tags: [`source:${id}:1`, `source:${uncitedId}:1`], match: 'any_strict' })
-      return Response.json({ text: `Ceph stores volumes (${first.id}, 2026-12-13). Evidence: ${second.id}.`,
-        based_on: { memories: [first, second] } })
-    }))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith('/memories/recall')) return Response.json({ results: [first, uncitedItem] })
+        const body = JSON.parse(String(init?.body))
+        expect(body.budget).toBe('low')
+        expect(body.max_tokens).toBe(1024)
+        expect(body.include).toEqual({ facts: {} })
+        expect(body.tag_groups[1]).toEqual({ tags: [`source:${id}:1`, `source:${uncitedId}:1`], match: 'any_strict' })
+        return Response.json({
+          text: `Ceph stores volumes (${first.id}, 2026-12-13). Evidence: ${second.id}.`,
+          based_on: { memories: [first, second] },
+        })
+      }),
+    )
     try {
-      const page = await readKnowledgePage(db, { repository: 'proompteng/lab', name: 'canonical-citations', query: 'storage' })
+      const page = await readKnowledgePage(db, {
+        repository: 'proompteng/lab',
+        name: 'canonical-citations',
+        query: 'storage',
+      })
       expect(page.state).toBe('current')
       expect(page.text).toBe(`Ceph stores volumes (${id}, 2026-12-13). Evidence: ${id}.`)
       expect(page.refreshedAt).toBeTruthy()
       expect((page.evidence as Array<{ id: string }>).map((source) => source.id)).toEqual([id, uncitedId])
       // Uncited members of the allowlist still fence a saved synthesis.
-      await sql`UPDATE memories.entries SET retired_at = now(), retirement_reason = 'superseded' WHERE id = ${uncitedId}::uuid`.execute(db)
+      await sql`UPDATE memories.entries SET retired_at = now(), retirement_reason = 'superseded' WHERE id = ${uncitedId}::uuid`.execute(
+        db,
+      )
       const stale = await readKnowledgePage(db, { repository: 'proompteng/lab', name: 'canonical-citations' })
       expect(stale.state).toBe('stale')
       expect(stale.text).toBeUndefined()
@@ -218,15 +229,28 @@ describe.skipIf(!url)('Canonical knowledge projection on PostgreSQL', () => {
       { memories: undefined, message: 'no verifiable source facts' },
       { memories: [], message: 'no verifiable source facts' },
       { memories: [{ ...fact, document_id: null }], message: 'outside the validated source allowlist' },
-      { memories: [{ ...fact, metadata: { ...fact.metadata, content_hash: '0'.repeat(64) } }], message: 'outside the validated source allowlist' },
-      { memories: [{ ...fact, document_id: foreign.document_id, metadata: foreign.metadata }], message: 'outside the validated source allowlist' },
+      {
+        memories: [{ ...fact, metadata: { ...fact.metadata, content_hash: '0'.repeat(64) } }],
+        message: 'outside the validated source allowlist',
+      },
+      {
+        memories: [{ ...fact, document_id: foreign.document_id, metadata: foreign.metadata }],
+        message: 'outside the validated source allowlist',
+      },
     ]
     try {
       for (const testCase of cases) {
-        vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => String(url).endsWith('/memories/recall')
-          ? Response.json({ results: [fact] })
-          : Response.json({ text: `Storage (${fact.id}).`, based_on: { memories: testCase.memories } })))
-        await expect(reflectKnowledge(db, { query: 'storage', repository: 'proompteng/lab' })).rejects.toThrow(testCase.message)
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (url: string | URL | Request) =>
+            String(url).endsWith('/memories/recall')
+              ? Response.json({ results: [fact] })
+              : Response.json({ text: `Storage (${fact.id}).`, based_on: { memories: testCase.memories } }),
+          ),
+        )
+        await expect(reflectKnowledge(db, { query: 'storage', repository: 'proompteng/lab' })).rejects.toThrow(
+          testCase.message,
+        )
       }
     } finally {
       vi.unstubAllGlobals()

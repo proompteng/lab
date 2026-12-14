@@ -163,8 +163,14 @@ export const reflectKnowledge = async (
   const canonicalIds = new Map<string, string>()
   for (const fact of facts) {
     const reference = sourceReference(fact)
-    const source = reference && current.find((candidate) => candidate.id === reference.id &&
-      candidate.revision === reference.revision && candidate.checksum === reference.checksum)
+    const source =
+      reference &&
+      current.find(
+        (candidate) =>
+          candidate.id === reference.id &&
+          candidate.revision === reference.revision &&
+          candidate.checksum === reference.checksum,
+      )
     if (!source || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(fact.id)) {
       throw new Error('Hindsight returned a fact outside the validated source allowlist.')
     }
@@ -176,8 +182,10 @@ export const reflectKnowledge = async (
   }
   // Hindsight cites fact IDs. Its hydrated provenance maps them to immutable
   // canonical notes; the model is never trusted to invent that mapping.
-  const text = result.text.replace(/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi,
-    (id) => canonicalIds.get(id.toLowerCase()) ?? id)
+  const text = result.text.replace(
+    /\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi,
+    (id) => canonicalIds.get(id.toLowerCase()) ?? id,
+  )
   return { text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
 }
 
