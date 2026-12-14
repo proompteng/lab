@@ -58,16 +58,30 @@
   opacity: 0.56;
 }
 .nav {
+  /* Anchor the oversized glass layer to this rail. Scroll only the links. */
+  position: relative;
+  display: flex;
+  flex-direction: column;
   width: clamp(215px, 26%, 275px);
   padding: 44px 10px 14px;
   flex: none;
   user-select: none;
-  overflow: auto;
   border-right: 1px solid #ffffff13;
 }
 .nav button {
   width: 100%;
   font-size: 14px;
+}
+.nav .back,
+.nav .search {
+  flex: none;
+}
+.links {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin-inline: -4px;
+  padding: 0 4px 4px;
 }
 .nav .back {
   margin-bottom: 18px;

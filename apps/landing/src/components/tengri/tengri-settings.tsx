@@ -242,11 +242,7 @@ function Preferences({
         } else if (!busy) onClose()
       }}
     >
-      <nav
-        aria-label="Tengri preferences"
-        className={'tengri-rail tengri-chat-scrollbar ' + styles.nav}
-        data-window-drag-region
-      >
+      <nav aria-label="Tengri preferences" className={'tengri-rail ' + styles.nav} data-window-drag-region>
         <button type="button" className={styles.back} onClick={onClose} disabled={busy}>
           <ArrowLeft aria-hidden />
           Back to app
@@ -269,7 +265,7 @@ function Preferences({
             }}
           />
         </label>
-        <div className={styles.links}>
+        <div className={'tengri-chat-scrollbar ' + styles.links}>
           {matches.map(({ key, title, Icon, group }, i) => (
             <div key={key}>
               {matches[i - 1]?.group !== group && <div className={styles.group}>{group}</div>}

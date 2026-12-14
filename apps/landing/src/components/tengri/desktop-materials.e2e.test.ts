@@ -100,6 +100,14 @@ test.describe('translucent window edges', () => {
     const side = await rail.boundingBox()
     if (!side) throw new Error('Missing sidebar')
     await expectBlur(side.x + side.width - 43, side.y + 164)
+    // The settings sidebar has a different positioning context. A misplaced
+    // filter can hide the content even though it still passes hit testing.
+    await exactButton(win, 'Tengri settings').click()
+    const preferences = win.getByRole('dialog', { name: 'Tengri settings' })
+    const heading = await preferences.getByRole('heading', { name: 'Account', exact: true }).boundingBox()
+    if (!heading) throw new Error('Missing account heading')
+    expect(await contrast(heading.x, heading.y + heading.height / 2)).toBeGreaterThan(150)
+    await exactButton(preferences, 'Back to app').click()
     await page.setViewportSize({ width: 365, height: 780 })
     await expect(rail).toBeHidden()
     const bar = await win.locator(':scope > .tengri-titlebar').boundingBox()
