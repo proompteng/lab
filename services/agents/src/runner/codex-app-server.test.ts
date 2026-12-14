@@ -29,6 +29,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
+import { runnerErrorMessage } from '../runner-redact'
 import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
@@ -41,6 +42,8 @@ import {
   CodexRunnerWorkspaceError,
   DEFAULT_CODEX_BINARY_PATH,
   describeRunnerError,
+  GIT_CHECKOUT_TIMEOUT_MS,
+  GIT_COMMAND_TIMEOUT_MS,
   prepareRunnerWorkspace,
   readRunnerWorkspaceTmpfsBytes,
   resolveCodexBinaryPath,
@@ -2592,6 +2595,146 @@ describe('codex app-server runner adapter', () => {
 
       await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
       expect(existsSync(canary)).toBe(false)
+    })
+
+    it('falls back to origin with extended checkout timeout when shared mirror clone throws TimeoutError', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { upstream, cwd, cacheRoot, ok, runner, phases, reportPhase } = await setupLocalGitFixture()
+      const mirror = join(cacheRoot, 'git/proompteng/lab.git')
+      await mkdir(join(cacheRoot, 'git/proompteng'), { recursive: true })
+      ok(['clone', '--mirror', upstream, `${mirror}.0`])
+      await writeFile(join(`${mirror}.0`, '.refreshed'), '')
+      await symlink('lab.git.0', mirror)
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      const timeouts: { subcommand: string; timeoutMs?: number }[] = []
+      let mirrorFailedOnce = false
+      const flakyMirrorRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git') {
+          const sub = args.find(
+            (arg, idx) => !arg.startsWith('-') && args[idx - 1] !== '-c' && args[idx - 1] !== '--git-dir',
+          )
+          if (sub) timeouts.push({ subcommand: sub, timeoutMs: options?.timeoutMs })
+          if (sub === 'clone' && args.includes('--reference') && !mirrorFailedOnce) {
+            mirrorFailedOnce = true
+            await mkdir(join(cwd, '.git'), { recursive: true })
+            throw new DOMException(`command timed out after ${options?.timeoutMs ?? 0}ms`, 'TimeoutError')
+          }
+        }
+        return runner(command, args, options)
+      }
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/mirror-timeout', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, flakyMirrorRunner, cacheRoot, reportPhase)
+
+      expect(mirrorFailedOnce).toBe(true)
+      expect(phases[0]).toEqual(['git_checkout', 'origin'])
+      expect(
+        timeouts.filter((t) => t.subcommand === 'clone').every((t) => t.timeoutMs === GIT_CHECKOUT_TIMEOUT_MS),
+      ).toBe(true)
+      expect(
+        timeouts.filter((t) => t.subcommand === 'checkout').every((t) => t.timeoutMs === GIT_CHECKOUT_TIMEOUT_MS),
+      ).toBe(true)
+      expect(
+        timeouts.filter((t) => t.subcommand === 'rev-parse').every((t) => t.timeoutMs === GIT_COMMAND_TIMEOUT_MS),
+      ).toBe(true)
+      expect(existsSync(join(cwd, '.git/.agents-durable-checkout.json'))).toBe(true)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/mirror-timeout')
+    })
+
+    it('cleans partial fresh checkout and retries once on transient git checkout timeout (pwqlp regression)', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { cwd, cacheRoot, ok, runner, phases, reportPhase } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      let checkoutTimedOutOnce = false
+      const flakyCheckoutRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('checkout') && !checkoutTimedOutOnce) {
+          checkoutTimedOutOnce = true
+          await writeFile(join(cwd, 'partial-file.txt'), 'half written')
+          throw new DOMException(`command timed out after ${options?.timeoutMs ?? 0}ms`, 'TimeoutError')
+        }
+        return runner(command, args, options)
+      }
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/pwqlp-recovery', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, flakyCheckoutRunner, cacheRoot, reportPhase)
+
+      expect(checkoutTimedOutOnce).toBe(true)
+      expect(phases[0]).toEqual(['git_checkout', 'origin'])
+      expect(existsSync(join(cwd, 'partial-file.txt'))).toBe(false)
+      expect(existsSync(join(cwd, '.git/.agents-durable-checkout.json'))).toBe(true)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/pwqlp-recovery')
+    })
+
+    it('cleans fresh partial directory on persistent timeout and never retries auth or abort errors', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cacheRoot, runner, reportPhase } = await setupLocalGitFixture()
+
+      // 1. Persistent timeout cleans up fresh partial checkout so a later attempt starts clean, and formats non-empty error.
+      const timeoutCwd = join(dir, 'fresh-timeout')
+      process.env.AGENTS_DURABLE_WORKSPACE = timeoutCwd
+      let cloneAttempts = 0
+      const alwaysTimeoutRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          cloneAttempts += 1
+          await mkdir(join(timeoutCwd, '.git'), { recursive: true })
+          throw new DOMException('command timed out after 180000ms', 'TimeoutError')
+        }
+        return runner(command, args, options)
+      }
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/timeout', writeEnabled: true } }
+      const timeoutErr = await prepareRunnerWorkspace(
+        { cwd: timeoutCwd },
+        payload,
+        alwaysTimeoutRunner,
+        cacheRoot,
+        reportPhase,
+      ).catch((error: unknown) => error)
+      expect(timeoutErr).toBeInstanceOf(DOMException)
+      expect(cloneAttempts).toBe(2)
+      expect(existsSync(join(timeoutCwd, '.git'))).toBe(false)
+      expect(runnerErrorMessage(timeoutErr)).toContain('command timed out after 180000ms')
+      expect(describeRunnerError(timeoutErr)).toContain('command timed out after 180000ms')
+
+      // 2. Auth error (403) does not retry and produces a non-empty error message via runnerErrorMessage.
+      const authCwd = join(dir, 'fresh-auth')
+      process.env.AGENTS_DURABLE_WORKSPACE = authCwd
+      let authAttempts = 0
+      const authFailRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          authAttempts += 1
+          return { exitCode: 128, stdout: '', stderr: 'remote: Repository not found (403)' }
+        }
+        return runner(command, args, options)
+      }
+      const authErr = await prepareRunnerWorkspace(
+        { cwd: authCwd },
+        payload,
+        authFailRunner,
+        cacheRoot,
+        reportPhase,
+      ).catch((error: unknown) => error)
+      expect(authErr).toBeInstanceOf(CodexRunnerWorkspaceError)
+      expect(authAttempts).toBe(1)
+      expect(runnerErrorMessage(authErr)).toContain('Repository not found (403)')
+      expect(describeRunnerError(authErr)).toContain('CodexRunnerWorkspaceError')
+
+      // 3. Cancellation (AbortError) does not retry.
+      const abortCwd = join(dir, 'fresh-abort')
+      process.env.AGENTS_DURABLE_WORKSPACE = abortCwd
+      let abortAttempts = 0
+      const abortRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          abortAttempts += 1
+          throw new DOMException('The operation was aborted', 'AbortError')
+        }
+        return runner(command, args, options)
+      }
+      await expect(
+        prepareRunnerWorkspace({ cwd: abortCwd }, payload, abortRunner, cacheRoot, reportPhase),
+      ).rejects.toThrow('The operation was aborted')
+      expect(abortAttempts).toBe(1)
     })
   })
 })

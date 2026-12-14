@@ -222,8 +222,9 @@ impl Registry {
                     .principal
                     .bytes()
                     .all(|byte| byte.is_ascii_graphic() && byte != b' ')
-                || crate::platform::agent_providers::RESERVED_CONTROL_PLANE_PRINCIPALS
-                    .contains(&binding.principal.as_str())
+                || crate::platform::agent_providers::is_forbidden_human_principal(
+                    &binding.principal,
+                )
                 || binding.reason.len() > 256
                 || binding.reason.chars().any(char::is_control)
                 || !initial_bindings.insert((&binding.issuer_namespace, &binding.principal))
@@ -470,7 +471,16 @@ mod tests {
                 .service("spiffe://proompteng.ai/ns/opencode/sa/opencode-research")
                 .is_none()
         );
-        assert_eq!(registry.initial_principal_bindings.len(), 3);
+        assert_eq!(registry.initial_principal_bindings.len(), 1);
+        assert_eq!(
+            registry.initial_principal_bindings[0].issuer_namespace,
+            "kubernetes"
+        );
+        assert_eq!(
+            registry.initial_principal_bindings[0].principal,
+            "oidc:greg"
+        );
+        assert_eq!(registry.initial_principal_bindings[0].github_id, "12027037");
         let ultra = registry.workspaces[0]
             .resources
             .iter()
@@ -490,6 +500,10 @@ mod tests {
             "system:serviceaccount:agents:agents-sa",
             "system:serviceaccount:agents:agents-swarm",
             "system:serviceaccount:agents:agents-provider-admission",
+            "system:serviceaccount:argocd:argocd-application-controller",
+            "system:admin",
+            "admin",
+            "Admin",
         ] {
             let mut input = base.clone();
             input["initial_principal_bindings"]

@@ -42,6 +42,7 @@ import {
   type TengriCodexSelection,
 } from '@/lib/tengri/codex-models'
 import type {
+  TengriUser,
   TengriCodexAccount,
   TengriCodexEvent,
   TengriCodexLogin,
@@ -124,6 +125,7 @@ import {
 import { runTengriAction, TengriRequestError } from './client'
 import { completeCodexOperation, prepareCodexOperation } from '@/lib/tengri/codex-operation'
 import { codexRunCanStop, codexRunIsTerminal, recoveredCodexRun, type TengriCodexRun } from '@/lib/tengri/codex-run'
+import { SettingsButtons, useTengriSettings } from './tengri-settings'
 import { useModalFocus } from './modal-focus'
 
 type EventStreamState = 'connected' | 'connecting' | 'reconnecting'
@@ -190,6 +192,8 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 }
 
 type AgentChatProps = {
+  user: TengriUser
+  workspaceName: string
   desktopId: string
   side?: boolean
   onOpenCode?: (path: string) => void
@@ -210,6 +214,8 @@ export function AgentChat(props: AgentChatProps) {
 }
 
 function AgentChatView({
+  user,
+  workspaceName,
   active,
   agentId,
   desktopId,
@@ -228,6 +234,18 @@ function AgentChatView({
   const previewAddress = useRef<HTMLInputElement>(null)
   const previewId = useId()
   const [account, setAccount] = useState<TengriCodexAccount | null>(null)
+  const settings = useTengriSettings({
+    user,
+    workspaceName,
+    account,
+    agentId,
+    active: active && !side,
+    onPreview(target) {
+      setDrawerOpen(false)
+      preview.open(target)
+      requestAnimationFrame(() => document.getElementById(previewId)?.focus({ preventScroll: true }))
+    },
+  })
   const [login, setLogin] = useState<TengriCodexLogin | null>(null)
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
@@ -312,7 +330,7 @@ function AgentChatView({
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
-  const compactDrawerOpen = Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
+  const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
   const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   const accountRefreshGeneration = useRef(0)
   const completedTurns = useRef(new Set<string>())
@@ -1952,13 +1970,23 @@ function AgentChatView({
 
   if (!account.authenticated) {
     return (
-      <CodexLogin
-        busy={loginBusy}
-        error={errorMessage}
-        login={login}
-        onRefresh={() => void refreshAccount()}
-        onStart={() => void startLogin()}
-      />
+      <>
+        {settings.panel}
+        <div
+          className="flex h-full flex-col bg-zinc-950 text-zinc-100"
+          hidden={!!settings.panel}
+          inert={!!settings.panel}
+        >
+          <CodexLogin
+            busy={loginBusy}
+            error={errorMessage}
+            login={login}
+            onRefresh={() => void refreshAccount()}
+            onStart={() => void startLogin()}
+          />
+          {!side && <SettingsButtons open={settings.open} />}
+        </div>
+      </>
     )
   }
 
@@ -2002,10 +2030,12 @@ function AgentChatView({
                 : eventStreamState !== 'connected'
                   ? 'Connecting'
                   : 'Ready'))
-  return (
+  const chat = (
     <div
       ref={rootRef}
-      data-chat-layout={sidebarWide ? (sidebarPinned ? 'sidebar' : 'collapsed') : undefined}
+      inert={!!settings.panel}
+      style={settings.panel ? { visibility: 'hidden' } : undefined}
+      data-chat-layout={!settings.panel && sidebarWide ? (sidebarPinned ? 'sidebar' : 'collapsed') : undefined}
       className="@container/agent relative isolate flex h-full min-h-0 text-zinc-100"
     >
       {compactDrawerOpen ? (
@@ -2079,6 +2109,7 @@ function AgentChatView({
           onSelect={switchConversation}
           onArchived={setArchivedThread}
         />
+        {!side && <SettingsButtons open={settings.open} />}
       </aside>
 
       <div
@@ -2383,7 +2414,12 @@ function AgentChatView({
                       void attachImages(files)
                     }}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing &&
+                        (settings.sendOnEnter || event.metaKey || event.ctrlKey)
+                      ) {
                         event.preventDefault()
                         void send()
                       }
@@ -2502,7 +2538,7 @@ function AgentChatView({
                     </SelectContent>
                   </Select>
                   <CodexModelPicker
-                    usage={contextUsage}
+                    usage={settings.showUsage ? contextUsage : undefined}
                     disabled={Boolean(activeTurnId) || submitting || replayRecovering}
                     error={modelError}
                     models={models}
@@ -2545,6 +2581,7 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
             active={active}
@@ -2564,6 +2601,8 @@ function AgentChatView({
             onApp={changePreview}
             sideChat={(focused) => (
               <AgentChat
+                user={user}
+                workspaceName={workspaceName}
                 side
                 onPreview={preview.open}
                 active={focused}
@@ -2619,6 +2658,12 @@ function AgentChatView({
         </PreviewPane>
       )}
     </div>
+  )
+  return (
+    <>
+      {settings.panel}
+      {chat}
+    </>
   )
 }
 

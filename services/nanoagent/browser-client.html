@@ -4,19 +4,41 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chrome</title>
 <style>
-html,body,#screen{margin:0;width:100%;height:100%;overflow:hidden;background:#202124;color:#e8eaed;font:26px system-ui}
+/* The desktop sizes the guest at twice the displayed resolution. The noVNC
+   viewport gets its own row so the toolbar never intercepts page input. */
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#202124;color:#e8eaed;font:25px system-ui}
+body{display:grid;grid-template-rows:minmax(0,1fr) auto}
+#screen{overflow:hidden;min-width:0}
 #status{position:absolute;inset:0;display:grid;place-content:center;text-align:center;pointer-events:none}
-#clipboard,#control,#chatgpt{position:absolute;bottom:24px;padding:14px 24px;background:#303134;border:2px solid #ffffff20;border-radius:16px;color:inherit;font:inherit;cursor:default}
-#clipboard{right:24px}
-#control{left:24px}
-#chatgpt{left:50%;transform:translateX(-50%)}
-@media(max-width:920px){#chatgpt{bottom:104px}}
+footer{display:flex;align-items:center;gap:10px;padding:8px 14px;border-top:2px solid #ffffff12;background:#18181b}
+button{display:flex;align-items:center;justify-content:center;gap:12px;cursor:default;height:58px;padding:0 18px;border:0;border-radius:16px;background:none;color:#d2d2d7;font:inherit;white-space:nowrap}
+button:focus-visible{outline:3px solid #8abefa}
+button:enabled:hover{background:#ffffff14;color:#fff}
+button:disabled{opacity:.55}
+svg{width:32px;height:32px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#control{margin-right:auto;background:#ffffff0d;color:white}
+#control::before{content:'';width:14px;height:14px;border-radius:50%;background:#92929a}
+#control[aria-pressed=true]::before{background:#62d6aa}
+@media(max-width:1120px){#clipboard span{display:none}}
+@media(max-width:1040px){button{height:80px;font-size:32px}svg{width:39px;height:39px}}
+@media(max-width:880px){#chatgpt span{display:none}}
+@media(max-width:620px){footer{padding:6px 8px;gap:6px}button{font-size:22px;padding:0 12px}#control::before{display:none}}
+@media(pointer:coarse){button{min-width:88px;height:88px}}
+@media(pointer:coarse) and (max-width:1040px){button{min-width:108px;height:108px}#chatgpt span{display:none}}
 [hidden]{display:none!important}
 </style>
 <div id="screen" aria-label="Chrome browser" tabindex="0"></div>
 <div id="status" role="status">Connecting to Chrome…</div>
-<button id="clipboard" hidden>Copy selected text</button>
-<button id="control" title="Pause agent computer tools while you use Chrome">Take control</button>
-<button id="chatgpt" title="Connect ChatGPT to this browser">Connect ChatGPT</button>
+<footer aria-label="Workspace browser controls">
+  <button id="control" title="Pause agent computer tools while you use Chrome">Take control</button>
+  <button id="clipboard" title="Copy selected text" aria-label="Copy selected text" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></svg>
+    <span>Copy selected text</span>
+  </button>
+  <button id="chatgpt" title="Connect ChatGPT to this browser" aria-label="Connect ChatGPT">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 4-4m-7 2-2 2a4 4 0 0 0 6 6l3-3m3-3 2-2a4 4 0 0 0-6-6l-3 3"/></svg>
+    <span>Connect ChatGPT</span>
+  </button>
+</footer>
 <script type="module" src="/browser.js"></script>
 </html>

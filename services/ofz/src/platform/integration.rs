@@ -3990,8 +3990,9 @@ fn agent_provider_authorization<'a>(
         );
 
         // 7. Prove one-time marker-guarded autonomous owner onboarding on an already-enrolled workspace:
-        //    an existing admitted platform administrator matching services.json (github_id 12027037)
-        //    is seeded once with kubernetes principals + agents/agy-ultra owner grants without fresh MFA,
+        //    only the verified personal owner principal (oidc:greg -> github_id 12027037) is seeded with
+        //    agents/agy-ultra owner grants; shared system:* service accounts (including Argo CD) and
+        //    generic admin are strictly forbidden, unintended onboarding rows for them are remediated,
         //    and subsequent revocations/disables persist across future onboarding runs.
         let seeded_human = policy::github_human_id("12027037").unwrap();
         let owner_conn = owner.pool.get().await.unwrap();
@@ -4009,6 +4010,19 @@ fn agent_provider_authorization<'a>(
             )
             .await
             .unwrap();
+        // Pre-insert unintended onboarding-seeded rows to verify onboarding remediates them cleanly.
+        for unintended in [
+            "admin",
+            "system:serviceaccount:argocd:argocd-application-controller",
+        ] {
+            owner_conn
+                .execute(
+                    "INSERT INTO ofz.principal_bindings(issuer_namespace,principal,human_id,enabled,reason,updated_by,updated_at_ms) VALUES('kubernetes',$1,$2,true,'stale unintended seed','ofz-onboarding',ofz.now_ms()) ON CONFLICT (issuer_namespace,principal) DO UPDATE SET enabled=true, updated_by='ofz-onboarding'",
+                    &[&unintended, &seeded_human],
+                )
+                .await
+                .unwrap();
+        }
         let state = owner.state().await.unwrap();
         native
             .apply(
@@ -4049,30 +4063,85 @@ fn agent_provider_authorization<'a>(
             .unwrap();
         onboarding::execute(owner, native).await.unwrap();
 
-        for seeded_principal in [
-            "oidc:greg",
+        // Only the verified personal owner principal is authorized.
+        let mut auto_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
+        auto_swarm.resource_name = "seeded-owner-swarm".into();
+        auto_swarm.resource_uid = Uuid::new_v4().to_string();
+        auto_swarm.principal = principal("oidc:greg");
+        auto_swarm.dry_run = true;
+        auto_swarm.swarm_scopes = vec![p::AgentProviderScope {
+            provider_resource_id: PROVIDER.into(),
+            provider_account: "personal-google-ai".into(),
+            allowed_agents: vec!["agy-ultra".into()],
+            allowed_models: vec!["gemini-4-neon".into()],
+        }];
+        let auto_decision = agent_providers::authorize(database, native, ADMISSION, auto_swarm)
+            .await
+            .unwrap();
+        assert!(
+            auto_decision.decision.unwrap().allowed,
+            "seeded personal principal oidc:greg should be authorized immediately after onboarding"
+        );
+        assert_eq!(auto_decision.issuer_human_id, seeded_human);
+
+        // Shared service accounts (including Argo CD) and generic admin must remain remediated,
+        // denied on authorization, and rejected when enabling bindings.
+        for forbidden_principal in [
             "admin",
             "system:serviceaccount:argocd:argocd-application-controller",
         ] {
-            let mut auto_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
-            auto_swarm.resource_name = "seeded-owner-swarm".into();
-            auto_swarm.resource_uid = Uuid::new_v4().to_string();
-            auto_swarm.principal = principal(seeded_principal);
-            auto_swarm.dry_run = true;
-            auto_swarm.swarm_scopes = vec![p::AgentProviderScope {
+            let still_enabled: bool = owner_conn
+                .query_one(
+                    "SELECT enabled FROM ofz.principal_bindings WHERE issuer_namespace='kubernetes' AND principal=$1",
+                    &[&forbidden_principal],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(
+                !still_enabled,
+                "onboarding must remediate unintended binding for {forbidden_principal}"
+            );
+            let mut forbidden_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
+            forbidden_swarm.resource_name = "forbidden-principal-swarm".into();
+            forbidden_swarm.resource_uid = Uuid::new_v4().to_string();
+            forbidden_swarm.principal = principal(forbidden_principal);
+            forbidden_swarm.dry_run = true;
+            forbidden_swarm.swarm_scopes = vec![p::AgentProviderScope {
                 provider_resource_id: PROVIDER.into(),
                 provider_account: "personal-google-ai".into(),
                 allowed_agents: vec!["agy-ultra".into()],
                 allowed_models: vec!["gemini-4-neon".into()],
             }];
-            let auto_decision = agent_providers::authorize(database, native, ADMISSION, auto_swarm)
-                .await
-                .unwrap();
             assert!(
-                auto_decision.decision.unwrap().allowed,
-                "seeded principal {seeded_principal} should be authorized immediately after onboarding"
+                !agent_providers::authorize(database, native, ADMISSION, forbidden_swarm)
+                    .await
+                    .unwrap()
+                    .decision
+                    .unwrap()
+                    .allowed,
+                "non-personal principal {forbidden_principal} must be denied"
             );
-            assert_eq!(auto_decision.issuer_human_id, seeded_human);
+            assert_eq!(
+                agent_providers::put_principal_binding(
+                    database,
+                    native,
+                    ADMIN,
+                    p::PutPrincipalBindingRequest {
+                        operation_id: Uuid::new_v4().to_string(),
+                        administrator: Some(administrator.clone()),
+                        issuer_namespace: "kubernetes".into(),
+                        principal: forbidden_principal.into(),
+                        human_id: seeded_human.clone(),
+                        enabled: true,
+                        reason: "must reject enabling shared principal".into(),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                Code::InvalidArgument
+            );
         }
 
         // Disable seeded binding and revoke seeded delegate relation, then re-run onboarding;
@@ -4125,28 +4194,26 @@ fn agent_provider_authorization<'a>(
             .unwrap();
         onboarding::execute(owner, native).await.unwrap();
 
-        for denied_principal in ["oidc:greg", "admin"] {
-            let mut denied_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
-            denied_swarm.resource_name = "revoked-seeded-swarm".into();
-            denied_swarm.resource_uid = Uuid::new_v4().to_string();
-            denied_swarm.principal = principal(denied_principal);
-            denied_swarm.dry_run = true;
-            denied_swarm.swarm_scopes = vec![p::AgentProviderScope {
-                provider_resource_id: PROVIDER.into(),
-                provider_account: "personal-google-ai".into(),
-                allowed_agents: vec!["agy-ultra".into()],
-                allowed_models: vec!["gemini-4-neon".into()],
-            }];
-            assert!(
-                !agent_providers::authorize(database, native, ADMISSION, denied_swarm)
-                    .await
-                    .unwrap()
-                    .decision
-                    .unwrap()
-                    .allowed,
-                "revoked/disabled seeded principal {denied_principal} must stay denied after re-onboarding"
-            );
-        }
+        let mut denied_swarm = req(p::AgentProviderStage::SwarmAdmission, "create");
+        denied_swarm.resource_name = "revoked-seeded-swarm".into();
+        denied_swarm.resource_uid = Uuid::new_v4().to_string();
+        denied_swarm.principal = principal("oidc:greg");
+        denied_swarm.dry_run = true;
+        denied_swarm.swarm_scopes = vec![p::AgentProviderScope {
+            provider_resource_id: PROVIDER.into(),
+            provider_account: "personal-google-ai".into(),
+            allowed_agents: vec!["agy-ultra".into()],
+            allowed_models: vec!["gemini-4-neon".into()],
+        }];
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, denied_swarm)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed,
+            "revoked/disabled seeded principal oidc:greg must stay denied after re-onboarding"
+        );
     })
 }
 async fn kubernetes_fixture(
