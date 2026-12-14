@@ -8,6 +8,7 @@ import { Language, Parser, type Tree } from 'web-tree-sitter'
 
 import { currentActivityContext } from '@proompteng/temporal-bun-sdk/worker'
 
+import { resolveAtlasEmbeddings, type StoredAtlasEmbedding } from '../atlas/embedding-reuse'
 import { LEGACY_RECONCILE_PENDING_ERROR } from '../atlas/ingestion-status'
 import {
   assertAtlasManifestMatches,
@@ -1473,7 +1474,15 @@ const markAtlasRepositoryFailed = async (db: SQL, repository: string, buildId: s
   `
 }
 
-const prepareAtlasFile = async (repoRoot: string, commit: string, file: AtlasGitFile): Promise<PreparedAtlasFile> => {
+const prepareAtlasFile = async (input: {
+  db: SQL
+  repository: string
+  repoRoot: string
+  commit: string
+  file: AtlasGitFile
+  reuseEmbeddings: boolean
+}): Promise<PreparedAtlasFile> => {
+  const { db, repository, repoRoot, commit, file, reuseEmbeddings } = input
   const content = await readGitFile(repoRoot, commit, file.path)
   if (content === null) {
     throw new Error(`failed to read ${file.path} from Git commit ${commit}`)
@@ -1492,7 +1501,40 @@ const prepareAtlasFile = async (repoRoot: string, commit: string, file: AtlasGit
   const inputs = chunks.map((chunk) =>
     chunk.content.length > config.maxInputChars ? chunk.content.slice(0, config.maxInputChars) : chunk.content,
   )
-  const embeddings = await embedTexts(inputs)
+  // Reuse only complete, identical inputs from this file's previous version.
+  // Oversized chunks are embedded again because the old truncation is unknown.
+  const reusableInputs = [
+    ...new Set(chunks.filter((chunk) => chunk.content.length <= config.maxInputChars).map((chunk) => chunk.content)),
+  ]
+  const stored =
+    reuseEmbeddings && reusableInputs.length > 0
+      ? ((await db`
+        SELECT fc.content, ce.embedding::text AS embedding
+        FROM atlas.repositories r
+        JOIN atlas.file_keys fk ON fk.repository_id = r.id
+        JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+        JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+        JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+        WHERE r.name = ${repository} AND fk.path = ${file.path}
+          AND ce.model = ${config.model} AND ce.dimension = ${config.dimension}
+          AND fc.content = ANY(${db.array(reusableInputs, 'text')});
+      `) as StoredAtlasEmbedding[])
+      : []
+  const { embeddings, reusedChunks, generatedInputs, invalidStored } = await resolveAtlasEmbeddings({
+    inputs,
+    stored,
+    dimension: config.dimension,
+    embed: embedTexts,
+  })
+  if (reusedChunks > 0 || invalidStored > 0) {
+    logActivity('info', 'embedding-reuse', 'reconcileAtlasRepository', {
+      repository,
+      path: file.path,
+      reusedChunks,
+      generatedInputs,
+      invalidStored,
+    })
+  }
   if (embeddings.length !== chunks.length) {
     throw new Error(`embedding count mismatch for ${file.path}: expected ${chunks.length}, got ${embeddings.length}`)
   }
@@ -2005,7 +2047,18 @@ const productionActivities = {
       let nextProgressLog = Math.floor(preparedFileCount / 100) * 100 + 100
       for (const batch of batchValues(changedFiles, prepareConcurrency)) {
         assertHeartbeatHealthy()
-        const preparedFiles = await Promise.all(batch.map((file) => prepareAtlasFile(repoRoot, commit, file)))
+        const preparedFiles = await Promise.all(
+          batch.map((file) =>
+            prepareAtlasFile({
+              db,
+              repository,
+              repoRoot,
+              commit,
+              file,
+              reuseEmbeddings: configurationMatches,
+            }),
+          ),
+        )
         assertHeartbeatHealthy()
         preparedFileCount += preparedFiles.length
         const partial = await applyAtlasReconciliation({
