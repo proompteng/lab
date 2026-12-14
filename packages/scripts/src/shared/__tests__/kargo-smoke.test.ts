@@ -13,7 +13,8 @@ const access = read('argocd/applications/kargo/smoke-access.yaml')
 describe('Kargo release smoke verification', () => {
   it('resolves every Stage verification and isolates credentials by Project', () => {
     const projectNames = new Set(read('argocd/applications/kargo/project.yaml').map((p) => p.metadata.name))
-    expect(projectNames.size).toBe(25)
+    expect(projectNames.size).toBe(24)
+    expect(projectNames.has('symphony-release')).toBe(false)
     expect(templates.some((t) => t.metadata.name === 'kargo-http-inactive-smoke')).toBe(false)
     expect(credentials).toHaveLength(projectNames.size)
     for (const credential of credentials) {
@@ -22,11 +23,6 @@ describe('Kargo release smoke verification', () => {
       expect(credential.spec.encryptedData).toHaveProperty('sshPrivateKey')
     }
     for (const stage of stages) {
-      expect(projectNames.has(stage.metadata.namespace)).toBe(true)
-      if (stage.metadata.name === 'symphony') {
-        expect(stage.spec.verification).toBeUndefined()
-        continue
-      }
       const verification = stage.spec.verification
       const template = templates.find((t) => t.metadata.name === verification.analysisTemplates[0].name)
       expect(template, stage.metadata.name).toBeDefined()
@@ -35,6 +31,7 @@ describe('Kargo release smoke verification', () => {
       expect(verification.args.map((a: any) => a.name).sort()).toEqual(
         template!.spec.args.map((a: any) => a.name).sort(),
       )
+      expect(projectNames.has(stage.metadata.namespace)).toBe(true)
       for (const request of stage.spec.requestedFreight) {
         for (const upstream of request.sources.stages ?? []) {
           expect(stages.find((s) => s.metadata.name === upstream)?.metadata.namespace).toBe(stage.metadata.namespace)

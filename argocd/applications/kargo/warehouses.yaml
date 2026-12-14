@@ -482,27 +482,6 @@ spec:
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Warehouse
 metadata:
-  name: symphony
-  namespace: symphony-release
-  labels:
-    delivery.proompteng.ai/managed-by: kargo
-spec:
-  interval: 1m0s
-  freightCreationPolicy: Automatic
-  subscriptions:
-    - git:
-        repoURL: git@github.com:proompteng/lab.git
-        branch: main
-        commitSelectionStrategy: NewestFromBranch
-        discoveryLimit: 20
-        strictSemvers: true
-        includePaths:
-          - argocd/applications/symphony
-          - argocd/applications/symphony-jangar
----
-apiVersion: kargo.akuity.io/v1alpha1
-kind: Warehouse
-metadata:
   name: torghut
   namespace: torghut-release
   labels:
