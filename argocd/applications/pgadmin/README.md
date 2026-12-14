@@ -4,7 +4,7 @@ GitOps source for the in-cluster `pgAdmin 4` (`9.20`, `libpq 19.0`) deployment a
 
 ## How It Works
 
-- **Authentication:** Keycloak `platform` realm OIDC (`pgadmin-oidc-configmap.yaml`, `OAUTH2_ICON: fas fa-key`), with `OAUTH2_SCOPE: openid email profile`.
+- **Authentication:** Keycloak `platform` realm OIDC (`pgadmin-oidc-configmap.yaml`, `OAUTH2_ICON: fas fa-key`, `MASTER_PASSWORD_REQUIRED = False`), with `OAUTH2_SCOPE: openid email profile`.
 - **Dynamic CNPG discovery:** Init container `pgadmin-servers` lists `clusters.postgresql.cnpg.io` across all namespaces using read-only RBAC (`pgadmin-rbac.yaml`, zero `Secret` access) and registers every cluster under `greg@proompteng.ai` (`--auth-source oauth2 --replace`) with:
   - `AuthMethod: oauth_direct`
   - `Username: greg`
