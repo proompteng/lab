@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 
 import { BodyTooLargeError, readBoundedText } from '../../auto-ontology-mcp/body'
+import { canonicalizeAgyModelIdentifier } from '../../agy-model'
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG } from '../../swarm/schema'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
@@ -35,6 +36,9 @@ const parseSwarmMemberLabel = (value: string): string => {
   const match = /^m-([a-z0-9][a-z0-9_-]{0,23})-m$/.exec(value.trim())
   return match ? match[1] : ''
 }
+
+const isForbiddenPersonalPrincipal = (username: string): boolean =>
+  username.startsWith('system:') || username.toLowerCase() === 'admin'
 
 export type AdmissionReviewRequest = {
   uid: string
@@ -226,8 +230,11 @@ const authorizePrincipalPermission = async (
   username: string,
   dryRun = false,
 ) => {
-  if (!username) {
-    throw new ProviderAuthorizationError(403, 'Authenticated principal required')
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Verified personal identity required; shared service accounts and generic admin principals are denied',
+    )
   }
   const decision = await deps.authorizer.authorize({
     stage,
@@ -395,45 +402,37 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
   if (req.operation === 'DELETE') {
     const oldObj = asRecord(req.oldObject)
     if (!oldObj) return
-    const { auths } = await collectSwarmProtectedScopes(deps.kube, namespace, oldObj)
+    const { scopes, auths } = await collectSwarmProtectedScopes(deps.kube, namespace, oldObj)
     if (auths.length === 0) return
     const swarmName = asString(readNested(oldObj, ['metadata', 'name'])) || req.name || 'swarm'
+    const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
     if (username !== AGENTS_CONTROLLER_SA && !gitops.has(username)) {
-      if (!username) {
-        throw new ProviderAuthorizationError(403, 'Authenticated principal required to delete a protected Swarm')
+      if (!username || isForbiddenPersonalPrincipal(username)) {
+        throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected Swarm')
       }
-      for (const auth of auths) {
-        const adminCheck = await deps.authorizer.authorize({
-          stage: AgentProviderStage.PROVIDER_ADMIN,
-          action: 'administer',
-          namespace,
-          resourceName: swarmName,
-          providerResourceId: auth.resourceId,
-          providerAccount: auth.account,
-          principal: { issuerNamespace: 'kubernetes', principal: username },
-          dryRun,
-        })
-        if (!adminCheck.allowed) {
-          const useCheck = await deps.authorizer.authorize({
-            stage: AgentProviderStage.INTERACTIVE_ACCESS,
-            action: 'interactive',
-            namespace,
-            resourceName: swarmName,
-            providerResourceId: auth.resourceId,
-            providerAccount: auth.account,
-            principal: { issuerNamespace: 'kubernetes', principal: username },
-            dryRun,
-          })
-          if (!useCheck.allowed) {
-            throw new ProviderAuthorizationError(
-              403,
-              'Only an authorized provider owner or administrator may delete a protected Swarm',
-            )
-          }
-        }
+      if (!swarmUid) {
+        throw new ProviderAuthorizationError(400, 'Swarm deletion requires immutable metadata.uid')
+      }
+      const deleteDecision = await deps.authorizer.authorize({
+        stage: AgentProviderStage.SWARM_ADMISSION,
+        action: 'delete',
+        namespace,
+        resourceName: swarmName,
+        resourceUid: swarmUid,
+        swarmScopes: scopes,
+        principal: { issuerNamespace: 'kubernetes', principal: username },
+        dryRun,
+      })
+      if (!deleteDecision.allowed) {
+        throw new ProviderAuthorizationError(
+          403,
+          deleteDecision.reason ||
+            'Only the originating Swarm owner or a provider administrator may delete a protected Swarm',
+          'ProviderAuthorizationDenied',
+          deleteDecision.auditReceiptId || undefined,
+        )
       }
     }
-    const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
     if (!dryRun && swarmUid) {
       await deps.authorizer.revoke({
         subjectKind: 'swarm',
@@ -483,6 +482,12 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
     throw new ProviderAuthorizationError(
       403,
       'Shared Agents controller cannot authorize a Swarm for Ofz-protected providers',
+    )
+  }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Swarm creation for Ofz-protected providers requires a verified personal identity',
     )
   }
   const swarmName = asString(readNested(obj, ['metadata', 'name'])) || req.name || ''
@@ -581,34 +586,34 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         'Agents controller may only delete terminal or Swarm-managed protected AgentRuns',
       )
     }
-    // Non-controller deletion requires active provider use or administer authority.
-    const adminCheck = await deps.authorizer.authorize({
-      stage: AgentProviderStage.PROVIDER_ADMIN,
-      action: 'administer',
+    // Non-controller deletion requires originating AgentRun/Swarm owner or provider administrator authority.
+    if (!username || isForbiddenPersonalPrincipal(username)) {
+      throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected AgentRun')
+    }
+    if (!runUid) {
+      throw new ProviderAuthorizationError(400, 'Protected AgentRun deletion requires immutable metadata.uid')
+    }
+    const deleteDecision = await deps.authorizer.authorize({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      action: 'delete',
       namespace,
       resourceName: runName,
+      resourceUid: runUid,
+      swarmUid: asString(swarmOwner?.uid)?.trim() || undefined,
+      agentRef: agentName,
       providerResourceId: auth.resourceId,
       providerAccount: auth.account,
       principal: { issuerNamespace: 'kubernetes', principal: username },
       dryRun,
     })
-    if (!adminCheck.allowed) {
-      const useCheck = await deps.authorizer.authorize({
-        stage: AgentProviderStage.INTERACTIVE_ACCESS,
-        action: 'interactive',
-        namespace,
-        resourceName: runName,
-        providerResourceId: auth.resourceId,
-        providerAccount: auth.account,
-        principal: { issuerNamespace: 'kubernetes', principal: username },
-        dryRun,
-      })
-      if (!useCheck.allowed) {
-        throw new ProviderAuthorizationError(
-          403,
-          'Only an authorized provider owner or administrator may delete a protected AgentRun',
-        )
-      }
+    if (!deleteDecision.allowed) {
+      throw new ProviderAuthorizationError(
+        403,
+        deleteDecision.reason ||
+          'Only the originating AgentRun owner or a provider administrator may delete a protected AgentRun',
+        'ProviderAuthorizationDenied',
+        deleteDecision.auditReceiptId || undefined,
+      )
     }
     if (!dryRun && runUid && !swarmOwner) {
       await deps.authorizer.revoke({
@@ -631,7 +636,20 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
   }
 
   const annotatedModel = asString(readNested(targetObj, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
-  const model = resolveEffectiveProviderModel(chain.provider, annotatedModel)
+  const paramModel = asString(readNested(targetObj, ['spec', 'parameters', 'model']))?.trim() || undefined
+  if (
+    annotatedModel &&
+    paramModel &&
+    (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+      (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+  ) {
+    throw new ProviderAuthorizationError(
+      403,
+      'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+      'ProviderAuthorizationDenied',
+    )
+  }
+  const model = resolveEffectiveProviderModel(chain.provider, annotatedModel ?? paramModel)
 
   if (username === AGENTS_CONTROLLER_SA) {
     // Shared controller can NEVER create standalone protected AgentRuns; ONLY verified Swarm-owned member runs.
@@ -693,13 +711,19 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     return
   }
 
-  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations.
+  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations and non-personal principals.
   if (
     swarmOwner ||
     readNested(targetObj, ['metadata', 'labels', SWARM_LABEL]) ||
     readNested(targetObj, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION])
   ) {
     throw new ProviderAuthorizationError(403, 'Direct AgentRun submission cannot assert Swarm ownership or leases')
+  }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Standalone AgentRun creation for Ofz-protected providers requires a verified personal identity',
+    )
   }
 
   const decision = await deps.authorizer.authorize({
@@ -848,7 +872,20 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     const annotatedModel = asString(
       readNested(runChain.run, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]),
     )
-    const model = resolveEffectiveProviderModel(runChain.provider, annotatedModel)
+    const paramModel = asString(readNested(runChain.run, ['spec', 'parameters', 'model']))?.trim() || undefined
+    if (
+      annotatedModel &&
+      paramModel &&
+      (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+    ) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+        'ProviderAuthorizationDenied',
+      )
+    }
+    const model = resolveEffectiveProviderModel(runChain.provider, annotatedModel ?? paramModel)
 
     const decision = await deps.authorizer.authorize({
       stage: AgentProviderStage.JOB_ADMISSION,

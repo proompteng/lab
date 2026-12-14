@@ -2293,6 +2293,43 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             })
             return
           }
+          if (classification.kind === 'needs_reconciliation') {
+            const runnerStatus = classification.runnerStatus
+            const runnerArtifacts = runnerStatusOutputArtifacts(runnerStatus)
+            let updated = upsertCondition(conditions, {
+              type: DURABLE_NEEDS_RECONCILIATION_PHASE,
+              status: 'True',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            updated = upsertCondition(updated, {
+              type: 'InProgress',
+              status: 'False',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            updated = upsertCondition(updated, {
+              type: 'Ready',
+              status: 'False',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            await setStatus(kube, agentRun, {
+              observedGeneration,
+              phase: DURABLE_NEEDS_RECONCILIATION_PHASE,
+              reason: classification.reason,
+              message: classification.message,
+              runtimeRef,
+              conditions: updated,
+              vcs: asRecord(status.vcs) ?? undefined,
+              ...(adoptedSpecHash ? { specHash: adoptedSpecHash } : {}),
+              runner: runnerStatusForAgentRunStatus(runnerStatus),
+              ...(runnerArtifacts.length > 0
+                ? { artifacts: mergeAgentRunArtifacts(status.artifacts, runnerArtifacts) }
+                : {}),
+            })
+            return
+          }
           const runnerStatus = classification.runnerStatus
           const runnerArtifacts = runnerStatus ? runnerStatusOutputArtifacts(runnerStatus) : []
           const updated = upsertCondition(conditions, {

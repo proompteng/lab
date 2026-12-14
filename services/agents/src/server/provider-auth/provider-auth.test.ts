@@ -44,26 +44,11 @@ const agyUltraManifests = parseAllDocuments(
   readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
 ).map((doc) => doc.toJS() as Record<string, unknown>)
 
-const agyUltraStage0Provider: Record<string, unknown> = {
+const agyUltraProvider: Record<string, unknown> = {
   ...agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!,
   metadata: {
     ...(agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!.metadata as Record<string, unknown>),
     namespace: 'agents',
-  },
-}
-
-const agyUltraProvider = {
-  ...agyUltraStage0Provider,
-  spec: {
-    ...(agyUltraStage0Provider.spec as Record<string, unknown>),
-    authorization: {
-      mode: 'ofz',
-      resourceId: 'agents/agy-ultra',
-      account: 'personal-google-ai',
-      allowSwarmDelegation: true,
-      requireJobRuntime: true,
-      protectedVolumes: ['agy-ultra-shared-session'],
-    },
   },
 }
 const agyUltraAgent = {
@@ -138,12 +123,14 @@ const createStatefulFakeOfz = () => {
     ['kubernetes:admin', 'human-greg'],
     ['kubernetes:oidc:viewer', 'human-viewer'],
     ['kubernetes:oidc:user-only', 'human-user'],
+    ['kubernetes:oidc:swarm-min', 'human-swarm-min'],
     ['kubernetes:oidc:mallory', 'human-mallory'],
   ])
   const permissions = new Map<string, Set<string>>([
     ['human-greg', new Set(['use', 'delegate', 'interactive', 'administer'])],
     ['human-viewer', new Set(['interactive'])],
     ['human-user', new Set(['use'])],
+    ['human-swarm-min', new Set(['use', 'delegate'])],
     ['human-mallory', new Set()],
   ])
   const grants = new Map<string, FakeGrant>()
@@ -190,6 +177,20 @@ const createStatefulFakeOfz = () => {
       const hasPerm = (humanId: string, perm: string) => permissions.get(humanId)?.has(perm) ?? false
 
       if (req.stage === AgentProviderStage.RUN_ADMISSION) {
+        if (req.action === 'delete') {
+          const humanId = resolveHuman()
+          if (!humanId) return deny('principal not bound')
+          if (hasPerm(humanId, 'administer')) return allow(humanId)
+          const targetKind = req.swarmUid ? 'swarm' : 'agent_run'
+          const targetUid = req.swarmUid || (req.resourceUid ?? '')
+          const matching = [...grants.values()].filter(
+            (g) => g.subjectKind === targetKind && g.namespace === req.namespace && g.resourceUid === targetUid,
+          )
+          if (matching.length > 0 && matching.every((g) => g.issuerHumanId === humanId)) {
+            return allow(humanId)
+          }
+          return deny('only the originating AgentRun owner or a provider administrator may delete this AgentRun')
+        }
         if (req.leaseId) {
           const lease = leases.get(req.leaseId)
           if (!lease || lease.leaseKind !== 'swarm_member' || lease.revoked) {
@@ -235,6 +236,19 @@ const createStatefulFakeOfz = () => {
       }
 
       if (req.stage === AgentProviderStage.SWARM_ADMISSION) {
+        if (req.action === 'delete') {
+          const humanId = resolveHuman()
+          if (!humanId) return deny('principal not bound')
+          if (hasPerm(humanId, 'administer')) return allow(humanId)
+          const matching = [...grants.values()].filter(
+            (g) =>
+              g.subjectKind === 'swarm' && g.namespace === req.namespace && g.resourceUid === (req.resourceUid ?? ''),
+          )
+          if (matching.length > 0 && matching.every((g) => g.issuerHumanId === humanId)) {
+            return allow(humanId)
+          }
+          return deny('only the originating Swarm owner or a provider administrator may delete this Swarm')
+        }
         const humanId = resolveHuman()
         if (!humanId) return deny('principal not bound')
         if (!hasPerm(humanId, 'use') || !hasPerm(humanId, 'delegate')) {
@@ -403,8 +417,24 @@ describe('provider-auth contract and bundled proto parity', () => {
     }
   })
 
-  it('keeps Stage 0 agy-ultra GitOps provider gated until Stage 1 bindings and grants exist', () => {
-    expect(parseProviderAuthorization(agyUltraStage0Provider)).toBeNull()
+  it('enables Stage 2 Ofz provider authorization and ValidatingWebhookConfiguration in GitOps manifests', () => {
+    expect(parseProviderAuthorization(agyUltraProvider)).toEqual({
+      mode: 'ofz',
+      providerName: 'agy-ultra',
+      namespace: 'agents',
+      resourceId: 'agents/agy-ultra',
+      account: 'personal-google-ai',
+      allowSwarmDelegation: true,
+      requireJobRuntime: true,
+      protectedVolumes: ['agy-ultra-shared-session'],
+      protectedServiceAccount: 'agy-ultra',
+    })
+    const values = parseAllDocuments(
+      readFileSync(new URL('../../../../../argocd/applications/agents/values.yaml', import.meta.url), 'utf8'),
+    )[0]?.toJS() as Record<string, unknown>
+    expect(readNested(values, ['providerAuthorization', 'enabled'])).toBe(true)
+    expect(readNested(values, ['providerAuthorization', 'webhook', 'enabled'])).toBe(true)
+    expect(readNested(values, ['providerAuthorization', 'webhook', 'registerValidatingWebhook'])).toBe(true)
   })
 
   it('parses provider authorization neutrally and fails closed on invalid configs', () => {
@@ -421,8 +451,21 @@ describe('provider-auth contract and bundled proto parity', () => {
       protectedVolumes: ['agy-ultra-shared-session'],
       protectedServiceAccount: 'agy-ultra',
     })
-    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-4-neon')
+    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-pro-orchestrator-neon')
     expect(resolveEffectiveProviderModel(agyUltraProvider, 'gemini-4-pro')).toBe('gemini-4-pro')
+    expect(resolveEffectiveProviderModel(agyUltraProvider, 'Orchestrator (Neon)')).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-default', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: false } } },
+      }),
+    ).toBe('gemini-pro-orchestrator-neon')
+    expect(
+      resolveEffectiveProviderModel({
+        metadata: { name: 'agy-adc', namespace: 'agents' },
+        spec: { adapter: { type: 'agy-cli', agy: { adcAuth: true } } },
+      }),
+    ).toBe('gemini-4-neon')
     expect(extractPodNameFromSubresource('proxy', 'https:my-ultra-pod-1:8080')).toBe('my-ultra-pod-1')
     expect(extractPodNameFromSubresource('exec', 'invalid pod name')).toBeNull()
 
@@ -472,7 +515,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       resourceUid: 'run-uid-42',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
       principal: { issuerNamespace: 'kubernetes', principal: 'oidc:greg' },
     })
 
@@ -544,7 +587,7 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
       agentRef: 'agy-ultra',
       providerResourceId: 'agents/agy-ultra',
       providerAccount: 'personal-google-ai',
-      model: 'gemini-4-neon',
+      model: 'gemini-pro-orchestrator-neon',
     })
     const jobObj = {
       apiVersion: 'batch/v1',
@@ -1297,6 +1340,173 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
     )
     expect(realSwarmDel.response?.allowed).toBe(true)
     expect(ofz.revokes.length).toBe(revokesBefore + 1)
+
+    // Least-privilege owner (only use + delegate, no interactive/administer) can create and delete their own Swarm
+    // and standalone AgentRun, while non-owner users (even with interactive_user or use) are denied deletion.
+    const minSwarmObj = {
+      apiVersion: SWARM_API_VERSION,
+      kind: 'Swarm',
+      metadata: { name: 'min-priv-swarm', namespace: 'agents', uid: 'swarm-uid-min-priv' },
+      spec: {
+        coordination: {
+          providers: [{ name: 'agy-ultra', agentRef: 'agy-ultra', models: ['gemini-4-neon'] }],
+        },
+      },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-create',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:swarm-min' },
+            object: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-del-viewer',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:viewer' },
+            oldObject: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-swarm-del-owner',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-swarm',
+            resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+            userInfo: { username: 'oidc:swarm-min' },
+            oldObject: minSwarmObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const minRunObj = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'min-priv-run', namespace: 'agents', uid: 'run-uid-min-priv' },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-create',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:user-only' },
+            object: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-del-other',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:swarm-min' },
+            oldObject: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'rev-min-run-del-owner',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'min-priv-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:user-only' },
+            oldObject: minRunObj,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    for (const nonPersonal of [ARGOCD_CONTROLLER_SA, 'admin', 'Admin']) {
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-swarm-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-swarm',
+              resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+              userInfo: { username: nonPersonal },
+              object: minSwarmObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-run-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-run',
+              resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+              userInfo: { username: nonPersonal },
+              object: minRunObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-exec-${nonPersonal}`,
+              operation: 'CONNECT',
+              namespace: 'agents',
+              name: 'ultra-runner-pod',
+              resource: { group: '', version: 'v1', resource: 'pods' },
+              subResource: 'exec',
+              userInfo: { username: nonPersonal },
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+    }
   })
 })
 
@@ -1414,5 +1624,67 @@ spec:
       {},
     )
     expect(codexWorkflow.ok).toBe(true)
+  })
+
+  it('authorizes standalone spec.parameters.model overrides and denies annotation/parameter model mismatches', async () => {
+    const { kube } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    const paramOverride = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-model',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-override',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: { name: 'agy-ultra-param-override', namespace: 'agents', uid: 'run-uid-param' },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'Orchestrator (Neon)' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(paramOverride.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      model: 'gemini-pro-orchestrator-neon',
+    })
+
+    const mismatch = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-param-mismatch',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-param-mismatch',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: {
+            name: 'agy-ultra-param-mismatch',
+            namespace: 'agents',
+            uid: 'run-uid-mismatch',
+            annotations: { [PROVIDER_AUTH_MODEL_ANNOTATION]: 'gemini-pro-orchestrator-neon' },
+          },
+          spec: {
+            agentRef: { name: 'agy-ultra' },
+            runtime: { type: 'job' },
+            parameters: { model: 'gemini-4-neon' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(mismatch.response?.allowed).toBe(false)
+    expect(mismatch.response?.status?.message).toContain('spec.parameters.model does not match')
   })
 })

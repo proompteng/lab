@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
+import { canonicalizeAgyModelIdentifier, resolveAgyProviderAdapterConfig } from '../../agy-model'
 import {
   MEMORY_MCP_AUDIENCE,
   MEMORY_ACCESS_ANNOTATION,
@@ -611,10 +612,12 @@ const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
 const DEFAULT_CODEX_APP_SERVER_THREAD_CONFIG = { mcp_servers: {}, web_search: 'live' }
-const DEFAULT_AGY_CLI_MODEL = 'gemini-4-neon'
-const DEFAULT_AGY_CLI_EFFORT = 'high'
 const DEFAULT_AGY_CLI_LOCATION = 'global'
 const DEFAULT_GEMINI_HOME = '/root/.gemini'
+// Keep AGY private OAuth/session state in per-Pod RAM (medium: Memory), sized
+// above the 1 GiB Codex auth home so SQLite WAL, transcripts, and brain scratch
+// files stay bounded without hitting ENOSPC on long AgentRuns.
+const DEFAULT_GEMINI_HOME_TMPFS_GIB = 4
 
 const compactRecord = (record: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined))
@@ -742,10 +745,29 @@ const buildAgyCliAdapterForRunner = (
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
   const agy = asRecord(explicitAdapter.agy) ?? {}
   const context = buildRunnerTemplateContext(runSpec, parameters)
-  const settings =
+  const rawSettings =
     typeof agy.settings === 'string'
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
+  let parsedProviderSettings: Record<string, unknown> | undefined
+  let passthroughSettingsString: string | undefined
+  if (typeof rawSettings === 'string') {
+    const trimmed = rawSettings.trim()
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (asRecord(parsed)) {
+          parsedProviderSettings = asRecord(parsed) ?? undefined
+        } else {
+          passthroughSettingsString = rawSettings
+        }
+      } catch {
+        passthroughSettingsString = rawSettings
+      }
+    }
+  } else {
+    parsedProviderSettings = rawSettings
+  }
   const prompt = resolveCodexPrompt(agy, runSpec, context)
   if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
     throw new Error('agy-cli adapter adcAuth must be a boolean')
@@ -763,13 +785,27 @@ const buildAgyCliAdapterForRunner = (
     throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
   }
 
+  const resolvedModel = resolveAgyProviderAdapterConfig({
+    providerModel: renderOptionalString(agy.model, context),
+    providerEffort: renderOptionalString(agy.effort, context),
+    providerSettings: parsedProviderSettings,
+    adcAuth,
+    parameters,
+  })
+  if (passthroughSettingsString && resolvedModel.orchestrator) {
+    throw new Error(
+      'agy-cli adapter.settings must be a JSON object or JSON object string when configuring Orchestrator settings',
+    )
+  }
+  const settings = resolvedModel.settings ?? passthroughSettingsString
+
   return {
     type: 'agy-cli',
     agy: compactRecord({
       binaryPath: renderOptionalString(agy.binaryPath, context),
       cwd: renderOptionalString(agy.cwd, context),
-      model: renderOptionalString(agy.model, context) ?? DEFAULT_AGY_CLI_MODEL,
-      effort: renderOptionalString(agy.effort, context) ?? DEFAULT_AGY_CLI_EFFORT,
+      model: resolvedModel.model,
+      effort: resolvedModel.effort,
       agent: renderOptionalString(agy.agent, context),
       mode: renderOptionalString(agy.mode, context),
       printTimeout: renderOptionalString(agy.printTimeout, context),
@@ -1452,7 +1488,20 @@ export const submitJobRun = async (
       )
     }
     const annotatedModel = asString(readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
-    const effectiveModel = resolveEffectiveProviderModel(provider, swarm?.config.model ?? annotatedModel)
+    const paramModel = asString(parameters.model)?.trim() || undefined
+    if (
+      annotatedModel &&
+      paramModel &&
+      (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+    ) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+        'ProviderAuthorizationDenied',
+      )
+    }
+    const effectiveModel = resolveEffectiveProviderModel(provider, swarm?.config.model ?? annotatedModel ?? paramModel)
     const runLeaseId = asString(
       readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION]),
     )?.trim()
@@ -1465,10 +1514,28 @@ export const submitJobRun = async (
           'ProviderAuthorizationDenied',
         )
       }
-      if (annotatedModel && swarm.config.model && annotatedModel !== swarm.config.model) {
+      const swarmCanonical = swarm.config.model
+        ? (canonicalizeAgyModelIdentifier(swarm.config.model) ?? swarm.config.model.trim())
+        : undefined
+      if (
+        annotatedModel &&
+        swarmCanonical &&
+        (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !== swarmCanonical
+      ) {
         throw new ProviderAuthorizationError(
           403,
           'Swarm AgentRun model annotation does not match active member assignment',
+          'ProviderAuthorizationDenied',
+        )
+      }
+      if (
+        paramModel &&
+        swarmCanonical &&
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel) !== swarmCanonical
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Swarm AgentRun spec.parameters.model does not match active member assignment',
           'ProviderAuthorizationDenied',
         )
       }
@@ -1701,7 +1768,7 @@ export const submitJobRun = async (
       )
       volumes.push({
         name: geminiHomeVolumeName,
-        spec: { emptyDir: usesStandardRunner ? tmpfs(1) : {} },
+        spec: { emptyDir: usesStandardRunner ? tmpfs(DEFAULT_GEMINI_HOME_TMPFS_GIB) : {} },
       })
       configVolumeMounts.unshift({
         name: geminiHomeVolumeName,

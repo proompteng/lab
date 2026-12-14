@@ -97,15 +97,18 @@ No production bindings, grants, cluster modifications, or live policy changes ar
    - `spiffe://proompteng.ai/ns/agents/sa/agents-sa` (scoped strictly to `app.kubernetes.io/name=agents-controllers`,
      container `agents-controllers` — never `agents` control-plane pods)
    - `spiffe://proompteng.ai/ns/agents/sa/agents-swarm` (container `coordination`)
-4. **Reviewed Human Principal Bindings & Provider Grants (Platform Admin Approval):** With fresh MFA, a platform
-   administrator must:
-   - Bind approved human Kubernetes principals to their Ofz human IDs via `PutPrincipalBinding` (e.g.,
-     `issuer_namespace: "kubernetes"`, `principal: "oidc:greg"` and/or `principal: "admin"` as explicitly approved).
-   - Grant approved SpiceDB tuples on `agents_provider:agents/agy-ultra` (`user`, `delegator`, `interactive_user`,
-     `administrator`) for the approved owner human ID.
-   - Confirm `ofz.principal_bindings` contains zero entries for `agents-sa`, `agents-swarm`, or
-     `agents-provider-admission`.
-5. **cert-manager Webhook Certificate Readiness:** Confirm cert-manager and cainjector are healthy in the cluster before
+4. **Reviewed Personal Human Principal Binding & Provider Grants:** Confirm the owner's verified personal Kubernetes
+   OIDC principal (`issuer_namespace: "kubernetes"`, `principal: "oidc:greg"`) is bound to their admitted Ofz human ID
+   and granted the required SpiceDB tuples on `agents_provider:agents/agy-ultra` (`user`, `delegator`,
+   `interactive_user`, `administrator`). Shared `system:*` service accounts (including `argocd-application-controller`,
+   `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic `admin` principal are strictly
+   forbidden from asserting personal human provider authority or inheriting personal grants.
+5. **Verified Personal Owner Submission Path (`oidc:greg`):** Before enabling Stage 2 admission cutover, configure and
+   verify the owner-only `galactic-oidc` (`kubernetes-cli`) PKCE OIDC context documented in
+   `docs/runbooks/galactic-kubernetes-access.md` (`kubectl --context galactic-oidc auth whoami` -> `oidc:greg`), rather
+   than generic `admin`. `agentctl swarm` natively executes `.users[0].user.exec` (`ExecCredential`) so personal OIDC
+   contexts authenticate directly to `agents-swarm` without falling back to a shared ServiceAccount token.
+6. **cert-manager Webhook Certificate Readiness:** Confirm cert-manager and cainjector are healthy in the cluster before
    enabling `providerAuthorization.webhook.enabled: true` so `Certificate/agents-provider-admission-tls` and
    `cert-manager.io/inject-ca-from: agents/agents-provider-admission-tls` populate cleanly.
 
@@ -127,15 +130,17 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      `argocd/applications/agents/agy-ultra-admission.yaml` keeps the existing static fail-closed owner VAPs active while
      immediately reserving the `agents-swarm` and `agents-provider-admission` control-plane service accounts and Pods.
    - Existing `agy-ultra` standalone entitlements, `codex`, and `anypi` continue uninterrupted with zero risk of lock-out.
-2. **Stage 1 — Principal Binding & SpiceDB Grants (One-Time Owner Seed + Admin Management):**
+2. **Stage 1 — Principal Binding & SpiceDB Grants (One-Time Personal Owner Seed + Admin Management):**
    - `ofz-policies-onboard` (`services/ofz/platform/services.base.json` -> `services/ofz/src/platform/onboarding.rs`)
-     performs a one-time, `applied_command`-marker-guarded seed strictly for an **existing admitted platform
-     administrator** (`ofz.memberships` `role IN (1, 2)`, matching `github_id` `12027037`):
-     - Seeds `ofz.principal_bindings` for the existing trusted owner principals (`kubernetes:oidc:greg`,
-       `kubernetes:admin`, and reviewed GitOps `kubernetes:system:serviceaccount:argocd:argocd-application-controller`)
-       using `ON CONFLICT DO NOTHING` (never allowing `agents-sa`, `agents-swarm`, or `agents-provider-admission`).
+     performs a one-time, `applied_command`-marker-guarded seed strictly for the verified personal identity of an
+     **existing admitted platform administrator** (`ofz.memberships` `role IN (1, 2)`, matching `github_id` `12027037`):
+     - Seeds `ofz.principal_bindings` exclusively for the owner's verified personal Kubernetes OIDC principal
+       (`kubernetes:oidc:greg`) using `ON CONFLICT DO NOTHING`. Shared `system:*` service accounts (including
+       `argocd-application-controller`, `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic
+       `admin` principal are strictly forbidden from asserting personal human provider authority or inheriting personal
+       grants, and any unintended `ofz-onboarding` rows for them are automatically disabled on onboarding.
      - Seeds owner relations (`user`, `delegator`, `interactive_user`, `administrator`) on
-       `agents_provider:agents/agy-ultra` for that verified existing administrator only (never workspace-wide).
+       `agents_provider:agents/agy-ultra` for that verified existing personal administrator only (never workspace-wide).
      - Once each one-time `applied_command` marker is committed in SpiceDB, any subsequent disable or revocation via
        `https://admin.proompteng.ai` persists across all future onboarding runs.
    - Additional principals, owner updates, or revocations are managed through
@@ -144,31 +149,76 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      MFA. Never grant to "All workspace members" or any shared control-plane service account.
    - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
      `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
-3. **Stage 2 — Zero-Window Admission Cutover (Follow-Up GitOps PR after Stage 1):**
-   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 grants, and `Deployment/agents-provider-admission` `/readyz` are
-     all Ready.
-   - Open a reviewed 3-file GitOps cutover PR:
-     1. `argocd/applications/agents/values.yaml`: set `providerAuthorization.webhook.registerValidatingWebhook: true`.
-     2. `argocd/applications/agents/agy-ultra-agent.yaml`: add `spec.authorization` (`mode: ofz`,
+3. **Stage 2 — Zero-Window Admission Cutover (Gated on Isolation & Verified Personal Owner Path):**
+   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 personal-only (`oidc:greg`) binding/grants (with zero enabled
+     `admin` or `system:*` bindings), a verified personal `oidc:greg` CLI submission path (`kubectl auth whoami`), and
+     `Deployment/agents-provider-admission` `/readyz` are all Ready before merging.
+   - Enables the 3-file GitOps cutover:
+     1. `argocd/applications/agents/values.yaml`: `providerAuthorization.webhook.registerValidatingWebhook: true`.
+     2. `argocd/applications/agents/agy-ultra-agent.yaml`: `spec.authorization` (`mode: ofz`,
         `resourceId: agents/agy-ultra`, `account: personal-google-ai`, `allowSwarmDelegation: true`,
         `requireJobRuntime: true`, `protectedVolumes: [agy-ultra-shared-session]`).
-     3. `argocd/applications/agents/agy-ultra-admission.yaml`: transition the static owner/`agy-ultra-*` VAP rules to
-        service-account/controller isolation invariants (requiring `spec.authorization.mode == 'ofz'`, `job`-only
-        immutable specs, Swarm ownerRef + Ofz lease for controller `AgentRun` creation, and Ofz launch receipt for
-        controller `Job` creation).
+     3. `argocd/applications/agents/agy-ultra-admission.yaml`: service-account/controller isolation invariants
+        (requiring `spec.authorization.mode == 'ofz'`, `job`-only immutable specs, Swarm ownerRef + Ofz lease for
+        controller `AgentRun` creation, and Ofz launch receipt for controller `Job` creation).
    - Argo CD reconciles in strict sync-wave order: Wave `-4` updates `AgentProvider/agy-ultra` (with webhook pods
      already Healthy) -> Wave `-3` registers `ValidatingWebhookConfiguration/agents-provider-authorization`
      (`failurePolicy: Fail`) -> Wave `-2` transitions `agy-ultra-admission.yaml`.
-4. **Stage 3 — Post-Cutover Acceptance Verification:**
-   - Authorized owner submits a standalone `agy-ultra` `AgentRun` with a non-`agy-ultra-` name -> admitted, launched with
-     `agents.proompteng.ai/provider-auth-receipt`, mounts `agy-ultra-shared-session` read-only.
-   - Unauthorized user attempting standalone `agy-ultra` run, Swarm creation, `pods/exec`, or PVC copy -> denied fail-closed.
-   - Shared `agents-sa` attempting standalone `agy-ultra` run or control-plane submission -> denied fail-closed.
-   - Owner-authorized `agy-ultra` Swarm -> coordinator & workers launch with single-assignment Ofz leases; `add`, allowed
-     `model` switch, `resume`, and runner delegation succeed; out-of-scope model reassignment and post-revocation actions
-     fail closed.
-   - Normal cleanup (`foregroundDeletion`, terminal run deletion, Swarm member replacement/kill) succeeds.
-   - `codex` and `anypi` standalone and Swarm workflows remain unaffected.
+4. **Stage 3 — Post-Cutover Acceptance Verification & Bounded AGY Ultra Swarm Canary:**
+   - **Non-mutating admission checks (`--dry-run=server`):**
+     - Authorized personal owner (`oidc:greg`) standalone `AgentRun` with a non-`agy-ultra-` name -> admitted.
+     - Generic `admin` (`--as=admin`), Argo CD controller (`--as=system:serviceaccount:argocd:argocd-application-controller`),
+       and unauthorized user (`--as=oidc:unauthorized`) standalone `AgentRun`, `Swarm`, `pods/exec`, or PVC copy ->
+       denied fail-closed.
+     - Shared `agents-sa` (`--as=system:serviceaccount:agents:agents-sa`) standalone `agy-ultra` `AgentRun` -> denied
+       fail-closed.
+   - **Bounded harmless AGY Ultra Swarm canary (existing subscription, zero external writes/mutations):**
+
+     ```yaml
+     apiVersion: swarm.proompteng.ai/v1alpha1
+     kind: Swarm
+     metadata:
+       name: agy-ultra-canary-authz
+       namespace: agents
+     spec:
+       coordination:
+         title: AGY Ultra Ofz authorization canary
+         brief: >-
+           Bounded read-only verification canary. Do not edit files, commit, push, or call billable external
+           services. Delegate one harmless read-only check to @worker-1 asking it to verify the short git HEAD
+           and report "CANARY_OK". Wait for @worker-1's handoff, verify the result on the board, then post your
+           final status handoff summarizing both coordinator and worker results and exit cleanly.
+         coordinator:
+           provider: agy-ultra
+           model: gemini-pro-orchestrator-neon
+         workers:
+           - name: worker-1
+             provider: agy-ultra
+             model: gemini-pro-orchestrator-neon
+             brief: >-
+               Read-only canary worker. Do not modify files or run network writes. Wait for the coordinator's
+               mention or read the brief, inspect the repository HEAD and AGENTS.md presence, post a concise
+               handoff containing "CANARY_OK" and exit cleanly.
+         providers:
+           - name: agy-ultra
+             agentRef: agy-ultra
+             models:
+               - gemini-pro-orchestrator-neon
+     ```
+
+   - **Acceptance verification & cleanup commands (using `--context galactic-oidc`):**
+     - Non-mutating `--dry-run=server` checks:
+       - `kubectl --context galactic-oidc -n agents apply --dry-run=server -f -` with a standalone `agy-ultra` `AgentRun` (non-`agy-ultra-` name) -> admitted.
+       - Repeat with `--as=admin`, `--as=system:serviceaccount:argocd:argocd-application-controller`, `--as=oidc:unauthorized`, and `--as=system:serviceaccount:agents:agents-sa` -> all denied fail-closed.
+       - Verify `codex` and `anypi` standalone `--dry-run=server` `AgentRun`s remain admitted.
+     - Launch & verify Swarm canary:
+       - `kubectl --context galactic-oidc -n agents apply -f canary-swarm.yaml`
+       - `agentctl --context galactic-oidc -n agents swarm status agy-ultra-canary-authz`
+       - `agentctl --context galactic-oidc -n agents swarm board agy-ultra-canary-authz`
+       - Verify coordinator and `worker-1` `AgentRun`s carry `agents.proompteng.ai/provider-auth-lease`, Jobs carry `agents.proompteng.ai/provider-auth-receipt`, `agy-ultra-shared-session` is mounted `readOnly: true`, and the board records delegation and `CANARY_OK` handoff.
+       - Exercise recovery/resume (`agentctl --context galactic-oidc -n agents swarm post agy-ultra-canary-authz --text "@worker-1 confirm resume OK"` after worker waits, or verify automatic pod recovery), then verify normal completion.
+     - Cleanup & revocation:
+       - `kubectl --context galactic-oidc -n agents delete swarm agy-ultra-canary-authz` (automatically revokes the Ofz Swarm grant and leases; confirm zero lingering canary `AgentRun`s/`Job`s/`Pod`s).
 
 ## Safe Fail-Closed Rollback
 

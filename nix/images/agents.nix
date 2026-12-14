@@ -343,6 +343,7 @@ let
     "services/agents/scripts/codex"
     "services/agents/scripts/codex-config-container.toml"
     "services/agents/scripts/apply_patch.py"
+    "services/agents/src/agy-model.ts"
     "services/agents/src/auto-ontology-mcp"
     "services/agents/src/colab-mcp/bridge.ts"
     "services/agents/src/colab-mcp/config.ts"
