@@ -1,7 +1,7 @@
 import { sql } from 'kysely'
 
 import { createKyselyDb, resolveStoreDb, type Db } from '~/server/db'
-import { requestEmbedding } from '~/server/embedding-client'
+import { requestEmbedding, type EmbeddingRequestOptions } from '~/server/embedding-client'
 import { ensureMigrations } from '~/server/kysely-migrations'
 import {
   createAtlasCodeSearchHandlers,
@@ -419,12 +419,14 @@ const loadAtlasCodeSearchEmbeddingConfig = () => {
 const embedText = async (
   text: string,
   config: ReturnType<typeof loadEmbeddingConfig> = loadEmbeddingConfig(),
+  signal?: AbortSignal,
+  options?: EmbeddingRequestOptions,
 ): Promise<number[]> => {
   try {
-    return await requestEmbedding(text, config)
+    return await requestEmbedding(text, config, signal, options)
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`embedding request timed out after ${config.timeoutMs}ms`)
+      throw new Error(`embedding request timed out after ${options?.deadlineMs ?? config.timeoutMs}ms`)
     }
     throw error
   }
@@ -1586,7 +1588,10 @@ export const createPostgresAtlasStore = (options: PostgresAtlasStoreOptions = {}
     const filters = resolveSearchFilters({ repository, ref, pathPrefix, tags, kinds })
 
     const embeddingConfig = loadEmbeddingConfig()
-    const embedding = await embedText(resolvedQuery, embeddingConfig)
+    const embedding = await embedText(resolvedQuery, embeddingConfig, undefined, {
+      trafficClass: 'interactive',
+      deadlineMs: embeddingConfig.timeoutMs,
+    })
     const vectorString = vectorToPgArray(embedding)
 
     const distanceExpr = sql<number>`embeddings.embedding <=> ${vectorString}::vector`
@@ -1713,7 +1718,10 @@ export const createPostgresAtlasStore = (options: PostgresAtlasStoreOptions = {}
     const resolvedQuery = normalizeText(query, 'query')
     const filters = resolveSearchFilters({ repository, ref, pathPrefix, tags, kinds })
     const embeddingConfig = loadEmbeddingConfig()
-    const embedding = await embedText(resolvedQuery, embeddingConfig)
+    const embedding = await embedText(resolvedQuery, embeddingConfig, undefined, {
+      trafficClass: 'interactive',
+      deadlineMs: embeddingConfig.timeoutMs,
+    })
     const vectorString = vectorToPgArray(embedding)
     const distanceExpr = sql<number>`embeddings.embedding <=> ${vectorString}::vector`
 
