@@ -671,6 +671,10 @@ beforeAll(async () => {
     resumeCodexThread(call: ServerStream) {
       receivedRequest = call.request
       const threadId = String(call.request.threadId)
+      if (threadId === 'oversized-window') {
+        call.emit('error', serviceError(grpc.status.RESOURCE_EXHAUSTED, 'Conversation history exceeded its byte limit'))
+        return
+      }
       if (threadId === 'missing-conversation') {
         call.emit('error', serviceError(grpc.status.NOT_FOUND, 'Codex conversation could not be found'))
         return
@@ -702,23 +706,25 @@ beforeAll(async () => {
       call.write({
         part: 'CODEX_HISTORY_PART_ITEMS',
         rawJson: JSON.stringify({
-          data: generated
-            ? [
-                {
-                  turnId: 'turn-1',
-                  item: {
-                    id: 'exec-cat',
-                    type: 'imageGeneration',
-                    status: 'completed',
-                    savedPath: '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png',
-                    result:
-                      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+          olderCursor: generated && !call.request.cursor ? 'image-window' : null,
+          data:
+            generated && call.request.cursor === 'image-window'
+              ? [
+                  {
+                    turnId: 'turn-1',
+                    item: {
+                      id: 'exec-cat',
+                      type: 'imageGeneration',
+                      status: 'completed',
+                      savedPath: '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png',
+                      result:
+                        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+                    },
                   },
-                },
-              ]
-            : paged
-              ? [{ turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'Recovered' } }]
-              : [],
+                ]
+              : paged
+                ? [{ turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'Recovered' } }]
+                : [],
           nextCursor: null,
         }),
         eventSequence: threadId === 'outdated-item-cursor' ? '41' : '52',
@@ -1800,7 +1806,7 @@ describe('Tengri gRPC BFF transport', () => {
 
   test('preserves the atomic event cursor returned with a resumed thread snapshot', async () => {
     const thread = await restoredThread('thread-test')
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '' })
     expect(thread).toEqual({
       id: 'thread-test',
       rawJson: '{"thread":{"id":"thread-test","historyMode":"paginated","turns":[]}}',
@@ -1809,13 +1815,21 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('serves generated image bytes through the authorized native history read', async () => {
+  test('reports oversized history windows as permanent failures', async () => {
+    await expectFailure(client.resumeCodexThread(identity, 'agent-test', 'oversized-window'), {
+      message: 'This conversation page is too large to load.',
+      status: 502,
+      code: 'conversation_history_invalid',
+    })
+  })
+
+  test('finds generated image bytes in an older authorized history window', async () => {
     const { readCodexGeneratedImage } = client
     const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
     const image = await readCodexGeneratedImage(identity, 'agent-test', path, new AbortController().signal)
     expect(image.mediaType).toBe('image/png')
     expect(image.content.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: 'image-window' })
     await expectFailure(
       readCodexGeneratedImage(identity, 'agent-test', path.replace('exec-cat', 'other'), new AbortController().signal),
       { status: 404 },

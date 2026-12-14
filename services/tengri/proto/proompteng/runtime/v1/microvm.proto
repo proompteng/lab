@@ -330,6 +330,8 @@ message ResumeCodexThreadRequest {
   string thread_id = 2;
   reserved 3, 4;
   reserved "model", "reasoning_effort";
+  // Exclusive native item cursor for the previous window. Empty opens the newest items.
+  string cursor = 5;
 }
 message SendCodexInputRequest {
   string agent_id = 1;
