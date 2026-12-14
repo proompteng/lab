@@ -212,11 +212,14 @@ const normalizeTypedResourcePayload = (expectedKind: string, payload: Record<str
       throw new TypedResourceInvalidRequestError({ message: 'spec.runtime.config must be an object' })
     }
     const workflowSteps = asRecord(spec?.workflow)?.steps
+    const hasWorkflow = Array.isArray(workflowSteps) && workflowSteps.length > 0
+    const hasWorkflowLoop = hasWorkflow && workflowSteps.some((step) => asRecord(step)?.loop != null)
     try {
       validateExecutionConfig({
         runtimeType,
         runtimeConfig: asRecord(rawConfig),
-        hasWorkflow: Array.isArray(workflowSteps) && workflowSteps.length > 0,
+        hasWorkflow,
+        allowWorkflow: hasWorkflow && !hasWorkflowLoop,
       })
     } catch (error) {
       throw new TypedResourceInvalidRequestError({
