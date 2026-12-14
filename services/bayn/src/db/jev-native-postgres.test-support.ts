@@ -22,8 +22,8 @@ import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { ExecutionCycleClosureStoreLive } from './execution-cycle-closure-postgres'
 import { nativeJevFixture as fixtureForAccount } from '../jev/native.test-support'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
-import { jevBehaviorHash, defaultJevProtocolDocument } from '../jev/protocol'
-import { makeRuntimeProvenanceResult } from '../contracts'
+import { jevBehaviorHash, defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../contracts'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import {
   prepareClonedPostgres,
@@ -58,18 +58,20 @@ export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observe
   )
 export const fixture = nativeJevFixture()
 
+const strategyFor = (protocol: JevProtocol) => ({
+  name: 'jev' as const,
+  behaviorHash: jevBehaviorHash,
+  parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+  parameterSchemaVersion: protocol.schemaVersion,
+})
+
 // Persist and recover retained v1 cycles with their original identity even after active composition changes.
 export const retainedRuntime = {
   definition: makeJevDefinition(fixture.protocol),
   provenance: Result.getOrThrow(
     makeRuntimeProvenanceResult({
       ...fixtureRuntime.provenance,
-      strategy: {
-        name: 'jev',
-        behaviorHash: jevBehaviorHash,
-        parameterHash: Result.getOrThrow(canonicalHashV1Result(fixture.protocol)),
-        parameterSchemaVersion: fixture.protocol.schemaVersion,
-      },
+      strategy: strategyFor(fixture.protocol),
     }),
   ),
 }
@@ -397,10 +399,16 @@ export type NativeJevPostgres = {
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
+export const migrationsThrough = (last: number) =>
+  PgMigrator.run({
+    loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= last))),
+    table: 'schema_migrations',
+  })
+
 export const describeNativeJevPostgres = (
   defineTests: (postgres: NativeJevPostgres) => void,
   paper = false,
-  throughMigration?: number,
+  historical?: { readonly throughMigration: number; readonly protocol: JevProtocol },
 ) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
@@ -413,12 +421,8 @@ export const describeNativeJevPostgres = (
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              if (throughMigration === undefined) yield* postgresMigrations
-              else
-                yield* PgMigrator.run({
-                  loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= throughMigration))),
-                  table: 'schema_migrations',
-                })
+              if (historical === undefined) yield* postgresMigrations
+              else yield* migrationsThrough(historical.throughMigration)
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
               const initial = new Date(
@@ -433,7 +437,8 @@ export const describeNativeJevPostgres = (
               if (paper) {
                 const generation = nativeInput.authorityGenerationHash
                 const at = fixture.observation.payload.observedAt
-                const strategy = retainedRuntime.provenance.strategy
+                const strategy = strategyFor(historical?.protocol ?? fixture.protocol)
+                const protocolHash = Result.getOrThrow(makeStrategyProtocolHashResult(strategy))
                 yield* sql`INSERT INTO authority_generations (
                   generation_hash, schema_version, activation_schema_version, previous_generation_hash,
                   maximum, authority_version, activation_source_revision, activation_image_repository,
@@ -446,7 +451,7 @@ export const describeNativeJevPostgres = (
                   ${generation}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
                   ${previous}, 'PAPER', 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
                   ${'sha256:' + '4'.repeat(64)}, 'jev', ${strategy.behaviorHash}, ${strategy.parameterHash},
-                  ${strategy.parameterSchemaVersion}, ${fixture.draft.identity.strategyProtocolHash}, ${replayAccountId},
+                  ${strategy.parameterSchemaVersion}, ${protocolHash}, ${replayAccountId},
                   'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${'9'.repeat(64)},
                   ${'9'.repeat(64)}, ${r.reconciliationId}, ${r.contentHash}, ${'a'.repeat(64)}, ${at}
                 )`

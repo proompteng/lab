@@ -1,9 +1,10 @@
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result } from 'effect'
 
 import { JevClient, JevError } from '../jev/client'
 import { JevFailure } from '../jev/contract'
+import { retainedJevProtocolV47Document } from '../jev/protocol'
 import { makeV48ShadowRuntime } from '../jev/runtime'
 import { decodeV48Cut, prepareV48Cut } from '../jev/v48-cut'
 import { completeV48Decision } from '../jev/v48-decision'
@@ -24,8 +25,7 @@ import {
   v48Cut,
 } from '../jev/v48.test-support'
 import { bar } from '../strategy/deterministic-intraday-core/core-test-support'
-import { describeNativeJevPostgres } from './jev-native-postgres.test-support'
-import { postgresMigrations } from './postgres-migrations'
+import { describeNativeJevPostgres, migrationsThrough } from './jev-native-postgres.test-support'
 import { makeV48ShadowStore } from './v48-shadow-postgres'
 
 const authority = Effect.gen(function* () {
@@ -121,7 +121,7 @@ describeNativeJevPostgres(
               Effect.gen(function* () {
                 // A conflicting table lock in this disposable clone catches SELECT as well as UPDATE.
                 yield* sql`LOCK TABLE authority_state, authority_generations IN ACCESS EXCLUSIVE MODE`
-                yield* Effect.promise(() => challenger.runPromise(postgresMigrations))
+                yield* Effect.promise(() => challenger.runPromise(migrationsThrough(247)))
               }),
             )
           }),
@@ -131,7 +131,13 @@ describeNativeJevPostgres(
       }
       expect(await postgres.runtime.runPromise(authority)).toEqual(before)
     })
+  },
+  true,
+  { throughMigration: 246, protocol: retainedJevProtocolV47Document },
+)
 
+describe('v48 shadow with current PAPER authority', () => {
+  describeNativeJevPostgres((postgres) => {
     test('prior-only reference settlement, one durable batch, cold retained replay and BE30 lineage share no funded journal', async () => {
       const before = await postgres.runtime.runPromise(authority)
       const cut = { ...v48Cut(), chartSymbol: 'AMD' }
@@ -140,7 +146,6 @@ describeNativeJevPostgres(
       const client = clientFor(cut)
       const original = await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           for (let i = 0; i < 40; i++) {
@@ -244,7 +249,6 @@ describeNativeJevPostgres(
       let calls = 0
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           for (let i = 0; i < 14; i++) yield* runtime.settle(priorSource(i))
@@ -285,7 +289,6 @@ describeNativeJevPostgres(
       let attempts = 0
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const runtime = yield* makeV48ShadowRuntime
           // A gap or breakout needs at least fourteen complete prior opening sessions.
           for (let i = 0; i < 14; i++) yield* runtime.settle(priorSource(i))
@@ -316,7 +319,6 @@ describeNativeJevPostgres(
       const before = await postgres.runtime.runPromise(authority)
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           const store = yield* makeV48ShadowStore
@@ -427,7 +429,6 @@ describeNativeJevPostgres(
     test('stale hard_flat cuts and 120-bar openingOnly settlements succeed while retroactive bars and post-flat entries fail', async () => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const runtime = yield* makeV48ShadowRuntime
           for (let i = 0; i < 14; i++) yield* runtime.settle(priorSource(i))
           const cut14 = v48Cut(14)
@@ -560,7 +561,6 @@ describeNativeJevPostgres(
     test('post-settlement and post-decision fences prevent late inference/decision writes and session backfill', async () => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           const store = yield* makeV48ShadowStore
@@ -689,7 +689,6 @@ describeNativeJevPostgres(
     test('0247 enforces cross-table day/protocol/hash bindings, session chronology and defense-in-depth replay window checks', async () => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           const store = yield* makeV48ShadowStore
@@ -902,7 +901,6 @@ describeNativeJevPostgres(
       try {
         await postgres.runtime.runPromise(
           Effect.gen(function* () {
-            yield* postgresMigrations
             const runtime = yield* makeV48ShadowRuntime
             for (let i = 0; i < 40; i++) yield* runtime.settle(priorSource(i))
           }),
@@ -1000,7 +998,6 @@ describeNativeJevPostgres(
     test('unfinished BE30 replacement cut cannot complete after a closing hard_flat cut or break flat replay', async () => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           const runtime = yield* makeV48ShadowRuntime
           const store = yield* makeV48ShadowStore
@@ -1154,7 +1151,6 @@ describeNativeJevPostgres(
 
       const recorded = await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          yield* postgresMigrations
           const sql = yield* PgClient.PgClient
           // Seed pre-split-hygiene legacy v48 rows under both earlier protocolHashes (no corporateActions field).
           yield* sql`INSERT INTO v48_shadow_history (protocol_hash, session_date, history_hash, document)
@@ -1296,7 +1292,5 @@ describeNativeJevPostgres(
       )
       expect(await postgres.runtime.runPromise(authority)).toEqual(before)
     }, 60000)
-  },
-  true,
-  246,
-)
+  }, true)
+})
