@@ -13,6 +13,7 @@ export type KnowledgeSource = {
 }
 export type SourceReference = Pick<KnowledgeSource, 'id' | 'revision' | 'checksum'>
 type Fact = { document_id?: string | null; metadata?: Record<string, string> | null }
+type Reflection = { text: string; based_on?: { memories?: Array<Fact & { id: string }> } }
 export type KnowledgeAnswer = {
   text: string
   evidence: KnowledgeSource[]
@@ -136,12 +137,12 @@ export const reflectKnowledge = async (
   if (evidence.length === 0) throw new Error('No current, projected source notes support this question.')
   // Supply a closed set of immutable sources to EVERY reflect retrieval tool.
   // Keep the entire allowlist, rather than only model-selected citations.
-  const result = await createHindsightClient().request<{ text: string }>(
+  const result = await createHindsightClient().request<Reflection>(
     '/reflect',
     {
-      query: `Answer only from the allowed source notes. Explain uncertainty and distinguish dated evidence from current facts. Cite source memory IDs. Question: ${input.query}`,
-      budget: 'mid',
-      max_tokens: 4096,
+      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite source memory IDs. Question: ${input.query}`,
+      budget: 'low',
+      max_tokens: 1024,
       tag_groups: [
         { tags: knowledgeTags(input), match: 'all_strict' },
         { tags: evidence.map((source) => `source:${source.documentId}`), match: 'any_strict' },
@@ -157,7 +158,27 @@ export const reflectKnowledge = async (
   if (current.length !== evidence.length)
     throw new Error('Knowledge sources changed during synthesis; retry against current notes.')
   if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('Hindsight returned an empty synthesis.')
-  return { text: result.text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
+  const facts = result.based_on?.memories
+  if (!Array.isArray(facts) || facts.length === 0) throw new Error('Hindsight returned no verifiable source facts.')
+  const canonicalIds = new Map<string, string>()
+  for (const fact of facts) {
+    const reference = sourceReference(fact)
+    const source = reference && current.find((candidate) => candidate.id === reference.id &&
+      candidate.revision === reference.revision && candidate.checksum === reference.checksum)
+    if (!source || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(fact.id)) {
+      throw new Error('Hindsight returned a fact outside the validated source allowlist.')
+    }
+    const id = fact.id.toLowerCase()
+    if (canonicalIds.has(id) && canonicalIds.get(id) !== source.id) {
+      throw new Error('Hindsight returned conflicting source provenance for a fact.')
+    }
+    canonicalIds.set(id, source.id)
+  }
+  // Hindsight cites fact IDs. Its hydrated provenance maps them to immutable
+  // canonical notes; the model is never trusted to invent that mapping.
+  const text = result.text.replace(/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi,
+    (id) => canonicalIds.get(id.toLowerCase()) ?? id)
+  return { text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
 }
 
 export const fuseKnowledgeNotes = (lexical: MemoryRecord[], knowledge: KnowledgeSource[], limit: number) => {

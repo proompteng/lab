@@ -47,6 +47,13 @@ body when any source changes or retires. This proves source eligibility and vers
 still require review against their evidence and current source code. Synthesis (`memory_reflect`) and knowledge
 pages (`memory_page`) remain strict and never degrade silently when Hindsight is unavailable.
 
+Reflection uses the low retrieval budget (five iterations with Hindsight 1.3.2's default server settings, including
+the closing synthesis) and requests at most 250 words / 1024 answer tokens. This bounds repeated searching so the
+local model can finish inside the existing deadline. Hindsight's hydrated `based_on.memories` records must map
+back to the validated canonical revision and checksum. Native fact UUIDs in the answer are replaced with their
+canonical note UUIDs; missing or invalid provenance fails the request. All allowed sources, including uncited
+ones, remain in the saved evidence and are revalidated on every page read.
+
 ## Interfaces
 
 - Existing `/v1/memory-notes`, `retrieve_context`, `retrieve_memory` and note lifecycle operations preserve their
