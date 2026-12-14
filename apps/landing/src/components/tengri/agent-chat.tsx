@@ -268,6 +268,11 @@ function AgentChatView({
   const activeRunsRecoveryFailure = useRef<Error | undefined>(undefined)
   const runRecoveryFailure = useRef<Error | undefined>(undefined)
   const [historyItems, setHistoryItems] = useState<CodexTranscriptItem[]>([])
+  const [olderCursor, setOlderCursor] = useState<string>()
+  const [olderState, setOlderState] = useState<'idle' | 'loading' | 'failed'>('idle')
+  const olderRequest = useRef<AbortController | null>(null)
+  const olderCursors = useRef(new Set<string>())
+  const distanceFromBottom = useRef<number | null>(null)
   const [restoredHistorySequence, setRestoredHistorySequence] = useState(0)
   const [events, setEvents] = useState<CodexBufferedEvent[]>([])
   const retainedEvents = useRef<CodexBufferedEvent[]>([])
@@ -849,6 +854,11 @@ function AgentChatView({
   const commitThreadState = useCallback(
     (thread: TengriCodexThread, commitActiveTurn = true) => {
       const restored = commitThread(conversationKey, thread, threadIdRef, setThreadId, setHistoryItems)
+      olderRequest.current?.abort()
+      olderRequest.current = null
+      olderCursors.current.clear()
+      setOlderCursor(thread.olderCursor)
+      setOlderState('idle')
       setRecoveryFailed(false)
       lastScrollTop.current = 0
       setFollowingConversation(true)
@@ -932,9 +942,59 @@ function AgentChatView({
     }
   }, [account?.authenticated, agentId, commitThreadState, threadId, threadReady, threadResumeRevision])
 
+  useEffect(() => () => olderRequest.current?.abort(), [])
+
+  useLayoutEffect(() => {
+    const conversation = conversationRef.current
+    if (conversation && distanceFromBottom.current !== null) {
+      conversation.scrollTop = conversation.scrollHeight - distanceFromBottom.current
+      lastScrollTop.current = conversation.scrollTop
+      distanceFromBottom.current = null
+    }
+  }, [historyItems])
+
+  async function loadOlderMessages() {
+    if (!threadReady || !threadId || !olderCursor || olderRequest.current) return
+    const controller = new AbortController()
+    olderRequest.current = controller
+    setOlderState('loading')
+    try {
+      const page = await runTengriAction<TengriCodexThread>(
+        { action: 'resume-thread', agentId, threadId, cursor: olderCursor },
+        controller.signal,
+      )
+      if (controller.signal.aborted) return
+      if (page.olderCursor === olderCursor || (page.olderCursor && olderCursors.current.has(page.olderCursor))) {
+        throw new Error('Repeated conversation cursor')
+      }
+      const sequences = new Map(restoredItemSequencesRef.current)
+      for (const [id, sequence] of Object.entries(page.itemEventSequences ?? {})) {
+        if (sequences.has(id)) throw new Error('Overlapping conversation windows')
+        sequences.set(id, sequence)
+      }
+      const earlier = codexTranscriptFromThread(page.rawJson, page.itemEventSequences)
+      const restored = new Map(restoredHistoryRef.current)
+      for (const item of earlier) restored.set(item.id, item)
+      restoredHistoryRef.current = restored
+      restoredItemSequencesRef.current = sequences
+      olderCursors.current.add(olderCursor)
+      const conversation = conversationRef.current
+      if (conversation) distanceFromBottom.current = conversation.scrollHeight - conversation.scrollTop
+      setFollowingConversation(false)
+      setHistoryItems((current) => [...earlier, ...current])
+      setOlderCursor(page.olderCursor)
+      setOlderState('idle')
+    } catch {
+      if (!controller.signal.aborted) setOlderState('failed')
+    } finally {
+      if (olderRequest.current === controller) olderRequest.current = null
+    }
+  }
+
   const recoverThreadState = useCallback(() => {
     if (!threadIdRef.current || replayRecoveryRef.current) return
     threadStartupController.current?.abort()
+    olderRequest.current?.abort()
     replayRecoveryRef.current = true
     setThreadReady(false)
     setReplayRecovering(true)
@@ -1883,6 +1943,10 @@ function AgentChatView({
     setRunRecovered(!nextThreadId)
     setThreadReady(false)
     setCurrentActiveTurnId('')
+    olderRequest.current?.abort()
+    olderRequest.current = null
+    distanceFromBottom.current = null
+    setOlderCursor(undefined)
     setHistoryItems([])
     setRestoredHistorySequence(0)
     setEvents(retainedEvents.current.filter((event) => codexEventMatchesThread(event, nextThreadId)))
@@ -2246,7 +2310,23 @@ function AgentChatView({
                   </button>
                 </div>
               ) : null}
-              {(!threadId || threadReady) && transcriptCards.length === 0 && !responsePending ? (
+              {threadReady && olderCursor ? (
+                <div className="mb-4 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={olderState === 'loading'}
+                    className="rounded-md px-3 py-2 text-label-13 text-zinc-300 hover:bg-white/[0.06] focus-visible:ring-1 focus-visible:ring-blue-400"
+                    onClick={() => void loadOlderMessages()}
+                  >
+                    {olderState === 'loading'
+                      ? 'Loading earlier messages…'
+                      : olderState === 'failed'
+                        ? 'Couldn’t load earlier messages. Retry'
+                        : 'Load earlier messages'}
+                  </button>
+                </div>
+              ) : null}
+              {(!threadId || threadReady) && !olderCursor && transcriptCards.length === 0 && !responsePending ? (
                 <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
