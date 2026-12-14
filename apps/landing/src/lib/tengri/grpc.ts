@@ -1,3 +1,5 @@
+import type { DownloadPart } from './artifact-transfer'
+import { isDownloadPath } from './artifact-path'
 import { PlatformRequestError } from '@/lib/platform/http'
 import 'server-only'
 
@@ -19,6 +21,7 @@ import { z } from 'zod'
 import type {
   AgentArchitecture,
   AgentPhase,
+  TengriAction,
   TengriAgent,
   TengriCodexAccount,
   TengriCodexEvent,
@@ -32,6 +35,8 @@ import type {
   TengriFileEvent,
   TengriFileEventKind,
   TengriFileSearchResult,
+  AppPublication,
+  AppPublications,
   TengriPreviewSession,
   TengriTerminalSession,
   TengriTerminalTicket,
@@ -466,6 +471,46 @@ async function readFileBytes(identity: PlatformIdentity, agentId: string, filePa
     contentType: stringValue(response.contentType, 'application/octet-stream'),
     revision,
   }
+}
+
+export async function readDownload(
+  identity: PlatformIdentity,
+  agentId: string,
+  filePath: string,
+  part: DownloadPart,
+  signal: AbortSignal,
+) {
+  if (!isDownloadPath(filePath)) throw new TengriUnavailableError('Choose a file in Downloads.', 400)
+  const response = await unary<{
+    path?: string
+    content?: Uint8Array
+    revision?: string
+    download?: { offset?: number; size?: number; version?: string }
+  }>(
+    'readFile',
+    { agentId, path: filePath, download: canonicalizeProto3Request({ ...part }) },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  const content = response.content ?? new Uint8Array()
+  const info = response.download
+  if (!info) throw new TengriUnavailableError('Resume the workspace with the latest guest to download files.', 409)
+  const size = Number(info.size ?? 0)
+  const version = info.version ?? ''
+  if (
+    response.path !== filePath ||
+    Number(info.offset ?? 0) !== part.offset ||
+    !Number.isSafeInteger(size) ||
+    size < part.offset ||
+    !/^[0-9a-f]{64}$/.test(version) ||
+    (part.version && part.version !== version) ||
+    content.length !== Math.min(part.length, size - part.offset) ||
+    response.revision !== createHash('sha256').update(content).digest('hex')
+  ) {
+    throw new TengriUnavailableError('The download could not be verified. Try again.', 409)
+  }
+  return { content, version, size }
 }
 
 export async function writeFile(
@@ -919,14 +964,75 @@ export async function resolveCodexApproval(
   await unary('resolveCodexApproval', { agentId, approvalId, runId, operationId, decision: wireDecision }, identity)
 }
 
+export async function getAppPublications(
+  identity: PlatformIdentity,
+  { agentId, preview }: Extract<TengriAction, { action: 'get-app-publications' }>,
+  signal: AbortSignal,
+): Promise<AppPublications> {
+  const result = await unary<AppPublications>(
+    'getAppPublications',
+    { agentId, ...preview },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return { prepared: result.prepared ?? null, published: result.published ?? [] }
+}
+
+export async function publishApp(
+  identity: PlatformIdentity,
+  { agentId, registrationId, port, revision, expectedVersion }: Extract<TengriAction, { action: 'publish-app' }>,
+  signal: AbortSignal,
+) {
+  return unary<AppPublication>(
+    'publishApp',
+    { agentId, registrationId, port, revision, expectedVersion },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+}
+
+export async function unpublishApp(
+  identity: PlatformIdentity,
+  { agentId, appKey, expectedVersion }: Extract<TengriAction, { action: 'unpublish-app' }>,
+  signal: AbortSignal,
+) {
+  await unary('unpublishApp', { agentId, appKey, expectedVersion }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+}
+
+export async function findPreviewApps(
+  identity: PlatformIdentity,
+  { agentId, registrationId, includeDevServers }: Extract<TengriAction, { action: 'find-preview-apps' }>,
+  signal: AbortSignal,
+) {
+  const result = await unary<{ ports: number[]; snapshot: string; path: string; registrationId: string }>(
+    'findPreviewApps',
+    { agentId, registrationId, includeDevServers },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return {
+    ports: result.ports ?? [],
+    snapshot: result.snapshot ?? '',
+    path: result.path || '/',
+    registrationId: result.registrationId || '',
+  }
+}
+
 export async function issuePreviewSession(
   identity: PlatformIdentity,
-  agentId: string,
-  port: number,
-  path: string,
-  fragment: string,
+  { agentId, port, path, fragment, windowId, renewal }: Extract<TengriAction, { action: 'preview-session' }>,
+  signal: AbortSignal,
 ): Promise<TengriPreviewSession> {
-  const response = await unary<RawRecord>('issuePreviewSession', { agentId, port, path, fragment }, identity)
+  const response = await unary<RawRecord>(
+    'issuePreviewSession',
+    { agentId, port, path, fragment, windowId, renewal },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
   return {
     id: stringValue(response.id),
     launchUrl: stringValue(response.launchUrl),

@@ -22,6 +22,7 @@ import { runnerArtifactHandlers } from './runner-artifacts'
 import {
   authorizeSteeringOperator,
   createSteeringAuthenticator,
+  extractRunnerFenceHeaders,
   parseBoundedContentLength,
   type ReviewAccess,
   rejectRunnerOperator,
@@ -140,7 +141,13 @@ export const createSteeringHandlers = (dependencies: Dependencies) => {
       throw new SteeringError(401, 'Invalid runner token')
     }
     const run = await readRun(target)
-    const podUid = await verifySteeringRunner(caller, kube, run, request.headers.get('x-agent-run-uid'))
+    const podUid = await verifySteeringRunner(
+      caller,
+      kube,
+      run,
+      request.headers.get('x-agent-run-uid'),
+      extractRunnerFenceHeaders(request.headers),
+    )
     return { run: run.identity, podUid }
   }
 

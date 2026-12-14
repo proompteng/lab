@@ -254,6 +254,7 @@ export const executionEvidenceFromRows = (
                   eventId: native.event_id,
                   occurredAt: native.occurred_at.toISOString(),
                   order: native.order,
+                  ...(native.be30 === undefined ? {} : { be30: native.be30 }),
                 })),
                 fills:
                   orderRow === undefined || orderRow === null

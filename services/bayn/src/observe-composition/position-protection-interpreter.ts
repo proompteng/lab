@@ -1,3 +1,5 @@
+import { advanceBe30 } from './be30'
+import { isJevProtocolV47 } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
 import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
@@ -58,7 +60,9 @@ import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
 const terminal = (status: OrderStatus) =>
-  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(status)
+  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
+    status,
+  )
 
 type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
@@ -309,7 +313,24 @@ export const advancePositionProtection = (request: {
           bracketOwner: isBracketProtection(owner?.intent.protection),
         }
       }
+      const group =
+        protection._tag === 'Armed'
+          ? reconciliation.protectionGroups?.find(
+              (candidate) => candidate.intentId === protection.intentId && candidate.symbol === symbol,
+            )
+          : undefined
+      const be30 = target.schemaVersion === 'bayn.jev-entry-target.v7' && isJevProtocolV47(protocol)
+      if (be30 && group?.be30?._tag === 'Verified' && group.verifiedRatchet === undefined) {
+        // A sibling fill can reduce the stop quantity after replacement. Compare the remaining
+        // protection to the verified replacement, never to the looser entry prices.
+        prices = {
+          ...prices,
+          stopPriceMicros: group.be30.stopPriceMicros,
+          stopLimitPriceMicros: group.be30.stopLimitPriceMicros,
+        }
+      }
       const action = decidePositionProtection({
+        ...(!be30 || group?.verifiedRatchet === undefined ? {} : { verifiedRatchet: group.verifiedRatchet }),
         plan,
         prices,
         entry: { _tag: 'Settled' },
@@ -320,6 +341,33 @@ export const advancePositionProtection = (request: {
         fillAnchored,
         observedAt,
       })
+      const openSymbolStopOrderCount = open.filter((order) => order.orderType === OrderType.StopLimit).length
+      if (
+        be30 &&
+        !request.closeDue &&
+        capability._tag === 'Mutation' &&
+        group !== undefined &&
+        group.be30 === undefined &&
+        action._tag === 'Wait' &&
+        action.reason === 'PROTECTED' &&
+        management._tag === 'Wait' &&
+        management.details.positionHold !== undefined &&
+        input.intradayMarketData !== undefined &&
+        document.executionSession !== undefined &&
+        capability.executionProgram.ratchetProtectionStopOrder !== undefined &&
+        openSymbolStopOrderCount === 1
+      ) {
+        const advanced = yield* advanceBe30({
+          cycle,
+          group,
+          openSymbolStopOrderCount,
+          hold: management.details.positionHold,
+          marketData: input.intradayMarketData,
+          calendar: document.executionSession.calendar,
+          replace: capability.executionProgram.ratchetProtectionStopOrder,
+        })
+        if (advanced !== undefined) return advanced
+      }
       if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =

@@ -339,6 +339,7 @@ export interface AccountActivityCut extends RetainedFeeWitnesses {
   readonly version: string
   readonly fills: readonly Observed<FillActivity>[]
   readonly evidence: ReadEvidence
+  readonly sessionEvidence?: string
 }
 
 export type AccountActivityReadState =
@@ -478,14 +479,16 @@ export const decideBrokerActivityHeartbeat = (
 
 export type BrokerActivityReadableCursorState = BrokerActivityCursorDecisionState & {
   readonly sourceRevision: string
+  readonly completionHash: string | null
   readonly fresh: boolean
 }
 
 export type BrokerActivityReadyCursorState = Omit<
   BrokerActivityReadableCursorState,
-  'caughtUp' | 'fillFeeComplete' | 'sessionId' | 'requestId' | 'fresh'
+  'caughtUp' | 'completionHash' | 'fillFeeComplete' | 'sessionId' | 'requestId' | 'fresh'
 > & {
   readonly caughtUp: true
+  readonly completionHash: string
   readonly fillFeeComplete: true
   readonly sessionId: string
   readonly requestId: string
@@ -498,7 +501,26 @@ export const brokerActivityCursorIsReady = (
 ): current is BrokerActivityReadyCursorState =>
   current.sourceRevision === sourceRevision &&
   current.caughtUp &&
+  current.completionHash !== null &&
   current.fillFeeComplete &&
   current.sessionId !== null &&
   current.requestId !== null &&
   current.fresh
+
+export const brokerActivitySessionEvidence = (input: {
+  readonly sourceRevision: string
+  readonly cursor: string | null
+  readonly completionHash: string
+  readonly sessionId: string
+  readonly requestId: string
+}): string =>
+  sha256(
+    JSON.stringify([
+      'bayn.broker-activity-session.v1',
+      input.sourceRevision,
+      input.cursor,
+      input.completionHash,
+      input.sessionId,
+      input.requestId,
+    ]),
+  )

@@ -33,10 +33,12 @@ Standard Lab Codex Jobs with at least an 8 GiB `ephemeral-storage` request and 1
 ephemeral-storage budget instead. `/tmp` and the generated Codex auth home stay in RAM. Lower or missing disk
 budgets and explicit workload mounts retain their existing behavior.
 
-Standard runner Jobs with at least an 8 GiB request and 48 GiB limit also mount a private 8 GiB disk-backed
-`/var/cache/agents-runner` for writable package and model caches. The production default increases the limit
-to 48 GiB without changing scheduler requests. The private volume counts toward that Pod budget; it is not part
-of the node-shared cache, and Pods still cannot write to the host cache.
+Standard runner Jobs with at least an 8 GiB `ephemeral-storage` request and 48 GiB limit also mount a private
+8 GiB `/var/cache/agents-runner` for package and model caches. Standard Lab Jobs requesting an NVIDIA GPU,
+at least 16 GiB of memory and a memory limit of at least 64 GiB use a memory-backed volume for this cache.
+This keeps concurrent CUDA package extraction off the system disk shared with etcd. The cache counts against
+the container memory limit and can leave up to 8 GiB less for computation. Other eligible Jobs use disk.
+Explicit mounts, scheduler requests and read-only access to the node cache remain unchanged.
 
 After a GitOps rollout, use `kubectl -n agents get ds agents-workspace-cache` to check readiness on both build
 nodes and `kubectl -n agents logs ds/agents-workspace-cache -c refresh --tail=50` to diagnose a failed refresh.

@@ -1,13 +1,15 @@
+import { compositeEntryJudgmentPolicy } from './composite-questions'
+import { hasBoxChartProtocol, hasRiskSymmetryProtocol, isJevProtocolV47 } from './protocol-features'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
-import { buildChartQuestions, chartQuestionPolicy } from './chart-questions'
+import { buildChartQuestions, chartPolicyFor } from './chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
 import { entryJudgmentPolicy, symmetricEntryJudgmentPolicy } from './entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import {
   decodeJevEvaluationReceipt,
@@ -43,6 +45,7 @@ export enum JevEntryExclusion {
   Spread = 'spread',
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
+  IncompleteObstructionWindow = 'incomplete-obstruction-window',
 }
 
 export enum JevBatchPlanVersion {
@@ -132,9 +135,23 @@ export interface PreparedJevBatchPlan {
 }
 
 const preparedJevBatchPlans = new WeakSet<object>()
+const preparedPlansByPlan = new WeakMap<JevBatchPlan, PreparedJevBatchPlan>()
+const verifiedBatchResults = new WeakMap<
+  JevBatchResult,
+  { readonly planBatchId: string; readonly result: JevBatchResult }
+>()
 
 export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
   typeof value === 'object' && value !== null && preparedJevBatchPlans.has(value)
+
+export const isVerifiedJevBatchPlan = (value: unknown): value is JevBatchPlan =>
+  typeof value === 'object' && value !== null && preparedPlansByPlan.has(value as JevBatchPlan)
+
+export const isVerifiedJevBatchResult = (plan: JevBatchPlan, value: unknown): value is JevBatchResult => {
+  if (!preparedPlansByPlan.has(plan) || typeof value !== 'object' || value === null) return false
+  const verified = verifiedBatchResults.get(value as JevBatchResult)
+  return verified !== undefined && verified.result === value && verified.planBatchId === plan.batchId
+}
 
 const PreparedRequestedCandidateSchema = Schema.Struct({
   status: Schema.Literal(JevCandidatePlanStatus.Requested),
@@ -193,6 +210,7 @@ const sealJevBatchPlan = (
       requests: Object.freeze(requests),
     } satisfies PreparedJevBatchPlan)
     preparedJevBatchPlans.add(sealed)
+    if (isFrozenEvidence(plan)) preparedPlansByPlan.set(plan, sealed)
     return sealed
   })
 
@@ -249,6 +267,9 @@ export const makeJevBatchPlan = (input: unknown) =>
 
 const decodePreparedJevBatchPlan = (input: unknown) =>
   Result.gen(function* () {
+    const existing =
+      typeof input === 'object' && input !== null ? preparedPlansByPlan.get(input as JevBatchPlan) : undefined
+    if (existing !== undefined && existing.plan === input) return existing
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchPlanSchema,
       strictParseOptions,
@@ -302,7 +323,13 @@ const sealJevBatchResult = (
       )
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
     }
-    return { ...material, resultHash: yield* hash(material) }
+    const result = { ...material, resultHash: yield* hash(material) }
+    if (preparedPlansByPlan.has(plan)) {
+      const frozen = freezeEvidence(result)
+      if (isFrozenEvidence(frozen)) verifiedBatchResults.set(frozen, { planBatchId: plan.batchId, result: frozen })
+      return frozen
+    }
+    return result
   })
 
 export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) =>
@@ -316,6 +343,7 @@ export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) =>
 
 const decodeBatchResult = (plan: JevBatchPlan, input: unknown, requests?: PreparedJevBatchPlan['requests']) =>
   Result.gen(function* () {
+    if (isVerifiedJevBatchResult(plan, input)) return input
     const { resultHash, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchResultSchema,
       strictParseOptions,
@@ -376,7 +404,8 @@ export const usablePreparedJevBatchInferences = (
           candidate.status === JevCandidatePlanStatus.Excluded &&
           (candidate.reason === JevEntryExclusion.Spread ||
             candidate.reason === JevEntryExclusion.DisplayedSize ||
-            candidate.reason === JevEntryExclusion.PostStopCooldown),
+            candidate.reason === JevEntryExclusion.PostStopCooldown ||
+            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow),
       )
     )
       return yield* invalid('No Jev candidate has usable inference evidence', JevAvailabilityReason.NoUsableCandidates)
@@ -405,16 +434,9 @@ const hashJevBatchQuestionSet = (
       if (candidate.request === undefined) continue
       const input = candidate.request.request
       const { protocol } = input
-      const usesBoxes =
-        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v40'
+      const usesBoxes = hasBoxChartProtocol(protocol)
       const visual = usesBoxes
-        ? { model: protocol.model, questions: buildChartQuestions() }
+        ? { model: protocol.model, questions: buildChartQuestions(chartPolicyFor(protocol)) }
         : (yield* retainedJevChartStages.makeInitialChartStageRequest({
             chart: yield* makeNativeChartEvidence(input.chartSource),
             protocol,
@@ -424,27 +446,25 @@ const hashJevBatchQuestionSet = (
         symbol: candidate.symbol,
         visual: { model: visual.model, questions: visual.questions },
         staged: {
-          policy: usesBoxes ? chartQuestionPolicy : retainedJevChartStages.stagedChartQuestionPolicy,
+          policy: usesBoxes ? chartPolicyFor(protocol) : retainedJevChartStages.stagedChartQuestionPolicy,
           inputHash: prepared?.[index]?.input.requestHash ?? (yield* canonicalHashV1Result(input)),
         },
         jev:
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
-            : protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v46'
-              ? {
-                  ...symmetricEntryJudgmentPolicy,
-                  model: protocol.model,
-                  short: symmetricShortEntryJudgmentPolicy,
-                }
-              : {
-                  ...entryJudgmentPolicy,
-                  model: protocol.model,
-                  ...(protocol.schemaVersion === 'bayn.jev.protocol.v41' ? { short: shortEntryJudgmentPolicy } : {}),
-                },
+            : isJevProtocolV47(protocol)
+              ? compositeEntryJudgmentPolicy
+              : hasRiskSymmetryProtocol(protocol)
+                ? {
+                    ...symmetricEntryJudgmentPolicy,
+                    model: protocol.model,
+                    short: symmetricShortEntryJudgmentPolicy,
+                  }
+                : {
+                    ...entryJudgmentPolicy,
+                    model: protocol.model,
+                    ...(protocol.schemaVersion === 'bayn.jev.protocol.v41' ? { short: shortEntryJudgmentPolicy } : {}),
+                  },
       })
     }
     return yield* hash(specifications)

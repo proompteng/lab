@@ -12,6 +12,7 @@ mod leadership;
 mod metrics;
 mod ofz;
 mod pod;
+mod publications;
 mod runs;
 #[cfg(test)]
 mod runtime_state_test;

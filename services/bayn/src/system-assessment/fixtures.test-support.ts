@@ -43,7 +43,7 @@ import { OrderSide } from '../execution/contracts'
 import { registeredSchedule } from './schedule'
 import { CashFlowEvidenceSchema } from './cash-flows'
 import { withProviderSessions } from '../testing/market-calendar-fixture'
-import { defaultJevProtocolDocument, decodeJevProtocol, usesJevOnlyInference } from '../jev/protocol'
+import { defaultJevProtocolDocument, decodeChartJevProtocol, usesJevOnlyInference } from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { systemLatencyStressProtocolHash } from './latency-protocol'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
@@ -136,7 +136,7 @@ const baseRegistrationFixture = (
     registeredAt: '2026-10-30T12:00:00.000Z',
     calendar: {
       referenceMarket: 'US_EQUITIES',
-      tradingMarkets: [MarketKind.Equity, MarketKind.Crypto],
+      tradingMarkets: protocol.marketProfiles.map((profile) => profile.market),
       operatingHours: 'REGULAR_SESSION',
       sourceHash: sha256('synthetic calendar'),
       sessions: Array.from({ length: sessionCount }, (_, i) => {
@@ -304,7 +304,7 @@ export const registrationFixture = (
 ): RetainedRegistration => {
   const protocol =
     version === JevAcceptanceVersion.Current
-      ? Result.getOrThrow(decodeJevProtocol(protocolDocument))
+      ? Result.getOrThrow(decodeChartJevProtocol(protocolDocument))
       : version === JevAcceptanceVersion.RetainedV5
         ? Result.getOrThrow(
             Schema.decodeUnknownResult(RetainedJevProtocolV38Schema)({

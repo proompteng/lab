@@ -13,6 +13,7 @@ from bayn_research.experiments import (
     SELECT_RESEARCH_EXPERIMENTS_SQL,
     UPSERT_RESEARCH_EXPERIMENT_SQL,
     ExperimentRecord,
+    LedgerValidationError,
     build_upsert_params,
     load_ledger,
     record_experiment,
@@ -211,3 +212,53 @@ def test_validate_s3_artifact_uri_rejects_non_s3_schemes() -> None:
     for bad in ("https://example.com/a.json", "s3://bad bucket/key", "s3://x", "/tmp/local.json"):
         with pytest.raises(ValueError, match="artifact_s3_uri"):
             validate_s3_artifact_uri(bad)
+
+
+def _development_notes(**changes: Any) -> str:
+    return json.dumps(
+        {
+            "evidence_scope": "development",
+            "dev_metrics": {"pnl_usd": 0, "sharpe": None, "trial": "first"},
+            "failure_modes": ["Costs erased gross returns."],
+            **changes,
+        }
+    )
+
+
+def test_development_rejection_round_trips_through_the_existing_postgres_writer() -> None:
+    db = _InMemoryExperimentDb()
+    payload = _sample_record().to_dict() | {"holdout_cost_surface": {}, "notes": _development_notes()}
+    rec = ExperimentRecord.from_dict(payload)
+    record_experiment(rec, db_connection=db, artifact_s3_uri="s3://bayn-research/rejections/sample.json")
+    assert db.rows[rec.experiment_id]["holdout_cost_surface"] == {}
+    assert load_ledger(db_connection=db) == [rec]
+    assert json.loads(db.rows[rec.experiment_id]["notes"])["dev_metrics"]["pnl_usd"] == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"verdict": "PROMOTED"},
+        {"verdict": "PROMOTED", "holdout_cost_surface": {"sealed_holdout": {"status": "untouched"}}, "notes": None},
+        {"holdout_cost_surface": {"5bp": {"pnl_usd": -5}}},
+        {"holdout_cost_surface": []},
+        {"notes": "development only"},
+        {"notes": None},
+        {"notes": "{}"},
+        {"notes": _development_notes(evidence_scope="validation")},
+        {"notes": _development_notes(dev_metrics={})},
+        {"notes": _development_notes(dev_metrics={"count": None})},
+        {"notes": _development_notes(dev_metrics={"pnl_usd": "unknown"})},
+        {"notes": _development_notes(dev_metrics={"count": 1, "bad": True})},
+        {"notes": _development_notes(dev_metrics={"count": 1, "bad": []})},
+        {"notes": _development_notes(dev_metrics={"count": 1, "bad": float("nan")})},
+        {"notes": _development_notes(dev_metrics={"  ": 3})},
+        {"notes": _development_notes(failure_modes=[])},
+        {"notes": _development_notes(failure_modes=["  "])},
+        {"notes": _development_notes(failure_modes="missing list")},
+    ],
+)
+def test_empty_holdout_requires_a_measured_development_rejection(changes: dict[str, Any]) -> None:
+    payload = _sample_record().to_dict() | {"holdout_cost_surface": {}, "notes": _development_notes()} | changes
+    with pytest.raises(LedgerValidationError):
+        ExperimentRecord.from_dict(payload)

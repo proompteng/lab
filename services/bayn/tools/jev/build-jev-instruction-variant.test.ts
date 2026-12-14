@@ -8,6 +8,7 @@ import { Cause, Effect, Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '@/src/hash'
 import { JevRequestSchema } from '@/src/jev/contract'
 import { jevInstructions } from '@/src/jev/instructions'
+import { jevInstructionVariantParameterHash } from '@/src/jev/protocol'
 import { JevInstructionsSchema } from '@/src/jev/instructions-contract'
 import { buildJevInstructionVariant, jevInstructionsBuildPlugin } from '@/tools/jev/jev-instruction-variant'
 
@@ -78,21 +79,15 @@ test('compiled instruction edits change actual atomic judgments and protocol ide
     const edited = await probe(candidate)
     expect(edited.instructions).toEqual(candidate)
     expect(edited.injected).toBe(false)
-    expect(edited.request.state).toEqual(baseline.request.state)
+    const state = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(baseline.request.state)
+    expect(state['instructions']).toEqual(jevInstructions.entry)
+    expect(edited.request.state).toEqual({ ...state, instructions: candidate.entry })
+    expect(edited.request.questions).toEqual(baseline.request.questions)
+    expect(edited.request.assets).toEqual(baseline.request.assets)
     expect(edited.selectedSymbols).toEqual(baseline.selectedSymbols)
     expect(edited.parameterHash).not.toBe(baseline.parameterHash)
-    for (const [name, question] of Object.entries(edited.request.questions)) {
-      expect(question.type).toBe('noul')
-      const Instructions = Schema.Struct({ evidence: Schema.String })
-      const actualInstructions = Schema.decodeUnknownSync(Instructions)(question.instructions)
-      expect(actualInstructions.evidence.startsWith(candidate.entry + ' ')).toBe(true)
-      expect(actualInstructions.evidence).toContain('Use available webullContext')
-      const original = baseline.request.questions[name]
-      const originalInstructions = Schema.decodeUnknownSync(Instructions)(original?.instructions)
-      expect(originalInstructions.evidence.startsWith(jevInstructions.entry + ' ')).toBe(true)
-      expect(originalInstructions.evidence).toContain('Use available webullContext')
-      expect({ ...question, instructions: null }).toEqual({ ...original, instructions: null })
-    }
+    expect(edited.parameterHash).toBe(Result.getOrThrow(jevInstructionVariantParameterHash(candidate)))
+    expect(baseline.parameterHash).toBe(Result.getOrThrow(jevInstructionVariantParameterHash(jevInstructions)))
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

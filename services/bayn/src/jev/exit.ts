@@ -17,7 +17,7 @@ import { JevContractError } from './contract'
 import { jevPositionExitPolicy } from './exit-policy'
 import { jevProfitTargetCrossed } from './profit-target'
 import { JevObservationSchema } from './observation-contract'
-import { JevPortfolioSchema, JevPurpose, jevManagedExitPlan } from './portfolio'
+import { type JevManagedPortfolio, JevPortfolioSchema, JevPurpose, jevManagedExitPlan } from './portfolio'
 import type { JevStrategyExitPlan } from './strategy-exit-plan'
 import { JevProtocolSchema } from './protocol'
 import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -60,7 +60,7 @@ export type JevExitEvidenceMaterial = Omit<JevExitEvidence, 'protocol'> & {
     JevExitEvidence['protocol'],
     'candidateSymbols' | 'maximumHoldingMinutes' | 'maximumQuoteAgeMs'
   > &
-    Partial<Pick<JevExitEvidence['protocol'], 'marketProfiles'>>
+    Partial<Pick<JevExitEvidence['protocol'], 'marketProfiles'>> & { readonly schemaVersion?: string }
 }
 
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
@@ -76,8 +76,11 @@ export const jevProtectiveQuoteIsFresh = (
 export const jevProtectiveStopCrossed = (
   bidMicros: bigint,
   plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & { readonly positionSide?: 'SHORT' },
-): boolean =>
-  plan.positionSide === 'SHORT' ? bidMicros >= BigInt(plan.stopPriceMicros) : bidMicros <= BigInt(plan.stopPriceMicros)
+  portfolio?: JevManagedPortfolio,
+): boolean => {
+  const stop = BigInt(portfolio?.be30Command?.stopPriceMicros ?? plan.stopPriceMicros)
+  return plan.positionSide === 'SHORT' ? bidMicros >= stop : bidMicros <= stop
+}
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
   new Date(Date.parse(firstFillAt) + maximumHoldingMinutes * 60_000).toISOString()
 export const jevBrokerEvidenceFreshUntilMs = (state: {
@@ -165,6 +168,11 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
   Result.gen(function* () {
     const { portfolio, protocol } = evidence
     if (portfolio.purpose !== JevPurpose.Manage) return yield* invalid('Exit requires an accounted held position')
+    if (
+      portfolio.be30Command !== undefined &&
+      (protocol.schemaVersion !== 'bayn.jev.protocol.v47' || portfolio.be30Command.cycleId !== evidence.cycleId)
+    )
+      return yield* invalid('BE30 protection requires the bound v47 cycle')
     if (portfolio.managedSymbol !== undefined && portfolio.managedSymbol !== evidence.symbol)
       return yield* invalid('Position evidence must manage the exact bound ETF leg')
     const state = portfolio.brokerState
@@ -267,7 +275,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const exitPrice = short ? ask : bid
         const crossed =
           trigger.reason === JevExitReason.ProtectiveStop
-            ? jevProtectiveStopCrossed(exitPrice, entryPlan.levels)
+            ? jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio)
             : trigger.reason === JevExitReason.OppositeBandExit
               ? portfolio.managedSymbol === position.symbol &&
                 isIntradayAlphaExitPlan(entryPlan) &&
@@ -360,7 +368,7 @@ export const jevProfitTargetStopCrossed = (
       !jevProtectiveQuoteIsFresh(quote, evaluatedAt, target.evidence.protocol.maximumQuoteAgeMs)
     )
       return yield* invalid('Profit cancellation quote expired before its decision')
-    return jevProtectiveStopCrossed(short ? ask : bid, plan.levels)
+    return jevProtectiveStopCrossed(short ? ask : bid, plan.levels, portfolio)
   })
 
 export const jevProfitTargetLimitFloors = (
@@ -381,7 +389,7 @@ export const jevProfitTargetLimitFloors = (
       return yield* invalid('A profit limit requires its first fill and current close reference')
     if (
       observedAt >= jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes) ||
-      jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels)
+      jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels, portfolio)
     )
       return {}
     return { [plan.levels.symbol]: BigInt(plan.levels.profitLimitPriceMicros) }
@@ -419,7 +427,7 @@ export const jevProfitTargetLimitCeilings = (
       return yield* invalid('A profit cover requires its first fill and current ask reference')
     if (
       observedAt >= jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes) ||
-      jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels)
+      jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels, portfolio)
     )
       return {}
     return { [plan.levels.symbol]: BigInt(plan.levels.profitLimitPriceMicros) }

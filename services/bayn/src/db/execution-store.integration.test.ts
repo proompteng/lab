@@ -32,7 +32,7 @@ import {
   TimeInForce,
   type AccountSnapshot,
 } from '../execution/contracts'
-import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
+import { WriterFence, WriterFenceError, WriterFenceLive } from '../execution/writer-fence'
 import { executionMandateFailureRestrictionPrefix } from '../execution/mandate'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { Journal, type JournalService } from '../ledger'
@@ -50,6 +50,7 @@ import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
   BrokerEventStore,
+  ExecutionStoreError,
   FillAccountingStore,
   IntentBindingStore,
   ReconciliationStore,
@@ -79,6 +80,7 @@ import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,
   makeReconciliation,
+  ReconciliationStoreError,
   verifyBrokerStateVersion,
   type BrokerSnapshot,
 } from './reconciliation'
@@ -3941,5 +3943,339 @@ describePostgres('PostgreSQL execution persistence', () => {
         expect(afterReceiptDelete.size).toBe(39)
       }),
     )
+  })
+
+  const makeTrackedReconciliationRuntime = (
+    runtimeConfig: RuntimeConfig,
+    applicationName: string,
+    maxConnections: number,
+  ) => {
+    let checkedOut = 0
+    const trackedPostgres = Layer.effect(
+      PgClient.PgClient,
+      Effect.map(PgClient.PgClient, (sql) => {
+        const reserve = sql.reserve.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              checkedOut += 1
+            }).pipe(
+              Effect.andThen(
+                Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    checkedOut -= 1
+                  }),
+                ),
+              ),
+            ),
+          ),
+        )
+        return new Proxy(sql, {
+          get(target, property, receiver) {
+            return property === 'reserve' ? reserve : Reflect.get(target, property, receiver)
+          },
+        })
+      }),
+    ).pipe(
+      Layer.provide(PostgresClientLive(runtimeConfig, { maxConnections, applicationName })),
+      Layer.provide(NodeServices.layer),
+    )
+    const managed = ManagedRuntime.make(
+      ExecutionStoreLive(runtimeConfig).pipe(
+        Layer.provideMerge(WriterFenceLive),
+        Layer.provideMerge(Layer.succeed(Journal, journal(journalControl))),
+        Layer.provideMerge(trackedPostgres),
+      ),
+    )
+    return { managed, checkedOut: () => checkedOut }
+  }
+
+  const tracePreparationContention = (onBackoffStart?: () => void) => {
+    let commits = 0
+    let rollbacks = 0
+    let backoffSpans = 0
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === 'bayn.postgres.commit') commits += 1
+        if (options.name === 'bayn.postgres.rollback') rollbacks += 1
+        if (options.name === 'bayn.reconciliation.preparation-contention-backoff') {
+          backoffSpans += 1
+          onBackoffStart?.()
+        }
+        return new Tracer.NativeSpan(options)
+      },
+    })
+    return { tracer, counts: () => ({ commits, rollbacks, backoffSpans }) }
+  }
+
+  const withContendedReconciliation = async (
+    label: string,
+    releaseOnBackoff: boolean,
+    run: (context: {
+      readonly primaryAppName: string
+      readonly primary: ReturnType<typeof makeTrackedReconciliationRuntime>
+      readonly contender: ReturnType<typeof makeTrackedReconciliationRuntime>
+      readonly backoffStarted: Deferred.Deferred<void>
+      readonly releaseHolder: () => Promise<void>
+      readonly trace: ReturnType<typeof tracePreparationContention>
+      readonly checkedOutAtBackoffStart: () => number
+      readonly ingestCalls: () => number
+      readonly reconcile: () => Effect.Effect<
+        Effect.Success<ReturnType<ReconciliationStoreShape['reconcile']>>,
+        Effect.Error<ReturnType<ReconciliationStoreShape['reconcile']>>,
+        ReconciliationStore | BrokerEventStore | ValuationStore
+      >
+    }) => Promise<void>,
+  ) => {
+    const primaryAppName = `bayn-reconcile-${label}-primary`
+    const primary = makeTrackedReconciliationRuntime(config, primaryAppName, 1)
+    const contender = makeTrackedReconciliationRuntime(config, `bayn-reconcile-${label}-contender`, 2)
+    const contenderAcquired = await Effect.runPromise(Deferred.make<void>())
+    const backoffStarted = await Effect.runPromise(Deferred.make<void>())
+    const releaseContender = await Effect.runPromise(Deferred.make<void>())
+    let checkedOutAtBackoffStart = -1
+    let ingestCalls = 0
+    const trace = tracePreparationContention(() => {
+      checkedOutAtBackoffStart = primary.checkedOut()
+      Effect.runSync(Deferred.succeed(backoffStarted, undefined))
+    })
+    const holder = contender.managed.runPromise(
+      Effect.flatMap(WriterFence, (fence) =>
+        fence.transaction(
+          Deferred.succeed(contenderAcquired, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseOnBackoff ? backoffStarted : releaseContender)),
+          ),
+        ),
+      ),
+    )
+    const releaseHolder = async () => {
+      await Effect.runPromise(Deferred.succeed(releaseContender, undefined))
+      await Effect.runPromise(Deferred.succeed(backoffStarted, undefined))
+      await holder
+    }
+    try {
+      await Effect.runPromise(Deferred.await(contenderAcquired))
+      await run({
+        primaryAppName,
+        primary,
+        contender,
+        backoffStarted,
+        releaseHolder,
+        trace,
+        checkedOutAtBackoffStart: () => checkedOutAtBackoffStart,
+        ingestCalls: () => ingestCalls,
+        reconcile: () =>
+          Effect.flatMap(ReconciliationStore, (store) =>
+            store.reconcile(
+              accountId,
+              Effect.sync(() => {
+                ingestCalls += 1
+              }).pipe(Effect.andThen(ingestReconciliationCut(false, false))),
+            ),
+          ).pipe(Effect.provideService(Tracer.Tracer, trace.tracer)),
+      })
+    } finally {
+      await releaseHolder()
+      await primary.managed.dispose()
+      await contender.managed.dispose()
+    }
+  }
+
+  test('recovers from momentary writer-fence contention across two independent connections with one exact effect', async () => {
+    await withContendedReconciliation('release', true, async (ctx) => {
+      const result = await ctx.primary.managed.runPromise(ctx.reconcile())
+      await ctx.releaseHolder()
+
+      expect(result.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      expect(ctx.ingestCalls()).toBe(1)
+      expect(ctx.checkedOutAtBackoffStart()).toBe(0)
+      expect(ctx.primary.checkedOut()).toBe(0)
+      expect(ctx.trace.counts()).toEqual({ commits: 1, rollbacks: 1, backoffSpans: 1 })
+      expect(await ctx.primary.managed.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
+      await ctx.contender.managed.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
+    })
+  })
+
+  test('releases its pooled connection and transaction during backoff and fails closed on a persistent writer holder', async () => {
+    await withContendedReconciliation('persistent', false, async (ctx) => {
+      const reconciliationRun = ctx.primary.managed.runPromiseExit(ctx.reconcile())
+      await Effect.runPromise(Deferred.await(ctx.backoffStarted))
+      expect(ctx.checkedOutAtBackoffStart()).toBe(0)
+      // Verify the 1-connection pool is free and PostgreSQL holds no open transaction during backoff.
+      const [probe, idleInTransaction] = await Promise.all([
+        ctx.primary.managed.runPromise(Effect.flatMap(PgClient.PgClient, (sql) => sql<{ ok: number }>`SELECT 1 AS ok`)),
+        ctx.contender.managed.runPromise(
+          Effect.flatMap(
+            PgClient.PgClient,
+            (sql) => sql<{ count: number }>`
+              SELECT count(*)::integer AS count
+              FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND application_name = ${ctx.primaryAppName}
+                AND state = 'idle in transaction'
+            `,
+          ),
+        ),
+      ])
+      expect(probe).toEqual([{ ok: 1 }])
+      expect(idleInTransaction).toEqual([{ count: 0 }])
+
+      const exit = await reconciliationRun
+      await ctx.releaseHolder()
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const error = Cause.squash(exit.cause)
+        expect(error).toBeInstanceOf(ExecutionStoreError)
+        expect(error).toMatchObject({
+          operation: 'reconciliation',
+          failure: 'query',
+          cause: {
+            _tag: 'ReconciliationStoreError',
+            operation: 'reconcile',
+            failure: 'preparation-contention',
+            cause: {
+              _tag: 'WriterFenceError',
+              failure: 'busy',
+              operation: 'transaction',
+              message: 'another PostgreSQL transaction owns the execution writer fence',
+            },
+          },
+        })
+      }
+      expect(ctx.ingestCalls()).toBe(0)
+      expect(ctx.primary.checkedOut()).toBe(0)
+      expect(ctx.trace.counts()).toEqual({ commits: 0, rollbacks: 2, backoffSpans: 1 })
+      expect(await ctx.primary.managed.runPromise(committedPreparationCounts)).toEqual([[0, 0, 0, 0, 0, 0]])
+
+      const recovered = await ctx.primary.managed.runPromise(
+        Effect.flatMap(ReconciliationStore, (store) =>
+          store.reconcile(accountId, ingestReconciliationCut(false, false)),
+        ),
+      )
+      expect(recovered.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      expect(await ctx.primary.managed.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
+    })
+  })
+
+  test('cancels cleanly during preparation contention backoff without starting a second attempt or leaking connections', async () => {
+    await withContendedReconciliation('cancel', false, async (ctx) => {
+      const exit = await ctx.primary.managed.runPromise(
+        Effect.gen(function* () {
+          const running = yield* ctx.reconcile().pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Deferred.await(ctx.backoffStarted).pipe(Effect.raceFirst(Fiber.join(running)))
+          yield* Fiber.interrupt(running)
+          return yield* Fiber.await(running)
+        }),
+      )
+      await ctx.releaseHolder()
+
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      expect(ctx.ingestCalls()).toBe(0)
+      expect(ctx.primary.checkedOut()).toBe(0)
+      expect(ctx.trace.counts()).toEqual({ commits: 0, rollbacks: 1, backoffSpans: 1 })
+      expect(await ctx.primary.managed.runPromise(committedPreparationCounts)).toEqual([[0, 0, 0, 0, 0, 0]])
+      await ctx.contender.managed.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
+      const afterCancel = await ctx.primary.managed.runPromise(
+        Effect.flatMap(ReconciliationStore, (store) =>
+          store.reconcile(accountId, ingestReconciliationCut(false, false)),
+        ),
+      )
+      expect(afterCancel.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+    })
+  })
+
+  test('rejects reconciliation inside an existing PostgreSQL transaction before acquiring the fence or backing off', async () => {
+    const trace = tracePreparationContention()
+    let ingestCalls = 0
+    const results = await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const reconciliation = makeReconciliation(sql, journal(journalControl), config, fence)
+        const ingest = Effect.sync(() => {
+          ingestCalls += 1
+        }).pipe(Effect.andThen(ingestReconciliationCut(false, false)))
+        return [
+          yield* sql.withTransaction(reconciliation.reconcile(accountId, ingest)).pipe(Effect.flip),
+          yield* fence.transaction(reconciliation.reconcile(accountId, ingest)).pipe(Effect.flip),
+        ]
+      }).pipe(Effect.provideService(Tracer.Tracer, trace.tracer)),
+    )
+
+    for (const failure of results) {
+      expect(failure).toBeInstanceOf(ReconciliationStoreError)
+      expect(failure).toMatchObject({
+        operation: 'reconcile',
+        failure: 'invariant',
+        message: 'Broker fee plans must commit independently before ledger posting',
+      })
+    }
+    expect(ingestCalls).toBe(0)
+    expect(trace.counts().backoffSpans).toBe(0)
+    expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[0, 0, 0, 0, 0, 0]])
+  })
+
+  test('never retries after a preparation write runs, including synthetic inner busy and distinct SQL errors', async () => {
+    const trace = tracePreparationContention()
+    let syntheticCalls = 0
+    let sqlErrorCalls = 0
+    const syntheticInnerBusy = new WriterFenceError({
+      failure: 'busy',
+      operation: 'transaction',
+      message: 'competing synthetic busy from inside preparation',
+    })
+
+    const { syntheticFailure, distinctSqlFailure } = await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const events = yield* BrokerEventStore
+        const reconciliation = makeReconciliation(sql, journal(journalControl), config, fence)
+
+        const syntheticFailure = yield* reconciliation
+          .reconcile(
+            accountId,
+            Effect.gen(function* () {
+              syntheticCalls += 1
+              yield* events.ingest(accountEvent('synthetic-inner-busy-write'))
+              return yield* syntheticInnerBusy
+            }),
+          )
+          .pipe(Effect.flip)
+
+        const distinctSqlFailure = yield* reconciliation
+          .reconcile(
+            accountId,
+            Effect.gen(function* () {
+              sqlErrorCalls += 1
+              yield* events.ingest(accountEvent('distinct-sql-error-write'))
+              yield* sql`SELECT 1 / 0`
+              return yield* ingestReconciliationCut(false, false)
+            }),
+          )
+          .pipe(Effect.flip)
+
+        return { syntheticFailure, distinctSqlFailure }
+      }).pipe(Effect.provideService(Tracer.Tracer, trace.tracer)),
+    )
+
+    expect(syntheticFailure).toBeInstanceOf(ReconciliationStoreError)
+    expect(syntheticFailure).toMatchObject({
+      operation: 'reconcile',
+      failure: 'query',
+      message: 'Reconciliation preparation transaction failed',
+      cause: syntheticInnerBusy,
+    })
+    expect(distinctSqlFailure).toMatchObject({ _tag: 'SqlError' })
+    expect(syntheticCalls).toBe(1)
+    expect(sqlErrorCalls).toBe(1)
+    expect(trace.counts()).toEqual({ commits: 0, rollbacks: 2, backoffSpans: 0 })
+    expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[0, 0, 0, 0, 0, 0]])
+
+    const clean = await runtime.runPromise(
+      Effect.flatMap(ReconciliationStore, (store) => store.reconcile(accountId, ingestReconciliationCut(false, false))),
+    )
+    expect(clean.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+    expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
   })
 })

@@ -59,18 +59,19 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
       if (
         (native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
           native.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
-          native.protocol.schemaVersion !== 'bayn.jev.protocol.v46') ||
+          native.protocol.schemaVersion !== 'bayn.jev.protocol.v46' &&
+          native.protocol.schemaVersion !== 'bayn.jev.protocol.v47') ||
         manifest.schemaVersion !== 'bayn.streaming-market-snapshot.v1' ||
         manifest.feed !== 'iex' ||
         manifest.delayClass !== 'real_time_exchange_only' ||
         manifest.universeId !== currentEquityMarketProfile.universeId ||
-        manifest.symbols.includes('SPY') ||
+        (manifest.symbols.includes('SPY') && manifest.benchmarkEvidencePolicy === undefined) ||
         native.contentHash !== batchPlan.observationHash ||
         manifest.contentHash !== document.bindings.snapshotContentHash ||
         seenBatches.has(batchPlan.batchId)
       )
         return yield* fail(
-          'Benchmark request does not bind a unique candidate-only v44, v45, or v46 equity observation',
+          'Benchmark request does not bind a unique candidate-only v44, v45, v46, or v47 equity observation',
         )
       seenBatches.add(batchPlan.batchId)
       const observedAtMs = Date.parse(manifest.observedAt)

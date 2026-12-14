@@ -8,6 +8,7 @@ service RelayService {
   rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
   rpc Execute(ExecuteRequest) returns (ExecuteResponse);
   rpc GetExecution(GetExecutionRequest) returns (GetExecutionResponse);
+  rpc GetExecutionResult(GetExecutionResultRequest) returns (GetExecutionResultResponse);
 }
 message ListOperationsRequest {
   reserved 1;
@@ -40,6 +41,9 @@ message ExecuteResponse {
   string content_type = 3;
   string authorization_receipt_id = 4;
   string execution_receipt_id = 5;
+  string result_reference = 6;
+  bytes result_hash = 7;
+  uint64 result_expires_at_unix_ms = 8;
 }
 message GetExecutionRequest {
   proompteng.authz.v1.PlatformSubject subject = 1;
@@ -48,4 +52,19 @@ message GetExecutionRequest {
 message GetExecutionResponse {
   proompteng.authz.v1.PlatformExecution execution = 1;
   string lookup_receipt_id = 2;
+}
+message GetExecutionResultRequest {
+  proompteng.authz.v1.PlatformSubject subject = 1;
+  bytes body = 2;
+}
+message GetExecutionResultResponse {
+  string operation_id = 1;
+  string result_reference = 2;
+  bytes result = 3;
+  string content_type = 4;
+  bytes result_hash = 5;
+  string authorization_receipt_id = 6;
+  string execution_receipt_id = 7;
+  string lookup_receipt_id = 8;
+  uint64 expires_at_unix_ms = 9;
 }

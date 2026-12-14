@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
+    "dev:preview": "node scripts/dev-preview.mjs",
+    "inspect:preview": "node scripts/inspect-preview.mjs",
     "build": "next build --webpack",
     "start": "next start",
     "test": "bun test --path-ignore-patterns='**/*.e2e.test.ts' src/lib/tengri src/lib/platform src/components/tengri src/lib/observability",
@@ -41,6 +43,7 @@
     "@xterm/xterm": "^6.0.0",
     "clsx": "^2.1.1",
     "dompurify": "^3.4.16",
+    "katex": "0.16.47",
     "lucide-react": "^1.14.0",
     "mermaid": "^11.17.2",
     "motion": "^12.38.0",

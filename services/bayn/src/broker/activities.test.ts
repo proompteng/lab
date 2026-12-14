@@ -9,6 +9,8 @@ import { pendingCashFees } from './alpaca/activity-fees'
 import { normalizeFeeActivitiesResult } from './alpaca/normalizers'
 
 import {
+  brokerActivityCursorIsReady,
+  brokerActivitySessionEvidence,
   brokerActivityVersion,
   decideBrokerActivityEvent,
   brokerActivityCompletionHash,
@@ -243,6 +245,50 @@ describe('durable broker activities', () => {
       refId: ref(6),
       reason: 'UNSUPPORTED_ACTIVITY',
     })
+  })
+
+  test('binds activity session evidence to every causal cursor and session field and requires completion proof for readiness', () => {
+    const base = {
+      sourceRevision: session.sourceRevision,
+      cursor: cursor(4),
+      completionHash: 'f'.repeat(64),
+      sessionId: session.sessionId,
+      requestId: session.requestId,
+    }
+    const baseHash = brokerActivitySessionEvidence(base)
+    expect(baseHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(brokerActivitySessionEvidence({ ...base, sourceRevision: 'b'.repeat(40) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: cursor(5) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: null })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: 'empty' })).not.toBe(
+      brokerActivitySessionEvidence({ ...base, cursor: null }),
+    )
+    expect(brokerActivitySessionEvidence({ ...base, completionHash: 'e'.repeat(64) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, sessionId: 'reconnected-session' })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, requestId: 'reconnected-request' })).not.toBe(baseHash)
+
+    const readyCursor = {
+      cursor: cursor(4),
+      caughtUp: true,
+      replayFromId: cursor(0),
+      replayUntilId: cursor(9),
+      completionHash: 'f'.repeat(64),
+      fillFeeComplete: true,
+      sessionId: session.sessionId,
+      requestId: session.requestId,
+      sourceRevision: session.sourceRevision,
+      fresh: true,
+    }
+    expect(brokerActivityCursorIsReady(readyCursor, session.sourceRevision)).toBe(true)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, completionHash: null }, session.sourceRevision)).toBe(false)
+    expect(
+      brokerActivityCursorIsReady({ ...readyCursor, sourceRevision: 'b'.repeat(40) }, session.sourceRevision),
+    ).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, caughtUp: false }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, fillFeeComplete: false }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, sessionId: null }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, requestId: null }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, fresh: false }, session.sourceRevision)).toBe(false)
   })
 })
 
