@@ -1047,27 +1047,22 @@ function AgentChatView({
     }
   }, [accountChecked, agentId, recoverThreadState, refreshAccount, retireApproval, setCurrentActiveTurnId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !followingConversation || (threadId && !threadReady)) return
     const conversation = conversationRef.current
     const content = conversationContentRef.current
     if (!conversation || !content) return
-    let frame = 0
+    // Pin before paint. A second animation frame can outlive a scroll up
+    // and pull the reader back to the end of a restored or expanding thread.
     const follow = () => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        conversation.scrollTop = conversation.scrollHeight
-        lastScrollTop.current = conversation.scrollTop
-      })
+      conversation.scrollTop = conversation.scrollHeight
+      lastScrollTop.current = conversation.scrollTop
     }
     follow()
     const observer = new ResizeObserver(follow)
     observer.observe(conversation)
     observer.observe(content)
-    return () => {
-      observer.disconnect()
-      cancelAnimationFrame(frame)
-    }
+    return () => observer.disconnect()
   }, [account?.authenticated, active, followingConversation, threadId, threadReady])
 
   const resizePrompt = useCallback(() => {
