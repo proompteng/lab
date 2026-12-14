@@ -1,5 +1,8 @@
 import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-bun-sdk'
 
+import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
+import { getDb } from '../db'
+import { createWorkflowDurableExecutionHooks } from '../durable-agent-run/workflow-hooks'
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
 import { createKubeGateway, type KubeGateway } from '../kube-gateway'
 import { startResourceWatch } from '../kube-watch'
@@ -1401,6 +1404,15 @@ const { submitCustomRun, submitTemporalRun, reconcileTemporalRun } = createTempo
     ),
 })
 
+const isWorkflowDurableExecutionConfigured = () => Boolean(getDb() && process.env.AGENTS_RESTATE_INGRESS_URL?.trim())
+
+const isSwarmDurableExecutionConfigured = () =>
+  Boolean(
+    isSwarmPrimitiveEnabled() &&
+    process.env.AGENTS_SWARM_RUNNER_URL?.trim() &&
+    process.env.AGENTS_RESTATE_INGRESS_URL?.trim(),
+  )
+
 const { reconcileWorkflowRun } = createWorkflowReconciler({
   resolveRunnerServiceAccount,
   resolveJobImage,
@@ -1415,6 +1427,11 @@ const { reconcileWorkflowRun } = createWorkflowReconciler({
   verifyJobConfigMaps,
   isJobComplete,
   isJobFailed,
+  resolveDurableExecution: (kube) => {
+    const db = getDb()
+    if (!db || !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) return undefined
+    return createWorkflowDurableExecutionHooks({ kube, db })
+  },
 })
 
 const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconciler({
@@ -1445,6 +1462,8 @@ const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconcile
   isJobFailed,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
+  workflowDurableEnabled: isWorkflowDurableExecutionConfigured,
+  swarmDurableEnabled: isSwarmDurableExecutionConfigured,
 })
 
 const reconcileAgentRunWithMetrics = async (

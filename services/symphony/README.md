@@ -1,5 +1,10 @@
 # Symphony
 
+> **Status: Retired from production.** The `symphony` and `symphony-jangar` cluster deployments, Kargo release pipeline,
+> CI/image build workflows, and monitoring alerts have been removed from production infrastructure. This package source
+> code and the historical workspace PVCs (`symphony-workspace`, `symphony-workspace-jangar` in namespace `jangar`) are
+> retained for reference.
+
 Symphony is a Bun/TypeScript delivery runtime for the `Symphony` Linear project. It polls Linear, creates
 per-issue workspaces, runs Codex app-server sessions against those workspaces using a repository-owned
 `WORKFLOW.md`, and tracks the full GitHub Actions, Kargo, and Argo CD delivery transaction for each issue.
@@ -58,8 +63,3 @@ bun run --cwd services/symphony lint:oxlint:type
 - `GET /api/v1/state`: full runtime snapshot
 - `POST /api/v1/refresh`: force a poll/reconcile cycle
 - `GET /api/v1/:issueIdentifier`: per-issue details including tracked state, runtime session info, retry info, run history, and delivery transaction state
-
-## Operational docs
-
-- [Safety model](../../docs/symphony/safety-model.md)
-- [Workflow authoring guide](../../docs/symphony/workflow-authoring.md)

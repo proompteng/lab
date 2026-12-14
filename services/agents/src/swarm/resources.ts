@@ -215,6 +215,11 @@ export const validateSwarmDurableLaunch = async (
   return {
     key: swarm.metadata,
     workspaceMode: member.workspaceMode,
+    leaseId: member.run.leaseId,
+    runNonce: member.run.nonce,
+    attempt: member.attempt,
+    agentRef: member.agentRef,
+    restateInvocationId: member.run.restateInvocationId,
     config: swarmRunConfig.parse({
       member: member.name,
       provider: member.provider,

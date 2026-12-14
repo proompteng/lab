@@ -188,6 +188,8 @@ type AgentRunReconcilerDependencies = {
       | { scope: 'repo'; repository: string; namespace: string },
   ) => void
   recordAgentRateLimitRejection?: (scope: 'cluster' | 'namespace' | 'repo', attributes: Record<string, string>) => void
+  workflowDurableEnabled?: boolean | (() => boolean)
+  swarmDurableEnabled?: boolean | (() => boolean)
 }
 
 const MAX_SUBMIT_STATUS_CONFLICT_RETRIES = 5
@@ -242,7 +244,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     isJobFailed,
     recordAgentQueueDepth = () => {},
     recordAgentRateLimitRejection = () => {},
+    workflowDurableEnabled = false,
+    swarmDurableEnabled = false,
   } = deps
+  const isWorkflowDurableEnabled = () =>
+    typeof workflowDurableEnabled === 'function' ? workflowDurableEnabled() : workflowDurableEnabled
+  const isSwarmDurableEnabled = () =>
+    typeof swarmDurableEnabled === 'function' ? swarmDurableEnabled() : swarmDurableEnabled
   const recordTerminalIdempotency = async (namespace: string, run: Record<string, unknown>) => {
     const idempotencyKey = asString(readNested(run, ['spec', 'idempotencyKey']))
     const agentName = asString(readNested(run, ['spec', 'agentRef', 'name']))
@@ -429,6 +437,19 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     if (deleting) {
+      if (
+        runtimeType === 'workflow' &&
+        readNested(agentRun, ['spec', 'runtime', 'config', 'execution']) === 'restate'
+      ) {
+        try {
+          await reconcileWorkflowRun(kube, agentRun, namespace, memories)
+        } catch (error) {
+          logAgentsControllerWarn('durable_workflow_cleanup_failed', {
+            ...logContext,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
       if (isStandaloneRestateRun(agentRun) && runtimeRef?.recovery != null) {
         const pendingRecovery = parseDurablePendingRecovery(runtimeRef.recovery)
         if (pendingRecovery) {
@@ -726,13 +747,17 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
 
       const rawWorkflowSteps = readNested(spec, ['workflow', 'steps'])
+      const hasWorkflow = Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0
+      const hasWorkflowLoop = hasWorkflow && rawWorkflowSteps.some((step) => asRecord(step)?.loop != null)
       const isSwarmRun = Boolean(asString(readNested(metadata, ['labels', SWARM_LABEL])))
       try {
         validateExecutionConfig({
           runtimeType,
           runtimeConfig,
-          hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+          hasWorkflow,
           isSwarm: isSwarmRun,
+          allowWorkflow: isWorkflowDurableEnabled() && !hasWorkflowLoop,
+          allowSwarm: isSwarmDurableEnabled(),
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -1291,6 +1316,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
               systemPromptHash: systemPromptResolution.systemPromptHash,
               systemPromptRef: systemPromptResolution.systemPromptRef,
               specHash: acceptanceSpecHash,
+              ...(isSwarmRun && isSwarmDurableEnabled() ? { allowSwarmDurable: true } : {}),
             },
           )
         } else if (runtimeType === 'custom') {

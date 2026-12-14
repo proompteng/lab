@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           ARGS=(
             --mode "${RETIREMENT_MODE}"
-            --attempts 60
+            --attempts 45
             --interval-seconds 10
           )
 

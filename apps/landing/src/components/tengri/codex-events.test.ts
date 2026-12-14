@@ -9,6 +9,7 @@ import {
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
+  threadContextUsage,
   codexEventClientTurnIds,
   codexApprovalDecisions,
   codexEventDisplayText,
@@ -547,6 +548,35 @@ describe('Codex event replay', () => {
 
     expect(new TextEncoder().encode(combined?.text).byteLength).toBeLessThanOrEqual(512 << 10)
     expect(combined?.text).toEndWith('… output truncated …')
+  })
+
+  test('reports only the latest context for the selected thread, never lifetime tokens or an invented limit', () => {
+    const usage = (sequence: number, used: number, capacity: number | null) =>
+      makeEvent({
+        kind: 'usage',
+        method: 'thread/tokenUsage/updated',
+        itemId: '',
+        sequence,
+        threadId: 'one',
+        rawJson: codexParams({
+          threadId: 'one',
+          tokenUsage: { last: { totalTokens: used }, total: { totalTokens: 970000 }, modelContextWindow: capacity },
+        }),
+      })
+    const events = [usage(1, 47000, 258000), usage(3, 6000, 258000), usage(2, 49000, 258000)].reduce<
+      TengriCodexEvent[]
+    >((events, next) => appendCodexEvent(events, next), [])
+    expect(threadContextUsage(events, 'one')).toEqual({ used: 6000, capacity: 258000 })
+    expect(threadContextUsage(events, 'other')).toBeNull()
+    expect(threadContextUsage(events, '')).toBeNull()
+    for (const event of [
+      usage(1, 1, null),
+      usage(1, 1, 0),
+      usage(1, -1, 42000),
+      { ...usage(1, 47000, 258000), rawJson: '{}' },
+    ]) {
+      expect(threadContextUsage([event], 'one')).toBeNull()
+    }
   })
 
   test('never stores or coalesces raw reasoning content deltas', () => {

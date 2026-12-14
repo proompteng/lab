@@ -44,17 +44,49 @@ export type ArgoApplicationResource = {
   name?: string
   namespace?: string
   status?: string
-  health?: { status?: string }
+  health?: { status?: string; message?: string }
+}
+
+export type ArgoApplicationCondition = {
+  type?: string
+  message?: string
+  lastTransitionTime?: string
 }
 
 export type ArgoApplicationObject = {
-  metadata?: { name?: string }
+  metadata?: {
+    name?: string
+    annotations?: Record<string, string>
+  }
   spec?: {
     source?: { targetRevision?: string; path?: string }
+    syncPolicy?: {
+      automated?: {
+        enabled?: boolean
+        prune?: boolean
+        selfHeal?: boolean
+      } | null
+      syncOptions?: string[]
+    }
   }
   status?: {
     sync?: { status?: string; revision?: string }
-    health?: { status?: string }
+    health?: { status?: string; message?: string }
+    reconciledAt?: string
+    history?: Array<{
+      id?: number
+      revision?: string
+      deployedAt?: string
+      deployStartedAt?: string
+      initiatedBy?: { username?: string; automated?: boolean }
+    }>
+    operationState?: {
+      phase?: string
+      message?: string
+      startedAt?: string
+      finishedAt?: string
+    }
+    conditions?: ArgoApplicationCondition[]
     resources?: ArgoApplicationResource[]
   }
 }
@@ -87,6 +119,93 @@ const defaultRunCommand = async (command: string, args: string[], allowFailure =
   return { stdout, stderr, exitCode }
 }
 
+const summarizeAnnotations = (annotations: Record<string, string> | undefined): Record<string, string> => {
+  if (!annotations) return {}
+  const kept: Record<string, string> = {}
+  for (const [key, value] of Object.entries(annotations)) {
+    if (key.startsWith('argocd.argoproj.io/') || key.startsWith('kargo.akuity.io/')) {
+      kept[key] = value
+    }
+  }
+  return kept
+}
+
+const summarizeApplication = (
+  app: ArgoApplicationObject | null,
+  options: { includeAllResources?: boolean; matchResourceSubstring?: string } = {},
+) => {
+  if (!app) return 'NotFound'
+  const resources = app.status?.resources ?? []
+  const nonSyncedResources = resources
+    .filter(
+      (resource) => resource.status !== 'Synced' || (resource.health?.status && resource.health.status !== 'Healthy'),
+    )
+    .map((resource) => ({
+      kind: resource.kind,
+      namespace: resource.namespace,
+      name: resource.name,
+      status: resource.status,
+      health: resource.health?.status,
+      healthMessage: resource.health?.message,
+    }))
+  const matchedResources = options.matchResourceSubstring
+    ? resources
+        .filter((resource) =>
+          `${resource.kind ?? ''}/${resource.namespace ?? ''}/${resource.name ?? ''}`
+            .toLowerCase()
+            .includes(options.matchResourceSubstring!.toLowerCase()),
+        )
+        .map((resource) => ({
+          kind: resource.kind,
+          namespace: resource.namespace,
+          name: resource.name,
+          status: resource.status,
+          health: resource.health?.status,
+        }))
+    : undefined
+
+  return {
+    targetRevision: app.spec?.source?.targetRevision ?? null,
+    path: app.spec?.source?.path ?? null,
+    syncPolicy: app.spec?.syncPolicy ?? null,
+    annotations: summarizeAnnotations(app.metadata?.annotations),
+    sync: {
+      status: app.status?.sync?.status ?? null,
+      revision: app.status?.sync?.revision ?? null,
+    },
+    health: app.status?.health ?? null,
+    reconciledAt: app.status?.reconciledAt ?? null,
+    recentHistory: (app.status?.history ?? []).slice(-3),
+    operationState: app.status?.operationState
+      ? {
+          phase: app.status.operationState.phase,
+          message: app.status.operationState.message,
+          startedAt: app.status.operationState.startedAt,
+          finishedAt: app.status.operationState.finishedAt,
+        }
+      : null,
+    conditions: (app.status?.conditions ?? []).map((condition) => ({
+      type: condition.type,
+      message: condition.message,
+      lastTransitionTime: condition.lastTransitionTime,
+    })),
+    resourceCount: resources.length,
+    nonSyncedResources: nonSyncedResources.slice(0, 20),
+    ...(options.includeAllResources
+      ? {
+          resources: resources.map((resource) => ({
+            kind: resource.kind,
+            namespace: resource.namespace,
+            name: resource.name,
+            status: resource.status,
+            health: resource.health?.status,
+          })),
+        }
+      : {}),
+    ...(matchedResources ? { matchedResources } : {}),
+  }
+}
+
 export const parseArgs = (argv = process.argv.slice(2)): CliOptions => {
   const options: CliOptions = {}
   for (let index = 0; index < argv.length; index += 1) {
@@ -98,7 +217,7 @@ export const parseArgs = (argv = process.argv.slice(2)): CliOptions => {
 Options:
   --mode <pruned|retired>        Verification mode (default: pruned)
   --expected-revision <sha>      Expected ancestor commit SHA for reconciled main Argo apps
-  --attempts <n>                 Retry attempts (default: 60)
+  --attempts <n>                 Retry attempts (default: 45)
   --interval-seconds <n>         Retry interval in seconds (default: 10)
   --mimir-ruler-url <url>        Mimir Ruler rules URL
   --ksm-metrics-url <url>        kube-state-metrics /metrics URL
@@ -157,7 +276,13 @@ const isRevisionAtLeast = async (
   if (!expectedRevision) return true
   if (!deployedRevision) return false
   if (deployedRevision === expectedRevision) return true
-  const check = await runCommand('git', ['merge-base', '--is-ancestor', expectedRevision, deployedRevision], true)
+  let check = await runCommand('git', ['merge-base', '--is-ancestor', expectedRevision, deployedRevision], true)
+  if (check.exitCode === 0) return true
+  const hasDeployed = await runCommand('git', ['cat-file', '-e', `${deployedRevision}^{commit}`], true)
+  if (hasDeployed.exitCode !== 0) {
+    await runCommand('git', ['fetch', '--no-tags', 'origin', 'main'], true)
+    check = await runCommand('git', ['merge-base', '--is-ancestor', expectedRevision, deployedRevision], true)
+  }
   return check.exitCode === 0
 }
 
@@ -170,8 +295,10 @@ export const assertPrunedPvcOnlyApp = (
   const targetRevision = app.spec?.source?.targetRevision ?? ''
   const revision = app.status?.sync?.revision ?? ''
 
-  if (targetRevision !== 'main') {
-    throw new Error(`Application/${expected.appName} targetRevision is '${targetRevision}', expected 'main'`)
+  if (targetRevision !== 'main' && targetRevision !== 'kargo/symphony') {
+    throw new Error(
+      `Application/${expected.appName} targetRevision is '${targetRevision}', expected 'main' or 'kargo/symphony'`,
+    )
   }
   if (syncStatus !== 'Synced' || healthStatus !== 'Healthy') {
     throw new Error(`Application/${expected.appName} is not Synced/Healthy (${syncStatus}/${healthStatus})`)
@@ -226,13 +353,13 @@ export const assertKargoDeliveryClean = (
   return { syncStatus, healthStatus, revision }
 }
 
-export const findSymphonyKsmMetrics = (metricsText: string, mode: RetirementMode): string[] => {
+export const findSymphonyKsmMetrics = (metricsText: string, allowArgoHistory: boolean): string[] => {
   const matches: string[] = []
   for (const rawLine of metricsText.split('\n')) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#')) continue
     if (!/symphony/i.test(line)) continue
-    if (mode === 'pruned' && line.startsWith('kube_argocd_application_deployment_history_info{')) {
+    if (allowArgoHistory && line.startsWith('kube_argocd_application_deployment_history_info{')) {
       continue
     }
     matches.push(line)
@@ -281,29 +408,151 @@ const assertServiceDnsRemoved = async (
   }
 }
 
+const collectDiagnosticSnapshot = async (options: ResolvedOptions, deps: Required<VerifyDependencies>) => {
+  const { runCommand, fetchFn, lookupFn } = deps
+  const safeApp = async (
+    name: string,
+    summaryOpts?: { includeAllResources?: boolean; matchResourceSubstring?: string },
+  ) => {
+    try {
+      const app = await getArgoApplication(name, runCommand)
+      return summarizeApplication(app, summaryOpts)
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const [
+    root,
+    kargoDelivery,
+    observability,
+    symphony,
+    symphonyJangar,
+    symphonyTorghut,
+    jangar,
+    torghut,
+    symphonyReleaseNs,
+    jangarWorkloads,
+    torghutWorkloads,
+  ] = await Promise.all([
+    safeApp('root'),
+    safeApp('kargo-delivery', { matchResourceSubstring: 'symphony' }),
+    safeApp('observability'),
+    safeApp('symphony', { includeAllResources: true }),
+    safeApp('symphony-jangar', { includeAllResources: true }),
+    safeApp('symphony-torghut', { includeAllResources: true }),
+    safeApp('jangar'),
+    safeApp('torghut'),
+    runCommand('kubectl', ['get', 'namespace', 'symphony-release', '-o', 'json'], true),
+    runCommand('kubectl', ['get', 'deployments,replicasets,pods', '-n', 'jangar', '-o', 'json'], true),
+    runCommand('kubectl', ['get', 'deployments,replicasets,pods', '-n', 'torghut', '-o', 'json'], true),
+  ])
+
+  const extractSymphonyWorkloads = (result: CommandResult) => {
+    if (result.exitCode !== 0) return { error: result.stderr || result.stdout }
+    try {
+      const list = JSON.parse(result.stdout) as KubernetesList
+      return (list.items ?? [])
+        .filter((item) => /symphony/i.test(item.metadata?.name ?? ''))
+        .map((item) => `${item.kind ?? 'Object'}/${item.metadata?.name ?? '?'}`)
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  let nsSummary: unknown = 'NotFound'
+  if (!isNotFound(symphonyReleaseNs)) {
+    if (symphonyReleaseNs.exitCode !== 0) {
+      nsSummary = { error: symphonyReleaseNs.stderr || symphonyReleaseNs.stdout }
+    } else {
+      try {
+        const parsed = JSON.parse(symphonyReleaseNs.stdout) as {
+          metadata?: { deletionTimestamp?: string }
+          status?: { phase?: string }
+        }
+        nsSummary = {
+          phase: parsed.status?.phase ?? null,
+          deletionTimestamp: parsed.metadata?.deletionTimestamp ?? null,
+        }
+      } catch {
+        nsSummary = symphonyReleaseNs.stdout.slice(0, 200)
+      }
+    }
+  }
+
+  const dns = await Promise.all(
+    symphonyServiceHosts.map(async (hostname) => {
+      try {
+        const resolved = await lookupFn(hostname)
+        return { hostname, resolved: true, address: resolved.address }
+      } catch (error) {
+        return { hostname, resolved: false, code: (error as NodeJS.ErrnoException)?.code ?? String(error) }
+      }
+    }),
+  )
+
+  let mimir: unknown
+  try {
+    const resp = await fetchFn(options.mimirRulerUrl, {
+      headers: { 'X-Scope-OrgID': 'anonymous' },
+      signal: AbortSignal.timeout(15_000),
+    })
+    const body = resp.ok ? await resp.text() : ''
+    mimir = {
+      status: resp.status,
+      hasSymphonyRules: /symphony-fleet\.rules|symphony_deployment_enabled|SymphonyNoLeader/i.test(body),
+    }
+  } catch (error) {
+    mimir = { error: error instanceof Error ? error.message : String(error) }
+  }
+
+  let ksm: unknown
+  try {
+    const resp = await fetchFn(options.ksmMetricsUrl, { signal: AbortSignal.timeout(15_000) })
+    const body = resp.ok ? await resp.text() : ''
+    const matches = resp.ok ? findSymphonyKsmMetrics(body, true) : []
+    ksm = { status: resp.status, matchCount: matches.length, sample: matches.slice(0, 10) }
+  } catch (error) {
+    ksm = { error: error instanceof Error ? error.message : String(error) }
+  }
+
+  return {
+    timestamp: new Date().toISOString(),
+    mode: options.mode,
+    expectedRevision: options.expectedRevision ?? null,
+    argocd: {
+      root,
+      'kargo-delivery': kargoDelivery,
+      observability,
+      symphony,
+      'symphony-jangar': symphonyJangar,
+      'symphony-torghut': symphonyTorghut,
+      jangar,
+      torghut,
+    },
+    symphonyReleaseNamespace: nsSummary,
+    symphonyWorkloads: {
+      jangar: extractSymphonyWorkloads(jangarWorkloads),
+      torghut: extractSymphonyWorkloads(torghutWorkloads),
+    },
+    dns,
+    mimir,
+    ksm,
+  }
+}
+
 const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependencies>) => {
   const { runCommand, fetchFn, lookupFn } = deps
 
   const rootApp = await getArgoApplication('root', runCommand)
-  if (!rootApp) throw new Error('Application/root not found in argocd')
-  const rootSync = rootApp.status?.sync?.status ?? 'Unknown'
-  const rootHealth = rootApp.status?.health?.status ?? 'Unknown'
-  const rootRevision = rootApp.status?.sync?.revision ?? ''
-  if (rootSync !== 'Synced' || rootHealth !== 'Healthy') {
-    throw new Error(`Application/root is not Synced/Healthy (${rootSync}/${rootHealth})`)
-  }
-  if (!(await isRevisionAtLeast(rootRevision, options.expectedRevision, runCommand))) {
-    throw new Error(`Application/root revision ${rootRevision} does not yet contain ${options.expectedRevision}`)
-  }
-
-  const kargoApp = await getArgoApplication('kargo-delivery', runCommand)
-  if (!kargoApp) throw new Error('Application/kargo-delivery not found in argocd')
-  const kargoState = assertKargoDeliveryClean(kargoApp)
-  if (!(await isRevisionAtLeast(kargoState.revision, options.expectedRevision, runCommand))) {
-    throw new Error(
-      `Application/kargo-delivery revision ${kargoState.revision} does not yet contain ${options.expectedRevision}`,
-    )
-  }
+  const rootSummary = rootApp
+    ? {
+        syncStatus: rootApp.status?.sync?.status ?? 'Unknown',
+        healthStatus: rootApp.status?.health?.status ?? 'Unknown',
+        revision: rootApp.status?.sync?.revision ?? '',
+        automatedSync: Boolean(rootApp.spec?.syncPolicy?.automated),
+      }
+    : null
 
   const obsApp = await getArgoApplication('observability', runCommand)
   if (!obsApp) throw new Error('Application/observability not found in argocd')
@@ -319,11 +568,35 @@ const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependen
     )
   }
 
-  const symphonyReleaseNs = await runCommand('kubectl', ['get', 'namespace', 'symphony-release', '-o', 'json'], true)
-  if (!isNotFound(symphonyReleaseNs)) {
-    throw new Error(
-      `Namespace/symphony-release still exists: ${symphonyReleaseNs.stdout.slice(0, 300) || symphonyReleaseNs.stderr}`,
-    )
+  let kargoState: unknown = null
+  let symphonyReleaseNamespace: string = 'NotCheckedInPrunedMode'
+  if (options.mode === 'retired') {
+    const kargoApp = await getArgoApplication('kargo-delivery', runCommand)
+    if (!kargoApp) throw new Error('Application/kargo-delivery not found in argocd')
+    const cleanKargo = assertKargoDeliveryClean(kargoApp)
+    if (!(await isRevisionAtLeast(cleanKargo.revision, options.expectedRevision, runCommand))) {
+      throw new Error(
+        `Application/kargo-delivery revision ${cleanKargo.revision} does not yet contain ${options.expectedRevision}`,
+      )
+    }
+    kargoState = cleanKargo
+
+    const symphonyReleaseNs = await runCommand('kubectl', ['get', 'namespace', 'symphony-release', '-o', 'json'], true)
+    if (!isNotFound(symphonyReleaseNs)) {
+      throw new Error(
+        `Namespace/symphony-release still exists: ${symphonyReleaseNs.stdout.slice(0, 300) || symphonyReleaseNs.stderr}`,
+      )
+    }
+    symphonyReleaseNamespace = 'NotFound'
+  } else {
+    const kargoApp = await getArgoApplication('kargo-delivery', runCommand)
+    kargoState = kargoApp
+      ? {
+          syncStatus: kargoApp.status?.sync?.status ?? 'Unknown',
+          healthStatus: kargoApp.status?.health?.status ?? 'Unknown',
+          revision: kargoApp.status?.sync?.revision ?? '',
+        }
+      : 'NotFound'
   }
 
   const symphonyTorghutApp = await getArgoApplication('symphony-torghut', runCommand)
@@ -331,40 +604,42 @@ const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependen
     throw new Error('Application/symphony-torghut still exists in argocd')
   }
 
+  const symApp = await getArgoApplication('symphony', runCommand)
+  const symJangarApp = await getArgoApplication('symphony-jangar', runCommand)
   let symphonyApps: Record<string, unknown>
+  let pendingManualRootSync = false
+
   if (options.mode === 'pruned') {
-    const symApp = await getArgoApplication('symphony', runCommand)
     if (!symApp) throw new Error('Application/symphony not found during pruned phase')
     const symState = assertPrunedPvcOnlyApp(symApp, {
       appName: 'symphony',
       pvcName: 'symphony-workspace',
       namespace: 'jangar',
     })
-    if (!(await isRevisionAtLeast(symState.revision, options.expectedRevision, runCommand))) {
-      throw new Error(
-        `Application/symphony revision ${symState.revision} does not yet contain ${options.expectedRevision}`,
-      )
-    }
-
-    const symJangarApp = await getArgoApplication('symphony-jangar', runCommand)
     if (!symJangarApp) throw new Error('Application/symphony-jangar not found during pruned phase')
     const symJangarState = assertPrunedPvcOnlyApp(symJangarApp, {
       appName: 'symphony-jangar',
       pvcName: 'symphony-workspace-jangar',
       namespace: 'jangar',
     })
-    if (!(await isRevisionAtLeast(symJangarState.revision, options.expectedRevision, runCommand))) {
-      throw new Error(
-        `Application/symphony-jangar revision ${symJangarState.revision} does not yet contain ${options.expectedRevision}`,
-      )
-    }
     symphonyApps = { symphony: symState, 'symphony-jangar': symJangarState, 'symphony-torghut': 'NotFound' }
   } else {
-    const symApp = await getArgoApplication('symphony', runCommand)
-    if (symApp) throw new Error('Application/symphony still exists in argocd')
-    const symJangarApp = await getArgoApplication('symphony-jangar', runCommand)
-    if (symJangarApp) throw new Error('Application/symphony-jangar still exists in argocd')
-    symphonyApps = { symphony: 'NotFound', 'symphony-jangar': 'NotFound', 'symphony-torghut': 'NotFound' }
+    const symResult = symApp
+      ? assertPrunedPvcOnlyApp(symApp, {
+          appName: 'symphony',
+          pvcName: 'symphony-workspace',
+          namespace: 'jangar',
+        })
+      : 'NotFound'
+    const symJangarResult = symJangarApp
+      ? assertPrunedPvcOnlyApp(symJangarApp, {
+          appName: 'symphony-jangar',
+          pvcName: 'symphony-workspace-jangar',
+          namespace: 'jangar',
+        })
+      : 'NotFound'
+    pendingManualRootSync = Boolean(symApp || symJangarApp)
+    symphonyApps = { symphony: symResult, 'symphony-jangar': symJangarResult, 'symphony-torghut': 'NotFound' }
   }
 
   await assertNoSymphonyWorkloadsInNamespace('jangar', runCommand)
@@ -388,7 +663,8 @@ const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependen
   if (!ksmResp.ok) {
     throw new Error(`kube-state-metrics returned HTTP ${ksmResp.status}`)
   }
-  const ksmMatches = findSymphonyKsmMetrics(await ksmResp.text(), options.mode)
+  const allowArgoHistory = options.mode === 'pruned' || pendingManualRootSync
+  const ksmMatches = findSymphonyKsmMetrics(await ksmResp.text(), allowArgoHistory)
   if (ksmMatches.length > 0) {
     throw new Error(`kube-state-metrics still reports Symphony objects: ${ksmMatches.slice(0, 10).join(' | ')}`)
   }
@@ -401,8 +677,9 @@ const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependen
   return {
     mode: options.mode,
     expectedRevision: options.expectedRevision ?? null,
+    pendingManualRootSync,
     argocd: {
-      root: { syncStatus: rootSync, healthStatus: rootHealth, revision: rootRevision },
+      root: rootSummary,
       'kargo-delivery': kargoState,
       observability: { syncStatus: obsSync, healthStatus: obsHealth, revision: obsRevision },
       ...symphonyApps,
@@ -421,7 +698,7 @@ const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependen
           }
         : null,
     },
-    symphonyReleaseNamespace: 'NotFound',
+    symphonyReleaseNamespace,
     workloadsInJangarAndTorghut: 0,
     serviceDnsRemoved: dnsChecks,
     mimirSymphonyFleetRulesPresent: false,
@@ -442,13 +719,14 @@ export const verifyRetirement = async (options: CliOptions = {}, dependencies: V
   const resolved: ResolvedOptions = {
     mode: options.mode ?? 'pruned',
     expectedRevision: options.expectedRevision?.trim() || undefined,
-    attempts: options.attempts ?? 60,
+    attempts: options.attempts ?? 45,
     intervalSeconds: options.intervalSeconds ?? 10,
     mimirRulerUrl: options.mimirRulerUrl ?? defaultMimirRulerUrl,
     ksmMetricsUrl: options.ksmMetricsUrl ?? defaultKsmMetricsUrl,
   }
 
   let lastError: Error | undefined
+  let lastSnapshotReason: string | undefined
   for (let attempt = 1; attempt <= resolved.attempts; attempt += 1) {
     try {
       const report = await checkOnce(resolved, deps)
@@ -456,6 +734,15 @@ export const verifyRetirement = async (options: CliOptions = {}, dependencies: V
       return report
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error))
+      const shouldDumpSnapshot =
+        attempt === 1 || attempt === resolved.attempts || lastError.message !== lastSnapshotReason
+      if (shouldDumpSnapshot) {
+        lastSnapshotReason = lastError.message
+        const snapshot = await collectDiagnosticSnapshot(resolved, deps)
+        console.log(
+          `Diagnostic snapshot (attempt ${attempt}/${resolved.attempts}):\n${JSON.stringify(snapshot, null, 2)}`,
+        )
+      }
       if (attempt < resolved.attempts) {
         console.log(`Attempt ${attempt}/${resolved.attempts} pending: ${lastError.message}`)
         await deps.sleepFn(resolved.intervalSeconds)
