@@ -1,5 +1,6 @@
 import { parseAllDocuments } from 'yaml'
 
+import { findForbiddenDeploymentAuthorityParameters, hasAgentRunDeploymentScope } from '../../deployment-mcp/scope'
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
 import { parseProviderAuthorization, ProviderAuthorizationError } from './contract'
@@ -32,6 +33,24 @@ export const assertProviderAllowedForControlPlaneSubmission = async (
       403,
       `Provider "${auth.providerName}" requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm; shared control-plane submission is denied`,
       'ProviderAuthorizationRequired',
+    )
+  }
+}
+
+export const assertDeploymentScopeAllowedForControlPlaneSubmission = (resource: Record<string, unknown>) => {
+  const forbiddenParams = findForbiddenDeploymentAuthorityParameters(resource)
+  if (forbiddenParams.length > 0) {
+    throw new ProviderAuthorizationError(
+      403,
+      `AgentRun spec.parameters may not grant or expand deployment authority (${forbiddenParams.join(', ')})`,
+      'DeploymentAuthorityEscalation',
+    )
+  }
+  if (hasAgentRunDeploymentScope(resource)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Deployment-scoped AgentRuns require direct authenticated owner submission; shared control-plane submission is denied',
+      'DeploymentScopeOwnerRequired',
     )
   }
 }
@@ -86,6 +105,7 @@ export const assertControlPlaneResourceMutationAllowed = async (
   }
 
   if (kind === 'AgentRun') {
+    assertDeploymentScopeAllowedForControlPlaneSubmission(resource)
     const agentName = asString(readNested(resource, ['spec', 'agentRef', 'name']))?.trim()
     if (agentName) {
       await assertProviderAllowedForControlPlaneSubmission(kube, namespace, agentName)

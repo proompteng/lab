@@ -182,6 +182,38 @@ colabMcpGateway:
       cpu: '1'
       memory: 512Mi
 
+# Provider-neutral Deployment MCP gateway. Strictly disabled by default; requires
+# explicit owner approval before enabling or granting mutations.
+deploymentMcpGateway:
+  enabled: false
+  enableMutations: false
+  replicaCount: 2
+  # Empty scopes identity verification to the controller's namespaces.
+  namespaces: []
+  # Optional Secret name/key for read-only GitHub CI/PR verification (blocked from AgentRuns).
+  githubTokenSecretRef: null
+  # Optional read-only Argo CD API URL and token Secret for live managed-resources diff reads.
+  argocdApiUrl: ''
+  argocdTokenSecretRef: null
+  policy:
+    environment: production
+    repository: proompteng/lab
+    enableMutations: false
+    requireOfzForProtectedProviders: true
+    maxEvidenceAgeSeconds: 120
+    maxKargoRetriesPerFreight: 2
+    applications: []
+  # Restrict gateway egress to DB, Kubernetes API, GitHub API, DNS, and approved app check ports.
+  egress: []
+  runnerEgress: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+
 agentsShell:
   enabled: false
   replicaCount: 1
