@@ -15,10 +15,14 @@ import {
   ANYPI_RECOVERY_CAPABILITIES,
   buildAnypiOperationCorrelationId,
   computeCanonicalInputDigest,
+  createAnypiHttpSessionCheckpointStore,
   createInMemorySessionCheckpointStore,
+  DurableSessionRecoveryError,
   EMPTY_STEERING_RECOVERY_STATE,
   exportPiSessionState,
   inspectPiNativeSession,
+  resolveAnypiRecoveryOptions,
+  resolveDurableWriterFenceFromEnv,
   restorePiSessionState,
   SESSION_CHECKPOINT_SCHEMA_VERSION,
   type DurableWriterFence,
@@ -774,5 +778,82 @@ describe('AnyPi durable runAnypi recovery and failure modes', () => {
     )
     expect(await readFile(join(worktree, 'unlanded.txt'), 'utf8')).toBe('keep me across replacement\n')
     expect(logs.some((line) => line.includes('reusing durable worktree checkout'))).toBe(true)
+  })
+
+  it('parses AGENTS_DURABLE_ATTEMPT_GENERATION and maps fenced HTTP checkpoint responses cleanly', async () => {
+    const dir = await makeTempDir('anypi-http-cp-')
+    const tokenPath = join(dir, 'token')
+    await writeFile(tokenPath, 'anypi-pod-jwt')
+
+    expect(
+      resolveDurableWriterFenceFromEnv({
+        AGENT_RUN_UID: 'anypi-uid-1',
+        AGENTS_DURABLE_WORKSPACE_UID: 'pvc-uid-1',
+        AGENTS_DURABLE_ATTEMPT_GENERATION: '4',
+      }),
+    ).toEqual({
+      agentRunUid: 'anypi-uid-1',
+      workspaceUid: 'pvc-uid-1',
+      attemptGeneration: 4,
+    })
+
+    // Non-durable run does not enable HTTP recovery options.
+    expect(resolveAnypiRecoveryOptions({ AGENT_RUN_UID: 'anypi-uid-1' })).toBeUndefined()
+
+    const env = {
+      AGENTS_STEERING_RUNNER_URL: 'http://agents-runner-steering.agents.svc.cluster.local:8091',
+      AGENTS_STEERING_TOKEN_PATH: tokenPath,
+      AGENT_RUN_NAME: 'anypi-dur',
+      AGENT_RUN_NAMESPACE: 'agents',
+      AGENT_RUN_UID: 'anypi-uid-1',
+      AGENTS_DURABLE_WORKSPACE_UID: 'pvc-uid-1',
+      AGENTS_DURABLE_ATTEMPT_GENERATION: '2',
+      AGENTS_DURABLE_OPERATION_ID: 'run:anypi-uid-1:execute',
+    }
+    const opts = resolveAnypiRecoveryOptions(env)
+    expect(opts?.fence).toEqual({ agentRunUid: 'anypi-uid-1', workspaceUid: 'pvc-uid-1', attemptGeneration: 2 })
+    expect(opts?.operationId).toBe('run:anypi-uid-1:execute')
+
+    const seenHeaders: Record<string, string>[] = []
+    const httpStore = createAnypiHttpSessionCheckpointStore(env, {
+      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers)
+        seenHeaders.push({
+          auth: headers.get('authorization') ?? '',
+          uid: headers.get('x-agent-run-uid') ?? '',
+          ws: headers.get('x-agent-run-workspace-uid') ?? '',
+          gen: headers.get('x-agent-run-attempt-generation') ?? '',
+        })
+        if (init?.method === 'PUT') {
+          return Response.json({ error: 'stale_writer_fence', message: 'Stale attempt 2' }, { status: 409 })
+        }
+        return Response.json({ ok: true, revision: null, checkpoint: null }, { status: 200 })
+      }) as typeof fetch,
+    })!
+
+    const loaded = await httpStore.load({ agentRunUid: 'anypi-uid-1', workspaceUid: 'pvc-uid-1', attemptGeneration: 2 })
+    expect(loaded).toBeNull()
+    expect(seenHeaders[0]).toEqual({
+      auth: 'Bearer anypi-pod-jwt',
+      uid: 'anypi-uid-1',
+      ws: 'pvc-uid-1',
+      gen: '2',
+    })
+
+    const err = await httpStore
+      .save({
+        schemaVersion: SESSION_CHECKPOINT_SCHEMA_VERSION,
+        provider: 'anypi',
+        fence: { agentRunUid: 'anypi-uid-1', workspaceUid: 'pvc-uid-1', attemptGeneration: 2 },
+        status: 'idle',
+        turns: [],
+        steering: EMPTY_STEERING_RECOVERY_STATE,
+        pendingApprovals: [],
+        capabilities: ANYPI_RECOVERY_CAPABILITIES,
+        updatedAt: '2026-12-14T00:00:00Z',
+      })
+      .catch((error: unknown) => error)
+    expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+    expect((err as DurableSessionRecoveryError).code).toBe('stale_writer_fence')
   })
 })

@@ -394,10 +394,7 @@ providerAuthorization:
   spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
   webhook:
     enabled: true
-    # Stage 0: deploy HA agents-provider-admission pods, Service, TLS cert, and SPIRE SVIDs
-    # while gating ValidatingWebhookConfiguration cutover on Stage 1 Platform Admin MFA
-    # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants.
-    registerValidatingWebhook: false
+    registerValidatingWebhook: true
     replicaCount: 2
     port: 8443
     servicePort: 443

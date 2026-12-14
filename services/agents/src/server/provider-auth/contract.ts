@@ -1,3 +1,4 @@
+import { canonicalizeAgyModelIdentifier, DEFAULT_AGY_ADC_MODEL, DEFAULT_AGY_CLI_MODEL } from '../../agy-model'
 import { asRecord, asString, readNested } from '../primitives'
 
 export const PROVIDER_AUTH_LEASE_ANNOTATION = 'agents.proompteng.ai/provider-auth-lease'
@@ -158,16 +159,23 @@ export const resolveEffectiveProviderModel = (
   provider: Record<string, unknown>,
   explicitModel?: string | null,
 ): string => {
+  const adapterType = asString(readNested(provider, ['spec', 'adapter', 'type']))
+  const agyAdcAuth = readNested(provider, ['spec', 'adapter', 'agy', 'adcAuth']) === true
+  const agyDefault =
+    adapterType === 'agy-cli' ? (agyAdcAuth ? DEFAULT_AGY_ADC_MODEL : DEFAULT_AGY_CLI_MODEL) : undefined
   const candidates = [
     explicitModel,
     asString(readNested(provider, ['spec', 'adapter', 'agy', 'model'])),
+    agyDefault,
     asString(readNested(provider, ['spec', 'adapter', 'codex', 'model'])),
     asString(readNested(provider, ['spec', 'envTemplate', 'AGENTS_SWARM_MODEL'])),
     asString(readNested(provider, ['spec', 'envTemplate', 'ANYPI_MODEL'])),
   ]
   for (const candidate of candidates) {
     const trimmed = candidate?.trim()
-    if (trimmed && VALID_MODEL.test(trimmed)) return trimmed
+    if (!trimmed) continue
+    const normalized = adapterType === 'agy-cli' ? (canonicalizeAgyModelIdentifier(trimmed) ?? trimmed) : trimmed
+    if (VALID_MODEL.test(normalized)) return normalized
   }
   return ''
 }
