@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { parseRunnerTelemetry } from '../runner-telemetry'
 import { createRunnerTelemetry, createTelemetryPublisher } from '../runner/telemetry'
 import { withRunnerTelemetry } from './runner-telemetry'
 
@@ -84,6 +85,57 @@ describe('run-authorized progress transport', () => {
     ).toBe(resource)
     expect(kube.get).not.toHaveBeenCalled()
     expect(requests).toHaveLength(before)
+  })
+
+  it('fits multibyte tools, errors and a late workspace diff into a readable 32 KiB S3 snapshot', async () => {
+    const publish = createTelemetryPublisher({
+      AGENTS_ARTIFACTS_ENDPOINT: endpoint,
+      AGENTS_ARTIFACTS_BUCKET: 'agents-artifacts',
+      AGENT_RUN_NAMESPACE: 'agents',
+      AGENT_RUN_UID: 'busy-run',
+      AWS_ACCESS_KEY_ID: 'test-access',
+      AWS_SECRET_ACCESS_KEY: 'test-secret',
+    })
+    const wide = '界'.repeat(400)
+    const telemetry = createRunnerTelemetry({
+      write: vi.fn(),
+      publish,
+      readDiff: async () => ({
+        at: new Date().toISOString(),
+        files: Array.from({ length: 24 }, (_, i) => ({ path: `${i}${wide}`.slice(0, 240), change: 'M' })),
+        truncated: false,
+      }),
+    })
+    for (let i = 0; i < 48; i++) {
+      const item = {
+        type: 'mcpToolCall',
+        server: `${i}${wide}`,
+        tool: 'search',
+        id: `${i}${wide}`,
+        error: { message: 'RATE_LIMITED Authorization: Bearer hidden' },
+      }
+      telemetry.observe({ method: i < 40 ? 'item/completed' : 'item/started', params: { item } })
+    }
+    for (let i = 0; i < 5; i++) {
+      telemetry.observe({ method: 'item/reasoning/summaryTextDelta', params: { delta: wide + '\n' } })
+    }
+    await telemetry.flush()
+    const stored = objects.get('/agents-artifacts/runner-telemetry/agents/busy-run.json')!
+    expect(Buffer.byteLength(stored)).toBeLessThanOrEqual(32 * 1024)
+    expect(stored).not.toContain('hidden')
+    expect(parseRunnerTelemetry(JSON.parse(stored))).toMatchObject({
+      activeToolCount: 8,
+      diff: { truncated: true },
+      trajectory: { consecutiveToolErrors: 40, stuckReason: 'mcp_throttle_loop' },
+    })
+    expect(Buffer.byteLength(JSON.stringify(telemetry.snapshot()))).toBeLessThanOrEqual(32 * 1024)
+    await expect(
+      publish?.({
+        ...telemetry.snapshot(),
+        mcpTools: Array.from({ length: 32 }, () => ({ server: '\u0000'.repeat(256), calls: 1, errors: 0 })),
+      }),
+    ).rejects.toThrow('runner telemetry exceeds its byte budget')
+    expect(objects.get('/agents-artifacts/runner-telemetry/agents/busy-run.json')).toBe(stored)
   })
 
   it.each([{}, { AGENTS_ARTIFACTS_ENDPOINT: 'http://storage.test' }])(

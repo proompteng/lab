@@ -8,7 +8,7 @@ Kargo delivery path.
 
 ## Coding and cluster inspection
 
-The primary and active auxiliary tasks use the named `flamingo` provider and `qwen38-flamingo`. Its configured context
+The primary and active auxiliary tasks use the named `flamingo` provider and `qwen38-flash-next-flamingo`. Its configured context
 matches the server's `262144` tokens. The request body uses Qwen3.8's recommended thinking parameters: temperature
 `1.0`, top-p `0.95`, top-k `20`, min-p `0`, presence penalty `0`, and repetition penalty `1`. Thinking stays enabled for
 coding. Title generation disables thinking. Compression and session-query rewriting each admit one auxiliary request

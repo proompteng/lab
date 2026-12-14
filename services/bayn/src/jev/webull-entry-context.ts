@@ -2,7 +2,11 @@ import { BigDecimal, Result, Schema } from 'effect'
 
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/contract'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { restoreWebullBars, webullMaximumAvailabilityLagMs } from '../market-data/streaming/webull-projection'
+import {
+  restoreWebullBars,
+  webullMaximumAvailabilityLagMs,
+  type ObservedWebullBar,
+} from '../market-data/streaming/webull-projection'
 import { WebullSession, webullPriceFields } from '../market-data/webull-contract'
 import { NonNegativeIntegerSchema, SymbolSchema, UtcInstantSchema, UtcOrderTimestampSchema } from '../schemas'
 import { JevContractError } from './contract'
@@ -36,34 +40,61 @@ export const WebullEntryContextSchema = Schema.NullOr(
 )
 export type WebullEntryContext = typeof WebullEntryContextSchema.Type
 
-export const webullEntryContext = (snapshot: StrategyMarketSnapshot, symbol: string) =>
-  Result.gen(function* () {
-    const evidence = snapshot.manifest.streaming.webull
-    if (evidence === undefined) return null
-    const end = Date.parse(snapshot.manifest.rangeEndAt)
-    const bars = yield* restoreWebullBars(evidence, end, Date.parse(snapshot.manifest.observedAt)).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Webull entry context cannot reproduce its native source', cause }),
-      ),
-    )
-    const selected = bars.find((bar) => bar.value.symbol === symbol)
-    if (selected === undefined) return null
-    return {
-      ...webullEntryContextPolicy,
-      symbol,
-      windowStartAt: new Date(selected.value.startMs).toISOString(),
-      windowEndAt: snapshot.manifest.rangeEndAt,
-      session: selected.value.session,
-      open: selected.value.open,
-      high: selected.value.high,
-      low: selected.value.low,
-      close: selected.value.close,
-      volume: selected.value.volume,
-      receivedAt: selected.receivedAt,
-      availableAt: new Date(selected.delivery.availableAtMs).toISOString(),
-      availabilityLagMs: selected.delivery.availableAtMs - end,
-    }
-  })
+export const indexWebullEntryBars = (
+  snapshot: StrategyMarketSnapshot,
+  endMs: number = Date.parse(snapshot.manifest.rangeEndAt),
+  observedAtMs: number = Date.parse(snapshot.manifest.observedAt),
+): Result.Result<ReadonlyMap<string, ObservedWebullBar> | null, JevContractError> => {
+  const evidence = snapshot.manifest.streaming.webull
+  if (evidence === undefined) return Result.succeed(null)
+  return restoreWebullBars(evidence, endMs, observedAtMs).pipe(
+    Result.map((bars) => {
+      const bySymbol = new Map<string, ObservedWebullBar>()
+      for (const bar of bars) {
+        if (!bySymbol.has(bar.value.symbol)) bySymbol.set(bar.value.symbol, bar)
+      }
+      return bySymbol
+    }),
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Webull entry context cannot reproduce its native source', cause }),
+    ),
+  )
+}
+
+export const formatWebullEntryContext = (
+  selected: ObservedWebullBar | undefined,
+  symbol: string,
+  windowEndAt: string,
+  endMs: number,
+): WebullEntryContext =>
+  selected === undefined
+    ? null
+    : {
+        ...webullEntryContextPolicy,
+        symbol,
+        windowStartAt: new Date(selected.value.startMs).toISOString(),
+        windowEndAt,
+        session: selected.value.session,
+        open: selected.value.open,
+        high: selected.value.high,
+        low: selected.value.low,
+        close: selected.value.close,
+        volume: selected.value.volume,
+        receivedAt: selected.receivedAt,
+        availableAt: new Date(selected.delivery.availableAtMs).toISOString(),
+        availabilityLagMs: selected.delivery.availableAtMs - endMs,
+      }
+
+export const webullEntryContext = (snapshot: StrategyMarketSnapshot, symbol: string) => {
+  const end = Date.parse(snapshot.manifest.rangeEndAt)
+  return indexWebullEntryBars(snapshot, end, Date.parse(snapshot.manifest.observedAt)).pipe(
+    Result.map((bySymbol) =>
+      bySymbol === null
+        ? null
+        : formatWebullEntryContext(bySymbol.get(symbol), symbol, snapshot.manifest.rangeEndAt, end),
+    ),
+  )
+}
 
 export const verifyWebullEntryContext = (
   context: WebullEntryContext,

@@ -19,6 +19,7 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
   Effect.gen(function* () {
     const records: A[] = []
     let timestamp = 0n
+    let shortPageSeen = false
     while (records.length <= expectedCount) {
       const limit = Math.min(LEDGER_BATCH_MAX, expectedCount + 1 - records.length)
       const page = yield* readPage({ ...query, timestamp_min: timestamp + 1n, limit })
@@ -51,6 +52,12 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
         records.push(record)
       }
       if (page.length === 0 || timestamp === (1n << 64n) - 2n) break
+      // Within TigerBeetle's reply bound the unfilled +1 slot is the extra-record probe.
+      // Keep paging on a full batch, an unexpectedly short prefix or a pinned expense cut.
+      if (page.length < limit) {
+        if (!shortPageSeen && records.length === expectedCount && query.timestamp_max === 0n) break
+        shortPageSeen = true
+      }
     }
     return records
   })

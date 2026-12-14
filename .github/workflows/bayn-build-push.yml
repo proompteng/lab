@@ -24,6 +24,12 @@ on:
       - '!services/bayn/formal/**'
       - '!services/bayn/**/*.md'
       - '!services/bayn/.gitignore'
+      # Bayn Python research, Colab, and standalone ontology sync tools are validated in CI and not shipped in the cohort.
+      - '!services/bayn/research/**'
+      # services/bayn/tools/jev/autoresearch/jaggedness.ts imports this JSON during tsc:all.
+      - 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
+      - '!services/bayn/colab/**'
+      - '!services/bayn/tools/ontology/**'
       - '!services/bayn/tools/research-*.ts'
       - '!services/bayn/tools/research/**/research-*.ts'
       - '!services/bayn/tools/control/test-frozen-control.ts'
@@ -119,12 +125,14 @@ jobs:
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn
       package_attr: bayn-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -136,12 +144,14 @@ jobs:
     secrets: inherit
 
   research-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-research
       package_attr: bayn-research-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -152,12 +162,14 @@ jobs:
     secrets: inherit
 
   broker-feed-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-broker-feed
       package_attr: bayn-broker-feed-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -168,13 +180,18 @@ jobs:
     secrets: inherit
 
   publish-cohort:
-    needs: [image, research-image, broker-feed-image]
+    needs: [validation, broker-feed-validation, image, research-image, broker-feed-image]
     runs-on: arc-amd64
     timeout-minutes: 15
     env:
       KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/bayn
+            packages/scripts/src/shared
       - uses: ./.github/actions/setup-nix-toolchain
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -20,6 +20,7 @@ vi.mock('./primitives-store', () => {
       close: vi.fn(async () => {}),
       createAgentRun: vi.fn(async (input) => ({ id: 'agent-run-1', ...input })),
       updateAgentRunDetails: vi.fn(async (input) => ({ id: input.id, ...input })),
+      listUnsettledAgentRuns: vi.fn(async () => []),
       getAgentRunByDeliveryId: vi.fn(async () => null),
       getAgentRunByExternalRunId: vi.fn(async () => null),
       createOrchestrationRun: vi.fn(async (input) => ({ id: 'orchestration-run-1', ...input })),

@@ -5,10 +5,10 @@ import {
   activeStrategyBehaviorHash,
   activeStrategyName,
   loadActiveStrategyProtocol,
-  makeActiveStrategyRuntime,
+  makeJevStrategyRuntime,
   type StrategyRuntime,
 } from './strategy'
-import type { IntradayAlphaPolicy } from './strategy/intraday-alpha/policy'
+import type { JevProtocol } from './jev/protocol'
 import { verifyBehaviorHash, verifyParameterHash } from './build'
 import { loadConfig } from './config/load'
 import { type LoadedRuntimeConfig } from './config/model'
@@ -37,7 +37,7 @@ type RuntimeIdentityFailure =
 
 type RuntimeSeed = {
   readonly config: LoadedRuntimeConfig
-  readonly strategyProtocol: IntradayAlphaPolicy
+  readonly strategyProtocol: JevProtocol
 }
 
 type ParameterizedRuntime = RuntimeSeed & { readonly parameterHash: string }
@@ -45,7 +45,7 @@ type ProvenanceRuntime = ParameterizedRuntime & { readonly provenance: RuntimePr
 type SelectedRuntime = ProvenanceRuntime & { readonly strategy: StrategyRuntime }
 
 const selectStrategy = (runtime: ProvenanceRuntime): StrategyRuntime =>
-  makeActiveStrategyRuntime(runtime.strategyProtocol, runtime.provenance)
+  makeJevStrategyRuntime(runtime.strategyProtocol, runtime.provenance)
 
 const hashRuntimeParameters = (seed: RuntimeSeed): Result.Result<ParameterizedRuntime, RuntimeIdentityFailure> =>
   pipe(

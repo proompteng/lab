@@ -9,7 +9,7 @@ import { jsonTextResult } from '../results'
 import { ApplyPatchInputSchema, ApplyPatchOutputSchema, type ApplyPatchInput } from '../schemas'
 import { isInsidePath } from '../workspace-policy'
 
-const extractCodexPatchPaths = (patch: string) => {
+export const extractCodexPatchPaths = (patch: string) => {
   const paths = new Set<string>()
   for (const line of patch.split('\n')) {
     const fileMatch = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/)
@@ -18,7 +18,7 @@ const extractCodexPatchPaths = (patch: string) => {
   return Array.from(paths)
 }
 
-const validateCodexPatch = (allowedRoot: string, cwd: string, patch: string) => {
+export const validateCodexPatch = (allowedRoot: string, cwd: string, patch: string) => {
   if (!patch.trimStart().startsWith('*** Begin Patch')) {
     throw new Error("patch must start with '*** Begin Patch'")
   }

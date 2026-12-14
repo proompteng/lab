@@ -64,6 +64,12 @@ export const parseConcurrency = (env: EnvSource = process.env) => ({
   ),
   perAgent: parseNumberEnv(readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_AGENT'), DEFAULT_CONCURRENCY.perAgent, 1),
   cluster: parseNumberEnv(readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_CLUSTER'), DEFAULT_CONCURRENCY.cluster, 1),
+  uncappedAgents: new Set(
+    (readAgentsEnv(env, 'AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS') ?? '')
+      .split(',')
+      .map((namespace) => namespace.trim())
+      .filter(Boolean),
+  ),
   repoConcurrency: parseRepoConcurrency(env),
 })
 
@@ -117,6 +123,7 @@ export type AgentRunAdmissionConfig = {
   concurrency: {
     perNamespace: number
     cluster: number
+    uncappedAgents: ReadonlySet<string>
   }
   queue: {
     perNamespace: number
@@ -144,8 +151,8 @@ export const resolveAgentRunAdmissionConfig = (
   ),
   admissionNamespaces: parseAdmissionNamespaces(namespace, env),
   concurrency: (() => {
-    const config = parseConcurrency(env)
-    return { perNamespace: config.perNamespace, cluster: config.cluster }
+    const { perNamespace, cluster, uncappedAgents } = parseConcurrency(env)
+    return { perNamespace, cluster, uncappedAgents }
   })(),
   queue: parseQueueLimits(env),
   rate: parseRateLimits(env),

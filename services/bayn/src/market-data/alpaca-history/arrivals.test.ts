@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { canonicalHashV1Result } from '../../hash'
-import { advanceHistoricalMarketCursor, createHistoricalMarketCursor } from '../streaming/historical'
+import {
+  advanceHistoricalMarketCursor,
+  createHistoricalMarketCursor,
+  type HistoricalMarketCursor,
+} from '../streaming/historical'
 import { decodeRawMarketRecord, RawMarketEventKind } from '../streaming/raw-events'
 import { restCaptureArrivals } from './arrivals'
 import type { StoredHistoricalCapture, VendorHistoricalProvenance } from './model'
@@ -77,6 +81,42 @@ test('REST normalization rounds nanoseconds up and preserves modeled provenance 
     })
   }
   expect(JSON.parse(events[0]?.record.value ?? '').symbol).toBe('AAPL')
+})
+
+test.each([
+  { date: '2025-10-31', open: '13:30', close: '20:00', sharesPerLot: 100, expectedSizes: [500, 800] },
+  { date: '2025-10-31', open: '13:30', close: '20:00', sharesPerLot: 10, expectedSizes: [50, 80] },
+  { date: '2025-11-03', open: '14:30', close: '21:00', sharesPerLot: undefined, expectedSizes: [5, 8] },
+])('REST converts the $date quote to executable shares with lot size $sharesPerLot', (example) => {
+  const { date, open, close, sharesPerLot } = example
+  const quoteAtOpen = { ...quote, eventAt: `${date}T${open}:00.000000001Z` }
+  const capture: StoredHistoricalCapture = {
+    kind: 'quotes',
+    rows: [quoteAtOpen, { ...quoteAtOpen, eventAt: `${date}T${open}:00.000000002Z`, askPrice: 0, askSize: 0 }],
+    provenance: { ...provenance, sessionDate: date },
+    provenanceHash: '4'.repeat(64),
+  }
+  const input = {
+    ...base,
+    capture,
+    sessionOpenAt: `${date}T${open}:00.000Z`,
+    sessionCloseAt: `${date}T${close}:00.000Z`,
+  }
+  if (sharesPerLot !== undefined) expect(Result.isFailure(restCaptureArrivals(input))).toBe(true)
+  const { arrivals } = Result.getOrThrow(
+    restCaptureArrivals({
+      ...input,
+      ...(sharesPerLot === undefined ? {} : { legacyQuoteLotSizes: { AAPL: sharesPerLot } }),
+    }),
+  )
+  let cursor: HistoricalMarketCursor = Result.getOrThrow(createHistoricalMarketCursor('5'.repeat(64), [universe]))
+  for (const event of arrivals) cursor = Result.getOrThrow(advanceHistoricalMarketCursor(cursor, event))
+  expect(cursor.projection.quoteHistory.get('AAPL')?.map(({ value }) => [value.bidSize, value.askSize])).toEqual([
+    [...example.expectedSizes],
+    [example.expectedSizes[0], 0],
+  ])
+  expect(quoteAtOpen.bidSize).toBe(5)
+  expect(quoteAtOpen.askSize).toBe(8)
 })
 
 test.each(['bid', 'ask', 'both'] as const)('preserves withdrawn %s prices as unavailable native quotes', (side) => {

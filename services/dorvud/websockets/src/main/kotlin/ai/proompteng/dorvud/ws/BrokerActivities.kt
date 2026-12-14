@@ -1,10 +1,8 @@
 package ai.proompteng.dorvud.ws
 
 import io.ktor.client.HttpClient
-import io.ktor.client.call.body
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
-import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
@@ -220,14 +218,7 @@ internal class VerifiedBrokerActivityFeed(
   private val lineTimeoutMs: Long = 30_000,
 ) {
   suspend fun collect() {
-    val response =
-      client.get(connection.accountUrl) {
-        header("APCA-API-KEY-ID", connection.keyId)
-        header("APCA-API-SECRET-KEY", connection.secretKey)
-      }
-    check(response.status == HttpStatusCode.OK) { "broker activity account verification failed" }
-    val account = Json.parseToJsonElement(response.body<String>()) as? JsonObject
-    check(account?.get("id")?.jsonPrimitive?.content == connection.accountId) { "broker activity account mismatch" }
+    val account = connection.verifyAccount(client)
     val accountCreatedAt =
       account
         .get("created_at")
@@ -343,7 +334,9 @@ internal class VerifiedBrokerActivityFeed(
         header("APCA-API-SECRET-KEY", connection.secretKey)
         timeout { requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS }
       }.execute { stream ->
-        check(stream.status == HttpStatusCode.OK) { "broker activity stream connection failed" }
+        fun reject(reason: BrokerFeedReason): Nothing =
+          throw BrokerFeedRejection(BrokerFeedStage.ACTIVITY_STREAM, reason, stream.status.value)
+        if (stream.status != HttpStatusCode.OK) reject(BrokerFeedReason.HTTP_REJECTED)
         check(stream.headers["content-type"]?.substringBefore(';') == "text/event-stream") {
           "broker activity response is not an event stream"
         }
@@ -373,10 +366,10 @@ internal class VerifiedBrokerActivityFeed(
         while (true) {
           val read =
             withTimeoutOrNull(lineTimeoutMs) { Result.success(channel.readUTF8Line()) }
-              ?: error("broker activity stream stopped delivering lines")
+              ?: reject(BrokerFeedReason.IDLE_TIMEOUT)
           val line = read.getOrThrow()
           if (line == null) {
-            check(finiteUntilId != null) { "broker activity live stream ended" }
+            if (finiteUntilId == null) reject(BrokerFeedReason.STREAM_ENDED)
             check(data.isEmpty()) { "broker activity finite range ended inside an incomplete event" }
             return@execute ActivityStreamResult(currentCursor, session, publications)
           }

@@ -115,6 +115,9 @@ spec:
               realm_doc = request('GET', f'/admin/realms/{realm_path}', token=token)
               realm_doc.update(
                 {
+                  'displayName': require_env('KEYCLOAK_REALM_DISPLAY_NAME'),
+                  'displayNameHtml': require_env('KEYCLOAK_REALM_DISPLAY_NAME'),
+                  'loginTheme': require_env('KEYCLOAK_REALM_LOGIN_THEME'),
                   'accessTokenLifespan': int(require_env('KEYCLOAK_REALM_ACCESS_TOKEN_LIFESPAN_SECONDS')),
                   'ssoSessionIdleTimeout': int(require_env('KEYCLOAK_REALM_SSO_SESSION_IDLE_SECONDS')),
                   'ssoSessionMaxLifespan': int(require_env('KEYCLOAK_REALM_SSO_SESSION_MAX_SECONDS')),
@@ -213,6 +216,10 @@ spec:
               value: http://keycloak:8080
             - name: KEYCLOAK_REALM
               value: master
+            - name: KEYCLOAK_REALM_DISPLAY_NAME
+              value: proompteng
+            - name: KEYCLOAK_REALM_LOGIN_THEME
+              value: proompteng
             - name: HEADLAMP_TAILSCALE_BASE_URL
               value: https://headlamp.ide-newton.ts.net
             - name: HEADLAMP_TAILSCALE_CALLBACK_URL

@@ -61,8 +61,8 @@ describe('canonical hashing', () => {
     })
     const hidden = Object.defineProperty({}, 'value', { value: 1 })
     const symbolic = { value: 1, [Symbol('hidden')]: 1 }
-    const sparse = Array.from({ length: 2 }, () => 1)
-    delete sparse[0]
+    const sparse: number[] = []
+    sparse[1] = 1
     const custom = [1]
     Object.assign(custom, { extra: 1 })
     const cycle: { self?: unknown } = {}

@@ -94,13 +94,20 @@ describe('agents controller conditions module', () => {
     ])
   })
 
-  it('derives degraded when Ready is explicitly false', () => {
+  it('keeps the current readiness failure after a spec failure clears', () => {
     const updates = deriveStandardConditionUpdates(
       [
         {
+          type: 'InvalidSpec',
+          status: 'False',
+          reason: 'ValidSpec',
+          lastTransitionTime: '2026-02-24T00:00:00.000Z',
+        },
+        {
           type: 'Ready',
           status: 'False',
-          reason: 'DependenciesMissing',
+          reason: 'ProviderNotReady',
+          message: 'Provider initialization failed',
           lastTransitionTime: '2026-02-24T00:00:00.000Z',
         },
       ],
@@ -114,7 +121,8 @@ describe('agents controller conditions module', () => {
     expect(ready?.status).toBe('False')
     expect(progressing?.status).toBe('False')
     expect(degraded?.status).toBe('True')
-    expect(degraded?.reason).toBe('DependenciesMissing')
+    expect(degraded?.reason).toBe('ProviderNotReady')
+    expect(degraded?.message).toBe('Provider initialization failed')
   })
 
   it('preserves unknown ready status when ready condition is present but not true/false', () => {

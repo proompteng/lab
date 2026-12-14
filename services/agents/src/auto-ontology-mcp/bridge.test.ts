@@ -11,6 +11,7 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { expect, it } from 'vitest'
 
 import { McpRunIdentityError } from '../server/mcp-run-identity'
+import { createObservabilityClient } from './observability'
 import { createAutoOntologyGatewayHandler } from './server'
 import { createAutoOntologyUpstream } from './upstream'
 
@@ -32,9 +33,15 @@ it('runs the stdio bridge through the HTTP gateway and rereads the projected tok
   })
   const handler = createAutoOntologyGatewayHandler({
     upstream,
+    observability: createObservabilityClient(async (url) => {
+      expect(url.pathname).toBe('/grafana/api/search')
+      return Response.json([{ uid: 'agents-fleet-operations' }])
+    }),
+    canReadObservability: ({ serviceAccount }) => serviceAccount === 'codex-triage',
     maxRequestBytes: 8192,
     verify: async (candidate) => {
       if (candidate !== token) throw new McpRunIdentityError(401, 'invalid_token')
+      return { agentRun: 'test-run', agentRunUid: 'test-uid', namespace: 'agents', serviceAccount: 'codex-triage' }
     },
   })
   const http = createServer(async (request, response) => {
@@ -66,7 +73,17 @@ it('runs the stdio bridge through the HTTP gateway and rereads the projected tok
       },
     })
     await client.connect(transport, { timeout: 5000 })
-    expect((await client.listTools()).tools).toHaveLength(12)
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(
+      expect.arrayContaining([
+        'get_cluster_evidence',
+        'fleet_signal_coverage',
+        'list_pod_signal_coverage',
+        'find_dashboards',
+      ]),
+    )
+    expect(
+      (await client.callTool({ name: 'find_dashboards', arguments: {} }, CallToolResultSchema)).structuredContent,
+    ).toMatchObject({ result: [{ uid: 'agents-fleet-operations' }] })
     const call = () => client.callTool({ name: 'search_terms' }, CallToolResultSchema, { timeout: 5000 })
     const expected = { data: [{ id: 'term-1' }] }
     expect((await call()).structuredContent).toEqual(expected)

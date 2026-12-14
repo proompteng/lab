@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { types } from 'node:util'
 import { HashMap, Result, pipe } from 'effect'
 
 import {
@@ -12,7 +14,7 @@ import {
   type TerminalOutcome,
   type Valuation,
 } from '../execution/contracts'
-import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result, type CanonicalHashFailure } from '../hash'
 import type { IsoDate } from '../schemas'
 
 export interface IntentExpectation {
@@ -247,19 +249,71 @@ export const integer = (
     ? Result.succeed(BigInt(value))
     : fail({ _tag: 'InvalidInteger', source, identity, value })
 
+// Frozen normalized orders whose exact canonical JSON has already been computed by canonicalJsonV1Result.
+const frozenOrderCanonicalJson = new WeakMap<Order, string>()
+
+export const registerFrozenOrderCanonicalJson = (order: Order, canonicalJson: string): void => {
+  if (Object.isFrozen(order)) frozenOrderCanonicalJson.set(order, canonicalJson)
+}
+
+const fastBrokerStateHash = (state: ReconciledStateMaterial): ReconciliationDecision<string> | undefined => {
+  if (
+    state.orders.length === 0 ||
+    !Array.isArray(state.orders) ||
+    types.isProxy(state.orders) ||
+    Object.getOwnPropertySymbols(state.orders).length !== 0 ||
+    Object.getOwnPropertyNames(state.orders).length !== state.orders.length + 1
+  ) {
+    return undefined
+  }
+  for (let index = 0; index < state.orders.length; index++) {
+    const order = state.orders[index]
+    if (order === undefined || !frozenOrderCanonicalJson.has(order)) return undefined
+  }
+  const accountJson = canonicalJsonV1Result(state.account)
+  if (Result.isFailure(accountJson)) return undefined
+  const ordersObservedAtJson = canonicalJsonV1Result(state.ordersObservedAt)
+  if (Result.isFailure(ordersObservedAtJson)) return undefined
+  const positionsJson = canonicalJsonV1Result(state.positions)
+  if (Result.isFailure(positionsJson)) return undefined
+  const positionsObservedAtJson = canonicalJsonV1Result(state.positionsObservedAt)
+  if (Result.isFailure(positionsObservedAtJson)) return undefined
+  try {
+    const hasher = createHash('sha256')
+    let buffer = `{"account":${accountJson.success},"orders":[`
+    for (let index = 0; index < state.orders.length; index++) {
+      const order = state.orders[index]
+      const encoded = order === undefined ? undefined : frozenOrderCanonicalJson.get(order)
+      if (encoded === undefined) return undefined
+      if (index > 0) buffer += ','
+      buffer += encoded
+      if (buffer.length >= 32_768) {
+        hasher.update(buffer)
+        buffer = ''
+      }
+    }
+    buffer += `],"ordersObservedAt":${ordersObservedAtJson.success},"positions":${positionsJson.success},"positionsObservedAt":${positionsObservedAtJson.success},"schemaVersion":"bayn.paper-risk-broker-state.v1"}`
+    hasher.update(buffer)
+    return Result.succeed(hasher.digest('hex'))
+  } catch {
+    return undefined
+  }
+}
+
 export const reconciledStateHash = (state: ReconciledStateMaterial): ReconciliationDecision<string> =>
   pipe(
-    canonicalHash({
-      operation: 'broker-state-hash',
-      value: {
-        schemaVersion: 'bayn.paper-risk-broker-state.v1',
-        account: state.account,
-        positions: state.positions,
-        positionsObservedAt: state.positionsObservedAt,
-        orders: state.orders,
-        ordersObservedAt: state.ordersObservedAt,
-      },
-    }),
+    fastBrokerStateHash(state) ??
+      canonicalHash({
+        operation: 'broker-state-hash',
+        value: {
+          schemaVersion: 'bayn.paper-risk-broker-state.v1',
+          account: state.account,
+          positions: state.positions,
+          positionsObservedAt: state.positionsObservedAt,
+          orders: state.orders,
+          ordersObservedAt: state.ordersObservedAt,
+        },
+      }),
     Result.flatMap((brokerStateHash) =>
       canonicalHash({
         operation: 'reconciled-state-hash',
@@ -283,24 +337,26 @@ export const instant = (
     : fail({ _tag: 'InvalidInstant', field, identity, value })
 }
 
+export const indexUniqueMap = <A>(
+  values: readonly A[],
+  identity: (value: A) => string,
+  collection: ReconciliationIdentityCollection,
+): ReconciliationDecision<ReadonlyMap<string, A>> => {
+  const indexed = new Map<string, A>()
+  for (const value of values) {
+    const key = identity(value)
+    if (indexed.has(key)) return fail({ _tag: 'DuplicateIdentity', collection, identity: key })
+    indexed.set(key, value)
+  }
+  return Result.succeed(indexed)
+}
+
 export const indexUnique = <A>(
   values: readonly A[],
   identity: (value: A) => string,
   collection: ReconciliationIdentityCollection,
 ): ReconciliationDecision<HashMap.HashMap<string, A>> =>
-  values.reduce<ReconciliationDecision<HashMap.HashMap<string, A>>>(
-    (indexed, value) =>
-      pipe(
-        indexed,
-        Result.flatMap((current) => {
-          const key = identity(value)
-          return HashMap.has(current, key)
-            ? fail({ _tag: 'DuplicateIdentity', collection, identity: key })
-            : Result.succeed(HashMap.set(current, key, value))
-        }),
-      ),
-    Result.succeed(HashMap.empty()),
-  )
+  Result.map(indexUniqueMap(values, identity, collection), (indexed) => HashMap.fromIterable(indexed))
 
 const discrepancy = (
   accountId: string,

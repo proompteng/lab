@@ -69,7 +69,7 @@ export default Effect.gen(function* () {
     const current = original.replace('micros', 'atoms')
     yield* sql.unsafe(`ALTER TABLE ${table} RENAME COLUMN ${original} TO ${current}`)
   }
-  for (const table of [...new Set(quantityColumns.map(([table]) => table))]) {
+  for (const table of new Set(quantityColumns.map(([table]) => table))) {
     const assignments = quantityColumns
       .filter(([owner]) => owner === table)
       .map(([, original]) => {

@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
+import type { SteeringRecoveryState } from './session-recovery'
+
 const exec = promisify(execFile)
 
 const POLL_MS = 2_500
@@ -584,30 +586,70 @@ export const createAnypiSteering = ({
   telemetry,
   signal: externalSignal,
   pollIntervalMs = POLL_MS,
+  initialRecoveryState,
 }: {
   transport: SteeringTransport
   telemetry?: Pick<AnypiTelemetry, 'steeringEvent' | 'setPaused' | 'recordError'>
   signal?: AbortSignal
   pollIntervalMs?: number
+  initialRecoveryState?: SteeringRecoveryState
 }) => {
   const controller = new AbortController()
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
   const pending: SteeringDirective[] = []
+  const starting = new Map<string, SteeringDirective>()
   const acks = new Map<string, SteeringAck>()
+  const appliedIds = new Set<string>()
   let active: ActiveSteeringHandler | undefined
   let requestedPause = false
   let paused = false
   let lastGate = 0
   let after = 0
+  let inFlightDelivery: SteeringDirective | undefined
   let inFlight: Promise<void> | undefined
   let ackFlushInFlight: Promise<void> | undefined
   let reportedFailure = false
   let sealed = false
   let timer: ReturnType<typeof setInterval> | undefined
 
+  const recordAppliedId = (id: string) => {
+    appliedIds.delete(id)
+    appliedIds.add(id)
+    while (appliedIds.size > 128) {
+      const oldest = appliedIds.values().next().value
+      if (oldest === undefined) break
+      appliedIds.delete(oldest)
+    }
+  }
+
+  const hydrateRecoveryState = (state: SteeringRecoveryState) => {
+    after = Math.max(after, state.checkpointAfterSeq)
+    lastGate = Math.max(lastGate, state.gateSeq)
+    if (state.paused) requestedPause = true
+    for (const id of state.appliedDirectiveIds) recordAppliedId(id)
+  }
+
+  if (initialRecoveryState) hydrateRecoveryState(initialRecoveryState)
+
+  const exportRecoveryState = (): SteeringRecoveryState => {
+    const unconfirmed = new Map<string, number>()
+    if (inFlightDelivery) unconfirmed.set(inFlightDelivery.id, inFlightDelivery.seq)
+    for (const directive of pending) unconfirmed.set(directive.id, directive.seq)
+    for (const directive of starting.values()) unconfirmed.set(directive.id, directive.seq)
+    return {
+      checkpointAfterSeq: after,
+      gateSeq: lastGate,
+      paused: requestedPause || paused,
+      unconfirmedDeliveredIds: [...unconfirmed.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id),
+      appliedDirectiveIds: [...appliedIds],
+    }
+  }
+
   const settle = (directives: readonly SteeringDirective[], status: 'applied' | 'rejected', note?: string) => {
     for (const directive of directives) {
+      starting.delete(directive.id)
       acks.set(directive.id, { status, ...(note ? { note } : {}) })
+      if (status === 'applied') recordAppliedId(directive.id)
       telemetry?.steeringEvent(directive, status)
     }
   }
@@ -655,32 +697,38 @@ export const createAnypiSteering = ({
         }
         continue
       }
-      const received = await transport.ack(directive.id, { status: 'delivered' }, signal)
-      if (received.status !== 'delivered') continue
-      after = received.seq
-      telemetry?.steeringEvent(received, 'delivered')
-      if (sealed || signal.aborted) {
-        settle([received], 'rejected', 'Runner finished before applying the directive')
-        await flushAcks()
-        return
-      }
+      if (appliedIds.has(directive.id)) continue
+      inFlightDelivery = directive
       try {
-        if (received.mode === 'pause' || received.mode === 'resume') {
-          setPause(received)
-          settle([received], 'applied', received.mode === 'pause' ? 'Hold at the next turn boundary' : undefined)
-        } else if (
-          active &&
-          (received.mode === 'interrupt' || pending.length === 0) &&
-          (await active(received, actionSignal)) === 'applied'
-        ) {
-          settle([received], 'applied')
-        } else {
-          pending.push(received)
+        const received = await transport.ack(directive.id, { status: 'delivered' }, signal)
+        if (received.status !== 'delivered') continue
+        after = received.seq
+        telemetry?.steeringEvent(received, 'delivered')
+        if (sealed || signal.aborted) {
+          settle([received], 'rejected', 'Runner finished before applying the directive')
+          await flushAcks()
+          return
         }
-      } catch {
-        settle([received], 'rejected', 'Provider did not confirm steering')
+        try {
+          if (received.mode === 'pause' || received.mode === 'resume') {
+            setPause(received)
+            settle([received], 'applied', received.mode === 'pause' ? 'Hold at the next turn boundary' : undefined)
+          } else if (
+            active &&
+            (received.mode === 'interrupt' || pending.length === 0) &&
+            (await active(received, actionSignal)) === 'applied'
+          ) {
+            settle([received], 'applied')
+          } else {
+            pending.push(received)
+          }
+        } catch {
+          settle([received], 'rejected', 'Provider did not confirm steering')
+        }
+        await flushAcks()
+      } finally {
+        inFlightDelivery = undefined
       }
-      await flushAcks()
     }
   }
 
@@ -758,6 +806,8 @@ export const createAnypiSteering = ({
     start,
     poll,
     seal,
+    hydrateRecoveryState,
+    exportRecoveryState,
     setActive: (handler: ActiveSteeringHandler | undefined) => {
       active = handler
     },
@@ -774,7 +824,9 @@ export const createAnypiSteering = ({
         await poll()
       }
       signal.throwIfAborted()
-      return pending.splice(0)
+      const taken = pending.splice(0)
+      for (const directive of taken) starting.set(directive.id, directive)
+      return taken
     },
     settle: (directives: readonly SteeringDirective[], status: 'applied' | 'rejected', note?: string) => {
       settle(directives, status, note)

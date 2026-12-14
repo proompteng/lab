@@ -56,10 +56,9 @@ export function DesktopWindowFrame({
   const [minimizeTarget, setMinimizeTarget] = useState({ x: 0, y: 0, scale: 0.1 })
 
   useLayoutEffect(() => {
-    if (!active || window.mode === 'minimized') return
-    // Expose restored content before focusing; Motion paints its visible target on the next frame.
+    if (window.mode === 'minimized') return
     if (elementRef.current) elementRef.current.style.visibility = 'visible'
-    focusWindowContent(frameRef.current)
+    if (active) focusWindowContent(frameRef.current)
   }, [active, window.mode, window.z])
 
   useLayoutEffect(() => {
@@ -170,13 +169,25 @@ export function DesktopWindowFrame({
               transform: reducedMotion
                 ? 'translate(0px, 0px) scale(1)'
                 : `translate(${minimizeTarget.x}px, ${minimizeTarget.y}px) scale(${minimizeTarget.scale})`,
-              pointerEvents: 'none',
-              transitionEnd: { visibility: 'hidden' },
             }
-          : { opacity: 1, transform: 'translate(0px, 0px) scale(1)', pointerEvents: 'auto', visibility: 'visible' }
+          : { opacity: 1, transform: 'translate(0px, 0px) scale(1)' }
       }
       transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 38, mass: 0.8 }}
+      onAnimationComplete={(target) => {
+        // A previous minimize spring can finish in the same frame as a Dock
+        // restore. Only the current, still minimized window may be hidden.
+        const element = elementRef.current
+        if (
+          element?.dataset.windowMode === 'minimized' &&
+          typeof target === 'object' &&
+          'opacity' in target &&
+          target.opacity === 0
+        ) {
+          element.style.visibility = 'hidden'
+        }
+      }}
       style={{
+        pointerEvents: window.mode === 'minimized' ? 'none' : 'auto',
         left: bounds.x - RESIZE_GUTTER,
         top: bounds.y - RESIZE_GUTTER,
         width: bounds.width + RESIZE_GUTTER * 2,
@@ -194,13 +205,13 @@ export function DesktopWindowFrame({
         data-active={active}
         data-app={window.app}
         className={cn(
-          'tengri-window absolute inset-3 flex flex-col overflow-hidden bg-zinc-900 outline-none max-md:rounded-none [@media(pointer:coarse)]:rounded-none',
+          'tengri-window absolute inset-3 flex flex-col overflow-hidden outline-none max-md:rounded-none [@media(pointer:coarse)]:rounded-none',
           window.mode === 'maximized'
             ? 'rounded-none'
             : cn(
-                'rounded-xl ring-1 ring-black/55',
+                'rounded-[21px] ring-1 ring-black/50',
                 active
-                  ? 'shadow-[0_20px_48px_-12px_rgba(0,0,0,0.52),0_4px_14px_rgba(0,0,0,0.24)]'
+                  ? 'shadow-[0_26px_64px_-12px_rgba(0,0,0,0.55),0_4px_16px_rgba(0,0,0,0.28)]'
                   : 'shadow-[0_7px_22px_-6px_rgba(0,0,0,0.3)]',
               ),
         )}
@@ -228,7 +239,7 @@ export function DesktopWindowFrame({
             'flex shrink-0 touch-none select-none items-center px-2.5',
             unifiedToolbar
               ? 'pointer-events-none absolute inset-x-0 top-0 z-10 h-[52px]'
-              : 'relative h-9 border-b border-black/25 bg-gradient-to-b from-[#38383b] to-[#303033]',
+              : 'tengri-titlebar relative h-9',
           )}
         >
           <WindowControls

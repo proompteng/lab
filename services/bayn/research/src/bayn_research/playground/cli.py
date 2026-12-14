@@ -67,7 +67,11 @@ def main() -> None:
     colab = commands.add_parser("colab-kit", help="run a verified dev payload with scoped GPU lifecycle")
     _pack_options(colab)
     colab.add_argument("--program", type=Path, help="Python source defining run(daily, device); never embed data")
-    colab.add_argument("--accelerator", default="L4", help="exact device, or auto for eligible A100, L4, then T4")
+    colab.add_argument(
+        "--accelerator",
+        default="L4",
+        help="exact device, or auto for eligible H100, G4, A100, L4, then T4 (high-memory shapes preferred)",
+    )
     colab.add_argument("--lease-minutes", type=int, help="runtime lease, 1..60 minutes (default 30)")
     colab.add_argument(
         "--chunk-bytes", type=int, help="raw bytes per chunk (default 180 KiB; larger needs a 4 MiB gateway)"

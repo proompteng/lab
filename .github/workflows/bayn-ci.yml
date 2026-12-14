@@ -252,12 +252,21 @@ jobs:
       - name: Install Bayn formal-discovery dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Verify historical research fixture bytes
+        run: |
+          archive_revision=$(jq -r '.sourceCommit' services/bayn/research/experiment-archive.json)
+          git fetch --no-tags --depth=1 origin "$archive_revision"
+          bayn_test_root=$(mktemp -d "$RUNNER_TEMP/bayn-research.XXXXXX")
+          git archive "$archive_revision" services/bayn/research/experiments | tar -x -C "$bayn_test_root"
+          bayn_test_experiments="$bayn_test_root/services/bayn/research/experiments"
+          uv run --directory services/bayn/research python -m bayn_research.experiments.archive \
+            --verify-tree --destination "$bayn_test_experiments"
+          echo "BAYN_RESEARCH_EXPERIMENTS_DIR=$bayn_test_experiments" >> "$GITHUB_ENV"
       - name: Lint and test Bayn ML research package and Colab CPCV engine
         run: |
           uv run --directory services/bayn/research --extra dev ruff check .
@@ -286,7 +295,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify isolated unit shard without broker credentials
         working-directory: services/bayn
@@ -294,7 +302,7 @@ jobs:
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
-          bun test src tools --parallel=2 --shard=${{ matrix.shard }}/4 --timeout=15000
+          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/4 --timeout=15000
           --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results
@@ -322,7 +330,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
@@ -343,7 +350,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify required integration result checks
         run: python3 -m unittest discover -s services/bayn/scripts -p test_verify_integration_results.py -v
@@ -389,7 +395,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify isolated PostgreSQL persistence shard
         env:
@@ -398,7 +403,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off'
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           bun run --cwd services/bayn test:postgres "$SHARD/4"
       - name: Record PostgreSQL test file durations
         uses: actions/upload-artifact@v4
@@ -435,7 +440,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Bind ClickHouse endpoint to the disposable job service
         env:
@@ -456,11 +460,18 @@ jobs:
       - name: Verify Bayn ClickHouse Date query semantics
         run: bun test services/bayn/src/market-data.clickhouse.integration.test.ts services/bayn/src/market-data/crypto-archive.integration.test.ts
       - name: Set up Java 25 for shared Dorvud features
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 25
           cache: gradle
+          cache-dependency-path: |
+            services/dorvud/settings.gradle.kts
+            services/dorvud/build.gradle.kts
+            services/dorvud/gradle/wrapper/gradle-wrapper.properties
+            services/dorvud/platform/build.gradle.kts
+            services/dorvud/technical-analysis/build.gradle.kts
+            services/dorvud/technical-analysis-flink/build.gradle.kts
       - name: Build the production Dorvud feature jar
         working-directory: services/dorvud
         run: ./gradlew :technical-analysis-flink:uberJar
@@ -496,29 +507,11 @@ jobs:
         group:
           - runtime
           - backtest
-          - latency-jev
-          - latency-ablation
-          - latency-momentum
+          - latency-non-trading
           - latency-momentum-trading
           - frozen-control
-          - restart
           - inference
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: bayn
-          POSTGRES_PASSWORD: bayn
-          POSTGRES_DB: bayn_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U bayn -d bayn_test"
-          --health-interval 1s
-          --health-timeout 5s
-          --health-retries 30
     env:
-      BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_test
       BAYN_LEDGER_CONTAINER_PREFIX: bayn-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:
       - uses: actions/checkout@v5
@@ -531,60 +524,146 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Start isolated stores for durable replay acceptance
         env:
           LEDGER_GROUP: ${{ matrix.group }}
-          PRIMARY_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit
+          postgres_image='postgres:18-alpine'
           replay_tb_image='ghcr.io/tigerbeetle/tigerbeetle:0.17.9@sha256:48f623f9c1e9b6cc44d77ca93634595ae99cce3246ded418763eb1a62eee45e9'
-          start_tigerbeetle() {
-            local name="$1" directory="${RUNNER_TEMP}/$1" address
-            mkdir -p "$directory"
-            docker run --rm --security-opt seccomp=unconfined -v "$directory:/data" "$replay_tb_image" \
-              format --cluster=20912 --replica=0 --replica-count=1 --development /data/0_0.tigerbeetle >&2
-            docker run -d --name "$name" --security-opt seccomp=unconfined --memory 2g --cpus 2 \
-              -p 127.0.0.1::3000 -v "$directory:/data" "$replay_tb_image" \
-              start --addresses=0.0.0.0:3000 --development /data/0_0.tigerbeetle >&2
-            for _attempt in {1..30}; do
-              if [[ "$(docker logs "$name" 2>&1)" == *'listening on'* ]]; then
-                address="$(docker port "$name" 3000/tcp)"
-                [[ "$address" =~ ^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$ ]]
-                printf '%s\n' "$address"
+          pull_image() {
+            local image="$1"
+            if docker image inspect "$image" >/dev/null 2>&1; then
+              return
+            fi
+            for attempt in 1 2 3; do
+              if docker pull "$image" >/dev/null; then
                 return
               fi
-              sleep 1
+              if [[ "$attempt" == 3 ]]; then
+                return 1
+              fi
+              sleep "$((attempt * 2))"
+            done
+          }
+          pull_image "$postgres_image" &
+          pid_pull_pg=$!
+          pull_image "$replay_tb_image" &
+          pid_pull_tb=$!
+          wait "$pid_pull_pg"
+          wait "$pid_pull_tb"
+
+          tmp_root="$RUNNER_TEMP"
+          if [[ -d /dev/shm && -w /dev/shm ]]; then
+            shm_avail_mb="$(df -Pm /dev/shm | awk 'NR==2 {print $4}')"
+            if [[ "$shm_avail_mb" =~ ^[0-9]+$ ]] && (( shm_avail_mb >= 1024 )); then
+              tmp_root='/dev/shm'
+            fi
+          fi
+          ledger_tmpdir="${tmp_root}/${BAYN_LEDGER_CONTAINER_PREFIX}-tmp"
+          endpoints_dir="${RUNNER_TEMP}/${BAYN_LEDGER_CONTAINER_PREFIX}-endpoints"
+          mkdir -p "$ledger_tmpdir" "$endpoints_dir"
+
+          read -r pg_port tb_port pg_second_port tb_second_port < <(
+            python3 -c '
+          import socket
+          socks = []
+          ports = []
+          for _ in range(4):
+              s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              s.bind(("127.0.0.1", 0))
+              ports.append(str(s.getsockname()[1]))
+              socks.append(s)
+          for s in socks:
+              s.close()
+          print(" ".join(ports))
+          '
+          )
+
+          start_postgres() {
+            local name="$1" port="$2" out="$3"
+            docker run --pull=never -d --name "$name" --network host \
+              --tmpfs /var/lib/postgresql:rw,size=1g \
+              -e POSTGRES_USER=bayn -e POSTGRES_PASSWORD=bayn -e POSTGRES_DB=bayn_test \
+              "$postgres_image" \
+              -c listen_addresses=127.0.0.1 \
+              -c "port=${port}" \
+              -c jit=off \
+              -c synchronous_commit=off \
+              -c fsync=off \
+              -c full_page_writes=off \
+              -c autovacuum=off \
+              -c shared_buffers=256MB \
+              -c max_wal_size=2GB \
+              -c checkpoint_timeout=1h \
+              -c random_page_cost=1.0 >/dev/null
+            for _attempt in {1..150}; do
+              if docker exec "$name" pg_isready -h 127.0.0.1 -p "$port" -U bayn -d bayn_test >/dev/null 2>&1 &&
+                docker exec -e PGPASSWORD=bayn "$name" psql -h 127.0.0.1 -p "$port" -X -v ON_ERROR_STOP=1 \
+                  -U bayn -d bayn_test -c 'SELECT 1' >/dev/null 2>&1; then
+                local url="postgresql://bayn:bayn@127.0.0.1:${port}/bayn_test"
+                [[ "$url" =~ ^postgresql://bayn:bayn@127[.]0[.]0[.]1:[1-9][0-9]{0,4}/bayn_test$ ]]
+                printf '%s\n' "$url" > "$out"
+                return
+              fi
+              sleep 0.2
             done
             docker logs "$name" >&2
             return 1
           }
-          primary_address="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb")"
-          echo "BAYN_TEST_TIGERBEETLE_ADDRESS=$primary_address" >> "$GITHUB_ENV"
-          if [[ "$LEDGER_GROUP" == runtime ]]; then
-            postgres_image="$(docker inspect --format '{{.Image}}' "$PRIMARY_POSTGRES_CONTAINER")"
-            second_postgres_container="${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second"
-            docker run -d --name "$second_postgres_container" -p 127.0.0.1::5432 \
-              -e POSTGRES_USER=bayn -e POSTGRES_PASSWORD=bayn -e POSTGRES_DB=bayn_test "$postgres_image"
-            second_tigerbeetle="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second")"
-            for _attempt in {1..30}; do
-              if docker exec "$second_postgres_container" pg_isready -h 127.0.0.1 -U bayn -d bayn_test; then
-                second_postgres="$(docker port "$second_postgres_container" 5432/tcp)"
-                [[ "$second_postgres" =~ ^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$ ]]
-                {
-                  echo "BAYN_TEST_SECOND_POSTGRES_URL=postgresql://bayn:bayn@$second_postgres/bayn_test"
-                  echo "BAYN_TEST_SECOND_TIGERBEETLE_ADDRESS=$second_tigerbeetle"
-                } >> "$GITHUB_ENV"
-                exit 0
+
+          start_tigerbeetle() {
+            local name="$1" port="$2" out="$3" directory="${tmp_root}/$1"
+            mkdir -p "$directory"
+            docker run --pull=never --rm --security-opt seccomp=unconfined -v "$directory:/data" "$replay_tb_image" \
+              format --cluster=20912 --replica=0 --replica-count=1 --development /data/0_0.tigerbeetle >&2
+            docker run --pull=never -d --name "$name" --network host --security-opt seccomp=unconfined \
+              --memory 2g --cpus 2 -v "$directory:/data" "$replay_tb_image" \
+              start --addresses="127.0.0.1:${port}" --development /data/0_0.tigerbeetle >&2
+            for _attempt in {1..150}; do
+              if [[ "$(docker logs "$name" 2>&1)" == *'listening on'* ]]; then
+                local address="127.0.0.1:${port}"
+                [[ "$address" =~ ^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$ ]]
+                printf '%s\n' "$address" > "$out"
+                return
               fi
-              sleep 1
+              sleep 0.2
             done
-            docker logs "$second_postgres_container"
-            exit 1
+            docker logs "$name" >&2
+            return 1
+          }
+
+          pids=()
+          start_postgres "${BAYN_LEDGER_CONTAINER_PREFIX}-pg" "$pg_port" "${endpoints_dir}/pg" &
+          pids+=("$!")
+          start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb" "$tb_port" "${endpoints_dir}/tb" &
+          pids+=("$!")
+          if [[ "$LEDGER_GROUP" == runtime ]]; then
+            start_postgres "${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second" "$pg_second_port" "${endpoints_dir}/pg-second" &
+            pids+=("$!")
+            start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second" "$tb_second_port" "${endpoints_dir}/tb-second" &
+            pids+=("$!")
+          fi
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
+
+          {
+            echo "BAYN_TEST_POSTGRES_URL=$(cat "${endpoints_dir}/pg")"
+            echo "BAYN_TEST_TIGERBEETLE_ADDRESS=$(cat "${endpoints_dir}/tb")"
+            echo "BAYN_LEDGER_TMPDIR=${ledger_tmpdir}"
+          } >> "$GITHUB_ENV"
+          if [[ "$LEDGER_GROUP" == runtime ]]; then
+            {
+              echo "BAYN_TEST_SECOND_POSTGRES_URL=$(cat "${endpoints_dir}/pg-second")"
+              echo "BAYN_TEST_SECOND_TIGERBEETLE_ADDRESS=$(cat "${endpoints_dir}/tb-second")"
+            } >> "$GITHUB_ENV"
           fi
       - name: Verify replay accounting with PostgreSQL and TigerBeetle
+        env:
+          TMPDIR: ${{ env.BAYN_LEDGER_TMPDIR }}
         run: bun run --cwd services/bayn test:ledger ${{ matrix.group }}
       - uses: actions/upload-artifact@v4
         if: ${{ always() && startsWith(matrix.group, 'latency-') }}
@@ -595,8 +674,9 @@ jobs:
       - name: Stop isolated replay stores
         if: always()
         run: |
-          docker rm -fv "${BAYN_LEDGER_CONTAINER_PREFIX}-tb" "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second" \
-            "${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second" || true
+          docker rm -fv "${BAYN_LEDGER_CONTAINER_PREFIX}-pg" "${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second" \
+            "${BAYN_LEDGER_CONTAINER_PREFIX}-tb" "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second" || true
+          rm -rf "/dev/shm/${BAYN_LEDGER_CONTAINER_PREFIX}-"* "${RUNNER_TEMP}/${BAYN_LEDGER_CONTAINER_PREFIX}-"* || true
 
   replay-execution-observer:
     needs: changes

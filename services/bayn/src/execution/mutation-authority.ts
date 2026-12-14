@@ -7,6 +7,7 @@ import { Cause, Effect, Result } from 'effect'
 
 import {
   AccountStatus,
+  AssetReadPurpose,
   OrderClass as BrokerOrderClass,
   OrderSide as BrokerOrderSide,
   OrderType as BrokerOrderType,
@@ -17,6 +18,8 @@ import {
   type Order,
   type Position,
 } from '../broker/alpaca/model'
+import { ReplaceOrderError, ReplaceOrderErrorKind, type ReplaceStopOrderInput } from '../broker/alpaca/client'
+import { StopReplaceHttpRecoveryAction } from '../broker/alpaca/replace-order'
 import {
   BrokerMutationError,
   MutationOperation,
@@ -1033,7 +1036,7 @@ export const confirmExecutionBrokerState = (
     const { asset, confirmedAccount, shortConfiguration } = yield* Effect.all(
       {
         asset: (openingShort ? fresh : brokerRead)
-          .assetBySymbol(intent.symbol)
+          .assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
           .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
         // The canonical account cut can outlive the shorter borrow eligibility window.
         confirmedAccount: openingShort
@@ -1317,9 +1320,30 @@ export const makeAuthorityGuardedBrokerMutation = (
     return transmit(intent)
   }
 
+  const brokerReplaceStopOrder = dependencies.brokerMutation.replaceStopOrder
+  const replaceStopOrder =
+    brokerReplaceStopOrder === undefined
+      ? undefined
+      : (input: ReplaceStopOrderInput) => {
+          if (instrumentMarket(input.request.symbol) !== MarketKind.Equity) {
+            return Effect.fail(
+              new ReplaceOrderError({
+                kind: ReplaceOrderErrorKind.InvalidRequest,
+                recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+                message: `atomic stop-leg replace is only supported for equities (got ${input.request.symbol})`,
+                retryable: false,
+                sentToBroker: false,
+                brokerOrderId: input.request.brokerOrderId,
+              }),
+            )
+          }
+          return brokerReplaceStopOrder(input)
+        }
+
   return {
     submit,
     cancel: dependencies.brokerMutation.cancel,
+    ...(replaceStopOrder === undefined ? {} : { replaceStopOrder }),
     ...(dependencies.brokerMutation.orderById === undefined
       ? {}
       : { orderById: dependencies.brokerMutation.orderById }),

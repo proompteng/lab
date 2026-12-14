@@ -59,7 +59,7 @@ export const podRouter = router({
 
           // Validate with zod schema
           return podSchema.parse(transformedPod)
-        } catch (_err) {
+        } catch {
           // If the pod is not found in the specified namespace, throw a NOT_FOUND error
           throw new TRPCError({
             code: 'NOT_FOUND',

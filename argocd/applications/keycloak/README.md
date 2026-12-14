@@ -1,7 +1,8 @@
 # Keycloak identity service
 
-This is the active GitOps source for the existing Keycloak database, master realm, Headlamp and Agents Shell clients,
-and the dedicated [Tengri realm](tengri/README.md). The old prepared Keycloak overlay is removed.
+This is the active GitOps source for the existing Keycloak database, master realm (using the shared `proompteng`
+branded login theme for Headlamp, Agents Shell, and admin SSO), Headlamp and Agents Shell clients, and the dedicated
+[Tengri realm](tengri/README.md) (using the `tengri` login theme). The old prepared Keycloak overlay is removed.
 
 Two Keycloak 26.8.2 servers require separate hosts. They use JDBC cache discovery, transport mTLS, Pod/node topology
 names and verified PostgreSQL TLS. Each server has a maximum of twenty SQL connections. The database requires three

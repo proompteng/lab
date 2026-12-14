@@ -13,10 +13,40 @@ pub struct Namespace {
 mod tests {
     #[test]
     fn generated_production_registration_passes_the_runtime_parser() {
-        super::Config::parse(include_bytes!(
+        let config = super::Config::parse(include_bytes!(
             "../../../argocd/applications/relay/config.json"
         ))
         .expect("generated connector configuration must satisfy the runtime contract");
+        let agents = config
+            .connectors
+            .iter()
+            .find_map(|connector| match connector {
+                super::Connector::Mcp { id, operations, .. } if id == "agents" => Some(operations),
+                _ => None,
+            })
+            .expect("agents MCP connector must be registered");
+        let start = agents
+            .iter()
+            .find(|op| op.operation.name == "start_run")
+            .expect("agents.start_run operation must be registered");
+        assert_eq!(
+            start.reconcile,
+            Some(crate::mcp::Reconciliation::AgentsStartRun {
+                tool: "get_run".into()
+            })
+        );
+        for op in agents {
+            let expected_recovery = matches!(
+                op.operation.name.as_str(),
+                "start_run" | "get_run" | "get_result"
+            );
+            assert_eq!(
+                op.operation.result_recovery.is_some(),
+                expected_recovery,
+                "unexpected result_recovery policy on agents operation {}",
+                op.operation.name
+            );
+        }
     }
 
     #[test]

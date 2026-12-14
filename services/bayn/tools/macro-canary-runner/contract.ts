@@ -8,7 +8,11 @@ export enum Mode {
 export enum TimeInForce {
   Day = 'day',
   Open = 'opg',
+  ImmediateOrCancel = 'ioc',
 }
+
+export const isQueuedTimeInForce = (value: unknown): value is TimeInForce.Day | TimeInForce.Open =>
+  value === TimeInForce.Day || value === TimeInForce.Open
 
 export type Options = {
   mode: Mode
@@ -16,6 +20,7 @@ export type Options = {
   confirmPaperAccount?: string
   excludeSymbols: readonly string[]
   capitalBudgetCents?: number
+  bootstrapEmptyBook?: boolean
   output: string
 }
 

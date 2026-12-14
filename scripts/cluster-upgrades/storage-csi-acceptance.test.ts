@@ -180,6 +180,11 @@ const createFixture = async (
   const consumerPods = {
     items: [
       {
+        metadata: { name: 'previously-failed-job', namespace: 'work' },
+        spec: { volumes: [{ persistentVolumeClaim: { claimName: 'claim-1' } }] },
+        status: { conditions: [{ status: 'False', type: 'Ready' }], phase: 'Failed' },
+      },
+      {
         metadata: { name: 'consumer-1', namespace: 'work' },
         spec: { volumes: [{ persistentVolumeClaim: { claimName: 'claim-1' } }] },
         status:
@@ -278,6 +283,7 @@ test('strict HEALTH_OK completes acceptance', async () => {
   const result = runScript(fixture)
   expect(result.exitCode).toBe(0)
   expect(result.stdout).toContain('security completion: PASS')
+  expect(result.stdout).toContain('storage consumers ready: 1')
   expect(result.stdout).toContain('CSI node-plugin acceptance: PASS')
 })
 

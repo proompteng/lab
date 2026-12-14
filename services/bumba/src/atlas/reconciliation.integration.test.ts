@@ -39,7 +39,9 @@ let checkout = ''
 let db: SQL | null = null
 let embeddingServer: ReturnType<typeof Bun.serve> | null = null
 let embeddingRequestCount = 0
+let embeddingInputs: string[] = []
 let failEmbeddingAfterRequest: number | null = null
+let beforeEmbeddingResponse: (() => Promise<void>) | null = null
 
 const git = async (cwd: string, args: string[]) => {
   const process = Bun.spawn(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })
@@ -81,6 +83,10 @@ beforeAll(async () => {
       }
       const body = (await request.json()) as { input?: string | string[] }
       const inputs = Array.isArray(body.input) ? body.input : [body.input ?? '']
+      embeddingInputs.push(...inputs)
+      const beforeResponse = beforeEmbeddingResponse
+      beforeEmbeddingResponse = null
+      await beforeResponse?.()
       return Response.json({
         data: inputs.map((input, index) => ({
           index,
@@ -519,6 +525,185 @@ integrationTest(
 )
 
 integrationTest(
+  'unchanged Git files repair zero and missing embeddings without rewriting healthy files',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const repository = 'proompteng/vector-validity-repair'
+    const zeroPath = 'src/zero-vector-repair.ts'
+    const missingPath = 'src/missing-vector-repair.ts'
+    const healthyPath = 'src/healthy-vector-repair.ts'
+    await writeFile(join(checkout, zeroPath), "export const zeroRepair = () => 'zero source'\n")
+    await writeFile(join(checkout, missingPath), "export const missingRepair = () => 'missing source'\n")
+    await writeFile(join(checkout, healthyPath), "export const healthyRepair = () => 'healthy source'\n")
+    const commit = await commitAndPush('vector validity baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    const prior = (await db`
+      SELECT fk.path, fv.id, fc.content
+      FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      WHERE r.name = ${repository} AND fk.path = ANY(${db.array([zeroPath, missingPath, healthyPath], 'text')});
+    `) as Array<{ path: string; id: string; content: string }>
+    const healthyId = prior.find((row) => row.path === healthyPath)?.id
+    if (!healthyId) throw new Error('healthy vector fixture was not indexed')
+    const zeroVector = `[${Array.from({ length: 1024 }, () => 0).join(',')}]`
+    await db`
+      UPDATE atlas.chunk_embeddings ce SET embedding = ${zeroVector}::vector
+      FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+      WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+        AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${zeroPath};
+    `
+    await db`
+      DELETE FROM atlas.chunk_embeddings ce USING atlas.file_chunks fc, atlas.file_versions fv,
+        atlas.file_keys fk, atlas.repositories r
+      WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+        AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${missingPath};
+    `
+    embeddingInputs = []
+    const result = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(result).toMatchObject({ commit, changedFiles: 2, chunks: result.embeddings })
+    const expected = [...new Set(prior.filter((row) => row.path !== healthyPath).map((row) => row.content))].sort()
+    expect(expected.length).toBeGreaterThan(0)
+    expect([...embeddingInputs].sort()).toEqual(expected)
+    const healthy = (await db`
+      SELECT fv.id FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      WHERE r.name = ${repository} AND fk.path = ${healthyPath};
+    `) as Array<{ id: string }>
+    expect(healthy[0]?.id).toBe(healthyId)
+    const [coverage] = await db`
+      SELECT count(*) FILTER (WHERE ce.chunk_id IS NULL OR vector_norm(ce.embedding) = 0)::int AS invalid
+      FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      LEFT JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+      WHERE r.name = ${repository};
+    `
+    expect(coverage.invalid).toBe(0)
+  },
+  120_000,
+)
+
+integrationTest(
+  'publication rejects a stored vector corrupted after planning and the next run repairs it',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const repository = 'proompteng/vector-validity-publication'
+    const stablePath = 'src/vector-gate-stable.ts'
+    const changingPath = 'src/vector-gate-changing.ts'
+    await writeFile(join(checkout, stablePath), "export const stableGate = () => 'stable'\n")
+    await writeFile(join(checkout, changingPath), "export const changingGate = () => 'before'\n")
+    await commitAndPush('vector publication baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    await writeFile(join(checkout, changingPath), "export const changingGate = () => 'after'\n")
+    const commit = await commitAndPush('exercise vector publication gate')
+    let corrupted = false
+    beforeEmbeddingResponse = async () => {
+      const zeroVector = `[${Array.from({ length: 1024 }, () => 0).join(',')}]`
+      await database`
+        UPDATE atlas.chunk_embeddings ce SET embedding = ${zeroVector}::vector
+        FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+        WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+          AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${stablePath};
+      `
+      corrupted = true
+    }
+    try {
+      await expect(
+        activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' }),
+      ).rejects.toThrow('Atlas embedding coverage mismatch')
+      expect(corrupted).toBe(true)
+      const [failed] =
+        await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+      expect(failed.status).toBe('failed')
+    } finally {
+      beforeEmbeddingResponse = null
+    }
+    const repaired = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(repaired).toMatchObject({ commit, changedFiles: 1, chunks: repaired.embeddings })
+    const [ready] =
+      await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+    expect(ready.status).toBe('ready')
+  },
+  120_000,
+)
+
+integrationTest(
+  'changed files reuse exact valid chunks while model changes regenerate them',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const repository = 'proompteng/embedding-reuse'
+    const filePath = 'src/embedding-reuse.ts'
+    const source = (value: string) =>
+      [
+        "export function stableAlpha() { return 'alpha' }",
+        "export function stableBeta() { return 'beta' }",
+        `export function changing() { return '${value}' }`,
+        '',
+      ].join('\n')
+    await writeFile(join(checkout, filePath), source('before'))
+    await commitAndPush('embedding reuse baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+
+    const prior = (await db`
+    SELECT fc.content
+    FROM atlas.repositories r
+    JOIN atlas.file_keys fk ON fk.repository_id = r.id
+    JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+    JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+    WHERE r.name = ${repository} AND fk.path = ${filePath};
+  `) as Array<{ content: string }>
+    const foreignModelInput = prior.find(
+      (row) => row.content.includes('stableAlpha') && !row.content.includes('stableBeta'),
+    )?.content
+    expect(foreignModelInput).toBeDefined()
+    if (foreignModelInput === undefined) throw new Error('expected the stable Alpha chunk')
+    await db`
+    UPDATE atlas.chunk_embeddings ce SET model = 'foreign-model'
+    FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+    WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+      AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${filePath}
+      AND fc.content = ${foreignModelInput ?? ''};
+  `
+    const reusable = new Set(prior.filter((row) => row.content !== foreignModelInput).map((row) => row.content))
+    const nextSource = source('after')
+    const chunks = await activityTest.extractFileChunks(nextSource, filePath)
+    const expectedInputs = [...new Set(chunks.map((chunk) => chunk.content))].filter((text) => !reusable.has(text))
+    expect(expectedInputs.length).toBeLessThan(chunks.length)
+    await writeFile(join(checkout, filePath), nextSource)
+    const commit = await commitAndPush('change one function')
+    embeddingInputs = []
+    const result = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(result).toMatchObject({ commit, changedFiles: 1, chunks: result.embeddings })
+    expect(embeddingInputs).toEqual(expectedInputs)
+    expect(embeddingInputs).toContain(foreignModelInput)
+
+    const model = process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL
+    try {
+      process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL = 'atlas-replacement-model'
+      embeddingInputs = []
+      const replaced = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+      expect(replaced.changedFiles).toBe(replaced.expectedFiles)
+      expect(embeddingInputs.length).toBeGreaterThan(expectedInputs.length)
+      const models = (await db`
+      SELECT DISTINCT ce.model FROM atlas.repositories r
+      JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+      WHERE r.name = ${repository};
+    `) as Array<{ model: string }>
+      expect(models).toEqual([{ model: 'atlas-replacement-model' }])
+    } finally {
+      if (model === undefined) delete process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL
+      else process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL = model
+    }
+  },
+  120_000,
+)
+
+integrationTest(
   'reconciliation prepares every batch before waiting for the final heartbeat acknowledgement',
   async () => {
     if (!db) throw new Error('integration database was not initialized')
@@ -536,6 +721,7 @@ integrationTest(
       observeFinalHeartbeat = resolve
     })
     let heartbeatCount = 0
+    let initialProgressObserved = false
     const context: ActivityContext = {
       info: {
         activityId: 'heartbeat-pacing',
@@ -553,10 +739,18 @@ integrationTest(
       isCancellationRequested: false,
       heartbeat: async (...details: unknown[]) => {
         heartbeatCount += 1
-        if (heartbeatCount > 1) {
-          observeFinalHeartbeat(details[0])
-          await blockedHeartbeat
+        const progress = details[0] as { version?: number; preparedFiles?: number; changedFiles?: number }
+        if (progress?.version !== 1) return
+        if (!initialProgressObserved && progress.preparedFiles === 0) {
+          initialProgressObserved = true
+          return
         }
+        if (progress.preparedFiles === progress.changedFiles && (progress.changedFiles ?? 0) > 0) {
+          observeFinalHeartbeat(progress)
+        }
+        // Every acknowledgement after initial planning is blocked. Awaiting an
+        // intermediate batch heartbeat must prevent reaching the final one.
+        await blockedHeartbeat
       },
       throwIfCancelled: () => undefined,
     }
@@ -589,7 +783,8 @@ integrationTest(
         const result = await reconciliation
         expect(result.indexedFiles).toBe(result.expectedFiles)
         expect(result.embeddings).toBe(result.chunks)
-        expect(heartbeatCount).toBe(2)
+        expect(initialProgressObserved).toBe(true)
+        expect(heartbeatCount).toBeGreaterThanOrEqual(3)
       }
     } finally {
       clearTimeout(timeout)
@@ -621,9 +816,16 @@ integrationTest('final heartbeat cancellation prevents publishing repository rea
     },
     cancellationSignal: new AbortController().signal,
     isCancellationRequested: false,
-    heartbeat: async () => {
+    heartbeat: async (...details: unknown[]) => {
       heartbeatCount += 1
-      if (heartbeatCount === 2) cancelled = true
+      const progress = details[0] as { version?: number; preparedFiles?: number; changedFiles?: number }
+      if (
+        progress?.version === 1 &&
+        progress.preparedFiles === progress.changedFiles &&
+        (progress.changedFiles ?? 0) > 0
+      ) {
+        cancelled = true
+      }
     },
     throwIfCancelled: () => {
       if (cancelled) throw new Error('final heartbeat cancellation')
@@ -645,7 +847,7 @@ integrationTest('final heartbeat cancellation prevents publishing repository rea
   `) as Array<{ metadata: Record<string, unknown> }>
   expect(rows[0]?.metadata.indexStatus).toBe('failed')
   expect(rows[0]?.metadata.indexedCommit).toBeUndefined()
-  expect(heartbeatCount).toBe(2)
+  expect(heartbeatCount).toBeGreaterThanOrEqual(3)
 })
 
 integrationTest(

@@ -236,8 +236,15 @@ spec:
                   kubectl -n "{{args.namespace}}" get "{{args.resource}}" -o json | jq -e --arg image "{{args.image}}" '(.status.observedGeneration >= .metadata.generation) and (.status.readyReplicas > 0) and any(.spec.template.spec.containers[]; .image == $image)' >/dev/null
                   pods=$(kubectl -n "{{args.namespace}}" get pods -l app.kubernetes.io/name=oirat -o json | jq -r --arg image "{{args.image}}" '.items[] | select(.metadata.deletionTimestamp == null) | select(any(.spec.containers[]; .image == $image)) | .metadata.name')
                   test -n "$pods"
+                  deadline=$(( $(date +%s) + 60 ))
                   for pod in $pods; do
-                    kubectl -n "{{args.namespace}}" logs "$pod" -c oirat --tail=10000 | grep -Fq 'Discord mention bot ready as'
+                    until kubectl -n "{{args.namespace}}" logs "$pod" -c oirat --tail=10000 --request-timeout=5s | grep -Fq 'Discord mention bot ready as'; do
+                      if [ "$(date +%s)" -ge "$deadline" ]; then
+                        echo "Discord login was not observed for $pod within 60 seconds" >&2
+                        exit 1
+                      fi
+                      sleep 2
+                    done
                   done
                 securityContext:
                   allowPrivilegeEscalation: false

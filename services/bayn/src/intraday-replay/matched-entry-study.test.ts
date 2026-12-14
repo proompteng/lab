@@ -13,6 +13,7 @@ import {
   matchedCalendarSessions,
   matchedObservationMaterial,
   matchedSourceCompletenessProblems,
+  matchedSourcesCoverInterval,
   MatchedDataRole,
   MatchedRecommendation,
   summarizeMatchedPairs,
@@ -314,4 +315,73 @@ test('matched registration v2 rejects the retired pre-profit-target contract', (
       }),
     ),
   ).toBe(true)
+})
+
+test('multi-epoch session interval coverage admits gap-free overlapping/contiguous epochs and rejects any gap', () => {
+  const open = Date.parse('2026-09-04T13:30:00.000Z')
+  const mid = Date.parse('2026-09-04T16:45:00.000Z')
+  const close = Date.parse('2026-09-04T20:00:00.000Z')
+  expect(matchedSourcesCoverInterval([], open, close)).toBeFalse()
+  expect(matchedSourcesCoverInterval([{ coverageStartMs: open, coverageEndMs: close }], open, close)).toBeTrue()
+  // Two concurrent replicas both covering the session
+  expect(
+    matchedSourcesCoverInterval(
+      [
+        { coverageStartMs: open - 60_000, coverageEndMs: close + 60_000 },
+        { coverageStartMs: open, coverageEndMs: close },
+      ],
+      open,
+      close,
+    ),
+  ).toBeTrue()
+  // Unordered overlapping handoff epochs (mid-session restart with overlap)
+  expect(
+    matchedSourcesCoverInterval(
+      [
+        { coverageStartMs: mid - 5_000, coverageEndMs: close },
+        { coverageStartMs: open, coverageEndMs: mid + 5_000 },
+      ],
+      open,
+      close,
+    ),
+  ).toBeTrue()
+  // Exact contiguous boundary (no gap)
+  expect(
+    matchedSourcesCoverInterval(
+      [
+        { coverageStartMs: open, coverageEndMs: mid },
+        { coverageStartMs: mid, coverageEndMs: close },
+      ],
+      open,
+      close,
+    ),
+  ).toBeTrue()
+  // Contained interior epoch cannot shrink already-covered frontier
+  expect(
+    matchedSourcesCoverInterval(
+      [
+        { coverageStartMs: open, coverageEndMs: mid + 10_000 },
+        { coverageStartMs: open + 1_000, coverageEndMs: mid },
+        { coverageStartMs: mid + 5_000, coverageEndMs: close },
+      ],
+      open,
+      close,
+    ),
+  ).toBeTrue()
+  // Single-millisecond interior gap fails coverage
+  expect(
+    matchedSourcesCoverInterval(
+      [
+        { coverageStartMs: open, coverageEndMs: mid },
+        { coverageStartMs: mid + 1, coverageEndMs: close },
+      ],
+      open,
+      close,
+    ),
+  ).toBeFalse()
+  // Late open or early close fails coverage
+  expect(matchedSourcesCoverInterval([{ coverageStartMs: open + 1, coverageEndMs: close }], open, close)).toBeFalse()
+  expect(matchedSourcesCoverInterval([{ coverageStartMs: open, coverageEndMs: close - 1 }], open, close)).toBeFalse()
+  // Reversed epoch interval fails closed
+  expect(matchedSourcesCoverInterval([{ coverageStartMs: close, coverageEndMs: open }], open, close)).toBeFalse()
 })

@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, require_private_directory
+
 _IN_PROCESS_LEDGER_LOCK = threading.Lock()
 
 Verdict = Literal["PROMOTED", "NO_PROMOTION"]
@@ -40,7 +42,7 @@ REQUIRED_LEDGER_FIELDS: tuple[str, ...] = (
     "artifact_sha256",
 )
 
-DEFAULT_LEDGER_PATH = Path(__file__).resolve().parents[3] / "experiments" / "ledger.jsonl"
+DEFAULT_LEDGER_PATH = EXPERIMENTS_DIR / "ledger.jsonl"
 
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -86,35 +88,79 @@ def _validate_universe(value: Any) -> tuple[str, ...]:
     return tuple(normalized)
 
 
-def _validate_cost_surface(value: Any) -> dict[str, dict[str, float | int | str | None]]:
-    if not isinstance(value, Mapping) or len(value) == 0:
+Metric = float | int | str | None
+
+
+def _validate_metrics(metrics: Any, field: str) -> dict[str, Metric]:
+    if not isinstance(metrics, Mapping) or not metrics:
+        raise LedgerValidationError(f"{field} must be a non-empty mapping")
+    cleaned: dict[str, Metric] = {}
+    for name, metric in metrics.items():
+        key = _require_non_empty_str(name, f"{field} metric key")
+        if isinstance(metric, bool):
+            raise LedgerValidationError(f"{field}[{key!r}] cannot be bool")
+        if isinstance(metric, (int, float)):
+            if not math.isfinite(metric):
+                raise LedgerValidationError(f"{field}[{key!r}] must be finite")
+        elif metric is not None and not isinstance(metric, str):
+            raise LedgerValidationError(f"Unsupported metric type for {field}[{key!r}]: {type(metric).__name__}")
+        cleaned[key] = metric
+    return cleaned
+
+
+def development_cost_notes(surface: Mapping[str, Any], gates: Mapping[str, bool], summary: str) -> str:
+    """Keep development costs in the experiment notes when the holdout is unopened."""
+    if not isinstance(gates, Mapping) or not gates or not all(type(passed) is bool for passed in gates.values()):
+        raise LedgerValidationError("expected development gate results")
+    failures = [name for name, passed in gates.items() if not passed]
+    metrics = {}
+    for bp, row in surface.items():
+        if not isinstance(bp, str) or not bp.isdecimal():
+            raise LedgerValidationError("expected a cost tier in basis points")
+        for key, value in _validate_metrics(row, f"cost_surface[{bp!r}]").items():
+            metrics[f"{bp}bp.{key}"] = value
+    return canonical_json_dumps(
+        {
+            "evidence_scope": "development",
+            "dev_metrics": metrics,
+            "failure_modes": failures or ["No sealed evaluation."],
+            "summary": summary,
+        }
+    )
+
+
+def _validate_cost_surface(value: Any, verdict: Verdict, notes: str | None) -> dict[str, dict[str, Metric]]:
+    if not isinstance(value, Mapping):
+        raise LedgerValidationError("holdout_cost_surface must be a mapping keyed by cost tier")
+    try:
+        evidence = json.loads(notes) if notes else None
+    except json.JSONDecodeError:
+        evidence = None  # Holdout records may have free-text notes.
+    if isinstance(evidence, dict) and evidence.get("evidence_scope") == "development":
+        if value or verdict != "NO_PROMOTION":
+            raise LedgerValidationError("development evidence requires NO_PROMOTION and an empty holdout_cost_surface")
+        failures = evidence.get("failure_modes")
+        if (
+            not isinstance(failures, list)
+            or not failures
+            or not all(isinstance(x, str) and x.strip() for x in failures)
+        ):
+            raise LedgerValidationError("development evidence requires non-empty failure_modes")
+        metrics = _validate_metrics(evidence.get("dev_metrics"), "dev_metrics")
+        if not any(isinstance(metric, (int, float)) for metric in metrics.values()):
+            raise LedgerValidationError("development evidence requires a numeric measurement in dev_metrics")
+        return {}
+
+    if not value:
         raise LedgerValidationError("holdout_cost_surface must be a non-empty mapping keyed by cost tier")
-    cleaned: dict[str, dict[str, float | int | str | None]] = {}
+    cleaned = {}
     for tier, metrics in value.items():
-        tier_key = _require_non_empty_str(tier, "holdout_cost_surface tier key")
-        if not isinstance(metrics, Mapping) or len(metrics) == 0:
-            raise LedgerValidationError(f"holdout_cost_surface[{tier_key!r}] must be a non-empty mapping")
-        tier_metrics: dict[str, float | int | str | None] = {}
-        for m_key, m_val in metrics.items():
-            key_str = _require_non_empty_str(m_key, f"holdout_cost_surface[{tier_key!r}] metric key")
-            if m_val is None or isinstance(m_val, str):
-                tier_metrics[key_str] = m_val
-            elif isinstance(m_val, bool):
-                raise LedgerValidationError(
-                    f"holdout_cost_surface[{tier_key!r}][{key_str!r}] cannot be bool: {m_val!r}"
-                )
-            elif isinstance(m_val, (int, float)):
-                if not math.isfinite(float(m_val)):
-                    raise LedgerValidationError(
-                        f"holdout_cost_surface[{tier_key!r}][{key_str!r}] must be finite, got {m_val!r}"
-                    )
-                tier_metrics[key_str] = m_val
-            else:
-                raise LedgerValidationError(
-                    f"Unsupported metric type for holdout_cost_surface[{tier_key!r}][{key_str!r}]: "
-                    f"{type(m_val).__name__}"
-                )
-        cleaned[tier_key] = tier_metrics
+        key = _require_non_empty_str(tier, "holdout_cost_surface tier key")
+        cleaned[key] = _validate_metrics(metrics, f"holdout_cost_surface[{key!r}]")
+    if verdict == "PROMOTED" and not any(
+        isinstance(value, (int, float)) for metrics in cleaned.values() for value in metrics.values()
+    ):
+        raise LedgerValidationError("promotion requires a numeric holdout measurement")
     return cleaned
 
 
@@ -148,7 +194,6 @@ class ExperimentRecord:
         univ = _validate_universe(self.universe)
         pbo = _validate_optional_bounded_float(self.dev_cpcv_pbo, "dev_cpcv_pbo", 0.0, 1.0)
         dsr = _validate_optional_bounded_float(self.dev_dsr, "dev_dsr", 0.0, 1.0)
-        surface = _validate_cost_surface(self.holdout_cost_surface)
         corr_b0 = _validate_optional_bounded_float(self.corr_vs_b0, "corr_vs_b0", -1.0, 1.0)
         corr_mv3 = _validate_optional_bounded_float(self.corr_vs_macro_v3, "corr_vs_macro_v3", -1.0, 1.0)
         if self.verdict not in VALID_VERDICTS:
@@ -157,6 +202,7 @@ class ExperimentRecord:
         if not _SHA256_RE.match(sha):
             raise LedgerValidationError(f"artifact_sha256 must be 64 lowercase hex chars, got {self.artifact_sha256!r}")
         notes = None if self.notes is None else _require_non_empty_str(self.notes, "notes")
+        surface = _validate_cost_surface(self.holdout_cost_surface, self.verdict, notes)
 
         object.__setattr__(self, "experiment_id", exp_id)
         object.__setattr__(self, "date", iso_date)
@@ -331,6 +377,7 @@ def record_experiment(
         raise ValueError("Either ledger_path or a PostgreSQL target (database_url/db_connection) is required")
 
     path = Path(target_path)
+    require_private_directory(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _IN_PROCESS_LEDGER_LOCK, path.open("a+b") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)

@@ -12,8 +12,8 @@ agents. It is a normal Kubernetes Deployment, not a KubeVirt VM.
 - RuntimeClass: `nvidia`
 - Server: `vllm/vllm-openai:v0.34.0` with CUDA 13.0
 - Image digest: `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`
-- Model: `nvidia/Qwen3.8-27B-NVFP4`
-- Served model name: `qwen38-flamingo`
+- Model: `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`
+- Served model name: `qwen38-flash-next-flamingo`
 - Internal URL: `http://flamingo.flamingo.svc.cluster.local/v1`
 - Tailnet URL: `http://flamingo.ide-newton.ts.net/v1`
 
@@ -23,13 +23,19 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 ## Current Launch Profile
 
 ```text
---model nvidia/Qwen3.8-27B-NVFP4
---served-model-name qwen38-flamingo
+--model local-inference-lab/Qwen3.8-Flash-Next-NVFP4
+--revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
+--tokenizer-revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
+--served-model-name qwen38-flash-next-flamingo
 --trust-remote-code
 --dtype bfloat16
 --max-model-len 262144
 --gpu-memory-utilization 0.90
 --kv-cache-dtype fp8
+--attention-config.indexer_kv_dtype fp8
+--safetensors-load-strategy eager
+--moe-backend marlin
+--engram-config '{"cpu_offload":true}'
 --max-num-seqs 8
 --max-num-batched-tokens 8192
 --enable-prefix-caching
@@ -39,7 +45,23 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --optimization-level 2
 ```
 
-The production target remains full 262K server context. Bayn's GEPA editor uses this shared model; it has no separate GPU allocation. The operator authorized the full card for this migration. The 90% budget leaves headroom for CUDA and Plex. Eight active sequences do not guarantee eight simultaneous full-context requests. Validate startup, long-context inference, research latency, and actual GPU memory before tuning this profile. The historical Qwen3.6 benchmarks below do not establish Qwen3.8 throughput. Do not reduce context below 262K unless both vLLM KV/concurrency tuning and an SGLang validation path fail.
+Production uses `--moe-backend marlin` with vLLM's default MXFP8 linear kernel
+selection (`FlashInferCutlassMxfp8LinearKernel` / `MarlinMxfp8LinearKernel`),
+keeping `torch.compile` (`--optimization-level 2`), CUDA graph capture/replay,
+and asynchronous scheduling enabled. On December 13, 2026, the pinned
+`vllm v0.34.0` image with `--moe-backend b12x --linear-backend b12x` exited after
+`CUDA_ERROR_ILLEGAL_ADDRESS` surfaced at the asynchronous output synchronization
+boundary because `v0.34.0` lacks the B12X graph-program retention fix tracked in
+[vLLM #66277](https://github.com/vllm-project/vllm/pull/66277). Disabling CUDA
+graphs and async scheduling to keep B12X alive cut live decode throughput to
+~5 tok/s per request (~10.4 tok/s across 2 concurrent requests at 6% GPU
+utilization). Switching back to `marlin` avoids the B12X CuTe DSL graph-unload
+path while retaining the measured Phase 1a baseline (`105.5 tok/s` c=1,
+`171.81 tok/s` c=2, `11,026 tok/s` 155K prefill, `837,779` KV tokens). Only
+re-enable `b12x` after a pinned vLLM release includes `#66277` and passes both
+serving and Hindsight synthesis workloads.
+
+The production target remains full 262K server context. Bayn's GEPA editor uses this shared model; it has no separate GPU allocation. The operator authorized the full card for this migration. The 90% budget leaves headroom for CUDA and Plex. Eight active sequences do not guarantee eight simultaneous full-context requests. Validate startup, long-context inference, research latency, and actual GPU memory before tuning this profile. The historical Qwen3.6 benchmarks below do not establish Qwen3.8 Flash-Next throughput. Do not reduce context below 262K unless both vLLM KV/concurrency tuning and an SGLang validation path fail.
 
 NUMA auto-binding is intentionally disabled. The vLLM 0.23.0 rollout proved
 that Turin's GPU-to-NUMA topology was not detected automatically and exited with
@@ -47,33 +69,45 @@ that Turin's GPU-to-NUMA topology was not detected automatically and exited with
 automatically`. Test NUMA only with explicit `--numa-bind-nodes` values after a
 separate topology readback.
 
-NVIDIA's checkpoint uses NVFP4 for the MLP and language head, and FP8 for
-attention. The KV cache remains FP8. An earlier rollout proved that
-`--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
+`local-inference-lab/Qwen3.8-Flash-Next-NVFP4` is a Quatrain QAD-distilled
+`MIXED_PRECISION` ModelOpt checkpoint: NVFP4 for the 48 routed MoE expert
+layers, NVFP4 for the 51B PLE n-gram embedding table (~26.8 GiB offloaded to
+pinned host RAM via `--engram-config '{"cpu_offload":true}'`), MXFP8 for GDN
+linear attention, QSA full attention, and shared experts, and W4A16 NVFP4 for
+the optional MTP layer (left disabled in production: enabling `MTP-3` on
+`vllm v0.34.0` cut KV cache from `821,564` to `514,488` tokens, measured
+`AL = 1.88` with per-position acceptance `0.500 / 0.250 / 0.125` on the
+un-distilled MTP head, and segfaulted `EngineCore` under concurrent requests).
+`--moe-backend marlin` (with default SM120 `FlashInferCutlass` / `Marlin` MXFP8
+dense linear kernels) runs NVFP4 W4A16 MoE without B12X CuTe DSL graph-program
+unloading,
+`--safetensors-load-strategy eager` avoids slow 4KB random `mmap` faults across
+Ceph RBD EXT4 shards (~2.3 GiB per shard), and
+`--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
+12 QSA full-attention layers compact at 262K context. An earlier rollout proved
+that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
 `requires sm100f`; do not retry NVFP4 KV unless the vLLM/image/GPU capability
 combination changes and is proven in a separate smoke.
 
-Safetensors eager loading remains a candidate, not a production default. The
-model cache is RBD-backed but appears to vLLM as local EXT4, and earlier rollout
-work showed lazy checkpoint loading can block for about 12 minutes in disk I/O
-before the HTTP server starts. The July 3, 2026 DBO/eager candidate also
-crash-looped, so isolate `--safetensors-load-strategy eager` in its own rollout
-before promoting it.
+Safetensors eager loading is the deployed checkpoint-loading strategy. The
+RBD-backed cache appears to vLLM as local EXT4; monitor shard-loading progress
+through cold starts.
 
 The active reasoning parser is `qwen3`, so reasoning text is returned through
 the OpenAI-compatible reasoning field instead of being mixed into normal
 assistant content. The active tool parser is `qwen3_coder`, which is the vLLM
-Qwen3.8 recipe recommendation for automatic tool calling.
-Reference: <https://recipes.vllm.ai/Qwen/Qwen3.8-27B>
+Qwen3.8 Flash-Next recipe recommendation for automatic tool calling.
+Reference: <https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next>
 
 ## Host CPU and Memory Sizing
 
-The Deployment requests `4` CPU cores and `40Gi` of regular host RAM, with
-limits of `8` cores and `48Gi`. These values do not reserve GPU VRAM;
+The Deployment requests `4` CPU cores and `96Gi` of regular host RAM, with
+limits of `8` cores and `144Gi`. These values do not reserve GPU VRAM;
 `nvidia.com/gpu: 1` and `--gpu-memory-utilization` govern the GPU allocation and
 vLLM's VRAM target. The production `--max-model-len 262144` profile is an
-invariant. The host-memory budget adds 8 GiB to the previous profile for the
-previous FP8 checkpoint. Keep this host-memory budget through NVFP4 cold-load validation.
+invariant. The host-memory budget covers the ~50 GiB pinned FP8 PLE n-gram
+embedding table offloaded to host RAM plus safetensors load buffers and vLLM
+runtime headroom. Keep this host-memory budget through NVFP4 cold-load validation.
 
 The measurements below describe the retired Qwen3.6 NVFP4 model and its
 previous `32Gi` request and `40Gi` limit. They do not size Qwen3.8.
@@ -149,7 +183,7 @@ Expected:
 - `flamingo` and the approved Plex transcode workload share the Blackwell. Inspect actual VRAM use before tuning.
 - `saigak` is not consuming a Turin/Blackwell GPU slot; it must remain the
   separate embeddings path.
-- The model-cache PVC has enough free space for the 21.9 GB NVIDIA NVFP4 checkpoint.
+- The model-cache PVC (`384Gi` `rook-ceph-block`) has enough free space for the 132.7 GB NVIDIA NVFP4 checkpoint.
 
 Render before sync:
 
@@ -187,7 +221,7 @@ kubectl -n flamingo run flamingo-smoke \
     curl -fsS http://flamingo.flamingo.svc.cluster.local/v1/models &&
     curl -fsS http://flamingo.flamingo.svc.cluster.local/v1/chat/completions \
       -H "Content-Type: application/json" \
-      -d "{\"model\":\"qwen38-flamingo\",\"messages\":[{\"role\":\"user\",\"content\":\"Return only the word ready.\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"max_tokens\":16,\"temperature\":0}"
+      -d "{\"model\":\"qwen38-flash-next-flamingo\",\"messages\":[{\"role\":\"user\",\"content\":\"Return only the word ready.\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"max_tokens\":16,\"temperature\":0}"
   '
 ```
 
@@ -197,7 +231,7 @@ Tailnet:
 curl -fsS http://flamingo.ide-newton.ts.net/v1/models
 curl -fsS http://flamingo.ide-newton.ts.net/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen38-flamingo","messages":[{"role":"user","content":"Say flamingo-ok."}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":16,"temperature":0}' \
+  -d '{"model":"qwen38-flash-next-flamingo","messages":[{"role":"user","content":"Say flamingo-ok."}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":16,"temperature":0}' \
   | jq -e '.choices[0].message.content | contains("flamingo-ok")'
 ```
 
@@ -207,7 +241,7 @@ Tool-call smoke:
 curl -fsS http://flamingo.ide-newton.ts.net/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen38-flamingo",
+    "model": "qwen38-flash-next-flamingo",
     "messages": [{"role": "user", "content": "Use the lookup_status tool for id FLAMINGO-262K and no other tool."}],
     "tools": [{
       "type": "function",
@@ -251,7 +285,7 @@ Pi and AnyPi must use Qwen chat-template thinking controls for this endpoint:
   },
   "models": [
     {
-      "id": "qwen38-flamingo",
+      "id": "qwen38-flash-next-flamingo",
       "reasoning": true,
       "contextWindow": 229376,
       "maxTokens": 32768
@@ -294,11 +328,11 @@ The Qwen3.8 migration includes the operator-authorized GPU budget increase.
 Validate cold startup, long-context inference and actual GPU headroom before
 accepting the rollout. The results below remain historical Qwen3.6 evidence.
 
-## Qwen3.8 hard migration
+## Qwen3.8 Flash-Next hard migration
 
-The active checkpoint is `nvidia/Qwen3.8-27B-NVFP4`, pinned to
-`482ca0f3832238542f8f5295dde86b5f22711d80`. The only served alias is
-`qwen38-flamingo`. Update every caller together. Bayn rejects new registrations
+The active checkpoint is `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, pinned to
+`6c01ac378d22f6652c9f392c87700496eca8e5dc`. The only served alias is
+`qwen38-flash-next-flamingo`. Update every caller together. Bayn rejects new registrations
 for the retired checkpoint while retaining immutable research-receipt verification.
 
 Delivery uses the reviewed `main` commit for Flamingo and the existing Kargo
@@ -470,24 +504,25 @@ GPUs after Plex preservation; time-sliced replicas are not enough.
 
 ## Completion Criteria
 
-- `/v1/models` returns `qwen38-flamingo` with `max_model_len=262144`.
+- `/v1/models` returns `qwen38-flash-next-flamingo` with `max_model_len=262144`.
 - Basic chat and structured tool calls work from cluster and tailnet.
-- OpenWebUI defaults to `qwen38-flamingo`.
-- Host Pi defaults to `qwen38-flamingo`.
-- AnyPi provider defaults to `qwen38-flamingo`, 229376 input context, 32768 max
+- OpenWebUI discovers `qwen38-flash-next-flamingo` from Flamingo.
+- Host Pi defaults to `qwen38-flash-next-flamingo`.
+- AnyPi provider defaults to `qwen38-flash-next-flamingo`, 229376 input context, 32768 max
   output, and medium Qwen thinking against the 262K server context.
 - One substantial AnyPi AgentRun produces a real code/test diff and validates.
 - The benchmark table is updated with the final promoted flags.
 
 ## References
 
-- [NVIDIA Qwen3.8-27B-NVFP4](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4)
+- [local-inference-lab Qwen3.8-Flash-Next-NVFP4 (QAD)](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4)
+- [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next)
 - [vLLM tool calling](https://docs.vllm.ai/en/stable/features/tool_calling/)
 - [vLLM optimization](https://docs.vllm.ai/en/stable/configuration/optimization/)
 
 ## Serving identity and availability
 
-Model and tokenizer revisions are pinned to `482ca0f3832238542f8f5295dde86b5f22711d80`.
+Model and tokenizer revisions are pinned to `6c01ac378d22f6652c9f392c87700496eca8e5dc`.
 The ASGI middleware emits `x-model-serving-identity` after matching the configured commit against the revision
 vLLM passes to its model loader. It also checks the configuration repository, tokenizer revision and chat-template
 source. Response bodies pass through without buffering. This metadata allows

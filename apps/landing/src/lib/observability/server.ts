@@ -16,6 +16,7 @@ export function initializeObservability() {
   const release = process.env.APP_SOURCE_REVISION || 'development'
   const endpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
   if (endpoint) {
+    const { POD_NAME: podName, POD_NAMESPACE: podNamespace, POD_UID: podUid } = process.env
     const batch = new BatchSpanProcessor(new OTLPTraceExporter({ url: endpoint, timeoutMillis: EXPORT_TIMEOUT_MS }))
     provider = new NodeTracerProvider({
       resource: resourceFromAttributes({
@@ -23,6 +24,13 @@ export function initializeObservability() {
         'service.namespace': 'tengri',
         'service.version': release,
         'deployment.environment.name': 'production',
+        ...(podName &&
+          podNamespace &&
+          podUid && {
+            'k8s.pod.name': podName,
+            'k8s.namespace.name': podNamespace,
+            'k8s.pod.uid': podUid,
+          }),
       }),
       spanProcessors: [
         {

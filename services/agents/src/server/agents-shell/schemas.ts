@@ -140,12 +140,23 @@ export const ExecInputSchema = Schema.Struct({
   maxBytes: Schema.optionalKey(ReplyBytes),
 })
 
+const SearchGlob = NonEmptyString.pipe(Schema.check(Schema.isMaxLength(200))).annotate({
+  description: 'Ripgrep glob pattern passed to -g, such as "*.ts" or "!*.test.ts".',
+})
+
 export const SearchInputSchema = Schema.Struct({
   query: NonEmptyString,
   path: Schema.optionalKey(Schema.String),
   sessionId: Schema.optionalKey(SessionId),
   fixedStrings: Schema.optionalKey(Schema.Boolean),
   caseSensitive: Schema.optionalKey(Schema.Boolean),
+  globs: Schema.optionalKey(
+    Schema.Array(SearchGlob)
+      .pipe(Schema.check(Schema.isMaxLength(20)))
+      .annotate({
+        description: 'Optional ripgrep -g glob filters applied after default workspace excludes.',
+      }),
+  ),
   maxOutputBytes: Schema.optionalKey(OutputBytes),
 })
 
@@ -153,6 +164,21 @@ export const ReadFileInputSchema = Schema.Struct({
   path: NonEmptyString,
   sessionId: Schema.optionalKey(SessionId),
   maxBytes: Schema.optionalKey(PositiveNumber),
+  startLine: Schema.optionalKey(
+    PositiveNumber.annotate({
+      description: '1-based starting line number (inclusive). Cannot be combined with byteOffset.',
+    }),
+  ),
+  endLine: Schema.optionalKey(
+    PositiveNumber.annotate({
+      description: '1-based ending line number (inclusive). Must be greater than or equal to startLine.',
+    }),
+  ),
+  byteOffset: Schema.optionalKey(
+    NonNegativeNumber.annotate({
+      description: '0-based byte offset for paginated reads. Cannot be combined with startLine or endLine.',
+    }),
+  ),
 })
 
 export const ReadFileOutputSchema = Schema.Struct({
@@ -160,6 +186,11 @@ export const ReadFileOutputSchema = Schema.Struct({
   content: Schema.String,
   bytes: Schema.Number.pipe(Schema.check(Schema.isInt())),
   truncated: Schema.Boolean,
+  byteOffset: Schema.optionalKey(NonNegativeNumber),
+  nextByteOffset: Schema.optionalKey(NonNegativeNumber),
+  startLine: Schema.optionalKey(PositiveNumber),
+  endLine: Schema.optionalKey(PositiveNumber),
+  totalLines: Schema.optionalKey(NonNegativeNumber),
 })
 
 export const ApplyPatchInputSchema = Schema.Struct({

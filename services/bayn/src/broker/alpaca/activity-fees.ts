@@ -65,13 +65,17 @@ export const pendingCashFees = (
   expected: ReadonlyMap<string, number>,
   rows: readonly Observed<FeeActivity>[],
   capturedAt: string,
+  options?: { readonly allowUnwitnessedRows?: boolean },
 ): number | undefined => {
   const remaining = new Map(expected)
   for (const { value: fee } of rows) {
     const kind = fee.coinDebit === undefined && fee.cryptoCashFee === undefined ? 'FEE' : 'CFEE'
     const key = feeKey(kind, fee.date, fee.netAmountMicros, fee.coinDebit?.quantityAtoms ?? '0')
     const count = remaining.get(key)
-    if (count === undefined) return undefined
+    if (count === undefined) {
+      if (options?.allowUnwitnessedRows === true) continue
+      return undefined
+    }
     if (count === 1) remaining.delete(key)
     else remaining.set(key, count - 1)
   }

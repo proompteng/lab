@@ -4,7 +4,7 @@ import { ConfigProvider, Effect, Result } from 'effect'
 import { canonicalHashV1Result } from './hash'
 import { makeInferenceExpenseSessionReport, parseInferenceCostArgs } from './inference-cost-command'
 import { researchReaderConfig } from './db/research-reader-config'
-import { InferenceCostCoverage, InferenceUsageStatus } from './inference-costs'
+import { InferenceCostCoverage, InferenceUsageStatus, verifyInferenceCostReport } from './inference-costs'
 import { decodeHistoricalJevCostEvidence } from './jev/historical-inference-cost-evidence'
 import {
   costReportFromEvidence,
@@ -348,5 +348,25 @@ describe('inference-cost operator command', () => {
       ['--ledger-session', '2026-10-06', '--rate-card', 'replacement.json'],
     ])
       expect(Result.isFailure(parseInferenceCostArgs(args))).toBe(true)
+  })
+
+  test('verifies inference cost report hashes, coverage, request sums and timing bindings', () => {
+    const complete = Result.getOrThrow(costReportFromEvidence(evidence([row({ inputTokens: 100_000 })]), rateCard))
+    const verifiedComplete = Result.getOrThrow(verifyInferenceCostReport(complete))
+    expect(verifiedComplete.complete).toBe(true)
+    expect(verifiedComplete.totalPicoUsd).toBe(4_200_000_000n)
+
+    const incomplete = Result.getOrThrow(costReportFromEvidence(evidence([row({ missing: true })]), rateCard))
+    const verifiedIncomplete = Result.getOrThrow(verifyInferenceCostReport(incomplete))
+    expect(verifiedIncomplete.complete).toBe(false)
+
+    const { reportHash: _hash, ...material } = complete
+    const tamperedMaterial = { ...material, knownEstimatedCostPicoUsd: '0', knownEstimatedCostMicros: '0' }
+    const rehashedTampered = {
+      ...tamperedMaterial,
+      reportHash: Result.getOrThrow(canonicalHashV1Result(tamperedMaterial)),
+    }
+    expect(Result.isFailure(verifyInferenceCostReport({ ...complete, estimatedTotalCostMicros: '0' }))).toBe(true)
+    expect(Result.isFailure(verifyInferenceCostReport(rehashedTampered))).toBe(true)
   })
 })

@@ -15,7 +15,7 @@ global:
 
 image:
   repository: docker.io/grafana/mimir
-  tag: 3.2.6@sha256:32d79dc873a804d4dbf2724afcbb7b141553b5ed9118f9295972c4bb2982d6fd
+  tag: 3.2.7@sha256:f040b3af6573f8f84403888ff121b45f0d981369622a5f93740d157367346fa6
 
 mimir:
   structuredConfig:

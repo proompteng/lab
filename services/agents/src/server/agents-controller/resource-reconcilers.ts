@@ -203,57 +203,50 @@ export const createResourceReconcilers = (deps: {
     providers: Record<string, unknown>[],
     memories: Record<string, unknown>[],
   ) => {
-    const conditions = buildConditions(agent)
     const providerName = asString(readNested(agent, ['spec', 'providerRef', 'name']))
-    let updated = conditions
+    const provider = providers.find((item) => asString(readNested(item, ['metadata', 'name'])) === providerName)
+    let invalidReference: { reason: string; message: string } | undefined
 
     if (!providerName) {
-      updated = upsertCondition(updated, {
-        type: 'InvalidSpec',
-        status: 'True',
-        reason: 'MissingProviderRef',
-        message: 'spec.providerRef.name is required',
-      })
-    } else {
-      const provider = providers.find((item) => asString(readNested(item, ['metadata', 'name'])) === providerName)
-      if (!provider) {
-        updated = upsertCondition(updated, {
-          type: 'InvalidSpec',
-          status: 'True',
-          reason: 'MissingProvider',
-          message: `agent provider ${providerName} not found`,
-        })
-      } else {
-        const providerReady = buildConditions(provider).find((condition) => condition.type === 'Ready')
-        if (providerReady?.status === 'False') {
-          updated = upsertCondition(updated, {
-            type: 'Ready',
-            status: 'False',
-            reason: 'ProviderNotReady',
-            message: providerReady.message || `agent provider ${providerName} is not ready`,
-          })
-        } else {
-          updated = upsertCondition(updated, { type: 'Ready', status: 'True', reason: 'ValidSpec' })
-        }
-      }
+      invalidReference = { reason: 'MissingProviderRef', message: 'spec.providerRef.name is required' }
+    } else if (!provider) {
+      invalidReference = { reason: 'MissingProvider', message: `agent provider ${providerName} not found` }
     }
 
     const memoryRef = asString(readNested(agent, ['spec', 'memoryRef', 'name']))
     if (memoryRef) {
       const memory = memories.find((item) => asString(readNested(item, ['metadata', 'name'])) === memoryRef)
       if (!memory) {
-        updated = upsertCondition(updated, {
-          type: 'InvalidSpec',
-          status: 'True',
+        invalidReference = {
           reason: 'MissingMemory',
           message: `memory ${memoryRef} not found in ${namespace}`,
-        })
+        }
       }
     }
 
+    const providerReady = provider && buildConditions(provider).find((condition) => condition.type === 'Ready')
+    const readinessFailure =
+      invalidReference ??
+      (providerReady?.status === 'False'
+        ? {
+            reason: 'ProviderNotReady',
+            message: providerReady.message || `agent provider ${providerName} is not ready`,
+          }
+        : undefined)
+    const conditions = upsertCondition(buildConditions(agent), {
+      type: 'InvalidSpec',
+      status: invalidReference ? 'True' : 'False',
+      reason: 'ValidSpec',
+      ...invalidReference,
+    })
     await deps.setStatus(kube, agent, {
       observedGeneration: asRecord(agent.metadata)?.generation ?? 0,
-      conditions: updated,
+      conditions: upsertCondition(conditions, {
+        type: 'Ready',
+        status: readinessFailure ? 'False' : 'True',
+        reason: 'ValidSpec',
+        ...readinessFailure,
+      }),
     })
   }
 

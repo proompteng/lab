@@ -105,6 +105,7 @@ type codexProcessGeneration struct {
 type codexSupervisor struct {
 	binary          string
 	browserMCP      bool
+	previewMCP      bool
 	cwd             string
 	bootID          string
 	retainedBoot    bool
@@ -228,22 +229,32 @@ func (supervisor *codexSupervisor) run() {
 
 func (supervisor *codexSupervisor) runProcess() error {
 	arguments := []string{
-		"--model", "gpt-6.2-sol",
+		"--model", "gpt-6.3-astra",
 		"--sandbox", "danger-full-access",
 		"--ask-for-approval", "on-request",
+		"-c", `approvals_reviewer="user"`,
 		"-c", "features.apps=false",
 	}
-	if supervisor.browserMCP {
+	if supervisor.browserMCP || supervisor.previewMCP {
 		binary, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("locate browser MCP executable: %w", err)
+			return fmt.Errorf("locate desktop MCP executable: %w", err)
 		}
-		arguments = append(arguments,
-			"-c", "mcp_servers.tengri_browser.command="+strconv.Quote(binary),
-			"-c", `mcp_servers.tengri_browser.args=["browser-mcp"]`,
-			"-c", "mcp_servers.tengri_browser.tool_timeout_sec=300",
-			"-c", "mcp_servers.tengri_browser.required=true",
-		)
+		if supervisor.browserMCP {
+			arguments = append(arguments,
+				"-c", "mcp_servers.tengri_browser.command="+strconv.Quote(binary),
+				"-c", `mcp_servers.tengri_browser.args=["browser-mcp"]`,
+				"-c", "mcp_servers.tengri_browser.tool_timeout_sec=300",
+				"-c", "mcp_servers.tengri_browser.required=true",
+			)
+		}
+		if supervisor.previewMCP {
+			arguments = append(arguments,
+				"-c", "mcp_servers.tengri_preview.command="+strconv.Quote(binary),
+				"-c", `mcp_servers.tengri_preview.args=["preview-mcp"]`,
+				"-c", "mcp_servers.tengri_preview.required=true",
+			)
+		}
 	}
 	arguments = append(arguments, "app-server")
 	command := exec.Command(supervisor.binary, arguments...)

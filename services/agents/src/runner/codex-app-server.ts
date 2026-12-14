@@ -1,9 +1,24 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createWriteStream } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, stat, statfs, symlink, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  statfs,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -22,7 +37,8 @@ import { Cause, Context, Data, Effect, Exit, Layer, ManagedRuntime, Option } fro
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
 
-import { RUNNER_LOG_SUFFIX, type RunnerTelemetry } from '../runner-telemetry'
+import { withDerivedRunnerLogKey } from '../runner-artifacts'
+import { type RunnerTelemetry } from '../runner-telemetry'
 import { encodeRunnerStatus } from '../runner-status'
 import {
   isGitHubCloneBaseUrl,
@@ -33,15 +49,45 @@ import {
 } from '../workspace-cache'
 
 import { uploadOutputArtifacts } from './artifact-upload'
+import {
+  applyCodexApprovalLifecycle,
+  buildCodexClientCorrelationId,
+  extractCodexToolCallFromNotification,
+  inspectCodexNativeSession,
+  reconcileCodexCompletedTurnResult,
+  resolveCodexRecoveryCapabilities,
+  summarizeCodexTurnItems,
+  type CodexSessionRecoveryOptions,
+} from './codex-session-recovery'
 import { createCodexSteering } from './codex-steering'
 import { readRunnerDiskUsage } from './disk-usage'
 import { checkCodexAuth, checkCodexExecutable, checkWorkspaceDirectory, readRunnerInputFile } from './preflight'
 import { type CommandOptions, type CommandResult, type CommandRunner, runProcessCommand } from './process-command'
 import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
+import {
+  assertJournalSafeCheckpoint,
+  computeCanonicalInputDigest,
+  DurableSessionRecoveryError,
+  EMPTY_STEERING_RECOVERY_STATE,
+  evaluateSessionRecovery,
+  isDurableSessionRecoveryError,
+  resolveDurableWriterFenceFromEnv,
+  SESSION_CHECKPOINT_SCHEMA_VERSION,
+  verifyArtifactBodyIntegrity,
+  type LogicalOperationIdentity,
+  type NativeSessionInspection,
+  type OpaqueArtifactReference,
+  type PendingApprovalRecord,
+  type SessionCheckpoint,
+  type SessionCheckpointStatus,
+  type SessionRecoveryRefusalCode,
+  type ToolCallIdentity,
+  type TurnIdentity,
+} from './session-recovery'
 import { createRemoteFlushDeadline, runnerSignalExitCode, waitWithSignal } from './shutdown'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
 import { createTrajectoryTracing } from './trajectory-tracing'
-import { createRunnerSteering, createSteeringTransport, steeringPrompt, type SteeringTransport } from './steering'
+import { createRunnerSteering, createSteeringTransport, type SteeringTransport } from './steering'
 import { createWorkspaceDiffReader } from './workspace-diff'
 import {
   asNumber,
@@ -107,9 +153,13 @@ export type CodexAppServerRunnerClient = {
   ) => Promise<{ lastTurn: Turn | null }>
   interruptTurn?: (turnId: string, threadId: string, options?: { keepStream: boolean }) => Promise<void>
   steerTurn?: (threadId: string, turnId: string, prompt: string) => Promise<'applied' | 'unsupported' | 'inactive'>
+  updateThreadSettings?: CodexAppServerClient['updateThreadSettings']
   getThreadGoal?: (threadId: string) => Promise<ThreadGoal | null>
   setThreadGoal?: (threadId: string, options: CodexAppServerGoalOptions) => Promise<ThreadGoal>
   getTurnItems?: (threadId: string, turnId: string) => Promise<Turn['items']>
+  readThread?: CodexAppServerClient['readThread']
+  listThreadTurns?: CodexAppServerClient['listThreadTurns']
+  inspectThreadState?: CodexAppServerClient['inspectThreadState']
   stop?: () => void
   stopAndWait?: () => Promise<void>
 }
@@ -124,6 +174,7 @@ export type RunCodexAppServerAdapterOptions = {
   steeringTransport?: SteeringTransport
   steeringPollIntervalMs?: number
   publishTelemetry?: (snapshot: RunnerTelemetry, signal?: AbortSignal) => Promise<void>
+  recovery?: CodexSessionRecoveryOptions
 }
 
 export type { CommandOptions, CommandResult, CommandRunner } from './process-command'
@@ -190,6 +241,7 @@ export type CodexRunnerError =
   | CodexRunnerStatusError
   | CodexRunnerArtifactError
   | CodexRunnerLogError
+  | DurableSessionRecoveryError
 
 export type CodexAppServerClientFactoryService = {
   create: (options: CodexAppServerOptions) => Effect.Effect<CodexAppServerRunnerClient, CodexRunnerClientError>
@@ -271,7 +323,8 @@ const isCodexRunnerError = (error: unknown): error is CodexRunnerError =>
   error instanceof CodexRunnerCancellationError ||
   error instanceof CodexRunnerStatusError ||
   error instanceof CodexRunnerArtifactError ||
-  error instanceof CodexRunnerLogError
+  error instanceof CodexRunnerLogError ||
+  isDurableSessionRecoveryError(error)
 
 const describeAbortReason = (reason: unknown): string | undefined => {
   if (typeof reason === 'string') return reason
@@ -677,14 +730,103 @@ const cloneWorkspace = async (
   return 'origin'
 }
 
+const DURABLE_MARKER = '.agents-durable-checkout.json'
+const UNSAFE_DURABLE_CFG_RE =
+  /^(?:url\..*\.(?:push)?insteadof|credential\.|core\.(?:askpass|sshcommand|gitproxy)|http\..*extraheader|include\.|includeif\.)/i
+const lstatOrNull = (p: string) =>
+  lstat(p).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? null : Promise.reject(e)))
+const hasSymlink = async (base: string, rels: string[]) =>
+  (await Promise.all(rels.map((p) => lstatOrNull(join(base, p))))).some((i) => i?.isSymbolicLink())
+const isDurableWorkspace = (cwd: string) => {
+  const cfg = nonEmptyString(process.env.AGENTS_DURABLE_WORKSPACE)
+  if (!cfg || process.env.AGENTS_SWARM_WORKSPACE === cwd || !isAbsolute(cfg) || !isAbsolute(cwd)) return false
+  return resolve(cfg) === resolve(cwd)
+}
+const readRegularFile = async (p: string) => {
+  const info = await lstatOrNull(p)
+  if (!info) return null
+  if (!info.isFile() || info.size > 4096) throw new Error(`Workspace file ${p} is invalid`)
+  return readFile(p, 'utf8')
+}
+function withDurableGit(runner: CommandRunner, cwd: string): CommandRunner {
+  const safe = 'core.hooksPath=/dev/null core.fsmonitor=false core.pager=cat protocol.ext.allow=never gc.auto=0'
+  const prefix = safe.split(' ').flatMap((kv) => ['-c', kv])
+  return async (cmd, args, opts) => {
+    if (cmd !== 'git') return runner(cmd, args, opts)
+    const p = dirname(resolve(cwd))
+    const r = await realpath(cwd).then(dirname, () => '')
+    const ceil = r && r !== p ? `${p}${delimiter}${r}` : p
+    const env = { ...opts?.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_CEILING_DIRECTORIES: ceil }
+    return runner(cmd, [...prefix, ...args], { ...opts, timeoutMs: opts?.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS, env })
+  }
+}
+const verifyDurableCheckout = async (cwd: string, repo: string, url: string, git: CommandRunner, init: boolean) => {
+  const gitDir = join(cwd, '.git')
+  if (!(await lstatOrNull(gitDir))?.isDirectory()) throw new Error(`Durable workspace ${gitDir} must be a directory`)
+  const head = await readRegularFile(join(gitDir, 'HEAD'))
+  const ref = head?.trim().startsWith('ref:') ? head.trim().slice(4).trim() : null
+  const parts = ref ? ref.split('/') : []
+  const badRef = Boolean(ref && (!ref.startsWith('refs/') || ref.includes('\\') || ref.includes('\0')))
+  if (badRef || parts.some((s) => !s || s === '.' || s.includes('..')))
+    throw new Error(`Durable workspace HEAD ref "${ref}" is unsafe`)
+  const entries = await readdir(gitDir)
+  const fixed = 'objects/info refs/heads refs/remotes refs/remotes/origin'.split(' ')
+  const refParts = parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+  const alt = await lstatOrNull(join(gitDir, 'objects/info/alternates'))
+  const bad = entries.some((e) => e === 'commondir' || e === 'gitdir') || Boolean(alt)
+  if (bad || (await hasSymlink(gitDir, [...entries, ...fixed, ...refParts])))
+    throw new Error(`Durable workspace ${gitDir} has unsafe git metadata`)
+  const marker = JSON.stringify({ version: 1, repository: repo })
+  if (!init && (await readRegularFile(join(gitDir, DURABLE_MARKER)))?.trim() !== marker)
+    throw new Error(`Durable workspace ${cwd} is partial, unconfirmed, or foreign`)
+  const revFlags =
+    'rev-parse --git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --show-toplevel --verify HEAD^{commit}'
+  const rev = await git('git', revFlags.split(' '), { cwd })
+  assertCommandSuccess(rev, 'git rev-parse (durable workspace must be a valid git checkout)')
+  const [rGit, rCommon, inTree, bare, top, sha] = rev.stdout.trim().split(/\r?\n/)
+  if (!sha || inTree !== 'true' || bare !== 'false') throw new Error(`Durable workspace ${cwd} is not a valid checkout`)
+  const toReal = [cwd, gitDir, resolve(cwd, rGit!), resolve(cwd, rCommon!), top!]
+  const [eCwd, eGit, aGit, aCommon, aTop] = await Promise.all(toReal.map((p) => realpath(p)))
+  if (aGit !== eGit || aCommon !== eGit || aTop !== eCwd) throw new Error(`Durable workspace ${cwd} escapes checkout`)
+  const cfg = await git('git', ['config', '--local', '--null', '--list'], { cwd })
+  assertCommandSuccess(cfg, 'git config (durable workspace git config must be readable)')
+  const origins: string[] = []
+  for (const item of cfg.stdout.split('\0').filter(Boolean)) {
+    const [k, v = ''] = item.split(/\n([\s\S]*)/)
+    if (UNSAFE_DURABLE_CFG_RE.test(k!) || (k === 'remote.origin.pushurl' && v !== url))
+      throw new Error(`Durable workspace ${cwd} has disallowed git remote or credential config`)
+    if (k === 'remote.origin.url') origins.push(v)
+  }
+  if (origins.length !== 1 || origins[0] !== url) throw new Error(`Durable workspace ${cwd} origin remote mismatch`)
+  if (!init) return
+  if (!(await lstatOrNull(join(gitDir, 'index')))?.isFile() || (await lstatOrNull(join(gitDir, 'index.lock'))))
+    throw new Error(`Durable workspace ${cwd} initial checkout is incomplete`)
+  const tmp = join(gitDir, `${DURABLE_MARKER}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
+  try {
+    await writeFile(tmp, `${marker}\n`, { flag: 'wx', mode: 0o600 })
+    await rename(tmp, join(gitDir, DURABLE_MARKER))
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {})
+    throw e
+  }
+}
+
 const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoot: string, runner: CommandRunner) => {
   const cloneUrl = resolveCloneUrl(vcs)
+  const durable = isDurableWorkspace(cwd)
+  if (durable) {
+    const u = URL.parse(cloneUrl)
+    if (u && (u.password || (/^https?:$/.test(u.protocol) && u.username)))
+      throw new Error('Durable VCS checkout forbids embedded URL credentials; use token env or GIT_ASKPASS')
+    runner = withDurableGit(runner, cwd)
+  }
   await ensureGitAskpass()
   const gitDir = join(cwd, '.git')
   let source: CheckoutSource = 'existing'
 
-  if (await pathExists(gitDir)) {
+  if (durable ? (await lstatOrNull(gitDir)) !== null : await pathExists(gitDir)) {
     await checkWorkspaceDirectory(cwd)
+    if (durable) return verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, false).then(() => source)
     assertCommandSuccess(
       await runner('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
       'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
@@ -738,6 +880,7 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
       `git checkout ${checkoutRef}`,
     )
   }
+  if (durable) await verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, true)
   return source
 }
 
@@ -795,6 +938,75 @@ const installWorkspaceContextDependencies = async (cwd: string, cacheRoot: strin
   return 'failed'
 }
 
+const SHARED_OX_TOOLS = ['oxfmt', 'oxlint'] as const
+
+const readLockedOxVersions = (lockfile: string): Record<(typeof SHARED_OX_TOOLS)[number], string | null> => ({
+  oxfmt: /"oxfmt":\s*\[\s*"oxfmt@([^"]+)"/.exec(lockfile)?.[1] ?? null,
+  oxlint: /"oxlint":\s*\[\s*"oxlint@([^"]+)"/.exec(lockfile)?.[1] ?? null,
+})
+
+const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> => {
+  let oxRoot: string
+  let cachedVersions: Record<(typeof SHARED_OX_TOOLS)[number], string>
+  let lockedVersions: Record<(typeof SHARED_OX_TOOLS)[number], string | null>
+  try {
+    oxRoot = await realpath(join(cacheRoot, 'ox-tools'))
+    const keyTokens = (await readFile(join(oxRoot, '.key'), 'utf8')).trim().split(/\s+/)
+    if (keyTokens.length < 2 || !keyTokens[0] || !keyTokens[1]) return
+    cachedVersions = { oxfmt: keyTokens[0], oxlint: keyTokens[1] }
+    lockedVersions = readLockedOxVersions(await readFile(join(cwd, 'bun.lock'), 'utf8'))
+  } catch {
+    return
+  }
+
+  const binDir = join(cwd, 'node_modules', '.bin')
+  const needed: (typeof SHARED_OX_TOOLS)[number][] = []
+  for (const name of SHARED_OX_TOOLS) {
+    if (lockedVersions[name] !== cachedVersions[name]) continue
+    const existingBin = await lstat(join(binDir, name)).then(
+      () => true,
+      () => false,
+    )
+    if (existingBin) continue
+    try {
+      const info = await stat(join(oxRoot, 'node_modules', name, 'bin', name))
+      if (info.isFile()) needed.push(name)
+    } catch {
+      // Missing binary in the shared cache is non-fatal.
+    }
+  }
+  if (needed.length === 0) return
+
+  // Copy into a job-private directory inside gitignored node_modules so recyclable
+  // DaemonSet cache slots (.0/.1) can rotate without breaking running AgentRuns.
+  const privateOxModules = join(cwd, 'node_modules', '.agents-ox-tools')
+  try {
+    await mkdir(binDir, { recursive: true })
+    const alreadyCopied = await lstat(privateOxModules).then(
+      () => true,
+      () => false,
+    )
+    if (!alreadyCopied) {
+      try {
+        await cp(join(oxRoot, 'node_modules'), privateOxModules, { recursive: true, verbatimSymlinks: true })
+      } catch (error) {
+        await rm(privateOxModules, { recursive: true, force: true }).catch(() => {})
+        throw error
+      }
+    }
+    for (const name of needed) {
+      const linkPath = join(binDir, name)
+      const exists = await lstat(linkPath).then(
+        () => true,
+        () => false,
+      )
+      if (!exists) await symlink(join(privateOxModules, name, 'bin', name), linkPath)
+    }
+  } catch {
+    // Provisioning shared formatter/linter tools is best-effort and must never fail startup.
+  }
+}
+
 export const prepareRunnerWorkspace = async (
   adapter: Pick<CodexAppServerAdapterConfig, 'cwd'>,
   runPayload: AgentRunPayload,
@@ -810,6 +1022,8 @@ export const prepareRunnerWorkspace = async (
     if (vcs) throw new Error('adapter.codex.cwd is required when run.json requests a VCS checkout')
     return
   }
+  const durable = isDurableWorkspace(cwd)
+  if (durable && (await lstatOrNull(cwd))?.isSymbolicLink()) throw new Error(`Durable workspace ${cwd} is a symlink`)
   if (vcs) {
     const checkoutStarted = performance.now()
     let outcome = 'failed'
@@ -820,7 +1034,11 @@ export const prepareRunnerWorkspace = async (
     }
     if (vcs.repository === LAB_REPOSITORY && isGitHubCloneBaseUrl(vcs.cloneBaseUrl)) {
       const bunStarted = performance.now()
-      reportStartupPhase('bun_bootstrap', bunStarted, await installWorkspaceContextDependencies(cwd, cacheRoot, runner))
+      const tools = 'bun.lock node_modules node_modules/.bin node_modules/.agents-ox-tools services services/memories'
+      const skip = durable && (await hasSymlink(cwd, [...tools.split(' '), 'services/memories/package.json']))
+      const bunOutcome = skip ? 'skipped' : await installWorkspaceContextDependencies(cwd, cacheRoot, runner)
+      reportStartupPhase('bun_bootstrap', bunStarted, bunOutcome)
+      if (!skip) await linkSharedOxTools(cwd, cacheRoot)
     }
     return
   }
@@ -860,16 +1078,6 @@ export const resolveCodexBinaryPath = (
   )
 }
 
-const renderOptionalTemplate = (
-  template: string | undefined,
-  spec: AgentRunnerSpec,
-  runPayload: AgentRunPayload,
-): string | null => {
-  if (!template) return null
-  const rendered = renderTemplate(template, buildRuntimeTemplateContext(spec, runPayload))
-  return nonBlankStringPreserve(rendered)
-}
-
 const buildRuntimeTemplateContext = (spec: AgentRunnerSpec, runPayload: AgentRunPayload) => ({
   ...buildTemplateContext(spec),
   run: runPayload,
@@ -898,12 +1106,8 @@ const renderThreadConfig = (
   return isRecord(rendered) ? rendered : threadConfig
 }
 
-const resolvePrompt = (
-  spec: AgentRunnerSpec,
-  adapter: CodexAppServerAdapterConfig,
-  runPayload: AgentRunPayload,
-): string => {
-  const adapterPrompt = renderOptionalTemplate(adapter.prompt, spec, runPayload)
+const resolvePrompt = (adapter: CodexAppServerAdapterConfig): string => {
+  const adapterPrompt = nonBlankStringPreserve(adapter.prompt)
   if (adapterPrompt) return adapterPrompt
 
   throw new CodexRunnerInputError({
@@ -912,13 +1116,9 @@ const resolvePrompt = (
   })
 }
 
-const resolvePromptEffect = (
-  spec: AgentRunnerSpec,
-  adapter: CodexAppServerAdapterConfig,
-  runPayload: AgentRunPayload,
-) =>
+const resolvePromptEffect = (adapter: CodexAppServerAdapterConfig) =>
   Effect.try({
-    try: () => resolvePrompt(spec, adapter, runPayload),
+    try: () => resolvePrompt(adapter),
     catch: (cause) =>
       cause instanceof CodexRunnerInputError
         ? cause
@@ -952,14 +1152,14 @@ const assertSystemPromptHash = (contents: string, adapter: CodexAppServerAdapter
 
 export const readRunnerSystemPrompt = async (
   adapter: Pick<CodexAppServerAdapterConfig, 'baseInstructions' | 'systemPromptPath' | 'systemPromptExpectedHash'>,
-  spec: AgentRunnerSpec,
+  _spec: AgentRunnerSpec,
   runPayload: AgentRunPayload,
   signal?: AbortSignal,
 ): Promise<string | null> => {
-  const rendered = renderOptionalTemplate(adapter.baseInstructions, spec, runPayload)
-  if (rendered) {
-    assertSystemPromptHash(rendered, adapter, 'adapter.baseInstructions')
-    return rendered
+  const baseInstructions = nonBlankStringPreserve(adapter.baseInstructions)
+  if (baseInstructions) {
+    assertSystemPromptHash(baseInstructions, adapter, 'adapter.baseInstructions')
+    return baseInstructions
   }
 
   const systemPromptPath = resolveSystemPromptPath(adapter)
@@ -1189,13 +1389,14 @@ const waitForThreadIdleEffect = (
   client: CodexAppServerRunnerClient,
   threadId: string,
   signal: AbortSignal | undefined,
+  interrupted: boolean,
 ) =>
   Effect.tryPromise({
     try: () => {
       if (!client.waitForThreadIdle) return Promise.resolve(null)
       return waitWithSignal(
         client.waitForThreadIdle(threadId, {
-          quietMs: parseNonNegativeInteger(process.env.CODEX_APP_SERVER_THREAD_IDLE_QUIET_MS, 1000),
+          quietMs: interrupted ? 0 : parseNonNegativeInteger(process.env.CODEX_APP_SERVER_THREAD_IDLE_QUIET_MS, 1000),
           timeoutMs: parseNonNegativeInteger(process.env.CODEX_APP_SERVER_THREAD_IDLE_TIMEOUT_MS, 0),
           signal,
         }),
@@ -1218,6 +1419,7 @@ const runCodexEffectPromise = async <A>(effect: Effect.Effect<A, CodexRunnerErro
 }
 
 type CodexAppServerAdapterState = {
+  currentEffort?: string
   threadId?: string
   turnId?: string
   finalTurn: Turn | null
@@ -1238,6 +1440,7 @@ const runCodexAppServerAdapterEffect = ({
   state,
   reportStartupPhase,
   logger,
+  now,
 }: {
   spec: AgentRunnerSpec
   adapter: CodexAppServerAdapterConfig
@@ -1245,6 +1448,7 @@ const runCodexAppServerAdapterEffect = ({
   state: CodexAppServerAdapterState
   reportStartupPhase: ReportStartupPhase
   logger: CodexAppServerOptions['logger']
+  now: () => Date
 }) =>
   Effect.gen(function* () {
     yield* throwIfCancelledEffect(options.abortSignal)
@@ -1257,14 +1461,111 @@ const runCodexAppServerAdapterEffect = ({
     })
     yield* throwIfCancelledEffect(options.abortSignal)
 
-    const prompt = yield* resolvePromptEffect(spec, adapter, runPayload)
+    const prompt = yield* resolvePromptEffect(adapter)
     const baseInstructions = yield* readSystemPromptInstructionsEffect(adapter, spec, runPayload, options.abortSignal)
-    const developerInstructions = renderOptionalTemplate(adapter.developerInstructions, spec, runPayload)
+    const developerInstructions = nonBlankStringPreserve(adapter.developerInstructions)
     const goal = mergeGoals(normalizeGoal(runPayload.goal), spec.goal, adapter.goal)
     const binaryPath = resolveCodexBinaryPath(adapter)
 
+    const recovery = options.recovery
+    const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(process.env, recovery.fence) : null
+    const recoveryCapabilities = recovery ? resolveCodexRecoveryCapabilities(recovery) : null
+    const inspectNative = recovery?.inspectNativeSession ?? inspectCodexNativeSession
+    let checkpointRevision: string | null = null
+    let checkpointState: SessionCheckpoint | null = null
+    let checkpointTurns: TurnIdentity[] = []
+    let pendingApprovals: PendingApprovalRecord[] = []
+    let currentResultRef: OpaqueArtifactReference | undefined
+    let currentOperation: LogicalOperationIdentity | undefined
+    let writerFenceRejected = false
+    let activeTurnToolCalls = new Map<string, ToolCallIdentity>()
+    let checkpointChain: Promise<void> = Promise.resolve()
+    let checkpointAsyncError: unknown
+
+    const isFenceRejectionCode = (code: SessionRecoveryRefusalCode) =>
+      code === 'stale_writer_fence' ||
+      code === 'fence_agent_run_mismatch' ||
+      code === 'fence_workspace_mismatch' ||
+      code === 'provider_mismatch'
+
+    const saveRecoveryCheckpoint = async (
+      status: SessionCheckpointStatus,
+      patch?: { readonly refusalReason?: SessionRecoveryRefusalCode; readonly signal?: AbortSignal },
+    ): Promise<void> => {
+      if (!recovery || !recoveryFence || !recoveryCapabilities || writerFenceRejected) return
+      const checkpoint: SessionCheckpoint = {
+        schemaVersion: SESSION_CHECKPOINT_SCHEMA_VERSION,
+        provider: 'codex-app-server',
+        fence: recoveryFence,
+        ...(state.threadId ? { conversationId: state.threadId } : {}),
+        status,
+        ...(currentResultRef ? { resultRef: currentResultRef } : {}),
+        ...(currentOperation ? { currentOperation } : {}),
+        turns: checkpointTurns,
+        steering: state.steering?.exportRecoveryState() ?? checkpointState?.steering ?? EMPTY_STEERING_RECOVERY_STATE,
+        pendingApprovals,
+        capabilities: recoveryCapabilities,
+        updatedAt: now().toISOString(),
+        ...(patch?.refusalReason ? { refusalReason: patch.refusalReason } : {}),
+      }
+      try {
+        const saved = await recovery.checkpointStore.save(checkpoint, {
+          expectedRevision: checkpointRevision,
+          signal: patch?.signal ?? options.abortSignal,
+        })
+        checkpointRevision = saved.revision
+        checkpointState = saved.checkpoint
+      } catch (error) {
+        if (isDurableSessionRecoveryError(error) && isFenceRejectionCode(error.code)) {
+          writerFenceRejected = true
+        }
+        throw error
+      }
+    }
+
+    const runRecoveryEffect = <A>(fn: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: fn,
+        catch: (cause) =>
+          isCodexRunnerError(cause)
+            ? cause
+            : new CodexRunnerTurnError({
+                operation: 'start-turn',
+                threadId: state.threadId,
+                turnId: state.turnId,
+                cause,
+              }),
+      })
+
+    if (recovery && recoveryFence) {
+      yield* runRecoveryEffect(async () => {
+        const loaded = await recovery.checkpointStore.load(recoveryFence, options.abortSignal)
+        if (!loaded) return
+        assertJournalSafeCheckpoint(loaded.checkpoint)
+        checkpointRevision = loaded.revision
+        checkpointState = loaded.checkpoint
+        checkpointTurns = [...loaded.checkpoint.turns]
+        pendingApprovals = [...loaded.checkpoint.pendingApprovals]
+        currentResultRef = loaded.checkpoint.resultRef
+        currentOperation = loaded.checkpoint.currentOperation
+        if (loaded.checkpoint.conversationId) {
+          state.threadId = loaded.checkpoint.conversationId
+        }
+        state.steering?.hydrateRecoveryState(loaded.checkpoint.steering)
+      })
+    }
+
     const steering = state.steering
-    const codexSteering = steering ? createCodexSteering(steering) : undefined
+    const codexSteering = steering
+      ? createCodexSteering(
+          steering,
+          () => state.threadId,
+          (effort) => {
+            state.currentEffort = effort
+            state.telemetry?.setEffort(effort)
+          },
+        )
+      : undefined
     const clientOptions: CodexAppServerOptions = {
       binaryPath,
       cliConfigOverrides: adapter.cliConfigOverrides,
@@ -1272,7 +1573,7 @@ const runCodexAppServerAdapterEffect = ({
       sandbox: adapter.sandbox,
       approval: adapter.approval,
       defaultModel: adapter.model,
-      defaultEffort: adapter.effort,
+      defaultEffort: state.currentEffort,
       threadConfig: renderThreadConfig(adapter.threadConfig, spec, runPayload) as CodexAppServerOptions['threadConfig'],
       experimentalRawEvents: adapter.experimentalRawEvents,
       persistExtendedHistory: adapter.persistExtendedHistory,
@@ -1280,7 +1581,27 @@ const runCodexAppServerAdapterEffect = ({
       onNotification: (notification) => {
         state.telemetry?.observe(notification)
         codexSteering?.observe(notification)
+        if (recovery) {
+          const tool = extractCodexToolCallFromNotification(notification)
+          if (tool) activeTurnToolCalls.set(tool.toolCallId, tool)
+        }
       },
+      ...(recovery && recoveryFence
+        ? {
+            onApprovalLifecycle: (event) => {
+              pendingApprovals = applyCodexApprovalLifecycle(pendingApprovals, event, {
+                attemptGeneration: recoveryFence.attemptGeneration,
+                operationId: currentOperation?.operationId,
+                nowIso: now().toISOString(),
+              })
+              checkpointChain = checkpointChain
+                .then(() => saveRecoveryCheckpoint(event.phase === 'requested' ? 'waiting_for_approval' : 'running'))
+                .catch((error) => {
+                  checkpointAsyncError ??= error
+                })
+            },
+          }
+        : {}),
       logger,
     }
 
@@ -1324,68 +1645,287 @@ const runCodexAppServerAdapterEffect = ({
     state.readDiff = yield* Effect.promise(() =>
       createWorkspaceDiffReader(clientOptions.cwd ?? null, options.abortSignal),
     )
-    const resumeGoal = codexSteering?.bind(state.client, Boolean(goal), () => state.threadId)
+    const controls = codexSteering?.bind(state.client, Boolean(goal))
     steering?.start()
 
-    const turnOptions: CodexAppServerTurnOptions = {
-      model: adapter.model,
-      cwd: clientOptions.cwd,
-      threadId: adapter.threadId,
-      effort: adapter.effort,
-      baseInstructions,
-      developerInstructions,
-      goal,
-    }
     const boundary = () =>
       Effect.tryPromise({
-        try: () => steering?.boundary() ?? Promise.resolve([]),
+        try: () =>
+          controls?.boundary(state.finalTurn?.status === 'interrupted', options.abortSignal) ??
+          Promise.resolve({ directives: [], prompt: '' }),
         catch: (cause) => new CodexRunnerTurnError({ operation: 'wait-for-steering', cause }),
       })
     const resumeSuspendedGoal = () =>
       Effect.tryPromise({
-        try: () => resumeGoal?.(options.abortSignal) ?? Promise.resolve(false),
+        try: () => controls?.resumeGoal(options.abortSignal) ?? Promise.resolve(false),
         catch: (cause) => new CodexRunnerTurnError({ operation: 'resume-goal', cause }),
       })
-    let directives = yield* boundary()
-    let nextPrompt: string | null = directives.length
-      ? `${prompt}
-
-${steeringPrompt(directives)}`
-      : prompt
+    let pending = yield* boundary()
+    let nextPrompt: string | null = pending.prompt ? `${prompt}\n\n${pending.prompt}` : prompt
     let lastExplicitTurnId: string | undefined
+    let turnCounter = 0
+    let skipResultCheckpoint = false
     while (true) {
       yield* throwIfCancelledEffect(options.abortSignal, state.threadId, state.turnId)
       if (nextPrompt !== null) {
-        const turnStarted = performance.now()
-        const response = yield* startTurnStreamEffect(
-          state.client,
-          nextPrompt,
-          state.threadId ? { ...turnOptions, threadId: state.threadId, goal: undefined } : turnOptions,
-          options.abortSignal,
-        ).pipe(
-          Effect.tapError(() =>
-            Effect.sync(() => steering?.settle(directives, 'rejected', 'Follow-up turn did not start')),
-          ),
-        )
-        if (lastExplicitTurnId === undefined) reportStartupPhase('first_turn_started', turnStarted)
-        state.threadId = response.threadId
-        state.turnId = lastExplicitTurnId = response.turnId
-        codexSteering?.turnStarted(response.threadId, response.turnId)
-        steering?.settle(directives, 'applied')
-        if (resumeGoal) yield* resumeSuspendedGoal()
-        const completion = yield* consumeTurnStreamEffect({
-          stream: response.stream,
-          signal: options.abortSignal,
-          threadId: response.threadId,
-          turnId: response.turnId,
-        })
-        codexSteering?.turnCompleted(response.threadId, response.turnId)
-        state.finalTurn = completion.turn
-        state.responseText = completion.responseText
-        state.responseTruncated = completion.responseTruncated
+        const operationId = turnCounter === 0 ? (recovery?.operationId ?? 'turn-1') : `steering-turn-${turnCounter + 1}`
+        turnCounter += 1
+        let activeTurnIndex: number | undefined
+        let clientUserMessageId: string | undefined
+        let reconciledWithoutStart = false
+
+        if (recovery && recoveryFence && recoveryCapabilities) {
+          const preparation = yield* runRecoveryEffect(async () => {
+            if (checkpointState?.steering.paused && !steering) {
+              throw new DurableSessionRecoveryError(
+                'needs_reconciliation',
+                'Recovered Codex session is paused without an active steering transport to lift the pause gate',
+              )
+            }
+            const inputDigest = computeCanonicalInputDigest({
+              provider: spec.provider,
+              adapter: 'codex-app-server',
+              model: adapter.model ?? null,
+              effort: state.currentEffort ?? null,
+              cwd: clientOptions.cwd ?? null,
+              operationId,
+              prompt: nextPrompt,
+            })
+            const operation: LogicalOperationIdentity = {
+              agentRunUid: recoveryFence.agentRunUid,
+              operationId,
+              inputDigest,
+            }
+
+            let resultBodyVerified = false
+            let reusedResult:
+              | { threadId?: string; turnId?: string; responseText: string; responseTruncated: boolean }
+              | undefined
+            const matchedCompletedTurn = checkpointState?.turns.findLast(
+              (turn) => turn.operationId === operationId && turn.status === 'completed',
+            )
+            const matchedCurrentOp =
+              checkpointState?.currentOperation?.operationId === operationId
+                ? checkpointState.currentOperation
+                : undefined
+            const matchingResultRef = matchedCurrentOp
+              ? (matchedCompletedTurn?.resultRef ?? checkpointState?.resultRef)
+              : matchedCompletedTurn?.resultRef
+            const inputDigestMatches =
+              (!matchedCurrentOp || matchedCurrentOp.inputDigest === inputDigest) &&
+              (!matchedCompletedTurn || matchedCompletedTurn.inputDigest === inputDigest)
+            const isCompletedOperation =
+              Boolean(matchedCompletedTurn || (matchedCurrentOp && checkpointState?.status === 'completed')) &&
+              checkpointState?.status !== 'needs_reconciliation'
+
+            if (isCompletedOperation && inputDigestMatches && matchingResultRef) {
+              if (!recovery.checkpointStore.getResultBlob) {
+                throw new DurableSessionRecoveryError(
+                  'missing_result_body',
+                  `Completed operation ${operationId} cannot verify its result body without getResultBlob`,
+                )
+              }
+              const rawBody = await recovery.checkpointStore.getResultBlob(
+                { fence: recoveryFence, ref: matchingResultRef },
+                options.abortSignal,
+              )
+              const verifiedBytes = verifyArtifactBodyIntegrity(rawBody, matchingResultRef, 'result')
+              let parsedBody: unknown
+              try {
+                parsedBody = JSON.parse(new TextDecoder().decode(verifiedBytes))
+              } catch (error) {
+                throw new DurableSessionRecoveryError(
+                  'result_digest_mismatch',
+                  `Verified result body for operation ${operationId} is not valid JSON`,
+                  { cause: error },
+                )
+              }
+              if (!isRecord(parsedBody) || typeof parsedBody.responseText !== 'string') {
+                throw new DurableSessionRecoveryError(
+                  'result_digest_mismatch',
+                  `Verified result body for operation ${operationId} is missing responseText`,
+                )
+              }
+              reusedResult = {
+                threadId: nonEmptyString(parsedBody.threadId) ?? checkpointState?.conversationId,
+                turnId: nonEmptyString(parsedBody.turnId) ?? matchedCompletedTurn?.turnId,
+                responseText: parsedBody.responseText,
+                responseTruncated: parsedBody.responseTruncated === true,
+              }
+              resultBodyVerified = true
+            }
+
+            const candidateThreadId = checkpointState?.conversationId ?? state.threadId ?? adapter.threadId
+            let nativeState: NativeSessionInspection | null = null
+            if (candidateThreadId && !resultBodyVerified) {
+              if (recoveryCapabilities.nativeStateInspection) {
+                nativeState = await inspectNative({
+                  client: state.client!,
+                  threadId: candidateThreadId,
+                  signal: options.abortSignal,
+                })
+              } else {
+                nativeState = {
+                  provider: 'codex-app-server',
+                  available: false,
+                  unavailableReason: 'native_state_inspection_disabled',
+                  conversationId: candidateThreadId,
+                  sessionExists: false,
+                  waitingOnApproval: false,
+                  waitingOnUserInput: false,
+                  unresolvedToolCallIds: [],
+                  observedOperationCorrelationIds: [],
+                }
+              }
+            }
+
+            const decision = evaluateSessionRecovery({
+              capabilities: recoveryCapabilities,
+              fence: recoveryFence,
+              operation,
+              checkpoint: checkpointState,
+              explicitResumeConversationId: state.threadId ?? adapter.threadId,
+              nativeState,
+              resultBodyVerified,
+              canReadAuthoritativeTurnResult: Boolean(state.client?.getTurnItems),
+            })
+
+            if (decision.action === 'refuse') {
+              if (isFenceRejectionCode(decision.code)) {
+                writerFenceRejected = true
+              } else if (decision.canPersistNeedsReconciliation && checkpointState) {
+                await saveRecoveryCheckpoint('needs_reconciliation', { refusalReason: decision.code })
+              }
+              throw new DurableSessionRecoveryError(decision.code, decision.message)
+            }
+
+            return { decision, operation, reusedResult }
+          })
+
+          if (preparation.decision.action === 'reuse_completed_result' && preparation.reusedResult) {
+            state.threadId = preparation.reusedResult.threadId ?? preparation.decision.conversationId ?? state.threadId
+            state.turnId = preparation.reusedResult.turnId ?? state.turnId
+            state.responseText = preparation.reusedResult.responseText
+            state.responseTruncated = preparation.reusedResult.responseTruncated
+            skipResultCheckpoint = true
+            break
+          }
+
+          if (preparation.decision.action === 'reconcile_completed_turn') {
+            const reconciledThreadId = preparation.decision.conversationId
+            const reconciledTurnId = preparation.decision.turnId
+            if (!reconciledTurnId) {
+              return yield* Effect.fail(
+                new DurableSessionRecoveryError(
+                  'ambiguous_turn_start',
+                  `Reconciled Codex turn for operation ${operationId} is missing an authoritative turnId`,
+                ),
+              )
+            }
+            const reconciled = yield* runRecoveryEffect(() =>
+              reconcileCodexCompletedTurnResult({
+                client: state.client!,
+                threadId: reconciledThreadId,
+                turnId: reconciledTurnId,
+                signal: options.abortSignal,
+              }),
+            )
+            state.threadId = reconciledThreadId
+            state.turnId = lastExplicitTurnId = reconciledTurnId
+            state.responseText = reconciled.responseText
+            state.responseTruncated = reconciled.responseTruncated
+            currentOperation = preparation.operation
+            const matchedIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === operationId)
+            if (matchedIdx >= 0 && checkpointTurns[matchedIdx]) {
+              checkpointTurns[matchedIdx] = {
+                ...checkpointTurns[matchedIdx]!,
+                turnId: reconciledTurnId,
+                status: 'completed',
+                finishedAt: now().toISOString(),
+                toolCalls: reconciled.toolCalls,
+              }
+            }
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('idle'))
+            reconciledWithoutStart = true
+          } else {
+            if (preparation.decision.action === 'resume_turn') {
+              state.threadId = preparation.decision.conversationId
+            }
+            clientUserMessageId = buildCodexClientCorrelationId(recoveryFence.agentRunUid, operationId)
+            currentOperation = preparation.operation
+            activeTurnToolCalls = new Map()
+            activeTurnIndex = checkpointTurns.length
+            checkpointTurns.push({
+              operationId: preparation.operation.operationId,
+              inputDigest: preparation.operation.inputDigest,
+              turnSequence: activeTurnIndex + 1,
+              status: 'starting',
+              clientCorrelationId: clientUserMessageId,
+              startedAt: now().toISOString(),
+              toolCalls: [],
+            })
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('starting'))
+          }
+        }
+
+        if (!reconciledWithoutStart) {
+          const turnStarted = performance.now()
+          const response = yield* startTurnStreamEffect(
+            state.client,
+            nextPrompt,
+            {
+              model: adapter.model,
+              cwd: clientOptions.cwd,
+              baseInstructions,
+              developerInstructions,
+              threadId: state.threadId ?? adapter.threadId,
+              effort: state.currentEffort,
+              goal: state.threadId ? undefined : goal,
+              ...(clientUserMessageId ? { clientUserMessageId } : {}),
+            },
+            options.abortSignal,
+          ).pipe(
+            Effect.tapError(() =>
+              Effect.promise(() => checkpointChain.catch(() => undefined)).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => steering?.settle(pending.directives, 'rejected', 'Follow-up turn did not start')),
+                ),
+              ),
+            ),
+          )
+          if (lastExplicitTurnId === undefined) reportStartupPhase('first_turn_started', turnStarted)
+          state.threadId = response.threadId
+          state.turnId = lastExplicitTurnId = response.turnId
+          if (recovery && activeTurnIndex !== undefined && checkpointTurns[activeTurnIndex]) {
+            checkpointTurns[activeTurnIndex] = {
+              ...checkpointTurns[activeTurnIndex]!,
+              turnId: response.turnId,
+              status: 'in_progress',
+            }
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('running'))
+          }
+          codexSteering?.turnStarted(response.threadId, response.turnId)
+          steering?.settle(pending.directives, 'applied')
+          if (controls) yield* resumeSuspendedGoal()
+          const completion = yield* consumeTurnStreamEffect({
+            stream: response.stream,
+            signal: options.abortSignal,
+            threadId: response.threadId,
+            turnId: response.turnId,
+          }).pipe(Effect.tapError(() => Effect.promise(() => checkpointChain.catch(() => undefined))))
+          codexSteering?.turnCompleted(response.threadId, response.turnId)
+          state.finalTurn = completion.turn
+          state.responseText = completion.responseText
+          state.responseTruncated = completion.responseTruncated
+        }
       }
       const threadId = state.threadId!
-      const idleResult = yield* waitForThreadIdleEffect(state.client, threadId, options.abortSignal)
+      const idleResult = yield* waitForThreadIdleEffect(
+        state.client,
+        threadId,
+        options.abortSignal,
+        Boolean(steering && state.finalTurn?.status === 'interrupted'),
+      )
       if (idleResult?.lastTurn) {
         let finalTurn = idleResult.lastTurn
         state.turnId = finalTurn.id
@@ -1419,9 +1959,57 @@ ${steeringPrompt(directives)}`
         }
       }
 
+      if (recovery && checkpointTurns.length > 0) {
+        yield* runRecoveryEffect(async () => {
+          await checkpointChain
+          if (checkpointAsyncError) {
+            const asyncError = checkpointAsyncError
+            checkpointAsyncError = undefined
+            throw asyncError
+          }
+          const latestIndex = checkpointTurns.length - 1
+          const latestTurnRecord = checkpointTurns[latestIndex]
+          if (latestTurnRecord && latestTurnRecord.status !== 'completed') {
+            const finalItemsSummary =
+              state.finalTurn?.itemsView === 'full' ? summarizeCodexTurnItems(state.finalTurn.items).toolCalls : null
+            const mergedToolCalls = finalItemsSummary ?? [...activeTurnToolCalls.values()]
+            const hasUnfinishedTool = mergedToolCalls.some(
+              (tool) => tool.status === 'in_progress' || tool.status === 'unknown',
+            )
+            const nextStatus: TurnIdentity['status'] = hasUnfinishedTool
+              ? 'unknown'
+              : state.finalTurn?.status === 'failed'
+                ? 'failed'
+                : state.finalTurn?.status === 'interrupted'
+                  ? 'interrupted'
+                  : state.finalTurn?.status === 'inProgress'
+                    ? 'in_progress'
+                    : 'completed'
+            checkpointTurns[latestIndex] = {
+              ...latestTurnRecord,
+              ...(state.turnId ? { turnId: state.turnId } : {}),
+              status: nextStatus,
+              finishedAt: now().toISOString(),
+              toolCalls: mergedToolCalls,
+            }
+            const nextCheckpointStatus: SessionCheckpointStatus = hasUnfinishedTool
+              ? 'needs_reconciliation'
+              : nextStatus === 'completed'
+                ? 'idle'
+                : nextStatus === 'interrupted'
+                  ? 'cancelled'
+                  : 'failed'
+            await saveRecoveryCheckpoint(
+              nextCheckpointStatus,
+              hasUnfinishedTool ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+            )
+          }
+        })
+      }
+
       if (!steering) break
-      directives = yield* boundary()
-      if (directives.length) nextPrompt = steeringPrompt(directives)
+      pending = yield* boundary()
+      if (pending.prompt) nextPrompt = pending.prompt
       else if (yield* resumeSuspendedGoal()) nextPrompt = null
       else break
     }
@@ -1435,25 +2023,45 @@ ${steeringPrompt(directives)}`
 
     yield* throwIfCancelledEffect(options.abortSignal, state.threadId, state.turnId)
 
+    const resultPayload = {
+      schemaVersion: 'agents.proompteng.ai/result/v1',
+      threadId: state.threadId,
+      turnId: state.turnId,
+      responseText: state.responseText,
+      responseTruncated: state.responseTruncated,
+      trajectory: state.telemetry?.trajectorySummary(),
+    }
+
+    if (recovery && recoveryFence && !skipResultCheckpoint) {
+      yield* runRecoveryEffect(async () => {
+        if (recovery.checkpointStore.putResultBlob && currentOperation) {
+          currentResultRef = await recovery.checkpointStore.putResultBlob(
+            {
+              fence: recoveryFence,
+              operationId: currentOperation.operationId,
+              body: new TextEncoder().encode(`${stringifyRunnerOutput(resultPayload, 2)}\n`),
+              contentType: 'application/json',
+            },
+            options.abortSignal,
+          )
+          const latestIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === currentOperation?.operationId)
+          if (latestIdx >= 0 && checkpointTurns[latestIdx]) {
+            checkpointTurns[latestIdx] = {
+              ...checkpointTurns[latestIdx]!,
+              resultRef: currentResultRef,
+            }
+          }
+        }
+        await saveRecoveryCheckpoint('completed')
+      })
+    }
+
     if (spec.artifacts?.resultPath) {
       const resultPath = spec.artifacts.resultPath
       yield* Effect.tryPromise({
         try: async () => {
           await ensureFileDirectory(resultPath)
-          await writeFile(
-            resultPath,
-            `${stringifyRunnerOutput(
-              {
-                schemaVersion: 'agents.proompteng.ai/result/v1',
-                threadId: state.threadId,
-                turnId: state.turnId,
-                responseText: state.responseText,
-                responseTruncated: state.responseTruncated,
-              },
-              2,
-            )}\n`,
-            { mode: 0o600 },
-          )
+          await writeFile(resultPath, `${stringifyRunnerOutput(resultPayload, 2)}\n`, { mode: 0o600 })
         },
         catch: (cause) => new CodexRunnerArtifactError({ operation: 'write-result', cause }),
       })
@@ -1482,6 +2090,7 @@ export const runCodexAppServerAdapter = async (
     errorMessage = errorMessage ? `${errorMessage}; ${message}` : message
   }
   const state: CodexAppServerAdapterState = {
+    currentEffort: adapter.effort,
     finalTurn: null,
     responseText: '',
     responseTruncated: false,
@@ -1551,8 +2160,9 @@ export const runCodexAppServerAdapter = async (
     }
     const diskLimit = Number(process.env.AGENTS_RUNNER_DISK_LIMIT_BYTES)
     state.telemetry = createRunnerTelemetry({
+      cwd: adapter.cwd,
       model: adapter.model,
-      effort: adapter.effort,
+      effort: state.currentEffort,
       now,
       podName: process.env.AGENT_RUN_POD_NAME,
       run: run
@@ -1590,13 +2200,14 @@ export const runCodexAppServerAdapter = async (
     if (steeringTransport) {
       state.steering = createRunnerSteering({
         ...state.telemetry.forSteering(steeringTransport),
+        supportsEffort: true,
         signal: options.abortSignal,
         pollIntervalMs: options.steeringPollIntervalMs,
       })
     }
     void state.telemetry.start()
     exitCode = await runCodexEffectPromise(
-      runCodexAppServerAdapterEffect({ spec, adapter, options, state, reportStartupPhase, logger }),
+      runCodexAppServerAdapterEffect({ spec, adapter, options, state, reportStartupPhase, logger, now }),
     )
   } catch (error) {
     let runnerError = options.abortSignal?.aborted
@@ -1634,12 +2245,7 @@ export const runCodexAppServerAdapter = async (
           return new CodexRunnerLogError({ operation: 'close-log', path: logPath, cause })
         }
       }
-      const resultKey = state.outputArtifacts.find((artifact) => artifact.name === 'runner-result')?.key
-      if (resultKey && logPath) {
-        state.outputArtifacts = state.outputArtifacts.map((artifact) =>
-          artifact.name === 'runner-log' ? { ...artifact, key: `${resultKey}${RUNNER_LOG_SUFFIX}` } : artifact,
-        )
-      }
+      state.outputArtifacts = withDerivedRunnerLogKey(state.outputArtifacts, Boolean(logPath))
       const upload = options.uploadArtifacts ?? uploadOutputArtifacts
       const uploadMatching = async (isLog: boolean, uploadSignal: AbortSignal) => {
         const artifacts = state.outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)
@@ -1698,7 +2304,7 @@ export const runCodexAppServerAdapter = async (
         ? { turnError: describeTurnError(state.finalTurn) }
         : {}),
       ...(adapter.model ? { model: adapter.model } : {}),
-      ...(adapter.effort ? { effort: adapter.effort } : {}),
+      ...(state.currentEffort ? { effort: state.currentEffort } : {}),
       ...(adapter.cwd !== undefined ? { cwd: adapter.cwd } : {}),
       ...(state.responseText || state.responseTruncated
         ? {

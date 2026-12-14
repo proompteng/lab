@@ -338,7 +338,7 @@ const independentCanonical = (value: unknown): string => {
 }
 const sha256 = (value: unknown) => createHash('sha256').update(independentCanonical(value)).digest('hex')
 
-test('uses canary-scoped credentials only for the verified shadow account', () =>
+test('uses canary-scoped credentials only for the verified paper account', () =>
   fixture(async (dir) => {
     const broker = mock({ scopedAccountId: accountId })
     const receipt = verify(await broker.run(join(dir, 'isolated.json'), ['--mode', 'shadow']))
@@ -350,8 +350,20 @@ test('uses canary-scoped credentials only for the verified shadow account', () =
     rejected(await mismatch.run(join(dir, 'mismatch.json')), 'Paper account ID does not match the expected account')
     expect(mismatch.calls.at(-1)?.url.pathname).toBe('/v2/account')
     expect(mismatch.calls.every(({ method }) => method === 'GET')).toBe(true)
-    rejected(await broker.run(join(dir, 'submit.json'), paper), 'isolated credentials can only run in shadow mode')
-    expect(await readdir(dir)).toEqual(['isolated.json'])
+
+    rejected(
+      await broker.run(join(dir, 'wrong-confirm.json'), ['--mode', 'paper-submit', '--confirm-paper-account', otherId]),
+      'Isolated paper-submit requires --confirm-paper-account to match the bound sleeve account ID',
+    )
+    expect(broker.posts).toEqual([])
+
+    const submitted = verify(await broker.run(join(dir, 'submit.json'), paper))
+    expect(submitted.mode).toBe(Mode.PaperSubmit)
+    expect(submitted.reconciliation.account.id).toBe(accountId)
+    expect(broker.posts.length).toBe(submitted.plan.orders.length)
+    expect((await readdir(dir)).filter((name) => name.endsWith('submissions.jsonl')).length).toBe(
+      submitted.plan.orders.length > 0 ? 1 : 0,
+    )
   }))
 
 test('defaults to shadow and rejects ambiguous or unsafe options', () => {
@@ -548,6 +560,27 @@ test('suppresses orders inside the absolute ten-point band and on non-review ses
     expect(next.signals.targetWeights).toEqual(first.signals.targetWeights)
     expect(next.plan.orders).toEqual([])
     expect(offDate.posts).toEqual([])
+
+    const bootstrapEmpty = mock({ prior: reviewIndex + 1, scopedAccountId: accountId })
+    const bootstrapped = verify(
+      await bootstrapEmpty.run(join(dir, 'bootstrap-empty.json'), [...paper, '--bootstrap-empty-book']),
+    )
+    expect(bootstrapped.signals.reviewDue).toBe(false)
+    expect(bootstrapped.plan.rebalanceDue).toBe(true)
+    expect(bootstrapped.plan.orders.length).toBeGreaterThan(0)
+    expect(bootstrapEmpty.posts).toEqual(bootstrapped.plan.orders.map(({ request }) => request))
+
+    const bootstrapFunded = mock({
+      prior: reviewIndex + 1,
+      scopedAccountId: accountId,
+      positions: [position('SHY', 10)],
+    })
+    const funded = verify(
+      await bootstrapFunded.run(join(dir, 'bootstrap-funded.json'), [...paper, '--bootstrap-empty-book']),
+    )
+    expect(funded.plan.rebalanceDue).toBe(false)
+    expect(funded.plan.orders).toEqual([])
+    expect(bootstrapFunded.posts).toEqual([])
   }))
 
 test('coexists without selling excluded inventory, caps sleeve/account gross and never spends pending sells', () =>

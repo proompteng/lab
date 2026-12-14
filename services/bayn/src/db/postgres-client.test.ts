@@ -14,7 +14,7 @@ test('PostgreSQL trace targets match deadline sockets and URL startup identity',
   const line = stdout.split('\n').find((value) => value.startsWith('POSTGRES_SOCKET_RESULT='))
   if (line === undefined) throw new Error(`PostgreSQL socket worker returned no result: ${stdout}`)
   expect(JSON.parse(line.slice('POSTGRES_SOCKET_RESULT='.length))).toEqual({
-    cases: ['tcp', 'tls', 'unix', 'target-overrides', 'encoded-target'],
-    sockets: 10,
+    cases: ['tcp', 'tls', 'tls-servername', 'unix', 'target-overrides', 'encoded-target'],
+    sockets: 12,
   })
 })

@@ -7,7 +7,7 @@ import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { JevInstructionsSchema } from '@/src/jev/instructions-contract'
 import { jevInstructions } from '@/src/jev/instructions'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { jevInstructionVariantParameterHash, jevBehaviorHash } from '@/src/jev/protocol'
 import { strictParseOptions } from '@/src/schemas'
 import {
   JevCompilerDependencyReceiptSchema,
@@ -106,7 +106,7 @@ export const buildJevInstructionVariant = (
         path.join(root, 'services/bayn/src/jev/instructions.ts'),
         spec.instructions,
       )
-      const parameterHash = yield* Effect.fromResult(canonicalHashV1Result(defaultJevProtocolDocument))
+      const parameterHash = yield* Effect.fromResult(jevInstructionVariantParameterHash(spec.instructions))
       yield* fs.makeDirectory(outputDirectory, { mode: 0o700 })
       // Bun's build API has no cancellation handle. Await its bounded local build before allowing interruption.
       const result = yield* Effect.uninterruptible(

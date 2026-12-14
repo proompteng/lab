@@ -297,6 +297,13 @@ once, check full and partial final pages and an empty catalog, reject malformed,
 and change authorized discovery between pages while asserting zero execution dispatches or lookups. Production cluster
 acceptance is a distinct rollout gate.
 
+## Atuin connector
+
+The `atuin` connector exposes filtered command examples to an authorized Tengri workspace through a dedicated
+Relay JWT audience. The `atuin/lab` target has separate read and contribute actions. Discovery, permission
+assignment, proof binding and revocation use the standard platform flow. The Atuin key stays in the Agents
+memory gateway. See [Tengri setup and verification](../agents/scripts/history/README.md#connect-a-retained-tengri-workspace).
+
 ## AgentRun connector
 
 `agents` is the first enrolled MCP mutation provider. The existing Agents service serves `/mcp/relay/lab`; no extra

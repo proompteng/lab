@@ -7,7 +7,7 @@ import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import type { IntradaySnapshotFailure } from '../intraday/model'
 import { reproduceSimulatedSnapshot, reproduceStrategySnapshot, reproduceStreamingSnapshot } from './replay'
-import { constructSimulatedSnapshot, type StrategyMarketSnapshot } from './snapshot'
+import { constructSimulatedSnapshot, constructStreamingSnapshot, type StrategyMarketSnapshot } from './snapshot'
 
 const hash = (input: unknown) => Result.getOrThrow(canonicalHashV1Result(input))
 const canonical = (input: unknown) => Result.getOrThrow(canonicalJsonV1Result(input))
@@ -18,6 +18,64 @@ const fixtures: Array<() => StrategyMarketSnapshot> = [
     return Result.getOrThrow(constructSimulatedSnapshot(cursor, source, query))
   },
 ]
+
+test.each(fixtures)('snapshot and delivery hashes match the independent canonical v1 encoding: %p', (fixture) => {
+  const snapshot = fixture()
+  const { contentHash, snapshotId, ...material } = snapshot.manifest
+  expect(contentHash).toBe(hash(material))
+  expect(snapshotId).toBe(hash({ ...material, contentHash }))
+  expect(material.barsContentHash).toBe(hash(snapshot.bars))
+  expect(material.quotesContentHash).toBe(hash(snapshot.quotes))
+  expect(material.tradesContentHash).toBe(hash(snapshot.trades))
+  const coordinate = (topic: string, partition: number, offset: string) => `${topic}:${partition}:${offset}`
+  const records = new Map(
+    [...snapshot.bars, ...snapshot.quotes, ...snapshot.trades].map((record) => [
+      coordinate(record.sourceTopic, record.sourcePartition, record.sourceOffset),
+      record,
+    ]),
+  )
+  for (const receipt of material.streaming.records) {
+    const record = records.get(coordinate(receipt.sourceTopic, receipt.sourcePartition, receipt.sourceOffset))
+    expect(receipt.contentHash).toBe(hash(record))
+  }
+})
+
+test('an invalid bar retains its canonical array path and rejects before receipt hashing', () => {
+  const { cut, query, snapshot } = streamingFixture()
+  const first = snapshot.bars[0]
+  if (first === undefined) throw new Error('Expected a fixture bar')
+  const bars = new Map(cut.projection.bars)
+  bars.set(
+    first.symbol,
+    (bars.get(first.symbol) ?? []).map((entry) =>
+      entry.value.sourceOffset === first.sourceOffset
+        ? { ...entry, value: { ...entry.value, extra: Number.NaN } }
+        : entry,
+    ),
+  )
+  expect(constructStreamingSnapshot({ ...cut, projection: { ...cut.projection, bars } }, query)).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      reason: 'hash',
+      message: 'Streaming input is not canonical',
+      cause: { _tag: 'CanonicalJsonFailure', path: '$[0].extra', reason: 'non-finite-number' },
+    },
+  })
+})
+
+test('generated manifest validation still rejects excess retained evidence fields', () => {
+  const { cut, query } = streamingFixture()
+  const features = new Map(
+    [...cut.projection.features].map(([symbol, history]) => [
+      symbol,
+      history.map((entry) => ({ ...entry, value: { ...entry.value, extra: true } })),
+    ]),
+  )
+  expect(constructStreamingSnapshot({ ...cut, projection: { ...cut.projection, features } }, query)).toMatchObject({
+    _tag: 'Failure',
+    failure: { reason: 'watermark', message: 'Market snapshot manifest violates its retained schema' },
+  })
+})
 
 const different = (input: unknown): unknown => {
   if (typeof input === 'string') return `${input}0`

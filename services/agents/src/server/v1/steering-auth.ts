@@ -1,11 +1,32 @@
 import { AuthorizationV1Api, type V1ResourceAttributes } from '@kubernetes/client-node'
 
-import { STEERING_AUDIENCE } from '../../steering/schema'
+import {
+  STEERING_ATTEMPT_GENERATION_HEADER,
+  STEERING_AUDIENCE,
+  STEERING_WORKSPACE_UID_HEADER,
+  steeringNamespaceSchema,
+  steeringRunNameSchema,
+} from '../../steering/schema'
 import { createKubernetesTokenReviewer, type TokenReviewIdentity } from '../../linear-mcp/identity'
 import { SteeringError, type RunIdentity, type SteeringTarget } from '../../steering/store'
+import {
+  ATTEMPT_GENERATION,
+  DURABLE_ATTEMPT_GENERATION_ENV,
+  DURABLE_WORKSPACE_UID_ENV,
+  WORKSPACE_UID,
+} from '../durable-agent-run/launch'
+import { parseAttemptGeneration } from '../durable-agent-run/workspace'
 import { getNativeKubeClients, type KubernetesClient } from '../kube-types'
 import { makeApiClientWithTransport, shouldUseBunKubernetesTransport } from '../kubernetes-bun-transport'
 import { asRecord, asString, readNested } from '../primitives'
+
+export const steeringTarget = (name: unknown, namespace: unknown): SteeringTarget => {
+  const parsedName = steeringRunNameSchema.safeParse(name)
+  const parsedNamespace = steeringNamespaceSchema.safeParse(namespace ?? process.env.AGENTS_NAMESPACE ?? 'agents')
+  if (!parsedName.success || !parsedNamespace.success)
+    throw new SteeringError(400, 'Invalid AgentRun name or namespace')
+  return { name: parsedName.data, namespace: parsedNamespace.data }
+}
 
 export const steeringBearer = (request: Request) => {
   const token = /^Bearer ([^\s]+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
@@ -13,9 +34,64 @@ export const steeringBearer = (request: Request) => {
   return token
 }
 
+export const parseBoundedContentLength = (
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage: string,
+  invalidMessage = 'Invalid Content-Length header',
+): number | null => {
+  const raw = request.headers.get('content-length')
+  if (raw === null) return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(400, invalidMessage)
+  }
+  const bytes = Number(trimmed)
+  if (!Number.isSafeInteger(bytes) || bytes > maxBytes) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(413, tooLargeMessage)
+  }
+  return bytes
+}
+
 type Run = {
   identity: RunIdentity
-  status?: { phase?: string; runtimeRef?: { name?: string; namespace?: string; uid?: string; type: string } }
+  status?: {
+    phase?: string
+    runtimeRef?: {
+      name?: string
+      namespace?: string
+      uid?: string
+      type: string
+      workspaceUid?: string
+      attemptGeneration?: number
+    }
+  }
+}
+
+export type VerifySteeringRunnerOptions = {
+  audience?: string
+  workspaceUid?: string | null
+  attemptGeneration?: string | null
+}
+
+export const extractRunnerFenceHeaders = (headers: Headers) => ({
+  workspaceUid: headers.get(STEERING_WORKSPACE_UID_HEADER)?.trim() || null,
+  attemptGeneration: headers.get(STEERING_ATTEMPT_GENERATION_HEADER)?.trim() || null,
+})
+
+const readPodContainerEnv = (pod: unknown, envName: string): string | null => {
+  const containers = readNested(pod, ['spec', 'containers'])
+  if (!Array.isArray(containers)) return null
+  const runner = containers.map(asRecord).find((entry) => entry?.name === 'agent-runner') ?? asRecord(containers[0])
+  const env = runner?.env
+  if (!Array.isArray(env)) return null
+  for (const raw of env) {
+    const entry = asRecord(raw)
+    if (entry?.name === envName) return asString(entry.value)
+  }
+  return null
 }
 
 const requireReview = (review: TokenReviewIdentity) => {
@@ -26,11 +102,14 @@ const requireReview = (review: TokenReviewIdentity) => {
 
 export const verifySteeringRunner = async (
   review: TokenReviewIdentity,
-  kube: Pick<KubernetesClient, 'get'>,
+  kube: Pick<KubernetesClient, 'get'> & Partial<Pick<KubernetesClient, 'list'>>,
   run: Run,
   expectedUid: string | null,
-  audience = STEERING_AUDIENCE,
+  audienceOrOptions: string | VerifySteeringRunnerOptions = STEERING_AUDIENCE,
 ) => {
+  const options: VerifySteeringRunnerOptions =
+    typeof audienceOrOptions === 'string' ? { audience: audienceOrOptions } : audienceOrOptions
+  const audience = options.audience ?? STEERING_AUDIENCE
   const username = requireReview(review)
   if (!review.audiences.includes(audience)) throw new SteeringError(401, 'Invalid runner token audience')
   const denied = () => new SteeringError(403, 'Runner identity does not match this AgentRun')
@@ -51,13 +130,15 @@ export const verifySteeringRunner = async (
   const podUid = review.extra['authentication.kubernetes.io/pod-uid']?.[0]
   if (!podName || !podUid) throw denied()
   const [pod, job] = await Promise.all([kube.get('pod', podName, namespace), kube.get('job', ref.name, namespace)])
-  const hasOwner = (value: unknown, apiVersion: string, kind: string, name: string, uid: string) => {
+  const hasOwner = (value: unknown, apiVersion: string, kind: string, ownerName: string, ownerUid: string) => {
     const owners = readNested(value, ['metadata', 'ownerReferences'])
     return (
       Array.isArray(owners) &&
-      owners.some((value: unknown) => {
-        const owner = asRecord(value)
-        return owner?.apiVersion === apiVersion && owner.kind === kind && owner.name === name && owner.uid === uid
+      owners.some((entry: unknown) => {
+        const owner = asRecord(entry)
+        return (
+          owner?.apiVersion === apiVersion && owner.kind === kind && owner.name === ownerName && owner.uid === ownerUid
+        )
       })
     )
   }
@@ -74,6 +155,82 @@ export const verifySteeringRunner = async (
     !hasOwner(job, 'agents.proompteng.ai/v1alpha1', 'AgentRun', name, uid)
   )
     throw denied()
+
+  // Live writer fencing for durable runs: enforce pinned workspaceUid, monotonic attemptGeneration,
+  // and single active Running writer Pod ownership before permitting steering or artifact writes.
+  const expectedWorkspaceUid = asString(ref.workspaceUid)
+  const expectedAttemptGeneration =
+    ref.attemptGeneration === undefined ? null : parseAttemptGeneration(ref.attemptGeneration)
+  if (ref.attemptGeneration !== undefined && expectedAttemptGeneration === null) {
+    throw denied()
+  }
+
+  if (expectedWorkspaceUid) {
+    const jobWorkspaceUid = asString(readNested(job, ['metadata', 'annotations', WORKSPACE_UID]))
+    if (jobWorkspaceUid !== expectedWorkspaceUid) {
+      throw new SteeringError(403, 'Runner workspace fence does not match pinned AgentRun workspace UID')
+    }
+    const podWorkspaceUid = readPodContainerEnv(pod, DURABLE_WORKSPACE_UID_ENV)
+    if (podWorkspaceUid !== null && podWorkspaceUid !== expectedWorkspaceUid) {
+      throw new SteeringError(403, 'Runner Pod workspace UID does not match pinned AgentRun workspace UID')
+    }
+    if (options.workspaceUid && options.workspaceUid !== expectedWorkspaceUid) {
+      throw new SteeringError(403, 'Runner request workspace UID does not match pinned AgentRun workspace UID')
+    }
+  } else if (options.workspaceUid) {
+    const jobWorkspaceUid = asString(readNested(job, ['metadata', 'annotations', WORKSPACE_UID]))
+    if (jobWorkspaceUid && jobWorkspaceUid !== options.workspaceUid) {
+      throw new SteeringError(403, 'Runner request workspace UID does not match Job workspace UID')
+    }
+  }
+
+  if (expectedAttemptGeneration !== null) {
+    const jobAttemptGeneration = parseAttemptGeneration(
+      readNested(job, ['metadata', 'annotations', ATTEMPT_GENERATION]),
+    )
+    if (jobAttemptGeneration !== expectedAttemptGeneration) {
+      throw new SteeringError(409, 'Runner attempt generation is stale or unfenced for this AgentRun')
+    }
+    const podAttemptEnv = readPodContainerEnv(pod, DURABLE_ATTEMPT_GENERATION_ENV)
+    if (podAttemptEnv !== null && parseAttemptGeneration(podAttemptEnv) !== expectedAttemptGeneration) {
+      throw new SteeringError(409, 'Runner Pod attempt generation does not match active AgentRun attempt')
+    }
+    if (options.attemptGeneration !== undefined && options.attemptGeneration !== null) {
+      if (parseAttemptGeneration(options.attemptGeneration) !== expectedAttemptGeneration) {
+        throw new SteeringError(409, 'Runner request attempt generation does not match active AgentRun attempt')
+      }
+    }
+  } else if (options.attemptGeneration !== undefined && options.attemptGeneration !== null) {
+    const parsedHeader = parseAttemptGeneration(options.attemptGeneration)
+    if (parsedHeader === null) {
+      throw new SteeringError(400, 'Invalid runner attempt generation header')
+    }
+    const jobAttemptGeneration = parseAttemptGeneration(
+      readNested(job, ['metadata', 'annotations', ATTEMPT_GENERATION]),
+    )
+    if (jobAttemptGeneration !== null && jobAttemptGeneration !== parsedHeader) {
+      throw new SteeringError(409, 'Runner request attempt generation does not match Job attempt generation')
+    }
+  }
+
+  if ((expectedWorkspaceUid || expectedAttemptGeneration !== null) && kube.list) {
+    const listed = await kube.list('pods', namespace, `job-name=${ref.name}`)
+    const items = Array.isArray(listed.items) ? listed.items : []
+    const activeWriterUids = new Set<string>()
+    for (const rawPod of items) {
+      const candidate = asRecord(rawPod)
+      if (!candidate) continue
+      const candidateUid = asString(readNested(candidate, ['metadata', 'uid']))
+      if (!candidateUid) continue
+      if (readNested(candidate, ['metadata', 'deletionTimestamp'])) continue
+      if (readNested(candidate, ['status', 'phase']) !== 'Running') continue
+      if (!hasOwner(candidate, 'batch/v1', 'Job', ref.name, ref.uid)) continue
+      activeWriterUids.add(candidateUid)
+    }
+    if (activeWriterUids.size > 1) {
+      throw new SteeringError(409, 'Multiple concurrent writer Pods detected for fenced durable AgentRun')
+    }
+  }
 
   return podUid
 }

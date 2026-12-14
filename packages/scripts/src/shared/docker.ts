@@ -450,6 +450,7 @@ export const inspectImagePlatforms = (image: string): DockerImagePlatform[] => {
       `Failed to parse docker imagetools inspect output for ${image}: ${
         error instanceof Error ? error.message : String(error)
       }`,
+      { cause: error },
     )
   }
 }

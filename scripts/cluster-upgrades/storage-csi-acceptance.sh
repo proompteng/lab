@@ -325,10 +325,10 @@ for pod in pods:
     matched = sorted(refs & claims)
     if not matched:
         continue
-    consumers.append(f"{namespace}/{name}")
     phase = status.get("phase")
-    if phase == "Succeeded":
+    if phase in {"Failed", "Succeeded"}:
         continue
+    consumers.append(f"{namespace}/{name}")
     ready = any(condition.get("type") == "Ready" and condition.get("status") == "True"
                 for condition in status.get("conditions", []))
     if phase != "Running" or not ready:
