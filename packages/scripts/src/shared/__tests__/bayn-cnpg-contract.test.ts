@@ -59,6 +59,19 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
           connectionLimit: 6,
           passwordSecret: { name: 'bayn-research-writer-db' },
         },
+        {
+          name: 'greg',
+          ensure: 'present',
+          login: true,
+          inherit: true,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          disablePassword: true,
+          inRoles: ['bayn_app', 'pg_read_all_data', 'pg_read_all_stats'],
+        },
       ],
     },
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
@@ -98,7 +111,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   })
   expect(cluster.spec.minSyncReplicas).toBeUndefined()
   expect(cluster.spec.maxSyncReplicas).toBeUndefined()
-  expect(cluster.spec.managed.roles).toHaveLength(3)
+  expect(cluster.spec.managed.roles).toHaveLength(4)
   const writerRole = cluster.spec.managed.roles.find((role: { name: string }) => role.name === 'bayn_research_writer')
   expect(writerRole).toBeDefined()
   expect(writerRole.inRoles).toBeUndefined()

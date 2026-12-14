@@ -1,7 +1,12 @@
 fullnameOverride: pgadmin
 
 image:
-  tag: "9.19"
+  tag: "9.20"
+
+serviceAccount:
+  create: true
+  name: pgadmin
+  automountServiceAccountToken: true
 
 service:
   type: ClusterIP
@@ -40,12 +45,10 @@ persistentVolume:
   storageClass: rook-ceph-block
 
 envVarsExtra:
-  - name: PGADMIN_SERVER_JSON_FILE
-    value: /var/lib/pgadmin/servers/servers.json
-  - name: PGADMIN_REPLACE_SERVERS_ON_STARTUP
-    value: "True"
-  - name: PGADMIN_CONFIG_ENABLE_SERVER_PASS_EXEC_CMD
-    value: "True"
+  - name: SSL_CERT_FILE
+    value: /etc/pgadmin/ca/ca-bundle.crt
+  - name: REQUESTS_CA_BUNDLE
+    value: /etc/pgadmin/ca/ca-bundle.crt
 
 extraVolumes:
   - name: pgadmin-oidc-config
@@ -56,91 +59,12 @@ extraVolumes:
     secret:
       secretName: pgadmin-oidc
       defaultMode: 288
+  - name: pgadmin-ca
+    configMap:
+      name: cnpg-ca-bundle
+      defaultMode: 292
   - name: pgadmin-servers
     emptyDir: {}
-  - name: cnpg-app-secrets
-    projected:
-      sources:
-        - secret:
-            name: keycloak-db-app
-            optional: true
-            items:
-              - key: uri
-                path: keycloak-db-app/uri
-              - key: password
-                path: keycloak-db-app/password
-        - secret:
-            name: coder-cluster-app
-            optional: true
-            items:
-              - key: uri
-                path: coder-cluster-app/uri
-              - key: password
-                path: coder-cluster-app/password
-        - secret:
-            name: convex-db-app
-            optional: true
-            items:
-              - key: uri
-                path: convex-db-app/uri
-              - key: password
-                path: convex-db-app/password
-        - secret:
-            name: cms-db-app
-            optional: true
-            items:
-              - key: uri
-                path: cms-db-app/uri
-              - key: password
-                path: cms-db-app/password
-        - secret:
-            name: app-db-app
-            optional: true
-            items:
-              - key: uri
-                path: app-db-app/uri
-              - key: password
-                path: app-db-app/password
-        - secret:
-            name: jangar-db-app
-            optional: true
-            items:
-              - key: uri
-                path: jangar-db-app/uri
-              - key: password
-                path: jangar-db-app/password
-        - secret:
-            name: golink-db-app
-            optional: true
-            items:
-              - key: uri
-                path: golink-db-app/uri
-              - key: password
-                path: golink-db-app/password
-        - secret:
-            name: facteur-vector-cluster-app
-            optional: true
-            items:
-              - key: uri
-                path: facteur-vector-cluster-app/uri
-              - key: password
-                path: facteur-vector-cluster-app/password
-        - secret:
-            name: dernier-db-app
-            optional: true
-            items:
-              - key: uri
-                path: dernier-db-app/uri
-              - key: password
-                path: dernier-db-app/password
-        - secret:
-            name: torghut-db-app
-            optional: true
-            items:
-              - key: uri
-                path: torghut-db-app/uri
-              - key: password
-                path: torghut-db-app/password
 
 extraVolumeMounts:
   - name: pgadmin-oidc-config
@@ -150,135 +74,85 @@ extraVolumeMounts:
   - name: pgadmin-oidc
     mountPath: /etc/pgadmin/oidc
     readOnly: true
+  - name: pgadmin-ca
+    mountPath: /etc/pgadmin/ca
+    readOnly: true
   - name: pgadmin-servers
     mountPath: /var/lib/pgadmin/servers
-  - name: cnpg-app-secrets
-    mountPath: /etc/pgadmin/secrets
     readOnly: true
 
 extraInitContainers: |
   - name: pgadmin-servers
-    image: python:3.12-alpine
-    env:
-      - name: PGADMIN_USER_EMAIL
-        value: {{ .Values.env.email | quote }}
+    image: {{ include "pgadmin.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
     command:
-      - /bin/sh
+      - /venv/bin/python3
       - -c
       - |
-        set -eu
-        python - <<'PY'
         import json
-        import os
+        import ssl
+        import urllib.request
         from pathlib import Path
-        from urllib.parse import parse_qs, unquote, urlparse
 
-        def preprocess_username(value: str) -> str:
-            if not value:
-                return value
-            if value[0].isdigit():
-                value = f'pga_user_{value}'
-            return value.replace('@', '_').replace('/', 'slash').replace('\\', 'slash')
-
-        def normalize_name(secret_name: str) -> str:
-            if secret_name.endswith('-app'):
-                return secret_name[:-4]
-            return secret_name
-
-        def discover_clusters(secrets_root: Path) -> list[dict[str, str]]:
-            clusters = []
-            if not secrets_root.exists():
-                return clusters
-
-            for secret_dir in sorted((p for p in secrets_root.iterdir() if p.is_dir()), key=lambda p: p.name):
-                uri_path = secret_dir / 'uri'
-                if not uri_path.exists():
-                    continue
-                clusters.append({'secret': secret_dir.name, 'name': normalize_name(secret_dir.name)})
-            return clusters
-
-        clusters = discover_clusters(Path('/etc/pgadmin/secrets'))
+        sa_dir = Path('/var/run/secrets/kubernetes.io/serviceaccount')
+        token = (sa_dir / 'token').read_text(encoding='utf-8').strip()
+        ssl_ctx = ssl.create_default_context(cafile=str(sa_dir / 'ca.crt'))
+        req = urllib.request.Request(
+            'https://kubernetes.default.svc/apis/postgresql.cnpg.io/v1/clusters',
+            headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json'},
+        )
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=30) as resp:
+            items = json.loads(resp.read().decode('utf-8')).get('items', [])
 
         servers = {}
         index = 1
-        passfile_entries = []
-        passfile_name = 'pgpass'
-        user_email = os.environ.get('PGADMIN_USER_EMAIL', 'pgadmin@proompteng.ai')
-        storage_dir = Path('/var/lib/pgadmin/storage') / preprocess_username(user_email)
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        passfile_path = storage_dir / passfile_name
-        for cluster in clusters:
-            secret_dir = Path('/etc/pgadmin/secrets') / cluster['secret']
-            uri_path = secret_dir / 'uri'
-            if not uri_path.exists():
+        for cluster in sorted(
+            items,
+            key=lambda item: (item['metadata']['namespace'], item['metadata']['name']),
+        ):
+            ns = cluster['metadata']['namespace']
+            name = cluster['metadata']['name']
+            if name.startswith('atlas-validity-'):
                 continue
-            uri = uri_path.read_text().strip()
-            if not uri:
-                continue
-            parsed = urlparse(uri)
-            host = parsed.hostname or ''
-            if not host:
-                continue
-            port = parsed.port or 5432
-            dbname = (parsed.path or '').lstrip('/') or 'postgres'
-            username = unquote(parsed.username or '')
-            sslmode = parse_qs(parsed.query).get('sslmode', ['require'])[0]
-            password_path = secret_dir / 'password'
-            if password_path.exists():
-                password = password_path.read_text().strip()
-                if password:
-                    passfile_entries.append(f'{host}:{port}:{dbname}:{username}:{password}')
-
+            spec = cluster.get('spec', {})
+            bootstrap = spec.get('bootstrap', {})
+            initdb = bootstrap.get('initdb') or {}
+            recovery = bootstrap.get('recovery') or {}
+            database = initdb.get('database') or recovery.get('database') or 'postgres'
+            write_svc = cluster.get('status', {}).get('writeService') or f'{name}-rw'
+            host = f'{write_svc}.{ns}.svc.cluster.local'
             servers[str(index)] = {
-                'Name': cluster['name'],
+                'Name': f'{ns}/{name}',
                 'Group': 'CNPG',
                 'Host': host,
-                'Port': port,
-                'MaintenanceDB': dbname,
-                'Username': username,
-                'Shared': True,
-                'SharedUsername': username,
-                'SSLMode': sslmode,
-                'PasswordExecCommand': f'cat {secret_dir}/password',
-                'PasswordExecExpiration': 300,
+                'Port': 5432,
+                'MaintenanceDB': database,
+                'Username': 'greg',
+                'AuthMethod': 'oauth_direct',
                 'ConnectionParameters': {
-                    'passfile': passfile_name,
+                    'sslmode': 'verify-full',
+                    'sslrootcert': 'system',
+                    'oauth_issuer': 'https://auth.proompteng.ai/realms/platform',
                 },
             }
             index += 1
 
-        if passfile_entries:
-            passfile_path.write_text('\n'.join(passfile_entries) + '\n')
-            passfile_path.chmod(0o600)
-
-        db_path = Path('/var/lib/pgadmin/pgadmin4.db')
-        managed_names = [server['Name'] for server in servers.values()]
-        if db_path.exists() and managed_names:
-            import sqlite3
-            conn = sqlite3.connect(db_path)
-            cur = conn.cursor()
-            placeholders = ', '.join('?' for _ in managed_names)
-            cur.execute(
-                f'update server set connection_params = ?, shared = 1, shared_username = coalesce(shared_username, username) '
-                f'where name in ({placeholders}) and servergroup_id in (select id from servergroup where name = ?)',
-                (json.dumps({'passfile': passfile_name}), *managed_names, 'CNPG'),
-            )
-            conn.commit()
-            conn.close()
+        # Remove any legacy plaintext .pgpass files from prior password-based releases.
+        storage_root = Path('/var/lib/pgadmin/storage')
+        if storage_root.exists():
+            for legacy_pgpass in storage_root.rglob('.pgpass'):
+                legacy_pgpass.unlink(missing_ok=True)
 
         output_dir = Path('/var/lib/pgadmin/servers')
         output_dir.mkdir(parents=True, exist_ok=True)
         with open(output_dir / 'servers.json', 'w', encoding='utf-8') as handle:
             json.dump({'Servers': servers}, handle, indent=2)
-        PY
+        print(f'Discovered {len(servers)} CNPG clusters for passwordless oauth_direct access')
     volumeMounts:
       - name: pgadmin-servers
         mountPath: /var/lib/pgadmin/servers
       - name: pgadmin-data
         mountPath: /var/lib/pgadmin
-      - name: cnpg-app-secrets
-        mountPath: /etc/pgadmin/secrets
-        readOnly: true
   - name: pgadmin-oidc-admin
     image: {{ include "pgadmin.image" . | quote }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -290,6 +164,10 @@ extraInitContainers: |
           secretKeyRef:
             name: {{ .Values.existingSecret | quote }}
             key: password
+      - name: SSL_CERT_FILE
+        value: /etc/pgadmin/ca/ca-bundle.crt
+      - name: REQUESTS_CA_BUNDLE
+        value: /etc/pgadmin/ca/ca-bundle.crt
     command:
       - /bin/sh
       - -c
@@ -313,13 +191,52 @@ extraInitContainers: |
           --email "$PGADMIN_DEFAULT_EMAIL" \
           --admin \
           --active
+        # Remove legacy password-based CNPG servers owned by the internal user so only
+        # oauth_direct servers owned by the OAuth2 user remain.
+        /venv/bin/python3 - <<'PY'
+        import sqlite3
+        from pathlib import Path
+        db_path = Path('/var/lib/pgadmin/pgadmin4.db')
+        if db_path.exists():
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute(
+                "delete from sharedserver where osid in ("
+                "  select s.id from server s join user u on u.id = s.user_id "
+                "  where u.auth_source = 'internal'"
+                ")"
+            )
+            cur.execute(
+                "delete from server where user_id in ("
+                "  select id from user where auth_source = 'internal'"
+                ")"
+            )
+            cur.execute(
+                "delete from servergroup where name = 'CNPG' and user_id in ("
+                "  select id from user where auth_source = 'internal'"
+                ")"
+            )
+            conn.commit()
+            conn.close()
+        PY
+        /venv/bin/python3 /pgadmin4/setup.py load-servers \
+          /var/lib/pgadmin/servers/servers.json \
+          --user "$PGADMIN_DEFAULT_EMAIL" \
+          --auth-source oauth2 \
+          --replace
     volumeMounts:
       - name: pgadmin-data
         mountPath: /var/lib/pgadmin
+      - name: pgadmin-servers
+        mountPath: /var/lib/pgadmin/servers
+        readOnly: true
       - name: pgadmin-oidc-config
         mountPath: /pgadmin4/config_local.py
         subPath: config_local.py
         readOnly: true
       - name: pgadmin-oidc
         mountPath: /etc/pgadmin/oidc
+        readOnly: true
+      - name: pgadmin-ca
+        mountPath: /etc/pgadmin/ca
         readOnly: true
