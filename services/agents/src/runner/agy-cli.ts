@@ -203,6 +203,7 @@ export type AgyCliRunnerStatus = {
     outputArtifacts?: AgentProviderOutputArtifact[]
   }
   error?: string
+  reconciliationReason?: SessionRecoveryRefusalCode
   result?: AgentRunnerResultPreview
   telemetry?: RunnerTelemetry
 }
@@ -995,6 +996,10 @@ export const runAgyCliAdapter = async (
           ownedConversationId = loaded.checkpoint.conversationId
         }
         steering?.hydrateRecoveryState(loaded.checkpoint.steering)
+      } else {
+        // Persist an initial workspace-ready idle checkpoint so an eviction before turn 1
+        // can cleanly recover on Attempt 2 instead of stalling with NoCommittedCheckpoint.
+        await saveRecoveryCheckpoint('idle')
       }
     }
 
@@ -2257,6 +2262,7 @@ ${continuation}`
         ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
       },
       ...(errorMessage ? { error: errorMessage.slice(0, 640) } : {}),
+      ...(isDurableSessionRecoveryError(caughtError) ? { reconciliationReason: caughtError.code } : {}),
     }
 
     try {
