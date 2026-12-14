@@ -6,6 +6,10 @@ import { deriveStandardConditionUpdates, normalizeConditions, upsertCondition } 
 import { hashAgentRunImmutableSpec } from '../agents-controller/immutable-spec'
 import { getJobAcceptanceSpecHash, isJobOwnedByAgentRun, makeName } from '../agents-controller/job-runtime'
 import { parseRunnerTerminalStatus, runnerStatusForAgentRunStatus } from '../agents-controller/runner-status'
+import {
+  WORKFLOW_INPUT_DIGEST_ANNOTATION,
+  WORKFLOW_LOGICAL_OP_ID_ANNOTATION,
+} from '../agents-controller/workflow-checkpoint'
 import { isKubeConflict, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
 import {
@@ -684,6 +688,104 @@ const reconcileRecovery = async ({
   return 1000
 }
 
+const reconcileWorkflowDurableActivation = async (
+  kube: DurableExecutionKubeClient,
+  run: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+  identity: Identity,
+  invocationId: string,
+): Promise<DurableExecutionOutcome> => {
+  const { namespace, name, uid } = identity
+  const status = asRecord(run.status)
+  const phase = status?.phase
+  if (phase === 'Failed' || phase === 'Succeeded' || phase === 'Cancelled') return phase
+  if (phase === DURABLE_NEEDS_RECONCILIATION_PHASE) {
+    return { kind: 'NeedsReconciliation', reason: extractNeedsReconciliationReason(run) }
+  }
+  const ref = asRecord(status?.runtimeRef)
+  if (!status || phase !== 'Running' || !ref) return 1000
+
+  const canonicalInputDigest = hashAgentRunImmutableSpec(run)
+  if (status.specHash !== canonicalInputDigest) return 'Superseded'
+
+  const jobName = asString(ref.name)
+  const jobUid = asString(ref.uid)
+  const workspaceUid = asString(ref.workspaceUid)
+  const refInvocationId = asString(ref.restateInvocationId)
+  if (
+    ref.type !== 'workflow' ||
+    ref.namespace !== namespace ||
+    !workspaceUid ||
+    (refInvocationId && refInvocationId !== invocationId)
+  ) {
+    return 'Superseded'
+  }
+  if (!jobName || !jobUid || !refInvocationId) {
+    // Workflow reconciler may be waiting for writer drain or reconciling an unknown write before step commit.
+    return 1000
+  }
+
+  const job = await kube.get('job', jobName, namespace)
+  const jobMeta = asRecord(job?.metadata)
+  if (
+    !job ||
+    !jobMeta ||
+    jobMeta.name !== jobName ||
+    jobMeta.namespace !== namespace ||
+    jobMeta.deletionTimestamp ||
+    jobMeta.uid !== jobUid ||
+    !hasExactJobOwnership(job, run, identity) ||
+    getJobAcceptanceSpecHash(job) !== status.specHash
+  ) {
+    // Workflow controller may be transitioning between completed step N and step N+1.
+    return 1000
+  }
+
+  const jobRef = durableJobReference(job)
+  const stepOpId = asString(readNested(jobMeta, ['annotations', WORKFLOW_LOGICAL_OP_ID_ANNOTATION]))
+  const stepInputDigest = asString(readNested(jobMeta, ['annotations', WORKFLOW_INPUT_DIGEST_ANNOTATION]))
+  if (
+    jobRef.restateInvocationId !== invocationId ||
+    jobRef.workspaceUid !== workspaceUid ||
+    !stepOpId ||
+    !isValidOpaqueIdentifier(stepOpId) ||
+    !stepInputDigest ||
+    !isValidSha256Hex(stepInputDigest) ||
+    !hasCheckoutOnlyMount(job)
+  ) {
+    return 'Superseded'
+  }
+
+  const claim = await kube.get(RESOURCE_MAP.PersistentVolumeClaim, runWorkspaceClaimName(uid), namespace)
+  try {
+    validateRunWorkspaceClaim(claim, run, workspaceUid)
+  } catch (error) {
+    if (isWorkspaceClaimBindingPendingError(error)) return 1000
+    return 'Superseded'
+  }
+
+  const dispatched = readNested(jobMeta, ['annotations', DISPATCHED_BY])
+  if (dispatched === invocationId) return 30000
+  if (dispatched || readNested(job, ['spec', 'suspend']) !== true || !asString(jobMeta.resourceVersion)) {
+    return 'Superseded'
+  }
+
+  const current = await kube.get(RESOURCE_MAP.AgentRun, name, namespace)
+  if (!current || readNested(current, ['metadata', 'uid']) !== uid) return 'Superseded'
+  if (readNested(current, ['metadata', 'deletionTimestamp'])) return 'Cancelled'
+  if (readNested(current, ['metadata', 'resourceVersion']) !== metadata.resourceVersion) return 1000
+
+  await kube.patch('job', jobName, namespace, {
+    metadata: {
+      uid: jobUid,
+      resourceVersion: jobMeta.resourceVersion,
+      annotations: { [DISPATCHED_BY]: invocationId },
+    },
+    spec: { suspend: false },
+  })
+  return 5000
+}
+
 // No prompts, provider output or Pod credentials cross the workflow journal boundary.
 export const reconcileExecution = async (
   kube: DurableExecutionKubeClient,
@@ -699,14 +801,15 @@ export const reconcileExecution = async (
   const metadata = asRecord(run?.metadata)
   if (!run || metadata?.uid !== uid || metadata.namespace !== namespace || metadata.name !== name) return 'Superseded'
   if (metadata.deletionTimestamp) return 'Cancelled'
+  const runtimeType = asString(readNested(run, ['spec', 'runtime', 'type']))
   if (
-    readNested(run, ['spec', 'runtime', 'type']) !== 'job' ||
+    (runtimeType !== 'job' && runtimeType !== 'workflow') ||
     readNested(run, ['spec', 'runtime', 'config', 'execution']) !== 'restate'
   ) {
     return 'Superseded'
   }
   if (asString(readNested(metadata, ['labels', SWARM_LABEL]))) {
-    if (!options.loadSwarmAssignment) return 'Superseded'
+    if (runtimeType !== 'job' || !options.loadSwarmAssignment) return 'Superseded'
     return reconcileSwarmDurableActivation({
       kube,
       namespaces,
@@ -714,6 +817,9 @@ export const reconcileExecution = async (
       invocationId,
       loadActiveAssignment: options.loadSwarmAssignment,
     })
+  }
+  if (runtimeType === 'workflow') {
+    return reconcileWorkflowDurableActivation(kube, run, metadata, identity, invocationId)
   }
 
   const status = asRecord(run.status)

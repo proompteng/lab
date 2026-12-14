@@ -414,6 +414,11 @@ type Artifact struct {
 	Key  string `json:"key,omitempty"`
 	// +kubebuilder:validation:MaxLength=2048
 	URL string `json:"url,omitempty"`
+	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
+	SHA256 string `json:"sha256,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	Bytes            int64 `json:"bytes,omitempty"`
+	VerifiedReadback bool  `json:"verifiedReadback,omitempty"`
 }
 
 type AgentProviderStatus struct {

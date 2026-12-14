@@ -244,13 +244,15 @@ const reconcileBoundDurableDispatch = async (
     if (reconciled.agentRunUid !== uid) throw new SwarmError(409, 'Durable swarm AgentRun UID does not match')
     assertSwarmInputDigestMatches(identity.logicalOperationId, current.inputDigest, reconciled.inputDigest)
     assertWriterFence(fence, reconciled.fence)
-    advanceMember(member, {
-      type: 'markWriteOutcome',
-      runNonce: current.nonce,
-      writeOutcome: 'bound',
-      restateInvocationId: reconciled.restateInvocationId,
-    })
-    return false
+    if (reconciled.restateInvocationId) {
+      advanceMember(member, {
+        type: 'markWriteOutcome',
+        runNonce: current.nonce,
+        writeOutcome: 'bound',
+        restateInvocationId: reconciled.restateInvocationId,
+      })
+      return false
+    }
   }
   if (reconciled.status === 'terminal') {
     return false

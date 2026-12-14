@@ -3,6 +3,7 @@ type Resource = {
   kind: string
   nativeType: string
   workspaceScoped: boolean
+  adminManaged?: boolean
   relations: { name: string; subjects: string[] }[]
 }
 type Action = {

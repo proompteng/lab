@@ -8,6 +8,7 @@ import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
 import { validateExecutionConfig } from '../durable-agent-run/launch'
+import { isManagedExecutionEnabled } from '../durable-agent-run/managed'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
@@ -606,6 +607,10 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     runtimeType,
     runtimeConfig: config,
     hasWorkflow: Boolean(workflowSteps && workflowSteps.length > 0),
+    allowWorkflow: Boolean(
+      workflowSteps && workflowSteps.length > 0 && !workflowSteps.some((step) => step.loop != null),
+    ),
+    allowManaged: isManagedExecutionEnabled(),
   })
   if (runtimeType === 'job' || runtimeType === 'workflow') {
     validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')

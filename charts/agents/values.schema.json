@@ -189,7 +189,8 @@
               "minItems": 1,
               "uniqueItems": true,
               "items": { "type": "string", "pattern": "^publickeyv1_[1-9A-HJ-NP-Za-km-z]{43,44}$" }
-            }
+            },
+            "managedEnabled": { "type": "boolean" }
           }
         },
         "enabled": { "type": "boolean" },
