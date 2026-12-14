@@ -5050,13 +5050,18 @@ test('coalesces Mermaid streaming updates before rendering the latest source', a
       }
     }).observe(document.body, { childList: true })
   })
+  // Keep each delta on a separate frame, but inside the 150 ms debounce
+  // even when a loaded CI runner takes longer than that between commands.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const event = codexEvent({ itemId: 'burst', method: 'item/agentMessage/delta' })
   await emitCodexEvent(page, { ...event, sequence: 1, text: '```mermaid\nflowchart LR\nA[Start]\n' })
   for (let sequence = 2; sequence <= 9; sequence++) {
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    await page.clock.runFor(16)
     await emitCodexEvent(page, { ...event, sequence, text: `A --> N${sequence}[Update ${sequence}]\n` })
   }
   await emitCodexEvent(page, { ...event, sequence: 10, text: 'A --> Z[Latest burst]\n```' })
+  await page.clock.resume()
   const response = page.getByRole('article', { name: 'Codex response' }).last()
   await expect(response.getByRole('img', { name: 'Mermaid diagram', exact: true })).toContainText('Latest burst')
   expect(
