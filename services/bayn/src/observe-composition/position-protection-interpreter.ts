@@ -1,5 +1,5 @@
 import { advanceBe30 } from './be30'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
 import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
@@ -319,7 +319,7 @@ export const advancePositionProtection = (request: {
               (candidate) => candidate.intentId === protection.intentId && candidate.symbol === symbol,
             )
           : undefined
-      const be30 = target.schemaVersion === 'bayn.jev-entry-target.v7' && isJevProtocolV47(protocol)
+      const be30 = target.schemaVersion === 'bayn.jev-entry-target.v7' && hasCompositeEntryProtocol(protocol)
       if (be30 && group?.be30?._tag === 'Verified' && group.verifiedRatchet === undefined) {
         // A sibling fill can reduce the stop quantity after replacement. Compare the remaining
         // protection to the verified replacement, never to the looser entry prices.

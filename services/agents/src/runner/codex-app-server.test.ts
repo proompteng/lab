@@ -2736,5 +2736,171 @@ describe('codex app-server runner adapter', () => {
       ).rejects.toThrow('The operation was aborted')
       expect(abortAttempts).toBe(1)
     })
+
+    it('saves idle (not terminal cancelled) on clean live steering interrupt and fails closed on unresolved tool calls', async () => {
+      const { createInMemorySessionCheckpointStore } = await import('./session-recovery')
+      const { DurableSessionRecoveryError } = await import('./session-recovery')
+
+      // 1. Clean model-boundary steering interrupt saves 'idle' so follow-up turn commits without 409 TerminalStateConflict.
+      const { runPath: r1, statusPath: s1 } = await makeRunFiles()
+      await writeFile(r1, JSON.stringify({ implementation: { text: 'Initial task' } }))
+      const store1 = createInMemorySessionCheckpointStore()
+      const fence1 = { agentRunUid: 'codex-steer-int-uid', workspaceUid: 'ws-codex-int', attemptGeneration: 1 }
+      const savedStatuses: string[] = []
+      const instrumentedStore1 = {
+        ...store1,
+        save: async (cp: Parameters<typeof store1.save>[0], opts?: Parameters<typeof store1.save>[1]) => {
+          savedStatuses.push(cp.status)
+          return store1.save(cp, opts)
+        },
+      }
+      const queue1: AgentRunSteeringDirective[] = []
+      let turnCall = 0
+      const exitCode = await runCodexAppServerAdapter(
+        { provider: 'codex-runner', payloads: { eventFilePath: r1 }, artifacts: { statusPath: s1 } },
+        { prompt: 'Initial task' },
+        {
+          recovery: {
+            checkpointStore: instrumentedStore1,
+            fence: fence1,
+          },
+          steeringTransport: {
+            list: async (after) => queue1.filter((d) => d.seq > after),
+            ack: async (id, ack) => Object.assign(queue1.find((d) => d.id === id)!, ack),
+          },
+          createClient: () => ({
+            interruptTurn: async () => undefined,
+            getTurnItems: async () => [],
+            inspectThreadState: async () => ({
+              available: true,
+              threadId: 'thr-int-1',
+              sessionExists: true,
+              status: { type: 'idle' },
+              waitingOnApproval: false,
+              waitingOnUserInput: false,
+              latestTurn: {
+                id: 'turn-1',
+                clientTurnId: null,
+                status: 'interrupted',
+                itemsView: 'full',
+                hasAssistantResponse: false,
+                toolCalls: [],
+              },
+              unresolvedToolCallIds: [],
+              observedClientUserMessageIds: [],
+            }),
+            runTurnStream: async () => {
+              turnCall += 1
+              if (turnCall === 1) {
+                queue1.push({
+                  id: crypto.randomUUID(),
+                  seq: 1,
+                  mode: 'interrupt',
+                  message: 'Switch to B',
+                  sender: 'ops',
+                  createdAt: new Date().toISOString(),
+                  status: 'queued',
+                })
+                return {
+                  threadId: 'thr-int-1',
+                  turnId: 'turn-1',
+                  stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                    yield { type: 'message', delta: 'pausing' }
+                    return { ...makeTurn('interrupted'), id: 'turn-1' }
+                  })(),
+                }
+              }
+              return {
+                threadId: 'thr-int-1',
+                turnId: 'turn-2',
+                stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                  yield { type: 'message', delta: 'completed B' }
+                  return { ...makeTurn('completed'), id: 'turn-2' }
+                })(),
+              }
+            },
+          }),
+        },
+      )
+      expect(exitCode).toBe(0)
+      expect(savedStatuses).not.toContain('cancelled')
+      expect(savedStatuses).toContain('idle')
+      expect((await store1.load(fence1))?.checkpoint.status).toBe('completed')
+
+      // 2. Interrupted turn with unfinished side-effecting tool persists 'needs_reconciliation' and does not run Turn 2.
+      const { runPath: r2, statusPath: s2 } = await makeRunFiles()
+      await writeFile(r2, JSON.stringify({ implementation: { text: 'Mutating task' } }))
+      const store2 = createInMemorySessionCheckpointStore()
+      const fence2 = { agentRunUid: 'codex-unres-uid', workspaceUid: 'ws-codex-unres', attemptGeneration: 1 }
+      let turn2Runs = 0
+      const err = await runCodexAppServerAdapter(
+        { provider: 'codex-runner', payloads: { eventFilePath: r2 }, artifacts: { statusPath: s2 } },
+        { prompt: 'Mutating task' },
+        {
+          recovery: { checkpointStore: store2, fence: fence2 },
+          steeringTransport: {
+            list: async () => [
+              {
+                id: crypto.randomUUID(),
+                seq: 1,
+                mode: 'steer',
+                message: 'blind follow up must not run',
+                sender: 'ops',
+                createdAt: new Date().toISOString(),
+                status: 'queued',
+              },
+            ],
+            ack: vi.fn(),
+          },
+          createClient: () => ({
+            runTurnStream: async () => {
+              turn2Runs += 1
+              return {
+                threadId: 'thr-unres-1',
+                turnId: 'turn-unres-1',
+                stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                  yield {
+                    type: 'tool',
+                    toolKind: 'command',
+                    id: 'cmd-1',
+                    status: 'started',
+                    title: 'gh pr merge 1',
+                  }
+                  return {
+                    ...makeTurn('interrupted'),
+                    id: 'turn-unres-1',
+                    items: [
+                      {
+                        type: 'commandExecution' as const,
+                        id: 'cmd-1',
+                        pluginId: null,
+                        scriptPath: null,
+                        command: 'gh pr merge 1',
+                        cwd: '/workspace/lab',
+                        processId: null,
+                        source: 'agent' as const,
+                        status: 'inProgress' as const,
+                        commandActions: [],
+                        aggregatedOutput: null,
+                        exitCode: null,
+                        durationMs: null,
+                      },
+                    ],
+                  }
+                })(),
+              }
+            },
+          }),
+        },
+      ).catch((error: unknown) => error)
+
+      expect(turn2Runs).toBe(1)
+      expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+      expect((err as InstanceType<typeof DurableSessionRecoveryError>).code).toBe('unresolved_tool_calls')
+      expect((await store2.load(fence2))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
+      })
+    })
   })
 })

@@ -1,3 +1,4 @@
+import { hasPostStopCooldownProtocol } from '../jev/protocol-features'
 import type { InferenceRateCardSchema } from '../inference-costs'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { momentumExitDefinition } from '../strategy/repeated-momentum/policy'
@@ -974,12 +975,7 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'Control net outcomes require a priced data allocation' }),
       )
     const falsification = input.falsificationCandidate != null
-    const expectedHoldMinutes =
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v47'
-        ? 45
-        : 15
+    const expectedHoldMinutes = hasPostStopCooldownProtocol(prepared.protocol) ? 45 : 15
     if (
       falsification &&
       (prepared.input.cadence.pollIntervalMs !== residualShockDefinition.pollIntervalMs ||

@@ -1,4 +1,4 @@
-import { isJevProtocolV47 } from './protocol-features'
+import { hasCompositeEntryProtocol } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -94,7 +94,7 @@ const verifyObservation = <
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Universe))
       const optionalSpy =
-        isJevProtocolV47(protocol) &&
+        hasCompositeEntryProtocol(protocol) &&
         market.feed === 'iex' &&
         manifest.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
       if (
