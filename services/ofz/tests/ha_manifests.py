@@ -95,8 +95,25 @@ def validate(targets):
         "tengri_supervisor": 24,
     }
     require(
-        roles.keys() == limits.keys(),
+        roles.keys() == set(limits.keys()) | {"greg"},
         "ofz: every control database caller needs its own role",
+    )
+    operator_role = roles["greg"]
+    require(
+        operator_role["login"] is True
+        and operator_role.get("disablePassword") is True
+        and "passwordSecret" not in operator_role
+        and all(
+            operator_role[key] is False
+            for key in [
+                "superuser",
+                "createdb",
+                "createrole",
+                "replication",
+                "bypassrls",
+            ]
+        ),
+        "ofz: interactive OIDC operator role exceeds least-privilege bounds",
     )
     for item in targets["ofz"]:
         if item and item["kind"] == "SealedSecret":

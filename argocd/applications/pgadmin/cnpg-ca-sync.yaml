@@ -1,0 +1,335 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  namespace: pgadmin
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+rules:
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pgadmin-cnpg-ca-sync
+subjects:
+  - kind: ServiceAccount
+    name: pgadmin-cnpg-ca-sync
+    namespace: pgadmin
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  namespace: pgadmin
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["cnpg-ca-bundle"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  namespace: pgadmin
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pgadmin-cnpg-ca-sync
+subjects:
+  - kind: ServiceAccount
+    name: pgadmin-cnpg-ca-sync
+    namespace: pgadmin
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgadmin-cnpg-ca-sync-script
+  namespace: pgadmin
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+data:
+  sync-ca-bundle.py: |
+    #!/usr/bin/env python3
+    """Extract only public ca.crt certificates from CNPG clusters into a shared ConfigMap."""
+
+    import base64
+    import json
+    import re
+    import ssl
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from pathlib import Path
+
+    API_SERVER = "https://kubernetes.default.svc"
+    SA_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+    TOKEN = (SA_DIR / "token").read_text(encoding="utf-8").strip()
+    SSL_CTX = ssl.create_default_context(cafile=str(SA_DIR / "ca.crt"))
+    TARGET_NS = "pgadmin"
+    TARGET_CM = "cnpg-ca-bundle"
+    SYSTEM_CA_FILE = Path("/etc/ssl/certs/ca-certificates.crt")
+    CERT_RE = re.compile(
+        r"-----BEGIN CERTIFICATE-----[\sA-Za-z0-9+/=]+-----END CERTIFICATE-----"
+    )
+
+
+    def k8s_request(method: str, path: str, body: dict | None = None) -> dict:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {TOKEN}",
+            "Accept": "application/json",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{API_SERVER}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+
+    def main() -> None:
+        clusters = k8s_request("GET", "/apis/postgresql.cnpg.io/v1/clusters").get("items", [])
+        cert_blocks: list[str] = []
+        seen_pems: set[str] = set()
+        cluster_count = 0
+
+        for cluster in sorted(
+            clusters,
+            key=lambda item: (item["metadata"]["namespace"], item["metadata"]["name"]),
+        ):
+            ns = cluster["metadata"]["namespace"]
+            name = cluster["metadata"]["name"]
+            if name.startswith("atlas-validity-"):
+                continue
+            ca_secret = (
+                cluster.get("status", {})
+                .get("certificates", {})
+                .get("serverCASecret", "")
+            )
+            if not ca_secret:
+                continue
+            try:
+                secret = k8s_request(
+                    "GET",
+                    f"/api/v1/namespaces/{urllib.parse.quote(ns, safe='')}/secrets/{urllib.parse.quote(ca_secret, safe='')}",
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+
+            raw_b64 = (secret.get("data") or {}).get("ca.crt", "")
+            if not raw_b64:
+                continue
+            pem = base64.b64decode(raw_b64).decode("utf-8").strip()
+            if "PRIVATE KEY" in pem:
+                raise RuntimeError(f"Refusing unexpected private key material in {ns}/{ca_secret}")
+            matches = [m.group(0).strip() for m in CERT_RE.finditer(pem)]
+            if not matches:
+                continue
+            cluster_count += 1
+            for cert in matches:
+                if cert not in seen_pems:
+                    seen_pems.add(cert)
+                    cert_blocks.append(f"# {ns}/{name} ({ca_secret})\n{cert}")
+
+        if not cert_blocks:
+            raise RuntimeError("No CNPG public CA certificates discovered")
+
+        cnpg_bundle = "\n\n".join(cert_blocks) + "\n"
+        system_bundle = SYSTEM_CA_FILE.read_text(encoding="utf-8").strip()
+        combined_bundle = system_bundle + "\n\n" + cnpg_bundle
+
+        payload = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": TARGET_CM,
+                "namespace": TARGET_NS,
+                "labels": {
+                    "app.kubernetes.io/name": "pgadmin-cnpg-ca-sync",
+                    "app.kubernetes.io/part-of": "pgadmin",
+                },
+            },
+            "data": {
+                "cnpg-ca-bundle.crt": cnpg_bundle,
+                "ca-bundle.crt": combined_bundle,
+            },
+        }
+
+        cm_path = f"/api/v1/namespaces/{TARGET_NS}/configmaps/{TARGET_CM}"
+        try:
+            k8s_request("GET", cm_path)
+            k8s_request("PUT", cm_path, payload)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                k8s_request("POST", f"/api/v1/namespaces/{TARGET_NS}/configmaps", payload)
+            else:
+                raise
+
+        print(f"Synced {len(seen_pems)} public CNPG CA certs from {cluster_count} clusters into {TARGET_NS}/{TARGET_CM}")
+
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  namespace: pgadmin
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    spec:
+      serviceAccountName: pgadmin-cnpg-ca-sync
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sync
+          image: python:3.12-alpine@sha256:1b668429b3511ab407d8e00648891631b0b1a4d7e15e3ca70f38ab5b91ad4ab4
+          command: [python3, /scripts/sync-ca-bundle.py]
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: pgadmin-cnpg-ca-sync-script
+            defaultMode: 0555
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pgadmin-cnpg-ca-sync
+  namespace: pgadmin
+  labels:
+    app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+    app.kubernetes.io/part-of: pgadmin
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: pgadmin-cnpg-ca-sync
+        spec:
+          serviceAccountName: pgadmin-cnpg-ca-sync
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync
+              image: python:3.12-alpine@sha256:1b668429b3511ab407d8e00648891631b0b1a4d7e15e3ca70f38ab5b91ad4ab4
+              command: [python3, /scripts/sync-ca-bundle.py]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: pgadmin-cnpg-ca-sync-script
+                defaultMode: 0555

@@ -44,4 +44,24 @@ describe('memory-config', () => {
       dimension: 768,
     })
   })
+
+  it('resolves OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL with fallback to apiBaseUrl', () => {
+    expect(
+      resolveEmbeddingConfig({
+        OPENAI_EMBEDDING_API_BASE_URL: 'http://saigak.saigak.svc.cluster.local:11434/v1',
+      }),
+    ).toMatchObject({
+      apiBaseUrl: 'http://saigak.saigak.svc.cluster.local:11434/v1',
+      interactiveApiBaseUrl: 'http://saigak.saigak.svc.cluster.local:11434/v1',
+    })
+
+    const env = {
+      OPENAI_EMBEDDING_API_BASE_URL: 'http://saigak.saigak.svc.cluster.local:11434/v1',
+      OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL: 'http://saigak.saigak.svc.cluster.local:11436/v1',
+    }
+    expect(resolveEmbeddingConfig(env).interactiveApiBaseUrl).toBe('http://saigak.saigak.svc.cluster.local:11436/v1')
+    expect(resolveAtlasCodeSearchEmbeddingConfig(env).interactiveApiBaseUrl).toBe(
+      'http://saigak.saigak.svc.cluster.local:11436/v1',
+    )
+  })
 })

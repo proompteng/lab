@@ -60,9 +60,9 @@ spec:
             - name: UI_PORT
               value: '8080'
             - name: JANGAR_SOURCE_HEAD_SHA
-              value: b8d7a4ff4ee38c98a50637aa63fbadb7b2f04f47
+              value: 244e4f601aedf8a4eb8c76561bc55ec26c9cb63f
             - name: JANGAR_GITOPS_REVISION
-              value: b8d7a4ff4ee38c98a50637aa63fbadb7b2f04f47
+              value: 244e4f601aedf8a4eb8c76561bc55ec26c9cb63f
             - name: JANGAR_HTTP_IDLE_TIMEOUT_SECONDS
               value: '120'
             - name: JANGAR_CONTROL_PLANE_STATUS_CACHE_TTL_MS
@@ -283,6 +283,8 @@ spec:
               value: http://flamingo.flamingo.svc.cluster.local/v1
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
+            - name: OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL
+              value: http://saigak.saigak.svc.cluster.local:11436/v1
             - name: OPENAI_EMBEDDING_MODEL
               value: qwen3-embedding-saigak:8b
             - name: OPENAI_EMBEDDING_DIMENSION
@@ -296,15 +298,15 @@ spec:
             - name: ATLAS_CODE_SEARCH_STATEMENT_TIMEOUT_MS
               value: '5000'
             - name: JANGAR_SOURCE_CI_RUN_ID
-              value: "49200396987"
+              value: "49203264881"
             - name: JANGAR_SOURCE_CI_CONCLUSION
               value: success
             - name: JANGAR_MANIFEST_IMAGE_DIGEST
-              value: sha256:ccac4ca038805e5faf29d9dcc7afe1803aaea1e9647440de5fd6a10a5b54f038
+              value: sha256:52aca811b9ea6d92623295ef10c32f39e5e87570b8de38b2725d7022576a024e
             - name: JANGAR_SERVING_BUILD_COMMIT
-              value: b8d7a4ff4ee38c98a50637aa63fbadb7b2f04f47
+              value: 244e4f601aedf8a4eb8c76561bc55ec26c9cb63f
             - name: JANGAR_SERVING_IMAGE_DIGEST
-              value: sha256:ccac4ca038805e5faf29d9dcc7afe1803aaea1e9647440de5fd6a10a5b54f038
+              value: sha256:52aca811b9ea6d92623295ef10c32f39e5e87570b8de38b2725d7022576a024e
             - name: JANGAR_FLAMINGO_MODEL
               value: qwen38-flash-next-flamingo
             - name: JANGAR_FLAMINGO_REASONING_EFFORT
