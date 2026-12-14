@@ -132,7 +132,7 @@ spec:
                   ;;
                 buzz|codex-devbox|froussard|glitchtip|jangar|keycloak|observability|ofz|opencode|paperless|pelican|proompteng|restate|rook-ceph|stash|temporal)
                   case "$namespace" in
-                  buzz) expected_reviewed_policy_hash=da668d68ed6a1b164bd46d6e0a6851fe9fe18d4f729dfd644b16d71f4810e11a ;;
+                  buzz) expected_reviewed_policy_hash=7b43c77fa4faa3e09895866da533e9dbaef1516f3832af1a7613093c137a6d09 ;;
                   codex-devbox) expected_reviewed_policy_hash=cbed530fd151e4753b5d2f72a7aa29b167d2c61f40c605f9a8b8623995d842ef ;;
                   froussard) expected_reviewed_policy_hash=5033e69d6c8b8a2585d44eec1df70c4f6a90917761ccd078234beb628e95c1d0 ;;
                   glitchtip) expected_reviewed_policy_hash=77e61e67d4b3e97e61e77467501d2bf46c9e0c516f9be0dfea583d1ea4196dac ;;
