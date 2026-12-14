@@ -614,6 +614,10 @@ const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
 const DEFAULT_CODEX_APP_SERVER_THREAD_CONFIG = { mcp_servers: {}, web_search: 'live' }
 const DEFAULT_AGY_CLI_LOCATION = 'global'
 const DEFAULT_GEMINI_HOME = '/root/.gemini'
+// Keep AGY private OAuth/session state in per-Pod RAM (medium: Memory), sized
+// above the 1 GiB Codex auth home so SQLite WAL, transcripts, and brain scratch
+// files stay bounded without hitting ENOSPC on long AgentRuns.
+const DEFAULT_GEMINI_HOME_TMPFS_GIB = 4
 
 const compactRecord = (record: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined))
@@ -1764,7 +1768,7 @@ export const submitJobRun = async (
       )
       volumes.push({
         name: geminiHomeVolumeName,
-        spec: { emptyDir: usesStandardRunner ? tmpfs(1) : {} },
+        spec: { emptyDir: usesStandardRunner ? tmpfs(DEFAULT_GEMINI_HOME_TMPFS_GIB) : {} },
       })
       configVolumeMounts.unshift({
         name: geminiHomeVolumeName,

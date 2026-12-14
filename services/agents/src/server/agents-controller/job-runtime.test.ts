@@ -2576,4 +2576,64 @@ describe('agents controller job-runtime module', () => {
       ),
     ).rejects.toThrow('Effort "xhigh" is not supported')
   })
+
+  it.each([
+    { name: 'standard 32Gi runner', memoryLimit: '32Gi', expected: { medium: 'Memory', sizeLimit: '4Gi' } },
+    { name: 'smaller 1.5Gi memory limit', memoryLimit: '1.5Gi', expected: { medium: 'Memory', sizeLimit: '1.5Gi' } },
+    { name: 'sub-GiB 500M memory limit', memoryLimit: '500M', expected: { medium: 'Memory', sizeLimit: '500M' } },
+  ])(
+    'mounts private AGY gemini-home as a bounded per-pod RAM tmpfs isolated from disk scratch ($name)',
+    async ({ memoryLimit, expected }) => {
+      const standardImage = 'registry.example/agents-codex-runner:standard'
+      vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
+      vi.stubEnv(
+        'AGENTS_AGENT_RUNNER_RESOURCES',
+        JSON.stringify({
+          requests: { memory: '4Gi', 'ephemeral-storage': '8Gi' },
+          limits: { memory: memoryLimit, 'ephemeral-storage': '48Gi' },
+        }),
+      )
+      const { kube, applied } = captureJobManifests()
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'agy-home-run', namespace: 'agents', uid: 'agy-home-uid' }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        {
+          metadata: { name: 'agy-ultra' },
+          spec: {
+            adapter: {
+              type: 'agy-cli',
+              agy: { model: 'gemini-pro-orchestrator-neon', effort: 'xhigh', cwd: '/workspace/lab', adcAuth: false },
+            },
+          },
+        },
+        { summary: 'Run summary' },
+        null,
+        'agents',
+        standardImage,
+        'job',
+        {
+          vcs: {
+            ok: true,
+            skip: false,
+            mode: 'read-write',
+            requiredSecrets: [],
+            context: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' },
+          },
+        },
+      )
+
+      const job = applied.find(({ kind }) => kind === 'Job')
+      const podSpec = readJobPodSpec(job)
+      const volumes = podSpec.volumes as { name: string; emptyDir?: { medium?: string; sizeLimit?: string } }[]
+      const [container] = podSpec.containers as { volumeMounts: { name: string; mountPath: string }[] }[]
+      const geminiMount = container.volumeMounts.find((entry) => entry.mountPath === '/root/.gemini')
+      const workspaceMount = container.volumeMounts.find((entry) => entry.mountPath === '/workspace')
+      expect(geminiMount?.name).toBe('agy-home-run-gemini-home')
+      expect(volumes.find((volume) => volume.name === geminiMount?.name)?.emptyDir).toEqual(expected)
+      // Private AGY state must never share the disk-backed /workspace scratch volume.
+      expect(geminiMount?.name).not.toBe(workspaceMount?.name)
+      expect(volumes.find((volume) => volume.name === workspaceMount?.name)?.emptyDir).toEqual({ sizeLimit: '16Gi' })
+    },
+  )
 })

@@ -12,6 +12,7 @@ import {
   composeAgyPrompt,
   DEFAULT_AGY_BINARY_PATH,
   DEFAULT_AGY_QUOTA_RESET_BUFFER_MS,
+  formatAgyTurnFailureMessage,
   isAgySubscriptionQuotaError,
   isValidAgyConversationId,
   MAX_AGY_QUOTA_RESET_MS,
@@ -2421,6 +2422,36 @@ process.exit(2)
         provider: 'agy-ultra',
         component: 'agy-cli',
       })
+
+      expect(
+        formatAgyTurnFailureMessage({
+          exitCode: 2,
+          exitSignal: null,
+          terminalResult: { status: 'SUCCESS', finishedReason: 'completed' },
+          stderrTail: '',
+          geminiHomeTmpfs: {
+            usedBytes: 4096 * 1024 * 1024,
+            limitBytes: 4096 * 1024 * 1024,
+            availableBytes: 0,
+          },
+        }),
+      ).toBe(
+        'agy-cli exited with code 2 after reporting status SUCCESS (finished_reason: completed) (gemini-home tmpfs 4096MiB/4096MiB)',
+      )
+
+      expect(
+        formatAgyTurnFailureMessage({
+          exitCode: 2,
+          exitSignal: null,
+          terminalResult: { status: 'SUCCESS' },
+          stderrTail: '',
+          geminiHomeTmpfs: {
+            usedBytes: 64 * 1024 * 1024,
+            limitBytes: 4096 * 1024 * 1024,
+            availableBytes: 4032 * 1024 * 1024,
+          },
+        }),
+      ).toBe('agy-cli exited with code 2 after reporting status SUCCESS')
     })
   })
 })

@@ -360,17 +360,13 @@ export const inspectAgyNativeSession = async ({
   }
 
   const lastTurnStatus: NonNullable<NativeSessionInspection['lastTurn']>['status'] =
-    unresolvedToolCallIds.length > 0 ||
-    isInProgressStatus(lastStatus) ||
-    lastType === 'USER_INPUT' ||
-    lastType === 'SYSTEM_MESSAGE' ||
-    (lastPlannerHadToolCalls && lastType !== 'PLANNER_RESPONSE')
+    unresolvedToolCallIds.length > 0 || isInProgressStatus(lastStatus) || lastType === 'USER_INPUT'
       ? 'in_progress'
       : lastStatus === 'FAILED' || lastStatus === 'ERROR'
         ? 'failed'
         : lastStatus === 'CANCELED' || lastStatus === 'INTERRUPTED'
           ? 'interrupted'
-          : lastType === 'PLANNER_RESPONSE' || lastStatus === 'DONE'
+          : lastType === 'PLANNER_RESPONSE' && !lastPlannerHadToolCalls && lastStatus === 'DONE'
             ? 'completed'
             : 'unknown'
 
@@ -595,6 +591,7 @@ export const readAgyObservedOrchestratorModels = async ({
   let observedExecutor: string | undefined
   let handoffObserved = false
   let inExecutionPhase = false
+  let sawPlanExitInConversation = false
 
   for (const rawLine of rawTranscript.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -615,6 +612,7 @@ export const readAgyObservedOrchestratorModels = async ({
       const content = asString(parsed.content) ?? ''
       if (content.includes(EXECUTION_HANDOFF_MARKER)) {
         inExecutionPhase = true
+        sawPlanExitInConversation = true
       }
       continue
     }
@@ -627,11 +625,25 @@ export const readAgyObservedOrchestratorModels = async ({
     const enteredPlanMode = toolNames.includes('enter_plan_mode')
 
     if (!inExecutionPhase) {
+      if (
+        sawPlanExitInConversation &&
+        !exitedPlanMode &&
+        !enteredPlanMode &&
+        model &&
+        observedPlanner &&
+        model !== observedPlanner
+      ) {
+        observedExecutor ??= model
+        handoffObserved = true
+        inExecutionPhase = true
+        continue
+      }
       if (model && (exitedPlanMode || !observedPlanner)) {
         observedPlanner = model
       }
       if (exitedPlanMode) {
         inExecutionPhase = true
+        sawPlanExitInConversation = true
       }
     } else {
       if (model) {

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createWriteStream, existsSync, readFileSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, statfs, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -484,49 +484,82 @@ export const resolveAgyCliInvocation = (
   return { adcAuth, execution, serializedSettings }
 }
 
+const TMPFS_MAGIC = 0x01021994
+const GEMINI_HOME_TMPFS_PRESSURE_RATIO = 0.95
+const GEMINI_HOME_TMPFS_LOW_FREE_BYTES = 16 * 1024 * 1024
+
+export type AgyTmpfsUsage = {
+  readonly usedBytes: number
+  readonly limitBytes: number
+  readonly availableBytes: number
+}
+
+export const readAgyGeminiHomeTmpfsUsage = async (homeDir: string): Promise<AgyTmpfsUsage | undefined> => {
+  const stats = await statfs(join(homeDir, '.gemini')).catch(() => undefined)
+  if (!stats || stats.type !== TMPFS_MAGIC) return undefined
+  const limitBytes = stats.blocks * stats.bsize
+  const usedBytes = (stats.blocks - stats.bfree) * stats.bsize
+  const availableBytes = stats.bavail * stats.bsize
+  if (!Number.isFinite(limitBytes) || limitBytes <= 0) return undefined
+  return {
+    usedBytes: Math.max(0, usedBytes),
+    limitBytes,
+    availableBytes: Math.max(0, availableBytes),
+  }
+}
+
 export const formatAgyTurnFailureMessage = ({
   exitCode,
   exitSignal,
   terminalResult,
   stderrTail,
+  geminiHomeTmpfs,
 }: {
   readonly exitCode: number
   readonly exitSignal: NodeJS.Signals | null
   readonly terminalResult: Pick<AgyStreamResult, 'status' | 'error' | 'finishedReason'> | null
   readonly stderrTail: string
+  readonly geminiHomeTmpfs?: AgyTmpfsUsage
 }): string => {
   const stderrSummary = redactCredentials(stderrTail).replace(/\s+/g, ' ').trim()
   const finishedReasonSuffix = terminalResult?.finishedReason
     ? ` (finished_reason: ${terminalResult.finishedReason})`
+    : ''
+  const geminiHomeExhausted =
+    geminiHomeTmpfs !== undefined &&
+    (geminiHomeTmpfs.availableBytes <= GEMINI_HOME_TMPFS_LOW_FREE_BYTES ||
+      geminiHomeTmpfs.usedBytes >= geminiHomeTmpfs.limitBytes * GEMINI_HOME_TMPFS_PRESSURE_RATIO)
+  const geminiHomeSuffix = geminiHomeExhausted
+    ? ` (gemini-home tmpfs ${Math.round(geminiHomeTmpfs.usedBytes / (1024 * 1024))}MiB/${Math.round(geminiHomeTmpfs.limitBytes / (1024 * 1024))}MiB)`
     : ''
   const stderrSuffix = stderrSummary ? `: ${stderrSummary}` : ''
   const exitDescription = exitSignal ? `signal ${exitSignal}` : `code ${exitCode}`
 
   if (terminalResult?.error) {
     if (terminalResult.status === 'SUCCESS' && exitCode !== 0) {
-      return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}: ${terminalResult.error}`
+      return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}${geminiHomeSuffix}: ${terminalResult.error}`
     }
-    return terminalResult.error
+    return `${terminalResult.error}${geminiHomeSuffix}`
   }
 
   if (terminalResult?.status === 'SUCCESS') {
-    return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}${stderrSuffix}`
+    return `agy-cli exited with ${exitDescription} after reporting status SUCCESS${finishedReasonSuffix}${geminiHomeSuffix}${stderrSuffix}`
   }
 
   if (terminalResult?.status) {
     const codeSuffix = exitCode !== 0 ? ` (${exitDescription})` : ''
-    return `agy-cli finished with status ${terminalResult.status}${codeSuffix}${finishedReasonSuffix}${stderrSuffix}`
+    return `agy-cli finished with status ${terminalResult.status}${codeSuffix}${finishedReasonSuffix}${geminiHomeSuffix}${stderrSuffix}`
   }
 
   if (stderrSummary) {
     return exitCode === 0
-      ? `agy-cli exited without emitting a terminal result event: ${stderrSummary}`
-      : `agy-cli exited with ${exitDescription}: ${stderrSummary}`
+      ? `agy-cli exited without emitting a terminal result event${geminiHomeSuffix}: ${stderrSummary}`
+      : `agy-cli exited with ${exitDescription}${geminiHomeSuffix}: ${stderrSummary}`
   }
 
   return exitCode === 0
-    ? 'agy-cli exited without emitting a terminal result event'
-    : `agy-cli exited with ${exitDescription}`
+    ? `agy-cli exited without emitting a terminal result event${geminiHomeSuffix}`
+    : `agy-cli exited with ${exitDescription}${geminiHomeSuffix}`
 }
 
 export const buildAgyArgs = (adapter: AgyCliAdapterConfig): string[] => {
@@ -789,13 +822,28 @@ export const runAgyCliAdapter = async (
       readDiff: (signal) => readDiff?.(signal) ?? Promise.resolve(null),
       publish: async (snapshot, signal) => {
         const workspaceTmpfsUsedBytes = await readRunnerWorkspaceTmpfsBytes()
+        const geminiHomeTmpfs = await readAgyGeminiHomeTmpfsUsage(
+          resolvedHomeDir ?? nonEmptyString(baseEnv.HOME) ?? '/root',
+        )
         signal?.throwIfAborted()
-        if (workspaceTmpfsUsedBytes !== undefined) {
+        if (workspaceTmpfsUsedBytes !== undefined || geminiHomeTmpfs !== undefined) {
           write(
             `${JSON.stringify({
               ts: snapshot.heartbeatAt,
               component: 'agent-runner',
-              event: { type: 'workspace_usage', workspaceTmpfsUsedBytes },
+              ...(baseEnv.AGENT_RUN_NAME
+                ? { agent_run: redactCredentials(baseEnv.AGENT_RUN_NAME), provider: redactCredentials(spec.provider) }
+                : {}),
+              event: {
+                type: 'workspace_usage',
+                ...(workspaceTmpfsUsedBytes !== undefined ? { workspaceTmpfsUsedBytes } : {}),
+                ...(geminiHomeTmpfs
+                  ? {
+                      geminiHomeTmpfsUsedBytes: geminiHomeTmpfs.usedBytes,
+                      geminiHomeTmpfsLimitBytes: geminiHomeTmpfs.limitBytes,
+                    }
+                  : {}),
+              },
             })}\n`,
           )
         }
@@ -1939,11 +1987,13 @@ ${continuation}`
             signal: remoteFlush.signal,
           })
         }
+        const geminiHomeTmpfs = resolvedHomeDir ? await readAgyGeminiHomeTmpfsUsage(resolvedHomeDir) : undefined
         const detail = formatAgyTurnFailureMessage({
           exitCode,
           exitSignal,
           terminalResult,
           stderrTail: result.stderrTail,
+          geminiHomeTmpfs,
         })
         exitCode = exitCode || 1
         throw new Error(detail)

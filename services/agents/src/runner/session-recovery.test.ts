@@ -1392,12 +1392,15 @@ describe('Codex durable session recovery boundary', () => {
     expect(runTurnStream).not.toHaveBeenCalled()
   })
 
-  it('inspects Orchestrator mid-turn SYSTEM_MESSAGE handoffs as in_progress and reads observed planner/executor models', async () => {
+  it('inspects Orchestrator mid-turn SYSTEM_MESSAGE handoffs safely and reads observed planner/executor models', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agents-agy-orch-recovery-'))
     tempDirs.push(dir)
     const home = join(dir, 'home')
 
-    // 1. Mid-turn crash right after exit_plan_mode SYSTEM_MESSAGE handoff -> must stay in_progress, not completed.
+    // 1. Mid-turn stop right after completed exit_plan_mode + SYSTEM_MESSAGE handoff:
+    //    must NOT be misclassified as completed (hasAssistantResponse=false, status='unknown'),
+    //    yet keeps threadStatus='idle' / unresolvedToolCallIds=[] so clean in-process continuation
+    //    after a transient 404 can resume while a crashed running checkpoint still refuses replay.
     await seedAgyNativeState(home, 'agy-orch-mid-handoff', [
       { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
       {
@@ -1419,9 +1422,30 @@ describe('Codex durable session recovery boundary', () => {
       homeDir: home,
       conversationId: 'agy-orch-mid-handoff',
     })
-    expect(midInspection.lastTurn?.status).toBe('in_progress')
-    expect(midInspection.threadStatus).toBe('active')
+    expect(midInspection.lastTurn?.status).toBe('unknown')
+    expect(midInspection.threadStatus).toBe('idle')
+    expect(midInspection.unresolvedToolCallIds).toEqual([])
     expect(midInspection.lastTurn?.hasAssistantResponse).toBe(false)
+
+    // Unfinished exit_plan_mode tool step must stay active/in_progress with unresolved tool call IDs.
+    await seedAgyNativeState(home, 'agy-orch-active-exit-plan', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'exit_plan_mode', args: { plan: '1. Write file' } }],
+      },
+      { type: 'GENERIC', status: 'RUNNING', step_index: 2, tool_name: 'exit_plan_mode' },
+    ])
+    const activeHandoff = await inspectAgyNativeSession({
+      homeDir: home,
+      conversationId: 'agy-orch-active-exit-plan',
+    })
+    expect(activeHandoff.lastTurn?.status).toBe('in_progress')
+    expect(activeHandoff.threadStatus).toBe('active')
+    expect(activeHandoff.unresolvedToolCallIds).toContain('step-2')
 
     // 2. Completed Orchestrator transcript with real planner -> executor handoff.
     await seedAgyNativeState(home, 'agy-orch-complete', [
@@ -1454,6 +1478,43 @@ describe('Codex durable session recovery boundary', () => {
       await readAgyObservedOrchestratorModels({
         homeDir: home,
         conversationId: 'agy-orch-complete',
+      }),
+    ).toEqual({
+      observedPlanner: 'gemini-4-neon-xhigh',
+      observedExecutor: 'gemini-4-hydrogen-high',
+      handoffObserved: true,
+    })
+
+    // 2b. Resumed continuation directly on the execution model after a mid-handoff interruption.
+    await seedAgyNativeState(home, 'agy-orch-resumed-exec', [
+      { type: 'USER_INPUT', status: 'DONE', step_index: 0 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [{ name: 'exit_plan_mode', args: { plan: '1. Write file' } }],
+      },
+      { type: 'GENERIC', status: 'DONE', step_index: 2, content: 'Plan mode is off.' },
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        step_index: 3,
+        content: 'Plan mode is off: this turn runs on the execution model.',
+      },
+      { type: 'USER_INPUT', status: 'DONE', step_index: 4 },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 5,
+        model: 'gemini-4-hydrogen-high',
+        content: 'Recovered',
+      },
+    ])
+    expect(
+      await readAgyObservedOrchestratorModels({
+        homeDir: home,
+        conversationId: 'agy-orch-resumed-exec',
       }),
     ).toEqual({
       observedPlanner: 'gemini-4-neon-xhigh',
