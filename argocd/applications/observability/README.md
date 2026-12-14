@@ -343,7 +343,9 @@ If endpoints are ready but the Service is unreachable, check DNS and the scoped 
 allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
 
 Saigak readiness requires a usable embedding and GPU residency. Kubernetes allows five minutes for Ollama startup,
-then restarts its container after four consecutive liveness failures on the same check.
+then restarts its container after four consecutive liveness failures on the same check. Cluster-metrics Alloy also
+scrapes `http://saigak.saigak.svc.cluster.local:11434/metrics` every 15 seconds, forwarding `up` and
+`saigak_embedding_*` scheduling, latency, and interactive reuse cache telemetry to Mimir.
 
 ## Bayn research model
 

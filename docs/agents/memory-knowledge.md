@@ -23,8 +23,8 @@ consolidation using their PostgreSQL operation queue. No paid external model pro
 service is required. Local Saigak provides embeddings and local Flamingo provides synthesis/consolidation.
 
 Hindsight sends `chat_template_kwargs.enable_thinking=false` to Flamingo for structured memory work. Its upstream
-30-second reflection call default is shorter than observed local responses, so production allows 180 seconds per call
-and 210 seconds for the reflection loop, inside the Agents client's 240-second synthesis deadline. Asynchronous
+30-second reflection call default is shorter than observed local responses, so production allows 300 seconds per call
+and 420 seconds for the reflection loop, inside the Agents client's 450-second synthesis deadline. Asynchronous
 consolidation allows 600 seconds per model call; its existing single-call concurrency cap still applies. Both Hindsight
 deployments carry an explicit config checksum so these environment settings take effect on rollout.
 
@@ -46,6 +46,14 @@ after generation and saved as page evidence. Every page read revalidates it, wit
 body when any source changes or retires. This proves source eligibility and version freshness; generated claims
 still require review against their evidence and current source code. Synthesis (`memory_reflect`) and knowledge
 pages (`memory_page`) remain strict and never degrade silently when Hindsight is unavailable.
+
+Reflection uses the low retrieval budget (five iterations with Hindsight 1.3.2's default server settings, including
+the closing synthesis) and requests at most 250 words, six cited sources, and 1024 answer tokens. This bounds repeated
+searching and leaves the local model time for closing synthesis. Hindsight's hydrated `based_on.memories` records must map
+back to the validated canonical revision and checksum. Native fact UUIDs in the answer are replaced with their
+canonical note UUIDs; missing or invalid provenance, including bracketed UUID citations absent from the hydrated
+facts, fails the request. All allowed sources, including uncited
+ones, remain in the saved evidence and are revalidated on every page read.
 
 ## Interfaces
 
@@ -82,14 +90,11 @@ Prometheus metrics (`/metrics`, `/stats`) without logging query content:
   `agents-hindsight` (`component: api` only, not `agents-hindsight-worker`), and `jangar`. Interactive callers also
   auto-demote to background if they exceed single-query batch/character limits. A bounded burst cap
   (`interactive_burst_limit=4`) ensures background Atlas indexing and Hindsight backfill cannot starve indefinitely.
-- **Hindsight split query/passage lanes**: `agents-hindsight` API enables Hindsight v1.3.2 `SplitEmbeddings`
-  for interactive recall with a dedicated query concurrency cap (`4`) and retry cap (`1`), decoupled from the
-  passage retain semaphore (`1`) and `agents-hindsight-worker`. Once `Application/saigak` (which uses manual
-  Argo CD sync) is reconciled with port `11436`, setting `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL` on
-  `agents-hindsight` API and `OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL` in `argocd/applications/agents/values.yaml`
-  to `http://saigak.saigak.svc.cluster.local:11436/v1` cuts interactive queries onto the priority lane (egress
-  NetworkPolicies for TCP `11436` are pre-provisioned on both workloads), while note persistence explicitly marks
-  `background`.
+- **Hindsight split query/passage lanes**: `agents-hindsight` API configures Hindsight v1.3.2 `SplitEmbeddings`
+  via `HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL` pointing to `http://saigak.saigak.svc.cluster.local:11436/v1`
+  with a dedicated query concurrency cap (`4`) and retry cap (`1`), while `agents-hindsight-worker` and passage
+  retain embeddings continue using port `11434` (`batch_size=1`). Agents interactive retrieval uses
+  `OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL` (`:11436/v1`), while note persistence explicitly marks `background`.
 - **Verified 4096-to-1024 interactive query reuse**: Hindsight v1.3.2's public `RecallRequest` schema does not accept
   a precomputed `query_embedding`. Because Agents embeds the exact query at 4096 dimensions immediately before
   Hindsight requests the same query at 1024 dimensions (empty default `query_prefix`, `encoding_format="float"`),

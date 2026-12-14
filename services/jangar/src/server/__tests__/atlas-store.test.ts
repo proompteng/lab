@@ -261,6 +261,7 @@ describe('atlas store', () => {
     for (const key of [
       'OPENAI_API_BASE_URL',
       'OPENAI_EMBEDDING_API_BASE_URL',
+      'OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL',
       'OPENAI_API_KEY',
       'OPENAI_EMBEDDING_MODEL',
       'OPENAI_EMBEDDING_DIMENSION',
@@ -1059,5 +1060,36 @@ describe('atlas store', () => {
     expect(normalized).toContain('file_versions.repository_ref =')
     expect(normalized).toContain('file_keys.path like')
     expect(normalized).toContain('file_versions.language =')
+  })
+
+  it('routes interactive codeSearch embeddings to OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL with deadline header', async () => {
+    process.env.OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL = 'http://saigak.saigak.svc.cluster.local:11436/v1'
+    process.env.ATLAS_CODE_SEARCH_SEMANTIC_TIMEOUT_MS = '750'
+    const fetchMock = vi.fn(async () => Response.json({ data: [{ embedding: [0.1, 0.2, 0.3] }] }))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    const { db } = makeFakeDb({ exactRows: [], lexicalRows: [], semanticRows: [] })
+    const store = createPostgresAtlasStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+    })
+
+    await store.codeSearch({
+      query: 'interactive saigak routing',
+      repository: 'proompteng/lab',
+      ref: 'main',
+      limit: 5,
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://saigak.saigak.svc.cluster.local:11436/v1/embeddings',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'content-type': 'application/json',
+          'x-saigak-deadline-ms': '750',
+        }),
+      }),
+    )
   })
 })

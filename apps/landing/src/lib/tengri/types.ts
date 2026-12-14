@@ -172,9 +172,19 @@ export type AppPublication = Omit<PreparedApp, 'files'> & {
   publishedAt: string
 }
 
+export type SavedApp = {
+  build: PreparedApp
+  registrationId: string
+  port: number
+  path: string
+  snapshot: string
+  modifiedAt: string
+}
+
 export type AppPublications = {
   prepared: PreparedApp | null
   published: AppPublication[]
+  saved?: { entries: SavedApp[]; nextCursor: string; unavailableCount: number }
 }
 
 export type TengriPreviewSession = {
@@ -253,7 +263,12 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'get-app-publications'; agentId: string; preview?: { registrationId: string; port: number } }
+  | {
+      action: 'get-app-publications'
+      agentId: string
+      preview?: { registrationId: string; port: number }
+      saved?: { cursor: string }
+    }
   | {
       action: 'publish-app'
       agentId: string
