@@ -36,6 +36,9 @@ const parseSwarmMemberLabel = (value: string): string => {
   return match ? match[1] : ''
 }
 
+const isForbiddenPersonalPrincipal = (username: string): boolean =>
+  username.startsWith('system:') || username.toLowerCase() === 'admin'
+
 export type AdmissionReviewRequest = {
   uid: string
   kind?: { group?: string; version?: string; kind?: string }
@@ -226,8 +229,11 @@ const authorizePrincipalPermission = async (
   username: string,
   dryRun = false,
 ) => {
-  if (!username) {
-    throw new ProviderAuthorizationError(403, 'Authenticated principal required')
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Verified personal identity required; shared service accounts and generic admin principals are denied',
+    )
   }
   const decision = await deps.authorizer.authorize({
     stage,
@@ -400,8 +406,8 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
     const swarmName = asString(readNested(oldObj, ['metadata', 'name'])) || req.name || 'swarm'
     const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
     if (username !== AGENTS_CONTROLLER_SA && !gitops.has(username)) {
-      if (!username) {
-        throw new ProviderAuthorizationError(403, 'Authenticated principal required to delete a protected Swarm')
+      if (!username || isForbiddenPersonalPrincipal(username)) {
+        throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected Swarm')
       }
       if (!swarmUid) {
         throw new ProviderAuthorizationError(400, 'Swarm deletion requires immutable metadata.uid')
@@ -475,6 +481,12 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
     throw new ProviderAuthorizationError(
       403,
       'Shared Agents controller cannot authorize a Swarm for Ofz-protected providers',
+    )
+  }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Swarm creation for Ofz-protected providers requires a verified personal identity',
     )
   }
   const swarmName = asString(readNested(obj, ['metadata', 'name'])) || req.name || ''
@@ -574,8 +586,8 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       )
     }
     // Non-controller deletion requires originating AgentRun/Swarm owner or provider administrator authority.
-    if (!username) {
-      throw new ProviderAuthorizationError(403, 'Authenticated principal required to delete a protected AgentRun')
+    if (!username || isForbiddenPersonalPrincipal(username)) {
+      throw new ProviderAuthorizationError(403, 'Verified personal identity required to delete a protected AgentRun')
     }
     if (!runUid) {
       throw new ProviderAuthorizationError(400, 'Protected AgentRun deletion requires immutable metadata.uid')
@@ -685,13 +697,19 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     return
   }
 
-  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations.
+  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations and non-personal principals.
   if (
     swarmOwner ||
     readNested(targetObj, ['metadata', 'labels', SWARM_LABEL]) ||
     readNested(targetObj, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION])
   ) {
     throw new ProviderAuthorizationError(403, 'Direct AgentRun submission cannot assert Swarm ownership or leases')
+  }
+  if (!username || isForbiddenPersonalPrincipal(username)) {
+    throw new ProviderAuthorizationError(
+      403,
+      'Standalone AgentRun creation for Ofz-protected providers requires a verified personal identity',
+    )
   }
 
   const decision = await deps.authorizer.authorize({

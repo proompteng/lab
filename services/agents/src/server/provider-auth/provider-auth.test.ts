@@ -1443,6 +1443,57 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
         )
       ).response?.allowed,
     ).toBe(true)
+
+    for (const nonPersonal of [ARGOCD_CONTROLLER_SA, 'admin', 'Admin']) {
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-swarm-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-swarm',
+              resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+              userInfo: { username: nonPersonal },
+              object: minSwarmObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-run-${nonPersonal}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'non-personal-run',
+              resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+              userInfo: { username: nonPersonal },
+              object: minRunObj,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `rev-non-personal-exec-${nonPersonal}`,
+              operation: 'CONNECT',
+              namespace: 'agents',
+              name: 'ultra-runner-pod',
+              resource: { group: '', version: 'v1', resource: 'pods' },
+              subResource: 'exec',
+              userInfo: { username: nonPersonal },
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+    }
   })
 })
 
