@@ -83,6 +83,11 @@ spec:
             - qwen3_coder
             - --optimization-level
             - "2"
+            # Keep JIT warmup while avoiding captured B12X program lifetimes
+            # and scheduler overlap on the pinned vLLM image.
+            - --no-async-scheduling
+            - -cc.mode=none
+            - -cc.cudagraph_mode=none
             - --middleware
             - serving_identity.ServingIdentityMiddleware
           env:
@@ -96,6 +101,8 @@ spec:
               value: /models/vllm
             - name: VLLM_B12X_MOE_FP4_FORCE_A16
               value: "1"
+            - name: VLLM_USE_BREAKABLE_CUDAGRAPH
+              value: "0"
             - name: B12X_COMPILE_CACHE_DIR
               value: /models/b12x
             - name: VLLM_LOGGING_LEVEL

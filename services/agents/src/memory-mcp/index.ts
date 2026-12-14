@@ -54,7 +54,7 @@ const server = Bun.serve({
           await Promise.all([
             store.count(),
             knowledgeEnabled()
-              ? createHindsightClient().request('', undefined, 'GET', AbortSignal.timeout(5000))
+              ? createHindsightClient().request('/config', undefined, 'GET', AbortSignal.timeout(5000))
               : Promise.resolve(),
           ])
           readyUntil = Date.now() + 5000

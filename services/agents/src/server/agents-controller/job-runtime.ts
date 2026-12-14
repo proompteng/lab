@@ -26,6 +26,7 @@ import {
   SWARM_BRIDGE_PATH,
   SWARM_LABEL,
   SWARM_MEMBER,
+  SWARM_RUN_CONFIG,
   SWARM_SESSION_PATH,
   SWARM_TOKEN_DIR,
   SWARM_WORKSPACE_PATH,
@@ -33,6 +34,15 @@ import {
 } from '../../swarm/schema'
 
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  parseProviderAuthorization,
+  PROVIDER_AUTH_LEASE_ANNOTATION,
+  PROVIDER_AUTH_MODEL_ANNOTATION,
+  PROVIDER_AUTH_RECEIPT_ANNOTATION,
+  ProviderAuthorizationError,
+  resolveEffectiveProviderModel,
+} from '../provider-auth/contract'
+import { AgentProviderStage, getProviderAuthorizer, type AgentProviderAuthorizer } from '../provider-auth/ofz-client'
 import {
   ATTEMPT_GENERATION,
   ATTEMPT_GENERATION_LABEL,
@@ -866,6 +876,7 @@ export type SubmitJobRunOptions = {
   systemPromptHash?: string | null
   systemPromptRef?: SystemPromptRef | null
   specHash?: string | null
+  providerAuthorizer?: AgentProviderAuthorizer
   durableAttempt?: DurableAttemptLaunchSpec
 }
 
@@ -1323,6 +1334,73 @@ export const submitJobRun = async (
   )
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
+  const providerAuth = parseProviderAuthorization(provider, namespace)
+  let providerAuthReceiptId: string | null = null
+  if (providerAuth && !existingJobRef) {
+    if (providerAuth.requireJobRuntime && runtimeType !== 'job') {
+      throw new ProviderAuthorizationError(
+        403,
+        `Provider "${providerAuth.providerName}" requires job runtime`,
+        'ProviderRuntimeNotAllowed',
+      )
+    }
+    if (!runUid) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Ofz-authorized AgentRun launch requires an immutable metadata.uid',
+        'ProviderAuthorizationDenied',
+      )
+    }
+    const annotatedModel = asString(readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
+    const effectiveModel = resolveEffectiveProviderModel(provider, swarm?.config.model ?? annotatedModel)
+    const runLeaseId = asString(
+      readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION]),
+    )?.trim()
+    const runNonce = asString(readNested(agentRun, ['metadata', 'annotations', SWARM_RUN_CONFIG]))?.trim()
+    if (swarm) {
+      if (!runLeaseId || !runNonce || (swarm.leaseId && swarm.leaseId !== runLeaseId) || swarm.runNonce !== runNonce) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Swarm AgentRun provider lease or run nonce does not match active member assignment',
+          'ProviderAuthorizationDenied',
+        )
+      }
+      if (annotatedModel && swarm.config.model && annotatedModel !== swarm.config.model) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Swarm AgentRun model annotation does not match active member assignment',
+          'ProviderAuthorizationDenied',
+        )
+      }
+    }
+    const authorizer = options.providerAuthorizer ?? getProviderAuthorizer()
+    const launchDecision = await authorizer.authorize({
+      stage: AgentProviderStage.LAUNCH_RECHECK,
+      action: 'launch',
+      namespace,
+      runName,
+      runUid,
+      swarmName: swarm?.key.name,
+      swarmUid: swarm?.key.uid,
+      memberName: swarm?.config.member,
+      runNonce: swarm ? runNonce : undefined,
+      attempt: swarm?.attempt,
+      agentRef: agentName ?? asString(readNested(agentRun, ['spec', 'agentRef', 'name'])) ?? '',
+      providerResourceId: providerAuth.resourceId,
+      providerAccount: providerAuth.account,
+      model: effectiveModel,
+      leaseId: swarm ? runLeaseId : undefined,
+    })
+    if (!launchDecision.allowed || !launchDecision.leaseId) {
+      throw new ProviderAuthorizationError(
+        403,
+        launchDecision.reason || `Ofz denied launch for provider "${providerAuth.providerName}"`,
+        'ProviderAuthorizationDenied',
+        launchDecision.auditReceiptId || undefined,
+      )
+    }
+    providerAuthReceiptId = launchDecision.leaseId
+  }
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
   const labels: Record<string, string> = {
     'agents.proompteng.ai/agent-run': runName,
@@ -1845,6 +1923,7 @@ export const submitJobRun = async (
       labels: jobLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(providerAuthReceiptId ? { [PROVIDER_AUTH_RECEIPT_ANNOTATION]: providerAuthReceiptId } : {}),
         ...(workspace && invocation
           ? {
               [WORKSPACE_UID]: workspace.uid,

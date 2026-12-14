@@ -15,6 +15,7 @@ import {
 } from '../durable-agent-run/reconcile-recovery'
 import { isWorkspaceClaimBindingPendingError, parseAttemptGeneration } from '../durable-agent-run/workspace'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
+import { ProviderAuthorizationError } from '../provider-auth/contract'
 import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
@@ -1336,13 +1337,23 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           })
           return Date.now() + 5_000
         }
-        const updated = upsertCondition(baseConditions, {
+        const failedReason = error instanceof ProviderAuthorizationError ? error.reason : 'SubmitFailed'
+        const withAuthCondition =
+          error instanceof ProviderAuthorizationError
+            ? upsertCondition(baseConditions, {
+                type: 'ProviderAuthorization',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+            : baseConditions
+        const updated = upsertCondition(withAuthCondition, {
           type: 'Failed',
           status: 'True',
-          reason: 'SubmitFailed',
+          reason: failedReason,
           message,
         })
-        logSubmitFailed('SubmitFailed', message)
+        logSubmitFailed(failedReason, message)
         await setStatus(kube, agentRun, {
           observedGeneration,
           phase: 'Failed',

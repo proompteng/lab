@@ -48,10 +48,6 @@ const agentsCiWorkflow = readRepoFile('.github/workflows/agents-ci.yml')
 const arcRunnerBuildWorkflow = readRepoFile('.github/workflows/arc-runner-build-push.yml')
 const jangarBuildWorkflow = readRepoFile('.github/workflows/jangar-build-push.yaml')
 const jangarPostDeployVerifyWorkflow = readRepoFile('.github/workflows/jangar-post-deploy-verify.yml')
-const symphonyBuildWorkflow = readRepoFile('.github/workflows/symphony-build-push.yaml')
-const symphonyPostDeployVerifyWorkflow = readRepoFile('.github/workflows/symphony-post-deploy-verify.yml')
-const symphonyCiWorkflow = readRepoFile('.github/workflows/symphony-ci.yml')
-const symphonyReleaseMetadataScript = readRepoFile('packages/scripts/src/symphony/resolve-release-metadata.ts')
 const jangarReleaseMetadataScript = readRepoFile('packages/scripts/src/jangar/resolve-release-metadata.ts')
 const sagBuildWorkflow = readRepoFile('.github/workflows/sag-build-push.yaml')
 const sagPostDeployVerifyWorkflow = readRepoFile('.github/workflows/sag-post-deploy-verify.yml')
@@ -78,7 +74,6 @@ const productImageModules = [
 const allNixImageModules = readdirSync(new URL('nix/images/', repoRoot))
   .filter((name) => name.endsWith('.nix'))
   .map((name) => [name, readRepoFile(`nix/images/${name}`)] as const)
-const symphonyImageModule = readRepoFile('nix/images/symphony.nix')
 const sagImageModule = readRepoFile('nix/images/sag.nix')
 const jangarImageModule = readRepoFile('nix/images/jangar.nix')
 const bumbaImageModule = readRepoFile('nix/images/bumba.nix')
@@ -94,7 +89,6 @@ const bumbaBuildScript = readRepoFile('packages/scripts/src/bumba/build-image.ts
 const atticBuildScript = readRepoFile('packages/scripts/src/attic/build-image.ts')
 const froussardBuildScript = readRepoFile('packages/scripts/src/froussard/build-image.ts')
 const headlampBuildScript = readRepoFile('packages/scripts/src/headlamp/build-image.ts')
-const symphonyBuildScript = readRepoFile('packages/scripts/src/symphony/build-image.ts')
 const sagBuildScript = readRepoFile('packages/scripts/src/sag/build-image.ts')
 const jangarBuildScript = readRepoFile('packages/scripts/src/jangar/build-image.ts')
 const agentsBuildScript = readRepoFile('packages/scripts/src/agents/build-image.ts')
@@ -1035,7 +1029,6 @@ describe('native OCI build workflows', () => {
       agentsBuildWorkflow,
       arcRunnerBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
       productNixWorkflow,
       torghutBuildWorkflow,
@@ -1057,7 +1050,6 @@ describe('native OCI build workflows', () => {
       productNixWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
     ]) {
       expect(workflow).not.toContain("'package.json'")
@@ -1070,10 +1062,6 @@ describe('native OCI build workflows', () => {
       expect(workflow).not.toContain("'nix/images/bun-workspace-service.nix'")
       expect(workflow).not.toContain("- 'nix/oci-release-contract.sh'")
     }
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/symphony/**'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/cli.ts'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/git.ts'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/docker.ts'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/sag/**'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/shared/cli.ts'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/shared/git.ts'")
@@ -1082,19 +1070,9 @@ describe('native OCI build workflows', () => {
     expect(headlampWorkflow).not.toContain("'docs/headlamp-setup.md'")
     expect(headlampWorkflow).not.toContain("'packages/scripts/src/headlamp/**'")
     expect(headlampWorkflow).not.toContain("'packages/scripts/src/shared/nix-oci-deploy.ts'")
-
-    expect(symphonyReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/symphony')
-    expect(symphonyReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/shared')
   })
 
   it('keeps release metadata scripts independent from build workflow files', () => {
-    expect(symphonyReleaseMetadataScript).not.toContain('.github\\/workflows\\/')
-    expect(symphonyReleaseMetadataScript).not.toContain('setup-nix-toolchain')
-    expect(symphonyReleaseMetadataScript).not.toContain('nix\\/oci-release-contract\\.sh')
-    for (const helperInput of nixImageHelperInputs) {
-      expect(symphonyReleaseMetadataScript).toContain(helperInput.replaceAll('/', '\\/').replaceAll('.', '\\.'))
-    }
-
     expect(jangarReleaseMetadataScript).not.toContain('.github\\/workflows\\/')
     expect(jangarReleaseMetadataScript).not.toContain('setup-nix-toolchain')
     expect(jangarReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/jangar')
@@ -1109,19 +1087,15 @@ describe('native OCI build workflows', () => {
   it('keeps published image metadata on full-SHA tags', () => {
     expect(jangarReleaseMetadataScript).toContain('`sha-${sourceSha}`')
     expect(jangarReleaseMetadataScript).not.toContain('sourceSha.slice(0, 8)')
-    expect(symphonyReleaseMetadataScript).toContain('`sha-${sourceSha}`')
-    expect(symphonyReleaseMetadataScript).not.toContain('sourceSha.slice(0, 8)')
   })
 
   it('does not fan out service CI on image workflow-only changes', () => {
-    for (const workflow of [agentsCiWorkflow, symphonyCiWorkflow, torghutCiWorkflow]) {
+    for (const workflow of [agentsCiWorkflow, torghutCiWorkflow]) {
       expect(workflow).not.toContain("- '.github/actions/setup-nix-toolchain/**'")
     }
     expect(agentsCiWorkflow).not.toContain("- '.github/workflows/")
-    expect(symphonyCiWorkflow).not.toContain("- '.github/workflows/")
     expect(torghutCiWorkflow.match(/- '\.github\/workflows\/[^']+'/g)).toEqual(["- '.github/workflows/torghut-ci.yml'"])
     expect(agentsCiWorkflow).toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
-    expect(symphonyCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(agentsCiWorkflow).not.toContain("- 'package.json'")
     expect(torghutCiWorkflow).not.toContain('oci-digest')
@@ -1144,10 +1118,6 @@ describe('native OCI build workflows', () => {
     })
   })
 
-  it('runs Symphony deployment convergence regressions in service CI', () => {
-    expect(symphonyCiWorkflow).toContain('packages/scripts/src/symphony/verify-deployment.test.ts')
-  })
-
   it('does not fan out migrated image builds on unrelated flake attr changes', () => {
     for (const workflow of [
       atticWorkflow,
@@ -1156,15 +1126,12 @@ describe('native OCI build workflows', () => {
       froussardWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
     ]) {
       expect(workflow).not.toContain("- 'flake.nix'")
       expect(workflow).not.toContain('- flake.nix')
     }
 
-    expect(symphonyReleaseMetadataScript).not.toContain('flake\\.nix$')
-    expect(symphonyReleaseMetadataScript).toContain('nix\\/images\\/openai-codex-cli\\.nix$')
     for (const workflow of [
       oiratWorkflow,
       bumbaWorkflow,
@@ -1252,7 +1219,6 @@ describe('native OCI build workflows', () => {
       productNixWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
       sagPostDeployVerifyWorkflow,
       torghutBuildWorkflow,
@@ -1321,7 +1287,6 @@ describe('native OCI build workflows', () => {
       oiratWorkflow,
       bumbaWorkflow,
       froussardWorkflow,
-      symphonyBuildWorkflow,
       jangarBuildWorkflow,
       torghutBuildWorkflow,
       torghutTaBuildWorkflow,
@@ -1390,47 +1355,15 @@ describe('native OCI build workflows', () => {
     expect(headlampWorkflow).not.toContain('docker push')
   })
 
-  it('routes the enabled Symphony fleet image through a real Nix OCI attr', () => {
-    expect(flake).toContain('"symphony-image"')
-    expect(repoFileExists('nix/images/symphony.nix')).toBe(true)
-    expect(symphonyImageModule).toContain('import ./openai-codex-cli.nix')
+  it('retires the Symphony Nix OCI build, image workflow, and service CI', () => {
+    expect(flake).not.toContain('"symphony-image"')
+    expect(repoFileExists('nix/images/symphony.nix')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-build-push.yaml')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-ci.yml')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony/build-image.ts')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony/resolve-release-metadata.ts')).toBe(false)
     expect(openaiCodexCliModule).toContain('pname = "openai-codex-cli"')
     expect(openaiCodexCliModule).toContain('version = codexVersion')
-    expect(symphonyImageModule).toContain('dependencyClosure = "bunCache";')
-    expect(symphonyImageModule).toContain('"@proompteng/symphony"')
-    expect(symphonyImageModule).toContain('pkgs.uv')
-
-    expect(symphonyBuildWorkflow).toContain('uses: ./.github/workflows/nix-oci-build-common.yml')
-    expect(symphonyBuildWorkflow).toContain('image_name: symphony')
-    expect(symphonyBuildWorkflow).toContain('package_attr: symphony-image')
-    expect(symphonyBuildWorkflow).toContain("- 'nix/images/openai-codex-cli.nix'")
-    expect(symphonyBuildWorkflow).toContain('publish_kargo_tag: true')
-    expect(symphonyBuildWorkflow).not.toContain('release_artifact_name:')
-    expect(symphonyBuildWorkflow).toContain('tag: sha-${{ github.sha }}')
-    expect(symphonyBuildWorkflow).not.toContain("- '.github/workflows/symphony-post-deploy-verify.yml'")
-    expect(symphonyBuildWorkflow).not.toContain('oven-sh/setup-bun')
-    expect(symphonyBuildWorkflow).not.toContain('docker/setup-buildx-action')
-  })
-
-  it('keeps Symphony post-deploy verification observe-only on the Kargo branch', () => {
-    const pushTrigger = symphonyPostDeployVerifyWorkflow.slice(
-      symphonyPostDeployVerifyWorkflow.indexOf('  push:'),
-      symphonyPostDeployVerifyWorkflow.indexOf('  workflow_dispatch:'),
-    )
-
-    expect(symphonyPostDeployVerifyWorkflow).toContain('name: symphony-post-deploy-verify')
-    expect(pushTrigger).toContain('- kargo/symphony')
-    expect(pushTrigger).not.toContain('- main')
-    expect(pushTrigger).toContain("- 'argocd/applications/symphony/**'")
-    expect(pushTrigger).toContain("- 'argocd/applications/symphony-jangar/**'")
-    expect(pushTrigger).not.toContain('symphony-torghut')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('contents: read')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('Verify Symphony fleet deployment health and digest')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('--expected-revision "${GITHUB_SHA}"')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('contents: write')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('pull-requests: write')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('Prepare rollback manifests')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('create-pull-request')
   })
 
   it('routes the enabled Sag image through a real Nix OCI attr', () => {
@@ -1895,7 +1828,6 @@ ${prepare}`,
       atticBuildScript,
       froussardBuildScript,
       headlampBuildScript,
-      symphonyBuildScript,
       sagBuildScript,
       jangarBuildScript,
       agentsBuildScript,

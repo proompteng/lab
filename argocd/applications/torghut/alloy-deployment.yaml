@@ -16,7 +16,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/restartedAt: '2026-03-19T06:31:00Z'
-        torghut.proompteng.ai/alloy-config-sha256: 508994fdf02de19d8a1b279617e84616d7b6f63cfeae70877c3578c050497f83
+        torghut.proompteng.ai/alloy-config-sha256: 2503375f9a54511db4ee09bbf27202e1f6e846f983abdf1778241f0a0678b4ad
       labels:
         app.kubernetes.io/name: torghut-alloy
         app.kubernetes.io/component: observability

@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-ba844ebce5fe1ea76330ac50ea1100c41d018627-run-49181027484
-  digest: sha256:6eb09deea7f69c82b50a548a3872ae3b4552ad5a89f453582c85d22310aa7da8
+  tag: kargo-sha-15b20cd29a8898d5eba8ff1489ef51479d3841b3-run-49184645805
+  digest: sha256:db08b1deb60b2eea686a2b5a3b697d3f4ff0d8f73e7369211325e9e5d600f1d4
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-ba844ebce5fe1ea76330ac50ea1100c41d018627-run-49181027484
-    digest: sha256:69d5a40f9408688e4d916114404c989198cc7fb3bcd9fe2952774d3e35c50152
+    tag: kargo-sha-15b20cd29a8898d5eba8ff1489ef51479d3841b3-run-49184645805
+    digest: sha256:60ccb8b03dc87e31564cad0feb088bd886ba1aa7a29333d23ddcfa3643bcfa9b
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: ba844ebce5fe1ea76330ac50ea1100c41d018627
-      AGENTS_GITOPS_REVISION: ba844ebce5fe1ea76330ac50ea1100c41d018627
-      AGENTS_SOURCE_CI_RUN_ID: "49181027484"
+      AGENTS_SOURCE_HEAD_SHA: 15b20cd29a8898d5eba8ff1489ef51479d3841b3
+      AGENTS_GITOPS_REVISION: 15b20cd29a8898d5eba8ff1489ef51479d3841b3
+      AGENTS_SOURCE_CI_RUN_ID: "49184645805"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:69d5a40f9408688e4d916114404c989198cc7fb3bcd9fe2952774d3e35c50152
-      AGENTS_SERVING_BUILD_COMMIT: ba844ebce5fe1ea76330ac50ea1100c41d018627
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:69d5a40f9408688e4d916114404c989198cc7fb3bcd9fe2952774d3e35c50152
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:60ccb8b03dc87e31564cad0feb088bd886ba1aa7a29333d23ddcfa3643bcfa9b
+      AGENTS_SERVING_BUILD_COMMIT: 15b20cd29a8898d5eba8ff1489ef51479d3841b3
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:60ccb8b03dc87e31564cad0feb088bd886ba1aa7a29333d23ddcfa3643bcfa9b
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-ba844ebce5fe1ea76330ac50ea1100c41d018627-run-49181027484
-    digest: sha256:5c1d103a9ec9e896b23cdada75def72926fae939a5faea33ea67c462c14b6a59
+    tag: kargo-sha-15b20cd29a8898d5eba8ff1489ef51479d3841b3-run-49184645805
+    digest: sha256:31c2cc0cca77a8a42bf0271aaca6675fd4319bb199b6f5a212d8c8737229d300
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -200,8 +200,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-ba844ebce5fe1ea76330ac50ea1100c41d018627-run-49181027484
-    digest: sha256:52effea9febecadb194ef06e14c08e19749506172885cde025d8eb957f483449
+    tag: kargo-sha-15b20cd29a8898d5eba8ff1489ef51479d3841b3-run-49184645805
+    digest: sha256:d07d64d7934849e5749552b3b8e488039929dc0c041121f24f56e3b854efb18c
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -357,8 +357,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-ba844ebce5fe1ea76330ac50ea1100c41d018627-run-49181027484
-    digest: sha256:6eb09deea7f69c82b50a548a3872ae3b4552ad5a89f453582c85d22310aa7da8
+    tag: kargo-sha-15b20cd29a8898d5eba8ff1489ef51479d3841b3-run-49184645805
+    digest: sha256:db08b1deb60b2eea686a2b5a3b697d3f4ff0d8f73e7369211325e9e5d600f1d4
   autoscaling:
     enabled: false
   resources:
@@ -383,6 +383,29 @@ swarm:
       enabled: true
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    # Stage 0: deploy HA agents-provider-admission pods, Service, TLS cert, and SPIRE SVIDs
+    # while gating ValidatingWebhookConfiguration cutover on Stage 1 Platform Admin MFA
+    # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants.
+    registerValidatingWebhook: false
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
 resources:
   requests:
     cpu: 200m
