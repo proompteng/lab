@@ -160,7 +160,7 @@ spec:
         - name: provider-admission
           image: "{{ $imageRepo }}:{{ $imageTag }}{{- if $imageDigest }}@{{ $imageDigest }}{{ end }}"
           imagePullPolicy: {{ $imagePullPolicy }}
-          command: ["bun", "run", "src/server/controller-entrypoint.ts"]
+          command: ["bun", "run", "src/server/provider-auth/admission-entrypoint.ts"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
