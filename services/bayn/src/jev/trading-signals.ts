@@ -1,6 +1,6 @@
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext } from './v47-equity-policy'
-import { hasEquityShortProtocol, usesTimedAlphaFilter, isJevProtocolV47 } from './protocol-features'
+import { hasEquityShortProtocol, usesTimedAlphaFilter, hasCompositeEntryProtocol } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import { jevMarketForSymbol } from './markets'
@@ -626,7 +626,7 @@ export const jevTradingSignalRequestMaterial = (
         symbol,
         snapshot.manifest.observedAt,
       )
-    const composite = isJevProtocolV47(native.protocol)
+    const composite = hasCompositeEntryProtocol(native.protocol)
     const displayedBidQuantityAtoms =
       composite || (hasShortBidDepthGateProtocol(native.protocol) && shortEligible)
         ? (yield* quantityFromNumber(candidate.state.quote.bidSize).pipe(
@@ -841,7 +841,7 @@ const batchFromObservation = (
       if (
         planVersion === JevBatchPlanVersion.V8 &&
         observation.portfolio.purpose === JevPurpose.Entry &&
-        isJevProtocolV47(protocol) &&
+        hasCompositeEntryProtocol(protocol) &&
         !hasCompleteObstructionWindow(
           indexedBarsBySymbol(snapshot, index).get(symbol)?.eventMs ?? [],
           (index.rangeEndMs - index.rangeStartMs) / 60_000,

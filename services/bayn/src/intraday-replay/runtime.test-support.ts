@@ -100,7 +100,7 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { strictParseOptions } from '../schemas'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -2942,7 +2942,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
             bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
             FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
           expect(source?.count).toBeGreaterThan(0)
-          expect(isJevProtocolV47(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
+          expect(hasCompositeEntryProtocol(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
           expect(source?.current_protocol).toBe(true)
         }
         if (momentum) {

@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
-import { hasShortBidDepthGateProtocol, isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
+import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -295,12 +295,12 @@ export const mayHaveFundableShortSource = (input: {
           feeAt: input.chart.windowEndAt,
         })
     if (!optInActive && economics === null) return false
-    const v47 = isJevProtocolV47(input.protocol)
+    const composite = hasCompositeEntryProtocol(input.protocol)
     const prices = yield* Result.all(
       input.chart.bars.map((bar) =>
         Result.all({
           high: priceNumberToMicros(bar.high, 'short source high', 'UP'),
-          low: priceNumberToMicros(bar.low, 'short source low', v47 ? 'UP' : 'DOWN'),
+          low: priceNumberToMicros(bar.low, 'short source low', composite ? 'UP' : 'DOWN'),
         }),
       ),
     )
@@ -313,7 +313,7 @@ export const mayHaveFundableShortSource = (input: {
         sizingMode: effectiveSizingMode,
         useTradeAnchored,
       })
-    if (v47) {
+    if (composite) {
       const up = (price: bigint) => quantizeInstrumentPriceMicros(input.chart.symbol, price + 1n, 'UP')
       const stops = new Set(prices.map((price) => up(price.high)))
       const targets = [...new Set(prices.map((price) => up(price.low)))].sort((a, b) => Number(a - b))
