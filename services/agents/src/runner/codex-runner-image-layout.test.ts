@@ -66,6 +66,8 @@ describe('Agents Codex runner image layout', () => {
     )
 
     expect(runnerContents?.trim().split(/\s+/)).toContain('pstackBundle')
+    expect(runnerContents?.trim().split(/\s+/)).toContain('kubectl')
+    expect(acceptance()).toContain('kubectl version --client')
     expect(content).toContain('extraContents = runnerRuntimeContents')
     expect(content).toContain(`$out${PSTACK_SKILLS_PATH}/poteto-mode/SKILL.md`)
     expect(provider).toContain("AGENTS_RUNNER_PSTACK_ENABLED: 'true'")

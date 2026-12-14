@@ -4,6 +4,7 @@ import { agentMessage, codexEvent, codexHistory, codexParams, completedTurn, run
 import {
   appendCodexEvent,
   codexEventAppPreview,
+  codexEventSubagent,
   codexEventStartsApp,
   codexEventOpensApp,
   appendCodexEventAfterRestore,
@@ -91,6 +92,43 @@ test('only a completed same-thread preview command asks the desktop to reread th
   expect(codexEventOpensApp({ ...event, itemId: 'other' })).toBe(false)
   expect(codexEventOpensApp({ ...event, threadId: 'other' })).toBe(false)
   expect(codexEventOpensApp({ ...event, method: 'item/started' })).toBe(false)
+})
+
+test('keeps one subagent operation across kind changes, completion and reconnects', () => {
+  const item = {
+    id: event.itemId,
+    type: 'collabAgentToolCall',
+    tool: 'wait',
+    status: 'inProgress',
+    receiverThreadIds: ['other', 'reviewer'],
+  }
+  const started = makeEvent({ sequence: 1, kind: 'tool-call', method: 'item/started', rawJson: codexParams({ item }) })
+  const finished = {
+    ...item,
+    status: 'completed',
+    agentsStates: {
+      reviewer: { status: 'completed', message: 'All checks passed' },
+      other: { status: 'errored', message: 'Failed to start' },
+    },
+  }
+  const completed = makeEvent({
+    sequence: 2,
+    kind: 'tool-output',
+    method: 'item/completed',
+    rawJson: codexParams({ item: finished }),
+  })
+  const current = appendCodexEvent([started], completed)
+  expect(current).toHaveLength(1)
+  expect(appendCodexEvent(current, { ...started, sequence: 3 })).toBe(current)
+  expect(appendCodexEvent(current, { ...started, turnId: 'other', sequence: 4 })).toHaveLength(2)
+  const view = codexEventSubagent(current[0]!)
+  expect(view?.agents).toEqual([
+    { id: 'other', path: '', status: 'errored', message: 'Failed to start' },
+    { id: 'reviewer', path: '', status: 'completed', message: 'All checks passed' },
+  ])
+  expect(view).toEqual(codexTranscriptFromThread(codexHistory([{ items: [finished] }]))[0]?.subagent)
+  expect(codexEventSubagent({ ...completed, kind: 'user-message' })).toBeUndefined()
+  expect(codexEventSubagent({ ...completed, rawJson: '{}', text: 'Sub-agent: started: /root/other' })).toBeUndefined()
 })
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
@@ -1243,9 +1281,27 @@ describe('Codex thread restoration', () => {
       {
         id: 'collab-1',
         kind: 'tool-output',
+        subagent: {
+          action: 'spawnAgent',
+          status: 'completed',
+          model: '',
+          prompt: 'Review this change',
+          agents: [{ id: 'thread-child', path: '', status: '', message: '' }],
+        },
         text: 'Agent collaboration: spawnAgent: completed\nPrompt: Review this change\nAgents: thread-child',
       },
-      { id: 'subagent-1', kind: 'tool-call', text: 'Sub-agent: started: /root/reviewer' },
+      {
+        id: 'subagent-1',
+        kind: 'tool-call',
+        text: 'Sub-agent: started: /root/reviewer',
+        subagent: {
+          action: '',
+          status: 'started',
+          prompt: '',
+          model: '',
+          agents: [{ id: 'thread-child', path: '/root/reviewer', status: 'started', message: '' }],
+        },
+      },
     ])
   })
 
