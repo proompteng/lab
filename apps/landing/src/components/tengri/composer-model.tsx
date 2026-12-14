@@ -91,7 +91,7 @@ type PickerProps = {
   onChange: (selection: TengriCodexSelection) => void
   onRetry: () => void
   selection: TengriCodexSelection
-  usage: ThreadContextUsage | null
+  usage: ThreadContextUsage | null | undefined
 }
 
 function modelName(model: TengriCodexModel) {
@@ -123,7 +123,7 @@ export function CodexModelPicker({ disabled, error, models, onChange, onRetry, s
   return (
     <div className="min-w-0 flex-1 space-y-1">
       <div className={styles.controls}>
-        <ContextIndicator usage={usage} />
+        {usage !== undefined && <ContextIndicator usage={usage} />}
         <div className={styles.pill} data-effort={effort}>
           <Select
             disabled={disabled || !models?.length}
