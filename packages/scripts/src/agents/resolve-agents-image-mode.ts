@@ -108,6 +108,8 @@ const RUNNER_SHARED_SOURCE_PATHS = new Set([
   'services/agents/src/agy-model.ts',
   'services/agents/src/colab-mcp/bridge.ts',
   'services/agents/src/colab-mcp/config.ts',
+  'services/agents/src/deployment-mcp/bridge.ts',
+  'services/agents/src/deployment-mcp/config.ts',
   'services/agents/src/linear-mcp/bridge-auth.ts',
   'services/agents/src/linear-mcp/config.ts',
   'services/agents/src/linear-mcp/contract.ts',
