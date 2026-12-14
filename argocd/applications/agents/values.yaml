@@ -383,6 +383,29 @@ swarm:
       enabled: true
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    # Stage 0: deploy HA agents-provider-admission pods, Service, TLS cert, and SPIRE SVIDs
+    # while gating ValidatingWebhookConfiguration cutover on Stage 1 Platform Admin MFA
+    # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants.
+    registerValidatingWebhook: false
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
 resources:
   requests:
     cpu: 200m
