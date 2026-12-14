@@ -293,3 +293,71 @@ export function sampleHistory(threadId) {
     '',
   ].join('\n')
 }
+
+// This process has no user or workspace credentials. Restart it to reset the example library.
+let builds = ['Beacon Bay', 'June, Bai & Cookie', 'Weather station'].map((name, index) => {
+  const port = 5173 + index
+  const appKey = String(index + 1).repeat(64)
+  const revision = String(index + 4).repeat(64)
+  return {
+    build: {
+      name,
+      appKey,
+      revision,
+      sizeBytes: [783928, 2530957, 19083][index],
+      files: ['index.html', 'assets/main.js', 'assets/style.css'],
+    },
+    registrationId: revision + '-' + port,
+    port,
+    path: '/',
+    snapshot: '',
+    modifiedAt: '2026-12-1' + (index + 1) + 'T12:00:00Z',
+  }
+})
+function exampleSite({ build, modifiedAt }) {
+  return {
+    name: build.name,
+    appKey: build.appKey,
+    revision: build.revision,
+    fileCount: build.files.length,
+    sizeBytes: build.sizeBytes,
+    url: 'https://' + build.name.toLowerCase().replace(/[^a-z]+/g, '-') + '.example.invalid/',
+    version: crypto.randomUUID(),
+    publishedAt: modifiedAt,
+  }
+}
+let sites = [exampleSite(builds[0])]
+export function sampleApps(data) {
+  if (data.action === 'get-app-publications') {
+    return {
+      published: sites,
+      prepared: null,
+      saved: data.saved ? { entries: builds, nextCursor: '', unavailableCount: 0 } : undefined,
+    }
+  }
+  if (
+    data.action === 'delete-file' &&
+    !data.recursive &&
+    builds.some((item) => data.path === '/workspace/.tengri-previews/' + item.registrationId + '.json')
+  ) {
+    builds = builds.filter((item) => data.path !== '/workspace/.tengri-previews/' + item.registrationId + '.json')
+    return {}
+  }
+  if (data.action === 'publish-app') {
+    const record = builds.find(
+      (item) => item.registrationId === data.registrationId && item.build.revision === data.revision,
+    )
+    if (!record || (sites.find((item) => item.appKey === record.build.appKey)?.version ?? '') !== data.expectedVersion)
+      return
+    const site = exampleSite(record)
+    sites = [site, ...sites.filter((item) => item.appKey !== site.appKey)]
+    return site
+  }
+  if (
+    data.action === 'unpublish-app' &&
+    sites.some((site) => site.appKey === data.appKey && site.version === data.expectedVersion)
+  ) {
+    sites = sites.filter((site) => site.appKey !== data.appKey)
+    return {}
+  }
+}

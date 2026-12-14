@@ -14,9 +14,9 @@
   pointer-events: none;
   border-radius: inherit;
   box-shadow:
-    inset 0 1px 0 #ffffff40,
-    inset 0 -1px 0 #ffffff1b,
-    inset 1px 0 0 #ffffff26,
+    inset 0 1px 0 #ffffff59,
+    inset 0 -1px 0 #ffffff25,
+    inset 1px 0 0 #ffffff32,
     inset -1px 0 0 #ffffff12;
 }
 .tengri-window[data-active='false']::after {
@@ -30,9 +30,37 @@
 }
 
 .tengri-titlebar {
+  position: relative;
   background: var(--tengri-titlebar, #2b2b30);
+}
+
+/* Leave room for the blur kernel outside each visible edge. In a short bar
+   or on a high-density display, clipping the sample to the bar itself can
+   leave readable text from other windows along its lower and right edges. */
+.tengri-titlebar,
+[data-chat-layout] > .tengri-rail,
+.tengri-dock-glass {
+  isolation: isolate;
+  overflow: clip;
+}
+[data-chat-layout] > .tengri-rail {
+  backdrop-filter: none;
+}
+.tengri-titlebar::before,
+[data-chat-layout] > .tengri-rail::before,
+.tengri-dock-glass::before {
+  content: '';
+  position: absolute;
+  inset: -80px;
+  z-index: -1;
+  pointer-events: none;
   backdrop-filter: var(--tengri-rail-filter, none);
 }
+.tengri-dock-glass::before {
+  inset: -48px;
+  backdrop-filter: var(--tengri-dock-filter, none);
+}
+
 .tengri-menu-bar::before {
   content: '';
   position: absolute;
@@ -47,7 +75,6 @@
 }
 .tengri-dock-glass {
   background: var(--tengri-dock, #323238);
-  backdrop-filter: var(--tengri-dock-filter, none);
   border-color: #ffffff42;
   box-shadow:
     inset 0 1px 0 #ffffff80,
@@ -69,7 +96,9 @@
   height: 48px;
   z-index: 10;
   background: transparent;
-  backdrop-filter: none;
+}
+.tengri-window[data-app='tengri']:has([data-chat-layout]) > header::before {
+  content: none;
 }
 .tengri-window[data-app='tengri']:has([data-chat-layout='sidebar']) > header {
   width: 236px;
@@ -85,11 +114,12 @@
 }
 .tengri-capsule {
   color: #dedee5;
-  background-color: #ffffff0c;
+  background: linear-gradient(156deg, #ffffff19, #ffffff0c 40%, #ffffff0f 85%, #ffffff18);
   border-radius: 999px;
   box-shadow:
-    inset 0 1px 0 #ffffff1a,
-    inset 0 0 0 1px #ffffff0a;
+    inset 0 1px 0 #ffffff2e,
+    inset 0 0 0 1px #ffffff0a,
+    0 2px 4px #0001;
 }
 .tengri-capsule:is(:enabled:hover, [aria-expanded='true']) {
   background-color: #ffffff18;
@@ -104,9 +134,9 @@
   background-image: linear-gradient(160deg, #ffffff0b, transparent 58%, #ffffff04);
   background-color: #202024;
   box-shadow:
-    inset 0 0 0 1px #ffffff1c,
-    inset 0 1px 0 #ffffff17,
-    0 6px 22px #0002;
+    inset 0 1px 0 #ffffff2c,
+    inset 0 0 0 1px #ffffff15,
+    0 8px 24px #0003;
 }
 .tengri-composer:focus-within {
   background-color: #25252a;
@@ -116,9 +146,9 @@
 @supports (backdrop-filter: blur(1px)) {
   :root {
     --tengri-rail:
-      radial-gradient(ellipse at left top, #ffffff0e, transparent 42%),
-      linear-gradient(112deg, #ffffff0c, #ffffff02 31%, #ffffff0c), rgb(25 25 31 / 50%);
-    --tengri-rail-filter: blur(32px) saturate(185%) brightness(53%) contrast(88%);
+      radial-gradient(ellipse at left top, #b9d6ff23, transparent 52%),
+      linear-gradient(127deg, #93b6ff0d, transparent 50%, #ced3ed13), rgb(24 25 36 / 49%);
+    --tengri-rail-filter: blur(32px) saturate(210%) brightness(46%) contrast(80%);
     --tengri-titlebar: linear-gradient(172deg, #ffffff14, transparent 80%), rgb(22 24 34 / 62%);
     --tengri-menubar: rgb(16 16 22 / 43%);
     --tengri-panel: linear-gradient(160deg, #ffffff09, transparent 44%), rgb(32 32 38 / 83%);

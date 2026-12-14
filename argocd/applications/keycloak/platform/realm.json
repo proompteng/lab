@@ -163,6 +163,17 @@
         "https://pgadmin.k8s.proompteng.ai"
       ],
       "pkceRequired": false
+    },
+    {
+      "clientId": "postgres-cli",
+      "name": "PostgreSQL CLI",
+      "description": "Passwordless PostgreSQL 18 OAuth 2.0 Device Flow for psql over Tailscale",
+      "publicClient": true,
+      "deviceAuthEnabled": true,
+      "standardFlowEnabled": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "pkceRequired": false
     }
   ]
 }
