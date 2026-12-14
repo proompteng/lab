@@ -592,16 +592,31 @@ beforeAll(async () => {
     },
     getAppPublications(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
-      callback(null, {
-        prepared: {
-          appKey: 'a'.repeat(64),
-          name: 'Bay',
-          revision: 'b'.repeat(64),
-          files: ['index.html'],
-          sizeBytes: 148,
-        },
-        published: [],
-      })
+      const build = {
+        appKey: 'a'.repeat(64),
+        name: 'Bay',
+        revision: 'b'.repeat(64),
+        files: ['index.html'],
+        sizeBytes: 148,
+      }
+      if (call.request.saved) {
+        callback(null, {
+          saved: {
+            entries: [
+              {
+                build,
+                path: '/',
+                registrationId: 'f'.repeat(64) + '-5174',
+                port: 5174,
+                modifiedAt: '2026-12-01T01:00:00Z',
+              },
+            ],
+            unavailableCount: 2,
+          },
+        })
+        return
+      }
+      callback(null, { prepared: build, published: [] })
     },
     publishApp(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
@@ -1548,6 +1563,39 @@ describe('Tengri gRPC BFF transport', () => {
     const remove = { agentId, appKey: current.appKey, expectedVersion: current.version }
     await client.unpublishApp(identity, { action: 'unpublish-app', ...remove }, signal)
     expect(receivedRequest).toEqual(remove)
+  })
+
+  test('reads a saved build page without selecting a chat or preview', async () => {
+    const agentId = 'agent-test'
+    const saved = { cursor: 'b'.repeat(64) + '-5173' }
+    const apps = await client.getAppPublications(
+      identity,
+      { action: 'get-app-publications', agentId, saved },
+      new AbortController().signal,
+    )
+    expect(receivedRequest).toEqual({ agentId, saved, registrationId: '', port: 0 })
+    expect(apps.saved).toEqual({
+      entries: [
+        {
+          build: {
+            appKey: 'a'.repeat(64),
+            name: 'Bay',
+            revision: 'b'.repeat(64),
+            files: ['index.html'],
+            sizeBytes: 148,
+          },
+          port: 5174,
+          registrationId: 'f'.repeat(64) + '-5174',
+          path: '/',
+          snapshot: '',
+          modifiedAt: '2026-12-01T01:00:00Z',
+        },
+      ],
+      nextCursor: '',
+      unavailableCount: 2,
+    })
+    expect(apps.prepared).toBeNull()
+    expect(apps.published).toEqual([])
   })
 
   test('looks up registered local previews without issuing a session', async () => {
