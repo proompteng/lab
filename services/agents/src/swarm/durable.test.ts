@@ -471,4 +471,19 @@ describe('reconcileSwarmDurableActivation hook', () => {
     expect(result).toBe('Superseded')
     expect(fx.kube.patch).not.toHaveBeenCalled()
   })
+
+  it('propagates NeedsReconciliation and wakes promptly when a dispatched Swarm Job fails', async () => {
+    const fx = buildActivationFixture()
+    ;(fx.job.metadata as { annotations: Record<string, string> }).annotations[DISPATCHED_BY] = INVOCATION_ID
+    ;(fx.job.spec as Record<string, unknown>).suspend = false
+    fx.job.status = { failed: 1, conditions: [{ type: 'Failed', status: 'True' }] }
+    expect(await fx.invoke()).toBe(5000)
+
+    ;(fx.run.status as Record<string, unknown>).phase = 'NeedsReconciliation'
+    ;(fx.run.status as Record<string, unknown>).reason = 'InterruptedTurnNeedsReconciliation'
+    expect(await fx.invoke()).toEqual({
+      kind: 'NeedsReconciliation',
+      reason: 'InterruptedTurnNeedsReconciliation',
+    })
+  })
 })
