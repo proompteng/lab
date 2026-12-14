@@ -78,7 +78,13 @@ export const verifyForwardNativeProtection = (
     risk: { limitPriceMicros: native.limitPriceMicros, protection: native.protection },
     intentId: evidence.intentId,
     decisionId: evidence.decisionDocumentHash,
-    document: { bindings: { accountId: evidence.accountId, authorityGenerationHash: native.authorityGenerationHash } },
+    document: {
+      bindings: {
+        accountId: evidence.accountId,
+        cycleId: evidence.cycleId,
+        authorityGenerationHash: native.authorityGenerationHash,
+      },
+    },
   }
   for (const row of native.orders) {
     if (
@@ -161,7 +167,15 @@ export const verifyForwardNativeProtection = (
       (order.status === OrderStatus.Filled && quantity !== BigInt(order.quantityAtoms ?? '0'))
     )
       fail('FILL_QUANTITY_MISMATCH')
-    if (![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status))
+    if (
+      ![
+        OrderStatus.Filled,
+        OrderStatus.Canceled,
+        OrderStatus.Expired,
+        OrderStatus.Rejected,
+        OrderStatus.Replaced,
+      ].includes(order.status)
+    )
       fail('TERMINAL_ORDER_EVIDENCE_GAP')
   }
   // Both children consume the same parent inventory, including fills that race cancellation.

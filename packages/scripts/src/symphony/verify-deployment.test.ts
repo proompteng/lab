@@ -1,89 +1,152 @@
 import { describe, expect, it } from 'bun:test'
 
-import { imageReferenceMatchesDigest, retryOperation, selectReadyContainerImages } from './verify-deployment'
+import {
+  assertKargoDeliveryClean,
+  assertPrunedPvcOnlyApp,
+  findSymphonyKsmMetrics,
+  parseArgs,
+  verifyRetirement,
+  type ArgoApplicationObject,
+  type CommandResult,
+} from './verify-deployment'
 
-describe('Symphony deployment image verification', () => {
-  const digest = `sha256:${'a'.repeat(64)}`
+const ok = (stdout: string): CommandResult => ({ stdout, stderr: '', exitCode: 0 })
+const notFound = (name: string): CommandResult => ({
+  stdout: '',
+  stderr: `Error from server (NotFound): "${name}" not found`,
+  exitCode: 1,
+})
 
-  it('accepts Kubernetes image references pinned to the expected digest', () => {
-    expect(imageReferenceMatchesDigest(`registry.example/symphony@${digest}`, digest)).toBe(true)
-    expect(imageReferenceMatchesDigest(`docker-pullable://registry.example/symphony@${digest}`, digest)).toBe(true)
+const healthyApp = (
+  name: string,
+  revision: string,
+  resources: ArgoApplicationObject['status']['resources'] = [],
+): ArgoApplicationObject => ({
+  metadata: { name },
+  spec: { source: { targetRevision: 'main' } },
+  status: {
+    sync: { status: 'Synced', revision },
+    health: { status: 'Healthy' },
+    resources,
+  },
+})
+
+describe('Symphony retirement verifier', () => {
+  it('parses CLI arguments and rejects invalid modes', () => {
+    expect(parseArgs(['--mode', 'retired', '--expected-revision', 'a'.repeat(40), '--attempts', '3'])).toEqual({
+      mode: 'retired',
+      expectedRevision: 'a'.repeat(40),
+      attempts: 3,
+    })
+    expect(() => parseArgs(['--mode', 'invalid'])).toThrow("Invalid --mode 'invalid'")
   })
 
-  it('verifies the pinned pod spec when the runtime reports a platform-specific image ID', () => {
-    const runningImages = selectReadyContainerImages(
+  it('requires pruned applications to track main and manage only their protected PVC', () => {
+    const valid = healthyApp('symphony', '1'.repeat(40), [
       {
-        items: [
-          {
-            metadata: { name: 'symphony-jangar-abc' },
-            spec: {
-              containers: [{ name: 'symphony', image: `registry.example/symphony:main@${digest}` }],
-            },
-            status: {
-              containerStatuses: [
-                {
-                  name: 'symphony',
-                  imageID: `containerd://sha256:${'b'.repeat(64)}`,
-                  ready: true,
-                },
-              ],
-            },
-          },
-        ],
-      },
-      'symphony',
-    )
-
-    expect(runningImages).toEqual([
-      {
-        pod: 'symphony-jangar-abc',
-        image: `registry.example/symphony:main@${digest}`,
-        imageID: `containerd://sha256:${'b'.repeat(64)}`,
+        kind: 'PersistentVolumeClaim',
+        name: 'symphony-workspace',
+        namespace: 'jangar',
+        status: 'Synced',
+        health: { status: 'Healthy' },
       },
     ])
-    expect(runningImages.every((status) => imageReferenceMatchesDigest(status.image, digest))).toBe(true)
+    expect(
+      assertPrunedPvcOnlyApp(valid, {
+        appName: 'symphony',
+        pvcName: 'symphony-workspace',
+        namespace: 'jangar',
+      }),
+    ).toMatchObject({ syncStatus: 'Synced', healthStatus: 'Healthy', pvcStatus: 'Synced/Healthy' })
+
+    const stillHasDeployment = healthyApp('symphony', '1'.repeat(40), [
+      {
+        kind: 'PersistentVolumeClaim',
+        name: 'symphony-workspace',
+        namespace: 'jangar',
+        status: 'Synced',
+        health: { status: 'Healthy' },
+      },
+      { kind: 'Deployment', name: 'symphony', namespace: 'jangar', status: 'Synced', health: { status: 'Healthy' } },
+    ])
+    expect(() =>
+      assertPrunedPvcOnlyApp(stillHasDeployment, {
+        appName: 'symphony',
+        pvcName: 'symphony-workspace',
+        namespace: 'jangar',
+      }),
+    ).toThrow('expected exactly 1 managed resource')
   })
 
-  it('retries runtime convergence until a lagging deployment reaches the expected digest', async () => {
-    let attempts = 0
-    const sleeps: number[] = []
+  it('rejects lingering Symphony resources in kargo-delivery', () => {
+    expect(() =>
+      assertKargoDeliveryClean(
+        healthyApp('kargo-delivery', '1'.repeat(40), [
+          { kind: 'Stage', namespace: 'symphony-release', name: 'symphony' },
+        ]),
+      ),
+    ).toThrow('still manages Symphony resources')
+  })
 
-    const result = await retryOperation(
-      async () => {
-        attempts += 1
-        if (attempts < 3) throw new Error('old digest still running')
-        return 'converged'
-      },
+  it('filters kube-state-metrics series appropriately between pruned and retired modes', () => {
+    const metrics = [
+      '# HELP kube_service_info info',
+      'kube_argocd_application_deployment_history_info{application="symphony",namespace="argocd"} 1',
+      'kube_service_info{namespace="jangar",service="jangar"} 1',
+    ].join('\n')
+    expect(findSymphonyKsmMetrics(metrics, 'pruned')).toEqual([])
+    expect(findSymphonyKsmMetrics(metrics, 'retired')).toHaveLength(1)
+  })
+
+  it('verifies full retired mode cleanly when all Symphony workloads, apps, DNS, rules, and metrics are gone', async () => {
+    const rev = 'a'.repeat(40)
+    const report = await verifyRetirement(
+      { mode: 'retired', expectedRevision: rev, attempts: 1, intervalSeconds: 0 },
       {
-        attempts: 3,
-        intervalSeconds: 10,
-        sleepFn: async (seconds) => {
-          sleeps.push(seconds)
+        ensureCli: () => {},
+        sleepFn: async () => {},
+        lookupFn: async () => {
+          const err = new Error('not found') as NodeJS.ErrnoException
+          err.code = 'ENOTFOUND'
+          throw err
+        },
+        fetchFn: (async (url: string | URL) => {
+          if (String(url).includes('/rules/')) {
+            return new Response('groups:\n  - name: torghut-ws.rules\n', { status: 200 })
+          }
+          return new Response('kube_service_info{namespace="jangar",service="jangar"} 1\n', { status: 200 })
+        }) as typeof fetch,
+        runCommand: async (_cmd, args) => {
+          if (args[0] === 'get' && args[1] === 'application') {
+            const name = args[2]
+            if (
+              name === 'root' ||
+              name === 'kargo-delivery' ||
+              name === 'observability' ||
+              name === 'jangar' ||
+              name === 'torghut'
+            ) {
+              return ok(JSON.stringify(healthyApp(name, rev)))
+            }
+            return notFound(name ?? 'app')
+          }
+          if (args[0] === 'get' && args[1] === 'namespace' && args[2] === 'symphony-release') {
+            return notFound('symphony-release')
+          }
+          if (args[0] === 'get' && args[1] === 'deployments,replicasets,pods') {
+            return ok(JSON.stringify({ items: [{ kind: 'Deployment', metadata: { name: 'jangar' } }] }))
+          }
+          return ok('')
         },
       },
     )
 
-    expect(result).toBe('converged')
-    expect(attempts).toBe(3)
-    expect(sleeps).toEqual([10, 10])
-  })
-
-  it('fails after the bounded runtime convergence attempts are exhausted', async () => {
-    let attempts = 0
-
-    const error = await retryOperation(
-      async () => {
-        attempts += 1
-        throw new Error('old digest still running')
-      },
-      { attempts: 2, intervalSeconds: 0, sleepFn: async () => undefined },
-    ).then(
-      () => undefined,
-      (failure: unknown) => failure,
-    )
-
-    expect(error).toBeInstanceOf(Error)
-    expect((error as Error).message).toBe('old digest still running')
-    expect(attempts).toBe(2)
+    expect(report).toMatchObject({
+      mode: 'retired',
+      symphonyReleaseNamespace: 'NotFound',
+      workloadsInJangarAndTorghut: 0,
+      mimirSymphonyFleetRulesPresent: false,
+      ksmSymphonySeriesCount: 0,
+    })
   })
 })

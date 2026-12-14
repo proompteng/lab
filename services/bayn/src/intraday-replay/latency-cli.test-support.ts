@@ -2,7 +2,6 @@ import { readSystemMutationEvidence, readSystemDecisionAdmissions } from '../sys
 import { decisionAdmissionWitnesses, indexDecisionAdmissionMutations } from '../system-assessment/decision-admissions'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { gzipSync } from 'node:zlib'
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, FileSystem, Redacted, Result, Schema, Stream } from 'effect'
@@ -87,7 +86,7 @@ const main = Effect.gen(function* () {
       ? calibrateNativeLatencyFixture(
           nativeJevFixture(
             JevPurpose.Entry,
-            new Date(Date.parse(first.regularOpenAt) + 152000).toISOString(),
+            new Date(Date.parse(first.regularOpenAt) + 332000).toISOString(),
             undefined,
             undefined,
             undefined,
@@ -129,7 +128,7 @@ const main = Effect.gen(function* () {
     const inputPath = `${directory}/input.json`
     const capturePath = `${directory}/capture.json`
     const outputPath = `${directory}/output`
-    yield* fs.writeFile(arrivalsPath, gzipSync(source.body))
+    yield* fs.writeFile(arrivalsPath, source.gzipped)
     yield* fs.writeFileString(inputPath, JSON.stringify(input))
     yield* fs.writeFileString(capturePath, JSON.stringify(capture.value))
     const sql = yield* PgClient.PgClient

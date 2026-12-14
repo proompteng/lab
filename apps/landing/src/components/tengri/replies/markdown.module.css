@@ -1,0 +1,264 @@
+.inline,
+.display {
+  font-size: 0.97em;
+}
+.inline {
+  display: inline;
+  white-space: normal;
+}
+.display {
+  display: block;
+  max-width: 100%;
+  text-align: center;
+  margin-block: 14px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.display :global(.katex-display) {
+  margin: 5px 0;
+  padding: 5px 2px;
+}
+.codeBlock {
+  margin: 16px 0;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 13px;
+  border: 1px solid #ffffff10;
+  background: #19191c;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 7px 5px 15px;
+  background: #ffffff04;
+  border-bottom: 1px solid #ffffff09;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #c9c9d0;
+}
+.toolbar > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: auto;
+  font-weight: 500;
+}
+.toolbar button {
+  display: inline-flex;
+  min-height: 30px;
+  min-width: 30px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: #c3c3cc;
+  cursor: pointer;
+  border-radius: 7px;
+}
+.toolbar [aria-pressed='true'] {
+  background: #ffffff12;
+  color: #94c1ff;
+}
+.codeBlock pre,
+.codeBlock pre code {
+  font-family: var(--font-geist-mono);
+  line-height: 18px;
+  font-size: 13px;
+}
+.codeBlock pre {
+  tab-size: 2;
+  padding: 14px 16px;
+  overflow: auto;
+  max-height: min(60vh, 38rem);
+  color: #e7e7ed;
+  font-variant-ligatures: none;
+  scrollbar-width: thin;
+  letter-spacing: 0;
+}
+li.task {
+  list-style: none;
+  margin-inline-start: -1.2rem;
+}
+.task input {
+  vertical-align: middle;
+  cursor: pointer;
+}
+.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.codeBlock :is([data-syntax='word'], [data-syntax='diffDel']) {
+  color: #ffa3bc;
+}
+.codeBlock [data-syntax='type'] {
+  color: #a0c0ff;
+}
+.codeBlock [data-syntax='number'] {
+  color: #f5bd85;
+}
+.codeBlock :is([data-syntax='string'], [data-syntax='diffAdd']) {
+  color: #83dbaf;
+}
+.codeBlock [data-syntax='key'] {
+  color: #ffd891;
+}
+.codeBlock [data-syntax='comment'] {
+  color: #a4a6b3;
+  font-style: italic;
+}
+.codeBlock [data-syntax='function'] {
+  color: #cdb2ff;
+}
+.fallback {
+  padding: 6px 4px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: #c9c9d0;
+}
+.fallback summary {
+  cursor: pointer;
+}
+.retry {
+  display: inline-block;
+  font-size: 13px;
+  color: #c9c9d0;
+  margin-inline-end: 6px;
+}
+.retry button {
+  color: #a8ccff;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.plain {
+  max-width: 100%;
+  overflow: auto;
+}
+.plain :is(td, th) {
+  padding: 6px 9px;
+  border-bottom: 1px solid #ffffff19;
+  text-align: left;
+  white-space: nowrap;
+}
+a.source.source {
+  display: inline-block;
+  border-radius: 1em;
+  vertical-align: middle;
+  margin: 0 2px;
+  padding: 2px 8px;
+  color: #d7d7dd;
+  background: #27272b;
+  max-width: min(220px, 80%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.55;
+  font-size: 11px;
+  text-decoration: none;
+}
+.gallery {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: 1fr 1fr;
+  margin-block: 15px;
+}
+.gallery[data-size='1'] {
+  display: block;
+}
+.gallery button {
+  cursor: zoom-in;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 12px;
+}
+.gallery img {
+  margin: 0;
+}
+.gallery:not([data-size='1']) img {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: cover;
+  position: absolute;
+  inset: 0;
+}
+.gallery:not([data-size='1']) > button {
+  position: relative;
+  aspect-ratio: 4/3;
+}
+.gallery[data-size='3'] > button:first-child {
+  grid-row: span 2;
+  aspect-ratio: auto;
+}
+.scrim,
+.media {
+  position: fixed;
+  z-index: 300;
+  background: #08080bd9;
+  color: #f8f8fa;
+}
+.scrim {
+  inset: 0;
+  backdrop-filter: blur(12px);
+}
+.media {
+  inset: 2dvh 3vw;
+  background: none;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.media button {
+  cursor: pointer;
+  min-width: 36px;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #ffffff16;
+}
+.media :focus-visible,
+.gallery button:focus-visible,
+.codeBlock :focus-visible {
+  outline: 2px solid #83baff;
+  outline-offset: -2px;
+}
+.caption {
+  font-size: 14px;
+  line-height: 1.5;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.picture,
+.controls {
+  grid-column: 1/-1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  font-size: 13px;
+}
+.picture {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+.picture img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  margin: 0;
+}
+@media (hover: hover) {
+  .toolbar button:hover,
+  .media button:hover,
+  a.source.source:hover {
+    background-color: #ffffff1c;
+    color: white;
+  }
+}

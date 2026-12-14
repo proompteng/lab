@@ -7,6 +7,8 @@ import {
   isStopProtection,
 } from '../execution/contracts'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import { Be30CommandSchema } from '../execution/be30'
+import { verifyReplayReplacement } from './be30-broker'
 import { replayFeeActivity } from './broker-fees'
 import { cryptoTakerFeeSchedule } from '../strategy/execution-model/fees'
 import { InstrumentSymbolSchema, instrumentMarket, instrumentQuantityTerms, MarketKind } from '../instruments'
@@ -66,6 +68,9 @@ const OrderFields = {
   submittedAt: UtcInstantSchema,
   filledAt: Schema.optionalKey(UtcInstantSchema),
   canceledAt: Schema.optionalKey(UtcInstantSchema),
+  replacedAt: Schema.optionalKey(UtcInstantSchema),
+  replacedBy: Schema.optionalKey(StrictNonEmptyStringSchema),
+  replaces: Schema.optionalKey(StrictNonEmptyStringSchema),
   failedAt: Schema.optionalKey(UtcInstantSchema),
   assetId: StrictNonEmptyStringSchema,
   symbol: InstrumentSymbolSchema,
@@ -77,6 +82,7 @@ const OrderFields = {
   status: Schema.Literals([
     OrderStatus.New,
     OrderStatus.Held,
+    OrderStatus.Replaced,
     OrderStatus.PartiallyFilled,
     OrderStatus.Filled,
     OrderStatus.Canceled,
@@ -143,6 +149,7 @@ export const ReplayBrokerCheckpointSchema = Schema.Struct({
     orders: Schema.Array(
       Schema.Struct({
         requestHash: Sha256Schema,
+        be30: Schema.optionalKey(Be30CommandSchema),
         order: OrderSchema,
         deliveryFailure: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
         executions: Schema.Array(ReplayOrderExecutionSchema),
@@ -328,7 +335,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
     )
     const orderIds = new Set<string>(),
       clientIds = new Set<string>()
-    for (const { order, requestHash } of state.orders) {
+    for (const { order, requestHash, be30 } of state.orders) {
       const digest = yield* canonicalHashV1Result({ runId: config.runId, clientOrderId: order.clientOrderId })
       const expectedId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
       if (
@@ -352,9 +359,22 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       const parent = state.orders.find((entry) => entry.order.brokerOrderId === order.parentBrokerOrderId)
       const root = parent?.order ?? order
       const terms = root.nativeProtection
+      const superseded = order.status === OrderStatus.Replaced
+      if (
+        superseded !== (order.replacedBy !== undefined) ||
+        superseded !== (order.replacedAt !== undefined) ||
+        (be30 !== undefined) !== (order.replaces !== undefined) ||
+        ((superseded || be30 !== undefined) &&
+          (config.protocol.stopReplacement !== 'BE30' ||
+            parent === undefined ||
+            order.orderType !== OrderType.StopLimit ||
+            order.assetClass !== AssetClass.UsEquity ||
+            order.nativeProtection !== undefined))
+      )
+        return yield* fail('Stop replacement requires a v47 equity protection child and exact links')
       if (
         parent !== undefined &&
-        (terms === undefined || isStopProtection(terms) || requestHash !== parent.requestHash)
+        (terms === undefined || isStopProtection(terms) || requestHash !== (be30?.requestHash ?? parent.requestHash))
       )
         return yield* fail('Generated protection child has no matching submitted parent')
       if (order.parentBrokerOrderId !== undefined && parent === undefined)
@@ -405,13 +425,13 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       )
         return yield* fail('Broker checkpoint request or terminal status is inconsistent')
       if (terms !== undefined && !isStopProtection(terms) && parent === undefined) {
-        const legs = state.orders
-          .filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
-          .map((entry) => entry.order)
-        if (
+        const children = state.orders.filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
+        if (children.some((entry) => entry.be30 !== undefined || entry.order.status === OrderStatus.Replaced)) {
+          yield* verifyReplayReplacement(order, children)
+        } else if (
           Result.isFailure(
             verifyProtectionGroup(
-              { ...order, legs },
+              { ...order, legs: children.map((entry) => entry.order) },
               { symbol: order.symbol, quantityAtoms: order.quantityAtoms, protection: terms },
             ),
           )

@@ -87,6 +87,32 @@ describe('typed fleet reads', () => {
     await expect(backend.getConfigMap('agents', 'demo-spec')).rejects.toThrow('Forbidden')
   })
 
+  it('keeps live pods when an evicted container has unknown timestamps', async () => {
+    const evicted = { startedAt: null, finishedAt: null, reason: 'ContainerStatusUnknown', exitCode: 137 }
+    const items = [
+      {
+        metadata: { name: 'evicted' },
+        status: {
+          phase: 'Failed',
+          reason: 'Evicted',
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: evicted } }],
+        },
+      },
+      {
+        metadata: { name: 'live' },
+        status: {
+          phase: 'Running',
+          containerStatuses: [{ name: 'agent-runner', state: { running: { startedAt: '2026-12-13T04:01:09Z' } } }],
+        },
+      },
+    ]
+    setKubectlRunner(async () => ({ stdout: JSON.stringify({ items }), stderr: '', exitCode: 0 }))
+    const pods = await backend.listPods('agents')
+    expect(pods.map((pod) => pod.metadata.name)).toEqual(['evicted', 'live'])
+    expect(pods[0]?.status?.containerStatuses?.[0]?.state?.terminated).toEqual({ startedAt: null, finishedAt: null })
+    expect(pods[1]?.status?.containerStatuses?.[0]?.state?.running?.startedAt).toBe('2026-12-13T04:01:09Z')
+  })
+
   it('rejects malformed reads instead of showing empty or exposing the payload', async () => {
     setKubectlRunner(async () => ({ stdout: '{"items":{"notAList":true}}', stderr: '', exitCode: 0 }))
     await expect(backend.listJobs('agents')).rejects.toThrow('Invalid Kubernetes response for jobs.batch')

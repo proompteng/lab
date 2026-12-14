@@ -1097,6 +1097,27 @@ fn status_for(
     });
     let effective_ready_at = ready_at.as_deref().or_else(|| current_ready_at(microvm));
     let last_activity_at = last_activity_at_with_ready(microvm, effective_ready_at);
+    let mut conditions = vec![MicroVMCondition {
+        type_: "Ready".into(),
+        status: condition_status.into(),
+        reason: reason.into(),
+        message: message.into(),
+        last_transition_at: previous_transition.unwrap_or_else(|| now.to_rfc3339()),
+    }];
+    // Keep GuestStopped as the lifecycle signal. Only the controller's claim
+    // for this runtime proves a timer fired. A passed deadline alone cannot.
+    if phase == MicroVMPhase::Sleeping
+        && reason == "GuestStopped"
+        && crate::activity::has_idle_sleep_claim(microvm)
+    {
+        conditions.push(MicroVMCondition {
+            type_: "AutomaticSleep".into(),
+            status: "True".into(),
+            reason: "IdleTimeout".into(),
+            message: "The workspace went to sleep after inactivity.".into(),
+            last_transition_at: conditions[0].last_transition_at.clone(),
+        });
+    }
     MicroVMStatus {
         observed_policy_version: microvm.spec.policy_version,
         runtime_epoch: microvm.spec.runtime_epoch.clone(),
@@ -1112,13 +1133,7 @@ fn status_for(
         ready_at,
         last_activity_at,
         observed_generation: microvm.metadata.generation.unwrap_or_default(),
-        conditions: vec![MicroVMCondition {
-            type_: "Ready".into(),
-            status: condition_status.into(),
-            reason: reason.into(),
-            message: message.into(),
-            last_transition_at: previous_transition.unwrap_or_else(|| now.to_rfc3339()),
-        }],
+        conditions,
         ..Default::default()
     }
 }
@@ -1579,10 +1594,10 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
         .require_removing(microvm)
         .await
         .context("remove workspace authorization")?;
-    context
-        .tickets
-        .remove_agent(&microvm.uid().context("workspace UID required")?)
-        .await?;
+    let uid = microvm.uid().context("workspace UID required")?;
+    // Sleeping drops leases too. Remove public builds only during authorized deletion.
+    crate::publications::remove_workspace(context.tickets.database(), &uid).await?;
+    context.tickets.remove_agent(&uid).await?;
     metrics::global().clear_pty_sessions(&microvm.name_any());
     let client = &context.client;
     let namespace = &context.namespace;
@@ -2537,6 +2552,46 @@ mod tests {
             (now + chrono::Duration::seconds(3)).to_rfc3339(),
         );
         assert!(lifecycle_latency(&microvm, now).is_none());
+    }
+
+    #[test]
+    fn idle_sleep_is_reported_only_for_the_stopped_epoch_that_claimed_it() {
+        let mut vm = agent();
+        vm.spec.desired_state = MicroVMDesiredState::Sleeping;
+        let pod: Pod = serde_json::from_value(json!({
+            "metadata":{"name":"slot-test", "uid":"original-pod"},
+            "status":{"podIP":"127.0.0.1"}
+        }))
+        .unwrap();
+        let sleeping = SlotState::Sleeping {
+            claim: claim_for(&vm).unwrap(),
+            snapshot: crate::slot::Snapshot { generation: 1 },
+        };
+        assert_eq!(status_for(&vm, &pod, &sleeping, false).conditions.len(), 1);
+        let key = crate::activity::ACTIVE_RUN_ANNOTATION.to_string();
+        vm.annotations_mut()
+            .insert(key.clone(), "idle-sleep/old".into());
+        assert_eq!(status_for(&vm, &pod, &sleeping, false).conditions.len(), 1);
+        let claim = format!("idle-sleep/{}", vm.spec.runtime_epoch);
+        vm.annotations_mut().insert(key, claim);
+        let status = status_for(&vm, &pod, &sleeping, false);
+        assert_eq!(status.conditions.len(), 2);
+        assert_eq!(status.conditions[0].reason, "GuestStopped");
+        assert_eq!(status.conditions[1].type_, "AutomaticSleep");
+        assert_eq!(status.conditions[1].reason, "IdleTimeout");
+        assert_eq!(
+            status.conditions[1].last_transition_at,
+            status.conditions[0].last_transition_at
+        );
+        vm.status = Some(status);
+        assert_eq!(lifecycle_kind(&vm), "resume");
+        assert_eq!(
+            status_for(&vm, &pod, &sleeping, false).conditions,
+            vm.status.as_ref().unwrap().conditions
+        );
+        let paused = status_for(&vm, &pod, &sleeping, true);
+        assert_eq!(paused.conditions.len(), 1);
+        assert_eq!(paused.conditions[0].reason, "AuthorizationPaused");
     }
 
     #[test]

@@ -4,8 +4,35 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { applyRunnerArtifacts, loadRunnerSpec, loadRunSpec, resolveConfig, type AnypiConfig } from './config'
 import { createLogger } from './logger'
-import { runPiAgent } from './pi-session'
+import { runPiAgent, type PiRunResult } from './pi-session'
 import { verifyRequiredRuntimeTools } from './runtime-preflight'
+import {
+  assertJournalSafeCheckpoint,
+  buildAnypiOperationCorrelationId,
+  computeCanonicalInputDigest,
+  DurableSessionRecoveryError,
+  EMPTY_STEERING_RECOVERY_STATE,
+  evaluateSessionRecovery,
+  exportPiSessionState,
+  inspectPiNativeSession,
+  isDurableSessionRecoveryError,
+  readPiCompletedTurnResult,
+  resolveAnypiRecoveryCapabilities,
+  resolveDurableWriterFenceFromEnv,
+  restorePiSessionState,
+  SESSION_CHECKPOINT_SCHEMA_VERSION,
+  verifyArtifactBodyIntegrity,
+  type AnypiSessionRecoveryOptions,
+  type LogicalOperationIdentity,
+  type NativeSessionInspection,
+  type OpaqueArtifactReference,
+  type PendingApprovalRecord,
+  type SessionCheckpoint,
+  type SessionCheckpointStatus,
+  type SessionRecoveryRefusalCode,
+  type ToolCallIdentity,
+  type TurnIdentity,
+} from './session-recovery'
 import {
   buildSteeringFollowUpPrompt,
   createAnypiSteering,
@@ -16,6 +43,7 @@ import {
   formatSteeringPrompt,
   type AnypiSteeringController,
   type AnypiTelemetry,
+  type SteeringTransport,
 } from './steering'
 import {
   buildAgentPrompt,
@@ -296,7 +324,22 @@ const waitForModelEndpoint = async (
   throw new Error(`model endpoint not ready after ${config.modelReadyTimeoutSeconds}s: ${modelsUrl} (${lastError})`)
 }
 
-export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<AnypiStatus> => {
+export type RunAnypiOptions = {
+  readonly recovery?: AnypiSessionRecoveryOptions
+  readonly steeringTransport?: SteeringTransport
+  readonly steeringPollIntervalMs?: number
+  readonly runPiAgent?: typeof runPiAgent
+  readonly prepareRepository?: typeof prepareRepository
+  readonly waitForModelEndpoint?: typeof waitForModelEndpoint
+  readonly verifyRequiredRuntimeTools?: typeof verifyRequiredRuntimeTools
+  readonly now?: () => Date
+}
+
+export const runAnypi = async (
+  env: NodeJS.ProcessEnv = process.env,
+  options: RunAnypiOptions = {},
+): Promise<AnypiStatus> => {
+  const now = options.now ?? (() => new Date())
   let config = resolveConfig(env)
   const runnerSpec = await loadRunnerSpec(config)
   config = applyRunnerArtifacts(config, runnerSpec)
@@ -310,13 +353,14 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
   const onSignal = (signal: NodeJS.Signals) => {
     abortController.abort(new Error(`Anypi received ${signal}`))
   }
-  const steeringTransport = createAnypiSteeringTransport(env)
+  const steeringTransport = options.steeringTransport ?? createAnypiSteeringTransport(env)
   const telemetryEnabled = Boolean(steeringTransport || env.AGENT_RUN_UID?.trim())
   const telemetry: AnypiTelemetry | undefined = telemetryEnabled
     ? createAnypiTelemetry({
         model: config.model,
         effort: config.thinkingLevel,
         podName: env.AGENT_RUN_POD_NAME,
+        now,
         signal: abortController.signal,
       })
     : undefined
@@ -325,15 +369,108 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
         transport: steeringTransport,
         telemetry,
         signal: abortController.signal,
+        pollIntervalMs: options.steeringPollIntervalMs,
       })
     : undefined
+
+  const recovery = options.recovery
+  const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(env, recovery.fence) : null
+  const recoveryCapabilities = recovery ? resolveAnypiRecoveryCapabilities(recovery) : null
+  const inspectNative = recovery?.inspectNativeSession ?? inspectPiNativeSession
+  const runPiAgentImpl = options.runPiAgent ?? runPiAgent
+  const prepareRepositoryImpl = options.prepareRepository ?? prepareRepository
+  const waitForModelEndpointImpl = options.waitForModelEndpoint ?? waitForModelEndpoint
+  const verifyRequiredRuntimeToolsImpl = options.verifyRequiredRuntimeTools ?? verifyRequiredRuntimeTools
+
+  let checkpointRevision: string | null = null
+  let checkpointState: SessionCheckpoint | null = null
+  let checkpointTurns: TurnIdentity[] = []
+  let pendingApprovals: PendingApprovalRecord[] = []
+  let currentSessionId: string | undefined
+  let activeSessionFile: string | undefined = recovery?.resumeSessionFile
+  let currentStateRef: OpaqueArtifactReference | undefined
+  let currentResultRef: OpaqueArtifactReference | undefined
+  let currentOperation: LogicalOperationIdentity | undefined
+  let writerFenceRejected = false
+  let reusedTerminalResult = false
+  let piText = ''
+
+  const isFenceRejectionCode = (code: SessionRecoveryRefusalCode) =>
+    code === 'stale_writer_fence' ||
+    code === 'fence_agent_run_mismatch' ||
+    code === 'fence_workspace_mismatch' ||
+    code === 'provider_mismatch'
+
+  const saveRecoveryCheckpoint = async (
+    checkpointStatus: SessionCheckpointStatus,
+    patch?: { readonly refusalReason?: SessionRecoveryRefusalCode; readonly signal?: AbortSignal },
+  ): Promise<void> => {
+    if (!recovery || !recoveryFence || !recoveryCapabilities || writerFenceRejected) return
+    const checkpoint: SessionCheckpoint = {
+      schemaVersion: SESSION_CHECKPOINT_SCHEMA_VERSION,
+      provider: 'anypi',
+      fence: recoveryFence,
+      ...(currentSessionId ? { conversationId: currentSessionId } : {}),
+      status: checkpointStatus,
+      ...(currentStateRef ? { stateRef: currentStateRef } : {}),
+      ...(currentResultRef ? { resultRef: currentResultRef } : {}),
+      ...(currentOperation ? { currentOperation } : {}),
+      turns: checkpointTurns,
+      steering: steering?.exportRecoveryState() ?? checkpointState?.steering ?? EMPTY_STEERING_RECOVERY_STATE,
+      pendingApprovals,
+      capabilities: recoveryCapabilities,
+      updatedAt: now().toISOString(),
+      ...(patch?.refusalReason ? { refusalReason: patch.refusalReason } : {}),
+    }
+    try {
+      const saved = await recovery.checkpointStore.save(checkpoint, {
+        expectedRevision: checkpointRevision,
+        signal: patch?.signal ?? abortController.signal,
+      })
+      checkpointRevision = saved.revision
+      checkpointState = saved.checkpoint
+    } catch (error) {
+      if (isDurableSessionRecoveryError(error) && isFenceRejectionCode(error.code)) {
+        writerFenceRejected = true
+      }
+      throw error
+    }
+  }
 
   const finish = async () => {
     abortController.signal.throwIfAborted()
     await steering?.close()
     if (telemetry) status.telemetry = await telemetry.finish()
     status.status = 'succeeded'
-    status.finishedAt = timestampUtc()
+    status.finishedAt = now().toISOString()
+    if (recovery && recoveryFence && !reusedTerminalResult) {
+      if (recovery.checkpointStore.putResultBlob && currentOperation) {
+        currentResultRef = await recovery.checkpointStore.putResultBlob(
+          {
+            fence: recoveryFence,
+            operationId: currentOperation.operationId,
+            body: new TextEncoder().encode(
+              `${JSON.stringify({
+                schemaVersion: 'agents.proompteng.ai/result/v1',
+                sessionId: currentSessionId,
+                responseText: piText,
+                tools: status.tools,
+              })}\n`,
+            ),
+            contentType: 'application/json',
+          },
+          abortController.signal,
+        )
+        const latestIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === currentOperation?.operationId)
+        if (latestIdx >= 0 && checkpointTurns[latestIdx]) {
+          checkpointTurns[latestIdx] = {
+            ...checkpointTurns[latestIdx]!,
+            resultRef: currentResultRef,
+          }
+        }
+      }
+      await saveRecoveryCheckpoint('completed')
+    }
     await writeStatus(config.statusPath, status)
     await logger.info(`Anypi finished with status ${status.status}`)
     return status
@@ -345,6 +482,25 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
   }
 
   try {
+    if (recovery && recoveryFence) {
+      const loaded = await recovery.checkpointStore.load(recoveryFence, abortController.signal)
+      if (loaded) {
+        assertJournalSafeCheckpoint(loaded.checkpoint)
+        checkpointRevision = loaded.revision
+        checkpointState = loaded.checkpoint
+        checkpointTurns = [...loaded.checkpoint.turns]
+        pendingApprovals = [...loaded.checkpoint.pendingApprovals]
+        currentStateRef = loaded.checkpoint.stateRef
+        currentResultRef = loaded.checkpoint.resultRef
+        currentOperation = loaded.checkpoint.currentOperation
+        if (loaded.checkpoint.conversationId) {
+          currentSessionId = loaded.checkpoint.conversationId
+          status.sessionId = currentSessionId
+        }
+        steering?.hydrateRecoveryState(loaded.checkpoint.steering)
+      }
+    }
+
     telemetry?.start()
     steering?.start()
     await writeStatus(config.statusPath, status)
@@ -353,29 +509,368 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
     if (runSpec.systemPrompt && !config.allowSystemPromptOverride) {
       await logger.info('run systemPrompt ignored because ANYPI_ALLOW_SYSTEM_PROMPT_OVERRIDE is false')
     }
-    await verifyRequiredRuntimeTools(config.requiredTools, config.workspace, logger.info)
-    await prepareRepository(config, git, logger.info)
+    await verifyRequiredRuntimeToolsImpl(config.requiredTools, config.workspace, logger.info)
+    await prepareRepositoryImpl(config, git, logger.info)
     if (telemetry) {
       telemetry.setDiffReader(await createAnypiWorkspaceDiffReader(config.worktree, abortController.signal))
       await telemetry.refreshDiff(abortController.signal)
     }
-    await waitForModelEndpoint(config, logger.info, abortController.signal)
+    await waitForModelEndpointImpl(config, logger.info, abortController.signal)
     const prompt = buildAgentPrompt(runSpec, config.worktree)
     status.promptChars = prompt.length
     const systemPrompt = config.allowSystemPromptOverride ? runSpec.systemPrompt : undefined
 
-    let piText = ''
     let turnCounter = 0
     let followUpCounter = 0
     const sessionFiles: string[] = []
-    const recordPiResult = async (result: Awaited<ReturnType<typeof runPiAgent>>, label?: string) => {
+    const recordPiResult = async (result: PiRunResult, label?: string) => {
       piText = piText ? `${piText}\n\n${label ? `## ${label}\n` : ''}${result.text}` : result.text
       status.tools = mergeTools(status.tools, result.tools)
+      if (result.sessionId) {
+        currentSessionId = result.sessionId
+        status.sessionId = result.sessionId
+      }
       if (result.sessionFile) {
-        sessionFiles.push(result.sessionFile)
+        activeSessionFile = result.sessionFile
+        if (!sessionFiles.includes(result.sessionFile)) sessionFiles.push(result.sessionFile)
         status.sessionFile = result.sessionFile
         status.sessionFiles = sessionFiles
       }
+    }
+
+    const executeRecoveredPiTurn = async ({
+      operationId,
+      turnPrompt,
+      sessionLabel,
+      onTurnStart,
+    }: {
+      readonly operationId: string
+      readonly turnPrompt: string
+      readonly sessionLabel: string
+      readonly onTurnStart: () => void
+    }): Promise<PiRunResult> => {
+      const turnId = `turn-${++turnCounter}`
+      if (!recovery || !recoveryFence || !recoveryCapabilities) {
+        return runPiAgentImpl(config, turnPrompt, logger.info, {
+          sessionLabel,
+          systemPrompt,
+          steering,
+          telemetry,
+          turnId,
+          abortSignal: abortController.signal,
+          onTurnStart,
+        })
+      }
+
+      if (checkpointState?.steering.paused && !steering) {
+        throw new DurableSessionRecoveryError(
+          'needs_reconciliation',
+          'Recovered AnyPi session is paused without an active steering transport to lift the pause gate',
+        )
+      }
+
+      const inputDigest = computeCanonicalInputDigest({
+        provider: config.provider,
+        adapter: 'anypi',
+        model: config.model,
+        thinkingLevel: config.thinkingLevel,
+        worktree: config.worktree,
+        operationId,
+        prompt: turnPrompt,
+      })
+      const operation: LogicalOperationIdentity = {
+        agentRunUid: recoveryFence.agentRunUid,
+        operationId,
+        inputDigest,
+      }
+
+      let resultBodyVerified = false
+      let reusedResult: PiRunResult | undefined
+      const matchedCompletedTurn = checkpointState?.turns.findLast(
+        (turn) => turn.operationId === operationId && turn.status === 'completed',
+      )
+      const matchedCurrentOp =
+        checkpointState?.currentOperation?.operationId === operationId ? checkpointState.currentOperation : undefined
+      const matchingResultRef = matchedCurrentOp
+        ? (matchedCompletedTurn?.resultRef ?? checkpointState?.resultRef)
+        : matchedCompletedTurn?.resultRef
+      const inputDigestMatches =
+        (!matchedCurrentOp || matchedCurrentOp.inputDigest === inputDigest) &&
+        (!matchedCompletedTurn || matchedCompletedTurn.inputDigest === inputDigest)
+      const isCompletedOperation =
+        Boolean(matchedCompletedTurn || (matchedCurrentOp && checkpointState?.status === 'completed')) &&
+        checkpointState?.status !== 'needs_reconciliation'
+
+      if (isCompletedOperation && inputDigestMatches && matchingResultRef) {
+        if (!recovery.checkpointStore.getResultBlob) {
+          throw new DurableSessionRecoveryError(
+            'missing_result_body',
+            `Completed operation ${operationId} cannot verify its result body without getResultBlob`,
+          )
+        }
+        const rawBody = await recovery.checkpointStore.getResultBlob(
+          { fence: recoveryFence, ref: matchingResultRef },
+          abortController.signal,
+        )
+        const verifiedBytes = verifyArtifactBodyIntegrity(rawBody, matchingResultRef, 'result')
+        let parsedBody: unknown
+        try {
+          parsedBody = JSON.parse(new TextDecoder().decode(verifiedBytes))
+        } catch (error) {
+          throw new DurableSessionRecoveryError(
+            'result_digest_mismatch',
+            `Verified result body for operation ${operationId} is not valid JSON`,
+            { cause: error },
+          )
+        }
+        if (
+          !parsedBody ||
+          typeof parsedBody !== 'object' ||
+          typeof (parsedBody as { responseText?: unknown }).responseText !== 'string'
+        ) {
+          throw new DurableSessionRecoveryError(
+            'result_digest_mismatch',
+            `Verified result body for operation ${operationId} is missing responseText`,
+          )
+        }
+        const record = parsedBody as { sessionId?: unknown; responseText: string; tools?: unknown }
+        reusedResult = {
+          text: record.responseText,
+          tools: Array.isArray(record.tools) ? record.tools.filter((t): t is string => typeof t === 'string') : [],
+          sessionId: typeof record.sessionId === 'string' ? record.sessionId : checkpointState?.conversationId,
+          sessionFile: activeSessionFile,
+          interrupted: false,
+        }
+        resultBodyVerified = true
+      }
+
+      const candidateConversationId = checkpointState?.conversationId ?? currentSessionId
+      let nativeState: NativeSessionInspection | null = null
+      if ((candidateConversationId || activeSessionFile) && !resultBodyVerified) {
+        if (!recoveryCapabilities.nativeStateInspection) {
+          nativeState = {
+            provider: 'anypi',
+            available: false,
+            unavailableReason: 'native_state_inspection_disabled',
+            ...(candidateConversationId ? { conversationId: candidateConversationId } : {}),
+            sessionExists: false,
+            waitingOnApproval: false,
+            waitingOnUserInput: false,
+            unresolvedToolCallIds: [],
+            observedOperationCorrelationIds: [],
+          }
+        } else {
+          if (!activeSessionFile && candidateConversationId && checkpointState?.stateRef) {
+            activeSessionFile = await restorePiSessionState({
+              sessionDir: config.sessionDir,
+              conversationId: candidateConversationId,
+              fence: recoveryFence,
+              stateRef: checkpointState.stateRef,
+              checkpointStore: recovery.checkpointStore,
+              signal: abortController.signal,
+            })
+          }
+          if (activeSessionFile) {
+            let inspection = await inspectNative({
+              sessionFile: activeSessionFile,
+              expectedSessionId: candidateConversationId,
+              signal: abortController.signal,
+            })
+            if (!inspection.sessionExists && candidateConversationId && checkpointState?.stateRef) {
+              activeSessionFile = await restorePiSessionState({
+                sessionDir: config.sessionDir,
+                conversationId: candidateConversationId,
+                fence: recoveryFence,
+                stateRef: checkpointState.stateRef,
+                checkpointStore: recovery.checkpointStore,
+                signal: abortController.signal,
+              })
+              inspection = await inspectNative({
+                sessionFile: activeSessionFile,
+                expectedSessionId: candidateConversationId,
+                signal: abortController.signal,
+              })
+            }
+            nativeState = inspection
+          } else {
+            nativeState = {
+              provider: 'anypi',
+              available: true,
+              ...(candidateConversationId ? { conversationId: candidateConversationId } : {}),
+              sessionExists: false,
+              threadStatus: 'not_loaded',
+              waitingOnApproval: false,
+              waitingOnUserInput: false,
+              unresolvedToolCallIds: [],
+              observedOperationCorrelationIds: [],
+            }
+          }
+        }
+      }
+
+      const decision = evaluateSessionRecovery({
+        capabilities: recoveryCapabilities,
+        fence: recoveryFence,
+        operation,
+        checkpoint: checkpointState,
+        explicitResumeConversationId: currentSessionId ?? (activeSessionFile ? nativeState?.conversationId : undefined),
+        nativeState,
+        resultBodyVerified,
+        canReadAuthoritativeTurnResult: Boolean(activeSessionFile),
+      })
+
+      if (decision.action === 'refuse') {
+        if (isFenceRejectionCode(decision.code)) {
+          writerFenceRejected = true
+        } else if (decision.canPersistNeedsReconciliation && checkpointState) {
+          await saveRecoveryCheckpoint('needs_reconciliation', { refusalReason: decision.code })
+        }
+        throw new DurableSessionRecoveryError(decision.code, decision.message)
+      }
+
+      if (decision.action === 'reuse_completed_result' && reusedResult) {
+        reusedTerminalResult = true
+        onTurnStart()
+        return reusedResult
+      }
+
+      if (decision.action === 'reconcile_completed_turn') {
+        if (!activeSessionFile) {
+          throw new DurableSessionRecoveryError(
+            'missing_native_session',
+            `Cannot reconcile completed AnyPi turn for ${operationId} without a native session file`,
+          )
+        }
+        const reconciled = await readPiCompletedTurnResult(activeSessionFile, abortController.signal)
+        currentSessionId = reconciled.sessionId
+        currentOperation = operation
+        const matchedIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === operationId)
+        if (matchedIdx >= 0 && checkpointTurns[matchedIdx]) {
+          checkpointTurns[matchedIdx] = {
+            ...checkpointTurns[matchedIdx]!,
+            turnId: decision.turnId ?? checkpointTurns[matchedIdx]!.turnId,
+            status: 'completed',
+            finishedAt: now().toISOString(),
+            toolCalls: reconciled.toolCalls,
+          }
+        }
+        await saveRecoveryCheckpoint('idle')
+        onTurnStart()
+        return {
+          text: reconciled.text,
+          tools: [...new Set(reconciled.toolCalls.map((tool) => tool.toolName))],
+          sessionId: reconciled.sessionId,
+          sessionFile: activeSessionFile,
+          interrupted: false,
+          toolCalls: reconciled.toolCalls,
+        }
+      }
+
+      const correlationId = buildAnypiOperationCorrelationId(recoveryFence.agentRunUid, operationId)
+      const trackedTools = new Map<string, ToolCallIdentity>()
+      currentOperation = operation
+      const activeTurnIndex = checkpointTurns.length
+      checkpointTurns.push({
+        operationId,
+        inputDigest,
+        turnId,
+        turnSequence: activeTurnIndex + 1,
+        status: 'starting',
+        clientCorrelationId: correlationId,
+        startedAt: now().toISOString(),
+        toolCalls: [],
+      })
+      await saveRecoveryCheckpoint('starting')
+
+      let result: PiRunResult
+      try {
+        result = await runPiAgentImpl(config, turnPrompt, logger.info, {
+          sessionLabel,
+          ...(decision.action === 'resume_turn' && activeSessionFile ? { resumeSessionFile: activeSessionFile } : {}),
+          operationMarker: { operationId, inputDigest, turnId, correlationId },
+          systemPrompt,
+          steering,
+          telemetry,
+          turnId,
+          abortSignal: abortController.signal,
+          onSessionReady: async ({ sessionId, sessionFile }) => {
+            currentSessionId = sessionId
+            status.sessionId = sessionId
+            if (sessionFile) activeSessionFile = sessionFile
+            if (checkpointTurns[activeTurnIndex]) {
+              checkpointTurns[activeTurnIndex] = {
+                ...checkpointTurns[activeTurnIndex]!,
+                status: 'in_progress',
+              }
+            }
+            await saveRecoveryCheckpoint('running')
+          },
+          onToolEvent: (tool) => {
+            trackedTools.set(tool.toolCallId, tool)
+          },
+          onTurnStart,
+        })
+      } catch (error) {
+        const currentTools = [...trackedTools.values()]
+        const hasUnfinishedTools = currentTools.some(
+          (tool) => tool.status === 'in_progress' || tool.status === 'unknown',
+        )
+        if (checkpointTurns[activeTurnIndex]) {
+          checkpointTurns[activeTurnIndex] = {
+            ...checkpointTurns[activeTurnIndex]!,
+            status: hasUnfinishedTools ? 'unknown' : abortController.signal.aborted ? 'interrupted' : 'failed',
+            finishedAt: now().toISOString(),
+            toolCalls: currentTools,
+          }
+        }
+        if (activeSessionFile && currentSessionId) {
+          const exported = await exportPiSessionState({
+            sessionFile: activeSessionFile,
+            conversationId: currentSessionId,
+            fence: recoveryFence,
+            operationId,
+            checkpointStore: recovery.checkpointStore,
+            signal: abortController.signal,
+          }).catch(() => undefined)
+          if (exported) currentStateRef = exported
+        }
+        if (!isDurableSessionRecoveryError(error) || !isFenceRejectionCode(error.code)) {
+          await saveRecoveryCheckpoint(
+            hasUnfinishedTools ? 'needs_reconciliation' : abortController.signal.aborted ? 'cancelled' : 'failed',
+            hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+          ).catch(() => undefined)
+        }
+        throw error
+      }
+
+      if (result.sessionId) currentSessionId = result.sessionId
+      if (result.sessionFile) activeSessionFile = result.sessionFile
+      const finalTools = result.toolCalls ? [...result.toolCalls] : [...trackedTools.values()]
+      const hasUnfinishedTools = finalTools.some((tool) => tool.status === 'in_progress' || tool.status === 'unknown')
+      if (checkpointTurns[activeTurnIndex]) {
+        checkpointTurns[activeTurnIndex] = {
+          ...checkpointTurns[activeTurnIndex]!,
+          status: hasUnfinishedTools ? 'unknown' : result.interrupted ? 'interrupted' : 'completed',
+          finishedAt: now().toISOString(),
+          toolCalls: finalTools,
+        }
+      }
+      if (activeSessionFile && currentSessionId) {
+        const exported = await exportPiSessionState({
+          sessionFile: activeSessionFile,
+          conversationId: currentSessionId,
+          fence: recoveryFence,
+          operationId,
+          checkpointStore: recovery.checkpointStore,
+          signal: abortController.signal,
+        })
+        if (exported) currentStateRef = exported
+      }
+      await saveRecoveryCheckpoint(
+        hasUnfinishedTools ? 'needs_reconciliation' : 'idle',
+        hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+      )
+      return result
     }
 
     const drainFollowUpDirectives = async (labelPrefix: string): Promise<boolean> => {
@@ -388,23 +883,16 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
         const followUpIndex = ++followUpCounter
         let started = false
         try {
-          const followUpResult = await runPiAgent(
-            config,
-            buildSteeringFollowUpPrompt(followUpDirectives, config.worktree),
-            logger.info,
-            {
-              sessionLabel: `${labelPrefix}-steering-${followUpIndex}`,
-              systemPrompt,
-              steering,
-              telemetry,
-              turnId: `turn-${++turnCounter}`,
-              abortSignal: abortController.signal,
-              onTurnStart: () => {
-                started = true
-                steering.settle(followUpDirectives, 'applied')
-              },
+          const sessionLabel = `${labelPrefix}-steering-${followUpIndex}`
+          const followUpResult = await executeRecoveredPiTurn({
+            operationId: sessionLabel,
+            turnPrompt: buildSteeringFollowUpPrompt(followUpDirectives, config.worktree),
+            sessionLabel,
+            onTurnStart: () => {
+              started = true
+              steering.settle(followUpDirectives, 'applied')
             },
-          )
+          })
           await recordPiResult(followUpResult, `Supervisor steering ${followUpIndex}`)
           status.agentAttempts += 1
           await writeStatus(config.statusPath, status)
@@ -421,14 +909,12 @@ export const runAnypi = async (env: NodeJS.ProcessEnv = process.env): Promise<An
       const effectivePrompt =
         preDirectives.length > 0 ? `${basePrompt}\n\n${formatSteeringPrompt(preDirectives)}` : basePrompt
       let started = false
+      const operationId = turnCounter === 0 ? (recovery?.operationId ?? sessionLabel) : sessionLabel
       try {
-        const result = await runPiAgent(config, effectivePrompt, logger.info, {
+        const result = await executeRecoveredPiTurn({
+          operationId,
+          turnPrompt: effectivePrompt,
           sessionLabel,
-          systemPrompt,
-          steering,
-          telemetry,
-          turnId: `turn-${++turnCounter}`,
-          abortSignal: abortController.signal,
           onTurnStart: () => {
             started = true
             if (preDirectives.length > 0) steering?.settle(preDirectives, 'applied')

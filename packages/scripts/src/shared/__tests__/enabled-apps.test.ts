@@ -753,8 +753,6 @@ describe('enabled app inventory', () => {
       'proompteng',
       'synthesis',
       'attic',
-      'symphony',
-      'symphony-jangar',
       'jangar',
       'torghut',
     ]) {
@@ -774,8 +772,6 @@ describe('enabled app inventory', () => {
     expect(entry('synthesis').nixImageAttr).toBe('synthesis-image')
     expect(entry('agents').nixImageAttr).toBe('agents-codex-runner-image')
     expect(entry('arc').nixImageAttr).toBe('arc-runner-image')
-    expect(entry('symphony').nixImageAttr).toBe('symphony-image')
-    expect(entry('symphony-jangar').nixImageAttr).toBe('symphony-image')
     expect(entry('jangar').nixImageAttr).toBe('jangar-image')
     expect(entry('torghut').nixImageAttr).toBe('torghut-image')
   })
@@ -816,14 +812,17 @@ describe('enabled app inventory', () => {
     expect(entry('jangar').workflowPaths).toContain('.github/workflows/jangar-build-push.yaml')
   })
 
-  it('tracks the Symphony Jangar derivative through the shared Symphony Nix image path', () => {
-    expect(entry('symphony-jangar')).toMatchObject({
-      class: 'nix-image',
-      nixImageAttr: 'symphony-image',
-      buildScriptPath: 'packages/scripts/src/symphony/build-image.ts',
-    })
-    expect(entry('symphony-jangar').workflowPaths).toContain('.github/workflows/symphony-build-push.yaml')
-    expect(entry('symphony-jangar').deferredReason).toBeUndefined()
+  it('keeps staged Symphony retirement overlays image-free while preserving PVCs', () => {
+    for (const name of ['symphony', 'symphony-jangar']) {
+      expect(entry(name)).toMatchObject({
+        class: 'vendor-manifest',
+        hasHelmChart: false,
+        repoImages: [],
+        workflowPaths: [],
+      })
+      expect(entry(name).nixImageAttr).toBeUndefined()
+      expect(entry(name).buildScriptPath).toBeUndefined()
+    }
   })
 
   it('excludes retired Torghut applications from the enabled inventory', () => {

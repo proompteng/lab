@@ -1,6 +1,14 @@
 import type { z } from 'zod'
 
 import type { KubernetesClient } from '../server/kube-types'
+import type { OpaqueResultReadOutcome } from '../server/agents-controller/workflow-checkpoint'
+import {
+  assertSwarmRunnerFence,
+  validateSwarmOpaqueResultRef,
+  verifySwarmResultBody,
+  type SwarmMemberCheckpoint,
+  type SwarmOpaqueResultRef,
+} from './durable'
 import { advanceMember, canReplaceMember, isAssigned, reservation } from './member-machine'
 import { resolveProfile, swarmModels, type Swarm } from './resources'
 import {
@@ -18,6 +26,7 @@ import {
 import type { SwarmSignals } from './signals'
 import {
   after,
+  memberCheckpointSnapshot,
   memberSnapshot,
   nowIso,
   redactBoardText,
@@ -298,5 +307,99 @@ export const createSwarmOperations = (
     } finally {
       subscription.close()
     }
+  },
+  /**
+   * Retry a stopped/drained Swarm member assignment while preserving its logical operation ID
+   * and incrementing attempt generation to fence any prior writer.
+   */
+  retry(swarm: Swarm, actor: Actor, input: { name?: string }) {
+    return store.lock(swarm.metadata, async (tx) => {
+      const roster = tx.value.roster
+      requireMember(actor, roster)
+      const targetName = input.name ?? actor.name
+      const member = roster.members.find(({ name }) => name === targetName)
+      if (!member) throw new SwarmError(404, 'Swarm member not found')
+      if (!mayManage(actor, member))
+        throw new SwarmError(403, 'Only the coordinator, the member or its spawner can manage this member')
+      if (member.state !== 'stopped' || member.replace || member.run) {
+        throw new SwarmError(409, 'Retry requires a stopped, fully drained swarm member')
+      }
+      if (!member.lastOperationId) {
+        throw new SwarmError(409, 'Swarm member has no prior logical operation to retry')
+      }
+      advanceMember(member, { type: 'retry', ...reservation() })
+      tx.notify()
+      return { member: memberSnapshot(member), checkpoint: memberCheckpointSnapshot(member) }
+    })
+  },
+  /**
+   * Record a verified checkpoint for the active runner using only opaque, access-controlled
+   * result references and digests (never raw model text or auth material).
+   */
+  recordCheckpoint(
+    swarm: Swarm,
+    actor: Actor,
+    input: {
+      workspaceUid: string
+      attemptGeneration: number
+      logicalOperationId: string
+      boardSeq: string
+      resultRef?: SwarmOpaqueResultRef
+      sessionId?: string
+    },
+    reader?: { readResultBody: (ref: SwarmOpaqueResultRef) => Promise<OpaqueResultReadOutcome> },
+  ) {
+    return store.lock(swarm.metadata, async (tx) => {
+      if (!('run' in actor)) throw new SwarmError(403, 'Only an active runner can record a checkpoint')
+      const member = requireMember(actor, tx.value.roster)!
+      assertSwarmRunnerFence(member, {
+        workspaceUid: input.workspaceUid,
+        attemptGeneration: input.attemptGeneration,
+        logicalOperationId: input.logicalOperationId,
+      })
+      if (!member.run?.inputDigest) {
+        throw new SwarmError(409, 'Active swarm run has no bound canonical input digest')
+      }
+      if (after(input.boardSeq, tx.value.head)) {
+        throw new SwarmError(400, 'Checkpoint board sequence cannot exceed board head')
+      }
+      let verifiedRef: SwarmOpaqueResultRef | undefined
+      if (input.resultRef) {
+        const expectedScope = {
+          namespace: swarm.metadata.namespace,
+          agentRunName: actor.run.name,
+          agentRunUid: actor.run.uid,
+          logicalOperationId: input.logicalOperationId,
+          swarmUid: swarm.metadata.uid,
+          member: member.name,
+        }
+        if (reader) {
+          const verified = await verifySwarmResultBody(input.resultRef, expectedScope, reader)
+          if (!verified.ok) {
+            throw new SwarmError(verified.reason === 'scope_mismatch' ? 403 : 409, verified.message)
+          }
+          verifiedRef = verified.ref
+        } else {
+          verifiedRef = validateSwarmOpaqueResultRef(input.resultRef, expectedScope)
+        }
+      }
+      const checkpoint: SwarmMemberCheckpoint = {
+        operationId: input.logicalOperationId,
+        inputDigest: member.run.inputDigest,
+        workspaceUid: input.workspaceUid,
+        attempt: member.attempt,
+        boardSeq: input.boardSeq,
+        ...(member.branch ? { branch: member.branch } : {}),
+        ...(member.baseBranch ? { baseBranch: member.baseBranch } : {}),
+        ...(input.sessionId ? { session: { provider: member.provider, id: input.sessionId } } : {}),
+        ...(verifiedRef ? { resultRef: verifiedRef } : {}),
+        recordedAt: nowIso(),
+      }
+      member.checkpoint = checkpoint
+      if (input.sessionId) {
+        advanceMember(member, { type: 'savedSession', runNonce: member.run.nonce, session: input.sessionId })
+      }
+      return { checkpoint: memberCheckpointSnapshot(member) }
+    })
   },
 })

@@ -23,7 +23,13 @@ import {
 import { replayTestInstruments } from '../testing/replay-instruments'
 import { nativeJevFixture, nativeJevInference } from './native.test-support'
 import { makeJevTradingSignalRequest } from './trading-signals'
-import { defaultJevProtocolDocument, jevBehaviorHash } from './protocol'
+import {
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  jevInstructionVariantParameterHash,
+  retainedJevProtocolV46Document,
+} from './protocol'
+import { retainedBoxEntryInstructions } from './retained-entry-instructions'
 import type { ReplayInferenceCall } from '../intraday-replay/inference-timing'
 import { jevInstructions } from './instructions'
 import { nativeChartInference } from './entry-inference.test-support'
@@ -253,7 +259,13 @@ test('the unchanged live baseline is required and paired session values are reta
 
 const nativeReportFixture = (instructions = jevInstructions, run = 'a') => {
   const captured = retainedReplayFixture()
-  const native = nativeJevFixture()
+  const retained = instructions === retainedBoxEntryInstructions
+  const native = nativeJevFixture(
+    undefined,
+    undefined,
+    undefined,
+    retained ? retainedJevProtocolV46Document : defaultJevProtocolDocument,
+  )
   const original = Result.getOrThrow(makeJevTradingSignalRequest(native.observation.payload, 'AAPL'))
   const at = '2026-09-04T14:30:02.000Z'
   const chart = Result.getOrThrow(makeNativeChartEvidence(original.input.chartSource))
@@ -267,18 +279,27 @@ const nativeReportFixture = (instructions = jevInstructions, run = 'a') => {
   const prepared = Result.getOrThrow(
     prepareJevRequest({
       ...disposition.jevRequest,
-      questions: Object.fromEntries(
-        Object.entries(disposition.jevRequest.questions).map(([name, question]) => [
-          name,
-          {
-            ...question,
-            instructions: {
-              ...Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(question.instructions),
-              evidence: instructions.entry,
+      ...(retained
+        ? {
+            questions: Object.fromEntries(
+              Object.entries(disposition.jevRequest.questions).map(([name, question]) => [
+                name,
+                {
+                  ...question,
+                  instructions: {
+                    ...Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(question.instructions),
+                    evidence: instructions.entry,
+                  },
+                },
+              ]),
+            ),
+          }
+        : {
+            state: {
+              ...Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(disposition.jevRequest.state),
+              instructions: instructions.entry,
             },
-          },
-        ]),
-      ),
+          }),
     }),
   )
   const inference = nativeJevInference(prepared.request, at)
@@ -381,7 +402,9 @@ const nativeReportFixture = (instructions = jevInstructions, run = 'a') => {
       declaredImageDigest: 'sha256:' + 'c'.repeat(64),
       imageDigestVerification: 'unverified-input',
       strategyBehaviorHash: jevBehaviorHash,
-      strategyParameterHash: hash(defaultJevProtocolDocument),
+      strategyParameterHash: retained
+        ? hash(retainedJevProtocolV46Document)
+        : Result.getOrThrow(jevInstructionVariantParameterHash(instructions)),
       sourceAndStrategyVerification: 'configured',
     },
     assumptions: {
@@ -491,6 +514,18 @@ const reseal = <R extends { readonly reportHash: string }>(report: R) => {
   return { ...material, reportHash: hash(material) }
 }
 
+test('retained v46 economic reports reproduce with their original Noul envelope, not v47 instructions', () => {
+  const report = nativeReportFixture(retainedBoxEntryInstructions)
+  const retained = jevBacktestOutcome({
+    report,
+    instructions: retainedBoxEntryInstructions,
+    operatingAllocations: allocations,
+    variantBuild: null,
+  })
+  expect(Result.getOrThrow(retained).providerRequests).toBe(2)
+  expect(Result.isFailure(project(report))).toBe(true)
+})
+
 test('candidate compiler receipts bind clean source, instruction bytes and the actual executable', () => {
   const report = nativeReportFixture(candidateInstructions)
   const build = compilerBuildFixture(report)
@@ -521,7 +556,22 @@ test('candidate compiler receipts bind clean source, instruction bytes and the a
     resealBuild({ ...build, spec: { ...build.spec, instructions: jevInstructions } }),
   ])
     expect(Result.isFailure(check(invalid))).toBe(true)
-  expect(Result.getOrThrow(check(build)).variantBuildReceiptHash).toBe(build.receiptHash)
+  const compiled = Result.getOrThrow(check(build))
+  expect(compiled.variantBuildReceiptHash).toBe(build.receiptHash)
+  const baseline = nativeReportFixture()
+  expect(report.build.strategyParameterHash).not.toBe(baseline.build.strategyParameterHash)
+  expect(compiled.contextHash).toBe(Result.getOrThrow(project(baseline)).contextHash)
+  const stale = reseal({ ...report, build: baseline.build })
+  expect(
+    Result.isFailure(
+      jevBacktestOutcome({
+        report: stale,
+        instructions: candidateInstructions,
+        operatingAllocations: allocations,
+        variantBuild: compilerBuildFixture(stale),
+      }),
+    ),
+  ).toBe(true)
 })
 
 test('native fills and metered calls reproduce net returns with fees booked once and operating costs added', () => {

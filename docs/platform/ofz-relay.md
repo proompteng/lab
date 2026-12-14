@@ -92,8 +92,9 @@ not prove connector execution. Production rollout and this acceptance remain out
   passkey verification. Renewal and revocation require a current MFA session; they
   do not require another passkey ceremony every five minutes. Renewal rechecks the saved scope and current native
   permissions, and cannot widen consent.
-  Connections shows a service list with current status. Connect or Manage opens one editor for resources and a
-  readable permission summary; individual tool choices sit under Customize access. Returning to the list preserves
+  Connections shows a service list with current status. The editor lists every tool covered by the saved
+  permissions. Customize access groups tools that share a permission, so a person can disable contributions
+  to Atuin and keep all four command history searches. Returning to the list preserves
   selections, and success returns to the list with focus on Manage. This follows
   [progressive disclosure](https://www.nngroup.com/articles/progressive-disclosure/) and
   [preserving answers within a journey](https://design-system.service.gov.uk/patterns/question-pages/).

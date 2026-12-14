@@ -1,8 +1,9 @@
 import { validIntradayPerformanceVolumeEvidence } from './intraday-volume'
 import { verifyForwardNativeProtection } from './native-protection'
-import { DateTime, Option, Result } from 'effect'
+import { Result } from 'effect'
 
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
+import { isIsoDate, isUtcInstant } from '../schemas'
 import type {
   ForwardPerformanceEvidenceInput,
   ForwardPerformanceExecutionEvidence,
@@ -18,7 +19,6 @@ const SIGNED_MICROS_MAX = (1n << 127n) - 1n
 const RATIO_DECIMAL_PLACES = 12
 const RATIO_SCALE = 10n ** BigInt(RATIO_DECIMAL_PLACES)
 const SOURCE_TIMESTAMP_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{9}Z$/
-const UTC_INSTANT_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$/
 const SHA256_PATTERN = /^[0-9a-f]{64}$/
 
 type ExecutionQuality = ForwardPerformanceReceiptMaterial['executionQuality']
@@ -103,19 +103,18 @@ const roundHalfUp = (quantity: bigint, price: bigint, denominator = 1_000_000_00
   return inSignedRange(value) ? value : undefined
 }
 
-const validInstant = (value: string): boolean => {
-  if (!UTC_INSTANT_PATTERN.test(value)) return false
-  const instant = DateTime.make(value)
-  return Option.isSome(instant) && DateTime.formatIso(instant.value) === value
-}
+const validInstant = (value: unknown): boolean => typeof value === 'string' && isUtcInstant(value)
 
-const validIsoDate = (value: string): boolean => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const instant = DateTime.make(`${value}T00:00:00.000Z`)
-  return Option.isSome(instant) && DateTime.formatIsoDate(instant.value) === value
-}
+const validIsoDate = (value: unknown): boolean => typeof value === 'string' && isIsoDate(value)
 
 const compareStrings = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
+
+const sortByKey = <A>(items: readonly A[], keyOf: (item: A) => string): A[] => {
+  if (items.length <= 1) return [...items]
+  const keyed = items.map((item) => ({ item, key: keyOf(item) }))
+  keyed.sort((left, right) => compareStrings(left.key, right.key))
+  return keyed.map((entry) => entry.item)
+}
 
 const formatRatio = (numerator: bigint, denominator: bigint): string => {
   const negative = numerator < 0n
@@ -141,13 +140,23 @@ const fillSortKey = (fill: ForwardPerformanceExecutionEvidence['fills'][number])
 const volumeSortKey = (volume: NonNullable<ForwardPerformanceEvidenceInput['marketVolumeEvidence']>[number]): string =>
   JSON.stringify([volume.cycleId, volume.symbol, volume.windowOpenedAt, volume.windowClosedAt, volume.contentHash])
 
-const groupMarketVolumes = (volumes: readonly ForwardPerformanceMarketVolumeEvidence[]) => {
-  const groups = new Map<string, ForwardPerformanceMarketVolumeEvidence[]>()
-  for (const volume of volumes) {
-    const key = JSON.stringify([volume.cycleId, volume.symbol])
+interface VolumeEntry {
+  readonly volume: ForwardPerformanceMarketVolumeEvidence
+  validation?: Result.Result<boolean, CanonicalHashFailure>
+}
+
+const validateVolumeEntry = (entry: VolumeEntry): Result.Result<boolean, CanonicalHashFailure> => {
+  entry.validation ??= validMarketVolumeEvidence(entry.volume)
+  return entry.validation
+}
+
+const groupMarketVolumes = (entries: readonly VolumeEntry[]) => {
+  const groups = new Map<string, VolumeEntry[]>()
+  for (const entry of entries) {
+    const key = JSON.stringify([entry.volume.cycleId, entry.volume.symbol])
     const group = groups.get(key)
-    if (group === undefined) groups.set(key, [volume])
-    else group.push(volume)
+    if (group === undefined) groups.set(key, [entry])
+    else group.push(entry)
   }
   return groups
 }
@@ -319,7 +328,7 @@ const validMarketVolumeEvidence = (
 }
 
 const validTerminalReferencePrice = (
-  matchingVolumes: readonly ForwardPerformanceMarketVolumeEvidence[] | undefined,
+  matchingVolumes: readonly VolumeEntry[] | undefined,
   evidence: ForwardPerformanceExecutionEvidence,
   terminalOccurredAt: string,
   terminalObservedAt: string,
@@ -327,9 +336,10 @@ const validTerminalReferencePrice = (
 ): Result.Result<bigint | undefined, CanonicalHashFailure> => {
   const terminal = evidence.terminalReferencePrice
   if (terminal === undefined) return Result.succeed(undefined)
-  const volume = matchingVolumes?.length === 1 ? matchingVolumes[0] : undefined
-  if (volume === undefined) return Result.succeed(undefined)
-  return Result.flatMap(validMarketVolumeEvidence(volume), (validVolume) => {
+  const entry = matchingVolumes?.length === 1 ? matchingVolumes[0] : undefined
+  if (entry === undefined) return Result.succeed(undefined)
+  const volume = entry.volume
+  return Result.flatMap(validateVolumeEntry(entry), (validVolume) => {
     const terminalPrice = parseUnsigned(terminal.priceMicros, true)
     const { contentHash, ...material } = terminal
     return Result.map(canonicalHashV1Result(material), (expectedHash) =>
@@ -360,12 +370,12 @@ const measureExecutionQuality = (
   {
     readonly executionQuality: ExecutionQuality
     readonly contributions: readonly ExecutionContribution[]
+    readonly volumeEntries?: readonly VolumeEntry[]
+    readonly volumeGroups?: ReadonlyMap<string, readonly VolumeEntry[]>
   },
   CanonicalHashFailure
 > => {
-  const executions = [...(input.executionEvidence ?? [])].sort((left, right) =>
-    compareStrings(executionSortKey(left), executionSortKey(right)),
-  )
+  const executions = sortByKey(input.executionEvidence ?? [], executionSortKey)
   diagnostics.inputExecutionCount = executions.length
   if ((input.unverifiedDecisionHashes?.length ?? 0) > 0) {
     diagnostics.reasonOccurrences.PLANNED_DECISION_EVIDENCE_GAP = 1
@@ -396,12 +406,10 @@ const measureExecutionQuality = (
     })
   }
 
-  const transactions = [...input.transactions].sort((left, right) =>
-    compareStrings(transactionSortKey(left), transactionSortKey(right)),
-  )
+  const transactions = sortByKey(input.transactions, transactionSortKey)
   const orderedExecutions = executions.map((evidence) => ({
     ...evidence,
-    fills: [...evidence.fills].sort((left, right) => compareStrings(fillSortKey(left), fillSortKey(right))),
+    fills: sortByKey(evidence.fills, fillSortKey),
     ...(evidence.nativeProtection === undefined
       ? {}
       : {
@@ -410,7 +418,7 @@ const measureExecutionQuality = (
             orders: [...evidence.nativeProtection.orders].sort((a, b) =>
               compareStrings(a.order.brokerOrderId, b.order.brokerOrderId),
             ),
-            fills: [...evidence.nativeProtection.fills].sort((a, b) => compareStrings(fillSortKey(a), fillSortKey(b))),
+            fills: sortByKey(evidence.nativeProtection.fills, fillSortKey),
           },
         }),
   }))
@@ -420,7 +428,8 @@ const measureExecutionQuality = (
   diagnostics.inputTransactionCount = transactions.length
   diagnostics.evaluatedFillCount = 0
 
-  const volumeGroups = groupMarketVolumes(input.marketVolumeEvidence ?? [])
+  const volumeEntries: VolumeEntry[] = (input.marketVolumeEvidence ?? []).map((volume) => ({ volume }))
+  const volumeGroups = groupMarketVolumes(volumeEntries)
   const completedCycleIds = new Set<string>()
   for (const cycle of input.cycles) {
     if (cycle.state === 'COMPLETED') completedCycleIds.add(cycle.cycleId)
@@ -774,6 +783,8 @@ const measureExecutionQuality = (
         implementationShortfall: null,
       },
       contributions: [],
+      volumeEntries,
+      volumeGroups,
     })
   }
 
@@ -793,6 +804,8 @@ const measureExecutionQuality = (
         implementationShortfall: null,
       },
       contributions: [],
+      volumeEntries,
+      volumeGroups,
     })
   }
 
@@ -825,6 +838,8 @@ const measureExecutionQuality = (
       },
     },
     contributions,
+    volumeEntries,
+    volumeGroups,
   })
 }
 
@@ -832,27 +847,44 @@ const measureObservedCapacity = (
   input: ForwardPerformanceEvidenceInput,
   executionQuality: ExecutionQuality,
   contributions: readonly ExecutionContribution[],
-): Result.Result<ObservedCapacity, CanonicalHashFailure> => {
+  existingVolumeEntries?: readonly VolumeEntry[],
+  existingVolumeGroups?: ReadonlyMap<string, readonly VolumeEntry[]>,
+): Result.Result<
+  {
+    readonly observedCapacity: ObservedCapacity
+    readonly orderedVolumeEntries?: readonly VolumeEntry[]
+  },
+  CanonicalHashFailure
+> => {
   if (executionQuality.status === 'NOT_ELIGIBLE') {
-    return Result.succeed(emptyObservedCapacity('NOT_ELIGIBLE', ['ZERO_COMPLETED_EXECUTIONS']))
+    return Result.succeed({
+      observedCapacity: emptyObservedCapacity('NOT_ELIGIBLE', ['ZERO_COMPLETED_EXECUTIONS']),
+    })
   }
 
-  const volumes = [...(input.marketVolumeEvidence ?? [])].sort((left, right) =>
-    compareStrings(volumeSortKey(left), volumeSortKey(right)),
-  )
+  const volumeEntries = existingVolumeEntries ?? (input.marketVolumeEvidence ?? []).map((volume) => ({ volume }))
+  const orderedVolumeEntries = sortByKey(volumeEntries, (entry) => volumeSortKey(entry.volume))
   const reasons = new Set<ForwardPerformanceObservedCapacityReasonCode>()
   if (executionQuality.status !== 'MEASURED') reasons.add('EXECUTION_QUALITY_UNDETERMINED')
-  if (volumes.length === 0) reasons.add('MARKET_VOLUME_EVIDENCE_GAP')
-  if (reasons.size > 0) return Result.succeed(emptyObservedCapacity('UNDETERMINED', [...reasons].sort()))
+  if (orderedVolumeEntries.length === 0) reasons.add('MARKET_VOLUME_EVIDENCE_GAP')
+  if (reasons.size > 0) {
+    return Result.succeed({
+      observedCapacity: emptyObservedCapacity('UNDETERMINED', [...reasons].sort()),
+      orderedVolumeEntries,
+    })
+  }
 
   const executionHash = executionQuality.evidenceHash
   if (executionHash === null) {
-    return Result.succeed(emptyObservedCapacity('UNDETERMINED', ['EXECUTION_QUALITY_UNDETERMINED']))
+    return Result.succeed({
+      observedCapacity: emptyObservedCapacity('UNDETERMINED', ['EXECUTION_QUALITY_UNDETERMINED']),
+      orderedVolumeEntries,
+    })
   }
   const evidenceHash = canonicalHashV1Result({
     schemaVersion: 'bayn.forward-performance-observed-capacity-evidence.v1',
     executionEvidenceHash: executionHash,
-    marketVolumeEvidence: volumes,
+    marketVolumeEvidence: orderedVolumeEntries.map((entry) => entry.volume),
   })
   if (Result.isFailure(evidenceHash)) return Result.fail(evidenceHash.failure)
 
@@ -863,7 +895,7 @@ const measureObservedCapacity = (
     if (group === undefined) contributionGroups.set(key, [contribution])
     else group.push(contribution)
   }
-  const volumeGroups = groupMarketVolumes(volumes)
+  const volumeGroups = existingVolumeGroups ?? groupMarketVolumes(orderedVolumeEntries)
 
   let boundedReferenceNotional = 0n
   let boundedExecutedNotional = 0n
@@ -873,13 +905,14 @@ const measureObservedCapacity = (
 
   for (const [key, group] of [...contributionGroups.entries()].sort(([left], [right]) => compareStrings(left, right))) {
     const matchingVolumes = volumeGroups.get(key) ?? []
-    const volume = matchingVolumes[0]
-    if (matchingVolumes.length !== 1 || volume === undefined) {
+    const entry = matchingVolumes[0]
+    if (matchingVolumes.length !== 1 || entry === undefined) {
       reasons.add(matchingVolumes.length === 0 ? 'MARKET_VOLUME_EVIDENCE_GAP' : 'INVALID_MARKET_VOLUME_EVIDENCE')
       continue
     }
+    const volume = entry.volume
     const marketVolume = parseUnsigned(volume.quantityAtoms, true)
-    const validVolume = validMarketVolumeEvidence(volume)
+    const validVolume = validateVolumeEntry(entry)
     if (Result.isFailure(validVolume)) return Result.fail(validVolume.failure)
     if (marketVolume === undefined || !validVolume.success) {
       reasons.add('INVALID_MARKET_VOLUME_EVIDENCE')
@@ -965,45 +998,80 @@ const measureObservedCapacity = (
   const reasonCodes = [...reasons].sort()
   if (reasonCodes.length > 0 || observations.length !== contributionGroups.size) {
     return Result.succeed({
-      ...emptyObservedCapacity('UNDETERMINED', reasonCodes),
-      evidenceHash: evidenceHash.success,
-      observations: observations.filter((observation) => observation.intradaySource !== undefined),
+      observedCapacity: {
+        ...emptyObservedCapacity('UNDETERMINED', reasonCodes),
+        evidenceHash: evidenceHash.success,
+        observations: observations.filter((observation) => observation.intradaySource !== undefined),
+      },
+      orderedVolumeEntries,
     })
   }
 
   return Result.succeed({
-    status: 'MEASURED',
-    reasonCodes: [],
-    evidenceHash: evidenceHash.success,
-    observations,
-    boundedObservedReferenceNotionalMicros: boundedReferenceNotional.toString(),
-    boundedObservedExecutedNotionalMicros: boundedExecutedNotional.toString(),
-    maximumParticipationRate: {
-      numeratorQuantityAtoms: maximumNumerator.toString(),
-      denominatorQuantityAtoms: maximumDenominator.toString(),
-      decimal: formatRatio(maximumNumerator, maximumDenominator),
+    observedCapacity: {
+      status: 'MEASURED',
+      reasonCodes: [],
+      evidenceHash: evidenceHash.success,
+      observations,
+      boundedObservedReferenceNotionalMicros: boundedReferenceNotional.toString(),
+      boundedObservedExecutedNotionalMicros: boundedExecutedNotional.toString(),
+      maximumParticipationRate: {
+        numeratorQuantityAtoms: maximumNumerator.toString(),
+        denominatorQuantityAtoms: maximumDenominator.toString(),
+        decimal: formatRatio(maximumNumerator, maximumDenominator),
+      },
     },
+    orderedVolumeEntries,
   })
 }
+
+type IntradayVolumeEvidence = Extract<
+  ForwardPerformanceMarketVolumeEvidence,
+  { readonly schemaVersion: 'bayn.forward-performance-intraday-volume-evidence.v2' }
+>
+
+const isIntradayVolumeEvidence = (volume: ForwardPerformanceMarketVolumeEvidence): volume is IntradayVolumeEvidence =>
+  volume.schemaVersion === 'bayn.forward-performance-intraday-volume-evidence.v2'
 
 export const makeForwardPerformanceExecutionMeasurements = (
   input: ForwardPerformanceEvidenceInput,
 ): Result.Result<ForwardPerformanceExecutionMeasurements, CanonicalHashFailure> => {
   const diagnostics = newExecutionDiagnostics()
-  return Result.flatMap(measureExecutionQuality(input, diagnostics), ({ executionQuality, contributions }) =>
-    Result.map(measureObservedCapacity(input, executionQuality, contributions), (observedCapacity) => {
-      const intradaySources = (input.marketVolumeEvidence ?? [])
-        .filter((volume) => volume.schemaVersion === 'bayn.forward-performance-intraday-volume-evidence.v2')
-        .filter(validIntradayPerformanceVolumeEvidence)
-        .toSorted((left, right) => compareStrings(volumeSortKey(left), volumeSortKey(right)))
-      return {
-        diagnostics,
-        executionQuality,
-        observedCapacity: {
-          ...observedCapacity,
-          ...(intradaySources.length === 0 ? {} : { intradaySources }),
+  return Result.flatMap(
+    measureExecutionQuality(input, diagnostics),
+    ({ executionQuality, contributions, volumeEntries, volumeGroups }) =>
+      Result.map(
+        measureObservedCapacity(input, executionQuality, contributions, volumeEntries, volumeGroups),
+        ({ observedCapacity, orderedVolumeEntries }) => {
+          const intradaySources: IntradayVolumeEvidence[] = []
+          if (orderedVolumeEntries === undefined) {
+            const volumes =
+              volumeEntries === undefined
+                ? (input.marketVolumeEvidence ?? [])
+                : volumeEntries.map((entry) => entry.volume)
+            for (const volume of volumes) {
+              if (isIntradayVolumeEvidence(volume) && validIntradayPerformanceVolumeEvidence(volume)) {
+                intradaySources.push(volume)
+              }
+            }
+          } else {
+            for (const entry of orderedVolumeEntries) {
+              if (!isIntradayVolumeEvidence(entry.volume)) continue
+              const valid = validateVolumeEntry(entry)
+              if (Result.isSuccess(valid) && valid.success) intradaySources.push(entry.volume)
+            }
+          }
+          const orderedIntradaySources =
+            orderedVolumeEntries === undefined ? sortByKey(intradaySources, volumeSortKey) : intradaySources
+          return {
+            diagnostics,
+            executionQuality,
+            observedCapacity: {
+              ...observedCapacity,
+              ...(orderedIntradaySources.length === 0 ? {} : { intradaySources: orderedIntradaySources }),
+            },
+          }
         },
-      }
-    }),
+      ),
   )
 }

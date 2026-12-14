@@ -250,12 +250,16 @@ test('Bayn preserves three ledger identities across the two 100G hosts', () => {
   expect(ledger.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution).toHaveLength(1)
 })
 
-test('Bayn compares CNPG resources after admission defaulting', () => {
-  const applicationSet = readManifest('argocd/applicationsets/product.yaml')
-  const elements = applicationSet.spec.generators[0].matrix.generators[1].list.elements
+test('Bayn compares admitted resources and waits for controller health even on an in-sync retry', () => {
+  const { spec } = readManifest('argocd/applicationsets/product.yaml')
+  const elements = spec.generators[0].matrix.generators[1].list.elements
   const bayn = elements.find((element: { name: string }) => element.name === 'bayn')
+  const defaults: string[] = spec.template.spec.syncPolicy.syncOptions
+  const options = bayn.syncOptions ?? defaults
 
   expect(bayn.annotations['argocd.argoproj.io/compare-options']).toBe('ServerSideDiff=true,IncludeMutationWebhook=true')
+  expect(options).not.toContain('ApplyOutOfSyncOnly=true')
+  expect(options).toEqual(defaults.filter((option) => option !== 'ApplyOutOfSyncOnly=true'))
 })
 
 test('Bayn keeps the read plane and serialized execution service tolerant of one node loss', () => {

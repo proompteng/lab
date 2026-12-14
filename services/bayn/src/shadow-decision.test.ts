@@ -1,3 +1,5 @@
+import { equityRiskParityMode } from './jev/v47-equity-policy'
+import { usesTimedAlphaFilter } from './jev/protocol-features'
 import {
   cycleStoreFixture,
   noProtection,
@@ -448,9 +450,9 @@ const makeFixture = (
                 targetWeights: jevPlanningTargetWeights(compiledDecision),
                 capitalMicros: broker.account.equityMicros,
                 precision: jevProtocol.executionModel.precision,
-                ...(jevProtocol.schemaVersion === 'bayn.jev.protocol.v46' &&
+                ...(usesTimedAlphaFilter(jevProtocol) &&
                 (pricingStopOffsetMicros === undefined || pricingStopOffsetMicros > 0)
-                  ? { sizingMode: { mode: 'risk-parity' as const } }
+                  ? { sizingMode: equityRiskParityMode(jevProtocol) }
                   : {}),
               }),
             )

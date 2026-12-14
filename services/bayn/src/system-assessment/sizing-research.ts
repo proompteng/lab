@@ -6,12 +6,14 @@ import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { fillObservation, orderObservation } from '../broker/observations'
+import { replayOrderReceipts } from './replay-order-receipts'
+import { fillObservation } from '../broker/observations'
 import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
 import {
   isBracketProtection,
   isOcoProtection,
   OrderSide,
+  OrderStatus,
   OrderType,
   ResearchCapitalGrantGenerationSchema,
   type Order,
@@ -87,7 +89,11 @@ import {
   ProtectionIntentEvidenceSchema,
   type ExecutionOrderPlan,
 } from './execution-plans'
-import { ReplaySessionCostEvidenceSchema, reproduceScopedReplayEconomics } from './latency-economics'
+import {
+  replayEconomicConfig,
+  ReplaySessionCostEvidenceSchema,
+  reproduceScopedReplayEconomics,
+} from './latency-economics'
 import { PreparedAlphaSystemRegistrationSchema } from './policy'
 import {
   ReplayExecutionReceiptSchema,
@@ -266,29 +272,6 @@ const expectedPlanRequestHash = (plan: ExecutionOrderPlan, clientOrderId: string
       canonicalHashV1Result(request),
       (cause) => new SystemAssessmentError({ message: 'Native execution order request could not be hashed', cause }),
     )
-  })
-
-const replayOrderReceipt = (entry: ReplayBrokerOrder, plan: ExecutionOrderPlan) =>
-  Result.gen(function* () {
-    const contentHash = yield* Result.mapError(
-      canonicalHashV1Result(entry.order),
-      (cause) => new SystemAssessmentError({ message: 'Replay broker order could not be hashed', cause }),
-    )
-    const event = yield* Result.mapError(
-      orderObservation(
-        entry.order,
-        { requestId: 'replay', status: 200, contentHash, observedAt: entry.order.observedAt },
-        plan.intentId,
-      ),
-      (cause) => new SystemAssessmentError({ message: 'Replay broker order failed domain normalization', cause }),
-    )
-    if (event._tag !== 'Order') return yield* fail('Replay broker order normalization returned an unexpected event')
-    return {
-      intentId: plan.intentId,
-      decisionId: plan.decisionId,
-      authorityGenerationHash: plan.document.bindings.authorityGenerationHash,
-      order: event.order,
-    }
   })
 
 const verifyReplayOrderAuthority = (input: {
@@ -752,28 +735,17 @@ const verifyReplayOrderAuthority = (input: {
         return yield* fail(`${policy} broker order lacks matching routed submission provenance`)
 
       const childEntries = childrenByParentId.get(rootEntry.order.brokerOrderId) ?? []
-      const rootReceipt = yield* replayOrderReceipt(rootEntry, plan)
-      const childReceipts: Result.Result.Success<ReturnType<typeof replayOrderReceipt>>[] = []
-      for (const childEntry of childEntries) {
-        const expectedChildClientOrderIds = [
-          `${rootEntry.order.clientOrderId}-profit`,
-          `${rootEntry.order.clientOrderId}-stop`,
-        ]
-        if (
-          childEntry.requestHash !== rootEntry.requestHash ||
-          childEntry.order.createdAt !== rootEntry.order.createdAt ||
-          childEntry.order.submittedAt !== rootEntry.order.submittedAt ||
-          !expectedChildClientOrderIds.includes(childEntry.order.clientOrderId)
-        )
-          return yield* fail(`${policy} protective child order differs from its parent request, clock or naming`)
-        const expectedChildBrokerOrderId = yield* Result.mapError(
-          simulatedReplayBrokerOrderId(prepared.runId, childEntry.order.clientOrderId),
-          (cause) => new SystemAssessmentError({ message: `${policy} protective child order identity failed`, cause }),
-        )
-        if (childEntry.order.brokerOrderId !== expectedChildBrokerOrderId)
-          return yield* fail(`${policy} protective child broker order identity does not reproduce`)
-        childReceipts.push(yield* replayOrderReceipt(childEntry, plan))
-      }
+      const { rootReceipt, childReceipts } = yield* replayOrderReceipts(
+        rootEntry,
+        childEntries,
+        {
+          intentId: plan.intentId,
+          decisionId: plan.decisionId,
+          authorityGenerationHash: plan.document.bindings.authorityGenerationHash,
+        },
+        prepared.runId,
+        policy,
+      )
       const ownerDecisionId = closureEntryByDecisionId.get(plan.document.contentHash) ?? plan.positionOwnerDecisionId
       for (const [entry, receipt] of [
         [rootEntry, rootReceipt] as const,
@@ -852,6 +824,7 @@ const verifyReplayOrderAuthority = (input: {
         const protection = verified.plan.risk.protection
         if (
           parentId === undefined ||
+          verified.order.status === OrderStatus.Replaced ||
           verified.order.orderType !== OrderType.StopLimit ||
           (!isBracketProtection(protection) && !isOcoProtection(protection))
         )
@@ -1737,11 +1710,7 @@ export const assessSizingResearch = <ObserverDependencies = never>(
             allocationRuleHash,
             tariff,
           },
-          {
-            openingCashMicros: brokerConfig.openingCashMicros,
-            feeModel: brokerConfig.protocol.executionModel,
-            feeMultiplierPpm: brokerConfig.assumptions.feeMultiplierPpm,
-          },
+          replayEconomicConfig(brokerConfig),
           checkpoint,
           costs,
           verifiedSources,

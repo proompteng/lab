@@ -6,7 +6,12 @@ import { instrumentMarket } from './instruments'
 import { cashSpotLimitTimeInForce } from './execution/order-terms'
 
 import { makeBoundExecutionCalendar } from './cycle/construction'
-import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
+import {
+  jevEntryQuoteMaximumAgeMs,
+  jevPlanningTargetWeights,
+  verifiedJevEntryTargetHash,
+  type JevEntryTarget,
+} from './jev/decision'
 import {
   executionCycleDecisionSchemaVersion,
   observeShadowDecisionSchemaVersion,
@@ -271,9 +276,11 @@ const hashValue = (
   Result.mapError(canonicalHashV1Result(value), (cause) => error(failure, message, cause))
 
 const compiledDecisionOf = (input: unknown): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> =>
-  Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
-    error('contract', 'compiled strategy decision is invalid', cause),
-  )
+  verifiedJevEntryTargetHash(input) !== undefined
+    ? Result.succeed(input as JevEntryTarget)
+    : Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
+        error('contract', 'compiled strategy decision is invalid', cause),
+      )
 
 const validateBindings = (
   input: ObserveShadowDecisionInput,
@@ -713,11 +720,11 @@ const decodeShadowDecisionContext = (
     ...(executionMarketData.success === undefined ? {} : { executionMarketData: executionMarketData.success }),
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),
   }
-  const strategyDecisionHash = hashValue(
-    input.compiledDecision,
-    'contract',
-    'compiled strategy decision is not canonicalizable',
-  )
+  const knownStrategyDecisionHash = verifiedJevEntryTargetHash(input.compiledDecision)
+  const strategyDecisionHash =
+    knownStrategyDecisionHash !== undefined
+      ? Result.succeed(knownStrategyDecisionHash)
+      : hashValue(input.compiledDecision, 'contract', 'compiled strategy decision is not canonicalizable')
   if (Result.isFailure(strategyDecisionHash)) return Result.fail(strategyDecisionHash.failure)
   const policyHash = hashValue(input.policy, 'contract', 'shadow risk policy is not canonicalizable')
   if (Result.isFailure(policyHash)) return Result.fail(policyHash.failure)

@@ -31,6 +31,7 @@ import {
   type ExecutionControllerState,
   type ExecutionControllerTick,
 } from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { sha256 } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerObservationOwnerStateSchema, brokerObservationJsonSerde } from './restate-broker-observations'
@@ -816,6 +817,24 @@ export const makeBaynExecutionController = (
               },
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
+            })
+
+          if (
+            result.outcome._tag === ExecutionControllerOutcome.Blocked &&
+            result.observation?.result === 'FAILURE' &&
+            result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT' &&
+            completed.lastBrokerSnapshotHash !== undefined
+          )
+            ctx.genericSend({
+              service: executionServiceName('observations', config.servicePrefix),
+              method: 'freshness',
+              key: ctx.key,
+              parameter: {
+                sourceRevision: config.sourceRevision,
+                rejectedSnapshotHash: completed.lastBrokerSnapshotHash,
+              },
+              inputSerde: brokerObservationJsonSerde,
+              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}`,
             })
 
           // Transport timing must use a live clock: a journaled sample can precede a crash before the send is recorded.
