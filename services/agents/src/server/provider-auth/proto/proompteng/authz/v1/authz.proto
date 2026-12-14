@@ -23,7 +23,6 @@ service TengriAuthorizationService {
 }
 
 enum Action {
-  reserved 28, 29, 30, 31, 34, 35, 41, 42, 43;
   ACTION_UNSPECIFIED = 0;
   ACTION_PLATFORM_ADMIT = 1;
   ACTION_WORKSPACE_CREATE = 2;
@@ -63,7 +62,6 @@ enum Action {
 }
 
 enum ResourceKind {
-  reserved 3, 4;
   RESOURCE_KIND_UNSPECIFIED = 0;
   RESOURCE_KIND_PLATFORM = 1;
   RESOURCE_KIND_WORKSPACE = 2;
@@ -104,7 +102,6 @@ message ObservationScope {
   bool browser_screenshot = 4;
   uint32 max_bytes = 5;
   uint32 max_items = 6;
-  reserved 7, 8;
 }
 
 message CheckRequest {

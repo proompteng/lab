@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 
 import { Context, Effect, Layer } from 'effect'
 
+import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
+import { findForbiddenDeploymentAuthorityParameters } from '../../deployment-mcp/scope'
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
 import { extractProviderSecretEnvNames } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
@@ -1009,6 +1011,27 @@ const submitAgentRunWithServicesEffect = (
           cause,
         }),
     })
+    if (parsed.metadata?.annotations?.[DEPLOYMENT_SCOPE_ANNOTATION] !== undefined) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message:
+            'deployment-scoped AgentRuns require direct authenticated owner submission; shared control-plane API submission is denied',
+        }),
+      )
+    }
+    const forbiddenDeploymentParams = [
+      ...findForbiddenDeploymentAuthorityParameters({ spec: { parameters: parsed.parameters ?? {} } }),
+      ...(parsed.workflow?.steps ?? []).flatMap((step) =>
+        findForbiddenDeploymentAuthorityParameters({ spec: { parameters: step.parameters ?? {} } }),
+      ),
+    ]
+    if (forbiddenDeploymentParams.length > 0) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message: `AgentRun parameters may not grant or expand deployment authority (${[...new Set(forbiddenDeploymentParams)].sort().join(', ')})`,
+        }),
+      )
+    }
     const dryRun = yield* Effect.try({
       try: () => parseDryRunQuery(request),
       catch: (cause) =>
