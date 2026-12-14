@@ -6,7 +6,7 @@ import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/mo
 import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
 import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
 import { ReplayFreshAnchorControlSchema } from '../target-planner/fresh-anchor-control'
@@ -414,7 +414,7 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
     if (
       decoded.jevInstructionsHash !==
       (yield* canonicalHashV1Result(
-        isJevProtocolV47(baselineProtocol) ? jevInstructions : retainedBoxEntryInstructions,
+        hasCompositeEntryProtocol(baselineProtocol) ? jevInstructions : retainedBoxEntryInstructions,
       ))
     )
       return yield* Result.fail(
@@ -782,7 +782,7 @@ export const backtestBrokerEvidenceConfig = (prepared: BacktestBrokerInput) =>
           feed: equityMarketProfile.feed,
           delayClass: equityMarketProfile.delayClass,
           maximumQuoteAgeMs: prepared.protocol.maximumQuoteAgeMs,
-          ...(isJevProtocolV47(prepared.protocol) ? { stopReplacement: 'BE30' as const } : {}),
+          ...(hasCompositeEntryProtocol(prepared.protocol) ? { stopReplacement: 'BE30' as const } : {}),
           executionModel: prepared.protocol.executionModel,
         },
         assumptions: prepared.input.assumptions,

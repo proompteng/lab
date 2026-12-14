@@ -1,5 +1,5 @@
 import { compositeEntryJudgmentPolicy } from './composite-questions'
-import { hasBoxChartProtocol, hasRiskSymmetryProtocol, isJevProtocolV47 } from './protocol-features'
+import { hasBoxChartProtocol, hasRiskSymmetryProtocol, hasCompositeEntryProtocol } from './protocol-features'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -452,7 +452,7 @@ const hashJevBatchQuestionSet = (
         jev:
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
-            : isJevProtocolV47(protocol)
+            : hasCompositeEntryProtocol(protocol)
               ? compositeEntryJudgmentPolicy
               : hasRiskSymmetryProtocol(protocol)
                 ? {

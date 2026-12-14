@@ -15,7 +15,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPurpose } from '../jev/portfolio'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
@@ -47,7 +47,7 @@ export const advanceBe30 = (input: {
     if (
       input.openSymbolStopOrderCount !== 1 ||
       group.be30 !== undefined ||
-      !isJevProtocolV47(protocol) ||
+      !hasCompositeEntryProtocol(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       portfolio.exitRequestedAt !== null ||
       isStopProtection(protection) ||
