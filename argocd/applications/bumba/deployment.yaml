@@ -74,7 +74,7 @@ spec:
             - name: TEMPORAL_TASK_QUEUE
               value: bumba
             - name: TEMPORAL_WORKER_BUILD_ID
-              value: bumba@de8918e96433da6adbc64f62f76b8a821fc29a39
+              value: bumba@3b632b917dd11b2035ea5f5d7bfa7c8f0bd84ee0
             - name: TEMPORAL_WORKFLOW_CONCURRENCY
               value: "12"
             - name: TEMPORAL_ACTIVITY_CONCURRENCY
@@ -199,7 +199,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "32"
+              value: "1"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE

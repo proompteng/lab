@@ -73,8 +73,5 @@ jobs:
   spire-migration:
     uses: ./.github/workflows/spire-migration.yml
 
-  symphony:
-    uses: ./.github/workflows/symphony-ci.yml
-
   synthesis:
     uses: ./.github/workflows/synthesis-ci.yml

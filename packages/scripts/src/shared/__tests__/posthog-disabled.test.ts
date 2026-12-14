@@ -25,16 +25,9 @@ describe('removed PostHog integration', () => {
   })
 
   it('removes Symphony PostHog configuration and credentials', () => {
-    const baseDeployment = readRepoFile('argocd/applications/symphony-base/deployment.yaml')
-    const symphonyKustomization = readRepoFile('argocd/applications/symphony/kustomization.yaml')
-    const torghutKustomization = readRepoFile('argocd/applications/symphony-torghut/kustomization.yaml')
-    const torghutPatch = readRepoFile('argocd/applications/symphony-torghut/deployment.patch.yaml')
-
-    expect(baseDeployment).not.toContain('POSTHOG_')
-    expect(symphonyKustomization).not.toContain('posthog-sealedsecret.yaml')
-    expect(torghutKustomization).not.toContain('posthog-sealedsecret.yaml')
-    expect(torghutPatch).not.toContain('POSTHOG_API_KEY')
-    expect(torghutPatch).not.toContain('POSTHOG_PROJECT_ID')
+    expect(existsSync(new URL('argocd/applications/symphony-base/deployment.yaml', repoRoot))).toBe(false)
+    expect(existsSync(new URL('argocd/applications/symphony-torghut/kustomization.yaml', repoRoot))).toBe(false)
+    expect(existsSync(new URL('argocd/applications/symphony/posthog-sealedsecret.yaml', repoRoot))).toBe(false)
   })
 
   it('removes Torghut PostHog configuration and runtime wiring', () => {

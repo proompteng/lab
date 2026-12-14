@@ -370,8 +370,87 @@ export const putAndVerifyS3Object = async (
   }
 }
 
-export const getS3ObjectTail = async (input: S3ObjectRequest & { maxBytes?: number }) => {
+const DEFAULT_MAX_VERIFIED_READ_BYTES = 16 * 1024 * 1024
+
+export const getS3ObjectTail = async (
+  input: S3ObjectRequest & {
+    maxBytes?: number
+    expectedSha256?: string
+    expectedBytes?: number
+    maxVerifiedBytes?: number
+  },
+) => {
   const maxBytes = input.maxBytes ?? 524_288
+  const expectedSha256 = input.expectedSha256?.trim().toLowerCase()
+  if (expectedSha256) {
+    const maxVerifiedBytes = input.maxVerifiedBytes ?? DEFAULT_MAX_VERIFIED_READ_BYTES
+    const response = await requestS3Object({
+      ...input,
+      method: 'GET',
+      body: EMPTY_BYTES,
+      bodySha256: EMPTY_SHA256,
+    })
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArtifactStorageError(
+        response.status,
+        `artifact read failed for s3://${input.config.bucket}/${normalizeArtifactKey(input.key)}: HTTP ${response.status}`,
+      )
+    }
+    const contentLengthHeader = response.headers.get('content-length')?.trim()
+    if (contentLengthHeader && /^\d+$/.test(contentLengthHeader) && Number(contentLengthHeader) > maxVerifiedBytes) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArtifactVerificationError('retained artifact exceeds verified byte budget')
+    }
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('retained log response has no body')
+    const hash = createHash('sha256')
+    let totalBytes = 0
+    let tailBuffer: Buffer = Buffer.alloc(0)
+    let ended = false
+    try {
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          ended = true
+          break
+        }
+        const value = chunk.value
+        totalBytes += value.byteLength
+        if (totalBytes > maxVerifiedBytes) {
+          throw new ArtifactVerificationError('retained artifact exceeds verified byte budget')
+        }
+        hash.update(value)
+        if (maxBytes > 0) {
+          if (value.byteLength >= maxBytes) {
+            tailBuffer = Buffer.from(value.subarray(value.byteLength - maxBytes))
+          } else {
+            const combined = Buffer.concat([tailBuffer, Buffer.from(value)])
+            tailBuffer = combined.byteLength > maxBytes ? combined.subarray(combined.byteLength - maxBytes) : combined
+          }
+        }
+      }
+    } finally {
+      if (!ended) await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
+    }
+    const actualSha256 = hash.digest('hex')
+    if (actualSha256 !== expectedSha256) {
+      throw new ArtifactVerificationError(
+        `retained artifact readback SHA-256 mismatch for s3://${input.config.bucket}/${normalizeArtifactKey(input.key)}`,
+      )
+    }
+    if (input.expectedBytes !== undefined && totalBytes !== input.expectedBytes) {
+      throw new ArtifactVerificationError(
+        `retained artifact readback byte length mismatch for s3://${input.config.bucket}/${normalizeArtifactKey(input.key)}`,
+      )
+    }
+    const truncated = totalBytes > maxBytes
+    const text = tailBuffer.toString('utf8')
+    const firstNewline = text.indexOf('\n')
+    return { text: truncated ? (firstNewline < 0 ? '' : text.slice(firstNewline + 1)) : text, truncated }
+  }
+
   const response = await requestS3Object({
     ...input,
     method: 'GET',
