@@ -11,6 +11,7 @@ data:
     MAX_SESSION_IDLE_TIME = 43200
     AUTHENTICATION_SOURCES = ['oauth2', 'internal']
     OAUTH2_AUTO_CREATE_USER = True
+    MASTER_PASSWORD_REQUIRED = False
 
     _oidc_dir = Path('/etc/pgadmin/oidc')
     _client_id = (_oidc_dir / 'client-id').read_text(encoding='utf-8').strip()

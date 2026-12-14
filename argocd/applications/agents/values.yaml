@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-4b4970a2c6e258dfb655acf31a5a47b85a67bc4b-run-49225272860
-  digest: sha256:b6697a5eb1a215fdeb93f2f8a3d0784cd720833f2686c209004ae40004e2ab4d
+  tag: kargo-sha-04a2897600fcc1feecc6b88bd6c0e194802e322f-run-49242303674
+  digest: sha256:74d770f399b2183a28435eb7178fc86897454f5b4a627e5864477a85b6976009
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-4b4970a2c6e258dfb655acf31a5a47b85a67bc4b-run-49225272860
-    digest: sha256:ca9cfeab3d66bc7d2359707e9f698dd273c3a62d9989237a51a27d16810e899d
+    tag: kargo-sha-04a2897600fcc1feecc6b88bd6c0e194802e322f-run-49242303674
+    digest: sha256:b2a4a9f35a26e1c3a5af3d07981b42327d6df9d02c5589b911d5e52ea54660a6
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 4b4970a2c6e258dfb655acf31a5a47b85a67bc4b
-      AGENTS_GITOPS_REVISION: 4b4970a2c6e258dfb655acf31a5a47b85a67bc4b
-      AGENTS_SOURCE_CI_RUN_ID: "49225272860"
+      AGENTS_SOURCE_HEAD_SHA: 04a2897600fcc1feecc6b88bd6c0e194802e322f
+      AGENTS_GITOPS_REVISION: 04a2897600fcc1feecc6b88bd6c0e194802e322f
+      AGENTS_SOURCE_CI_RUN_ID: "49242303674"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:ca9cfeab3d66bc7d2359707e9f698dd273c3a62d9989237a51a27d16810e899d
-      AGENTS_SERVING_BUILD_COMMIT: 4b4970a2c6e258dfb655acf31a5a47b85a67bc4b
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:ca9cfeab3d66bc7d2359707e9f698dd273c3a62d9989237a51a27d16810e899d
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:b2a4a9f35a26e1c3a5af3d07981b42327d6df9d02c5589b911d5e52ea54660a6
+      AGENTS_SERVING_BUILD_COMMIT: 04a2897600fcc1feecc6b88bd6c0e194802e322f
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:b2a4a9f35a26e1c3a5af3d07981b42327d6df9d02c5589b911d5e52ea54660a6
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-4b4970a2c6e258dfb655acf31a5a47b85a67bc4b-run-49225272860
-    digest: sha256:bb5f60daa4b4dac98a85dc55441b18cea2587140fea02020b8537d4d25d676a7
+    tag: kargo-sha-04a2897600fcc1feecc6b88bd6c0e194802e322f-run-49242303674
+    digest: sha256:07d8bb7ca3946265e743cf58ddefb2d7a92eb6502dec3872bbce4838e121916d
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -202,8 +202,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-4b4970a2c6e258dfb655acf31a5a47b85a67bc4b-run-49225272860
-    digest: sha256:3d9e6ecb94826fcd903dba653e298a570fd6de4e74a94c3f58682be4f01184d3
+    tag: kargo-sha-04a2897600fcc1feecc6b88bd6c0e194802e322f-run-49242303674
+    digest: sha256:a9b3e007ea8f1420a12796f9eaa5fb8a5b9af11482c1c34e4fe5a36b11b51daf
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -360,8 +360,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-4b4970a2c6e258dfb655acf31a5a47b85a67bc4b-run-49225272860
-    digest: sha256:b6697a5eb1a215fdeb93f2f8a3d0784cd720833f2686c209004ae40004e2ab4d
+    tag: kargo-sha-04a2897600fcc1feecc6b88bd6c0e194802e322f-run-49242303674
+    digest: sha256:74d770f399b2183a28435eb7178fc86897454f5b4a627e5864477a85b6976009
   autoscaling:
     enabled: false
   resources:
@@ -394,10 +394,7 @@ providerAuthorization:
   spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
   webhook:
     enabled: true
-    # Stage 0: deploy HA agents-provider-admission pods, Service, TLS cert, and SPIRE SVIDs
-    # while gating ValidatingWebhookConfiguration cutover on Stage 1 Platform Admin MFA
-    # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants.
-    registerValidatingWebhook: false
+    registerValidatingWebhook: true
     replicaCount: 2
     port: 8443
     servicePort: 443
