@@ -554,12 +554,11 @@ const enforceAgentRunDeploymentScopeAdmission = (
     !username ||
     username === AGENTS_CONTROLLER_SA ||
     username.startsWith('system:serviceaccount:') ||
-    username === 'system:anonymous' ||
-    username === 'system:unauthenticated'
+    isForbiddenPersonalPrincipal(username)
   ) {
     throw new ProviderAuthorizationError(
       403,
-      'Deployment scope annotation requires direct authenticated human owner submission, never a service account or shared control-plane identity',
+      'Deployment scope annotation requires direct authenticated human owner submission, never a service account, generic admin, or system principal',
       'DeploymentScopeOwnerRequired',
     )
   }

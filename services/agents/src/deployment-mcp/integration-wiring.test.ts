@@ -481,6 +481,28 @@ describe('Deployment MCP AGY/controller/admission/API integration wiring', () =>
     expect(saDenied.response?.allowed).toBe(false)
     expect(saDenied.response?.status?.message).toMatch(/direct authenticated human owner/i)
 
+    for (const forbiddenPrincipal of ['admin', 'system:anonymous', 'system:kube-scheduler']) {
+      const denied = await evaluateProviderAdmissionReview(
+        wrapReview({
+          uid: `rev-forbidden-${forbiddenPrincipal}`,
+          namespace: 'agents',
+          name: 'owner-deploy-1',
+          operation: 'CREATE',
+          userInfo: { username: forbiddenPrincipal },
+          object: {
+            ...baseRun,
+            metadata: {
+              ...baseRun.metadata,
+              annotations: { [DEPLOYMENT_SCOPE_ANNOTATION]: makeScopeJson({ approvedBy: forbiddenPrincipal }) },
+            },
+          },
+        }),
+        webhookDeps,
+      )
+      expect(denied.response?.allowed).toBe(false)
+      expect(denied.response?.status?.message).toMatch(/direct authenticated human owner/i)
+    }
+
     const forgedPrincipalDenied = await evaluateProviderAdmissionReview(
       wrapReview({
         uid: 'rev-2',
