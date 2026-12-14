@@ -355,6 +355,7 @@ controllers:
     serviceNamespace: restate
     requestIdentityKeys:
       - publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
+    managedEnabled: true
   enabled: true
   replicaCount: 2
   image:

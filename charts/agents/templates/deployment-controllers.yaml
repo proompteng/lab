@@ -19,6 +19,9 @@
 {{- $_ := set $envVars "AGENTS_RESTATE_INGRESS_URL" (printf "http://%s.%s.svc.cluster.local:8080" .serviceName .serviceNamespace) -}}
 {{- $_ := set $envVars "AGENTS_EXECUTION_CONTROLLER_PORT" "8093" -}}
 {{- $_ := set $envVars "RESTATE_REQUEST_IDENTITY_KEYS" (join "," .requestIdentityKeys) -}}
+{{- if .managedEnabled -}}
+{{- $_ := set $envVars "AGENTS_MANAGED_EXECUTION_ENABLED" "true" -}}
+{{- end -}}
 {{- end -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_ENABLED" (toString .Values.metrics.enabled) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_PATH" (.Values.metrics.path | default "/metrics") -}}
