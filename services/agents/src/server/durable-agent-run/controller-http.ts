@@ -1,10 +1,25 @@
 import { z } from 'zod'
 
 import { steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
-import { createKubernetesClient, type KubernetesClient } from '../kube-types'
+import { getDb } from '../db'
+import { createKubernetesClient } from '../kube-types'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
-import { reconcileExecution } from './reconcile'
+import { createCheckpointRecoveryBridge } from './checkpoint-recovery-bridge'
+import { createDurableCheckpointStore } from './checkpoints'
+import {
+  createManagedExecutionControllerHandler,
+  createManagedExecutionJwtVerifier,
+  DURABLE_MANAGED_EXECUTION_BASE_PATH,
+  DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES,
+  type ManagedExecutionBackend,
+} from './managed'
+import {
+  reconcileExecution,
+  type DurableCheckpointStore,
+  type DurableExecutionKubeClient,
+  type SwarmDurableAssignmentLoader,
+} from './reconcile'
 import type { AgentRunExecutionDecision } from './workflow'
 
 export const DURABLE_EXECUTION_RECONCILE_PATH = '/internal/durable-agent-run/reconcile'
@@ -58,6 +73,9 @@ export const toExecutionDecision = (
   decision: Awaited<ReturnType<typeof reconcileExecution>>,
 ): AgentRunExecutionDecision => {
   if (typeof decision === 'number') return { outcome: 'wait', delayMs: decision }
+  if (typeof decision === 'object') {
+    return { outcome: 'needs_reconciliation', reason: decision.reason }
+  }
   if (decision === 'Superseded') return { outcome: 'stopped', reason: 'superseded' }
   return { outcome: 'completed', phase: decision }
 }
@@ -66,15 +84,36 @@ export const createExecutionControllerHandler = ({
   kube,
   namespaces,
   verifyAuth,
+  checkpointStore,
+  loadSwarmAssignment,
+  managedBackend,
+  verifyManagedAuth,
+  nowIso,
 }: {
-  kube: Pick<KubernetesClient, 'get' | 'patch'>
+  kube: DurableExecutionKubeClient
   namespaces: readonly string[]
   verifyAuth: (headers: Headers) => Promise<boolean>
+  checkpointStore?: DurableCheckpointStore
+  loadSwarmAssignment?: SwarmDurableAssignmentLoader
+  managedBackend?: ManagedExecutionBackend
+  verifyManagedAuth?: (headers: Headers) => Promise<boolean>
+  nowIso?: () => string
 }) => {
+  const managedHandler =
+    managedBackend && verifyManagedAuth
+      ? createManagedExecutionControllerHandler({
+          backend: managedBackend,
+          verifyAuth: verifyManagedAuth,
+        })
+      : null
+
   return async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url)
     if (pathname === '/health/readiness') {
       return request.method === 'GET' ? new Response('ready') : jsonResponse(405, { error: 'Method not allowed' })
+    }
+    if (managedHandler && pathname.startsWith(`${DURABLE_MANAGED_EXECUTION_BASE_PATH}/`)) {
+      return managedHandler(request)
     }
     if (pathname !== DURABLE_EXECUTION_RECONCILE_PATH) {
       return jsonResponse(404, { error: 'Not found' })
@@ -111,6 +150,7 @@ export const createExecutionControllerHandler = ({
           uid: parsed.data.uid,
         },
         parsed.data.invocationId,
+        { checkpointStore, loadSwarmAssignment, nowIso },
       )
       return jsonResponse(200, toExecutionDecision(decision))
     } catch (error) {
@@ -120,7 +160,15 @@ export const createExecutionControllerHandler = ({
   }
 }
 
-export const startExecutionControllerServer = () => {
+export type ExecutionControllerServerOptions = {
+  kube?: DurableExecutionKubeClient
+  checkpointStore?: DurableCheckpointStore
+  loadSwarmAssignment?: SwarmDurableAssignmentLoader
+  managedBackend?: ManagedExecutionBackend
+  nowIso?: () => string
+}
+
+export const startExecutionControllerServer = (options: ExecutionControllerServerOptions = {}) => {
   const rawPort = process.env.AGENTS_EXECUTION_CONTROLLER_PORT?.trim()
   const port = rawPort ? Number(rawPort) : Number.NaN
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -134,15 +182,33 @@ export const startExecutionControllerServer = () => {
   if (!namespaces.length || namespaces.includes('*')) {
     throw new Error('Restate execution controller requires an explicit controller namespace list')
   }
+  const kube = options.kube ?? createKubernetesClient()
+  const db = options.checkpointStore ? null : getDb()
+  const checkpointStore =
+    options.checkpointStore ??
+    (db
+      ? createCheckpointRecoveryBridge({
+          store: createDurableCheckpointStore(db),
+          kube,
+          env: process.env,
+        })
+      : undefined)
   const handler = createExecutionControllerHandler({
-    kube: createKubernetesClient(),
+    kube,
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
+    checkpointStore,
+    loadSwarmAssignment: options.loadSwarmAssignment,
+    managedBackend: options.managedBackend,
+    verifyManagedAuth: options.managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
+    nowIso: options.nowIso,
   })
   const server = Bun.serve({
     port,
     hostname: '0.0.0.0',
-    maxRequestBodySize: DURABLE_EXECUTION_MAX_BODY_BYTES,
+    maxRequestBodySize: options.managedBackend
+      ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES
+      : DURABLE_EXECUTION_MAX_BODY_BYTES,
     fetch: handler,
   })
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {

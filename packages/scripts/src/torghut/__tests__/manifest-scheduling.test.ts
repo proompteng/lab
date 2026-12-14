@@ -51,7 +51,6 @@ describe('Torghut manifest scheduling', () => {
 
   it('caps revision history for high-churn Torghut deployments', () => {
     const deploymentPaths = [
-      'argocd/applications/symphony-torghut/deployment.patch.yaml',
       'argocd/applications/torghut-hyperliquid-feed/deployment.yaml',
       'argocd/applications/torghut-hyperliquid-runtime/deployment.yaml',
       'argocd/applications/torghut-options/archive/deployment.yaml',

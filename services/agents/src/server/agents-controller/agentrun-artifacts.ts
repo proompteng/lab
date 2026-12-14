@@ -1,3 +1,4 @@
+import { RUNNER_ARTIFACT_SHA256_RE } from '../../runner-artifacts'
 import { asRecord } from '../primitives'
 import { resolveAgentsControllerBehaviorConfig } from './runtime-config'
 
@@ -64,10 +65,18 @@ export const limitAgentRunStatusArtifacts = (
     const path = normalizeArtifactString(record.path)
     const key = normalizeArtifactString(record.key)
     const url = normalizeArtifactString(record.url)
+    const rawSha256 = normalizeArtifactString(record.sha256)?.toLowerCase() ?? null
+    const sha256 = rawSha256 && RUNNER_ARTIFACT_SHA256_RE.test(rawSha256) ? rawSha256 : null
+    const bytes =
+      typeof record.bytes === 'number' && Number.isSafeInteger(record.bytes) && record.bytes >= 0 ? record.bytes : null
+    const verifiedReadback = typeof record.verifiedReadback === 'boolean' ? record.verifiedReadback : null
 
     const next: Record<string, unknown> = { name }
     if (path) next.path = path
     if (key) next.key = key
+    if (sha256) next.sha256 = sha256
+    if (bytes !== null) next.bytes = bytes
+    if (verifiedReadback !== null) next.verifiedReadback = verifiedReadback
 
     if (url) {
       const isInline = url.startsWith('data:')

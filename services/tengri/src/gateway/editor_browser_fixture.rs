@@ -156,7 +156,9 @@ async fn editor_browser_acceptance_fixture() {
             let apps = crate::grpc::preview_apps::find(&guest, &id.to_string(), false)
                 .await
                 .unwrap();
-            axum::Json(json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path}))
+            axum::Json(
+                json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path,"registrationId":apps.registration_id}),
+            )
         }
     });
     let files_state = state.clone();
@@ -174,6 +176,41 @@ async fn editor_browser_acceptance_fixture() {
                 .unwrap();
             let files = guest.list_files(query.get("path").unwrap()).await.unwrap();
             axum::Json(json!({"path": files.path, "entries": files.entries}))
+        }
+    });
+
+    // Exercise the signed guest range protocol against one fixture artifact.
+    let download_state = state.clone();
+    let download = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = download_state.clone();
+        async move {
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let chunk = guest
+                .rpc
+                .download(
+                    "/workspace/Downloads/browser-review.mp4",
+                    crate::guest::rpc::proto::DownloadRange {
+                        offset: query["offset"].parse().unwrap(),
+                        length: query["length"].parse().unwrap(),
+                        version: query.get("version").cloned().unwrap_or_default(),
+                    },
+                )
+                .await
+                .unwrap();
+            let info = chunk.download.unwrap();
+            Response::builder()
+                .header("x-file-version", info.version)
+                .header("x-file-size", info.size)
+                .body(Body::from(chunk.content))
+                .unwrap()
         }
     });
     let revoke = |principal: fn() -> crate::auth::Principal| {
@@ -277,6 +314,7 @@ async fn editor_browser_acceptance_fixture() {
         .route("/_test/app", app.merge(revoke(app_principal)))
         .route("/_test/browser", browser)
         .route("/_test/files", files)
+        .route("/_test/download", download)
         .route("/_test/discover", discover)
         .route("/_test/publication", publication)
         .route(

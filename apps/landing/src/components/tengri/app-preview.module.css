@@ -75,6 +75,19 @@
   border-radius: 50%;
 }
 
+.address .switcher {
+  position: relative;
+}
+
+.address .switcher:hover {
+  background: rgb(255 255 255 / 9%);
+  color: var(--color-zinc-100);
+}
+
+.switcher + input {
+  padding-inline-start: 1px;
+}
+
 .address .control svg {
   width: 14px;
   height: 14px;

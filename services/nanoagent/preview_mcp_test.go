@@ -33,6 +33,7 @@ func TestAppPreviewMCP(t *testing.T) {
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"show_app","arguments":{"port":%d,"path":"/menu"}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"show_app","arguments":{"port":8080}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"computer","arguments":{}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"reply_guide","arguments":{}}}
 `, port)
 	var output bytes.Buffer
 	if err := runAppPreviewMCP(strings.NewReader(rpc), &output); err != nil {
@@ -42,12 +43,13 @@ func TestAppPreviewMCP(t *testing.T) {
 		t.Fatalf("unexpected preview activity: %d requests, %s", requests.Load(), output.String())
 	}
 	decoder := json.NewDecoder(&output)
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 6; i++ {
 		var response struct {
 			ID     int
 			Result struct {
 				Instructions      string
 				Tools             []struct{ Name string }
+				Content           []struct{ Text string }
 				StructuredContent *struct {
 					Port int
 					Path string
@@ -65,11 +67,11 @@ func TestAppPreviewMCP(t *testing.T) {
 		result := response.Result
 		switch i {
 		case 1:
-			if !strings.Contains(result.Instructions, "show_app") {
+			if !strings.Contains(result.Instructions, "show_app") || !strings.Contains(result.Instructions, "reply_guide") {
 				t.Fatal("missing preview instructions")
 			}
 		case 2:
-			if len(result.Tools) != 2 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" {
+			if len(result.Tools) != 4 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" || result.Tools[2].Name != "navigate_app" || result.Tools[3].Name != "reply_guide" {
 				t.Fatal("unexpected preview tools")
 			}
 		case 3:
@@ -79,6 +81,10 @@ func TestAppPreviewMCP(t *testing.T) {
 		case 4:
 			if !result.IsError || result.StructuredContent != nil {
 				t.Fatal("failed call advertised an app")
+			}
+		case 6:
+			if result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, "calculator") || result.StructuredContent != nil {
+				t.Fatal("guide must contain examples without advertising an app")
 			}
 		case 5:
 			if response.Error == nil {

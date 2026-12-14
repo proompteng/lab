@@ -168,7 +168,7 @@ export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
   )
 }
 
-export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: ReactNode; home?: string }) {
+export function WorkspaceFileTabs({ children }: { children: ReactNode }) {
   const { agentId, files, activePath, closeFile: removeFile, showChat, openFile } = useWorkspaceResources()
   const [hoveredPath, setHoveredPath] = useState<string | null>(null)
   const [focusedPath, setFocusedPath] = useState<string | null>(null)
@@ -207,7 +207,7 @@ export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: React
       >
         <div
           role="tablist"
-          aria-label={home === 'Chat' ? 'Agent views' : 'File views'}
+          aria-label="Agent views"
           className="col-span-full row-start-1 grid grid-cols-subgrid"
           onKeyDown={(event) => {
             const focusedTab = (event.target as HTMLElement).closest<HTMLButtonElement>('[role="tab"]')
@@ -241,7 +241,7 @@ export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: React
             onClick={showChat}
             className={`min-w-0 border-b-2 px-3 py-2 pr-8 text-left text-label-12 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 ${chatSelected ? 'border-blue-400 text-zinc-100' : 'border-transparent text-zinc-400'}`}
           >
-            {home}
+            Chat
           </button>
           {files.map((file, index) => (
             <button
@@ -298,7 +298,7 @@ export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: React
         role={hasFileTabs ? 'tabpanel' : 'region'}
         id={`${id}-chat-panel`}
         aria-labelledby={hasFileTabs ? `${id}-chat` : undefined}
-        aria-label={hasFileTabs ? undefined : home}
+        aria-label={hasFileTabs ? undefined : 'Chat'}
         tabIndex={-1}
         hidden={!chatSelected}
         className={chatSelected ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
@@ -326,6 +326,83 @@ export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: React
   )
 }
 
+function isTextFile(path: string, file: { contentType: string; content: string }) {
+  return (
+    !file.content.includes('\0') &&
+    (finderCanPreviewText(file.contentType) ||
+      /\.(?:[cm]?[jt]sx?|svg|lock|jsonc|mdx?|toml|sql|ya?ml|py|rs|go|sh|xml|jsx|vue|svelte|scss|conf|ini)$/i.test(path))
+  )
+}
+
+export function useFileSnapshot(agentId: string, path: string, active: boolean) {
+  const [result, setResult] = useState<
+    | { kind: 'directory'; entries: TengriFileEntry[] }
+    | { kind: 'file'; content: string; contentType: string }
+    | { kind: 'image' }
+    | null
+  >(null)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!active || result || error) return
+    const controller = new AbortController()
+    async function load() {
+      const metadata = await runTengriAction<TengriFileEntry>({ action: 'stat-file', agentId, path }, controller.signal)
+      if (metadata.directory) {
+        const folder = await runTengriAction<TengriFileList>({ action: 'list-files', agentId, path }, controller.signal)
+        if (!controller.signal.aborted) setResult({ kind: 'directory', entries: folder.entries })
+      } else if (isWorkspaceImagePath(path)) {
+        if (!controller.signal.aborted) setResult({ kind: 'image' })
+      } else {
+        const value = await runTengriAction<{ content: string; contentType: string }>(
+          { action: 'read-file', agentId, path },
+          controller.signal,
+        )
+        if (controller.signal.aborted) return
+        // The guest decodes UTF-8 strictly, but MIME registries can treat .ts as video.
+        if (!isTextFile(path, value)) throw new Error('This file type cannot be previewed as text.')
+        setResult({ kind: 'file', ...value })
+      }
+    }
+    void load().catch((cause: unknown) => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not open this resource.')
+    })
+    return () => controller.abort()
+  }, [agentId, path, attempt, active, result, error])
+
+  return {
+    result,
+    error,
+    refresh: () => {
+      setResult(null)
+      setError('')
+      setAttempt((value) => value + 1)
+    },
+  }
+}
+
+export function WorkspaceMarkdown({ content, file }: { content: string; file: FileTarget }) {
+  return (
+    <div className="break-words [&_h1]:my-3 [&_h1]:text-heading-20 [&_h2]:my-3 [&_h2]:text-heading-16 [&_h3]:my-2 [&_h3]:text-heading-14 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-auto [&_pre]:p-3 [&_pre]:bg-zinc-900 [&_code]:font-mono [&_table]:block [&_table]:overflow-auto [&_td]:p-2 [&_th]:p-2 [&_blockquote]:border-l [&_blockquote]:pl-3">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, [remarkWorkspaceImageBudget, { basePath: file.path }]]}
+        components={{
+          a: ({ href, children }) => (
+            <WorkspaceFileLink href={href} basePath={file.path}>
+              {children}
+            </WorkspaceFileLink>
+          ),
+          img: ({ src, alt }) => (
+            <WorkspaceImage src={typeof src === 'string' ? src : undefined} alt={alt} basePath={file.path} />
+          ),
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
 const FilePreview = memo(function FilePreview({
   agentId,
   file,
@@ -337,51 +414,13 @@ const FilePreview = memo(function FilePreview({
 }) {
   const { pins, togglePin, openFile } = useWorkspaceResources()
   const pinned = pins.some((item) => item.path === file.path)
-  const [result, setResult] = useState<
-    | { kind: 'directory'; entries: TengriFileEntry[] }
-    | { kind: 'file'; content: string; contentType: string }
-    | { kind: 'image' }
-    | null
-  >(null)
-  const [error, setError] = useState('')
-  const [attempt, setAttempt] = useState(0)
+  const { result, error, refresh } = useFileSnapshot(agentId, file.path, active)
   const [source, setSource] = useState(false)
   const selectedLine = useRef<HTMLSpanElement>(null)
   const markdown = /\.(md|markdown|mdown)$/i.test(file.path)
   const image = result?.kind === 'image'
   const directory = result?.kind === 'directory'
   const parentPath = file.path.slice(0, file.path.lastIndexOf('/'))
-  useEffect(() => {
-    if (!active || result || error) return
-    const controller = new AbortController()
-    async function load() {
-      const metadata = await runTengriAction<TengriFileEntry>(
-        { action: 'stat-file', agentId, path: file.path },
-        controller.signal,
-      )
-      if (metadata.directory) {
-        const folder = await runTengriAction<TengriFileList>(
-          { action: 'list-files', agentId, path: file.path },
-          controller.signal,
-        )
-        if (!controller.signal.aborted) setResult({ kind: 'directory', entries: folder.entries })
-      } else if (isWorkspaceImagePath(file.path)) {
-        if (!controller.signal.aborted) setResult({ kind: 'image' })
-      } else {
-        const value = await runTengriAction<{ content: string; contentType: string }>(
-          { action: 'read-file', agentId, path: file.path },
-          controller.signal,
-        )
-        if (controller.signal.aborted) return
-        if (!finderCanPreviewText(value.contentType)) throw new Error('This file type cannot be previewed as text.')
-        setResult({ kind: 'file', ...value })
-      }
-    }
-    void load().catch((cause: unknown) => {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not open this resource.')
-    })
-    return () => controller.abort()
-  }, [agentId, file.path, attempt, active, result, error])
   useEffect(() => {
     selectedLine.current?.scrollIntoView({ block: 'nearest' })
   }, [result, source, active])
@@ -419,11 +458,7 @@ const FilePreview = memo(function FilePreview({
         <button
           type="button"
           aria-label="Refresh resource"
-          onClick={() => {
-            setResult(null)
-            setError('')
-            setAttempt((value) => value + 1)
-          }}
+          onClick={refresh}
           className="grid size-7 shrink-0 place-items-center rounded text-zinc-400 outline-none hover:bg-white/[0.06] hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400"
         >
           <RotateCw className="size-3.5" aria-hidden="true" />
@@ -496,14 +531,7 @@ const FilePreview = memo(function FilePreview({
         {error ? (
           <div role="alert">
             <p>{error}</p>
-            <button
-              type="button"
-              className="mt-2 text-blue-300"
-              onClick={() => {
-                setError('')
-                setAttempt((value) => value + 1)
-              }}
-            >
+            <button type="button" className="mt-2 text-blue-300" onClick={refresh}>
               Retry file preview
             </button>
           </div>
@@ -529,23 +557,7 @@ const FilePreview = memo(function FilePreview({
               </code>
             </pre>
           ) : (
-            <div className="break-words [&_h1]:my-3 [&_h1]:text-heading-20 [&_h2]:my-3 [&_h2]:text-heading-16 [&_h3]:my-2 [&_h3]:text-heading-14 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-auto [&_pre]:p-3 [&_pre]:bg-zinc-900 [&_code]:font-mono [&_table]:block [&_table]:overflow-auto [&_td]:p-2 [&_th]:p-2 [&_blockquote]:border-l [&_blockquote]:pl-3">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm, [remarkWorkspaceImageBudget, { basePath: file.path }]]}
-                components={{
-                  a: ({ href, children }) => (
-                    <WorkspaceFileLink href={href} basePath={file.path}>
-                      {children}
-                    </WorkspaceFileLink>
-                  ),
-                  img: ({ src, alt }) => (
-                    <WorkspaceImage src={typeof src === 'string' ? src : undefined} alt={alt} basePath={file.path} />
-                  ),
-                }}
-              >
-                {content}
-              </ReactMarkdown>
-            </div>
+            <WorkspaceMarkdown content={content} file={file} />
           )
         ) : null}
         {truncated ? (
@@ -604,7 +616,17 @@ export function WorkspaceFileLink({
   )
 }
 
-export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: string; basePath?: string }) {
+export function WorkspaceImage({
+  src,
+  alt,
+  basePath,
+  onZoom,
+}: {
+  src?: string
+  alt?: string
+  basePath?: string
+  onZoom?: (trigger: HTMLButtonElement) => void
+}) {
   const agentId = useContext(WorkspaceAgentContext)
   const file = src ? parseWorkspaceFileLink(src, basePath) : null
   const generated = src ? parseCodexGeneratedImagePath(src) : null
@@ -632,7 +654,7 @@ export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: str
         </button>
       </span>
     )
-  return (
+  const image = (
     <img
       src={url}
       alt={alt || path.split('/').at(-1) || 'Agent image'}
@@ -641,5 +663,12 @@ export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: str
       className="my-2 max-h-[32rem] max-w-full rounded-lg object-contain"
       onError={() => setFailedSource(url)}
     />
+  )
+  return onZoom ? (
+    <button type="button" title="Enlarge image" onClick={(e) => onZoom(e.currentTarget)}>
+      {image}
+    </button>
+  ) : (
+    image
   )
 }

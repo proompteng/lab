@@ -9,6 +9,48 @@
     return
   }
 
+  // A missing local entry point can leave only unstyled HTML. Keep the
+  // page interactive and report just the failure, never an asset URL.
+  let missingAsset = false
+  const local = (url) => url && URL.parse(url)?.origin === window.location.origin
+  window.addEventListener(
+    'error',
+    (event) => {
+      const node = event.target
+      if (missingAsset || !event.isTrusted) return
+      if (
+        (node instanceof HTMLScriptElement && local(node.src)) ||
+        (node instanceof HTMLLinkElement && node.relList.contains('stylesheet') && local(node.href))
+      ) {
+        missingAsset = true
+        send({ type: 'missing-asset' })
+      }
+    },
+    true,
+  )
+  // The bridge is injected at the end of the head. Blocking stylesheets
+  // earlier in the head may already have failed before it ran.
+  window.addEventListener(
+    'load',
+    () => {
+      if (missingAsset) return
+      for (const sheet of document.querySelectorAll('link[rel~="stylesheet"]')) {
+        if (
+          local(sheet.href) &&
+          !sheet.sheet &&
+          !sheet.disabled &&
+          !sheet.media &&
+          !sheet.relList.contains('alternate')
+        ) {
+          missingAsset = true
+          send({ type: 'missing-asset' })
+          break
+        }
+      }
+    },
+    { once: true },
+  )
+
   // Quick selection attaches only a structural selector.
   let selection = ''
   let highlight = null
@@ -147,6 +189,7 @@
     (event) => {
       if (!event.isTrusted) return
       send({ type: 'focus' })
+      send({ type: 'activity' })
       if (selection) {
         event.preventDefault()
         event.stopImmediatePropagation()
@@ -171,6 +214,7 @@
     send({
       type: 'navigation',
       mode,
+      missingAsset,
       url: window.location.href,
       canGoBack: Boolean(adjacent(-1)),
       canGoForward: Boolean(adjacent(1)),
@@ -186,7 +230,14 @@
       return result
     }
   }
-  window.addEventListener('pageshow', () => notify('load'))
+  // The document can be interactive while images or other assets are still
+  // loading. Only a back/forward cache restore skips DOMContentLoaded.
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', () => notify('load'), { once: true })
+  else notify('load')
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) notify('load')
+  })
   window.addEventListener('popstate', () => notify('load'))
   window.addEventListener('hashchange', () => notify('load'))
   window.addEventListener(

@@ -41,6 +41,10 @@ const PLATFORM_MIGRATIONS: &[(i32, &str)] = &[
         8,
         include_str!("../migrations/0009_provider_connections.sql"),
     ),
+    (
+        9,
+        include_str!("../migrations/0010_execution_result_recovery.sql"),
+    ),
 ];
 
 fn known_platform_migrations(rows: &[tokio_postgres::Row]) -> bool {
