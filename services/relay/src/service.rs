@@ -1,8 +1,10 @@
-use crate::connector::{Connector, Normalized};
+use crate::connector::{Connector, Normalized, ReconciliationOutcome};
 use platform_client::{
+    MAX_PROTECTED_RESULT_BYTES, ValidatedRecovery, WriterFence,
     authz::{self, platform_authorization_service_client::PlatformAuthorizationServiceClient},
+    is_valid_result_reference,
     relay::{self, relay_service_server::RelayService},
-    request, tls,
+    request, tls, validate_result_recovery, validate_writer_fence,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +22,22 @@ pub struct Service {
     ofz: PlatformAuthorizationServiceClient<Channel>,
     capacity: Arc<Semaphore>,
 }
+
+struct OutcomeRecord<'a> {
+    authorization_receipt_id: &'a str,
+    reconciliation_authorization_receipt_id: Option<&'a str>,
+    request_hash: &'a [u8],
+    operation_id: &'a str,
+    outcome: &'a str,
+    upstream_status: u32,
+    result: &'a [u8],
+    result_content_type: Option<&'a str>,
+    result_retention_seconds: u64,
+    store_result_body: bool,
+    writer_fence: Option<&'a WriterFence>,
+    canonical_input_hash: Option<&'a [u8]>,
+}
+
 impl Service {
     pub fn new(
         configuration: authz::GetPlatformConfigurationResponse,
@@ -40,7 +58,7 @@ impl Service {
             clients: crate::enrollment::Enrollment::new(configuration.relay_clients),
             connectors: Arc::new(adapters),
             ofz: PlatformAuthorizationServiceClient::new(channel)
-                .max_encoding_message_size(131_072)
+                .max_encoding_message_size(512 * 1024)
                 .max_decoding_message_size(1_048_576),
             capacity: Arc::new(Semaphore::new(64)),
         })
@@ -95,24 +113,36 @@ impl Service {
             .ok_or_else(|| Status::unavailable("platform decision missing"))?;
         validate_decision(decision)
     }
-    async fn outcome(
+    async fn record_outcome(
         &self,
-        check: &authz::CheckPlatformAccessRequest,
-        receipt: &str,
-        outcome: &str,
-        status: u32,
-        result: &[u8],
-    ) -> Result<String, Status> {
+        record: OutcomeRecord<'_>,
+    ) -> Result<authz::RecordPlatformExecutionResponse, Status> {
         let response = self
             .ofz
             .clone()
             .record_platform_execution(request(authz::RecordPlatformExecutionRequest {
-                operation_id: check.operation_id.clone(),
-                authorization_receipt_id: receipt.into(),
-                request_hash: check.request_hash.clone(),
-                outcome: outcome.into(),
-                upstream_status: status,
-                result_hash: result_hash(outcome, result),
+                operation_id: record.operation_id.into(),
+                authorization_receipt_id: record.authorization_receipt_id.into(),
+                request_hash: record.request_hash.to_vec(),
+                outcome: record.outcome.into(),
+                upstream_status: record.upstream_status,
+                result_hash: result_hash(record.outcome, record.result),
+                result_content_type: record.result_content_type.unwrap_or_default().into(),
+                result_retention_seconds: record.result_retention_seconds,
+                result_body: if record.store_result_body {
+                    record.result.to_vec()
+                } else {
+                    Vec::new()
+                },
+                reconciliation_authorization_receipt_id: record
+                    .reconciliation_authorization_receipt_id
+                    .unwrap_or_default()
+                    .into(),
+                writer_fence: record.writer_fence.map(WriterFence::to_proto),
+                canonical_input_hash: record
+                    .canonical_input_hash
+                    .map(|hash| hash.to_vec())
+                    .unwrap_or_default(),
             }))
             .await?
             .into_inner();
@@ -121,7 +151,13 @@ impl Service {
                 "execution outcome was not durably recorded",
             ));
         }
-        Ok(response.audit_receipt_id)
+        if !response.result_reference.is_empty()
+            && (!is_valid_result_reference(&response.result_reference)
+                || response.result_expires_at_unix_ms == 0)
+        {
+            return Err(Status::unavailable("invalid protected result reference"));
+        }
+        Ok(response)
     }
     fn client_subject(
         &self,
@@ -184,6 +220,34 @@ impl Service {
         }
         Ok((connector.as_ref(), normalized))
     }
+    async fn resolve_bearer(
+        &self,
+        connector: &dyn Connector,
+        check: &authz::CheckPlatformAccessRequest,
+    ) -> Result<Option<String>, Status> {
+        let Some(provider) = connector.provider() else {
+            return Ok(None);
+        };
+        let credential = self
+            .ofz
+            .clone()
+            .resolve_provider_credential(request(authz::ResolveProviderCredentialRequest {
+                profile_id: provider.profile.into(),
+                connector_id: connector.id().into(),
+                destination: provider.destination.into(),
+                authorization: Some(check.clone()),
+            }))
+            .await?
+            .into_inner();
+        if credential.access_token.is_empty()
+            || credential.access_token.len() > 16_384
+            || credential.access_token.chars().any(char::is_control)
+            || uuid::Uuid::parse_str(&credential.connection_id).is_err()
+        {
+            return Err(Status::unavailable("invalid provider credential response"));
+        }
+        Ok(Some(credential.access_token))
+    }
     async fn lookup(
         &self,
         peer: &str,
@@ -197,6 +261,11 @@ impl Service {
         let lookup: platform_client::ExecutionLookup = serde_json::from_slice(&input.body)
             .map_err(|_| Status::invalid_argument("invalid execution lookup"))?;
         let payload = parse_execution(lookup.execution_body.as_bytes())?;
+        let recovery = parse_recovery(&payload)?;
+        let effective_fence = validate_lookup_fence(
+            recovery.as_ref().and_then(|r| r.writer_fence.as_ref()),
+            lookup.writer_fence.as_ref(),
+        )?;
         let subject = input
             .subject
             .as_ref()
@@ -207,34 +276,41 @@ impl Service {
             &payload.client_service,
             lookup.delegation_id.as_deref(),
         )?;
-        let same_binding = match (&payload.binding, &lookup.binding) {
-            (None, None) => true,
-            (Some(original), Some(current)) => {
-                original.service == current.service && original.id == current.id
-            }
-            _ => false,
+        validate_same_binding(payload.binding.as_ref(), lookup.binding.as_ref())?;
+        let (connector, normalized) = self.normalize(&payload)?;
+        let wants_reconcile = lookup.reconcile == Some(true);
+        let reconcile_spec = if wants_reconcile {
+            connector.reconciliation_spec(&payload.operation)
+        } else {
+            None
         };
-        if !same_binding {
-            return Err(Status::permission_denied(
-                "execution lookup binding changed",
-            ));
-        }
-        let (_, normalized) = self.normalize(&payload)?;
+        let actor = actor_id(subject);
         let execution_hash = Sha256::digest(lookup.execution_body.as_bytes()).to_vec();
+        let lookup_check = authz::CheckPlatformAccessRequest {
+            operation_id: payload.operation_id.clone(),
+            subject: input.subject.clone(),
+            action: normalized.action.clone(),
+            resources: normalized.resources.clone(),
+            request_hash: Sha256::digest(&input.body).to_vec(),
+            binding: lookup.binding.clone(),
+            audit_receipt_id: String::new(),
+            reconciliation_action: reconcile_spec
+                .as_ref()
+                .map(|spec| spec.action.clone())
+                .unwrap_or_default(),
+        };
+        let canonical_input_hash = recovery
+            .as_ref()
+            .map(|r| r.canonical_input_hash.to_vec())
+            .unwrap_or_default();
         let response = self
             .ofz
             .clone()
             .get_platform_execution(request(authz::GetPlatformExecutionRequest {
-                authorization: Some(authz::CheckPlatformAccessRequest {
-                    operation_id: payload.operation_id.clone(),
-                    subject: input.subject,
-                    action: normalized.action,
-                    resources: normalized.resources,
-                    request_hash: Sha256::digest(&input.body).to_vec(),
-                    binding: lookup.binding,
-                    audit_receipt_id: String::new(),
-                }),
+                authorization: Some(lookup_check.clone()),
                 execution_request_hash: execution_hash.clone(),
+                writer_fence: effective_fence.as_ref().map(WriterFence::to_proto),
+                canonical_input_hash: canonical_input_hash.clone(),
             }))
             .await?
             .into_inner();
@@ -243,28 +319,264 @@ impl Service {
                 .decision
                 .ok_or_else(|| Status::unavailable("lookup decision missing"))?,
         )?;
-        let execution = response
+        let mut execution = response
             .execution
             .ok_or_else(|| Status::unavailable("execution snapshot missing"))?;
-        if execution.operation_id != payload.operation_id
-            || execution.request_hash != execution_hash
-            || !matches!(
-                execution.outcome.as_str(),
-                "started" | "succeeded" | "failed" | "withheld"
-            )
-            || uuid::Uuid::parse_str(&execution.authorization_receipt_id).is_err()
-            || uuid::Uuid::parse_str(&execution.execution_receipt_id).is_err()
-            || execution.upstream_status > 599
-            || execution.updated_at_unix_ms == 0
-            || (!execution.result_hash.is_empty() && execution.result_hash.len() != 32)
-            || (matches!(execution.outcome.as_str(), "succeeded" | "withheld")
-                && execution.result_hash.len() != 32)
+        validate_execution_snapshot(&execution, &payload.operation_id, &execution_hash)?;
+
+        if execution.outcome == "started"
+            && let Some(spec) = reconcile_spec
         {
-            return Err(Status::unavailable("invalid execution snapshot"));
+            let mut revalidate = lookup_check;
+            revalidate.audit_receipt_id = decision.audit_receipt_id.clone();
+            self.check(revalidate.clone()).await?;
+            let mut reconcile_normalized = normalized.clone();
+            reconcile_normalized.invocation = Some(crate::connector::Invocation {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                client_service: payload.client_service.clone(),
+                actor,
+                authorization_receipt_id: decision.audit_receipt_id.clone(),
+                action: spec.action,
+                resources: normalized.resources.clone(),
+            });
+            let bearer = self.resolve_bearer(connector, &revalidate).await?;
+            self.check(revalidate.clone()).await?;
+            match connector
+                .reconcile(
+                    &payload.operation,
+                    &payload.operation_id,
+                    &reconcile_normalized,
+                    bearer.as_deref(),
+                )
+                .await
+            {
+                Ok(ReconciliationOutcome::Unconfirmed) | Err(_) => {}
+                Ok(ReconciliationOutcome::ConfirmedFailed { upstream_status }) => {
+                    self.check(revalidate.clone()).await?;
+                    let recorded = self
+                        .record_outcome(OutcomeRecord {
+                            authorization_receipt_id: &execution.authorization_receipt_id,
+                            reconciliation_authorization_receipt_id: Some(
+                                &decision.audit_receipt_id,
+                            ),
+                            request_hash: &execution_hash,
+                            operation_id: &payload.operation_id,
+                            outcome: "failed",
+                            upstream_status,
+                            result: &[],
+                            result_content_type: None,
+                            result_retention_seconds: 0,
+                            store_result_body: false,
+                            writer_fence: effective_fence.as_ref(),
+                            canonical_input_hash: (!canonical_input_hash.is_empty())
+                                .then_some(canonical_input_hash.as_slice()),
+                        })
+                        .await?;
+                    self.check(revalidate).await?;
+                    execution.outcome = "failed".into();
+                    execution.execution_receipt_id = recorded.audit_receipt_id;
+                    execution.upstream_status = upstream_status;
+                    execution.result_hash.clear();
+                    execution.result_reference.clear();
+                    execution.result_content_type.clear();
+                    execution.result_byte_length = 0;
+                    execution.result_expires_at_unix_ms = 0;
+                    execution.result_available = false;
+                    execution.updated_at_unix_ms = now_ms()?;
+                }
+                Ok(ReconciliationOutcome::ConfirmedSucceeded(output)) => {
+                    if let Err(error) = self.check(revalidate.clone()).await {
+                        let _ = self
+                            .record_outcome(OutcomeRecord {
+                                authorization_receipt_id: &execution.authorization_receipt_id,
+                                reconciliation_authorization_receipt_id: Some(
+                                    &decision.audit_receipt_id,
+                                ),
+                                request_hash: &execution_hash,
+                                operation_id: &payload.operation_id,
+                                outcome: "withheld",
+                                upstream_status: output.upstream_status,
+                                result: &output.bytes,
+                                result_content_type: None,
+                                result_retention_seconds: 0,
+                                store_result_body: false,
+                                writer_fence: effective_fence.as_ref(),
+                                canonical_input_hash: (!canonical_input_hash.is_empty())
+                                    .then_some(canonical_input_hash.as_slice()),
+                            })
+                            .await;
+                        return Err(error);
+                    }
+                    let retention = resolve_retention(
+                        connector,
+                        &payload.operation,
+                        recovery.as_ref(),
+                        output.bytes.len(),
+                    )?;
+                    let recorded = self
+                        .record_outcome(OutcomeRecord {
+                            authorization_receipt_id: &execution.authorization_receipt_id,
+                            reconciliation_authorization_receipt_id: Some(
+                                &decision.audit_receipt_id,
+                            ),
+                            request_hash: &execution_hash,
+                            operation_id: &payload.operation_id,
+                            outcome: "succeeded",
+                            upstream_status: output.upstream_status,
+                            result: &output.bytes,
+                            result_content_type: retention
+                                .is_some()
+                                .then_some(output.content_type.as_str()),
+                            result_retention_seconds: retention.unwrap_or(0),
+                            store_result_body: retention.is_some(),
+                            writer_fence: effective_fence.as_ref(),
+                            canonical_input_hash: (!canonical_input_hash.is_empty())
+                                .then_some(canonical_input_hash.as_slice()),
+                        })
+                        .await?;
+                    if let Err(error) = self.check(revalidate).await {
+                        self.record_outcome(OutcomeRecord {
+                            authorization_receipt_id: &execution.authorization_receipt_id,
+                            reconciliation_authorization_receipt_id: Some(
+                                &decision.audit_receipt_id,
+                            ),
+                            request_hash: &execution_hash,
+                            operation_id: &payload.operation_id,
+                            outcome: "withheld",
+                            upstream_status: output.upstream_status,
+                            result: &output.bytes,
+                            result_content_type: None,
+                            result_retention_seconds: 0,
+                            store_result_body: false,
+                            writer_fence: effective_fence.as_ref(),
+                            canonical_input_hash: (!canonical_input_hash.is_empty())
+                                .then_some(canonical_input_hash.as_slice()),
+                        })
+                        .await?;
+                        return Err(error);
+                    }
+                    let digest = result_hash("succeeded", &output.bytes);
+                    let retained = !recorded.result_reference.is_empty();
+                    execution.outcome = "succeeded".into();
+                    execution.execution_receipt_id = recorded.audit_receipt_id;
+                    execution.upstream_status = output.upstream_status;
+                    execution.result_hash = digest;
+                    execution.result_reference = recorded.result_reference;
+                    execution.result_content_type = if retained {
+                        output.content_type
+                    } else {
+                        String::new()
+                    };
+                    execution.result_byte_length = if retained {
+                        output.bytes.len() as u64
+                    } else {
+                        0
+                    };
+                    execution.result_expires_at_unix_ms = recorded.result_expires_at_unix_ms;
+                    execution.result_available = retained;
+                    execution.updated_at_unix_ms = now_ms()?;
+                }
+            }
         }
+
         Ok(relay::GetExecutionResponse {
             execution: Some(execution),
             lookup_receipt_id: decision.audit_receipt_id,
+        })
+    }
+    async fn lookup_result(
+        &self,
+        peer: &str,
+        input: relay::GetExecutionResultRequest,
+    ) -> Result<relay::GetExecutionResultResponse, Status> {
+        if input.body.len() > platform_client::MAX_RELAY_REQUEST_BYTES {
+            return Err(Status::invalid_argument(
+                "execution result lookup exceeds its byte budget",
+            ));
+        }
+        let lookup: platform_client::ExecutionResultLookup = serde_json::from_slice(&input.body)
+            .map_err(|_| Status::invalid_argument("invalid execution result lookup"))?;
+        if !is_valid_result_reference(&lookup.result_reference) {
+            return Err(Status::invalid_argument("invalid opaque result reference"));
+        }
+        let payload = parse_execution(lookup.execution_body.as_bytes())?;
+        let recovery = parse_recovery(&payload)?;
+        let effective_fence = validate_lookup_fence(
+            recovery.as_ref().and_then(|r| r.writer_fence.as_ref()),
+            lookup.writer_fence.as_ref(),
+        )?;
+        let subject = input
+            .subject
+            .as_ref()
+            .ok_or_else(|| Status::unauthenticated("platform subject required"))?;
+        self.client_subject(
+            peer,
+            subject,
+            &payload.client_service,
+            lookup.delegation_id.as_deref(),
+        )?;
+        validate_same_binding(payload.binding.as_ref(), lookup.binding.as_ref())?;
+        let (connector, normalized) = self.normalize(&payload)?;
+        if connector.result_recovery(&payload.operation).is_none() {
+            return Err(Status::failed_precondition(
+                "protected result recovery is not enabled for this operation",
+            ));
+        }
+        let execution_hash = Sha256::digest(lookup.execution_body.as_bytes()).to_vec();
+        let canonical_input_hash = recovery
+            .as_ref()
+            .map(|r| r.canonical_input_hash.to_vec())
+            .unwrap_or_default();
+        let response = self
+            .ofz
+            .clone()
+            .get_platform_execution_result(request(authz::GetPlatformExecutionResultRequest {
+                authorization: Some(authz::CheckPlatformAccessRequest {
+                    operation_id: payload.operation_id.clone(),
+                    subject: input.subject,
+                    action: normalized.action,
+                    resources: normalized.resources,
+                    request_hash: Sha256::digest(&input.body).to_vec(),
+                    binding: lookup.binding,
+                    audit_receipt_id: String::new(),
+                    reconciliation_action: String::new(),
+                }),
+                execution_request_hash: execution_hash.clone(),
+                result_reference: lookup.result_reference.clone(),
+                writer_fence: effective_fence.as_ref().map(WriterFence::to_proto),
+                canonical_input_hash,
+            }))
+            .await?
+            .into_inner();
+        let decision = validate_decision(
+            response
+                .decision
+                .ok_or_else(|| Status::unavailable("result lookup decision missing"))?,
+        )?;
+        let execution = response
+            .execution
+            .ok_or_else(|| Status::unavailable("execution snapshot missing"))?;
+        validate_execution_snapshot(&execution, &payload.operation_id, &execution_hash)?;
+        if execution.outcome != "succeeded"
+            || !execution.result_available
+            || execution.result_reference != lookup.result_reference
+            || response.result.len() > MAX_PROTECTED_RESULT_BYTES
+            || Sha256::digest(&response.result).as_slice() != execution.result_hash.as_slice()
+        {
+            return Err(Status::data_loss(
+                "protected result failed integrity verification",
+            ));
+        }
+        Ok(relay::GetExecutionResultResponse {
+            operation_id: execution.operation_id,
+            result_reference: execution.result_reference,
+            result: response.result,
+            content_type: response.content_type,
+            result_hash: execution.result_hash,
+            authorization_receipt_id: execution.authorization_receipt_id,
+            execution_receipt_id: execution.execution_receipt_id,
+            lookup_receipt_id: decision.audit_receipt_id,
+            expires_at_unix_ms: execution.result_expires_at_unix_ms,
         })
     }
     async fn invoke(
@@ -273,6 +585,7 @@ impl Service {
         input: relay::ExecuteRequest,
     ) -> Result<relay::ExecuteResponse, Status> {
         let payload = parse_execution(&input.body)?;
+        let recovery = parse_recovery(&payload)?;
         let subject = input
             .subject
             .as_ref()
@@ -284,32 +597,65 @@ impl Service {
             payload.delegation_id.as_deref(),
         )?;
         let (connector, mut normalized) = self.normalize(&payload)?;
+        let retention_policy = if recovery.as_ref().is_some_and(|r| r.retain_result) {
+            let policy = connector
+                .result_recovery(&payload.operation)
+                .ok_or_else(|| {
+                    Status::failed_precondition(
+                        "protected result recovery is not enabled for this operation",
+                    )
+                })?;
+            let seconds = recovery
+                .as_ref()
+                .and_then(|r| r.retention_seconds)
+                .unwrap_or(policy.retention_seconds);
+            if seconds == 0 || seconds > policy.retention_seconds {
+                return Err(Status::invalid_argument(
+                    "requested result retention exceeds operation policy",
+                ));
+            }
+            Some((policy, seconds))
+        } else {
+            None
+        };
         let read_only = connector
             .operations(None)
             .iter()
             .find(|operation| operation.name == payload.operation)
             .is_some_and(|operation| operation.read_only);
-        let actor = match subject.identity.as_ref().expect("validated subject") {
-            authz::platform_subject::Identity::WorkloadId(id) => format!("workload:{id}"),
-            authz::platform_subject::Identity::Human(human) => format!("human:{}", human.human_id),
-            authz::platform_subject::Identity::Delegation(proof) => {
-                format!("delegation:{}", proof.delegation_id)
-            }
-        };
+        let actor = actor_id(subject);
         let hash = Sha256::digest(&input.body).to_vec();
+        let writer_fence = recovery.as_ref().and_then(|r| r.writer_fence.as_ref());
+        let canonical_input_hash = recovery.as_ref().map(|r| r.canonical_input_hash.as_slice());
         let mut check = authz::CheckPlatformAccessRequest {
             operation_id: payload.operation_id.clone(),
             subject: input.subject,
             action: normalized.action.clone(),
             resources: normalized.resources.clone(),
-            request_hash: hash,
+            request_hash: hash.clone(),
             binding: payload.binding,
             audit_receipt_id: String::new(),
+            reconciliation_action: String::new(),
         };
         let decision = self.check(check.clone()).await?;
         check.audit_receipt_id = decision.audit_receipt_id;
-        self.outcome(&check, &check.audit_receipt_id, "started", 0, &[])
-            .await?;
+        // Pass requested retention on started so Ofz verifies storage readiness before claiming
+        // exclusive execution or dispatching to the upstream provider.
+        self.record_outcome(OutcomeRecord {
+            authorization_receipt_id: &check.audit_receipt_id,
+            reconciliation_authorization_receipt_id: None,
+            request_hash: &hash,
+            operation_id: &payload.operation_id,
+            outcome: "started",
+            upstream_status: 0,
+            result: &[],
+            result_content_type: None,
+            result_retention_seconds: retention_policy.map(|(_, seconds)| seconds).unwrap_or(0),
+            store_result_body: false,
+            writer_fence,
+            canonical_input_hash,
+        })
+        .await?;
         normalized.invocation = Some(crate::connector::Invocation {
             operation_id: payload.operation_id.clone(),
             client_service: payload.client_service.clone(),
@@ -319,30 +665,10 @@ impl Service {
             resources: normalized.resources.clone(),
         });
         let invocation: Result<_, crate::connector::Failure> = async {
-            let bearer = if let Some(provider) = connector.provider() {
-                let credential = self
-                    .ofz
-                    .clone()
-                    .resolve_provider_credential(request(authz::ResolveProviderCredentialRequest {
-                        profile_id: provider.profile.into(),
-                        connector_id: connector.id().into(),
-                        destination: provider.destination.into(),
-                        authorization: Some(check.clone()),
-                    }))
-                    .await
-                    .map_err(crate::connector::Failure::from)?
-                    .into_inner();
-                if credential.access_token.is_empty()
-                    || credential.access_token.len() > 16_384
-                    || credential.access_token.chars().any(char::is_control)
-                    || uuid::Uuid::parse_str(&credential.connection_id).is_err()
-                {
-                    return Err(Status::unavailable("invalid provider credential response").into());
-                }
-                Some(credential.access_token)
-            } else {
-                None
-            };
+            let bearer = self
+                .resolve_bearer(connector, &check)
+                .await
+                .map_err(crate::connector::Failure::from)?;
             self.check(check.clone())
                 .await
                 .map_err(crate::connector::Failure::from)?;
@@ -356,57 +682,254 @@ impl Service {
                 if !read_only {
                     return Err(error.status);
                 }
-                self.outcome(
-                    &check,
-                    &check.audit_receipt_id,
-                    "failed",
-                    error.upstream_status,
-                    &[],
-                )
+                self.record_outcome(OutcomeRecord {
+                    authorization_receipt_id: &check.audit_receipt_id,
+                    reconciliation_authorization_receipt_id: None,
+                    request_hash: &hash,
+                    operation_id: &payload.operation_id,
+                    outcome: "failed",
+                    upstream_status: error.upstream_status,
+                    result: &[],
+                    result_content_type: None,
+                    result_retention_seconds: 0,
+                    store_result_body: false,
+                    writer_fence,
+                    canonical_input_hash,
+                })
                 .await?;
                 return Err(error.status);
             }
         };
         if let Err(error) = self.check(check.clone()).await {
-            self.outcome(
-                &check,
-                &check.audit_receipt_id,
-                "withheld",
-                output.upstream_status,
-                &output.bytes,
-            )
+            self.record_outcome(OutcomeRecord {
+                authorization_receipt_id: &check.audit_receipt_id,
+                reconciliation_authorization_receipt_id: None,
+                request_hash: &hash,
+                operation_id: &payload.operation_id,
+                outcome: "withheld",
+                upstream_status: output.upstream_status,
+                result: &output.bytes,
+                result_content_type: None,
+                result_retention_seconds: 0,
+                store_result_body: false,
+                writer_fence,
+                canonical_input_hash,
+            })
             .await?;
             return Err(error);
         }
-        let execution_receipt = self
-            .outcome(
-                &check,
-                &check.audit_receipt_id,
-                "succeeded",
-                output.upstream_status,
-                &output.bytes,
-            )
-            .await?;
+        let reference_only = recovery.as_ref().is_some_and(|r| r.reference_only);
+        let retain_seconds = retention_policy
+            .filter(|(policy, _)| output.bytes.len() <= policy.max_result_bytes)
+            .map(|(_, seconds)| seconds);
+        let exceeded_retention_budget = retention_policy.is_some() && retain_seconds.is_none();
+        let recorded = match self
+            .record_outcome(OutcomeRecord {
+                authorization_receipt_id: &check.audit_receipt_id,
+                reconciliation_authorization_receipt_id: None,
+                request_hash: &hash,
+                operation_id: &payload.operation_id,
+                outcome: "succeeded",
+                upstream_status: output.upstream_status,
+                result: &output.bytes,
+                result_content_type: retain_seconds
+                    .is_some()
+                    .then_some(output.content_type.as_str()),
+                result_retention_seconds: retain_seconds.unwrap_or(0),
+                store_result_body: retain_seconds.is_some(),
+                writer_fence,
+                canonical_input_hash,
+            })
+            .await
+        {
+            Ok(recorded) => recorded,
+            Err(error)
+                if retain_seconds.is_some() && error.code() == tonic::Code::ResourceExhausted =>
+            {
+                // Record accurate succeeded accounting without body when storage quota is full.
+                let _ = self
+                    .record_outcome(OutcomeRecord {
+                        authorization_receipt_id: &check.audit_receipt_id,
+                        reconciliation_authorization_receipt_id: None,
+                        request_hash: &hash,
+                        operation_id: &payload.operation_id,
+                        outcome: "succeeded",
+                        upstream_status: output.upstream_status,
+                        result: &output.bytes,
+                        result_content_type: None,
+                        result_retention_seconds: 0,
+                        store_result_body: false,
+                        writer_fence,
+                        canonical_input_hash,
+                    })
+                    .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if let Err(error) = self.check(check.clone()).await {
-            self.outcome(
-                &check,
-                &check.audit_receipt_id,
-                "withheld",
-                output.upstream_status,
-                &output.bytes,
-            )
+            self.record_outcome(OutcomeRecord {
+                authorization_receipt_id: &check.audit_receipt_id,
+                reconciliation_authorization_receipt_id: None,
+                request_hash: &hash,
+                operation_id: &payload.operation_id,
+                outcome: "withheld",
+                upstream_status: output.upstream_status,
+                result: &output.bytes,
+                result_content_type: None,
+                result_retention_seconds: 0,
+                store_result_body: false,
+                writer_fence,
+                canonical_input_hash,
+            })
             .await?;
             return Err(error);
         }
+        if exceeded_retention_budget && reference_only {
+            return Err(Status::resource_exhausted(
+                "result exceeds protected result reference byte budget",
+            ));
+        }
+        let digest = result_hash("succeeded", &output.bytes);
         Ok(relay::ExecuteResponse {
             operation_id: payload.operation_id,
-            result: output.bytes,
+            result: if reference_only {
+                Vec::new()
+            } else {
+                output.bytes
+            },
             content_type: output.content_type,
             authorization_receipt_id: check.audit_receipt_id,
-            execution_receipt_id: execution_receipt,
+            execution_receipt_id: recorded.audit_receipt_id,
+            result_reference: recorded.result_reference,
+            result_hash: digest,
+            result_expires_at_unix_ms: recorded.result_expires_at_unix_ms,
         })
     }
 }
+
+fn actor_id(subject: &authz::PlatformSubject) -> String {
+    match subject.identity.as_ref().expect("validated subject") {
+        authz::platform_subject::Identity::WorkloadId(id) => format!("workload:{id}"),
+        authz::platform_subject::Identity::Human(human) => format!("human:{}", human.human_id),
+        authz::platform_subject::Identity::Delegation(proof) => {
+            format!("delegation:{}", proof.delegation_id)
+        }
+    }
+}
+
+fn parse_recovery(
+    payload: &platform_client::ExecutionPayload,
+) -> Result<Option<ValidatedRecovery>, Status> {
+    validate_result_recovery(payload).map_err(|error| Status::invalid_argument(error.to_string()))
+}
+
+fn validate_same_binding(
+    original: Option<&authz::PlatformBinding>,
+    current: Option<&authz::PlatformBinding>,
+) -> Result<(), Status> {
+    let same_binding = match (original, current) {
+        (None, None) => true,
+        (Some(original), Some(current)) => {
+            original.service == current.service && original.id == current.id
+        }
+        _ => false,
+    };
+    if !same_binding {
+        return Err(Status::permission_denied(
+            "execution lookup binding changed",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_lookup_fence(
+    original: Option<&WriterFence>,
+    lookup: Option<&WriterFence>,
+) -> Result<Option<WriterFence>, Status> {
+    match (original, lookup) {
+        (None, None) => Ok(None),
+        (Some(original), Some(current)) => {
+            validate_writer_fence(current)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            if original.workspace_uid != current.workspace_uid {
+                return Err(Status::permission_denied(
+                    "execution lookup writer workspace changed",
+                ));
+            }
+            if current.attempt_generation < original.attempt_generation {
+                return Err(Status::failed_precondition(
+                    "stale writer attempt generation",
+                ));
+            }
+            Ok(Some(current.clone()))
+        }
+        _ => Err(Status::permission_denied(
+            "execution lookup writer fence mismatch",
+        )),
+    }
+}
+
+fn resolve_retention(
+    connector: &dyn Connector,
+    operation: &str,
+    recovery: Option<&ValidatedRecovery>,
+    byte_len: usize,
+) -> Result<Option<u64>, Status> {
+    let Some(recovery) = recovery.filter(|r| r.retain_result) else {
+        return Ok(None);
+    };
+    let Some(policy) = connector.result_recovery(operation) else {
+        return Ok(None);
+    };
+    let seconds = recovery
+        .retention_seconds
+        .unwrap_or(policy.retention_seconds);
+    if seconds == 0 || seconds > policy.retention_seconds {
+        return Err(Status::invalid_argument(
+            "requested result retention exceeds operation policy",
+        ));
+    }
+    if byte_len > policy.max_result_bytes {
+        return Ok(None);
+    }
+    Ok(Some(seconds))
+}
+
+fn validate_execution_snapshot(
+    execution: &authz::PlatformExecution,
+    operation_id: &str,
+    execution_hash: &[u8],
+) -> Result<(), Status> {
+    let valid_ref_fields = if execution.result_available {
+        execution.outcome == "succeeded"
+            && is_valid_result_reference(&execution.result_reference)
+            && !execution.result_content_type.is_empty()
+            && execution.result_byte_length <= MAX_PROTECTED_RESULT_BYTES as u64
+            && execution.result_expires_at_unix_ms > 0
+    } else {
+        execution.result_reference.is_empty()
+    };
+    if execution.operation_id != operation_id
+        || execution.request_hash != execution_hash
+        || !matches!(
+            execution.outcome.as_str(),
+            "started" | "succeeded" | "failed" | "withheld"
+        )
+        || uuid::Uuid::parse_str(&execution.authorization_receipt_id).is_err()
+        || uuid::Uuid::parse_str(&execution.execution_receipt_id).is_err()
+        || execution.upstream_status > 599
+        || execution.updated_at_unix_ms == 0
+        || (!execution.result_hash.is_empty() && execution.result_hash.len() != 32)
+        || (matches!(execution.outcome.as_str(), "succeeded" | "withheld")
+            && execution.result_hash.len() != 32)
+        || !valid_ref_fields
+    {
+        return Err(Status::unavailable("invalid execution snapshot"));
+    }
+    Ok(())
+}
+
 fn validate_providers(
     connectors: &BTreeMap<String, Box<dyn Connector>>,
     configuration: &authz::GetPlatformConfigurationResponse,
@@ -484,6 +1007,23 @@ impl RelayService for Service {
         )
         .await
         .map_err(|_| Status::deadline_exceeded("Relay lookup deadline"))?
+        .map(Response::new)
+    }
+    async fn get_execution_result(
+        &self,
+        input: Request<relay::GetExecutionResultRequest>,
+    ) -> Result<Response<relay::GetExecutionResultResponse>, Status> {
+        let peer = tls::peer(&input)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("Relay is busy"))?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.lookup_result(&peer, input.into_inner()),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("Relay result lookup deadline"))?
         .map(Response::new)
     }
     async fn list_operations(
@@ -579,6 +1119,7 @@ mod tests {
             arguments: serde_json::json!({}),
             binding: None,
             delegation_id: None,
+            result_recovery: None,
         };
         let input = relay::ExecuteRequest {
             subject: Some(authz::PlatformSubject {
@@ -601,6 +1142,8 @@ mod tests {
                 execution_body: String::from_utf8(input.body.clone()).unwrap(),
                 binding: None,
                 delegation_id: None,
+                reconcile: None,
+                writer_fence: None,
             })
             .unwrap(),
         };
@@ -625,8 +1168,8 @@ mod tests {
                 .invoke(
                     second,
                     relay::ExecuteRequest {
-                        subject: lookup.subject,
-                        body: lookup.body,
+                        subject: lookup.subject.clone(),
+                        body: lookup.body.clone(),
                     }
                 )
                 .await
@@ -641,6 +1184,20 @@ mod tests {
                     relay::GetExecutionRequest {
                         subject: input.subject.clone(),
                         body: input.body.clone(),
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service
+                .lookup_result(
+                    second,
+                    relay::GetExecutionResultRequest {
+                        subject: input.subject.clone(),
+                        body: lookup.body,
                     }
                 )
                 .await

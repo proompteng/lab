@@ -95,4 +95,35 @@ describe('AgentRunExecution Restate workflow', () => {
 
     await expect(workflow.workflow.run(makeWorkflowCtx().ctx, validInput)).rejects.toBeInstanceOf(restate.TerminalError)
   })
+
+  it('returns typed needs_reconciliation decisions and rejects free-form text or extra fields from entering the journal', async () => {
+    const reconcile = vi
+      .fn()
+      .mockResolvedValueOnce({ outcome: 'wait', delayMs: 2000 })
+      .mockResolvedValueOnce({ outcome: 'needs_reconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+    const workflow = createAgentRunExecution({ reconcile }) as unknown as {
+      workflow: { run: (ctx: restate.WorkflowContext, input: typeof validInput) => Promise<unknown> }
+    }
+    const { ctx, slept, journaled } = makeWorkflowCtx({ invocationId: 'inv_reconcile_1' })
+
+    const outcome = await workflow.workflow.run(ctx, validInput)
+    expect(outcome).toEqual({ outcome: 'needs_reconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+    expect(slept).toEqual([2000])
+    expect(journaled).toEqual([
+      { outcome: 'wait', delayMs: 2000 },
+      { outcome: 'needs_reconciliation', reason: 'InterruptedTurnNeedsReconciliation' },
+    ])
+
+    const leakyReconcile = vi.fn(async () => ({
+      outcome: 'needs_reconciliation',
+      reason: 'InterruptedTurnNeedsReconciliation',
+      modelText: 'must never be accepted',
+    }))
+    const strictWorkflow = createAgentRunExecution({ reconcile: leakyReconcile as never }) as unknown as {
+      workflow: { run: (ctx: restate.WorkflowContext, input: typeof validInput) => Promise<unknown> }
+    }
+    await expect(strictWorkflow.workflow.run(makeWorkflowCtx().ctx, validInput)).rejects.toBeInstanceOf(
+      restate.TerminalError,
+    )
+  })
 })

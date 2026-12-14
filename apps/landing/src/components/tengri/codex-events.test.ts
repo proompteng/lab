@@ -1197,7 +1197,12 @@ describe('Codex thread restoration', () => {
       { id: 'reasoning-1', kind: 'reasoning-summary', text: 'Checked the result' },
       { id: 'command-1', kind: 'tool-output', text: '12 pass', activityTitle: 'bun test' },
       { id: 'command-2', kind: 'tool-output', text: 'Command completed (exit 0)', activityTitle: 'true' },
-      { id: 'file-1', kind: 'file-diff', text: '+export {}' },
+      {
+        id: 'file-1',
+        kind: 'file-diff',
+        text: '+export {}',
+        fileChanges: [{ path: '/workspace/app.ts', diff: '+export {}' }],
+      },
       {
         id: 'mcp-1',
         kind: 'tool-output',

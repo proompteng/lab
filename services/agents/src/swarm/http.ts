@@ -6,6 +6,7 @@ import { readNested } from '../server/primitives'
 import { rejectRunnerOperator, verifySteeringRunner } from '../server/v1/steering-auth'
 import { loadSteeringRun, SteeringError } from '../steering/store'
 import { STEERING_AUDIENCE } from '../steering/schema'
+import { assertSwarmRunnerFence } from './durable'
 import { serveSwarmMcp } from './mcp'
 import { createSwarmOperations, requireMember } from './operations'
 import { belongsTo, objects, readSwarm } from './resources'
@@ -13,9 +14,12 @@ import {
   boardRead,
   parseInput,
   postInput,
+  SWARM_ATTEMPT_HEADER,
   SWARM_AUDIENCE,
   SWARM_NAME,
   SWARM_NAMESPACE,
+  SWARM_OPERATION_ID_HEADER,
+  SWARM_WORKSPACE_UID_HEADER,
   SwarmError,
   swarmAction,
   waitInput,
@@ -124,8 +128,18 @@ export const createSwarmHttpHandler =
         const name = roster.members.find((member) => member.run?.uid === run.identity.uid)?.name
         if (!name) throw new SwarmError(403, 'Runner is not assigned to this swarm')
         actor = { name, run: run.identity }
-        if (!belongsTo(run.raw, swarm.metadata, requireMember(actor, roster)!))
+        const activeMember = requireMember(actor, roster)!
+        if (!belongsTo(run.raw, swarm.metadata, activeMember))
           throw new SwarmError(403, 'AgentRun does not match the swarm ownership record')
+        const rawAttempt = request.headers.get(SWARM_ATTEMPT_HEADER)
+        if (rawAttempt !== null && !/^[1-9]\d*$/.test(rawAttempt.trim())) {
+          throw new SwarmError(403, 'Invalid swarm runner attempt generation header')
+        }
+        assertSwarmRunnerFence(activeMember, {
+          workspaceUid: request.headers.get(SWARM_WORKSPACE_UID_HEADER),
+          attemptGeneration: rawAttempt !== null ? Number(rawAttempt.trim()) : null,
+          logicalOperationId: request.headers.get(SWARM_OPERATION_ID_HEADER),
+        })
       }
 
       const ops = createSwarmOperations(board, signals, kube)
