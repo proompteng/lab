@@ -109,7 +109,7 @@ async function fixture(req, res, path) {
       return res.end(history)
     }
     if (examples && path === '/api/tengri') {
-      const result = examples.sampleFiles(data)
+      const result = examples.sampleFiles(data) ?? examples.sampleApps(data)
       if (result) return json(res, { result })
     }
     const catalog = {
@@ -118,7 +118,11 @@ async function fixture(req, res, path) {
       'list-files': { entries: [], path: data.path },
       'search-files': { entries: [], path: data.path },
       'list-threads': data.archived ? { threads: [], nextCursor: null } : designSamples.results['list-threads'],
-      'get-app-publications': { prepared: null, published: [] },
+      'get-app-publications': {
+        prepared: null,
+        published: [],
+        saved: data.saved ? { entries: [], unavailableCount: 0, nextCursor: '' } : undefined,
+      },
     }
     if (Object.hasOwn(catalog, data.action)) return json(res, { result: catalog[data.action] })
   }
