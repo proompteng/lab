@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 from collector import (
     NONTERMINAL_JOB_GRACE_SECONDS,
+    TODAY_CATCHUP_BUDGET_SECONDS,
     Collector,
     GitHub,
     Store,
@@ -529,6 +530,14 @@ class CollectorTests(unittest.TestCase):
             self.store.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0
         )
         project.assert_not_called()  # The optional writer cannot overrun the cycle.
+
+    def test_audit_job_page_uses_an_index_before_projection_starts(self):
+        query_plan = self.store.db.execute(
+            """EXPLAIN QUERY PLAN SELECT job_id, record FROM jobs
+               WHERE run_id=? AND attempt=? AND job_id>? ORDER BY job_id LIMIT ?""",
+            (123, 1, 0, 100),
+        ).fetchone()
+        self.assertIn("USING INDEX ci_audit_attempt_jobs", query_plan[-1])
 
     def test_audit_projection_is_a_noop_without_a_url(self):
         observer = Collector(self.store, FakeGitHub({}, {}), {}, "http://unused")
@@ -1880,17 +1889,20 @@ class CollectorTests(unittest.TestCase):
         )
         now = timestamp("2026-10-25T21:00:00Z")
 
+        elapsed = 0.0
+
         def fake_get(path, conditional=False):
+            nonlocal elapsed
             if "created=2026-10-25T00%3A00%3A00Z" not in path:
                 return {"total_count": 0, "workflow_runs": []}
             if "&page=1" in path:
-                time.sleep(0.11)
+                elapsed += TODAY_CATCHUP_BUDGET_SECONDS + 1
                 return {
                     "total_count": 101,
                     "workflow_runs": [run() | {"id": 950001}],
                 }
             if "&page=2" in path:
-                time.sleep(0.11)
+                elapsed += TODAY_CATCHUP_BUDGET_SECONDS + 1
                 return {
                     "total_count": 101,
                     "workflow_runs": [run() | {"id": 950002}],
@@ -1898,7 +1910,7 @@ class CollectorTests(unittest.TestCase):
             return {"total_count": 0, "workflow_runs": []}
 
         with (
-            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.1),
+            patch("time.monotonic", side_effect=lambda: elapsed),
             patch.object(api, "pages", return_value=iter([])),
             patch.object(api, "get", side_effect=fake_get),
         ):
@@ -1911,6 +1923,7 @@ class CollectorTests(unittest.TestCase):
             )
             with patch("time.time", return_value=now + 60):
                 observer.poll(now + 60)
+            self.assertIsNotNone(observer.today_catchup_runs)
             with patch("time.time", return_value=now + 120):
                 observer.poll(now + 120)
         self.assertIsNone(observer.today_catchup_runs)

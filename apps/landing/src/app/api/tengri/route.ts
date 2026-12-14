@@ -8,6 +8,10 @@ import {
   createTerminal,
   deleteAgent,
   deleteFile,
+  findPreviewApps,
+  getAppPublications,
+  publishApp,
+  unpublishApp,
   getCodexAccount,
   getCodexLogin,
   getCodexRun,
@@ -109,17 +113,17 @@ async function runAction(request: Request) {
     let result: unknown
     switch (action.action) {
       case 'create-agent':
-        result = await createAgent(identity, action.displayName, action.operationId)
+        result = await createAgent(identity, action.displayName, action.operationId, request.signal)
         break
       case 'delete-agent':
         await deleteAgent(identity, action.agentId, action.workspaceUid, action.operationId)
         result = null
         break
       case 'sleep-agent':
-        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId)
+        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
       case 'resume-agent':
-        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId)
+        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
       case 'update-power-settings':
         result = await updatePowerSettings(identity, action.agentId, action.power)
@@ -266,8 +270,21 @@ async function runAction(request: Request) {
         )
         result = null
         break
+      case 'get-app-publications':
+        result = await getAppPublications(identity, action, request.signal)
+        break
+      case 'publish-app':
+        result = await publishApp(identity, action, request.signal)
+        break
+      case 'unpublish-app':
+        await unpublishApp(identity, action, request.signal)
+        result = null
+        break
+      case 'find-preview-apps':
+        result = await findPreviewApps(identity, action, request.signal)
+        break
       case 'preview-session':
-        result = await issuePreviewSession(identity, action.agentId, action.port, action.path, action.fragment)
+        result = await issuePreviewSession(identity, action, request.signal)
         break
       case 'editor-session':
         result = await issueEditorSession(identity, action.agentId, action.windowId, action.renewal, request.signal)

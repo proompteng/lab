@@ -336,8 +336,9 @@ separately verified SIP cut cannot reprice an in-flight IEX signal.
 `bayn` contains status, execution, activation, projection and operating diagnostics. It retains the private
 `bayn-forward-performance` financial report. Its replay executable and compiler-dependency receipt also remain
 in the trading artifact: candidate qualification verifies them against the actual trading image digest.
-`bayn-control-opening` also stays in the trading artifact. Opening capture verifies the deployed candidate's
-embedded build, capital request and frozen plan; it cannot run under a research image identity.
+`bayn-control-opening` also stays in the trading artifact. Opening capture and its read-only `--check` preflight verify
+the deployed candidate's embedded build, capital request, bound authority generation, and frozen plan. The binary cannot
+run under a research image identity. See [control portfolios](../../docs/bayn/control-portfolios.md#bind-a-frozen-plan-to-native-opening-evidence).
 `bayn-research` contains the research server, GEPA, replay and study
 commands, frozen-control compiler receipts, Python, Git, Bun and Crane. The research artifact also owns
 `bayn-system-assessment`; `--system-*` qualification flags are removed from the financial-report command.
@@ -412,12 +413,14 @@ rechecks PostgreSQL fences, account binding, original times and content identity
 Missing, expired, corrupt or unavailable Valkey data fails explicitly. There is no
 PostgreSQL payload fallback or cache-disable mode.
 
-Each generation runtime may retain one privately frozen full-snapshot decoding of at most eight MiB of encoded bytes.
-An admitted read still fetches Valkey and reuses that decoding only when both the expected hash and the complete
-encoded bytes match. Every caller receives detached evidence; changed bytes take full strict decoding and canonical
-hash verification, and oversized payloads validate without retention. Account, chronology, age, PostgreSQL mutation
-and notification fences, and all reconciliation and ledger checks remain fresh. Compact submission state is always
-decoded and verified. The materialization span records `bayn.broker.payload_decode_reused` without payload contents.
+Each account-bound Valkey reader, full snapshot or compact state, retains at most one decoded payload of up to eight
+MiB of encoded bytes. For the same hash, the reader checks `EXISTS` on the same RESP3 connection that tracked its
+original `GET`. Server invalidations or a reconnect require a new `GET`, strict decoding and canonical hash
+verification. A missing key fails even when its old value is still in memory. Local invalidation clears both readers.
+Oversized payloads validate without retention. A verified immutable snapshot can reuse normalized reconciliation
+input only if the current intent bindings are also unchanged. PostgreSQL fences, observation age, the trading date
+and durable reconciliation checks still run. The materialization span records `bayn.broker.payload_decode_reused`
+and `bayn.broker.payload_transferred_bytes` without payload contents.
 
 A retryable snapshot rejection discards the cut and its retained history, then waits
 for the existing quota boundary before polling again. The already verified broker session
@@ -503,14 +506,16 @@ before capturing the fresh snapshot required to start execution. The same databa
 with measured request debt in PostgreSQL, so losing the Restate result cannot repeat HTTP or discard outstanding quota.
 The database generation continues to fence publication after mutations and rotation.
 
-When the existing pending-cut query selects a recent same-revision observation, its
-`bayn.broker.observation.fence` span includes three fixed boolean attributes under
-`bayn.broker.observation.pending`: `newer_mutation`, `newer_broker_event`, and
-`newer_notification`. They describe fences matched by that selected row in the pending query's
-database snapshot, not a unique root cause or the earlier admission query's snapshot. More than
-one fence may match. The trace does not prove that subsequent cache materialization succeeded,
-and an empty pending result remains unexplained by these attributes. No identifiers, payloads,
-additional queries, changed admission predicates, or altered error/retry behavior are introduced.
+When admission rejects an observation, one more query checks the latest projection. A fresh observation
+from the same revision can still show a later mutation, broker event or notification. The
+`bayn.broker.observation.fence` span reports all matching flags under `bayn.broker.observation.pending`
+using `newer_mutation`, `newer_broker_event` and `newer_notification`. The reader still verifies the cached
+payload before returning a pending wait.
+
+Otherwise, `NO_ADMISSIBLE_CUT` retains the latest state in its message. The projection can be absent,
+unpublished, incomplete, expired, invalidated, on a different revision or outside the allowed clock bounds.
+An `available` row may have arrived between the two reads or failed a submission check. The second read
+describes its own snapshot. Only a new admission check can authorize further work.
 
 The observation owner's child runtimes share the worker's configured logger and tracer. The capture operation inherits
 the native Restate attempt's trace, allowing scheduling, capture and publication delays to be inspected together. The
@@ -544,14 +549,24 @@ and coin quantity. REST supplies the existing ledger IDs, crypto symbols and exa
 
 A stable stream that is ahead only by USD fee debits may publish current broker observations with a pending cash
 fee count. The gap stays pending across UTC rollover and capture restart. Full reconciliation, trading readiness,
-and ordinary submission wait for the matching REST records. Pending fees create no ledger postings. Canonical REST
+and ordinary submission wait for the matching REST records. Unconfirmed stream fees create no ledger postings. Canonical REST
 supplies recovery evidence while the Activity projection is unavailable. An unresolved source or coverage contradiction
 blocks ordinary submission. The separate
 protective close still needs the exact fenced cancel, filled inventory and reducing-order proof. Extra REST fees,
 missing crypto fees and unmatched fees with future booking dates reject publication.
 
+Alpaca can also report a REST fee before it debits account cash. Bayn posts the verified fee once and keeps the
+debit in expected cash. It waits only if the latest reconciliation was exact, account cash is unchanged, and the
+only discrepancy is a surplus equal to **all** fee debits first observed since that reconciliation. Each must be
+an acknowledged, unmatched USD fee, not a crypto fee or credit. No subset, tolerance or time window applies.
+The wait survives restart, blocks trading readiness and ordinary submission, and produces no reconciliation or
+spendable balance. Each new capture still runs the full comparison. A settled balance can reconcile exactly;
+any unexplained difference trips the kill switch. An exact pass does not clear an existing kill.
+
 The capture uses REST for complete order history, account state, positions and fresh open-order eligibility. It
 compares complete histories around the account read and checks the filled quantity for every order and leg.
+Known order and fee cursors let independent page requests overlap. Fresh responses must prove the complete cursor
+chain; a changed boundary discards the unused responses and continues from the cursor the broker returned.
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and
@@ -583,6 +598,11 @@ rather than fetching and decoding the full history six times. The next pass reva
 failed cut is memoized across passes. Unprojected broker health retains its independent endpoint probes. Final submission reads account, positions and orders from one payload and performs zero broker GETs.
 Individual order recovery, filtered historical queries, asset metadata and calendar requests retain direct read access.
 There is no refresh-on-miss path for normal submission.
+
+Bayn requests gzip for nested order history pages. The Node client decodes a compressed page inside the
+original read deadline and rejects corrupt responses or pages that expand beyond 4 MiB. Both compressed
+and plain responses use the same JSON content hash, schema checks and quota evidence. The read span
+records `broker.order_page.gzip`. Open-order checks, individual lookups and writes keep their original transport.
 
 Order history uses descending submission timestamps with an exclusive `until` cursor. A full page retains only
 the complete newer timestamp groups and rereads its entire oldest group on the next page, including any siblings
@@ -749,7 +769,9 @@ Fresh account, configuration and candidate-asset reads for short eligibility run
 its observation clock is sampled after those reads. Completion retains the original eligibility evidence and avoids
 fresh reads that cannot replace the committed source. Final short submission reads the selected symbol's asset,
 account and configuration in parallel. The fresh account must match the reconciled identity and cash before
-the mutation authority uses it to check short eligibility and buying power.
+the mutation authority uses it to check short eligibility and buying power. Only Alpaca's current
+`borrow_status=easy_to_borrow` establishes live easy-to-borrow evidence. Replays normalize retained
+asset responses using the borrow field recorded with the original input.
 
 Only domain deadlines schedule a timer: source eligibility, original admission or inference expiry, position protection,
 maximum hold, session close, broker consistency, quota, financial freshness and explicit recovery. An actual state-machine
@@ -772,10 +794,11 @@ registration binds the existing approved request and build lineage to its physic
 that saved binding when the reporting worker is later upgraded, preserving late-fee evidence. An unknown or different
 worker build cannot establish correctly completed controller work or supported reporting provenance. Current qualification
 uses `bayn.qualification-runtime.v3` with `decisionTrigger: streaming` and an explicit complete strategy binding.
-Retained v1/v2 registrations remain readable. Old polling latency/replay studies cannot qualify this runtime;
-a new prospective v6 registration and independently witnessed live evidence are required. Candidate and incumbent
-are comparison roles; either can bind the native Jev v44 or a versioned intraday alpha engine. The incumbent must still match
-its independently witnessed serving generation and retain separate account, store and authority identity.
+New economic attempts require a prospective `bayn.system-registration.v7` registration. Prepared alpha policies also
+require independent evidence of production source preparation. The frozen B0 polling replay belongs to its retained
+comparison. Qualification of the streaming runtime requires a separately serving, independently witnessed incumbent
+and a forward Paper cohort. The candidate and incumbent can each bind native Jev v44 or a versioned intraday alpha
+engine and must retain separate account, store and authority identities.
 
 This hard migration changes handler and journal shapes. Roll out immutable `RestateDeployment` revisions so in-flight
 invocations retain their pinned old deployment. Do not force-repin an old invocation onto this revision. The controller
@@ -1249,6 +1272,21 @@ from starting recovery of a bound decision.
 Capital activation uses the current exact reconciliation for flatness, rather than the session's startup position
 and order counts. A failed activation remains a typed initialization failure; the native controller reacquires its
 scoped runtime on a subsequent durable tick instead of publishing a permanently passive OBSERVE driver.
+A correctly bound mandate on an already held OBSERVE account initializes a reconciliation-only driver. It retains
+the exact authority generation and active kill, acquires no capital grant or mutation cycle, and publishes a blocked
+pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
+assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
+rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
+Invalid strategy, account, build lineage, or grant continuation still fails initialization. A rejected capital risk
+policy remains an explicit blocked-pass diagnostic while this held driver reconciles; it grants no trading capability.
+Every fresh activation or rearm still requires strict risk-policy validation before reconciliation or successor-authority
+changes.
+Migration 0244 admits a single reviewed exception for Jev v46 PAPER. Only the corrected account-bound request
+can select the successor of the OBSERVE cash hold at version 2006. PostgreSQL checks the original discrepancy,
+the two acknowledged fee postings totaling $8.14, the matching cash decrease and fresh exact flat snapshots within
+60 seconds. The settlement checks below still apply. The migration writes no authority state. The normal controller
+must reconcile, rotate to clear OBSERVE and pass the PAPER activation checks. A different hold cannot use this route.
+
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
@@ -1520,6 +1558,16 @@ bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post
 JSON is the default and goes to stdout unless `--output` names a new, private report file. A blocking check
 failure still writes the report and exits nonzero. A passing report does not establish flat ledger state,
 complete reconciliation, settlement, strategy activation, or any authorization to trade.
+
+### Replaying controller evidence
+
+Migration 0242 retains each distinct nonempty position-hold broker order array once per controller.
+The first observation keeps its array. Subsequent observations store its ID and SHA-256 digest.
+Original observations remain immutable, including those written before migration. For the complete
+status, select `public.replay_controller_status(o)` from `public.execution_controller_observations o`.
+This verifies the orders against the digest before returning the pass. The existing audit reader can
+replay without access to the writer's lookup table. Build, timestamp and outcome queries can still
+read those fields directly. Preserve all source observations when archiving a window.
 
 ### Runtime and historical-report configuration
 
@@ -1884,7 +1932,7 @@ Bayn build exercises it through the normal release path.
 A release that retires executable decision or market-data contracts must follow its reviewed cutover procedure.
 Verify that unfinished cycles remain recoverable by their owning release and that broker orders, positions and
 ledger balances reconcile before the handoff. Retain terminal financial documents and their original hashes.
-The current strategy transition is documented in the [Jev 1.14 cutover](../../docs/bayn/jev114-box-cutover.md).
+The current strategy transition is documented in the [Jev v44 PAPER restoration](../../docs/bayn/positive-net-target-cutover.md#restoration-after-pure-etf).
 
 Do not deploy directly or submit a broker order manually. A code-only release cannot change the sealed research request
 or grant live capital authority. When the strategy identity changes, rotate and review the sealed PAPER research mandate
@@ -1901,13 +1949,19 @@ lineage. Image publication alone does not authorize the revised strategy.
 - `GET /v1/status`: bounded controller, strategy, authority, cycle, reconciliation, accounting, build, and blocker
   state.
 
-When Activity SSE contains cash fees whose authoritative REST records are still pending, the broker projection
+When cash fees are waiting for REST records or posted debits are waiting for account cash, the broker projection
 reports `BROKER_CASH_FEES_PENDING`. This retains the typed observation failure without exposing provider payloads.
 Trading readiness and ordinary submission continue to wait for settlement; other broker failures remain distinct.
 
 The status process opens without a live broker HTTP preflight. Its health passes read the revision-bound canonical
 broker projection each time, so an unavailable broker remains visible as degraded status and can recover without a
 process restart. Execution workers retain their verified broker session and all existing order-admission checks.
+
+The status projection checks trusted position-snapshot clock regression using the account, observation time and
+ingestion sequence of the same latest eligible snapshot. PostgreSQL can use the existing account/time index to
+search only observations newer than that snapshot and no later than the query clock. Durable ingestion order,
+future exclusion, legacy ambiguity and rejection on clock regression are unchanged. The separate legacy maximum
+can still scan the trusted tail, so this does not bound the whole status query. No schema or setting changes are required.
 
 Status [economics](src/cycle/observability.ts) labels cumulative accounting `ACCOUNT_HISTORY`, spanning authority
 generations. `realizedCloseCount` counts closing accounting transactions: SELL for long inventory and BUY for the
@@ -1971,6 +2025,12 @@ retries keep an earlier outstanding deadline. Broker publications, inference com
 startup, readiness or recovery events can still wake the owner immediately. Provider timeouts and
 unrelated decision failures do not acquire this marker from their message text, and every retry
 performs the normal fresh financial checks.
+
+A blocked pass with that marker and a known broker snapshot also asks the observation owner to
+refresh the rejected snapshot. The owner accepts only the current revision and snapshot hash.
+It keeps the existing projection and broker quota deadline, coalesces requests behind any pending
+capture and leaves the controller's recovery deadline intact. Only a new publication can trigger
+a broker wake through this path.
 
 For equities, the first observation is one minute and two seconds after the exchange opens, bounded below
 by submission opening. Continuous crypto admissions immediately use their completed rolling history; their first
@@ -2363,10 +2423,12 @@ no production registration, qualification or capital authority.
 The sole development contract is `bayn.control-study-input.v10`, with explicit `entry`, `management`,
 `turnoverPolicy`, `costObjective`, `riskEnvironment` and `openingPeakEquityMicros`. The optional `riskPolicy` pins
 approved native policy material; opening capture resolves the request's hash and binding carries that policy into replay.
-Preparation validates the native policy before rebinding only its account ID to the simulation account, so historical v4
-mandates retain their limits. Without an explicit policy, the risk environment selects the current native live or sandbox
-profile instead of silently defaulting to live limits for a PAPER comparison. It retains the deterministic
-controls, optional frozen residual-shock candidate and Ridge pair.
+Preparation validates the native policy before rebinding its account ID to the simulation account. With
+`backtest.retainedOpeningRisk`, the study uses that historical Paper policy and requires the opening peak and any
+explicit policy to match. When neither policy is pinned, `riskEnvironment` selects the current native profile.
+The study retains the deterministic controls, optional frozen residual-shock candidate and Ridge pair.
+The mechanical controls and Ridge training price executions from their bound market source and reject
+`backtest.equityExecutionTape`.
 Older development input versions are rejected. See [control portfolios](../../docs/bayn/control-portfolios.md).
 
 `entry: "JEV"` adds a native Jev entry portfolio beside deterministic controls and requires mechanical exits and
@@ -2426,7 +2488,7 @@ quotes in availability order, including brief crossings between controller polls
 after trading ends cannot mutate the broker. Crypto LIMIT/IOC orders evaluate their arrival once and cancel any
 remainder through the same quote economics and accounting. Displayed liquidity is shared across orders and retries.
 
-Replay checkpoint v10 and broker state v6 retain every quote execution and uniquely identify partial-fill and fee
+Replay checkpoint v10 and broker state v6 retain quote execution evidence and uniquely identify partial-fill and fee
 activities and the first broker arrival. Routing quotes cannot execute queued orders or children before activation. Native bracket children remain held until a complete parent fill. OCO groups reduce stop quantity after
 a partial target, cancel remaining siblings, and retain stop-limit trigger state through restart. Crypto GTC stops
 persist across UTC dates. This sequential quote model cannot qualify venue cancellation races. Restoration reconstructs cumulative order quantities, average prices, cash, inventory, fees and native
@@ -2447,6 +2509,13 @@ and available cash. These account conditions are simulation assumptions, not his
 broker, account, portfolio, PostgreSQL database, and TigerBeetle ledger span the entire run. Cash, positions, fees,
 risk history, and unresolved orders carry across UTC reporting boundaries. The broker calendar still controls equity
 sessions and expiry. It does not close the crypto market. Separate experiments use separate run identities and fresh databases.
+
+For a historical Paper comparison, use the same `retainedOpeningRisk` in both replay inputs. Supply the historical
+`accountId`, `policyHash`, opening evidence SHA-256 as `evidenceSha256`, `observedAt`, `dayStartEquityMicros`,
+`peakEquityMicros`, and `dailyTradedNotionalMicros`. This input requires original arrivals, an exact regular-session
+open, day-start equity equal to opening cash, and zero prior daily turnover. The replay resolves the retained policy
+for its synthetic account and carries the historical peak through reconciliation and order risk. The evidence hash
+identifies the independently verified opening record. Keep that record with the source receipt outside Git.
 
 ```sh
 bun run --filter @proompteng/bayn build:research
@@ -2490,17 +2559,27 @@ both clocks and exact source hashes in the report. An unwitnessed first baseline
 remains an explicit gap and prevents complete economics. Historical observation timestamps and refreshed snapshots
 cannot be substituted for independent availability.
 
-An unregistered equity backtest can pass `--equity-execution-tape execution.json` and include
+An unregistered equity backtest can pass `--equity-execution-tape execution.ndjson.gz` and include
 `equityExecutionTape` with the file's `sha256`, `startAt`, and `endAt` in its input. The tape uses
-`bayn.historical-sip-execution-tape.v1` and supplies a time-ordered `events` array covering the replay interval.
+gzip-compressed NDJSON. The first line supplies `schemaVersion: "bayn.historical-sip-execution-tape.v2"`,
+`startAt`, and `endAt`. The remaining lines supply time-ordered events covering the replay interval. Each
+line is at most 4,096 bytes. The declared hash covers the compressed bytes.
 Each event has a `symbol`, a UTC source timestamp `at`, and a `kind`. Quotes supply `bid`, `ask`,
-`bidSize`, and `askSize`. Trades supply `price`. Include quotes for every symbol in the configured equity universe.
+`bidSize`, and `askSize`. Trades supply `price`. A verified Alpaca REST source receipt requires tape quotes for
+exactly its acquired equity symbols. Other source types require quotes for every symbol in the configured equity
+universe. The tape retains the full strategy universe identity, and unacquired symbols remain excluded from the
+decision source.
 
 The controller reads its original recorded arrivals for decisions. The simulated equity broker prices fills on
 the separate SIP tape and elects stops from trades that reach the stop inside a fresh preceding NBBO. The
-checkpoint binds the tape digest and the electing trade and quote. Historical event timestamps model broker
-availability at millisecond resolution. The CLI loads the complete tape into memory. Broker liquidity and
+checkpoint binds the tape digest and the electing trade and quote. The equity broker evaluates every quote and
+keeps the initial arrival and the first resting quote in each consecutive run of limit-price misses.
+All fills, stop elections, and other outcomes retain their individual receipts. Historical event timestamps model broker
+availability at millisecond resolution. The CLI streams and verifies the complete tape before replay. It retains
+compact event and quote indexes in memory for execution and checkpoint verification. Broker liquidity and
 partial-fill assumptions remain part of the experiment. Registered latency assessments use their sealed source.
+If an equity stop becomes active without a verified SIP tape, the replay retains its modeled fills for diagnosis
+and marks its economics incomplete.
 
 The provider uses an independent live clock. Replay retains original provider requests, responses and timestamps
 in `inference-calls.ndjson` before advancing market and database time. Each call identifies its provider stage
@@ -2632,9 +2711,11 @@ read-only ClickHouse access. See `tools/market-data/history.ts` for the strict j
    bars for every completed broker-calendar session and quotes/trades for each execution session. It follows all
    pagination, caches original response bytes and receipts, and resumes identical requests. Quote and trade queries
    use disjoint windows of at most one hour, with the inclusive end set to the final nanosecond before the next
-   window. Coverage combines those windows per symbol and session. This bounds the capture size before canonical
-   hashing and JSON retention. Changed requests require a new immutable dataset. Missing minutes remain missing and
-   appear in per-symbol/session coverage.
+   window. This bounds capture size before hashing and retention. Up to three queries per session run concurrently,
+   sharing one limit of 180 historical data attempts per rolling minute, including retries. Use one acquisition per
+   output directory. On restart, the tool verifies and reuses committed pages and chunks. It publishes the manifest
+   last, with chunks listed in planned order. Coverage combines the windows per symbol and session. Changed requests
+   require a new immutable dataset. Missing minutes remain missing and appear in per-symbol/session coverage.
    One-sided quotes retain the provider's zero price and size, including an absent ask. Native replay records these
    quotes as rejected input, so they cannot supply executable prices or qualify an affected observation window.
 2. **Publish:** provide `operation: "publish"`, `datasetDirectory`, pinned `datasetId`, and `receiptPath`.
@@ -2652,6 +2733,10 @@ read-only ClickHouse access. See `tools/market-data/history.ts` for the strict j
    `schemaVersion: "bayn.alpaca-history-export.v1"`, pinned `datasetId`, consecutive `sessionDates`, canonical
    `universe` (including raw, rolling, and technical topics), `rawDeliveryDelayMs`, `barFinalizationDelayMs`,
    `featureProcessingDelayMs`, exact `featureProducerRevision`, and `featureJarSha256`.
+   If any selected session precedes 2025-11-03, provide `legacyQuoteLotSizes` with the verified number of shares
+   per round lot for each acquired symbol. Split the export into separate intervals if a lot size changes.
+   Alpaca's raw counts stay in the acquired dataset. The receipt binds the map used to convert older quotes
+   into share counts for replay. Omit the map for newer sessions, where the provider already reports shares.
    Build the jar using Dorvud's `:technical-analysis-flink:uberJar` task. Export requires acquisition coverage for bars,
    quotes, and trades for every selected dataset symbol/session. It generates both feature families through the
    production Dorvud transitions, writes `source.json`, `source-receipt.json`, `arrivals.ndjson.gz`, calendar and coverage,
@@ -2662,6 +2747,28 @@ the routing and evaluation contract; it does not claim complete acquisition. Mis
 zero weight. A result from the seven-symbol dataset must not be described as a full-universe strategy comparison.
 Finalized bars become available after minute completion plus both the configured finalization and raw delivery delays.
 Simulation fees round separately for each New York session while account cash and positions carry across sessions.
+
+Export archives with `bayn.alpaca-rest-replay-receipt.v4` before starting a new replay. Earlier REST receipts did not
+account for the historical lot unit. Re-export from the original acquired dataset to avoid fetching the tape again.
+See the [Alpaca quote size contract](https://docs.alpaca.markets/us/reference/stockquotesingle-1) and
+[IEX round-lot rule filing](https://www.sec.gov/files/rules/sro/iex/2025/34-104194.pdf).
+
+### Pure ETF development replay
+
+Acquire QQQ, SMH and SPY in the same pinned IEX dataset. Include the 42 calendar days preceding the first
+execution session. Finish the dataset by 2023-12-29. For the history export, supply `modeledAlphaProtocolHash`
+from the frozen Pure ETF strategy binding and the verified historical quote lot sizes. The exporter reads the
+independently hashed prior-session bar chunks and binds the calendar, chunk hashes and reduced inputs to the
+same receipt as the execution tape. It retains the coverage rules for regular and early-close sessions.
+
+Use `bayn.backtest.v14` with that receipt, the same strategy binding and exact regular execution sessions, and
+`latencyStress: null`. The normal backtest command recomputes each trailing baseline from strictly earlier
+sessions and makes it available at the modeled session open. Missing coverage remains visible in the replay.
+Reports use `bayn.backtest-report.v13` and cite the source receipt as modeled evidence. Each order includes its
+final execution evaluation count. Read the full evaluation history from the hash-bound `passes.ndjson.gz`
+journal, which stores the append-only deltas per order. Registered latency assessments retain their
+restorable broker checkpoints and require original observation or preparation witnesses. Keep captures and
+receipts in the existing private research storage.
 
 Historical tables retain dataset versions without the live archive TTL. Each row carries dataset/query identity,
 provider, feed, event time, and retrieval time. REST is explicitly `REST_AS_OF_RETRIEVAL` and original stream
@@ -2696,9 +2803,9 @@ None of these charts replace the durable writer fence, capital grant, broker con
 
 ### Property tests and structured fuzzing
 
-`bun run --cwd services/bayn test:property` runs the fixed seed `20261003` with 100 generated cases per property
-(20 for full streaming snapshots and acceptance bootstraps). These tests also run in the normal `test` command and
-existing Bayn CI gate.
+`bun run --cwd services/bayn test:property` uses the fixed seed `20261003`. Most properties default to 100 cases.
+More expensive campaigns, including acceptance bootstraps and verified alpha decisions, use 20 or 30 cases by
+default. These tests also run in the normal `test` command and existing Bayn CI gate.
 The generators produce valid archive rows, source envelopes, risk entries, and partial-fill lifecycles before
 mutating them. They cover strict decoding and recovery after rejection, canonical evidence identity, physical
 row-order-independent retained replay, one-atom quantity and one-micro notional boundaries, cash and cost-basis conservation,
@@ -2709,6 +2816,12 @@ and observed crypto coin/cash fee bounds with stable ledger identities across re
 Sparse history generators vary real completed-bar coverage and late historical arrivals, require the latest
 candidate and benchmark minute, reject future arrivals, and reproduce immutable snapshot evidence and common
 momentum references. First-minute exchange queries clamp history to the actual session open.
+Posted cash fee tests distinguish a retryable settlement wait from a real cash discrepancy, down to one micro-dollar.
+The v46 command model drives the replay broker through partial fills, rejects, retries, restarts and flattening.
+It supplies venue PATCH responses to the production stop-replacement and lineage checks. Live roster tests exercise
+Bayn’s aggregate 30-symbol IEX admission limit, not the upstream WebSocket. Calendar tests use provider regular
+closes across half-days and DST changes. Intraday tests mutate future bars and check decision identity, finite
+weights and funded protection under extreme prices, volumes and spreads.
 All data is synthetic; no broker, database, or live account is contacted.
 
 Run a longer, reproducible 1,000-case-per-property campaign with a new seed:

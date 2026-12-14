@@ -4,7 +4,7 @@ import { Data, Result, Schema } from 'effect'
 
 import { Profile } from '@/src/strategy/macro-etf-core/policy'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
-import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { isQueuedTimeInForce, Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import { cents, overnightCapCents } from '@/tools/macro-canary-runner/planner'
 
 export enum RunnerProfile {
@@ -15,7 +15,6 @@ export enum RunnerProfile {
 
 const isProfile = Schema.is(Schema.Enum(RunnerProfile))
 const isMode = Schema.is(Schema.Enum(Mode))
-const isTif = Schema.is(Schema.Enum(TimeInForce))
 const isAccountId = Schema.is(AccountId)
 
 export const intradaySymbols = ['QQQ', 'SMH'] as const
@@ -33,7 +32,7 @@ export const usage = [
   'Usage: bun services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts --output <new-receipt.json>',
   '  [--profile F2|F4|F2_F4_EQUAL] [--exclude-symbols QQQ,SMH] [--capital-budget-usd 50000]',
   '  [--tif opg|day] [--mode shadow|paper-submit] [--confirm-paper-account <uuid>]',
-  '  Use --exclude-symbols "" only with verified isolated shadow credentials.',
+  '  Use --exclude-symbols "" only with verified isolated paper credentials.',
 ].join('\n')
 
 export const parseOptions = (args: readonly string[]) =>
@@ -56,15 +55,15 @@ export const parseOptions = (args: readonly string[]) =>
       catch: () => failure('config', usage),
     })
     const { mode, profile, tif, output, 'confirm-paper-account': accountId, 'capital-budget-usd': budget } = values
-    const isolatedShadow = mode === Mode.Shadow && values['exclude-symbols'] === ''
-    const exclusions = isolatedShadow
+    const isolatedAccount = values['exclude-symbols'] === ''
+    const exclusions = isolatedAccount
       ? []
       : values['exclude-symbols'].split(',').map((symbol) => symbol.trim().toUpperCase())
     if (
       new Set(tokens.map((token) => (token.kind === 'option' ? token.name : ''))).size !== tokens.length ||
       !isProfile(profile) ||
       !isMode(mode) ||
-      !isTif(tif) ||
+      !isQueuedTimeInForce(tif) ||
       output === undefined ||
       output.trim().length === 0 ||
       exclusions.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||
@@ -86,7 +85,7 @@ export const parseOptions = (args: readonly string[]) =>
       tif,
       output,
       confirmPaperAccount: accountId,
-      excludeSymbols: isolatedShadow ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
+      excludeSymbols: isolatedAccount ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
       capitalBudgetCents,
     }
   })

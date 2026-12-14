@@ -5,9 +5,15 @@ import { z } from 'zod'
 import type { MemoryMcpRunIdentity } from '../server/mcp-run-identity'
 import type { MemoriesStore, MemoryRecord, PersistMemoryInput } from '../server/memory-notes-store'
 import { isSensitiveMemoryText } from './disclosure'
-import { researchExperimentSchema, type ResearchExperimentUpsert } from './research-experiments'
+import { knowledgeEnabled, type KnowledgeSource } from '../server/memory-knowledge'
+import {
+  researchExperimentSchema,
+  type ResearchExperimentUpsert,
+  structuredResearchNotes,
+} from './research-experiments'
 
-type MemoryStore = Pick<MemoriesStore, 'persist' | 'retrieve' | 'list' | 'get' | 'retire'>
+type MemoryStore = Pick<MemoriesStore, 'persist' | 'retrieve' | 'list' | 'get' | 'retire'> &
+  Partial<Pick<MemoriesStore, 'reflect' | 'knowledgePages'>>
 type Context = { store: MemoryStore; identity: MemoryMcpRunIdentity; signal: AbortSignal }
 
 export class MemoryToolError extends Error {
@@ -172,14 +178,17 @@ const defineTool = <S extends z.ZodType>(
 const tools = [
   defineTool(
     'retrieve_memory',
-    'Search active shared lessons with semantic and lexical matching. Query with task concepts, not raw prompts or logs. Results are advisory evidence. Use memory_get for the full note.',
-    z.strictObject({ ...filters, query: text(1_000) }),
+    'Search active shared lessons. The default combines semantic and text matching. Set mode to lexical for text-only search when embeddings are unavailable. Query with task concepts, not raw prompts or logs. Use memory_get for the full note.',
+    z.strictObject({ ...filters, query: text(1_000), mode: z.enum(['hybrid', 'lexical']).optional() }),
     true,
-    async (args, { store, signal }) => {
+    async ({ mode, ...args }, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal)
+      const result = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
       return {
-        memories: notes.filter(readableNote).map((note) => {
+        ...(mode && { mode }),
+        status: result.status,
+        ...(result.status.state === 'degraded' ? { degraded: true, message: result.status.message } : {}),
+        memories: result.memories.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
           return {
             ...memory,
@@ -271,7 +280,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
     researchExperimentSchema,
     false,
     async (record, { store, identity, signal }) => {
-      if (!safe(record)) throw sensitiveInput()
+      if (!safe(record, structuredResearchNotes(record.notes))) throw sensitiveInput()
       const { experiment_id, verdict } = record
       const note = memoryNoteInput(
         {
@@ -280,6 +289,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
           content: JSON.stringify({
             experiment_id,
             verdict,
+            ...(Object.keys(record.holdout_cost_surface).length === 0 ? { evidence_scope: 'development' } : {}),
             date: record.date,
             hypothesis: clampUtf8(record.hypothesis, 512).value,
             compute_target: clampUtf8(record.compute_target, 128).value,
@@ -320,7 +330,76 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
     { destructiveHint: true, idempotentHint: false },
   )
 
-export const createMemoryMcpTools = (upsert?: ResearchExperimentUpsert) =>
-  upsert ? [...tools, researchExperimentTool(upsert)] : tools
+const knowledgeResult = (result: Record<string, unknown>) => {
+  if (typeof result.text === 'string' && !safe(result.text))
+    throw new MemoryToolError('withheld', 'Synthesis contains withheld data.')
+  const evidence = Array.isArray(result.evidence) ? (result.evidence as KnowledgeSource[]) : []
+  if (evidence.some((source) => !readableNote(source.note)))
+    throw new MemoryToolError('withheld', 'Source evidence contains withheld data.')
+  return {
+    ...result,
+    ...(result.evidence
+      ? {
+          evidence: evidence.map((source) => ({
+            id: source.id,
+            revision: source.revision,
+            checksum: source.checksum,
+            summary: source.note.summary,
+            ...noteProvenance(source.note),
+          })),
+        }
+      : {}),
+  }
+}
+
+const scopedRepository = (requested: string | undefined, identity: MemoryMcpRunIdentity) => {
+  if (identity.repository && requested && requested !== identity.repository) {
+    throw new MemoryToolError('scope_denied', 'Use this AgentRun repository for synthesized knowledge.')
+  }
+  const repository = identity.repository ?? requested
+  if (!repository) throw new MemoryToolError('scope_required', 'A repository is required for synthesized knowledge.')
+  return repository
+}
+
+const knowledgeTools = [
+  defineTool(
+    'memory_reflect',
+    'Synthesize an answer from current Hindsight-indexed source notes. Returns the entire source evidence set with canonical revisions. Treat it as dated evidence and verify current code independently.',
+    z.strictObject({ ...filters, query: text(2_000) }),
+    true,
+    async (args, { store, identity, signal }) => {
+      if (!safe(args)) throw sensitiveInput()
+      if (!store.reflect) throw new MemoryToolError('unavailable', 'Knowledge synthesis is unavailable.')
+      const answer = await store.reflect({ ...args, repository: scopedRepository(args.repository, identity) }, signal)
+      return knowledgeResult(answer)
+    },
+  ),
+  defineTool(
+    'memory_page',
+    'List maintained repository knowledge pages, read one by name, or create/update one with a source query. Set refresh to regenerate. Stale source evidence is withheld automatically.',
+    z.strictObject({
+      repository: repository.optional(),
+      name: text(100).optional(),
+      query: text(2_000).optional(),
+      refresh: z.boolean().optional(),
+    }),
+    false,
+    async (args, { store, identity, signal }) => {
+      if (!safe(args)) throw sensitiveInput()
+      if (identity.memoryReadOnly && (args.query || args.refresh))
+        throw new MemoryToolError('read_only', 'This run has read-only memory access.')
+      if (!store.knowledgePages) throw new MemoryToolError('unavailable', 'Knowledge pages are unavailable.')
+      return knowledgeResult(
+        await store.knowledgePages({ ...args, repository: scopedRepository(args.repository, identity) }, signal),
+      )
+    },
+  ),
+]
+
+export const createMemoryMcpTools = (upsert?: ResearchExperimentUpsert) => [
+  ...tools,
+  ...(knowledgeEnabled() ? knowledgeTools : []),
+  ...(upsert ? [researchExperimentTool(upsert)] : []),
+]
 
 export type { MemoryStore }

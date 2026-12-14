@@ -2462,8 +2462,9 @@ describe('closing market-data fallback boundaries', () => {
     const priceAtoms = String(BigInt(priceMicros) * 1000n)
     const signedQuantity = short ? -BigInt(quantityAtoms) : BigInt(quantityAtoms)
     const costBasisMicros = String((signedQuantity * BigInt(priceAtoms)) / 1_000_000_000_000n)
+    const holdMs = native.protocol.maximumHoldingMinutes * 60_000
     const observedAt = new Date(
-      Date.parse(at) + (beforeHoldingDeadline ? 899_999 : timedExit ? 900_000 : 60_000),
+      Date.parse(at) + (beforeHoldingDeadline ? holdMs - 1 : timedExit ? holdMs : 60_000),
     ).toISOString()
     const facts = factsAt(observedAt, true)
     const state = {
@@ -2507,8 +2508,7 @@ describe('closing market-data fallback boundaries', () => {
           profitExitRequested: scenario === 'profit' || scenario === 'short-profit' || profitHoldDeadline,
           brokerState: heldFacts.brokerState,
         },
-        observedAt:
-          beforeHoldingDeadline && maximumHold ? new Date(Date.parse(at) + 900_000).toISOString() : observedAt,
+        observedAt: beforeHoldingDeadline && maximumHold ? new Date(Date.parse(at) + holdMs).toISOString() : observedAt,
         trigger: {
           reason: maximumHold ? JevExitReason.MaximumHold : JevExitReason.ProtectionReleased,
         },

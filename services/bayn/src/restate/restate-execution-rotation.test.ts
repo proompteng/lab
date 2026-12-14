@@ -152,7 +152,7 @@ test.each(['before-projection', 'after-projection', 'before-watch', 'before-stat
       },
     } as unknown as ObjectContext
 
-    await expect(object.object.rotate(ctx, rotation)).rejects.toThrow('injected handoff interruption')
+    expect(object.object.rotate(ctx, rotation)).rejects.toThrow('injected handoff interruption')
     expect(state.active).toBe(true)
     if (failure !== 'before-schedule') expect(state).toBe(original)
     expect([...deliveries.values()]).toEqual(

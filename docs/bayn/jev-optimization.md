@@ -14,8 +14,12 @@ The protocol hash binds that string and the fixed question policy; compiled vari
 Question editing does not train Jev's weights.
 
 GEPA receives an explicit numeric objective and native failure diagnostics. Its evaluator uses the ordinary
-portfolio executable with a compiled data-only instruction replacement. Every execution pass is retained losslessly in `passes.ndjson.gz` as concatenated gzip members. Its byte hash,
-encoding and record count are bound into the native report. Full provider records remain separately retained.
+portfolio executable with a compiled data-only instruction replacement. Every execution pass is retained losslessly in
+`passes.ndjson.gz` as concatenated gzip members. For `gzip-members-json-lines-order-execution-deltas-v1`, each
+`bayn.backtest-pass.v1` row keeps the current order state and appends each order's `executions` to its previously decoded
+history. Key the history by `order.brokerOrderId` and check that `executionStart` equals its current length, starting
+at zero. Remove `executionStart` and the row's `schemaVersion` to recover the original pass. The native report binds
+the log's byte hash, encoding and record count. Full provider records remain separately retained.
 Native request/response hashes, rejected
 responses, costs, fills, cash, inventory, reconciliation and the compiler receipt are checked before fitness.
 A different choice, concentrated probability or plausible explanation is not financial improvement.
@@ -221,9 +225,9 @@ through the existing identity, authority and Kargo delivery contracts.
 
 ## Shared proposal model
 
-The editor uses Flamingo's `qwen38-flamingo`, backed by `nvidia/Qwen3.8-27B-NVFP4`, through
+The editor uses Flamingo's `qwen38-flash-next-flamingo`, backed by `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, through
 `http://flamingo.flamingo.svc.cluster.local/v1/chat/completions`. The model and tokenizer revisions are pinned to
-`482ca0f3832238542f8f5295dde86b5f22711d80`. Every accepted response must contain Flamingo's loaded serving identity
+`6c01ac378d22f6652c9f392c87700496eca8e5dc`. Every accepted response must contain Flamingo's loaded serving identity
 and the matching model name in the stream. The registered policy enables thinking with a 4,096-token output cap,
 temperature 0.6, top-p 0.95 and top-k 20. The complete wire response and actual usage remain in the immutable receipt.
 

@@ -44,7 +44,7 @@ test('crypto funding binds the inference ask instead of spending the adverse-pri
   expect(economics.maximumExitTakerFeeBps).toBe(25)
   expect(defaultJevProtocolDocument.maximumEntryQuoteDriftBps).toBe(5)
   expect(defaultJevProtocolDocument.maximumEntryLimitSlippageBps).toBe(5)
-  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(15)
+  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(45)
 })
 
 test('the equity inference-ask ceiling uses the same broker tick as its funded buy limit', () => {
@@ -119,7 +119,9 @@ test('the capped crypto order funds a source target that the former buy allowanc
       }),
     )
     if (economics === null) throw new Error('Expected a sized crypto order')
-    return Result.getOrThrow(makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n }))
+    return Result.getOrThrow(
+      makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n, capitalMicros: '100000000000' }),
+    )
   }
   expect(
     candidates({
@@ -159,7 +161,9 @@ test('an equity buy capped at its inference ask funds the observed target withou
       }),
     )
     if (economics === null) throw new Error('Expected a sized equity order')
-    return Result.getOrThrow(makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n }))
+    return Result.getOrThrow(
+      makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n, capitalMicros: '100000000000' }),
+    )
   }
   expect(
     candidates({

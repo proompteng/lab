@@ -8,9 +8,22 @@ export const SWARM_BRIDGE_ENV = [
   'AGENTS_SWARM_NAME',
   'AGENTS_SWARM_UID',
   'AGENTS_SWARM_TOKEN_PATH',
+  'AGENTS_SWARM_WORKSPACE_UID',
+  'AGENTS_SWARM_ATTEMPT',
+  'AGENTS_SWARM_OPERATION_ID',
   'AGENT_RUN_NAME',
   'AGENT_RUN_UID',
   'AGENT_RUN_NAMESPACE',
+]
+
+export const swarmDurableEnvVars = (input: {
+  workspaceUid: string
+  attemptGeneration: number
+  logicalOperationId: string
+}) => [
+  { name: 'AGENTS_SWARM_WORKSPACE_UID', value: input.workspaceUid },
+  { name: 'AGENTS_SWARM_ATTEMPT', value: String(input.attemptGeneration) },
+  { name: 'AGENTS_SWARM_OPERATION_ID', value: input.logicalOperationId },
 ]
 const command = { command: 'bun', args: [SWARM_BRIDGE_PATH] }
 

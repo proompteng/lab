@@ -28,6 +28,7 @@ export const policyCatalogSchema = z.object({
     z.object({
       kind: z.string(),
       workspaceScoped: z.boolean(),
+      adminManaged: z.boolean().optional(),
       relations: z.array(z.object({ name: z.string(), subjects: z.array(z.enum(['human', 'workload', 'workspace'])) })),
     }),
   ),

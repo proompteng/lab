@@ -375,6 +375,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
             Layer.succeed(KafkaMarketProjection, {
               startWakeups: () => Effect.void,
               check: Effect.void,
+              hasEntryFeature: () => Effect.succeed(true),
               read: () => Effect.succeed(withdrawn.cut),
               status: Effect.succeed({
                 epoch: 'fixture-epoch',
@@ -416,6 +417,7 @@ describePostgres('PostgreSQL streaming decision source evidence', () => {
             Layer.succeed(KafkaMarketProjection, {
               startWakeups: () => Effect.void,
               check: Effect.void,
+              hasEntryFeature: () => Effect.succeed(true),
               read: () => Effect.succeed(fixture.cut),
               status: Effect.succeed({
                 epoch: 'fixture-epoch',

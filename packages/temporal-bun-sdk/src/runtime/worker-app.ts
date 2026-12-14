@@ -32,7 +32,7 @@ export const createWorkerAppLayer = (options: WorkerAppLayerOptions = {}) =>
       .pipe(Layer.provide(configLayer))
       .pipe(Layer.provide(observabilityLayer))
     const resolvedWorkerOptions = workerConfig
-      ? ({ ...(options.worker ?? {}), config: workerConfig } satisfies WorkerRuntimeOptions)
+      ? ({ ...options.worker, config: workerConfig } satisfies WorkerRuntimeOptions)
       : options.worker
     const workerLayer = createWorkerRuntimeLayer(resolveWorkerLayerOptions(resolvedWorkerOptions))
       .pipe(Layer.provide(configLayer))

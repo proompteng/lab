@@ -13,6 +13,7 @@ import org.apache.kafka.common.errors.SaslAuthenticationException
 import org.apache.kafka.common.errors.TimeoutException
 import org.apache.kafka.common.errors.TopicAuthorizationException
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException
+import java.io.IOException
 
 enum class ReadinessErrorClass(
   val id: String,
@@ -21,6 +22,7 @@ enum class ReadinessErrorClass(
   Alpaca406SecondConnection("alpaca_406_second_connection"),
   Alpaca409InsufficientSubscription("alpaca_409_insufficient_subscription"),
   AlpacaAuth("alpaca_auth"),
+  AlpacaProxyTunnel("alpaca_proxy_tunnel"),
   OptionsEventStarvation("options_event_starvation"),
   KafkaAuth("kafka_auth"),
   KafkaMetadata("kafka_metadata"),
@@ -146,12 +148,20 @@ internal object ReadinessClassifier {
   }
 
   fun classifyAlpacaHandshakeFailure(exception: Throwable): ReadinessErrorClass? {
-    val responseException = exception.findCause<ResponseException>() ?: return null
-    return when (responseException.response.status.value) {
-      401, 403 -> ReadinessErrorClass.AlpacaAuth
-      406 -> ReadinessErrorClass.Alpaca406SecondConnection
-      else -> null
+    val responseException = exception.findCause<ResponseException>()
+    when (responseException?.response?.status?.value) {
+      401, 403 -> return ReadinessErrorClass.AlpacaAuth
+      406 -> return ReadinessErrorClass.Alpaca406SecondConnection
+      else -> Unit
     }
+    var cause: Throwable? = exception
+    while (cause != null) {
+      if (cause is IOException && cause.message == "Can not establish tunnel connection") {
+        return ReadinessErrorClass.AlpacaProxyTunnel
+      }
+      cause = cause.cause
+    }
+    return null
   }
 
   fun classifyKafkaFailure(

@@ -96,11 +96,17 @@ do not replace an AgentRun proof.
 
 ### AgentRun triage access
 
-`codex-agent` and `google-agent` in `agents` use dedicated accounts bound only to the `agentrun-triage` ClusterRole.
-The kubelet projects their normal Kubernetes API tokens. Codex keeps its separate Auto Ontology token.
+In `agents`, `codex-auto-ontology-runner` and `agy-ultra` share the dedicated read-only `agentrun-triage` binding
+(in addition to `agentrun-cluster-reader`, which excludes Secrets and interactive pod subresources).
+Both ServiceAccounts keep `automountServiceAccountToken: false`; their `AgentProvider` workloads opt into
+`automountServiceAccountToken: true` so kubelet mounts the in-cluster Kubernetes API token alongside their
+independent audience-bound MCP tokens. The shared runner image bundles `kubectl` for read-only cluster, Argo CD,
+and Kargo diagnostics.
+Use `agentctl run submit --agent agy-ultra --runtime job` for personal Antigravity subscription runs. The runner
+keeps its read-only session seed, ADC disabled, and owner-only admission isolation.
 The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
-to explicit query paths. It sets the Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and
-administration services are not replaced.
+to explicit query paths from `agents-auto-ontology-mcp-gateway` and `codex`/`agy-ultra` AgentRun Pods. It sets the
+Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and administration services are not replaced.
 
 For an authorized rollout, promote the Agents image and manifests together through Kargo. Verify the query Deployment
 and the two triage NetworkPolicies are present before syncing the reviewed kube-router revision that excludes these
@@ -149,11 +155,6 @@ Render and lint the chart locally:
 helm lint charts/agents
 helm template agents charts/agents --namespace agents
 ```
-
-The local helper `packages/scripts/src/agents/deploy-service.ts` may build and apply a
-local service for isolated development. It is not a production release path and must not
-be pointed at the production `agents` namespace. Use `bun run packages/scripts/src/agents/deploy-service.ts`
-only with an explicitly disposable namespace and local values.
 
 The Application renders `argocd/applications/agents` with Kustomize's Helm integration and
 the production overlay. For a source-backed render matching Argo:

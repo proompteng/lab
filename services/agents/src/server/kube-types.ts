@@ -123,11 +123,9 @@ const normalizeKubeErrorMessage = (error: unknown) => {
 }
 
 const isNotFound = (error: unknown) => {
-  if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 404) {
-    return true
-  }
-  const message = normalizeKubeErrorMessage(error).toLowerCase()
-  return message.includes('not found') || message.includes('notfound')
+  // Absence can authorize cleanup. Transport errors such as ENOTFOUND are not evidence of it.
+  const response = asRecord(error)
+  return response?.code === 404 || response?.statusCode === 404
 }
 
 export const isKubeConflict = (error: unknown) => {

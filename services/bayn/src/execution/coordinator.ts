@@ -35,7 +35,7 @@ import {
   type ExpiredEntryCancellationAdmission,
   type MutationEvent,
 } from './mutations/model'
-import type { WriterFenceError } from './writer-fence'
+import { withWriterFence, type WriterFence, type WriterFenceError } from './writer-fence'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 
 import { withObservedStage } from '../telemetry'
@@ -194,14 +194,8 @@ const persistSubmitDecision = (
 ) =>
   Match.value(decision).pipe(
     Match.tagsExhaustive({
-      SubmitAccepted: ({ brokerOrderId, evidence, terminalOutcome }) =>
-        services.mutations.submitAccepted(
-          started.intentId,
-          started.requestHash,
-          brokerOrderId,
-          evidence,
-          terminalOutcome,
-        ),
+      SubmitAccepted: ({ order, evidence, terminalOutcome }) =>
+        services.mutations.submitAccepted(started.intentId, started.requestHash, order, evidence, terminalOutcome),
       SubmitRejected: ({ evidence }) =>
         services.mutations.submitRejected(started.intentId, started.requestHash, evidence),
       SubmitDenied: ({ denialReason }) => denyStartedSubmit(services.mutations, started, denialReason),
@@ -227,7 +221,7 @@ const submitToBroker = (
   request: DryRunSubmitDecision['request'],
 ) => {
   const submittedIntent: Intent = { ...intent, state: IntentState.IoStarted }
-  return services.broker.submit(submittedIntent).pipe(
+  return Effect.suspend(() => services.broker.submit(submittedIntent)).pipe(
     Effect.matchCauseEffect({
       onFailure: (cause): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError> => {
         const reason = cause.reasons.length === 1 ? cause.reasons[0] : undefined
@@ -256,6 +250,7 @@ const submitToBroker = (
           decideSubmitSuccess(submittedIntent, { requestHash: started.requestHash, request }, receipt),
         ),
     }),
+    withWriterFence,
   )
 }
 
@@ -264,13 +259,15 @@ const continueStartedSubmit = (
   approved: StoredIntent,
   started: MutationEvent,
   request: DryRunSubmitDecision['request'],
-): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError> =>
+): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError, WriterFence> =>
   Clock.currentTimeMillis.pipe(
     Effect.flatMap(
-      (currentTimeMillis): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError> => {
+      (
+        currentTimeMillis,
+      ): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError, WriterFence> => {
         // Admission committed the exact request and APPROVED -> IO_STARTED transition. PostgreSQL makes the intent
         // terms and bound decision immutable; only time needs rechecking here. The final broker guard still rereads
-        // live state under its own writer fence before transmission.
+        // live state under the writer fence shared with receipt persistence.
         const validation = validateActiveSubmitRiskDecision(approved, currentTimeMillis, 'final submission')
         if (Result.isSuccess(validation)) return submitToBroker(services, validation.success.intent, started, request)
         return validation.failure._tag === 'ExpiredRiskDecision'
@@ -508,7 +505,7 @@ const persistRecoveryDecision = (
   recoveryObservationRequiresPersistence(current, decision)
     ? Match.value(decision).pipe(
         Match.tagsExhaustive({
-          RecoveryFound: ({ brokerOrderId, evidence, terminalOutcome }) =>
+          RecoveryFound: ({ brokerOrderId, evidence, terminalOutcome, order }) =>
             services.mutations.recoveryFound(
               intentId,
               operation,
@@ -516,6 +513,7 @@ const persistRecoveryDecision = (
               brokerOrderId,
               evidence,
               terminalOutcome,
+              order,
             ),
           RecoveryNotFound: ({ evidence }) =>
             services.mutations.recoveryNotFound(intentId, operation, requestHash, evidence),

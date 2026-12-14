@@ -85,7 +85,7 @@ class ChatStateStoreError extends Error {
 }
 
 const sseError = (payload: unknown, status = 400) => {
-  recordSseError('chat', status >= 500 ? 'server' : 'client')
+  recordSseError(status >= 500 ? 'server' : 'client')
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -167,9 +167,6 @@ const resolveChatClientKind = (request: Request, hasOpenWebUIChatId: boolean): C
 const WORKTREE_DIR_NAME = '.worktrees'
 const WORKTREE_NAME_PATTERN = /^[a-z0-9-]+$/
 const TRADE_EXECUTION_DIR_NAME = 'torghut'
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const isErrno = (error: unknown): error is NodeJS.ErrnoException =>
   typeof error === 'object' && error !== null && 'code' in error
@@ -382,7 +379,7 @@ const toSseResponse = (
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      recordSseConnection('chat', 'opened')
+      recordSseConnection('opened')
       let aborted = false
       let controllerClosed = false
       let activeTurnId: string | null = null
@@ -493,7 +490,7 @@ const toSseResponse = (
         } finally {
           controllerClosed = true
           if (!connectionClosed) {
-            recordSseConnection('chat', 'closed')
+            recordSseConnection('closed')
             connectionClosed = true
           }
         }
@@ -756,7 +753,7 @@ const toSseResponse = (
         }
       } catch (error) {
         const normalized = normalizeStreamError(error)
-        recordSseError('chat', 'internal')
+        recordSseError('internal')
         if (persistRenderBlobs) {
           const frames = session.onInternalError({
             message: typeof normalized.message === 'string' ? normalized.message : safeJsonStringify(normalized),

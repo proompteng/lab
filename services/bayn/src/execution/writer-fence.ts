@@ -61,7 +61,7 @@ const decodeFailure = (operation: 'acquire' | 'check' | 'transaction', cause: un
 const acquire = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   const transactionPermit = yield* Semaphore.make(1)
-  let activeConnection: Connection | undefined
+  let ownedTransaction: readonly [Connection, number] | undefined
   const acquireTransactionLease = (connection: Connection, operation: 'check' | 'transaction') =>
     Effect.gen(function* () {
       const rows = yield* connection
@@ -125,11 +125,11 @@ const acquire = Effect.gen(function* () {
                   withObservedStage('bayn.postgres.connection-acquire', { dependency: 'postgresql' }),
                 ),
               )
-              activeConnection = connection
+              const transaction = [connection, 0] as const
               const transactionSemaphore = Semaphore.makeUnsafe(1)
               const inTransaction = <B, E3, R3>(work: Effect.Effect<B, E3, R3>) =>
                 work.pipe(
-                  Effect.provideService(sql.transactionService, [connection, 0]),
+                  Effect.provideService(sql.transactionService, transaction),
                   Effect.provideService(sql.transactionSemaphoreService, transactionSemaphore),
                 )
               let exit: Exit.Exit<A, E | WriterFenceError> = yield* Effect.exit(
@@ -139,8 +139,10 @@ const acquire = Effect.gen(function* () {
                     withObservedStage('bayn.postgres.begin', { dependency: 'postgresql' }),
                     Effect.andThen(acquireTransactionLease(connection, operation)),
                     Effect.andThen(checkHeld(connection, operation)),
-                    Effect.andThen(effect),
-                    inTransaction,
+                    Effect.andThen(() => {
+                      ownedTransaction = transaction
+                      return inTransaction(effect)
+                    }),
                   ),
                 ),
               )
@@ -182,6 +184,7 @@ const acquire = Effect.gen(function* () {
                   }
                 }
               }
+              ownedTransaction = undefined
               // BEGIN can succeed before its acknowledgment is lost. Roll back interrupted startup too.
               const finalized = yield* Effect.exit(
                 connection.executeUnprepared(commit ? 'COMMIT' : 'ROLLBACK', [], undefined).pipe(
@@ -201,7 +204,7 @@ const acquire = Effect.gen(function* () {
           ).pipe(
             Effect.ensuring(
               Effect.sync(() => {
-                activeConnection = undefined
+                ownedTransaction = undefined
               }),
             ),
           ),
@@ -218,18 +221,22 @@ const acquire = Effect.gen(function* () {
       Effect.flatMap(
         Option.match({
           onNone: () => runTransaction('transaction', effect, finalize),
-          onSome: ([transactionConnection]) =>
-            finalize !== undefined
-              ? Effect.fail(
-                  new WriterFenceError({
-                    failure: 'unavailable',
-                    operation: 'transaction',
-                    message: 'Prepared finalization requires an independently owned writer transaction',
-                  }),
-                )
-              : transactionConnection === activeConnection
-                ? checkHeld(transactionConnection, 'transaction').pipe(Effect.andThen(effect))
-                : runTransaction('transaction', effect),
+          onSome: (current) => {
+            if (finalize !== undefined)
+              return Effect.fail(
+                new WriterFenceError({
+                  failure: 'unavailable',
+                  operation: 'transaction',
+                  message: 'Prepared finalization requires an independently owned writer transaction',
+                }),
+              )
+            // A transaction lock survives all nested work. Only the exact scope installed after
+            // checkHeld can reuse that proof; a pooled connection alone is not a transaction.
+            if (current === ownedTransaction) return effect
+            return current[0] === ownedTransaction?.[0]
+              ? checkHeld(current[0], 'transaction').pipe(Effect.andThen(effect))
+              : runTransaction('transaction', effect)
+          },
         }),
       ),
     )

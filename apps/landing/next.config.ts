@@ -6,6 +6,11 @@ const nextConfig: NextConfig = {
   output: 'standalone',
   experimental: {
     useTypeScriptCli: true,
+    // The read-only inspector cannot attach to the dev server's WebSocket.
+    // Keep the React debug stream out of the local design preview's first render.
+    ...(process.env.TENGRI_LOCAL_PREVIEW === '1' ? { reactDebugChannel: false } : {}),
+    // A resumed guest can have an incomplete on-disk task graph. Keep preview HMR in memory.
+    turbopackFileSystemCacheForDev: process.env.TENGRI_LOCAL_PREVIEW !== '1',
   },
   transpilePackages: ['@proompteng/design'],
   async headers() {

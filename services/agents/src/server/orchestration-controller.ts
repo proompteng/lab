@@ -8,6 +8,7 @@ import { resolveBooleanFeatureToggle } from './feature-flags'
 import { createKubeGateway, type KubeGateway } from './kube-gateway'
 import { startResourceWatch } from './kube-watch'
 import { asRecord, asString, readNested } from './primitives'
+import { assertProviderAllowedForControlPlaneSubmission } from './provider-auth/control-plane-guard'
 import { createKubernetesClient, RESOURCE_MAP } from './kube-types'
 import { shouldApplyStatus } from './status-utils'
 import {
@@ -1012,6 +1013,7 @@ const submitAgentRunStep = async (
     },
   }
 
+  await assertProviderAllowedForControlPlaneSubmission(kube, namespace, agentRefName)
   const applied = await kube.apply(resource)
   const repo = resolveRepositoryFromParameters(parameters)
   const orchestrationMetadata = asRecord(orchestrationRun.metadata) ?? {}

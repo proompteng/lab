@@ -55,7 +55,7 @@ func TestRPCReadsCanonicalWorkspaceLinkThroughSignedAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	client, _ := rpcTestClient(t, api)
-	result, err := client.ReadFile(rpcTestContext(t), &pb.Path{Path: "/workspace/lab/README.md"})
+	result, err := client.ReadFile(rpcTestContext(t), &pb.FileRead{Path: "/workspace/lab/README.md"})
 	if err != nil {
 		t.Fatalf("signed canonical README preview: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestRPCMetadataDoesNotEnumerateSiblingsAndPreservesConfinement(t *testing.T
 	if err != nil || entry.Path != "/workspace/README.md" || entry.Directory || entry.Size != 8 || entry.ModifiedAt == "" {
 		t.Fatalf("direct file metadata: %v %v", entry, err)
 	}
-	read, err := client.ReadFile(ctx, &pb.Path{Path: "/workspace/README.md"})
+	read, err := client.ReadFile(ctx, &pb.FileRead{Path: "/workspace/README.md"})
 	if err != nil || string(read.Content) != "readable" {
 		t.Fatalf("direct file read: %v %v", read, err)
 	}
@@ -217,7 +217,7 @@ func TestRPCFileBytesRevisionAndConfinement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	read, err := client.ReadFile(ctx, &pb.Path{Path: "/workspace/binary.dat"})
+	read, err := client.ReadFile(ctx, &pb.FileRead{Path: "/workspace/binary.dat"})
 	if err != nil || !bytes.Equal(read.Content, content) || read.Revision != written.Revision {
 		t.Fatalf("binary round trip: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestRPCFileBytesRevisionAndConfinement(t *testing.T) {
 		t.Fatalf("revision conflict details = %v", conflict.Details())
 	}
 	for _, path := range []string{"/workspace/.tengri/private", "/workspace/.codex/private"} {
-		if _, err := client.ReadFile(ctx, &pb.Path{Path: path}); status.Code(err) != codes.NotFound {
+		if _, err := client.ReadFile(ctx, &pb.FileRead{Path: path}); status.Code(err) != codes.NotFound {
 			t.Fatalf("hidden path %s: %v", path, err)
 		}
 	}

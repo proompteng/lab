@@ -40,7 +40,7 @@ const MAX_WEBSOCKET_WRITE_BUFFER: usize = 16 << 20;
 const PREVIEW_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_COOKIE: &str = "__Host-tengri_preview";
-const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
+pub(crate) const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
 const PREVIEW_SESSION_LABEL_LENGTH: usize = 24;
 const PREVIEW_SESSION_MARKER: &str = "{session}";
 const TERMINAL_TICKET_PROTOCOL_PREFIX: &str = "tengri.ticket.";
@@ -51,34 +51,7 @@ mod terminal_rpc;
 const PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("preview_bootstrap.js");
 const OPEN_PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("open_preview_bootstrap.js");
 const PREVIEW_DESKTOP_ORIGIN_MARKER: &str = "__TENGRI_DESKTOP_ORIGIN_JSON__";
-const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = r#"(() => {
-  const channel = 'tengri-preview-v1';
-  const desktopOrigin = __TENGRI_DESKTOP_ORIGIN_JSON__;
-  const match = window.location.hostname.match(/^tengri-([a-z0-9]{24})\./);
-  if (!match || window.parent === window) return;
-  const sessionId = match[1];
-  const send = (message) => window.parent.postMessage({ channel, sessionId, ...message }, desktopOrigin);
-  const notify = (mode) => send({ type: 'navigation', mode, url: window.location.href });
-  for (const [method, mode] of [['pushState', 'push'], ['replaceState', 'replace']]) {
-    const original = window.history[method];
-    window.history[method] = function (...args) {
-      const result = Reflect.apply(original, this, args);
-      queueMicrotask(() => notify(mode));
-      return result;
-    };
-  }
-  window.addEventListener('pageshow', () => notify('load'));
-  window.addEventListener('popstate', () => notify('load'));
-  window.addEventListener('hashchange', () => notify('load'));
-  window.addEventListener('keydown', (event) => {
-    const key = event.key.toLowerCase();
-    if (!event.metaKey || event.altKey || event.ctrlKey || event.shiftKey || !['l', 'r', 't', 'w'].includes(key)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    send({ type: 'shortcut', key });
-  }, true);
-})();
-"#;
+const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = include_str!("preview_bridge.js");
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -137,9 +110,11 @@ impl GatewayState {
         &self,
         session: &PreviewSessionRecord,
         target: &str,
+        scope: crate::ofz::AuditScope,
     ) -> Result<crate::authz::WorkspaceAccess, tonic::Status> {
         let mut principal = session.principal.clone();
         principal.action = crate::ofz::proto::Action::PreviewAccess;
+        principal.audit_scope = scope;
         let access = self.authorization.access(
             &principal,
             &session.incarnation,
@@ -247,6 +222,19 @@ impl PreviewOrigin {
         self.template.replace(PREVIEW_SESSION_MARKER, session_id)
     }
 
+    pub(crate) fn app_origin(&self, slug: &str) -> String {
+        self.origin(slug).replacen("://tengri-", "://app-", 1)
+    }
+
+    fn publication_slug<'a>(&self, authority: &'a str) -> Option<&'a str> {
+        let slug = authority.strip_prefix("app-")?.split_once('.')?.0;
+        if slug.len() != 24 || !slug.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+            return None;
+        }
+        let origin = self.app_origin(slug);
+        (origin.split_once("://")?.1 == authority).then_some(slug)
+    }
+
     fn session_id(&self, authority: &str) -> Option<String> {
         let url = reqwest::Url::parse(&format!("http://{authority}")).ok()?;
         let host = url.host_str()?;
@@ -296,6 +284,10 @@ pub fn preview_router(state: GatewayState) -> Router {
         .route("/_tengri/vscode.js", get(serve_vscode_bridge_script))
         .route("/_tengri/preview/open", get(open_preview_session_bootstrap))
         .fallback(preview_host_proxy)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            published_app,
+        ))
         .with_state(state)
         .layer(axum::middleware::from_fn(
             crate::telemetry::response_trace_id,
@@ -305,6 +297,22 @@ pub fn preview_router(state: GatewayState) -> Router {
                 .make_span_with(crate::telemetry::RequestSpan)
                 .on_failure(crate::telemetry::http_failure),
         )
+}
+
+// Apply this host check before every private route, including bootstrap,
+// bridge scripts and the fallback. Public hosts never reach a guest.
+async fn published_app(
+    State(state): State<GatewayState>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    if let Some(authority) = request_authority(&request)
+        && let Some(slug) = state.preview_origin.publication_slug(&authority)
+    {
+        let origin = state.preview_origin.app_origin(slug);
+        return crate::publications::serve(state.tickets.database(), &origin, slug, request).await;
+    }
+    next.run(request).await
 }
 
 async fn readiness(State(state): State<GatewayState>) -> StatusCode {
@@ -408,8 +416,9 @@ async fn terminal_websocket(
         .collect::<Vec<_>>();
     let attachment = terminal_rpc::attachment(&terminal_id, &terminal_query);
     let rpc = guest.rpc.clone();
+    let claim = rpc.claim().clone();
     let activity = state.activity;
-    let agent_id = ticket.agent_id;
+    let bridge_access = access.clone();
     websocket
         .max_frame_size(MAX_WEBSOCKET_FRAME)
         .max_message_size(MAX_WEBSOCKET_MESSAGE)
@@ -417,7 +426,7 @@ async fn terminal_websocket(
         .protocols([protocol])
         .on_upgrade(move |socket| async move {
             tokio::select! {
-                _ = terminal_rpc::bridge(socket, rpc, attachment, activity, agent_id) => {},
+                _ = terminal_rpc::bridge(socket, rpc, attachment, activity, claim, bridge_access) => {},
                 _ = access.revoked() => {},
             }
         })
@@ -440,7 +449,10 @@ async fn open_preview(
         Ok(session) => session,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    if let Err(error) = state.preview_access(&session, "").await {
+    if let Err(error) = state
+        .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+        .await
+    {
         return status_response(error.code(), error.message());
     }
     let location = preview_launch_location(&state.preview_origin, &session.id, &session.token);
@@ -510,7 +522,10 @@ async fn preview_bootstrap(
         Ok(session) => session,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    if let Err(error) = state.preview_access(&session, "").await {
+    if let Err(error) = state
+        .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+        .await
+    {
         return status_response(error.code(), error.message());
     }
     let remaining = session
@@ -678,11 +693,17 @@ async fn preview_host_proxy(
         ),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let access = match state.preview_access(&session, &guest_uri).await {
+    let access = match state
+        .preview_access(
+            &session,
+            &guest_uri,
+            preview_request_audit_scope(request.method()),
+        )
+        .await
+    {
         Ok(access) => access,
         Err(error) => return status_response(error.code(), error.message()),
     };
-    state.activity.touch(&session.agent_id);
     let guest = match state
         .guests
         .for_agent(
@@ -698,6 +719,36 @@ async fn preview_host_proxy(
         }
     };
     let path = request.uri().path();
+    if let Some(name) = path.strip_prefix("/.tengri-previews/") {
+        let Some(hash) = name
+            .strip_suffix(".html")
+            .filter(|s| crate::guest::is_file_revision(s))
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if request.method() != Method::GET
+            || websocket.is_some()
+            || request.uri().query().is_some()
+            || crate::grpc::validate_preview_port(session.port.into()).is_err()
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // ReadFile has its own Ofz decision. Guest RPC validates the revision
+        // against the received bytes before we match it against the URL here.
+        let path = crate::grpc::preview_apps::snapshot_file(hash);
+        let file = match guest.read_file(&path).await {
+            Ok(file) if file.revision == hash => file,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if let Err(error) = access.require().await {
+            return status_response(error.code(), error.message());
+        }
+        return saved_preview(
+            &file.content,
+            &state.preview_origin.desktop_origin,
+            &state.preview_origin.origin(&session.id),
+        );
+    }
     if session.port == crate::guest::EDITOR_PORT
         && path == "/_tengri/editor-bridge"
         && request.uri().query() != Some(format!("session={}", session.id).as_str())
@@ -711,7 +762,7 @@ async fn preview_host_proxy(
             .replacen("http://", "ws://", 1);
         let token = guest.token().to_owned();
         let activity = state.activity.clone();
-        let agent_id = session.agent_id.clone();
+        let claim = guest.rpc.claim().clone();
         let mut admission_headers = guest.claim_headers.clone();
         let proof = match guest
             .rpc
@@ -747,12 +798,21 @@ async fn preview_host_proxy(
             websocket
         };
         let connection_span = tracing::Span::current();
+        let preview_path = path.to_owned();
+        let session_port = session.port;
         return websocket
             .on_upgrade(move |socket| {
                 async move {
+                    let renewal_access = access.clone();
                     let revoked = state.wait_for_preview_revocation(&session, &access);
                     tokio::select! {
-                        _ = bridge_open_websocket(socket, upstream, activity, agent_id) => {},
+                        _ = bridge_open_websocket(
+                            socket,
+                            upstream,
+                            activity,
+                            claim,
+                            Some((renewal_access, session_port, preview_path)),
+                        ) => {},
                         _ = revoked => {},
                     }
                 }
@@ -763,8 +823,41 @@ async fn preview_host_proxy(
     proxy_http(state, session, guest, target, request, access).await
 }
 
+fn preview_request_audit_scope(method: &http::Method) -> crate::ofz::AuditScope {
+    // Passive read-only fetches (and WebSocket GET handshakes) stay observational
+    // so background asset polling and lease reconnects do not silently extend
+    // interactive human sessions; HTTP writes retain distinct durable audits.
+    if matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    ) {
+        crate::ofz::AuditScope::Observation
+    } else {
+        crate::ofz::AuditScope::Submission
+    }
+}
+
 fn preview_bootstrap_document(desktop_origin: &str) -> axum::response::Response {
     preview_script_document(desktop_origin, "/_tengri/bootstrap.js", "Tengri Preview")
+}
+
+// Saved previews never proxy assets to the local development server. Only
+// the gateway bridge is external to the self-contained document.
+fn saved_preview(content: &[u8], desktop: &str, origin: &str) -> axum::response::Response {
+    let Some((body, _)) = inject_preview_script(content, "/_tengri/bridge.js") else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let policy = format!(
+        "default-src 'none'; script-src 'unsafe-inline' {origin}/_tengri/bridge.js; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors {desktop}"
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, policy)
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn preview_script_document(
@@ -901,6 +994,16 @@ async fn proxy_http(
     let status = upstream.status();
     let headers = upstream.headers().clone();
     let is_editor = session.port == crate::guest::EDITOR_PORT;
+    let browser_client = session.port == crate::guest::BROWSER_PORT
+        && parts.uri.path() == "/browser.js"
+        && request_method == Method::GET
+        && status == StatusCode::OK
+        && !headers.contains_key(header::CONTENT_ENCODING)
+        && headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|mime| mime.split(';').next() == Some("text/javascript"))
+        });
     let inject_bridge = session.port != crate::guest::BROWSER_PORT
         && should_inject_preview_bridge(&request_method, status, &headers);
     if let Err(error) = access.require().await {
@@ -920,7 +1023,12 @@ async fn proxy_http(
             })
         }
     }));
-    let (body, bridge_nonce) = if inject_bridge {
+    let bridge_path = if is_editor {
+        "/_tengri/vscode.js"
+    } else {
+        "/_tengri/bridge.js"
+    };
+    let (body, bridge_nonce) = if inject_bridge || browser_client {
         let bytes = match to_bytes(Body::from_stream(upstream_body), MAX_PROXY_BODY).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -931,16 +1039,24 @@ async fn proxy_http(
                     .into_response();
             }
         };
-        match inject_preview_script(
-            &bytes,
-            if is_editor {
-                "/_tengri/vscode.js"
-            } else {
-                "/_tengri/bridge.js"
-            },
-        ) {
-            Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
-            None => (Body::from(bytes), None),
+        if browser_client {
+            let mut script = bytes.to_vec();
+            script.push(b'\n');
+            script.extend_from_slice(
+                include_str!("browser_navigation.js")
+                    .replace(
+                        "__TENGRI_DESKTOP_ORIGIN_JSON__",
+                        &serde_json::to_string(state.preview_origin.desktop_origin.as_ref())
+                            .expect("desktop origin"),
+                    )
+                    .as_bytes(),
+            );
+            (Body::from(script), None)
+        } else {
+            match inject_preview_script(&bytes, bridge_path) {
+                Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
+                None => (Body::from(bytes), None),
+            }
         }
     } else {
         (Body::from_stream(upstream_body), None)
@@ -956,7 +1072,7 @@ async fn proxy_http(
     for (name, value) in &headers {
         if forward_response_header(name)
             && name != header::CACHE_CONTROL
-            && !(bridge_nonce.is_some() && stale_after_bridge_injection(name))
+            && !((browser_client || bridge_nonce.is_some()) && stale_after_bridge_injection(name))
         {
             if name == header::SET_COOKIE {
                 if let Ok(value) = value.to_str()
@@ -977,7 +1093,12 @@ async fn proxy_http(
                     let rewritten = bridge_nonce.as_deref().map_or_else(
                         || rewrite_frame_ancestors(value, &frame_ancestors),
                         |nonce| {
-                            rewrite_preview_content_security_policy(value, &frame_ancestors, nonce)
+                            rewrite_preview_content_security_policy(
+                                value,
+                                &frame_ancestors,
+                                nonce,
+                                &format!("{preview_origin}{bridge_path}"),
+                            )
                         },
                     );
                     if let Ok(value) = HeaderValue::from_str(&rewritten) {
@@ -1029,13 +1150,81 @@ async fn connect_upstream_websocket(
     Ok((upstream, selected_protocol))
 }
 
+const PREVIEW_SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(30);
+
+fn preview_websocket_message_is_human_input(
+    port: u16,
+    path: &str,
+    message: &TungsteniteMessage,
+) -> bool {
+    if port == crate::guest::BROWSER_PORT && path == "/websockify" {
+        let TungsteniteMessage::Binary(bytes) = message else {
+            return false;
+        };
+        // RFB client-to-server input messages: KeyEvent (4, 8B), PointerEvent (5, 6B),
+        // ClientCutText (6, >=8B), and QEMU Extended Key Event (255, submessage 0, 12B).
+        // Excludes passive FramebufferUpdateRequest (3), handshake, and keepalives.
+        return match bytes.first().copied() {
+            Some(4) => bytes.len() == 8,
+            Some(5) => bytes.len() == 6,
+            Some(6) => bytes.len() >= 8,
+            Some(255) => bytes.len() == 12 && bytes.get(1).copied() == Some(0),
+            _ => false,
+        };
+    }
+    if port == crate::guest::EDITOR_PORT && path == "/_tengri/editor-bridge" {
+        let TungsteniteMessage::Text(text) = message else {
+            return false;
+        };
+        return serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|kind| matches!(kind, "open" | "close" | "activity"))
+            })
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn preview_websocket_message_is_gateway_only(
+    port: u16,
+    path: &str,
+    message: &TungsteniteMessage,
+) -> bool {
+    if port != crate::guest::EDITOR_PORT || path != "/_tengri/editor-bridge" {
+        return false;
+    }
+    let TungsteniteMessage::Text(text) = message else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(|kind| kind == "activity")
+        })
+        .unwrap_or(false)
+}
+
 async fn bridge_open_websocket(
     mut browser: axum::extract::ws::WebSocket,
     upstream: UpstreamWebSocket,
     activity: ActivityTracker,
-    agent_id: String,
+    claim: crate::slot::Claim,
+    session_renewal: Option<(crate::authz::WorkspaceAccess, u16, String)>,
 ) {
+    type PendingSessionRenewal =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), tonic::Status>> + Send>>;
+
     let (mut upstream_write, mut upstream_read) = upstream.split();
+    let mut last_vm_activity = None;
+    let mut last_session_renewal: Option<std::time::Instant> = None;
+    let mut pending_session_renewal: Option<PendingSessionRenewal> = None;
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + PREVIEW_KEEPALIVE_INTERVAL,
         PREVIEW_KEEPALIVE_INTERVAL,
@@ -1043,6 +1232,26 @@ async fn bridge_open_websocket(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            result = async {
+                pending_session_renewal
+                    .as_mut()
+                    .expect("guarded by pending_session_renewal.is_some()")
+                    .await
+            }, if pending_session_renewal.is_some() => {
+                pending_session_renewal = None;
+                match result {
+                    Ok(()) => last_session_renewal = Some(std::time::Instant::now()),
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
             _ = keepalive.tick() => {
                 if browser.send(AxumMessage::Ping(Default::default())).await.is_err()
                     || upstream_write.send(TungsteniteMessage::Ping(Default::default())).await.is_err() {
@@ -1058,8 +1267,29 @@ async fn bridge_open_websocket(
                     AxumMessage::Pong(value) => TungsteniteMessage::Pong(value),
                     AxumMessage::Close(_) => TungsteniteMessage::Close(None),
                 };
-                if matches!(&message, TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_)) {
-                    activity.touch(&agent_id);
+                let mut gateway_only = false;
+                if let Some((access, port, path)) = session_renewal.as_ref() {
+                    gateway_only = preview_websocket_message_is_gateway_only(*port, path, &message);
+                    if pending_session_renewal.is_none()
+                        && preview_websocket_message_is_human_input(*port, path, &message)
+                        && last_session_renewal
+                            .is_none_or(|at| at.elapsed() >= PREVIEW_SESSION_RENEW_INTERVAL)
+                    {
+                        let renew_access = access.clone();
+                        pending_session_renewal =
+                            Some(Box::pin(async move { renew_access.renew_session().await }));
+                    }
+                }
+                if matches!(&message, TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_))
+                    && let Err(error) = activity
+                        .record_stream_activity(&claim, &mut last_vm_activity)
+                        .await
+                    && error.code() == tonic::Code::FailedPrecondition
+                {
+                    break;
+                }
+                if gateway_only {
+                    continue;
                 }
                 if upstream_write.send(message).await.is_err() { break; }
             }
@@ -1073,8 +1303,13 @@ async fn bridge_open_websocket(
                     TungsteniteMessage::Close(_) => AxumMessage::Close(None),
                     TungsteniteMessage::Frame(_) => continue,
                 };
-                if matches!(&message, AxumMessage::Text(_) | AxumMessage::Binary(_)) {
-                    activity.touch(&agent_id);
+                if matches!(&message, AxumMessage::Text(_) | AxumMessage::Binary(_))
+                    && let Err(error) = activity
+                        .record_stream_activity(&claim, &mut last_vm_activity)
+                        .await
+                    && error.code() == tonic::Code::FailedPrecondition
+                {
+                    break;
                 }
                 if browser.send(message).await.is_err() { break; }
             }
@@ -1247,8 +1482,34 @@ fn rewrite_preview_content_security_policy(
     policy: &str,
     desktop_origin: &str,
     nonce: &str,
+    bridge_url: &str,
 ) -> String {
-    let nonce_source = format!("'nonce-{nonce}'");
+    let allow_bridge = |sources: &mut Vec<String>| {
+        // CSP ignores 'unsafe-inline' once a nonce is present. Introducing
+        // one into an inline-enabled policy breaks framework hydration and
+        // event handlers. Preserve the policy and allow just our script URL
+        // if the current origin is not already allowed.
+        let has = |keyword: &str| sources.iter().any(|s| s.eq_ignore_ascii_case(keyword));
+        let inline = has("'unsafe-inline'")
+            && !has("'strict-dynamic'")
+            && !sources.iter().any(|s| {
+                let lower = s.to_ascii_lowercase();
+                ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+            });
+        if inline && has("'self'") {
+            return;
+        }
+        let allowed = if inline {
+            bridge_url.to_owned()
+        } else {
+            format!("'nonce-{nonce}'")
+        };
+        if !sources.contains(&allowed) {
+            sources.push(allowed);
+        }
+    };
     let mut directives = policy
         .split(';')
         .map(str::trim)
@@ -1280,9 +1541,7 @@ fn rewrite_preview_content_security_policy(
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if !sources.iter().any(|source| source == &nonce_source) {
-            sources.push(nonce_source.clone());
-        }
+        allow_bridge(&mut sources);
         *directive = format!("{name} {}", sources.join(" "));
     }
     if !has_script_policy && let Some(default_sources) = default_sources {
@@ -1290,7 +1549,7 @@ fn rewrite_preview_content_security_policy(
             .into_iter()
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .collect::<Vec<_>>();
-        sources.push(nonce_source);
+        allow_bridge(&mut sources);
         directives.push(format!("script-src {}", sources.join(" ")));
     }
     directives.push(format!("frame-ancestors {desktop_origin}"));
@@ -1418,6 +1677,8 @@ fn forward_response_header(name: &HeaderName) -> bool {
 mod editor_browser_fixture;
 #[cfg(test)]
 mod preview_transport_test;
+#[cfg(test)]
+mod publication_test;
 
 #[cfg(test)]
 mod tests {
@@ -1469,7 +1730,7 @@ mod tests {
         .expect("gateway state")
     }
 
-    async fn shared_gateway_state(client: Client) -> GatewayState {
+    pub(super) async fn shared_gateway_state(client: Client) -> GatewayState {
         let mut state = test_gateway_state(client);
         state.tickets = TicketStore::new(
             "https://tengri.proompteng.ai".into(),
@@ -1477,6 +1738,115 @@ mod tests {
         )
         .unwrap();
         state
+    }
+
+    #[test]
+    fn preview_websocket_message_classification_distinguishes_human_input_from_passive_frames() {
+        let browser = crate::guest::BROWSER_PORT;
+        let editor = crate::guest::EDITOR_PORT;
+
+        // Genuine RFB human inputs renew sessions.
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![4, 1, 0, 0, 0, 0, 0, b'a'].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![5, 1, 0, 10, 0, 20].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![6, 0, 0, 0, 0, 0, 0, 1, b'x'].into()),
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![255, 0, 0, 1, 0, 0, 0, 65, 0, 0, 0, 30].into()),
+        ));
+
+        // Passive RFB polling, handshake, keepalive, and malformed frames never renew sessions.
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(vec![3, 1, 0, 0, 0, 0, 4, 0, 3, 0].into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Binary(b"RFB 003.008\n".to_vec().into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            browser,
+            "/websockify",
+            &TungsteniteMessage::Ping(Default::default()),
+        ));
+
+        // Editor bridge open/close/activity renew; passive state/check polls do not.
+        // Activity signals stay gateway-only and are not forwarded to the guest extension.
+        let editor_open =
+            TungsteniteMessage::Text(r#"{"type":"open","id":"1","path":"/workspace/a.rs"}"#.into());
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_open,
+        ));
+        assert!(!preview_websocket_message_is_gateway_only(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_open,
+        ));
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"close","id":"1"}"#.into()),
+        ));
+        let editor_activity = TungsteniteMessage::Text(r#"{"type":"activity"}"#.into());
+        assert!(preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_activity,
+        ));
+        assert!(preview_websocket_message_is_gateway_only(
+            editor,
+            "/_tengri/editor-bridge",
+            &editor_activity,
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"state"}"#.into()),
+        ));
+        assert!(!preview_websocket_message_is_human_input(
+            editor,
+            "/_tengri/editor-bridge",
+            &TungsteniteMessage::Text(r#"{"type":"check","id":"1"}"#.into()),
+        ));
+    }
+
+    #[test]
+    fn preview_request_audit_scope_keeps_http_writes_as_submissions() {
+        for method in [http::Method::GET, http::Method::HEAD, http::Method::OPTIONS] {
+            assert_eq!(
+                preview_request_audit_scope(&method),
+                crate::ofz::AuditScope::Observation,
+                "{method}"
+            );
+        }
+        for method in [
+            http::Method::POST,
+            http::Method::PUT,
+            http::Method::PATCH,
+            http::Method::DELETE,
+        ] {
+            assert_eq!(
+                preview_request_audit_scope(&method),
+                crate::ofz::AuditScope::Submission,
+                "{method}"
+            );
+        }
     }
 
     fn preview_principal() -> crate::auth::Principal {
@@ -1507,7 +1877,10 @@ mod tests {
                 .await
                 .unwrap();
             let session = state.tickets.consume_preview(&first.token).await.unwrap();
-            let access = state.preview_access(&session, "").await.unwrap();
+            let access = state
+                .preview_access(&session, "", crate::ofz::AuditScope::Observation)
+                .await
+                .unwrap();
             let next = state
                 .tickets
                 .issue_browser(&owner, "agent", "desktop-connection-01")
@@ -1547,7 +1920,7 @@ mod tests {
         }
     }
 
-    async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
+    pub(super) async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
         router
             .oneshot(
                 Request::builder()
@@ -1692,6 +2065,7 @@ mod tests {
                 4321,
                 "/app?mode=dev",
                 "#editor",
+                "app-preview-window",
             )
             .await
             .expect("preview ticket");
@@ -1836,7 +2210,14 @@ mod tests {
                 .store(mode, std::sync::atomic::Ordering::SeqCst);
             let ticket = state
                 .tickets
-                .issue_preview(&preview_principal(), "agent-fixture", 3000, "/", "")
+                .issue_preview(
+                    &preview_principal(),
+                    "agent-fixture",
+                    3000,
+                    "/",
+                    "",
+                    "app-preview-window",
+                )
                 .await
                 .unwrap();
             let session = state.tickets.consume_preview(&ticket.token).await.unwrap();
@@ -2129,6 +2510,63 @@ mod tests {
         assert!(!bridge.contains(PREVIEW_DESKTOP_ORIGIN_MARKER));
     }
 
+    #[tokio::test]
+    async fn saved_previews_keep_the_bridge_but_require_a_self_contained_document() {
+        let response = saved_preview(
+            b"<!doctype html><html><head></head><body><script>render()</script></body></html>",
+            "https://desktop.example",
+            "https://app.example",
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("frame-ancestors https://desktop.example"));
+        assert!(policy.contains("default-src 'none'"));
+        assert!(policy.contains("https://app.example/_tengri/bridge.js"));
+        assert!(!policy.contains("'self'"));
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("data-tengri-preview-bridge")
+        );
+        assert_eq!(
+            saved_preview(&[255], "https://desktop.example", "https://app.example").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn preview_bridge_preserves_inline_bootstrap_without_loosening_restricted_policies() {
+        let bridge = "https://preview.example/_tengri/bridge.js";
+        let rewrite = |policy: &str| {
+            rewrite_preview_content_security_policy(
+                policy,
+                "https://desktop.example",
+                "abc",
+                bridge,
+            )
+        };
+        assert_eq!(
+            rewrite("script-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+            "script-src 'self' 'unsafe-inline'; frame-ancestors https://desktop.example"
+        );
+        assert_eq!(
+            rewrite("default-src 'unsafe-inline'"),
+            "default-src 'unsafe-inline'; script-src 'unsafe-inline' https://preview.example/_tengri/bridge.js; frame-ancestors https://desktop.example"
+        );
+        for source in ["'nonce-existing'", "'sha256-Zm9v'", "'strict-dynamic'"] {
+            assert_eq!(
+                rewrite(&format!("script-src-elem 'unsafe-inline' {source}")),
+                format!(
+                    "script-src-elem 'unsafe-inline' {source} 'nonce-abc'; frame-ancestors https://desktop.example"
+                )
+            );
+        }
+    }
+
     #[test]
     fn preview_bridge_nonce_preserves_script_policy_and_frame_isolation() {
         assert_eq!(
@@ -2136,6 +2574,7 @@ mod tests {
                 "default-src 'none'; script-src 'none'; script-src-elem https://cdn.example; frame-ancestors 'none'",
                 "https://proompteng.ai",
                 "nonce123",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'none'; script-src 'nonce-nonce123'; script-src-elem https://cdn.example 'nonce-nonce123'; frame-ancestors https://proompteng.ai",
         );
@@ -2144,6 +2583,7 @@ mod tests {
                 "default-src 'self'",
                 "https://proompteng.ai",
                 "nonce456",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'self'; script-src 'self' 'nonce-nonce456'; frame-ancestors https://proompteng.ai",
         );

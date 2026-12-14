@@ -57,12 +57,13 @@ its native tabs, history, address bar, cookies, JavaScript, forms, and downloads
 sandbox enabled. The display uses X11 at `:91`, resizes to the preview, and streams through
 [noVNC's RFB client](https://novnc.com/noVNC/docs/API.html). Mac Command shortcuts delivered to the preview map to
 Chromium's Linux Control shortcuts. The outer browser can reserve shortcuts such as Command-L; click the remote
-address bar to navigate. Text paste uses the browser's clipboard permission, and received text has an explicit copy
-control. The display does not forward audio.
+address bar to navigate. The preview forwards plain text from the browser's native paste event for the focused guest
+field. Received text has an explicit copy control. The display does not forward audio.
 
 ## Persistent installation
 
-The guest image includes a checksummed noVNC `1.7.0` client and bootstrap scripts. Playwright Core `1.59.1` selects
+The guest image bundles the pinned noVNC `1.7.0` viewer modules into one browser import. The original sources and
+license remain in the image. Playwright Core `1.59.1` selects
 the Chromium build. The first launch installs the engine under `~/.tengri/browser` from Microsoft's browser download
 service. APT verifies the Ubuntu graphics packages during the image build, and the image bundles the extracted
 libraries in `browser-runtime.tar.xz`. The guest keys its private retained-home installation by the archive's SHA-256
@@ -74,7 +75,10 @@ The compressed graphics bundle fits inside the private 1.5 GiB root filesystem w
 runtime resides on the retained home. The image build verifies cold extraction without network access, then
 validates the engine and extracted runtime through `browser-smoke`. A cold engine install requires network access to
 the pinned Playwright package and Chromium download service. Startup failures remain visible and retryable.
-Downloads use the owner's `Downloads` folder. Closing the desktop view does not erase the profile.
+On a retained installation, startup checks the Playwright package digest marker, selected browser revision,
+installation marker and executable link before skipping installation. The guest supervisor gives the display and
+browser a shared 30-second startup deadline after bootstrap. Downloads use the owner's `Downloads` folder.
+Closing the desktop view does not erase the profile.
 
 ## Agent computer tool
 

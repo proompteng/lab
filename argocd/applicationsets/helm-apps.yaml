@@ -21,7 +21,7 @@ spec:
                   namespace: kargo
                   repoUrl: ghcr.io/akuity/kargo-charts
                   chart: kargo
-                  version: 1.12.7
+                  version: 1.12.8
                   releaseName: kargo
                   enabled: "true"
                   managedNamespaceMetadata:
@@ -148,7 +148,7 @@ spec:
                   namespace: restate-operator
                   repoUrl: ghcr.io/restatedev
                   chart: restate-operator-crds
-                  version: 3.2.2
+                  version: 3.4.0
                   releaseName: restate-operator-crds
                   enabled: "true"
                   managedNamespaceMetadata:
@@ -169,12 +169,12 @@ spec:
                   namespace: restate-operator
                   repoUrl: ghcr.io/restatedev
                   chart: restate-operator-helm
-                  version: 3.2.2
+                  version: 3.4.0
                   releaseName: restate-operator
                   enabled: "true"
                   valuesObject:
                     installCrds: false
-                    version: 3.2.2
+                    version: 3.4.0
                     podSecurityContext:
                       seccompProfile:
                         type: RuntimeDefault

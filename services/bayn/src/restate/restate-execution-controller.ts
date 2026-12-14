@@ -23,7 +23,7 @@ import {
   executionControllerMaximumDeliveryAttempt,
   executionControllerMaximumRecoveryWindow,
   nextExecutionControllerRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionDeploymentActivation,
@@ -31,6 +31,7 @@ import {
   type ExecutionControllerState,
   type ExecutionControllerTick,
 } from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { sha256 } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerObservationOwnerStateSchema, brokerObservationJsonSerde } from './restate-broker-observations'
@@ -148,6 +149,70 @@ const ExecutionAdvanceFailureDiagnosticSchema = Schema.fromJsonString(
   }),
 )
 
+// Capital activation may wrap a private broker/database error. Classify only exact, source-owned
+// rejection messages; never retain the nested message, payload, stack, or arbitrary cause text.
+const capitalActivationFailureCategory = (
+  cause:
+    | {
+        readonly _tag?: unknown
+        readonly operation?: unknown
+        readonly message?: unknown
+      }
+    | undefined,
+): string | undefined => {
+  if (cause?._tag !== 'OperationalError' || cause.operation !== 'capital-activation') return undefined
+  switch (cause.message) {
+    case 'capital activation request strategy protocol does not match the current strategy':
+      return 'strategy-protocol-mismatch'
+    case 'capital activation request strategy identity does not match the current strategy':
+      return 'strategy-identity-mismatch'
+    case 'research capital request image repository does not match the current runtime':
+      return 'image-repository-mismatch'
+    case 'research capital request broker identity does not match the configured sandbox account':
+      return 'sandbox-broker-identity-mismatch'
+    case 'capital activation request is not bound to the current activation build':
+      return 'activation-build-mismatch'
+    case 'research capital preflight requires the exact empty sandbox account':
+      return 'sandbox-preflight-not-exact-empty'
+    case 'source-controlled capital risk policy is invalid':
+      return 'risk-policy-invalid'
+    case 'source-controlled capital risk policy hashing failed':
+      return 'risk-policy-hashing-failed'
+    case 'research capital request uses the image build contract risk policy':
+      return 'build-contract-risk-policy'
+    case 'research capital request is not bound to the current risk policy':
+      return 'risk-policy-mismatch'
+    case 'research capital pre-activation reconciliation was not exact':
+      return 'pre-activation-reconciliation-not-exact'
+    case 'research capital pre-activation reconciliation timed out':
+      return 'pre-activation-reconciliation-timeout'
+    case 'research capital pre-activation reconciliation failed':
+      return 'pre-activation-reconciliation-failed'
+    case 'research capital authority does not match this mandate':
+      return 'authority-mandate-mismatch'
+    case 'research capital current OBSERVE generation validation failed':
+      return 'observe-generation-validation-failed'
+    case 'research capital current OBSERVE generation changed during validation':
+      return 'observe-generation-changed'
+    case 'research capital source authority rearm failed':
+      return 'source-authority-rearm-failed'
+    case 'research capital source authority rearm did not return clear OBSERVE':
+      return 'source-authority-not-clear-observe'
+    case 'durable research capital history is missing':
+      return 'durable-capital-history-missing'
+    case 'durable capital recovery requires mutation-capable authority':
+      return 'durable-capital-authority-not-mutation-capable'
+    case 'research capital generation activation failed':
+      return 'generation-activation-failed'
+    case 'research capital activation did not return clear effective mutation authority':
+      return 'activation-authority-not-clear'
+    case 'execution generation preparation timed out':
+      return 'generation-preparation-timeout'
+    default:
+      return 'unclassified-capital-activation'
+  }
+}
+
 const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFailureDiagnostic => {
   if (cause instanceof restate.TerminalError) {
     const retained = Schema.decodeUnknownResult(
@@ -172,6 +237,7 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
       ? (candidate.cause as {
           readonly _tag?: unknown
           readonly failure?: unknown
+          readonly message?: unknown
           readonly operation?: unknown
         })
       : undefined
@@ -198,12 +264,16 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
     cause instanceof Error
       ? `${cause.name}:${cause.message}:${cause.stack ?? ''}`
       : `${typeof cause}:${Object.prototype.toString.call(cause)}:${String(cause)}`
+  const failureCauseCategory =
+    capitalActivationFailureCategory(nestedCause) ??
+    capitalActivationFailureCategory(candidate) ??
+    (typeof nestedCause?.failure === 'string' ? nestedCause.failure.slice(0, 80) : undefined)
   return {
     ...(typeof nestedCause?._tag === 'string' ? { failureCauseTag: nestedCause._tag.slice(0, 80) } : {}),
     ...(typeof nestedCause?.operation === 'string'
       ? { failureCauseOperation: nestedCause.operation.slice(0, 80) }
       : {}),
-    ...(typeof nestedCause?.failure === 'string' ? { failureCauseCategory: nestedCause.failure.slice(0, 80) } : {}),
+    ...(failureCauseCategory === undefined ? {} : { failureCauseCategory }),
     failureFingerprint: sha256(fingerprintMaterial),
     failureMessage,
     failureOperation,
@@ -749,6 +819,24 @@ export const makeBaynExecutionController = (
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
             })
 
+          if (
+            result.outcome._tag === ExecutionControllerOutcome.Blocked &&
+            result.observation?.result === 'FAILURE' &&
+            result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT' &&
+            completed.lastBrokerSnapshotHash !== undefined
+          )
+            ctx.genericSend({
+              service: executionServiceName('observations', config.servicePrefix),
+              method: 'freshness',
+              key: ctx.key,
+              parameter: {
+                sourceRevision: config.sourceRevision,
+                rejectedSnapshotHash: completed.lastBrokerSnapshotHash,
+              },
+              inputSerde: brokerObservationJsonSerde,
+              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}`,
+            })
+
           // Transport timing must use a live clock: a journaled sample can precede a crash before the send is recorded.
           // SDK 1.16.5 converts delay to live invoke_time; core 7.0.2 excludes that field from send replay equality.
           // The persisted successor and its idempotency key are unchanged; this clock never authorizes execution.
@@ -1108,16 +1196,27 @@ export const makeBaynExecutionController = (
                   predecessor: decision.deactivation,
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
-          if (!activated.active || !ownsControllerState(config, activated))
-            throw terminal('execution controller deployment activation did not prove the expected active binding')
           const completionBinding = {
-            epoch: activated.epoch,
-            planHash: activated.planHash,
-            sourceRevision: activated.sourceRevision,
+            epoch: expectedEpoch,
+            planHash: request.planHash,
+            sourceRevision: request.sourceRevision,
             firstSequence: Math.max(activated.initialSequence, state?.nextSequence ?? 0),
           }
           for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-            if (executionControllerSuccessorPassCompleted(activated, completionBinding)) return activated
+            const progress = executionDeploymentProgress(activated, completionBinding)
+            switch (progress._tag) {
+              case 'Completed':
+                return progress.state
+              case 'Superseded':
+                throw terminal('execution controller deployment activation was superseded before completion')
+              case 'Inactive':
+                throw terminal('execution controller deployment activation did not prove the expected active binding')
+              case 'InconsistentSequence':
+                throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
+              case 'AwaitingState':
+              case 'AwaitingPass':
+                break
+            }
             if (attempt === maximumAttempts) {
               throw terminal(
                 'execution controller deployment activation did not observe a completed durable successor pass',

@@ -16,7 +16,7 @@ import { instrumentMarket, MarketKind } from '../instruments'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { quantityScale } from '../quantity'
 import { IsoDateSchema, NonNegativeIntegerSchema, StrictNonEmptyStringSchema, UtcInstantSchema } from '../schemas'
-import { calculateSessionFees, equityTafRate } from '../strategy/execution-model/fees'
+import { calculateSessionFees, equityFeeScheduleAt } from '../strategy/execution-model/fees'
 import { accountTradingDate } from '../time'
 import { cashSettlementMatches, FeeSettlementAnchorsSchema } from './cash-settlements'
 import { SystemAssessmentError } from './economics'
@@ -131,7 +131,7 @@ export const confirmEquityFeeCash = (
     const settled = reconciled?.observation
     const history = forward.accountTransactions
     const postingCut = forward.accountPositionCounts?.reconciledAt
-    const tafRate = equityTafRate(model, sessionDate)
+    const feeSchedule = equityFeeScheduleAt(model, sessionDate)
     if (
       rows.length !== 3 ||
       openingAnchor?.cutAt == null ||
@@ -172,7 +172,7 @@ export const confirmEquityFeeCash = (
       forward.missingLedgerAccountCount !== 0 ||
       forward.unresolvedMutationCount !== 0 ||
       model.fees.scheduleVersion !== 'alpaca-brokerage-effective-dated-2026-10-12' ||
-      Result.isFailure(tafRate) ||
+      Result.isFailure(feeSchedule) ||
       [opening, recovery.observation].some(
         (row) =>
           row.positions?.count !== 0 ||
@@ -200,7 +200,8 @@ export const confirmEquityFeeCash = (
     )
       return null
 
-    const tafMinimumPriceAtoms = tafRate.success * 1_000n
+    const tafRate = BigInt(feeSchedule.success.tafSellPerShareMicros)
+    const tafMinimumPriceAtoms = tafRate * 1_000n
     const period = history.filter(
       (trade) =>
         timestamp(trade.occurredAt) > timestamp(opening.at) && timestamp(trade.occurredAt) <= timestamp(settled.at),
@@ -282,7 +283,7 @@ export const confirmEquityFeeCash = (
     const buy = { symbol, side: 'buy' as const, quantityAtoms: 0n, notionalMicros: 0n }
     const sell = { symbol, side: 'sell' as const, quantityAtoms: 0n, notionalMicros: 0n }
     const totals = [buy, sell]
-    const tafCap = BigInt(model.fees.tafMaximumPerOrderMicros) * quantityScale
+    const tafCap = BigInt(feeSchedule.success.tafMaximumPerOrderMicros) * quantityScale
     const points: CashPoint[] = []
     let tradeCash = 0n
     let fees = 0n
@@ -295,7 +296,7 @@ export const confirmEquityFeeCash = (
         BigInt(fill.cashDeltaMicros) + BigInt(settlements.get(fill.transactionId)?.rounding_delta_micros ?? '0')
       if (fills[index + 1]?.occurredAt === fill.occurredAt) continue
       // When even the combined sells fit under the cap, allocating partial fills to trades cannot affect TAF.
-      if (sell.quantityAtoms * tafRate.success > tafCap) return null
+      if (sell.quantityAtoms * tafRate > tafCap) return null
       const priced = calculateSessionFees(totals, model, 1_000_000n, cryptoMaximumTakerFeeBps, sessionDate)
       if (Result.isFailure(priced)) return null
       fees = priced.success.totalMicros

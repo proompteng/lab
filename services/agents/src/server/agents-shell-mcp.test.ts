@@ -340,6 +340,8 @@ describe('agents-shell MCP tools', () => {
         'memory_list',
         'memory_save',
         'memory_retire',
+        'memory_reflect',
+        'memory_page',
         'exec',
         'read',
         'cancel',
@@ -1323,6 +1325,70 @@ process.exit(result.status ?? 1)
       } else {
         process.env.PATH = previousPath
       }
+    }
+  })
+
+  it('returns explicit degraded canonical memory items from retrieve_context without hiding degraded state or verifying stale code', async () => {
+    const config = { ...makeConfig(), defaultOutputBytes: 4_096 }
+    const expectedCommit = 'a'.repeat(40)
+    const indexedCommit = 'b'.repeat(40)
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        query: 'saigak scheduler',
+        repository: 'proompteng/lab',
+        expectedCommit,
+        indexedCommit,
+        snapshotVerified: false,
+        code: {
+          state: 'stale',
+          indexedCommit,
+          message: 'Atlas index is at an older commit.',
+          omitted: 0,
+          items: [],
+        },
+        memory: {
+          state: 'degraded',
+          message: 'Hindsight recall timed out; returning canonical memory notes only.',
+          omitted: 0,
+          items: [
+            {
+              id: 'note-1',
+              namespace: 'agents',
+              summary: 'Saigak interactive lane keeps interactive latency bounded',
+              excerpt: 'canonical note '.repeat(400),
+              truncated: false,
+              createdAt: '2026-12-13T00:00:00Z',
+              commit: expectedCommit,
+              model: null,
+            },
+          ],
+        },
+        maxBytes: 4_096,
+      }),
+    )
+
+    const { client } = await connectServer(config, makeAuth(['agents-shell.read']))
+    try {
+      const result = await client.callTool({
+        name: 'retrieve_context',
+        arguments: { query: 'saigak scheduler', expectedCommit },
+      })
+      expect(result.isError).not.toBe(true)
+      const structured = result.structuredContent as {
+        snapshotVerified: boolean
+        code: { state: string; items: unknown[] }
+        memory: { state: string; message?: string; items: Array<{ id: string; truncated: boolean }> }
+      }
+      expect(structured.snapshotVerified).toBe(false)
+      expect(structured.code.state).toBe('stale')
+      expect(structured.code.items).toEqual([])
+      expect(structured.memory.state).toBe('degraded')
+      expect(structured.memory.message).toContain('Hindsight recall timed out')
+      expect(structured.memory.items.map((item) => item.id)).toEqual(['note-1'])
+      expect(structured.memory.items[0]?.truncated).toBe(true)
+    } finally {
+      fetchMock.mockRestore()
     }
   })
 })

@@ -27,9 +27,21 @@ trap 'exit 143' TERM INT
 
 kafka_image='apache/kafka:4.1.1@sha256:0bc1bb2478f45b6cea78864df86acdc11e8df2c5172477819a4d12942cbe5d40'
 restate_image='docker.restate.dev/restatedev/restate:1.8.1@sha256:cd5ee1abb1b3f91e813e327a024779280938aaff991ccdc5b241a3a3a4bddce1'
-timeout 180s docker pull "$kafka_image" >/dev/null
-timeout 180s docker pull "$restate_image" >/dev/null
-kafka_id=$(docker run --detach --name "$kafka_name" --memory 2g --cpus 2 --pids-limit 512 \
+pull_fixture_image() {
+  local image=$1 attempt remaining deadline=$((SECONDS + 180))
+  if docker image inspect "$image" >/dev/null 2>&1; then return; fi
+  for attempt in 1 2 3; do
+    remaining=$((deadline - SECONDS))
+    if ((remaining <= 0)); then break; fi
+    if timeout "${remaining}s" docker pull "$image" >/dev/null; then return; fi
+    if ((attempt < 3 && SECONDS + attempt * 2 < deadline)); then sleep "$((attempt * 2))"; fi
+  done
+  printf 'Unable to pull pinned fixture image %s\n' "$image" >&2
+  return 1
+}
+pull_fixture_image "$kafka_image"
+pull_fixture_image "$restate_image"
+kafka_id=$(docker run --pull=never --detach --name "$kafka_name" --memory 2g --cpus 2 --pids-limit 512 \
   --label "bayn-market-data-replay-fixture=$run_id" \
   --tmpfs /tmp:rw,size=512m --env LOG_DIR=/tmp/kafka-logs \
   --publish 127.0.0.1:19092:9092 --env BAYN_TEST_KAFKA_USERNAME --env BAYN_TEST_KAFKA_PASSWORD \
@@ -56,7 +68,7 @@ cluster=$(/opt/kafka/bin/kafka-storage.sh random-uuid)
   --add-scram "SCRAM-SHA-512=[name=${BAYN_TEST_KAFKA_USERNAME},password=${BAYN_TEST_KAFKA_PASSWORD}]"
 exec /opt/kafka/bin/kafka-server-start.sh /tmp/bayn-server.properties
 ')
-docker run --detach --name "$restate_name" --memory 2g --cpus 2 --pids-limit 512 \
+docker run --pull=never --detach --name "$restate_name" --memory 2g --cpus 2 --pids-limit 512 \
   --label "bayn-market-data-replay-fixture=$run_id" \
   --tmpfs /restate-data:rw,size=512m \
   --publish 127.0.0.1:8080:8080 --publish 127.0.0.1:9070:9070 \

@@ -56,13 +56,15 @@ and reusable callers from workflow YAML and fails if a new image workflow is mis
 `bun run packages/scripts/src/ci/generate-observability-workflows.ts` when adding a workflow. Diagnostic image builds
 can be included; ordinary semantic checks are excluded.
 
-## Optional SQL projection
+## SQL projection to Auto Ontology
 
 The [CI release ontology](../../../../docs/ci/ontology/README.md) reads a subset of the SQLite facts from
-`agents-db-next`. The default deployment does not configure `CI_AUDIT_DATABASE_URL` and does not load a
-Postgres driver or start a projection process. To enable it in a reviewed deployment, package Psycopg 3 in the
-collector image and inject the dedicated `ci_audit_writer` URL for the `agents` database via the approved
-credential path. Use the primary Service and verified TLS settings; never reuse the reader or database owner.
+`agents-db-next`. Reconcile and verify the Agents writer grants and the public CA reflected into `arc` before
+rolling out the collector change. The init container installs the hash-pinned Psycopg wheels for the collector's
+pinned Python image. Collector connections verify the primary Service hostname against the mounted CA and
+authenticate as `ci_audit_writer` with its sealed password. The collector reads the CA on each new connection.
+On first startup with retained data, the collector uses its writable `/tmp` for the job lookup index sort before
+starting the bounded projection worker. Collection readiness waits for the index. Subsequent starts reuse it.
 
 Projection runs only after the Loki drain and metric refresh, if the cycle still has time. A separate process
 gets at most five seconds (including connect and commit); the collector kills a timed-out worker and continues
@@ -77,6 +79,16 @@ clusters, and prunes up to 100 rows per fact table for runs last updated more th
 the projection eventually consistent; sustained collector load or a database outage can make it stale.
 If Postgres is restored to a point older than the SQLite checkpoint, clear only `ci_audit_checkpoints` through
 the approved recovery path to replay retained attempts. Keep the original job facts and Loki outbox intact.
+
+After backfill covers a closed UTC day, compare exact completed enrolled main push runs, their conclusions and
+GitHub update timestamps against the projection. The receipt reports the latest source and projection timestamps.
+
+```sh
+kubectl --context galactic-tailscale -n arc exec deployment/ci-observability -- python3 /app/verify.py --audit-day YYYY-MM-DD
+```
+
+If PostgreSQL or the driver blocks a rollout, revert the collector change through GitOps. Keep the retained claim
+and check that GitHub collection and Loki delivery have resumed. Fix the connection or driver before re-enabling it.
 
 ## Interpreting the dashboard
 

@@ -1,0 +1,461 @@
+.strip,
+.pageBar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  min-width: 0;
+  min-height: 43px;
+  padding: 4px 7px;
+  border-bottom: 1px solid rgb(255 255 255 / 7%);
+  background: #141415;
+  color: #b4b4b8;
+}
+.tabs {
+  display: flex;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 2px;
+  overflow: auto;
+  scrollbar-width: none;
+}
+.strip button,
+.launcher button,
+.pageBar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: none;
+  border-radius: 9px;
+  cursor: default;
+  transition:
+    background-color 130ms ease,
+    color 130ms ease,
+    scale 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.icon,
+.go {
+  width: 30px;
+  height: 30px;
+}
+.strip svg,
+.launcher svg,
+.pageBar svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.7;
+}
+.tab {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 0;
+  border-radius: 9px;
+}
+.tab[data-active] {
+  color: #f7f7f8;
+  background: #28282a;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 4%);
+}
+.tabs .tabName {
+  padding: 0 5px 0 10px;
+  min-height: 26px;
+  font-size: 0.8125rem;
+  font-weight: 450;
+  white-space: nowrap;
+}
+.tabName:only-child {
+  padding-right: 9px;
+}
+.tabName > span {
+  max-width: min(13rem, 36cqw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tabs .tabClose {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: #a8a8aa;
+}
+.tabClose svg {
+  width: 14px;
+  height: 14px;
+}
+.panel {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.start {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(20px, 5cqw, 44px);
+  padding-bottom: clamp(28px, 9cqw, 78px);
+  color: #e7e7e9;
+  background: #0f0f10;
+}
+.launcher {
+  width: min(100%, 576px);
+  min-width: 0;
+  margin: auto;
+}
+.search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 50px;
+  padding: 6px 9px 6px 16px;
+  color: #a4a4a7;
+  border-radius: 26px;
+  background: #2a2a2c;
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 2%),
+    0 2px 4px rgb(0 0 0 / 12%);
+  transition:
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+.search:focus-within {
+  background: #2d2d2f;
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 12%),
+    0 3px 10px rgb(0 0 0 / 16%);
+}
+.search:has(input:focus-visible) {
+  outline: 2px solid #74b8ff;
+  outline-offset: 2px;
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.875rem;
+  color: #f4f4f5;
+  background: transparent;
+  outline: none;
+}
+.search input::placeholder {
+  color: #a5a5aa;
+}
+.search .go {
+  border-radius: 50%;
+  background: #f4f4f5;
+  color: #151515;
+}
+.invalid,
+.results p {
+  margin: 12px 4px;
+  color: #c0c0c3;
+  font-size: 0.8125rem;
+}
+.invalid {
+  color: #ffb0af;
+}
+.heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 30px -5px 10px 0;
+  color: #a8a8ad;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.heading svg {
+  stroke-width: 2;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.cards button {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 15px;
+  min-width: 0;
+  min-height: 88px;
+  padding: 20px clamp(12px, 3.5cqw, 24px);
+  text-align: left;
+  font-size: 0.84375rem;
+  font-weight: 470;
+  line-height: 1.25;
+  border-radius: 19px;
+  overflow-wrap: anywhere;
+  background: #1b1b1d;
+}
+.cards button svg {
+  width: 17px;
+  height: 17px;
+}
+.popover {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  right: 4px;
+  padding: 5px;
+  width: max-content;
+  max-width: calc(100cqw - 48px);
+  font-size: 0.8125rem;
+  border-radius: 14px;
+  box-shadow:
+    0 10px 32px rgb(0 0 0 / 32%),
+    inset 0 0 0 1px rgb(255 255 255 / 10%);
+  background: #28282b;
+  color: #e7e7e9;
+  transform-origin: top right;
+}
+.popover button,
+.results button {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  padding: 9px 12px;
+  gap: 10px;
+  text-align: left;
+}
+.results {
+  margin-top: 16px;
+  min-height: 160px;
+}
+.results button {
+  padding: 9px 12px;
+  min-width: 0;
+}
+.results button > span {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.results b,
+.results small,
+.pageStatus span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.results b {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.results small,
+.pageStatus {
+  font-size: 0.75rem;
+  color: #a5a5ab;
+}
+.results button[data-selected='true'] {
+  background: #232326;
+}
+.servers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: #b5b5bc;
+  font-size: 0.8125rem;
+  margin-top: 18px;
+}
+.servers button {
+  padding: 8px 12px;
+}
+.page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  background: #111113;
+}
+.pageBar {
+  padding: 8px 12px;
+  background: transparent;
+}
+.pageBar input {
+  min-width: 0;
+  flex: 1;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: white;
+}
+.pageBar .save {
+  padding: 6px 12px;
+  background: #e8e8eb;
+  color: #161618;
+  font-size: 0.8125rem;
+  font-weight: 550;
+}
+.pageBar .save:disabled {
+  color: #b7b7bb;
+  background: #252529;
+  cursor: default;
+}
+.page textarea,
+.reading {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: clamp(16px, 4cqw, 48px);
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  background: transparent;
+  color: #e8e8ec;
+  resize: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.page textarea:focus-visible {
+  outline: 1px solid #56565a;
+  outline-offset: -1px;
+}
+.reading :is(p, h1, h2, h3, ul, ol, pre, blockquote) {
+  margin-bottom: 0.75em;
+}
+.reading :is(h1, h2, h3) {
+  font-weight: 620;
+  font-size: 1.2em;
+}
+.reading h1 {
+  font-size: 1.6em;
+}
+.reading ul,
+.reading ol {
+  list-style: revert;
+  padding-left: 1.4em;
+}
+.reading pre {
+  white-space: pre-wrap;
+  background: #212123;
+  padding: 12px;
+  border-radius: 10px;
+}
+.pageStatus {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  padding: 10px 16px;
+  border-top: 1px solid #ffffff12;
+}
+.pageStatus [role='alert'] {
+  color: #ffb0af;
+  white-space: normal;
+}
+.strip button:focus-visible,
+.launcher button:focus-visible,
+.pageBar :focus-visible {
+  outline: 2px solid #74b8ff;
+  outline-offset: -1px;
+}
+@container preview (width < 490px) {
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cards button {
+    min-height: 80px;
+    padding: 16px 18px;
+  }
+  .heading {
+    margin-top: 22px;
+  }
+  .tabName > span {
+    max-width: min(9rem, 32cqw);
+  }
+  .tabs .tabName {
+    padding-left: 7px;
+    gap: 5px;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .tab:not([data-active]):not(:hover):not(:focus-within) .tabClose {
+    opacity: 0;
+  }
+  .tab:not([data-active]):hover {
+    background-color: #ffffff0c;
+  }
+  .tab:hover .tabName {
+    color: white;
+  }
+  .strip .icon:hover,
+  .strip .tabClose:hover,
+  .launcher button:not(.go):hover,
+  .pageBar .icon:hover {
+    color: white;
+    background-color: #ffffff13;
+  }
+  .launcher .cards button:hover {
+    background: #262629;
+  }
+  .search .go:hover,
+  .pageBar .save:enabled:hover {
+    background: white;
+  }
+}
+@media (pointer: coarse) {
+  .icon,
+  .go {
+    width: 40px;
+    height: 40px;
+  }
+  .tabs .tabClose {
+    width: 36px;
+  }
+  .tabs button,
+  .popover button,
+  .pageBar button {
+    min-height: 40px;
+  }
+  .search input {
+    font-size: 1rem;
+  }
+  .search {
+    min-height: 52px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tab {
+    transition: background-color 130ms ease-out;
+  }
+  .strip .tabClose {
+    transition:
+      opacity 120ms ease-out,
+      background-color 120ms ease-out,
+      color 120ms ease-out;
+  }
+  .strip button:active,
+  .launcher button:active,
+  .pageBar button:active {
+    scale: 0.965;
+  }
+  .launcher .cards button:active {
+    scale: 0.975;
+  }
+  .popover {
+    animation: show 145ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .strip button,
+  .launcher button,
+  .pageBar button,
+  .search {
+    transition: none;
+  }
+}
+@keyframes show {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+}

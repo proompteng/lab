@@ -12,6 +12,10 @@ async fn editor_browser_acceptance_fixture() {
     );
     let https = std::env::var("TENGRI_EDITOR_TEST_HTTPS").as_deref() == Ok("1");
     let client = editor_fixture_client();
+    let guest_addr: std::net::SocketAddr = std::env::var("TENGRI_EDITOR_TEST_BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
+        .parse()
+        .unwrap();
     let state = GatewayState::new(
         client.clone(),
         "tengri".to_owned(),
@@ -44,7 +48,7 @@ async fn editor_browser_acceptance_fixture() {
         crate::guest::GuestPool::new(
             client,
             "tengri",
-            crate::identity::WorkloadIdentity::Fixture(8080),
+            crate::identity::WorkloadIdentity::Fixture(guest_addr.port()),
         ),
         crate::guest::authorization::GuestAuthority::fixture(),
     )
@@ -108,6 +112,55 @@ async fn editor_browser_acceptance_fixture() {
             )
         }
     });
+    let app_state = state.clone();
+    let app = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = app_state.clone();
+        async move {
+            let ticket = state
+                .tickets
+                .issue_preview(
+                    &app_principal(),
+                    "editor-fixture",
+                    crate::grpc::validate_preview_port(query["port"].parse().unwrap()).unwrap(),
+                    &crate::grpc::validate_preview_path(&query["path"]).unwrap(),
+                    &crate::grpc::validate_preview_fragment(
+                        query
+                            .get("fragment")
+                            .map(String::as_str)
+                            .unwrap_or_default(),
+                    )
+                    .unwrap(),
+                    &query["window"],
+                )
+                .await
+                .unwrap();
+            axum::Json(
+                json!({"id": ticket.id, "launchUrl": ticket.url,"expiresAt":ticket.expires_at,"previewOrigin":state.preview_origin.origin(&ticket.id)}),
+            )
+        }
+    });
+    let discovery_state = state.clone();
+    let discover = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = discovery_state.clone();
+        async move {
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let id = uuid::Uuid::parse_str(&query["registration"]).unwrap();
+            let apps = crate::grpc::preview_apps::find(&guest, &id.to_string(), false)
+                .await
+                .unwrap();
+            axum::Json(
+                json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path,"registrationId":apps.registration_id}),
+            )
+        }
+    });
     let files_state = state.clone();
     let files = get(move |Query(query): Query<HashMap<String, String>>| {
         let state = files_state.clone();
@@ -125,23 +178,60 @@ async fn editor_browser_acceptance_fixture() {
             axum::Json(json!({"path": files.path, "entries": files.entries}))
         }
     });
-    let revoke_state = state.clone();
-    let revoke = post(move |axum::Json(value): axum::Json<Value>| {
-        let state = revoke_state.clone();
+
+    // Exercise the signed guest range protocol against one fixture artifact.
+    let download_state = state.clone();
+    let download = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = download_state.clone();
         async move {
-            state
-                .tickets
-                .revoke_preview_lease(
-                    &fixture_principal(crate::ofz::proto::Action::PreviewAccess),
+            let guest = state
+                .guests
+                .for_agent(
                     "editor-fixture",
-                    value["sessionId"].as_str().unwrap(),
-                    value["revocationToken"].as_str().unwrap(),
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
                 )
                 .await
                 .unwrap();
-            StatusCode::NO_CONTENT
+            let chunk = guest
+                .rpc
+                .download(
+                    "/workspace/Downloads/browser-review.mp4",
+                    crate::guest::rpc::proto::DownloadRange {
+                        offset: query["offset"].parse().unwrap(),
+                        length: query["length"].parse().unwrap(),
+                        version: query.get("version").cloned().unwrap_or_default(),
+                    },
+                )
+                .await
+                .unwrap();
+            let info = chunk.download.unwrap();
+            Response::builder()
+                .header("x-file-version", info.version)
+                .header("x-file-size", info.size)
+                .body(Body::from(chunk.content))
+                .unwrap()
         }
     });
+    let revoke = |principal: fn() -> crate::auth::Principal| {
+        let revoke_state = state.clone();
+        post(move |axum::Json(value): axum::Json<Value>| {
+            let state = revoke_state.clone();
+            async move {
+                state
+                    .tickets
+                    .revoke_preview_lease(
+                        &principal(),
+                        "editor-fixture",
+                        value["sessionId"].as_str().unwrap(),
+                        value["revocationToken"].as_str().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                StatusCode::NO_CONTENT
+            }
+        })
+    };
     let revoke_desktop_previews_state = state.clone();
     let revoke_desktop_previews = post(move || {
         let state = revoke_desktop_previews_state.clone();
@@ -156,12 +246,81 @@ async fn editor_browser_acceptance_fixture() {
             StatusCode::NO_CONTENT
         }
     });
+    let publication_state = state.clone();
+    let publication = post(move |axum::Json(input): axum::Json<Value>| {
+        let state = publication_state.clone();
+        async move {
+            let principal = fixture_principal(crate::ofz::proto::Action::AppPublish);
+            let uid = &principal.context.workspace_uid;
+            let access = crate::authz::WorkspaceAuthorization::Fixture
+                .access(&principal, uid, &principal.context.runtime_epoch, "")
+                .unwrap();
+            let db = state.tickets.database();
+            let version = input["expectedVersion"].as_str().unwrap_or_default();
+            if input["action"] == "unpublish-app" {
+                crate::publications::unpublish(
+                    db,
+                    uid,
+                    &access,
+                    input["appKey"].as_str().unwrap(),
+                    version,
+                )
+                .await
+                .unwrap();
+                return axum::Json(Value::Null);
+            }
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let registration = input["registrationId"].as_str().unwrap();
+            let port = input["port"].as_u64().unwrap().try_into().unwrap();
+            let build = crate::grpc::app_publications::prepared(&guest, registration, port)
+                .await
+                .unwrap()
+                .unwrap();
+            if input["action"] == "get-app-publications" {
+                let b = build.summary;
+                return axum::Json(
+                    json!({"prepared":{"name":b.name,"appKey":b.app_key,"files":b.files,"revision":b.revision,"sizeBytes":b.size_bytes},"published":[]}),
+                );
+            }
+            assert_eq!(input["action"], "publish-app");
+            assert_eq!(input["revision"], build.summary.revision);
+            let site = build.load(&guest).await.unwrap();
+            let published = crate::publications::publish(
+                db,
+                &state.preview_origin,
+                uid,
+                &access,
+                site,
+                version,
+            )
+            .await
+            .unwrap();
+            axum::Json(
+                json!({"appKey":published.app_key,"name":published.name,"revision":published.revision,"url":published.url,"version":published.version,"fileCount":published.file_count,"sizeBytes":published.size_bytes,"publishedAt":published.published_at}),
+            )
+        }
+    });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let control = control_router(state.clone())
         .route("/_test/editor", issue)
+        .route("/_test/app", app.merge(revoke(app_principal)))
         .route("/_test/browser", browser)
         .route("/_test/files", files)
-        .route("/_test/revoke", revoke)
+        .route("/_test/download", download)
+        .route("/_test/discover", discover)
+        .route("/_test/publication", publication)
+        .route(
+            "/_test/revoke",
+            revoke(|| fixture_principal(crate::ofz::proto::Action::PreviewAccess)),
+        )
         .route("/_test/revoke-desktop-previews", revoke_desktop_previews)
         .route(
             "/_test/shutdown",
@@ -202,6 +361,13 @@ fn fixture_principal(action: crate::ofz::proto::Action) -> crate::auth::Principa
         action,
     );
     principal.context.runtime_epoch = "22222222-2222-4222-8222-222222222222".into();
+    principal
+}
+
+// The editor can sign out concurrently with the app test.
+fn app_principal() -> crate::auth::Principal {
+    let mut principal = fixture_principal(crate::ofz::proto::Action::PreviewAccess);
+    principal.context.session_id = "66666666-6666-4666-8666-666666666666".into();
     principal
 }
 

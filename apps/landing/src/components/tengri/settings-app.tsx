@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import {
   Bot,
   ChevronLeft,
@@ -24,7 +26,13 @@ import { PowerSettingsForm } from './power-settings-form'
 import { PasskeyRegistration } from './passkey-registration'
 import { AccessPanel } from './access-panel'
 import { ConnectionsPanel } from './connections-panel'
-import { formatAgentDate, formatAgentResources, formatAgentUptime, shouldRefreshCodexAccount } from './settings-model'
+import {
+  nextIdleCheck,
+  formatAgentDate,
+  formatAgentResources,
+  formatAgentUptime,
+  shouldRefreshCodexAccount,
+} from './settings-model'
 
 type BusyAction = 'delete' | 'sign-out' | 'sleep' | null
 
@@ -177,18 +185,19 @@ export function SettingsApp({
           : 'Not connected'
   const lifecycleBlocked = lifecycleBusy || lifecycleDisabled || powerSaving
   const hydrated = now !== null
+  const idleCheck = nextIdleCheck(agent, now)
   const pane = settingsNavigation.find((item) => item.id === selectedSection) ?? settingsNavigation[0]
   const headingId = `${instanceId}-settings-heading`
 
   return (
-    <div className="@container/settings relative flex h-full min-h-0 bg-[#252527] text-[13px] text-zinc-100 [--primary:var(--color-blue-600)] [--primary-foreground:var(--color-white)] [--ring:var(--color-blue-400)]">
+    <div className="@container/settings relative flex h-full min-h-0 text-[13px] text-zinc-100 [--primary:var(--color-blue-600)] [--primary-foreground:var(--color-white)] [--ring:var(--color-blue-400)]">
       <div
         data-window-drag-region
         className="absolute top-0 left-0 h-[52px] w-[218px] touch-none select-none @max-[560px]/settings:hidden"
       />
       <aside
         aria-label="Settings sidebar"
-        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-zinc-700/65 px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
+        className="flex w-[218px] shrink-0 flex-col tengri-rail border-r px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
       >
         <div className="relative mb-4">
           <Search aria-hidden="true" className="pointer-events-none absolute top-2 left-2 size-3.5 text-zinc-400" />
@@ -238,7 +247,7 @@ export function SettingsApp({
           ) : null}
         </nav>
       </aside>
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col bg-[#222226]">
         <header
           data-window-drag-region
           className="flex h-[52px] shrink-0 touch-none select-none items-center gap-3 border-b border-black/20 bg-white/[0.025] px-4 @max-[560px]/settings:pl-[84px]"
@@ -305,6 +314,10 @@ export function SettingsApp({
                   onChanged={onChanged}
                   onSavingChange={setPowerSaving}
                 />
+                <SettingsSection title="Activity">
+                  <SettingRow label="Last activity" value={formatAgentDate(agent.lastActivityAt, hydrated)} />
+                  {idleCheck && !powerSaving ? <SettingRow label="Next idle check" value={idleCheck} /> : null}
+                </SettingsSection>
                 <div className={groupClass + ' flex items-center justify-between gap-4 px-3 py-3'}>
                   <div>
                     <p>Sleep now</p>
@@ -354,7 +367,7 @@ export function SettingsApp({
               <div hidden={selectedSection !== 'access'} className="space-y-5">
                 <AccessPanel workspaceUid={agent.uid} active={active && selectedSection === 'access'} />
                 <details className={groupClass}>
-                  <summary className="cursor-pointer px-3 py-3 text-xs font-medium">Sign-in & passkeys</summary>
+                  <summary className="cursor-default px-3 py-3 text-xs font-medium">Sign-in & passkeys</summary>
                   <div className="space-y-4 border-t border-zinc-700/60 p-3">
                     <section aria-label="Passkeys">
                       <PasskeyRegistration />
@@ -383,6 +396,10 @@ export function SettingsApp({
                   <SettingRow label="Storage" value={`${agent.workspaceGib} GiB`} />
                   <SettingRow label="Virtualization" value="Firecracker" />
                 </SettingsSection>
+                <div className={groupClass + ' flex flex-wrap items-center justify-between gap-3 px-3 py-3'}>
+                  <span>App publishing</span>
+                  <AppPublishing key={agent.uid} agentId={agent.id} principalId={user.id} disabled={lifecycleBlocked} />
+                </div>
                 <SettingsSection title="Activity">
                   <SettingRow label="Created" value={formatAgentDate(agent.createdAt, hydrated)} />
                   <SettingRow label="Uptime" value={formatAgentUptime(agent, now)} />
@@ -420,7 +437,7 @@ export function SettingsApp({
   )
 }
 
-const groupClass = 'overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.045]'
+const groupClass = 'overflow-hidden rounded-[16px] border border-white/[0.075] bg-white/[0.05]'
 const secondaryButton =
   'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md border border-white/[0.08] bg-zinc-600/45 px-2.5 py-1 text-[12px] shadow-sm outline-none hover:bg-zinc-600/70 focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-45'
 

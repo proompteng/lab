@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
+import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
@@ -28,11 +29,21 @@ const Side = Schema.Enum(OrderSide)
 const Feed = Schema.Literals(['iex', 'sip'])
 
 const Calendar = Schema.Struct({ openAt: At, closeAt: At })
+const jevSleeves = {
+  'bayn.jev.protocol.v44': 'JEV_V44',
+  'bayn.jev.protocol.v45': 'JEV_V45',
+  'bayn.jev.protocol.v46': 'JEV_V46',
+  'bayn.jev.protocol.v47': 'JEV_V47',
+} as const
+const jevByProtocol = new Map(Object.entries(jevSleeves))
+export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
+
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Enum(IntradayAlphaPhase).check(
-    Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow),
-  ),
+  sleeve: Schema.Union([
+    Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
+    Schema.Enum(jevSleeves),
+  ]),
   symbol: SymbolSchema,
   side: Side,
   quantityAtoms: Positive,
@@ -115,10 +126,15 @@ export const MarketEvidence = Schema.Struct({
       feed: Feed,
       bidMicros: Price,
       askMicros: Price,
+      bidShares: Count,
+      askShares: Count,
     }).check(
       Schema.makeFilter(
-        (row) => row.bidMicros === null || row.askMicros === null || BigInt(row.bidMicros) <= BigInt(row.askMicros),
-        { expected: 'uncrossed quote' },
+        (row) =>
+          (row.bidMicros === null) === (row.bidShares === 0) &&
+          (row.askMicros === null) === (row.askShares === 0) &&
+          (row.bidMicros === null || row.askMicros === null || BigInt(row.bidMicros) <= BigInt(row.askMicros)),
+        { expected: 'uncrossed quote with whole shares and zero size for each withdrawn side' },
       ),
     ),
   ),
@@ -147,6 +163,7 @@ const Session = Schema.Struct({
   dayStartAt: At,
   asOf: At,
   calendar: Schema.NullOr(Calendar),
+  expectedSession: Schema.NullOr(ExpectedExecutionSessionSchema),
   openingEquityMicros: Price,
   positionMarks: Schema.Array(
     Schema.Struct({
@@ -176,6 +193,12 @@ const Session = Schema.Struct({
         (row.calendar.openAt < row.calendar.closeAt &&
           row.calendar.openAt.startsWith(row.date) &&
           row.calendar.closeAt.startsWith(row.date))) &&
+      (row.expectedSession === null ||
+        (row.expectedSession.date === row.date &&
+          row.expectedSession.submissionOpenAt.startsWith(row.date) &&
+          row.expectedSession.submissionCutoffAt.startsWith(row.date) &&
+          row.expectedSession.submissionOpenAt <= row.expectedSession.firstObservationAt &&
+          row.expectedSession.firstObservationAt < row.expectedSession.submissionCutoffAt)) &&
       (row.reconciliation === null || row.reconciliation.at <= row.asOf) &&
       row.fills.every((fill) => atOrBefore(row.dayStartAt, fill.at) && atOrBefore(fill.at, row.asOf)) &&
       row.controller.every((pass) => pass.at <= row.asOf) &&
@@ -196,7 +219,7 @@ const Session = Schema.Struct({
 const unique = (keys: readonly string[]) => new Set(keys).size === keys.length
 
 export const AuditInput = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-evidence.v1'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-evidence.v3'),
   sessions: Schema.Array(Session),
 }).check(Schema.makeFilter((row) => unique(row.sessions.map(({ date }) => date)), { expected: 'unique session dates' }))
 export const decodeAuditInput = Schema.decodeUnknownResult(AuditInput, strictParseOptions)

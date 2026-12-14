@@ -107,9 +107,6 @@ entry point, not an exhaustive trigger list.
 | `signal-publisher-build-push.yml`          | `services/signal-publisher`, Torghut GitOps         | Signal image and closure checks            |
 | `signal-publisher-ci.yml`                  | `services/signal-publisher`                         | Signal publisher PR checks                 |
 | `spire-migration.yml`                      | `argocd/applications/spire-server`                  | SPIRE datastore migration guard            |
-| `symphony-build-push.yaml`                 | `services/symphony`, Symphony GitOps                | Shared Symphony image release              |
-| `symphony-ci.yml`                          | `services/symphony`, Symphony GitOps                | Symphony validation                        |
-| `symphony-post-deploy-verify.yml`          | `argocd/applications/symphony`, `kargo/symphony`    | Verify Symphony rollout                    |
 | `synthesis-ci.yml`                         | `apps/synthesis`, `argocd/applications/synthesis`   | Synthesis application checks               |
 | `temporal-bun-sdk-protos.yml`              | `packages/temporal-bun-sdk`                         | Scheduled/manual proto regeneration        |
 | `temporal-bun-sdk.yml`                     | `packages/temporal-bun-sdk`, `apps/docs`            | SDK validation and npm release             |

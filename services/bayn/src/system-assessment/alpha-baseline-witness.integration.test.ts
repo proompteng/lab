@@ -16,7 +16,7 @@ import { PostgresClientLive } from '../db/postgres-client'
 import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalJsonV1Result, sha256 } from '../hash'
 import { JevAwaitingEvidence } from '../jev/runtime'
-import { exchangeSessions } from '../market-hours'
+import { regularEquitySessions } from '../market-hours'
 import { TrailingBaselinePendingCoverage } from '../market-data/intraday/trailing-baseline'
 import {
   RecordedAlphaBaselinePreparationSchema,
@@ -87,7 +87,9 @@ const identity = Result.getOrThrow(
     accountId,
   }),
 )
-const session = exchangeSessions(fixture.payload.calendar)[0]
+if (fixture.payload.calendar.schemaVersion !== 'bayn.alpaca-market-calendar-observation.v2')
+  throw new Error('Missing equity calendar')
+const session = regularEquitySessions(fixture.payload.calendar)[0]
 const executionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(policy.sharedProtocol.executionModel))
 if (session === undefined || executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
   throw new Error('Missing native preparation window')
@@ -220,7 +222,7 @@ postgres('committed prospective alpha baseline preparation', () => {
     await template?.dispose()
   })
 
-  test('admits a v3 registration, commits its prepared baseline, and witnesses it later', async () => {
+  test('commits the v3 preopen baseline for a regular-hours cycle and witnesses it later', async () => {
     const registration = preparedAlphaRegistrationFixture(
       nativeRegistrationFixture(
         { ...registrationFixture('2026-09-03T11:00:00.000Z', 1), priorAttemptHash: testHash(history) },
@@ -232,7 +234,11 @@ postgres('committed prospective alpha baseline preparation', () => {
     if (candidate?.strategyBinding.engine !== ResearchStrategyEngine.PureEtf || session === undefined)
       throw new Error('Expected the exact v3 policy')
     const policy = candidate.strategyBinding.parameters
-    const fixtureV3 = preparedAlphaBaselineFixture(fixture.payload.sessionDate, policy)
+    const fixtureV3 = preparedAlphaBaselineFixture(fixture.payload.sessionDate, policy, { pureEtfCheckpointSwing: 0 })
+    expect(fixtureV3.payload.acquisition.startedAt < session.openAt).toBe(true)
+    expect(
+      Object.values(fixtureV3.payload.acquisition.trailingBaseline.symbols['QQQ']?.avgSwingByCheckpoint ?? {}),
+    ).toContain(0)
     const draftV3 = Result.getOrThrow(
       makeIntradayCycleDraft(
         {

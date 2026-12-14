@@ -365,3 +365,62 @@ index 7de0d21ccfc79fb6ad4be63095104125802f505f..9dd22103536a192c0da034dd4853eda3
          });
      }
  }
+diff --git a/dist/network/connection.js b/dist/network/connection.js
+--- a/dist/network/connection.js
++++ b/dist/network/connection.js
+@@ -224,7 +224,10 @@
+             if (this.#status === ConnectionStatuses.ERROR || this.#status === ConnectionStatuses.CLOSED) {
+                 return;
+             }
+-            this.#socket?.destroy();
++            if (this.#socket) {
++                this.#status = ConnectionStatuses.CLOSING;
++                this.#socket.destroy();
++            }
+             callback(new TimeoutError(this.#host
+                 ? `Connection to ${this.#host}:${this.#port} timed out.`
+                 : `Connection ready timed out after ${this.#options.connectTimeout}ms.`, { canRetry: true }));
+@@ -505,6 +508,13 @@
+         connectionsConnectsChannel.asyncEnd.publish(diagnosticContext);
+     }
+     #onConnectionError(host, port, diagnosticContext, cause) {
++        // Closing the socket already rejects readiness. Draining pending authentication
++        // callbacks must not emit a second connection error after listeners are gone.
++        if (this.#status === ConnectionStatuses.CLOSING ||
++            this.#status === ConnectionStatuses.CLOSED ||
++            this.#status === ConnectionStatuses.ERROR) {
++            return;
++        }
+         const error = new NetworkError(`Connection to ${host}:${port} failed.`, { cause });
+         this.#status = ConnectionStatuses.ERROR;
+         clearTimeout(this.#reauthenticationTimeout);
+@@ -667,20 +677,29 @@
+     #onClose() {
+         this.#status = ConnectionStatuses.CLOSED;
++        clearTimeout(this.#reauthenticationTimeout);
+         this.emit('close');
+         const error = new NetworkError('Connection closed');
+         for (const request of this.#afterDrainRequests) {
+             if (!request.noResponse && !request.timedOut) {
+                 request.callback(error, undefined);
+             }
+         }
+         for (const inflight of this.#inflightRequests.values()) {
+             if (!inflight.timedOut) {
+                 inflight.callback(error, undefined);
+             }
+         }
+     }
+     #onError(error) {
+         clearTimeout(this.#reauthenticationTimeout);
++        // A socket reset after terminal teardown or an authentication error must not
++        // emit a second connection error once single-use listeners have been consumed.
++        if (this.#status === ConnectionStatuses.CLOSING ||
++            this.#status === ConnectionStatuses.CLOSED ||
++            this.#status === ConnectionStatuses.ERROR) {
++            return;
++        }
++        this.#status = ConnectionStatuses.ERROR;
+         this.emit('error', new NetworkError('Connection error', { cause: error }));
+     }
+ }

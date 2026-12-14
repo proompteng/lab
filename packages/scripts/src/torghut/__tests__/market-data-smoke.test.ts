@@ -2,12 +2,7 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'bun:test'
 
-import {
-  evaluateMarketDataSmoke,
-  marketSessionState,
-  parseSchedulerExpected,
-  selectLatestKafkaRecord,
-} from '../market-data-smoke'
+import { evaluateMarketDataSmoke, marketSessionState, selectLatestKafkaRecord } from '../market-data-smoke'
 import { decodeTaStatusHeartbeatAvro } from '../ta-status-heartbeat'
 
 const marketDataSmokeSource = readFileSync(new URL('../market-data-smoke.ts', import.meta.url), 'utf8')
@@ -138,42 +133,6 @@ const partialCoverageWsReadyz = {
         }
       : channel,
   ),
-}
-
-const tradingStatusWithFreshAcceptedTa = {
-  live_submission_gate: {
-    clickhouse_ta_freshness: {
-      accepted_sources: ['ta'],
-      latest_accepted_event_at: '2026-07-07T17:00:00Z',
-      accepted_lag_seconds: 0,
-      accepted_max_lag_seconds: 300,
-      accepted_source_state: 'fresh',
-      blocking_reason: null,
-    },
-  },
-}
-
-const tradingStatusWithStaleAcceptedTa = {
-  live_submission_gate: {
-    clickhouse_ta_freshness: {
-      accepted_sources: ['ta'],
-      latest_accepted_event_at: '2026-06-30T20:59:27Z',
-      accepted_lag_seconds: 604000,
-      accepted_max_lag_seconds: 300,
-      accepted_source_state: 'stale',
-      blocking_reason: 'accepted_ta_signal_stale',
-      excluded_fresher_sources: [{ source: 'rest', excluded_reason: 'source_not_allowed_for_live_runtime' }],
-    },
-  },
-}
-
-const tradingStatusWithRestAcceptedBackfill = {
-  live_submission_gate: {
-    clickhouse_ta_freshness: {
-      ...tradingStatusWithStaleAcceptedTa.live_submission_gate.clickhouse_ta_freshness,
-      accepted_sources: ['rest', 'ta'],
-    },
-  },
 }
 
 const liveTaRuntimeConfig = {
@@ -393,70 +352,53 @@ const encodeTaStatusFixture = (heartbeat: typeof freshTaStatusHeartbeat & { stat
   ])
 
 describe('market data smoke freshness evaluation', () => {
-  const schedulerRemovedInput = {
+  const liveInput = {
     now: new Date('2026-07-07T17:00:30Z'),
     mode: 'enforce' as const,
     holidays: new Set<string>(),
     maxKafkaLagSeconds: 300,
-    acceptedMaxLagSeconds: 300,
     latestKafkaByRole: {
       trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
     },
     wsReadyz: freshWsReadyz,
-    tradingStatus: undefined,
-    schedulerExpected: false,
     taRuntimeConfig: liveTaRuntimeConfig,
     taFlinkJob: freshTaFlinkJob,
     taStatusHeartbeat: freshTaStatusHeartbeat,
   }
 
-  it('checks the live data pipeline when the trading scheduler is explicitly removed', () => {
-    const result = evaluateMarketDataSmoke(schedulerRemovedInput)
+  it('probes only the retained data pipeline', () => {
+    const result = evaluateMarketDataSmoke(liveInput)
     expect(result.ok).toBe(true)
     expect(result.enforceFreshness).toBe(true)
-    expect(result.summaryLines.join('\n')).toContain('Trading scheduler: `removed`')
+    expect(marketDataSmokeSource).not.toContain('/trading/status')
+    expect(marketDataSmokeSource).not.toContain('TORGHUT_SCHEDULER_EXPECTED')
   })
 
-  it('still requires scheduler acceptance evidence by default', () => {
-    const result = evaluateMarketDataSmoke({ ...schedulerRemovedInput, schedulerExpected: undefined })
-    expect(result.ok).toBe(false)
-    expect(result.failures.join('\n')).toContain('accepted_ta_source_missing')
-  })
-
-  it('requires an explicit valid scheduler expectation', () => {
-    expect(parseSchedulerExpected(undefined)).toBe(true)
-    expect(parseSchedulerExpected('true')).toBe(true)
-    expect(parseSchedulerExpected('false')).toBe(false)
-    for (const value of ['', '0', 'removed', 'FALSE']) {
-      expect(() => parseSchedulerExpected(value)).toThrow('TORGHUT_SCHEDULER_EXPECTED must be true or false')
-    }
-  })
-
-  it('retains websocket freshness checks without a scheduler', () => {
-    const result = evaluateMarketDataSmoke({ ...schedulerRemovedInput, wsReadyz: staleWsReadyz })
+  it('retains websocket freshness checks', () => {
+    const result = evaluateMarketDataSmoke({ ...liveInput, wsReadyz: staleWsReadyz })
     expect(result.ok).toBe(false)
     expect(result.failures.join('\n')).toContain('ws_trades')
   })
 
-  it('retains Kafka freshness checks without a scheduler', () => {
-    const result = evaluateMarketDataSmoke({ ...schedulerRemovedInput, latestKafkaByRole: {} })
+  it('retains Kafka freshness checks', () => {
+    const result = evaluateMarketDataSmoke({ ...liveInput, latestKafkaByRole: {} })
     expect(result.ok).toBe(false)
     expect(result.failures.join('\n')).toContain('kafka_trades_stale')
   })
 
-  it('retains Flink job health checks without a scheduler', () => {
+  it('retains Flink job health checks', () => {
     const result = evaluateMarketDataSmoke({
-      ...schedulerRemovedInput,
+      ...liveInput,
       taFlinkJob: { ...freshTaFlinkJob, state: 'FAILED' },
     })
     expect(result.ok).toBe(false)
     expect(result.failures.join('\n')).toContain('ta_flink_not_running')
   })
 
-  it('retains TA heartbeat freshness checks without a scheduler', () => {
-    const result = evaluateMarketDataSmoke({ ...schedulerRemovedInput, taStatusHeartbeat: undefined })
+  it('retains TA heartbeat freshness checks', () => {
+    const result = evaluateMarketDataSmoke({ ...liveInput, taStatusHeartbeat: undefined })
     expect(result.ok).toBe(false)
     expect(result.failures.join('\n')).toContain('ta_status')
   })
@@ -512,14 +454,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(['2026-07-03']),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-02T20:54:58Z', symbol: 'SNDK' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-02T20:33:55Z', symbol: 'SNDK' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-02T20:59:00Z', symbol: 'NVDA' },
       },
       wsReadyz: staleWsReadyz,
-      tradingStatus: tradingStatusWithStaleAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: zeroCurrentTaFlinkJob,
       taStatusHeartbeat: staleTaStatusHeartbeat,
@@ -528,7 +468,7 @@ describe('market data smoke freshness evaluation', () => {
     expect(result.sessionState).toBe('holiday')
     expect(result.enforceFreshness).toBe(false)
     expect(result.ok).toBe(true)
-    expect(result.warnings.join('\n')).toContain('accepted_ta_signal_stale')
+    expect(result.warnings.join('\n')).toContain('kafka_trades_stale')
     expect(result.warnings.join('\n')).toContain('ta_flink_zero_source_records')
   })
 
@@ -540,20 +480,18 @@ describe('market data smoke freshness evaluation', () => {
     )
   })
 
-  it('fails in auto mode during regular market hours when accepted TA and source topics are stale', () => {
+  it('fails in auto mode during regular market hours when TA and source topics are stale', () => {
     const result = evaluateMarketDataSmoke({
       now: new Date('2026-07-07T17:00:00Z'),
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-06-30T20:54:58Z', symbol: 'SNDK' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-06-30T20:33:55Z', symbol: 'SNDK' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T16:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: staleWsReadyz,
-      tradingStatus: tradingStatusWithStaleAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: zeroCurrentTaFlinkJob,
       taStatusHeartbeat: staleTaStatusHeartbeat,
@@ -561,7 +499,6 @@ describe('market data smoke freshness evaluation', () => {
 
     expect(result.enforceFreshness).toBe(true)
     expect(result.ok).toBe(false)
-    expect(result.failures.join('\n')).toContain('accepted_ta_signal_stale')
     expect(result.failures.join('\n')).toContain('kafka_trades_stale')
     expect(result.failures.join('\n')).toContain('ws_trades_missing_kafka_success')
     expect(result.failures.join('\n')).toContain('ta_status_degraded')
@@ -574,14 +511,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-06-30T20:54:58Z', symbol: 'SNDK' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-06-30T20:33:55Z', symbol: 'SNDK' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T19:59:00Z', symbol: 'NVDA' },
       },
       wsReadyz: staleWsReadyz,
-      tradingStatus: tradingStatusWithRestAcceptedBackfill,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: zeroCurrentTaFlinkJob,
       taStatusHeartbeat: staleTaStatusHeartbeat,
@@ -590,26 +525,24 @@ describe('market data smoke freshness evaluation', () => {
     expect(result.sessionState).toBe('post')
     expect(result.enforceFreshness).toBe(false)
     expect(result.ok).toBe(true)
-    expect(result.warnings.join('\n')).toContain('accepted_ta_signal_stale')
-    expect(result.warnings.join('\n')).toContain('accepted_source_contains_backfill')
+    expect(result.warnings.join('\n')).toContain('kafka_trades_stale')
+    expect(result.warnings.join('\n')).toContain('ta_status_heartbeat_stale')
     expect(result.warnings.join('\n')).toContain('ta_flink_zero_source_records')
     expect(result.warnings.join('\n')).toContain('ta_status_degraded')
   })
 
-  it('passes during regular market hours when WS topics and accepted TA are fresh', () => {
+  it('passes during regular market hours when WS topics and TA heartbeats are fresh', () => {
     const result = evaluateMarketDataSmoke({
       now: new Date('2026-07-07T17:00:30Z'),
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -627,14 +560,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: conditionalUpdatedBarsNoEventsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -652,7 +583,6 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
@@ -661,7 +591,6 @@ describe('market data smoke freshness evaluation', () => {
       wsReadyz: {
         market_data_channels: freshWsReadyz.market_data_channels.filter((channel) => channel.channel !== 'updatedBars'),
       },
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -679,14 +608,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: updatedBarsObservedWithoutKafkaReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -705,14 +632,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: partialCoverageWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -729,14 +654,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: freshTaFlinkJob,
     })
@@ -752,14 +675,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: {
         groupId: 'torghut-ta-replay-profit-proof-signal-gap-20260601T0437Z',
         autoOffsetReset: 'earliest',
@@ -780,14 +701,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: zeroCurrentTaFlinkJob,
       taStatusHeartbeat: staleTaStatusHeartbeat,
@@ -806,14 +725,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: {
         ...freshTaFlinkJob,
@@ -840,14 +757,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: {
         ...freshTaFlinkJob,
@@ -873,14 +788,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: {
         ...freshTaFlinkJob,
@@ -901,14 +814,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T17:00:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: stalledRateTaFlinkJob,
       taStatusHeartbeat: freshTaStatusHeartbeat,
@@ -925,14 +836,12 @@ describe('market data smoke freshness evaluation', () => {
       mode: 'auto',
       holidays: new Set(),
       maxKafkaLagSeconds: 300,
-      acceptedMaxLagSeconds: 300,
       latestKafkaByRole: {
         trades: { topic: 'torghut.trades.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
         quotes: { topic: 'torghut.quotes.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
         bars: { topic: 'torghut.bars.1m.v1', eventTs: '2026-07-07T21:59:00Z', symbol: 'NVDA' },
       },
       wsReadyz: freshWsReadyz,
-      tradingStatus: tradingStatusWithFreshAcceptedTa,
       taRuntimeConfig: liveTaRuntimeConfig,
       taFlinkJob: {
         ...freshTaFlinkJob,

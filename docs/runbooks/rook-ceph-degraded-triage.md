@@ -32,10 +32,9 @@ kubectl --context "$ctx" -n rook-ceph get deployments,daemonsets,pods,pdb -o wid
   `kustomize build --enable-helm argocd/applications/rook-ceph`. Compare the affected fields, not entire live objects
   containing credentials. The [bootstrap ApplicationSet](../../argocd/applicationsets/bootstrap.yaml) already handles
   specific Rook-generated Secret and ConfigMap fields. Do not broaden those ignores.
-- The Git-only audit did not identify the live cause of `Degraded`. It did find a tag-only CSI snapshotter override
-  that renders as an empty image override in `rook-csi-operator-image-set-configmap`; the chart requires both a
-  repository and a tag. If a CSI controller is unhealthy, check its actual sidecar image and pod status rather than
-  assuming the tag in values is deployed. This change does not alter CSI images.
+- CSI image overrides require both a repository and a tag. The CSI operator watches Driver and OperatorConfig
+  changes. When changing an image pin, update the image set name in the Kustomization and in all image set references
+  in `csi-driver-values.yaml`. Inspect the actual images in both controller and node plugin pods after a rollout.
 
 ## Check quorum, OSDs, and PG recovery
 

@@ -25,17 +25,27 @@ and successes are not failures. The projection carries operational identifiers a
 step details. A missing row can mean delayed or disabled projection. CI outcomes do not establish release promotion
 or deployment.
 
-1. With separate approval to enable writes, provision the dedicated non-owner `ci_audit_writer` login through the
-   approved credential path. Create it before the migration or have the database owner replay only the guarded
-   grant block afterward. Keep the existing `agents_audit_ro` login unchanged.
-2. Follow the [collector's opt-in instructions](../../../argocd/applications/observability/ci/README.md#optional-sql-projection).
-   The committed deployment intentionally leaves `CI_AUDIT_DATABASE_URL` unset and has no new Secret or SealedSecret.
+1. Reconcile Agents before rolling out the collector. CNPG provisions the non-owner `ci_audit_writer` login and the
+   PostSync Job reconciles its access to the three projection tables. Verify the public CA reaches `arc` and
+   contains only `ca.crt`. Keep the existing `agents_audit_ro` login unchanged.
+2. Roll out the [collector's SQL projection](../../../argocd/applications/observability/ci/README.md#sql-projection-to-auto-ontology).
+   Compare a closed UTC day with GitHub Actions before calling the data current.
 3. On the **existing** Auto Ontology connection, refresh discovery and include `ci_audit` alongside `agents_audit` if
    the connection uses a schema filter. Verify all three relations are readable as `agents_audit_ro`, and that
    writes and raw Agents table reads are still denied. Do not add another connection.
 4. Create the `ci-release canonical rule` tag if absent (25 characters). Use the
    [reviewed bundle publication procedure](../../agents/ontology/README.md#preview-and-publish) with the CI bundle
    path below. Read back the entries and run a bounded analysis before calling the catalog live.
+
+## Investigate a release failure
+
+Use `CI release: Daily main push outcomes` for the captured seven-day overview and `CI release: Recent failed jobs`
+to choose a GitHub attempt. Treat a missing day as unknown until the collector receipt verifies coverage.
+Run the `ci-release-evidence` [ImplementationSpec](../../agents/agentrun-creation-guide.md) with `codex-agent`.
+Supply `runId`, `attempt`, `releaseNamespace`, `stage`, and `application`. For example, Bayn uses `bayn-release`,
+`bayn`, and `bayn` for the last three parameters. Use the existing GitHub read access and triage service account.
+The report cites the exact GitHub attempt, selected Freight, applied Argo revision, and the verified prior note if
+one matches. Use a note's replacement and source commit to check that its fix still applies.
 
 ## Glossary ownership
 

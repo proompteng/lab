@@ -26,6 +26,7 @@ const maximum = (...values: readonly bigint[]) => values.reduce((a, b) => (a > b
 export const evaluateEconomicQualification = (
   registration: SystemRegistration,
   evaluated: readonly EvaluatedPolicy[],
+  incumbentExecutionBound = false,
 ) =>
   Result.gen(function* () {
     if (!('statisticalPlan' in registration))
@@ -75,13 +76,15 @@ export const evaluateEconomicQualification = (
     let bestSession: bigint | undefined
     let maximumSessionLoss = 0n,
       maximumDrawdown = 0n,
-      peak = BigInt(registeredAllocationMicros(registration)),
       total = 0n
     for (const policy of evaluated) {
       if (policy.sessions.length !== registration.calendar.sessions.length)
         return yield* Result.fail(new SystemAssessmentError({ message: 'Economic series omits registered sessions' }))
       const netProfitMicros = []
       let prior = BigInt(registration.allocationMicros)
+      let peak = BigInt(registeredAllocationMicros(registration))
+      const candidatePolicy = policy.policy === JevResearchPolicy.Candidate
+      const riskMeasured = candidatePolicy || (incumbentExecutionBound && policy.policy === JevResearchPolicy.Incumbent)
       for (const [index, session] of policy.sessions.entries()) {
         if (
           session.sessionDate !== registration.calendar.sessions[index]?.sessionDate ||
@@ -112,7 +115,12 @@ export const evaluateEconomicQualification = (
           )
         prior = closing
         netProfitMicros.push(session.netEconomicPnlMicros)
-        if (policy.policy === JevResearchPolicy.Candidate) {
+        if (riskMeasured) {
+          maximumSessionLoss = maximum(maximumSessionLoss, opening - minimum)
+          maximumDrawdown = maximum(maximumDrawdown, peak - minimum, drawdown)
+          peak = maximum(peak, high)
+        }
+        if (candidatePolicy) {
           filledNotional += yield* micros(row.filledNotionalUsd)
           completedEpisodes += row.completedEpisodes
           bestSession = bestSession === undefined ? profit : maximum(bestSession, profit)
@@ -120,9 +128,6 @@ export const evaluateEconomicQualification = (
             row.p95LatencyStress.status === 'COMPLETE' && stressProfit !== null
               ? stressProfit + (yield* micros(row.p95LatencyStress.netPnlUsd))
               : null
-          maximumSessionLoss = maximum(maximumSessionLoss, opening - minimum)
-          maximumDrawdown = maximum(maximumDrawdown, peak - minimum, drawdown)
-          peak = maximum(peak, high)
           total += profit
         }
       }

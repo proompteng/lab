@@ -9,7 +9,7 @@ const defaultTemporalConfig = {
 
 export const loadTemporalConfig = async (options: { defaults?: Record<string, unknown> } = {}) => ({
   ...defaultTemporalConfig,
-  ...(options.defaults ?? {}),
+  ...options.defaults,
 })
 
 const createClient = () => ({

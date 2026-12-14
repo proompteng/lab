@@ -13,8 +13,17 @@ import {
 import { CycleState, type AutonomousCycle } from '../../cycle/model'
 import { DecisionConstruction } from '../../decision-construction'
 import { operationalError } from '../../errors'
-import { Authority, KillState, ReconciliationStatus } from '../../execution/contracts'
+import {
+  Authority,
+  KillState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  ReconciliationStatus,
+  TimeInForce,
+} from '../../execution/contracts'
 import { makeExecutionRiskPolicy } from '../../execution/risk-policy'
+import { canonicalHashV1Result } from '../../hash'
 import { makeIntradayAlphaRuntime } from '../../intraday-replay/strategy'
 import { JevBatchStore } from '../../jev/batch-evaluation'
 import { JevClient } from '../../jev/client'
@@ -33,6 +42,7 @@ import { buildMutationShadowCycleDecision } from '../../observe-composition/deci
 import { prepareObserveStartup } from '../../observe-composition/startup'
 import { IsoDateSchema } from '../../schemas'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../../shadow-decision'
+import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
 import { shortEntryBrokerReads } from '../../testing/entry-broker-reads.test-support'
 import { fixtureRuntime } from '../../testing/runtime-fixtures'
 import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy, makePureEtfPolicy } from './policy'
@@ -47,6 +57,9 @@ export const nativeAlphaDecisionFixture = async (
     readonly calendar?: typeof MarketCalendarObservationSchema.Type
     readonly snapshot?: Omit<Parameters<typeof makeAlphaStreamingSnapshot>[0], 'snapshotCalendar'>
     readonly baselinePreparation?: RecordedAlphaBaselinePreparation
+    readonly heldSymbol?: 'QQQ' | 'SMH'
+    readonly decisionFinalizationHeadroomMs?: number
+    readonly constructExecution?: typeof constructExecutionDecision
   } = {},
 ) => {
   const accountId = options.accountId ?? 'alpha-test-account'
@@ -114,6 +127,55 @@ export const nativeAlphaDecisionFixture = async (
     ),
   )
   const portfolio = makeFlatAlphaPortfolio(observedAt, undefined, undefined, accountId)
+  const brokerState = (() => {
+    if (options.heldSymbol === undefined) return portfolio.brokerState
+    const { reconciliation: flatReceipt, ...flatState } = portfolio.brokerState
+    const state = {
+      ...flatState,
+      account: { ...flatState.account, cashMicros: '99500000000', buyingPowerMicros: '99500000000' },
+      positions: [
+        {
+          schemaVersion: 'bayn.position.v2' as const,
+          accountId,
+          symbol: options.heldSymbol,
+          quantityAtoms: '1000000000',
+          averageEntryPriceMicros: '500000000',
+          costBasisMicros: '500000000',
+          marketPriceMicros: '500000000',
+          marketValueMicros: '500000000',
+          unrealizedPnlMicros: '0',
+          observedAt,
+        },
+      ],
+      orders: [
+        {
+          schemaVersion: 'bayn.order.v3' as const,
+          accountId,
+          brokerOrderId: 'held-position-protection',
+          clientOrderId: 'held-position-protection',
+          intentId: 'a'.repeat(64),
+          symbol: options.heldSymbol,
+          side: OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: '1000000000',
+          filledQuantityAtoms: '0',
+          stopPriceMicros: '485000000',
+          limitPriceMicros: '482500000',
+          status: OrderStatus.New,
+          observedAt,
+        },
+      ],
+    }
+    const hash = Result.getOrThrow(reconciledStateHash(state))
+    const { reconciliationId: _id, contentHash: _hash, ...material } = flatReceipt
+    const receipt = { ...material, expectedHash: hash, observedHash: hash }
+    const identified = { ...receipt, reconciliationId: Result.getOrThrow(canonicalHashV1Result(receipt)) }
+    return {
+      ...state,
+      reconciliation: { ...identified, contentHash: Result.getOrThrow(canonicalHashV1Result(identified)) },
+    }
+  })()
   const calendarSession = extendedCalendar.sessions[0]
   if (calendarSession === undefined) throw new Error('Missing extended calendar session')
   const executionCalendar = Result.getOrThrow(
@@ -149,7 +211,7 @@ export const nativeAlphaDecisionFixture = async (
     updatedAt: observedAt,
   }
   const reconciliation = {
-    brokerState: portfolio.brokerState,
+    brokerState,
     riskContext: {
       authority: {
         schemaVersion: 'bayn.paper-authority.v1' as const,
@@ -172,7 +234,7 @@ export const nativeAlphaDecisionFixture = async (
       observedAt,
     },
     report: {
-      reconciliation: portfolio.brokerState.reconciliation,
+      reconciliation: brokerState.reconciliation,
       metrics: {
         reconciliationStatus: ReconciliationStatus.Exact,
         brokerPollAgeMs: 0,
@@ -217,7 +279,7 @@ export const nativeAlphaDecisionFixture = async (
                   )
                 : Effect.succeed(snapshot),
           },
-          decisionFinalizationHeadroomMs: 0,
+          decisionFinalizationHeadroomMs: options.decisionFinalizationHeadroomMs ?? 0,
         }),
       ),
       Effect.provide(
@@ -234,7 +296,7 @@ export const nativeAlphaDecisionFixture = async (
           }),
           testTrailingBaselineLayer,
           Layer.succeed(BrokerRead, {
-            ...shortEntryBrokerReads(portfolio.brokerState.account, observedAt),
+            ...shortEntryBrokerReads(brokerState.account, observedAt),
             positions: unused,
             orders: () => unused,
             orderById: () => unused,
@@ -276,7 +338,7 @@ export const nativeAlphaDecisionFixture = async (
           }),
           Layer.succeed(DecisionConstruction, {
             observe: constructObserveShadowDecision,
-            execution: constructExecutionDecision,
+            execution: options.constructExecution ?? constructExecutionDecision,
           }),
           TestClock.layer(),
         ),

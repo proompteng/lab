@@ -114,16 +114,9 @@ document.addEventListener(
       clipboard.hidden = true
     }
     if ((event.metaKey || event.ctrlKey) && key === 'v') {
-      event.preventDefault()
+      // Let the browser deliver its native paste event without forwarding the shortcut to the guest.
       event.stopImmediatePropagation()
-      if (!event.repeat)
-        navigator.clipboard
-          .readText()
-          .then(pasteText)
-          .catch((error) => {
-            status.hidden = false
-            status.textContent = `Paste requires clipboard access: ${error.message}`
-          })
+      if (event.repeat) event.preventDefault()
       return
     }
     if (event.key === 'Meta') {

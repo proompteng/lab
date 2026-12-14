@@ -2,3 +2,4 @@
 /.convex
 /convex/out/
 /convex/*.js
+/convex/_generated/api.*

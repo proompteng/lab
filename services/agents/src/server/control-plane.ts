@@ -53,6 +53,7 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/memory-operations'),
   () => import('../routes/v1/context'),
   () => import('../routes/v1/memory-notes'),
+  () => import('../routes/v1/memory-knowledge'),
   () => import('../routes/v1/memory-notes/retire'),
   () => import('../routes/v1/memory-notes/$id'),
   () => import('../routes/v1/memory-notes/count'),
@@ -77,6 +78,11 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/agent-runs/$id/steer'),
   () => import('../routes/v1/agent-runs/$id/steering'),
   () => import('../routes/v1/agent-runs/$id/steering/$directiveId/ack'),
+  () => import('../routes/v1/agent-runs/$id/managed/status'),
+  () => import('../routes/v1/agent-runs/$id/managed/approvals'),
+  () => import('../routes/v1/agent-runs/$id/managed/interrupt'),
+  () => import('../routes/v1/agent-runs/$id/managed/resume'),
+  () => import('../routes/v1/agent-runs/$id/managed/reconcile'),
   () => import('../routes/v1/runs/$id'),
 ]
 

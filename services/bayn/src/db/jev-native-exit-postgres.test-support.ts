@@ -1,4 +1,5 @@
-import { entryProviderFixture } from '../jev/entry-inference.test-support'
+import { verifyBe30Dispatch } from './be30.test-support'
+import { entryProviderFixture, shortEntryInferenceFixture } from '../jev/entry-inference.test-support'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from '../intraday-replay/inference-timing'
@@ -50,11 +51,12 @@ import {
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { verifyBrokerStateVersion } from './reconciliation'
-import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
+import { longEntryBrokerReads, shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import {
   type NativeJevPostgres,
   replayAccountId,
-  fixture,
+  fixture as longFixture,
+  nativeJevFixture,
   retainedRuntime,
   observed,
   atObservation,
@@ -63,8 +65,14 @@ import {
   seedManagedPosition,
 } from './jev-native-postgres.test-support'
 
-export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenario: string) => {
+export const nativeExitPersistence = async (
+  postgres: NativeJevPostgres,
+  scenario: string,
+  entrySide = OrderSide.Buy,
+) => {
   const providerClock = await Effect.runPromise(Clock.clockWith(Effect.succeed))
+  const short = entrySide === OrderSide.Sell
+  const fixture = short ? nativeJevFixture(undefined, undefined, true) : longFixture
   const source = fixture.portfolio.brokerState
   const material = { ...source, account: { ...source.account, cryptoFeeTier: CryptoFeeTier.Four } }
   const hash = Result.getOrThrow(reconciledStateHash(material))
@@ -85,7 +93,7 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
   let calls = 0
   const unused = Effect.die(new Error('Unexpected broker read'))
   const broker: BrokerReadShape = {
-    ...longEntryBrokerReads(fixture.portfolio.brokerState.account, at),
+    ...(short ? shortEntryBrokerReads : longEntryBrokerReads)(source.account, at),
     positions: unused,
     orders: () => unused,
     orderById: () => unused,
@@ -163,6 +171,8 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
                       fixture.protocol,
                       { ...query, archiveWatermarks: [] },
                       { AAPL: 0.02 },
+                      undefined,
+                      short ? { AAPL: 250 } : {},
                     ),
                     query,
                   ).snapshot,
@@ -206,11 +216,19 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
           }),
         ),
       ).toBe(true)
+      if (scenario === 'protection-be30') {
+        expect(document.targetPlan.intentTargets[0]?.side).toBe(entrySide)
+        expect(document.deltaRisk[0]?.protection?._tag).toBe(
+          entrySide === OrderSide.Sell ? 'EquityShortBracket' : 'Bracket',
+        )
+      }
       const { managed, portfolio } = yield* seedManagedPosition({
         entryDocument: document,
         observedAt: new Date(Date.parse(document.createdAt) + 3 * 60_000 + 2000).toISOString(),
         ...(scenario.startsWith('protection-') ? { nativeProtection: 'strategy' as const, settleEntry: true } : {}),
-        ...(scenario === 'protection-native-tp-keeps-coverage' ? { completeNativeEntry: true } : {}),
+        ...(scenario === 'protection-native-tp-keeps-coverage' || scenario === 'protection-be30'
+          ? { completeNativeEntry: true }
+          : {}),
       })
       if (scenario === 'fee-source') {
         const sql = yield* PgClient.PgClient
@@ -293,6 +311,10 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
                   query,
                 ).snapshot,
           ),
+      }
+      if (scenario === 'protection-be30') {
+        yield* verifyBe30Dispatch({ document, cycle, portfolio, broker, reconciliation })
+        return
       }
       const management = yield* evaluateJevPositionManagement({
         cycle,
@@ -1022,6 +1044,7 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
             Effect.gen(function* () {
               calls += 1
               if (calls === equityMarketProfile.candidateSymbols.length) yield* TestClock.setTime(observed + 7000)
+              if (short) return yield* shortEntryInferenceFixture(request)
               return nativeJevInference(
                 request,
                 new Date(yield* Clock.currentTimeMillis).toISOString(),

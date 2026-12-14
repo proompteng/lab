@@ -6,12 +6,15 @@ import { createActor } from 'xstate'
 import {
   type AgentRunSteeringDirective,
   type SteeringAck,
+  STEERING_ATTEMPT_GENERATION_HEADER,
+  STEERING_WORKSPACE_UID_HEADER,
   agentRunSteeringDirectiveSchema,
   steeringDirectivesSchema,
   steeringPath,
 } from '../steering/schema'
 
 import { waitWithSignal } from './shutdown'
+import type { SteeringRecoveryState } from './session-recovery'
 import { steeringMachine, type TerminalAck } from './steering-machine'
 import type { createRunnerTelemetry } from './telemetry'
 
@@ -39,6 +42,8 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
     AGENT_RUN_NAME: name,
     AGENT_RUN_NAMESPACE: namespace,
     AGENT_RUN_UID: uid,
+    AGENTS_DURABLE_WORKSPACE_UID: workspaceUid,
+    AGENTS_DURABLE_ATTEMPT_GENERATION: attemptGeneration,
   } = env
   if (!base || !tokenPath || !name || !namespace || !uid) return undefined
   const request = async (path: string, signal: AbortSignal, body?: SteeringAck) => {
@@ -47,7 +52,13 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
     const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
     const response = await fetch(new URL(path, base), {
       method: body ? 'POST' : 'GET',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-agent-run-uid': uid },
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'x-agent-run-uid': uid,
+        ...(workspaceUid?.trim() ? { [STEERING_WORKSPACE_UID_HEADER]: workspaceUid.trim() } : {}),
+        ...(attemptGeneration?.trim() ? { [STEERING_ATTEMPT_GENERATION_HEADER]: attemptGeneration.trim() } : {}),
+      },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: deadline,
       redirect: 'error',
@@ -70,18 +81,29 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
 type ActiveSteering = (directive: Directive, signal: AbortSignal) => Promise<'applied' | 'follow-up'>
 
 export const steeringPrompt = (directives: readonly Directive[]) =>
-  directives.map(({ seq, message }) => `[SUPERVISOR STEERING #${seq}]: ${message}`).join('\n\n')
+  directives.flatMap(({ seq, message }) => (message ? [`[SUPERVISOR STEERING #${seq}]: ${message}`] : [])).join('\n\n')
+
+export const effortUpdateNote = (effort: string) => `Updated reasoning effort to ${effort} for subsequent turns`
+
+export const steeringActionSignal = (signal?: AbortSignal) => {
+  const deadline = AbortSignal.timeout(ACTION_TIMEOUT_MS)
+  return signal ? AbortSignal.any([signal, deadline]) : deadline
+}
 
 export const createRunnerSteering = ({
   transport,
   telemetry,
   signal: externalSignal,
   pollIntervalMs = POLL_MS,
+  supportsEffort = false,
+  initialRecoveryState,
 }: {
   transport: SteeringTransport
   telemetry: Pick<ReturnType<typeof createRunnerTelemetry>, 'steeringEvent' | 'setPaused' | 'observe'>
   signal?: AbortSignal
   pollIntervalMs?: number
+  supportsEffort?: boolean
+  initialRecoveryState?: SteeringRecoveryState
 }) => {
   const controller = new AbortController()
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
@@ -89,9 +111,30 @@ export const createRunnerSteering = ({
   machine.on('directive', ({ directive, status }) => telemetry.steeringEvent(directive, status))
   machine.on('paused', ({ value }) => telemetry.setPaused(value))
   machine.start()
+  if (initialRecoveryState) machine.send({ type: 'hydrate', state: initialRecoveryState })
   const snapshot = () => machine.getSnapshot()
   const send = machine.send.bind(machine)
   const isOpen = () => snapshot().matches('open')
+  const exportRecoveryState = (): SteeringRecoveryState => {
+    const snap = snapshot()
+    const ctx = snap.context
+    const unconfirmed = new Map<string, number>()
+    if (ctx.delivery) {
+      unconfirmed.set(ctx.delivery.directive.id, ctx.delivery.directive.seq)
+    }
+    for (const [id, item] of ctx.work) {
+      if (item.stage === 'queued' || item.stage === 'starting') {
+        unconfirmed.set(id, item.directive.seq)
+      }
+    }
+    return {
+      checkpointAfterSeq: ctx.after,
+      gateSeq: ctx.gateSeq,
+      paused: snap.hasTag('holding'),
+      unconfirmedDeliveredIds: [...unconfirmed.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id),
+      appliedDirectiveIds: [...ctx.appliedIds],
+    }
+  }
   let active: ActiveSteering | undefined
   let pause: ((signal: AbortSignal) => Promise<void>) | undefined
   let inFlight: Promise<void> | undefined
@@ -121,13 +164,15 @@ export const createRunnerSteering = ({
     }
   }
   const apply = async (received: Directive) => {
-    const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)])
+    const actionSignal = steeringActionSignal(signal)
     const { id, mode, seq } = received
     const result = (value: 'applied' | 'follow-up' | 'rejected', note?: string) =>
       send({ type: 'result', id, result: value, note })
     try {
       actionSignal.throwIfAborted()
-      if (mode === 'pause' || mode === 'resume') {
+      if (received.effort && !supportsEffort) {
+        result('rejected', 'This adapter does not support reasoning effort changes')
+      } else if (mode === 'pause' || mode === 'resume') {
         if (mode === 'pause' && seq > snapshot().context.gateSeq && !snapshot().hasTag('holding') && pause) {
           await waitWithSignal(pause(actionSignal), actionSignal)
         }
@@ -137,7 +182,7 @@ export const createRunnerSteering = ({
         (mode === 'interrupt' || ![...snapshot().context.work.values()].some(({ stage }) => stage === 'queued')) &&
         (await waitWithSignal(active(received, actionSignal), actionSignal)) === 'applied'
       ) {
-        result('applied')
+        result('applied', received.effort && !received.message ? effortUpdateNote(received.effort) : undefined)
       } else {
         result('follow-up')
       }
@@ -215,6 +260,10 @@ export const createRunnerSteering = ({
   }
   return {
     machine,
+    hydrateRecoveryState: (state: SteeringRecoveryState) => {
+      send({ type: 'hydrate', state })
+    },
+    exportRecoveryState,
     start: () => {
       if (!isOpen()) return
       timer ??= setInterval(() => void poll(), pollIntervalMs)

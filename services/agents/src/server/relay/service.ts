@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { ArtifactStorageError, getS3ObjectTail } from '../../artifact-storage'
+import { RUNNER_ARTIFACT_SHA256_RE } from '../../runner-artifacts'
 import { asRecord, asString, readNested } from '../primitives'
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import type { PrimitivesStore } from '../primitives-store'
@@ -131,7 +132,13 @@ export const createRelayRunsService = (deps: RelayRunsDependencies) => {
                 'relay.proompteng.ai/namespace-uid': target.namespaceUid,
               },
             },
-            runtime: { type: 'job', config: { activeDeadlineSeconds: target.timeoutSeconds } },
+            runtime: {
+              type: 'job',
+              config: {
+                activeDeadlineSeconds: target.timeoutSeconds,
+                ...(target.execution ? { execution: target.execution } : {}),
+              },
+            },
             parameters: {
               repository: target.repository,
               base: target.base,
@@ -283,12 +290,42 @@ export const createRelayRunsDependencies = (options: {
         .string()
         .min(1)
         .parse(readNested(submission.request_payload, ['parameters', 'artifactKey']))
-      const result = await getS3ObjectTail({ config, key, fetch, now: new Date(), maxBytes: 196_608 }).catch(
-        (error: unknown) => {
-          if (error instanceof ArtifactStorageError && error.status === 404) return null
-          throw error
-        },
-      )
+      let expectedSha256: string | undefined
+      const resource = await options.kube.get(RESOURCE_MAP.AgentRun, submission.run_name, target.namespace)
+      const rawCandidates = [
+        readNested(resource, ['status', 'runner', 'artifacts', 'outputArtifacts']),
+        readNested(resource, ['status', 'artifacts']),
+      ]
+      for (const candidateList of rawCandidates) {
+        if (!Array.isArray(candidateList)) continue
+        for (const rawEntry of candidateList) {
+          const entry = asRecord(rawEntry)
+          if (asString(entry?.key) !== key) continue
+          const candidateSha = asString(entry?.sha256)?.trim().toLowerCase()
+          if (candidateSha && RUNNER_ARTIFACT_SHA256_RE.test(candidateSha)) {
+            expectedSha256 = candidateSha
+            break
+          }
+        }
+        if (expectedSha256) break
+      }
+      const result = await getS3ObjectTail({
+        config,
+        key,
+        fetch,
+        now: new Date(),
+        maxBytes: 196_608,
+        expectedSha256,
+        maxVerifiedBytes: 196_608,
+      }).catch((error: unknown) => {
+        if (error instanceof ArtifactStorageError && error.status === 404) {
+          if (expectedSha256) {
+            throw new Error(`retained result body is missing for verified artifact receipt ${key}`)
+          }
+          return null
+        }
+        throw error
+      })
       if (!result) return null
       if (result.truncated) throw new Error('retained result exceeds its byte budget')
       return z

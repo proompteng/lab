@@ -2,7 +2,6 @@ import { readSystemMutationEvidence, readSystemDecisionAdmissions } from '../sys
 import { decisionAdmissionWitnesses, indexDecisionAdmissionMutations } from '../system-assessment/decision-admissions'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { gzipSync } from 'node:zlib'
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, FileSystem, Redacted, Result, Schema, Stream } from 'effect'
@@ -30,7 +29,7 @@ import {
 } from '../system-assessment/fixtures.test-support'
 import { bindLatencyStressSources } from '../system-assessment/latency-report'
 import { reproduceReplaySessionEconomics } from '../system-assessment/latency-economics'
-import { backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
+import { BacktestIssue, backtestBrokerEvidenceConfig, prepareBacktest } from './backtest'
 import { ReplayBrokerCheckpointSchema } from './broker-checkpoint'
 import { ReplayInferenceCallSchema } from './inference-timing'
 import { NativeReplayPolicySchema } from './native-policy'
@@ -87,7 +86,7 @@ const main = Effect.gen(function* () {
       ? calibrateNativeLatencyFixture(
           nativeJevFixture(
             JevPurpose.Entry,
-            new Date(Date.parse(first.regularOpenAt) + 152000).toISOString(),
+            new Date(Date.parse(first.regularOpenAt) + 332000).toISOString(),
             undefined,
             undefined,
             undefined,
@@ -129,7 +128,7 @@ const main = Effect.gen(function* () {
     const inputPath = `${directory}/input.json`
     const capturePath = `${directory}/capture.json`
     const outputPath = `${directory}/output`
-    yield* fs.writeFile(arrivalsPath, gzipSync(source.body))
+    yield* fs.writeFile(arrivalsPath, source.gzipped)
     yield* fs.writeFileString(inputPath, JSON.stringify(input))
     yield* fs.writeFileString(capturePath, JSON.stringify(capture.value))
     const sql = yield* PgClient.PgClient
@@ -204,12 +203,10 @@ const main = Effect.gen(function* () {
     )(new TextDecoder().decode(reportBytes)).pipe(withLatencyCliPhase('report-validation'))
     const executableHash = sha256(yield* fs.readFile(executablePath))
     assert.equal(report.executableSha256, executableHash)
-    assert.equal(
-      report.completion,
-      trading ? 'COMPLETE' : 'INCOMPLETE',
-      JSON.stringify({ issues: report.issues, sessions: report.sessions }),
-    )
+    assert.equal(report.completion, 'INCOMPLETE', JSON.stringify({ issues: report.issues, sessions: report.sessions }))
     if (trading) {
+      assert.deepEqual(report.issues, [BacktestIssue.MissingEquityStopEvidence])
+      assert.ok(report.sessions.every((session) => session.issues.includes(BacktestIssue.MissingEquityStopEvidence)))
       yield* Effect.gen(function* () {
         assert.deepEqual(report.brokerCheckpoint.state.ledger.positions, [])
         const identities = yield* Schema.decodeUnknownEffect(
@@ -498,9 +495,13 @@ const main = Effect.gen(function* () {
         artifacts,
         sources,
       )
-      assert.equal(Result.isFailure(relabeledResult), !trading)
-      if (Result.isFailure(relabeledResult))
-        assert.match(String(relabeledResult.failure.cause), /Latency report hides an incomplete registered session/)
+      assert.ok(Result.isFailure(relabeledResult))
+      assert.match(
+        String(relabeledResult.failure.cause),
+        trading
+          ? /Latency report contradicts its retained equity stop evidence/
+          : /Latency report hides an incomplete registered session/,
+      )
       artifacts.set(descriptor.reportFileHash, new TextEncoder().encode('{}'))
       assert.ok(Result.isFailure(bindLatencyStressSources([descriptor], registration, cut, artifacts, sources)))
     }).pipe(withLatencyCliPhase('tamper-validation'))

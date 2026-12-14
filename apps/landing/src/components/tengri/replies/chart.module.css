@@ -1,0 +1,167 @@
+.chart {
+  min-width: 0;
+  font-size: 12px;
+  color: #c8c8d0;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.plot {
+  position: relative;
+  min-width: 0;
+  outline: none;
+  border-radius: 6px;
+  touch-action: pan-y;
+}
+.plot > svg {
+  width: 100%;
+  max-width: 100%;
+  display: block;
+  overflow: visible;
+  user-select: none;
+  cursor: crosshair;
+}
+.plot text {
+  font-family: inherit;
+  font-size: 11px;
+  fill: #afafb9;
+  font-weight: 450;
+}
+.plot text.ink {
+  fill: #17171c;
+  font-weight: 580;
+  font-size: 12px;
+}
+.plot text.total {
+  font-size: 21px;
+  fill: #fafafa;
+  font-weight: 550;
+}
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+  margin-top: 2px;
+  margin-bottom: 4px;
+  color: #b8b8c3;
+}
+.toolbar > span::first-letter {
+  text-transform: uppercase;
+}
+.chart button,
+.legend {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+}
+.chart button {
+  border-radius: 6px;
+  padding: 4px 8px;
+  min-height: 28px;
+  cursor: default;
+  transition: background-color 120ms ease;
+}
+.toolbar > button {
+  background: rgb(255 255 255 / 5%);
+  color: #e5e5eb;
+}
+.plot:focus-visible,
+.chart button:focus-visible,
+.heat:focus-visible {
+  outline: 2px solid #91bfff;
+  outline-offset: 1px;
+}
+.legend {
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.legend button {
+  color: #a4a4b0;
+}
+.legend button[aria-pressed='true'] {
+  color: #ececf1;
+}
+.legend button:disabled {
+  cursor: default;
+}
+.legend i {
+  flex: none;
+  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+}
+.key {
+  color: #b8b8c3;
+  text-align: center;
+  margin-top: 2px;
+}
+.tip {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  max-width: min(295px, 70%);
+  border-radius: 9px;
+  padding: 7px 11px;
+  color: #f5f5f6;
+  background: rgb(34 34 39 /96%);
+  box-shadow:
+    0 1px 14px #0005,
+    0 0 0 1px #ffffff21;
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 80%;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tip[data-side='right'] {
+  left: auto;
+  right: 7px;
+}
+.heat {
+  overflow: auto;
+  max-height: 26rem;
+  scrollbar-width: thin;
+  padding: 3px 0;
+}
+.heat table {
+  border-collapse: separate;
+  border-spacing: 3px;
+  min-width: 100%;
+  text-align: center;
+}
+.heat :is(td, th) {
+  min-width: 48px;
+  max-width: 12rem;
+  padding: 8px 5px;
+  font-weight: 480;
+  overflow-wrap: anywhere;
+}
+.heat td {
+  border-radius: 4px;
+  color: #fafafa;
+  white-space: nowrap;
+}
+.heat th:first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  background: #1a1a1e;
+  padding-left: 0;
+}
+@media (hover: hover) {
+  .chart button:enabled:hover {
+    background: #ffffff16;
+    color: #fafafa;
+  }
+  .heat td:hover {
+    outline: 1px solid #ddd;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chart button {
+    transition: none;
+  }
+}

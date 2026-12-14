@@ -8,6 +8,7 @@ import { Language, Parser, type Tree } from 'web-tree-sitter'
 
 import { currentActivityContext } from '@proompteng/temporal-bun-sdk/worker'
 
+import { resolveAtlasEmbeddings, type StoredAtlasEmbedding } from '../atlas/embedding-reuse'
 import { LEGACY_RECONCILE_PENDING_ERROR } from '../atlas/ingestion-status'
 import {
   assertAtlasManifestMatches,
@@ -363,15 +364,16 @@ const runCommandRaw = async (
   args: string[],
   cwd: string,
   env?: Record<string, string | undefined>,
+  timeoutMs = COMMAND_TIMEOUT_MS,
 ): Promise<CommandResult> => {
   try {
-    const result = await runCommandIsolated(args, cwd, COMMAND_TIMEOUT_MS, env)
+    const result = await runCommandIsolated(args, cwd, timeoutMs, env)
     const { stdout, stderr } = result
     if (result.exitCode === null) {
       return {
         exitCode: 1,
         stdout,
-        stderr: stderr || `command timed out after ${COMMAND_TIMEOUT_MS}ms`,
+        stderr: stderr || `command timed out after ${timeoutMs}ms`,
       }
     }
     return {
@@ -1067,6 +1069,9 @@ const requestEmbeddingBatchOnce = async (texts: string[], config: EmbeddingRunti
           'EmbeddingDimensionMismatchError',
         )
       }
+      if (!embedding.some((value) => value !== 0)) {
+        throw createNonRetryableError('embedding response contains a zero vector', 'EmbeddingZeroVectorError')
+      }
     }
 
     return embeddings
@@ -1112,9 +1117,6 @@ const embedTexts = async (texts: string[]): Promise<number[][]> => {
   const config = loadAtlasCodeSearchEmbeddingConfig()
   const batchSize = config.batchSize
   const batchMaxChars = loadEmbeddingBatchMaxChars()
-  if (batchSize <= 1 && !batchMaxChars) {
-    return await requestEmbeddingBatch(texts, config)
-  }
 
   const chunks: number[][] = []
   for (let i = 0; i < texts.length; ) {
@@ -1198,6 +1200,7 @@ type AtlasCurrentFileRow = AtlasCurrentFile & {
   file_key_id: string
   file_version_id: string
   repository_commit: string | null
+  reconciliation_build_id: string | null
 }
 
 type PreparedAtlasFile = {
@@ -1285,9 +1288,17 @@ const resolveAtlasTargetCommit = async (
 }
 
 const loadAtlasGitManifest = async (repoRoot: string, commit: string) => {
-  const result = await runCommandRaw(['git', '-C', repoRoot, 'ls-tree', '-r', '-z', '--long', commit], repoRoot, {
-    GIT_TERMINAL_PROMPT: '0',
-  })
+  // A cold, fragmented production clone can take longer than ordinary Git
+  // commands to read every blob's size. Keep the full manifest and a bounded
+  // timeout; the activity heartbeat also covers this preparation phase.
+  const result = await runCommandRaw(
+    ['git', '-C', repoRoot, 'ls-tree', '-r', '-z', '--long', commit],
+    repoRoot,
+    {
+      GIT_TERMINAL_PROMPT: '0',
+    },
+    300_000,
+  )
   if (result.exitCode !== 0) {
     throw new Error(`failed to enumerate Git tree ${commit}: ${result.stderr}`)
   }
@@ -1304,14 +1315,25 @@ const loadAtlasRepositoryState = async (db: SQL, repository: string) => {
   const repositoryRow = repositoryRows[0] ?? null
   if (!repositoryRow) return { repository: null, files: [] as AtlasCurrentFileRow[] }
 
+  const embeddingConfig = loadAtlasCodeSearchEmbeddingConfig()
   const files = (await db`
     SELECT
       fk.id AS file_key_id,
       fv.id AS file_version_id,
       fk.path,
       fv.content_hash AS "contentHash",
-      NULLIF(fv.metadata->>'gitObjectId', '') AS "gitObjectId",
-      fv.repository_commit
+      CASE WHEN EXISTS (
+        SELECT 1
+        FROM atlas.file_chunks fc
+        LEFT JOIN atlas.chunk_embeddings ce
+          ON ce.chunk_id = fc.id
+         AND ce.model = ${embeddingConfig.model}
+         AND ce.dimension = ${embeddingConfig.dimension}
+         AND vector_norm(ce.embedding) > 0
+        WHERE fc.file_version_id = fv.id AND ce.chunk_id IS NULL
+      ) THEN NULL ELSE NULLIF(fv.metadata->>'gitObjectId', '') END AS "gitObjectId",
+      fv.repository_commit,
+      fv.metadata->>'reconciliationBuildId' AS reconciliation_build_id
     FROM atlas.file_keys fk
     LEFT JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
     WHERE fk.repository_id = ${repositoryRow.id}
@@ -1467,7 +1489,15 @@ const markAtlasRepositoryFailed = async (db: SQL, repository: string, buildId: s
   `
 }
 
-const prepareAtlasFile = async (repoRoot: string, commit: string, file: AtlasGitFile): Promise<PreparedAtlasFile> => {
+const prepareAtlasFile = async (input: {
+  db: SQL
+  repository: string
+  repoRoot: string
+  commit: string
+  file: AtlasGitFile
+  reuseEmbeddings: boolean
+}): Promise<PreparedAtlasFile> => {
+  const { db, repository, repoRoot, commit, file, reuseEmbeddings } = input
   const content = await readGitFile(repoRoot, commit, file.path)
   if (content === null) {
     throw new Error(`failed to read ${file.path} from Git commit ${commit}`)
@@ -1486,7 +1516,40 @@ const prepareAtlasFile = async (repoRoot: string, commit: string, file: AtlasGit
   const inputs = chunks.map((chunk) =>
     chunk.content.length > config.maxInputChars ? chunk.content.slice(0, config.maxInputChars) : chunk.content,
   )
-  const embeddings = await embedTexts(inputs)
+  // Reuse only complete, identical inputs from this file's previous version.
+  // Oversized chunks are embedded again because the old truncation is unknown.
+  const reusableInputs = [
+    ...new Set(chunks.filter((chunk) => chunk.content.length <= config.maxInputChars).map((chunk) => chunk.content)),
+  ]
+  const stored =
+    reuseEmbeddings && reusableInputs.length > 0
+      ? ((await db`
+        SELECT fc.content, ce.embedding::text AS embedding
+        FROM atlas.repositories r
+        JOIN atlas.file_keys fk ON fk.repository_id = r.id
+        JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+        JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+        JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+        WHERE r.name = ${repository} AND fk.path = ${file.path}
+          AND ce.model = ${config.model} AND ce.dimension = ${config.dimension}
+          AND fc.content = ANY(${db.array(reusableInputs, 'text')});
+      `) as StoredAtlasEmbedding[])
+      : []
+  const { embeddings, reusedChunks, generatedInputs, invalidStored } = await resolveAtlasEmbeddings({
+    inputs,
+    stored,
+    dimension: config.dimension,
+    embed: embedTexts,
+  })
+  if (reusedChunks > 0 || invalidStored > 0) {
+    logActivity('info', 'embedding-reuse', 'reconcileAtlasRepository', {
+      repository,
+      path: file.path,
+      reusedChunks,
+      generatedInputs,
+      invalidStored,
+    })
+  }
   if (embeddings.length !== chunks.length) {
     throw new Error(`embedding count mismatch for ${file.path}: expected ${chunks.length}, got ${embeddings.length}`)
   }
@@ -1593,6 +1656,7 @@ const applyAtlasReconciliation = async (input: {
             'source', 'git',
             'gitObjectId', git_object_id,
             'indexedCommit', ${commit}::text,
+            'reconciliationBuildId', ${buildId}::text,
             'eligibilityVersion', ${manifest.eligibilityVersion}::text,
             'chunkerVersion', ${ATLAS_CHUNKER_VERSION}::text
           ),
@@ -1815,6 +1879,7 @@ const applyAtlasReconciliation = async (input: {
         ON ce.chunk_id = fc.id
        AND ce.model = ${embeddingConfig.model}
        AND ce.dimension = ${embeddingConfig.dimension}
+       AND vector_norm(ce.embedding) > 0
       WHERE fk.repository_id = ${lockedRepository.id};
     `) as Array<{ chunks: unknown; embeddings: unknown; missing_embeddings: unknown }>
     const chunks = toDatabaseCount(coverageRows[0]?.chunks)
@@ -1899,12 +1964,6 @@ const productionActivities = {
     const db = getAtlasDb()
     if (!db) throw new Error('DATABASE_URL is required for Atlas reconciliation')
 
-    const initialState = await loadAtlasRepositoryState(db, repository)
-    const initialMetadata = asMetadataRecord(initialState.repository?.metadata)
-    const baseIndexedCommit =
-      typeof initialMetadata.indexedCommit === 'string' && initialMetadata.indexedCommit.length > 0
-        ? initialMetadata.indexedCommit
-        : null
     const activityContext = currentActivityContext()
     const previousProgress = readAtlasReconciliationProgress(activityContext?.info.lastHeartbeatDetails[0])
     let buildId: string = randomUUID()
@@ -1914,8 +1973,8 @@ const productionActivities = {
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 
     const sendHeartbeat = async () => {
-      if (!activityContext || !progress) return
-      await activityContext.heartbeat(progress)
+      if (!activityContext) return
+      await activityContext.heartbeat(progress ?? previousProgress ?? { phase: 'manifest', repository, ref })
       activityContext.throwIfCancelled()
     }
 
@@ -1924,16 +1983,38 @@ const productionActivities = {
       if (heartbeatFailure) throw heartbeatFailure
     }
 
-    logActivity('info', 'started', 'reconcileAtlasRepository', {
-      repository,
-      ref,
-      requestedCommit,
-      baseIndexedCommit,
-    })
-
     try {
+      activityContext?.throwIfCancelled()
+      heartbeatTimer = setInterval(() => {
+        if (heartbeatInFlight) return
+        heartbeatInFlight = true
+        void sendHeartbeat()
+          .catch((error) => {
+            heartbeatFailure ??= error
+          })
+          .finally(() => {
+            heartbeatInFlight = false
+          })
+      }, ATLAS_RECONCILIATION_HEARTBEAT_INTERVAL_MS)
+      await sendHeartbeat()
+      // Stored-vector validation can read a cold corpus. Keep the activity
+      // heartbeating while checking unchanged files as well as the Git tree.
+      const initialState = await loadAtlasRepositoryState(db, repository)
+      const initialMetadata = asMetadataRecord(initialState.repository?.metadata)
+      const baseIndexedCommit =
+        typeof initialMetadata.indexedCommit === 'string' && initialMetadata.indexedCommit.length > 0
+          ? initialMetadata.indexedCommit
+          : null
+      assertHeartbeatHealthy()
+      logActivity('info', 'started', 'reconcileAtlasRepository', {
+        repository,
+        ref,
+        requestedCommit,
+        baseIndexedCommit,
+      })
       const commit = await resolveAtlasTargetCommit(repoRoot, ref, requestedCommit, previousProgress?.commit ?? null)
       const manifest = await loadAtlasGitManifest(repoRoot, commit)
+      assertHeartbeatHealthy()
       const embeddingConfig = loadAtlasCodeSearchEmbeddingConfig()
       const planned = planAtlasFileChanges(manifest, initialState.files)
       const readyConfigurationMatches =
@@ -1951,14 +2032,21 @@ const productionActivities = {
       const changedFiles = configurationMatches ? planned.changed : manifest.files
       const unchangedFiles = configurationMatches ? planned.unchanged : []
       if (previousProgress?.commit === commit) buildId = previousProgress.buildId
-      const totalChangedFiles =
+      const unchangedPaths = new Set(unchangedFiles.map((file) => file.path))
+      // Count committed files from the database, including when this worker
+      // discovers additional repairs beyond the previous heartbeat's plan.
+      let preparedFileCount =
         previousProgress?.commit === commit
-          ? Math.max(previousProgress.changedFiles, changedFiles.length)
-          : changedFiles.length
+          ? initialState.files.filter(
+              (file) =>
+                unchangedPaths.has(file.path) &&
+                file.repository_commit === commit &&
+                (file.reconciliation_build_id === buildId || baseIndexedCommit !== commit),
+            ).length
+          : 0
+      const totalChangedFiles = preparedFileCount + changedFiles.length
       const deletedFiles = previousProgress?.commit === commit ? previousProgress.deletedFiles : planned.deleted.length
-      const originalUnchangedFiles =
-        previousProgress?.commit === commit ? previousProgress.unchangedFiles : unchangedFiles.length
-      let preparedFileCount = Math.max(0, totalChangedFiles - changedFiles.length)
+      const originalUnchangedFiles = unchangedFiles.length - preparedFileCount
       progress = {
         version: 1,
         buildId,
@@ -1981,23 +2069,23 @@ const productionActivities = {
         preparedFiles: preparedFileCount,
       })
       await sendHeartbeat()
-      heartbeatTimer = setInterval(() => {
-        if (heartbeatInFlight) return
-        heartbeatInFlight = true
-        void sendHeartbeat()
-          .catch((error) => {
-            heartbeatFailure ??= error
-          })
-          .finally(() => {
-            heartbeatInFlight = false
-          })
-      }, ATLAS_RECONCILIATION_HEARTBEAT_INTERVAL_MS)
 
       const prepareConcurrency = clampNumber(Number.parseInt(process.env.BUMBA_ATLAS_PREPARE_CONCURRENCY ?? '', 10), 4)
       let nextProgressLog = Math.floor(preparedFileCount / 100) * 100 + 100
       for (const batch of batchValues(changedFiles, prepareConcurrency)) {
         assertHeartbeatHealthy()
-        const preparedFiles = await Promise.all(batch.map((file) => prepareAtlasFile(repoRoot, commit, file)))
+        const preparedFiles = await Promise.all(
+          batch.map((file) =>
+            prepareAtlasFile({
+              db,
+              repository,
+              repoRoot,
+              commit,
+              file,
+              reuseEmbeddings: configurationMatches,
+            }),
+          ),
+        )
         assertHeartbeatHealthy()
         preparedFileCount += preparedFiles.length
         const partial = await applyAtlasReconciliation({

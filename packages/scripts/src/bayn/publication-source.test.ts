@@ -152,11 +152,19 @@ test('recovery retains every validation and immutable cohort dependency without 
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
   for (const image of ['image', 'research-image', 'broker-feed-image']) {
-    expect(workflow.jobs[image].needs).toEqual(['validation', 'broker-feed-validation'])
-    expect(workflow.jobs[image].with.source_revision).toBe('${{ github.sha }}')
-    expect(workflow.jobs[image].with.publish_on_dispatch).toBe(false)
-    expect(workflow.jobs[image].with.publish_kargo_tag).toBe(false)
-    expect(workflow.jobs[image].with.latest).toBe(false)
+    expect(workflow.jobs[image].with).toMatchObject({
+      source_revision: '${{ github.sha }}',
+      publish_on_dispatch: false,
+      publish_index: false,
+      publish_kargo_tag: false,
+      latest: false,
+    })
   }
-  expect(workflow.jobs['publish-cohort'].needs).toEqual(['image', 'research-image', 'broker-feed-image'])
+  expect(workflow.jobs['publish-cohort'].needs).toEqual([
+    'validation',
+    'broker-feed-validation',
+    'image',
+    'research-image',
+    'broker-feed-image',
+  ])
 })

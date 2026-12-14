@@ -44,8 +44,8 @@ agentctl --server https://agents.k8s.proompteng.ai -n agents inspect my-run
 - `GET /v1/agent-runs/:name/steering` returns the current snapshot and the directive queue. Use
   `snapshot=false` to read the queue alone. Both endpoints accept `namespace`, defaulting to `agents`.
 - The Agents MCP tools `inspect_agent_run` and `steer_agent_run` take the Kubernetes resource name, not a
-  projection ID. The control-plane MCP endpoint requires the operator bearer token for these tools. Private
-  Agents Shell MCP uses its existing authenticated operator scopes and namespace limits.
+  projection ID. A URL-only control-plane MCP connection can create and read projection records but cannot
+  inspect or steer. Use the [authenticated operator connection](codex-mcp-agents.md#authenticated-inspection-and-steering).
 
 ## What an acknowledgement means
 

@@ -18,11 +18,8 @@ import {
   useSidebar,
 } from '@proompteng/design/ui'
 import {
-  IconActivity,
   IconChartCandle,
-  IconChartLine,
   IconDatabase,
-  IconFileText,
   IconGitPullRequest,
   IconHeart,
   IconHome,
@@ -61,15 +58,6 @@ const appNav: AppNavItem[] = [
       { to: '/atlas/enrich', label: 'Enrichment' },
     ],
   },
-  {
-    to: '/library',
-    label: 'Library',
-    icon: IconFileText,
-    children: [
-      { to: '/library/whitepapers', label: 'Whitepapers' },
-      { to: '/library/whitepapers/search', label: 'Semantic search' },
-    ],
-  },
 ]
 
 const apiNav = [
@@ -80,8 +68,6 @@ const apiNav = [
 const torghutNav = [
   { to: '/torghut/symbols', label: 'Symbols', icon: IconList },
   { to: '/torghut/charts', label: 'Charts', icon: IconChartCandle },
-  { to: '/torghut/trading', label: 'Trading', icon: IconChartLine },
-  { to: '/torghut/control-plane', label: 'Control Plane', icon: IconActivity },
 ] as const
 
 export function AppSidebar() {

@@ -15,6 +15,14 @@
 {{- $_ := unset $controllersSharedEnvVars $reservedKey -}}
 {{- end }}
 {{- $envVars := merge $controllersSharedEnvVars (deepCopy $controllersEnvVars) -}}
+{{- with .Values.controllers.restate -}}
+{{- $_ := set $envVars "AGENTS_RESTATE_INGRESS_URL" (printf "http://%s.%s.svc.cluster.local:8080" .serviceName .serviceNamespace) -}}
+{{- $_ := set $envVars "AGENTS_EXECUTION_CONTROLLER_PORT" "8093" -}}
+{{- $_ := set $envVars "RESTATE_REQUEST_IDENTITY_KEYS" (join "," .requestIdentityKeys) -}}
+{{- if .managedEnabled -}}
+{{- $_ := set $envVars "AGENTS_MANAGED_EXECUTION_ENABLED" "true" -}}
+{{- end -}}
+{{- end -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_ENABLED" (toString .Values.metrics.enabled) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_PATH" (.Values.metrics.path | default "/metrics") -}}
 {{- with .Values.telemetry.otlpEndpoint -}}
@@ -90,6 +98,9 @@ spec:
     metadata:
       labels:
         {{- include "agents.controllersSelectorLabels" . | nindent 8 }}
+        {{- if .Values.providerAuthorization.enabled }}
+        spiffe.io/spire-managed-identity: "true"
+        {{- end }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -195,7 +206,7 @@ spec:
             - name: AGENTS_CORS_ALLOWED_ORIGINS
               value: {{ join "," .Values.cors.allowedOrigins | quote }}
             {{- end }}
-            {{- range $name, $value := $envVars }}
+            {{- range $name, $value := omit $envVars "AGENTS_POD_NAMESPACE" "AGENTS_POD_NAME" "AGENTS_POD_UID" }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
@@ -212,6 +223,14 @@ spec:
             {{- include "agents.runnerRetentionEnv" (dict "root" . "envVars" $envVars) | nindent 12 }}
             - name: AGENTS_SERVICE_ACCOUNT_NAME
               value: {{ include "agents.serviceAccountName" . | quote }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: OFZ_GRPC_ENDPOINT
+              value: {{ .Values.providerAuthorization.ofzEndpoint | quote }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ .Values.providerAuthorization.spiffeSocketPath | quote }}
+            - name: SPIFFE_ID
+              value: {{ printf "spiffe://%s/ns/%s/sa/%s" (.Values.providerAuthorization.spiffeTrustDomain | default "proompteng.ai") $namespace (include "agents.serviceAccountName" .) | quote }}
+            {{- end }}
             {{- $runnerServiceAccount := include "agents.runnerServiceAccountName" . }}
             {{- $defaultRunnerServiceAccount := .Values.controller.defaultWorkload.serviceAccountName | default "" }}
             {{- if $defaultRunnerServiceAccount }}
@@ -269,6 +288,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: AGENTS_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: AGENTS_POD_UID
               valueFrom:
                 fieldRef:
@@ -419,6 +442,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.controllers.restate }}
+            - name: execution
+              containerPort: 8093
+              protocol: TCP
+            {{- end }}
           {{- if $controllersLifecycle }}
           lifecycle:
 {{ toYaml $controllersLifecycle | nindent 12 }}
@@ -461,6 +489,11 @@ spec:
               mountPath: /etc/agents/ca
               readOnly: true
             {{- end }}
+            {{- if .Values.providerAuthorization.enabled }}
+            - name: workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+            {{- end }}
             {{- range .Values.extraVolumeMounts }}
             - name: {{ .name }}
               mountPath: {{ .mountPath }}
@@ -476,6 +509,12 @@ spec:
             items:
               - key: {{ .Values.database.caSecret.key | default "ca.crt" }}
                 path: {{ .Values.database.caSecret.key | default "ca.crt" }}
+        {{- end }}
+        {{- if .Values.providerAuthorization.enabled }}
+        - name: workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
         {{- end }}
         {{- range .Values.extraVolumes }}
         - name: {{ .name }}

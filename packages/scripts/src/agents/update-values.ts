@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 
+import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import process from 'node:process'
 
-import { updateAgentsValuesFile } from './deploy-service'
+import YAML from 'yaml'
+
 import { fatal, repoRoot } from '../shared/cli'
 import { execGit } from '../shared/git'
 
@@ -114,32 +116,38 @@ export const updateAgentsValuesFromCliOptions = (options: Options) => {
   const valuesPath = resolve(repoRoot, options.valuesPath ?? 'argocd/applications/agents/values.yaml')
   const tag = requireValue(options, 'tag')
   const sourceSha = options.sourceSha ?? execGit(['rev-parse', 'HEAD'])
-  const controlPlaneDigest = requireDigest(options, 'controlPlaneDigest')
 
-  updateAgentsValuesFile(
-    valuesPath,
-    requireValue(options, 'controllerRepository'),
-    tag,
-    requireDigest(options, 'controllerDigest'),
-    requireValue(options, 'controlPlaneRepository'),
-    tag,
-    controlPlaneDigest,
-    requireValue(options, 'agentsShellRepository'),
-    tag,
-    requireDigest(options, 'agentsShellDigest'),
-    requireValue(options, 'runnerRepository'),
-    options.runnerTag ?? tag,
-    requireDigest(options, 'runnerDigest'),
-    {
-      sourceHeadSha: sourceSha,
-      gitopsRevision: sourceSha,
-      sourceCiRunId: options.runId ?? process.env.GITHUB_RUN_ID,
-      sourceCiConclusion: options.ciConclusion ?? process.env.AGENTS_SOURCE_CI_CONCLUSION ?? 'success',
-      manifestImageDigest: controlPlaneDigest,
-      servingBuildCommit: sourceSha,
-      servingImageDigest: controlPlaneDigest,
-    },
-  )
+  const pin = (repository: keyof Options, digest: keyof Options, imageTag = tag) => ({
+    repository: requireValue(options, repository),
+    tag: imageTag,
+    digest: requireDigest(options, digest),
+  })
+
+  const doc = YAML.parse(readFileSync(valuesPath, 'utf8')) ?? {}
+  const controller = pin('controllerRepository', 'controllerDigest')
+  doc.controllers ??= {}
+  doc.controlPlane ??= {}
+  doc.agentsShell ??= {}
+  doc.runner ??= {}
+  doc.image = { ...doc.image, ...controller }
+  doc.controllers.image = { ...doc.controllers.image, ...controller }
+  doc.controlPlane.image = { ...doc.controlPlane.image, ...pin('controlPlaneRepository', 'controlPlaneDigest') }
+  doc.agentsShell.image = { ...doc.agentsShell.image, ...pin('agentsShellRepository', 'agentsShellDigest') }
+  doc.runner.image = { ...doc.runner.image, ...pin('runnerRepository', 'runnerDigest', options.runnerTag ?? tag) }
+
+  doc.controlPlane.env ??= {}
+  const runId = options.runId ?? process.env.GITHUB_RUN_ID
+  doc.controlPlane.env.vars = {
+    ...doc.controlPlane.env.vars,
+    AGENTS_SOURCE_HEAD_SHA: sourceSha,
+    AGENTS_GITOPS_REVISION: sourceSha,
+    ...(runId ? { AGENTS_SOURCE_CI_RUN_ID: runId } : {}),
+    AGENTS_SOURCE_CI_CONCLUSION: options.ciConclusion ?? process.env.AGENTS_SOURCE_CI_CONCLUSION ?? 'success',
+    AGENTS_MANIFEST_IMAGE_DIGEST: doc.controlPlane.image.digest,
+    AGENTS_SERVING_BUILD_COMMIT: sourceSha,
+    AGENTS_SERVING_IMAGE_DIGEST: doc.controlPlane.image.digest,
+  }
+  writeFileSync(valuesPath, YAML.stringify(doc, { lineWidth: 120 }))
 }
 
 if (import.meta.main) {

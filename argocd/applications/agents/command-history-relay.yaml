@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: agents-command-history
+  namespace: agents
+spec:
+  selector:
+    app.kubernetes.io/instance: agents
+    app.kubernetes.io/name: agents-memory-mcp-gateway
+  ports:
+    - name: history-relay
+      port: 8081
+      targetPort: history-relay
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-command-history
+  namespace: agents
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: agents
+      app.kubernetes.io/name: agents-memory-mcp-gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 8081
+          protocol: TCP
+  egress:
+    # SPIRE JWKS before and after translation of the private ingress VIP.
+    - to:
+        - ipBlock:
+            cidr: 100.100.244.181/32
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 8443
+          protocol: TCP
