@@ -606,6 +606,9 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     runtimeType,
     runtimeConfig: config,
     hasWorkflow: Boolean(workflowSteps && workflowSteps.length > 0),
+    allowWorkflow: Boolean(
+      workflowSteps && workflowSteps.length > 0 && !workflowSteps.some((step) => step.loop != null),
+    ),
   })
   if (runtimeType === 'job' || runtimeType === 'workflow') {
     validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')

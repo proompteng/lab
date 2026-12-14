@@ -7,89 +7,24 @@ import YAML from 'yaml'
 const root = resolve(import.meta.dir, '../../../../..')
 const readRepoFile = (relativePath: string) => readFileSync(resolve(root, relativePath), 'utf8')
 
-type RenderedManifest = {
-  apiVersion?: string
-  kind?: string
-  metadata?: {
-    name?: string
-    namespace?: string
-    labels?: Record<string, string>
-    annotations?: Record<string, string>
-  }
-  spec?: Record<string, any>
-}
-
-describe('staged GitOps retirement of Symphony and Symphony-Jangar', () => {
-  it.each([
-    {
-      name: 'symphony',
-      overlayDir: 'argocd/applications/symphony',
-      pvcName: 'symphony-workspace',
-      pvcStorage: '50Gi',
-      storageClassName: 'rook-ceph-block',
-    },
-    {
-      name: 'symphony-jangar',
-      overlayDir: 'argocd/applications/symphony-jangar',
-      pvcName: 'symphony-workspace-jangar',
-      pvcStorage: '20Gi',
-      storageClassName: undefined,
-    },
-  ])(
-    'prunes all $name runtime resources while protecting the retained PVC with Prune=false,Delete=false',
-    ({ name, overlayDir, pvcName, pvcStorage, storageClassName }) => {
-      const kustomization = YAML.parse(readRepoFile(`${overlayDir}/kustomization.yaml`)) as {
-        namespace?: string
-        resources?: string[]
-        patches?: unknown
-        configMapGenerator?: unknown
-        images?: unknown
-      }
-      expect(kustomization.namespace).toBe('jangar')
-      expect(kustomization.resources).toEqual(['pvc.yaml'])
-      expect(kustomization.patches).toBeUndefined()
-      expect(kustomization.configMapGenerator).toBeUndefined()
-      expect(kustomization.images).toBeUndefined()
-
-      const pvc = YAML.parse(readRepoFile(`${overlayDir}/pvc.yaml`)) as RenderedManifest
-      expect(pvc.kind).toBe('PersistentVolumeClaim')
-      expect(pvc.metadata).toEqual({
-        name: pvcName,
-        namespace: 'jangar',
-        labels: {
-          'app.kubernetes.io/name': name,
-          'app.kubernetes.io/part-of': 'lab',
-        },
-        annotations: {
-          'argocd.argoproj.io/sync-options': 'Prune=false,Delete=false',
-        },
-      })
-      expect(pvc.spec?.accessModes).toEqual(['ReadWriteOnce'])
-      expect(pvc.spec?.resources?.requests?.storage).toBe(pvcStorage)
-      expect(pvc.spec?.storageClassName).toBe(storageClassName)
-    },
-  )
-
-  it('disconnects Symphony apps from Kargo, removes symphony-torghut/base, and retires Kargo and observability config', () => {
-    expect(existsSync(resolve(root, 'argocd/applications/symphony-base'))).toBe(false)
-    expect(existsSync(resolve(root, 'argocd/applications/symphony-torghut'))).toBe(false)
+describe('complete production retirement of Symphony and Symphony-Jangar', () => {
+  it('removes all Symphony Argo CD overlays, ApplicationSet entries, Kargo resources, observability rules, and operational docs while preserving source code', () => {
+    for (const removedDir of [
+      'argocd/applications/symphony',
+      'argocd/applications/symphony-jangar',
+      'argocd/applications/symphony-base',
+      'argocd/applications/symphony-torghut',
+      'docs/symphony',
+    ]) {
+      expect(existsSync(resolve(root, removedDir))).toBe(false)
+    }
 
     const product = YAML.parse(readRepoFile('argocd/applicationsets/product.yaml')) as Record<string, any>
     expect(product.spec.syncPolicy.preserveResourcesOnDeletion).toBe(true)
 
     const elements = product.spec.generators[0].matrix.generators[1].list.elements as Array<Record<string, any>>
-    expect(elements.some((element) => element.name === 'symphony-torghut')).toBe(false)
-    for (const appName of ['symphony', 'symphony-jangar']) {
-      const element = elements.find((candidate) => candidate.name === appName)
-      expect(element).toMatchObject({
-        name: appName,
-        path: `argocd/applications/${appName}`,
-        namespace: 'jangar',
-        automation: 'auto',
-        enabled: 'true',
-      })
-      expect(element?.targetRevision).toBeUndefined()
-      expect(element?.annotations?.['kargo.akuity.io/authorized-stage']).toBeUndefined()
+    for (const appName of ['symphony', 'symphony-jangar', 'symphony-torghut']) {
+      expect(elements.some((element) => element.name === appName)).toBe(false)
     }
 
     for (const kargoFile of [
@@ -110,6 +45,13 @@ describe('staged GitOps retirement of Symphony and Symphony-Jangar', () => {
     expect(existsSync(resolve(root, 'argocd/applications/observability/tests/symphony-fleet-alerts.yaml'))).toBe(false)
     expect(readRepoFile('argocd/applications/jangar/alloy-configmap.yaml').toLowerCase()).not.toContain('symphony')
     expect(readRepoFile('argocd/applications/torghut/alloy-configmap.yaml').toLowerCase()).not.toContain('symphony')
+
+    expect(existsSync(resolve(root, '.github/workflows/symphony-build-push.yaml'))).toBe(false)
+    expect(existsSync(resolve(root, '.github/workflows/symphony-ci.yml'))).toBe(false)
+    expect(existsSync(resolve(root, 'nix/images/symphony.nix'))).toBe(false)
+
+    // Preserve the service source code and tests in-repo.
     expect(existsSync(resolve(root, 'services/symphony/src/index.ts'))).toBe(true)
+    expect(existsSync(resolve(root, 'services/symphony/package.json'))).toBe(true)
   })
 })

@@ -1,4 +1,5 @@
 @import '@proompteng/design/globals.css';
+@import './tengri-materials.css';
 
 @source "../**/*.{js,jsx,ts,tsx,mdx}";
 @source not "../../node_modules";
@@ -245,6 +246,20 @@
 }
 
 @layer base {
+  /* Keep the desktop arrow for links and controls. Tools can still opt into text, drag and resize cursors. */
+  :where(body:has([data-tengri-desktop], [data-tengri-gate]))
+    :is(
+      a[href],
+      button,
+      summary,
+      [role='button'],
+      [role='tab'],
+      select,
+      input:is([type='radio'], [type='checkbox'], [type='range'], [type='file'])
+    ) {
+    cursor: default;
+  }
+
   html,
   body {
     font-family:

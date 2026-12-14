@@ -58,7 +58,7 @@ export function PreviewAttachment({ element, onRemove }: { element: PreviewEleme
     <div className="mb-2 flex max-w-full items-start gap-1 text-label-12 text-blue-200">
       <details className="group min-w-0 rounded-lg bg-blue-400/10 ring-1 ring-inset ring-blue-400/20">
         <summary
-          className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg px-2.5 hover:bg-blue-400/10 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10"
+          className="flex min-h-7 cursor-default list-none items-center gap-1.5 rounded-lg px-2.5 hover:bg-blue-400/10 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10"
           title="Review selected element"
         >
           <MousePointer2 className="size-3.5 shrink-0" aria-hidden />
@@ -225,7 +225,7 @@ function AddressForm({
           <ChevronDown aria-hidden />
           <select
             aria-label="Switch app"
-            className="absolute inset-0 w-full cursor-pointer opacity-0"
+            className="absolute inset-0 w-full cursor-default opacity-0"
             value={port}
             onChange={(event) => {
               const app = choices.find((entry) => entry.port === Number(event.target.value))
@@ -319,7 +319,7 @@ function DevicePicker({ device, onChange }: { device: Device | null; onChange: (
         <ActiveIcon aria-hidden />
         <select
           aria-label="Preview size"
-          className="absolute inset-0 w-full cursor-pointer opacity-0"
+          className="absolute inset-0 w-full cursor-default opacity-0"
           value={device?.label ?? ''}
           onChange={(event) => onChange(devices.find((item) => item.label === event.target.value) ?? null)}
         >

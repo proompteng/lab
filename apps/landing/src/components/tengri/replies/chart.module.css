@@ -59,7 +59,7 @@
   border-radius: 6px;
   padding: 4px 8px;
   min-height: 28px;
-  cursor: pointer;
+  cursor: default;
   transition: background-color 120ms ease;
 }
 .toolbar > button {

@@ -947,6 +947,25 @@ function permissionPath(value: unknown) {
   return ''
 }
 
+export type ThreadContextUsage = { used: number; capacity: number }
+
+export function threadContextUsage(events: readonly TengriCodexEvent[], threadId: string): ThreadContextUsage | null {
+  if (!threadId) return null
+  // The buffer retains one authoritative usage snapshot per conversation. "total"
+  // sums every turn, including inputs that have been read more than once.
+  const event = events.find(
+    (item) => item.threadId === threadId && item.kind === 'usage' && item.method === 'thread/tokenUsage/updated',
+  )
+  if (!event) return null
+  const params = record(parseRawEvent(event.rawJson).params)
+  if (params.threadId && params.threadId !== threadId) return null
+  const usage = record(params.tokenUsage)
+  const used = nonNegativeNumber(record(usage.last).totalTokens)
+  const capacity = nonNegativeNumber(usage.modelContextWindow)
+  if (used === null || !capacity || !Number.isSafeInteger(used) || !Number.isSafeInteger(capacity)) return null
+  return { used, capacity }
+}
+
 function usageDisplayText(params: Record<string, unknown>) {
   const rateLimits = record(params.rateLimits)
   if (Object.keys(rateLimits).length > 0) {

@@ -1,6 +1,9 @@
 import { z } from 'zod'
 
 import { steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
+import { createSwarmDurableAssignmentLoader } from '../../swarm/durable-hooks'
+import { getSwarmStore } from '../../swarm/resources'
+import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
 import { createKubernetesClient } from '../kube-types'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
@@ -183,7 +186,7 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
     throw new Error('Restate execution controller requires an explicit controller namespace list')
   }
   const kube = options.kube ?? createKubernetesClient()
-  const db = options.checkpointStore ? null : getDb()
+  const db = getDb()
   const checkpointStore =
     options.checkpointStore ??
     (db
@@ -193,12 +196,20 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
           env: process.env,
         })
       : undefined)
+  const loadSwarmAssignment =
+    options.loadSwarmAssignment ??
+    (isSwarmPrimitiveEnabled() && db
+      ? createSwarmDurableAssignmentLoader({
+          kube,
+          getStore: getSwarmStore,
+        })
+      : undefined)
   const handler = createExecutionControllerHandler({
     kube,
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
     checkpointStore,
-    loadSwarmAssignment: options.loadSwarmAssignment,
+    loadSwarmAssignment,
     managedBackend: options.managedBackend,
     verifyManagedAuth: options.managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
     nowIso: options.nowIso,

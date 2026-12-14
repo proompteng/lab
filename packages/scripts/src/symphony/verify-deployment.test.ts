@@ -7,6 +7,7 @@ import {
   parseArgs,
   verifyRetirement,
   type ArgoApplicationObject,
+  type ArgoApplicationResource,
   type CommandResult,
 } from './verify-deployment'
 
@@ -20,10 +21,11 @@ const notFound = (name: string): CommandResult => ({
 const healthyApp = (
   name: string,
   revision: string,
-  resources: ArgoApplicationObject['status']['resources'] = [],
+  resources: ArgoApplicationResource[] = [],
+  targetRevision = 'main',
 ): ArgoApplicationObject => ({
   metadata: { name },
-  spec: { source: { targetRevision: 'main' } },
+  spec: { source: { targetRevision } },
   status: {
     sync: { status: 'Synced', revision },
     health: { status: 'Healthy' },
@@ -41,23 +43,33 @@ describe('Symphony retirement verifier', () => {
     expect(() => parseArgs(['--mode', 'invalid'])).toThrow("Invalid --mode 'invalid'")
   })
 
-  it('requires pruned applications to track main and manage only their protected PVC', () => {
-    const valid = healthyApp('symphony', '1'.repeat(40), [
-      {
-        kind: 'PersistentVolumeClaim',
-        name: 'symphony-workspace',
-        namespace: 'jangar',
-        status: 'Synced',
-        health: { status: 'Healthy' },
-      },
-    ])
+  it('requires pruned applications to track main or kargo/symphony and manage only their protected PVC', () => {
+    const valid = healthyApp(
+      'symphony',
+      '1'.repeat(40),
+      [
+        {
+          kind: 'PersistentVolumeClaim',
+          name: 'symphony-workspace',
+          namespace: 'jangar',
+          status: 'Synced',
+          health: { status: 'Healthy' },
+        },
+      ],
+      'kargo/symphony',
+    )
     expect(
       assertPrunedPvcOnlyApp(valid, {
         appName: 'symphony',
         pvcName: 'symphony-workspace',
         namespace: 'jangar',
       }),
-    ).toMatchObject({ syncStatus: 'Synced', healthStatus: 'Healthy', pvcStatus: 'Synced/Healthy' })
+    ).toMatchObject({
+      syncStatus: 'Synced',
+      healthStatus: 'Healthy',
+      targetRevision: 'kargo/symphony',
+      pvcStatus: 'Synced/Healthy',
+    })
 
     const stillHasDeployment = healthyApp('symphony', '1'.repeat(40), [
       {
@@ -88,14 +100,14 @@ describe('Symphony retirement verifier', () => {
     ).toThrow('still manages Symphony resources')
   })
 
-  it('filters kube-state-metrics series appropriately between pruned and retired modes', () => {
+  it('filters kube-state-metrics series appropriately when Argo history is allowed vs disallowed', () => {
     const metrics = [
       '# HELP kube_service_info info',
       'kube_argocd_application_deployment_history_info{application="symphony",namespace="argocd"} 1',
       'kube_service_info{namespace="jangar",service="jangar"} 1',
     ].join('\n')
-    expect(findSymphonyKsmMetrics(metrics, 'pruned')).toEqual([])
-    expect(findSymphonyKsmMetrics(metrics, 'retired')).toHaveLength(1)
+    expect(findSymphonyKsmMetrics(metrics, true)).toEqual([])
+    expect(findSymphonyKsmMetrics(metrics, false)).toHaveLength(1)
   })
 
   it('verifies full retired mode cleanly when all Symphony workloads, apps, DNS, rules, and metrics are gone', async () => {
@@ -143,6 +155,7 @@ describe('Symphony retirement verifier', () => {
 
     expect(report).toMatchObject({
       mode: 'retired',
+      pendingManualRootSync: false,
       symphonyReleaseNamespace: 'NotFound',
       workloadsInJangarAndTorghut: 0,
       mimirSymphonyFleetRulesPresent: false,

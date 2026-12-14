@@ -22,6 +22,12 @@ verbatim `chunks` mode, preserving their wording. Native Hindsight workers manag
 consolidation using their PostgreSQL operation queue. No paid external model provider or new orchestration
 service is required. Local Saigak provides embeddings and local Flamingo provides synthesis/consolidation.
 
+Hindsight sends `chat_template_kwargs.enable_thinking=false` to Flamingo for structured memory work. Its upstream
+30-second reflection call default is shorter than observed local responses, so production allows 180 seconds per call
+and 210 seconds for the reflection loop, inside the Agents client's 240-second synthesis deadline. Asynchronous
+consolidation allows 600 seconds per model call; its existing single-call concurrency cap still applies. Both Hindsight
+deployments carry an explicit config checksum so these environment settings take effect on rollout.
+
 Hybrid retrieval combines the existing canonical search with Hindsight results using reciprocal rank fusion.
 Hindsight references must match an active canonical revision, completed projection checksum and all requested
 scope filters. Explicit lexical retrieval remains available during an embedding/service outage. Hybrid retrieval
