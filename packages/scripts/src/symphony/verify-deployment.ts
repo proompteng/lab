@@ -1,27 +1,27 @@
 #!/usr/bin/env bun
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import process from 'node:process'
+import { lookup } from 'node:dns/promises'
 
-import { type ArgoApplicationStatus, parseArgoApplicationStatus } from '../shared/argo'
 import { ensureCli, fatal, repoRoot } from '../shared/cli'
 
-type CliOptions = {
-  namespace?: string
-  deployment?: string
-  containerName?: string
-  kustomizationPath?: string
-  imageName?: string
-  argoNamespace?: string
-  argoApplication?: string
-  rolloutTimeout?: string
-  healthAttempts?: number
-  healthIntervalSeconds?: number
+export type RetirementMode = 'pruned' | 'retired'
+
+export type CliOptions = {
+  mode?: RetirementMode
   expectedRevision?: string
-  expectedRevisionMode?: 'exact' | 'ancestor'
-  requireSynced?: boolean
-  serviceBaseUrl?: string
+  attempts?: number
+  intervalSeconds?: number
+  mimirRulerUrl?: string
+  ksmMetricsUrl?: string
+}
+
+type ResolvedOptions = {
+  mode: RetirementMode
+  expectedRevision?: string
+  attempts: number
+  intervalSeconds: number
+  mimirRulerUrl: string
+  ksmMetricsUrl: string
 }
 
 export type CommandResult = {
@@ -30,978 +30,441 @@ export type CommandResult = {
   exitCode: number
 }
 
-export type KubernetesPodList = {
-  items?: Array<{
-    metadata?: { name?: string }
-    spec?: {
-      containers?: Array<{ name?: string; image?: string }>
-    }
-    status?: {
-      containerStatuses?: Array<{ name?: string; imageID?: string; ready?: boolean }>
-    }
-  }>
-}
-
-export type KubernetesDeployment = {
-  metadata?: {
-    name?: string
-    namespace?: string
-    generation?: number
-  }
-  spec?: {
-    replicas?: number
-    template?: {
-      spec?: {
-        containers?: Array<{ name?: string; image?: string }>
-        volumes?: Array<{ name?: string; persistentVolumeClaim?: { claimName?: string } }>
-      }
-    }
-  }
-  status?: {
-    observedGeneration?: number
-    replicas?: number
-    readyReplicas?: number
-    availableReplicas?: number
-    updatedReplicas?: number
-  }
+export type VerifyDependencies = {
+  ensureCli?: (binary: string) => void
+  runCommand?: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>
+  fetchFn?: typeof fetch
+  lookupFn?: (hostname: string) => Promise<{ address: string }>
+  sleepFn?: (seconds: number) => Promise<unknown>
 }
 
 export type ArgoApplicationResource = {
+  group?: string
   kind?: string
-  namespace?: string
   name?: string
+  namespace?: string
   status?: string
-  health?: {
-    status?: string
-  }
+  health?: { status?: string }
 }
 
 export type ArgoApplicationObject = {
+  metadata?: { name?: string }
+  spec?: {
+    source?: { targetRevision?: string; path?: string }
+  }
   status?: {
+    sync?: { status?: string; revision?: string }
+    health?: { status?: string }
     resources?: ArgoApplicationResource[]
   }
 }
 
-export type ExpectedDeploymentState = {
-  digest: string
-  deploymentName: string
-  replicas: number
-  workspacePvcName: string
+export type KubernetesList = {
+  items?: Array<{ kind?: string; metadata?: { name?: string; namespace?: string } }>
 }
 
-export type DisabledDeploymentSummary = {
-  name: string
-  specReplicas: 0
-  statusReplicas: 0
-  readyReplicas: 0
-  availableReplicas: 0
-  updatedReplicas: 0
-  image: string
-  workspacePvcName: string
-}
+const defaultMimirRulerUrl =
+  'http://observability-mimir-gateway.observability.svc.cluster.local/prometheus/config/v1/rules/lab'
+const defaultKsmMetricsUrl = 'http://observability-kube-state-metrics.observability.svc.cluster.local:8080/metrics'
+const symphonyServiceHosts = ['symphony.jangar.svc.cluster.local', 'symphony-jangar.jangar.svc.cluster.local'] as const
 
-export type InactiveServiceSummary = {
-  url: string
-  inactive: true
-  reason: string
-}
-
-export type VerifyDeploymentDependencies = {
-  ensureCli?: (binary: string) => void
-  runCommand?: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>
-  fetchFn?: typeof fetch
-  sleepFn?: (seconds: number) => Promise<unknown>
-}
-
-type ResolvedOptions = {
-  namespace: string
-  deployment: string
-  containerName: string
-  kustomizationPath: string
-  imageName: string
-  argoNamespace: string
-  argoApplication: string
-  rolloutTimeout: string
-  healthAttempts: number
-  healthIntervalSeconds: number
-  expectedRevision?: string
-  expectedRevisionMode: 'exact' | 'ancestor'
-  requireSynced: boolean
-  serviceBaseUrl: string
-}
-
-type JsonRecord = Record<string, unknown>
-
-const defaultNamespace = 'jangar'
-const defaultDeployment = 'symphony'
-const defaultContainerName = 'symphony'
-const defaultKustomizationPath = 'argocd/applications/symphony/kustomization.yaml'
-const defaultImageName = 'registry.ide-newton.ts.net/lab/symphony'
-const defaultArgoNamespace = 'argocd'
-const defaultArgoApplication = 'symphony'
-const defaultRolloutTimeout = '10m'
-const defaultHealthAttempts = 60
-const defaultHealthIntervalSeconds = 10
-const defaultServiceBaseUrl = 'http://symphony.jangar.svc.cluster.local:8080'
-const shaPattern = /^[0-9a-f]{40}$/i
-const supportedRevisionModes = ['exact', 'ancestor'] as const
-
-const resolvePath = (value: string) => resolve(repoRoot, value)
-
-const stripYamlValueQuotes = (value: string): string => value.replace(/^['"]|['"]$/g, '')
-
-const isRecord = (value: unknown): value is JsonRecord =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const asString = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
-
-const parseYamlDocuments = (source: string): unknown[] => {
-  const parsed: unknown = Bun.YAML.parse(source)
-  if (parsed === null || parsed === undefined) return []
-  return Array.isArray(parsed) ? parsed : [parsed]
-}
-
-const findKustomizationFile = (dirPath: string): string => {
-  for (const filename of ['kustomization.yaml', 'kustomization.yml', 'Kustomization']) {
-    const candidate = join(dirPath, filename)
-    if (existsSync(candidate)) return candidate
-  }
-  throw new Error(`Unable to find kustomization file in ${dirPath}`)
-}
-
-const extractWorkspaceClaimName = (document: JsonRecord): string | undefined => {
-  const spec = isRecord(document.spec) ? document.spec : undefined
-  const template = isRecord(spec?.template) ? spec.template : undefined
-  const podSpec = isRecord(template?.spec) ? template.spec : undefined
-  const volumes = Array.isArray(podSpec?.volumes) ? podSpec.volumes : []
-  for (const volume of volumes) {
-    if (!isRecord(volume) || volume.name !== 'workspace') continue
-    const pvc = isRecord(volume.persistentVolumeClaim) ? volume.persistentVolumeClaim : undefined
-    const claimName = asString(pvc?.claimName)?.trim()
-    if (claimName) return claimName
-  }
-  return undefined
-}
-
-type OverlayResolution = {
-  deploymentName?: string
-  replicas?: number
-  workspacePvcName?: string
-  pvcExplicitlyPatched: boolean
-  pvcNames: Set<string>
-}
-
-const resolveKustomizationOverlay = (kustomizationPath: string, visited = new Set<string>()): OverlayResolution => {
-  const absolutePath = resolve(kustomizationPath)
-  if (visited.has(absolutePath)) {
-    throw new Error(`Detected cyclic kustomization reference at ${absolutePath}`)
-  }
-  visited.add(absolutePath)
-
-  const dir = dirname(absolutePath)
-  const [rawDoc] = parseYamlDocuments(readFileSync(absolutePath, 'utf8'))
-  if (!isRecord(rawDoc)) {
-    throw new Error(`Invalid kustomization YAML at ${absolutePath}`)
-  }
-
-  let deploymentName: string | undefined
-  let replicas: number | undefined
-  let workspacePvcName: string | undefined
-  let pvcExplicitlyPatched = false
-  const pvcNames = new Set<string>()
-
-  const resourceEntries = [
-    ...(Array.isArray(rawDoc.resources) ? rawDoc.resources : []),
-    ...(Array.isArray(rawDoc.bases) ? rawDoc.bases : []),
-  ]
-
-  for (const entry of resourceEntries) {
-    if (typeof entry !== 'string' || /^(?:https?:\/\/|git::)/.test(entry)) continue
-    const targetPath = resolve(dir, entry)
-    if (!existsSync(targetPath)) {
-      throw new Error(`Kustomization resource '${entry}' referenced from ${absolutePath} does not exist`)
-    }
-    if (statSync(targetPath).isDirectory()) {
-      const child = resolveKustomizationOverlay(findKustomizationFile(targetPath), visited)
-      if (child.deploymentName !== undefined) {
-        deploymentName = child.deploymentName
-        replicas = child.replicas
-        workspacePvcName = child.workspacePvcName
-        pvcExplicitlyPatched = child.pvcExplicitlyPatched
-      }
-      for (const name of child.pvcNames) pvcNames.add(name)
-      continue
-    }
-
-    for (const doc of parseYamlDocuments(readFileSync(targetPath, 'utf8'))) {
-      if (!isRecord(doc)) continue
-      const metadata = isRecord(doc.metadata) ? doc.metadata : undefined
-      const name = asString(metadata?.name)?.trim()
-      if (doc.kind === 'PersistentVolumeClaim' && name) {
-        pvcNames.add(name)
-      }
-      if (doc.kind === 'Deployment' && name) {
-        const spec = isRecord(doc.spec) ? doc.spec : undefined
-        deploymentName = name
-        replicas = typeof spec?.replicas === 'number' ? spec.replicas : 1
-        workspacePvcName = extractWorkspaceClaimName(doc)
-        pvcExplicitlyPatched = false
-      }
-    }
-  }
-
-  const baseDeploymentName = deploymentName
-
-  const applyStrategicPatch = (doc: unknown, targetKind?: string, targetName?: string) => {
-    if (!isRecord(doc)) return
-    const kind = asString(doc.kind) ?? targetKind
-    if (kind !== 'Deployment') return
-    const metadata = isRecord(doc.metadata) ? doc.metadata : undefined
-    const patchName = asString(metadata?.name)?.trim() ?? targetName
-    if (patchName && deploymentName && patchName !== deploymentName && patchName !== baseDeploymentName) return
-
-    const spec = isRecord(doc.spec) ? doc.spec : undefined
-    if (typeof spec?.replicas === 'number') {
-      replicas = spec.replicas
-    }
-    const patchedClaim = extractWorkspaceClaimName(doc)
-    if (patchedClaim) {
-      workspacePvcName = patchedClaim
-      pvcExplicitlyPatched = true
-    }
-  }
-
-  const applyJsonPatch = (operations: unknown[], targetKind?: string, targetName?: string) => {
-    if (targetKind !== 'Deployment') return
-    if (targetName && deploymentName && targetName !== deploymentName && targetName !== baseDeploymentName) return
-    for (const op of operations) {
-      if (!isRecord(op)) continue
-      const action = asString(op.op)
-      if ((action === 'replace' || action === 'add') && op.path === '/spec/replicas' && typeof op.value === 'number') {
-        replicas = op.value
-      }
-    }
-  }
-
-  const patchEntries = [
-    ...(Array.isArray(rawDoc.patchesStrategicMerge) ? rawDoc.patchesStrategicMerge.map((path) => ({ path })) : []),
-    ...(Array.isArray(rawDoc.patches) ? rawDoc.patches : []),
-  ]
-
-  for (const patchEntry of patchEntries) {
-    if (!isRecord(patchEntry)) continue
-    const target = isRecord(patchEntry.target) ? patchEntry.target : undefined
-    const targetKind = asString(target?.kind)
-    const targetName = asString(target?.name)
-    const patchPath = asString(patchEntry.path)
-    const inlinePatch = asString(patchEntry.patch)
-
-    const patchSource = patchPath
-      ? readFileSync(resolve(dir, patchPath), 'utf8')
-      : inlinePatch
-        ? inlinePatch
-        : undefined
-    if (!patchSource) continue
-
-    const parsed: unknown = Bun.YAML.parse(patchSource)
-    if (Array.isArray(parsed) && parsed.every((item) => isRecord(item) && typeof item.op === 'string')) {
-      applyJsonPatch(parsed, targetKind, targetName)
-      continue
-    }
-    for (const doc of parseYamlDocuments(patchSource)) {
-      applyStrategicPatch(doc, targetKind, targetName)
-    }
-  }
-
-  const namePrefix = asString(rawDoc.namePrefix) ?? ''
-  const nameSuffix = asString(rawDoc.nameSuffix) ?? ''
-  const transformedPvcs = new Set<string>()
-  for (const name of pvcNames) {
-    transformedPvcs.add(`${namePrefix}${name}${nameSuffix}`)
-  }
-
-  if (deploymentName) {
-    deploymentName = `${namePrefix}${deploymentName}${nameSuffix}`
-  }
-  if (workspacePvcName && !pvcExplicitlyPatched && pvcNames.has(workspacePvcName)) {
-    workspacePvcName = `${namePrefix}${workspacePvcName}${nameSuffix}`
-  }
-
-  if (Array.isArray(rawDoc.replicas)) {
-    for (const replicaOverride of rawDoc.replicas) {
-      if (!isRecord(replicaOverride)) continue
-      const name = asString(replicaOverride.name)?.trim()
-      if ((name === baseDeploymentName || name === deploymentName) && typeof replicaOverride.count === 'number') {
-        replicas = replicaOverride.count
-      }
-    }
-  }
-
-  return {
-    deploymentName,
-    replicas,
-    workspacePvcName,
-    pvcExplicitlyPatched,
-    pvcNames: transformedPvcs,
-  }
-}
-
-export const extractExpectedDigest = (kustomizationSource: string, imageName: string): string => {
-  const lines = kustomizationSource.split(/\r?\n/)
-  let inImageBlock = false
-
-  for (const line of lines) {
-    const trimmed = line.trim()
-    const nameMatch = trimmed.match(/^-?\s*name:\s*(.+)$/)
-    if (nameMatch) {
-      inImageBlock = stripYamlValueQuotes(nameMatch[1].trim()) === imageName
-      continue
-    }
-    if (!inImageBlock) {
-      continue
-    }
-
-    const digestMatch = trimmed.match(/^digest:\s*(.+)$/)
-    if (digestMatch) {
-      const digest = stripYamlValueQuotes(digestMatch[1].trim())
-      return digest.includes('@') ? digest.slice(digest.lastIndexOf('@') + 1) : digest
-    }
-  }
-
-  throw new Error(`Unable to find digest for image '${imageName}' in kustomization`)
-}
-
-export const extractExpectedDeploymentState = (
-  kustomizationPath: string,
-  imageName: string,
-): ExpectedDeploymentState => {
-  const absolutePath = resolve(kustomizationPath)
-  const digest = extractExpectedDigest(readFileSync(absolutePath, 'utf8'), imageName)
-  const resolved = resolveKustomizationOverlay(absolutePath)
-
-  if (!resolved.deploymentName) {
-    throw new Error(`Unable to resolve Deployment manifest from ${absolutePath}`)
-  }
-  if (resolved.replicas === undefined || !Number.isInteger(resolved.replicas) || resolved.replicas < 0) {
-    throw new Error(
-      `Invalid desired replica count (${String(resolved.replicas)}) for Deployment ${resolved.deploymentName} in ${absolutePath}`,
-    )
-  }
-  if (!resolved.workspacePvcName) {
-    throw new Error(
-      `Unable to resolve workspace PVC claimName for Deployment ${resolved.deploymentName} in ${absolutePath}`,
-    )
-  }
-
-  return {
-    digest,
-    deploymentName: resolved.deploymentName,
-    replicas: resolved.replicas,
-    workspacePvcName: resolved.workspacePvcName,
-  }
-}
+const defaultSleep = (seconds: number) => new Promise((resolve) => setTimeout(resolve, seconds * 1000))
 
 const defaultRunCommand = async (command: string, args: string[], allowFailure = false): Promise<CommandResult> => {
-  const subprocess = Bun.spawn([command, ...args], { stdout: 'pipe', stderr: 'pipe' })
+  const proc = Bun.spawn([command, ...args], {
+    cwd: repoRoot,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
   const [stdout, stderr, exitCode] = await Promise.all([
-    subprocess.stdout ? new Response(subprocess.stdout).text() : Promise.resolve(''),
-    subprocess.stderr ? new Response(subprocess.stderr).text() : Promise.resolve(''),
-    subprocess.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
   ])
-
   if (exitCode !== 0 && !allowFailure) {
-    throw new Error(`Command failed (${exitCode}): ${command} ${args.join(' ')}\n${stderr || stdout}`.trim())
+    throw new Error(`${command} ${args.join(' ')} failed (${exitCode}): ${stderr || stdout}`)
   }
-
   return { stdout, stderr, exitCode }
 }
 
-const validateExpectedRevisionMode = (mode: string | undefined): 'exact' | 'ancestor' => {
-  if (!mode) return 'exact'
-  if (!supportedRevisionModes.includes(mode as (typeof supportedRevisionModes)[number])) {
-    throw new Error(`Unknown --expected-revision-mode: ${mode}. Expected: ${supportedRevisionModes.join(', ')}`)
-  }
-  return mode as 'exact' | 'ancestor'
-}
-
-const isExpectedRevisionSatisfied = async (
-  statusRevision: string,
-  expectedRevision: string,
-  mode: 'exact' | 'ancestor',
-  runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
-): Promise<boolean> => {
-  if (!shaPattern.test(statusRevision) || !shaPattern.test(expectedRevision)) return false
-  if (statusRevision === expectedRevision) return true
-  if (mode === 'exact') return false
-
-  const ancestry = await runCommand('git', ['merge-base', '--is-ancestor', expectedRevision, statusRevision], true)
-  if (ancestry.exitCode === 0) return true
-  if (ancestry.exitCode === 1) return false
-  throw new Error(`Unable to validate revision ancestry: ${(ancestry.stderr || ancestry.stdout || '').trim()}`)
-}
-
-const parseArgs = (argv: string[]): CliOptions => {
+export const parseArgs = (argv = process.argv.slice(2)): CliOptions => {
   const options: CliOptions = {}
-
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
+    if (!arg) continue
     if (arg === '--help' || arg === '-h') {
       console.log(`Usage: bun run packages/scripts/src/symphony/verify-deployment.ts [options]
 
 Options:
-  --namespace <name>
-  --deployment <name>
-  --container-name <name>
-  --kustomization-path <path>
-  --image-name <registry/repository>
-  --argo-namespace <name>
-  --argo-application <name>
-  --rollout-timeout <duration>
-  --health-attempts <number>
-  --health-interval-seconds <number>
-  --expected-revision <sha>
-  --expected-revision-mode <exact|ancestor>
-  --require-synced
-  --service-base-url <url>`)
+  --mode <pruned|retired>        Verification mode (default: pruned)
+  --expected-revision <sha>      Expected ancestor commit SHA for reconciled main Argo apps
+  --attempts <n>                 Retry attempts (default: 60)
+  --interval-seconds <n>         Retry interval in seconds (default: 10)
+  --mimir-ruler-url <url>        Mimir Ruler rules URL
+  --ksm-metrics-url <url>        kube-state-metrics /metrics URL
+`)
       process.exit(0)
     }
-
-    if (arg === '--require-synced') {
-      options.requireSynced = true
-      continue
-    }
-
-    if (!arg.startsWith('--')) {
-      throw new Error(`Unknown argument: ${arg}`)
-    }
-
     const [flag, inlineValue] = arg.includes('=') ? arg.split(/=(.*)/s, 2) : [arg, undefined]
-    const value = inlineValue ?? argv[index + 1]
-    if (inlineValue === undefined) {
+    const readValue = () => {
+      if (inlineValue !== undefined) return inlineValue
+      const next = argv[index + 1]
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Flag '${flag}' requires a value`)
+      }
       index += 1
+      return next
     }
-    if (value === undefined) {
-      throw new Error(`Missing value for ${flag}`)
-    }
-
     switch (flag) {
-      case '--namespace':
-        options.namespace = value
+      case '--mode': {
+        const value = readValue()
+        if (value !== 'pruned' && value !== 'retired') {
+          throw new Error(`Invalid --mode '${value}', expected 'pruned' or 'retired'`)
+        }
+        options.mode = value
         break
-      case '--deployment':
-        options.deployment = value
-        break
-      case '--container-name':
-        options.containerName = value
-        break
-      case '--kustomization-path':
-        options.kustomizationPath = value
-        break
-      case '--image-name':
-        options.imageName = value
-        break
-      case '--argo-namespace':
-        options.argoNamespace = value
-        break
-      case '--argo-application':
-        options.argoApplication = value
-        break
-      case '--rollout-timeout':
-        options.rolloutTimeout = value
-        break
-      case '--health-attempts':
-        options.healthAttempts = Number.parseInt(value, 10)
-        break
-      case '--health-interval-seconds':
-        options.healthIntervalSeconds = Number.parseInt(value, 10)
-        break
+      }
       case '--expected-revision':
-        options.expectedRevision = value
+        options.expectedRevision = readValue()
         break
-      case '--expected-revision-mode':
-        options.expectedRevisionMode = value as 'exact' | 'ancestor'
+      case '--attempts':
+        options.attempts = Number.parseInt(readValue(), 10)
         break
-      case '--service-base-url':
-        options.serviceBaseUrl = value
+      case '--interval-seconds':
+        options.intervalSeconds = Number.parseInt(readValue(), 10)
+        break
+      case '--mimir-ruler-url':
+        options.mimirRulerUrl = readValue()
+        break
+      case '--ksm-metrics-url':
+        options.ksmMetricsUrl = readValue()
         break
       default:
-        throw new Error(`Unknown option: ${flag}`)
+        throw new Error(`Unknown flag '${flag}'`)
     }
   }
-
   return options
 }
 
-const resolveOptions = (options: CliOptions): ResolvedOptions => ({
-  namespace: options.namespace ?? defaultNamespace,
-  deployment: options.deployment ?? defaultDeployment,
-  containerName: options.containerName ?? defaultContainerName,
-  kustomizationPath: resolvePath(options.kustomizationPath ?? defaultKustomizationPath),
-  imageName: options.imageName ?? defaultImageName,
-  argoNamespace: options.argoNamespace ?? defaultArgoNamespace,
-  argoApplication: options.argoApplication ?? defaultArgoApplication,
-  rolloutTimeout: options.rolloutTimeout ?? defaultRolloutTimeout,
-  healthAttempts: options.healthAttempts ?? defaultHealthAttempts,
-  healthIntervalSeconds: options.healthIntervalSeconds ?? defaultHealthIntervalSeconds,
-  expectedRevision: options.expectedRevision?.trim() || undefined,
-  expectedRevisionMode: validateExpectedRevisionMode(options.expectedRevisionMode),
-  requireSynced: options.requireSynced ?? false,
-  serviceBaseUrl: options.serviceBaseUrl ?? defaultServiceBaseUrl,
-})
+const isNotFound = (result: CommandResult): boolean =>
+  result.exitCode !== 0 && /NotFound|not found/i.test(result.stderr || result.stdout)
 
-const defaultSleep = (seconds: number) => new Promise((resolvePromise) => setTimeout(resolvePromise, seconds * 1000))
-
-type RetryOptions = {
-  attempts: number
-  intervalSeconds: number
-  sleepFn?: (seconds: number) => Promise<unknown>
-  onRetry?: (attempt: number, error: Error) => void
-}
-
-export const retryOperation = async <T>(operation: () => Promise<T>, options: RetryOptions): Promise<T> => {
-  const sleepFn = options.sleepFn ?? defaultSleep
-  let lastError: Error | undefined
-  for (let attempt = 1; attempt <= options.attempts; attempt += 1) {
-    try {
-      return await operation()
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error))
-      if (attempt === options.attempts) break
-      options.onRetry?.(attempt, lastError)
-      await sleepFn(options.intervalSeconds)
-    }
-  }
-  throw lastError ?? new Error('Operation did not run because retry attempts were not positive')
-}
-
-export const assertArgoManagedWorkspacePvc = (
-  application: ArgoApplicationObject,
-  expected: { namespace: string; pvcName: string; applicationName: string },
-): ArgoApplicationResource => {
-  const resources = application.status?.resources ?? []
-  const pvc = resources.find(
-    (resource) =>
-      resource.kind === 'PersistentVolumeClaim' &&
-      resource.namespace === expected.namespace &&
-      resource.name === expected.pvcName,
-  )
-  if (!pvc) {
-    throw new Error(
-      `Argo application ${expected.applicationName} is missing preserved PersistentVolumeClaim ${expected.namespace}/${expected.pvcName}`,
-    )
-  }
-  if (pvc.status !== 'Synced' || pvc.health?.status !== 'Healthy') {
-    throw new Error(
-      `Preserved PersistentVolumeClaim ${expected.namespace}/${expected.pvcName} in Argo application ${expected.applicationName} is not Synced/Healthy (status=${pvc.status ?? 'unknown'}, health=${pvc.health?.status ?? 'unknown'})`,
-    )
-  }
-  return pvc
-}
-
-const verifyArgoHealth = async (
-  options: ResolvedOptions,
-  expectedPvcName: string | undefined,
+const isRevisionAtLeast = async (
+  deployedRevision: string | undefined,
+  expectedRevision: string | undefined,
   runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
-  sleepFn: (seconds: number) => Promise<unknown>,
-): Promise<ArgoApplicationStatus> => {
-  for (let attempt = 1; attempt <= options.healthAttempts; attempt += 1) {
-    const statusOutput = await runCommand('kubectl', [
-      'get',
-      'application',
-      options.argoApplication,
-      '-n',
-      options.argoNamespace,
-      '-o',
-      'json',
-    ])
-    const status = parseArgoApplicationStatus(statusOutput.stdout)
-    const rawApplication = JSON.parse(statusOutput.stdout) as ArgoApplicationObject
-    const revisionSatisfied = options.expectedRevision
-      ? await isExpectedRevisionSatisfied(
-          status.revision,
-          options.expectedRevision,
-          options.expectedRevisionMode,
-          runCommand,
-        )
-      : true
-
-    const healthy = status.healthStatus === 'Healthy'
-    const synced = !options.requireSynced || status.syncStatus === 'Synced'
-
-    let pvcError: Error | undefined
-    if (healthy && synced && revisionSatisfied) {
-      if (expectedPvcName) {
-        try {
-          assertArgoManagedWorkspacePvc(rawApplication, {
-            namespace: options.namespace,
-            pvcName: expectedPvcName,
-            applicationName: options.argoApplication,
-          })
-        } catch (error) {
-          pvcError = error instanceof Error ? error : new Error(String(error))
-        }
-      }
-      if (!pvcError) {
-        return status
-      }
-    }
-
-    if (attempt === options.healthAttempts) {
-      if (pvcError) {
-        throw pvcError
-      }
-      throw new Error(
-        `Argo application ${options.argoApplication} did not become healthy/synced in time (health=${status.healthStatus}, sync=${status.syncStatus}, revision=${status.revision})`,
-      )
-    }
-
-    const pvcDetail = pvcError ? ` pvcError=${pvcError.message}` : ''
-    console.log(
-      `Attempt ${attempt}: sync=${status.syncStatus} health=${status.healthStatus} revision=${status.revision} desired=${status.desiredRevision}${pvcDetail}`,
-    )
-    await sleepFn(options.healthIntervalSeconds)
-  }
-
-  throw new Error(`Argo application ${options.argoApplication} verification did not run`)
+): Promise<boolean> => {
+  if (!expectedRevision) return true
+  if (!deployedRevision) return false
+  if (deployedRevision === expectedRevision) return true
+  const check = await runCommand('git', ['merge-base', '--is-ancestor', expectedRevision, deployedRevision], true)
+  return check.exitCode === 0
 }
 
-const verifyServiceHealth = async (serviceBaseUrl: string, fetchFn: typeof fetch) => {
-  const livezResponse = await fetchFn(new URL('/livez', serviceBaseUrl))
-  if (!livezResponse.ok) {
-    throw new Error(`/livez returned ${livezResponse.status}`)
+export const assertPrunedPvcOnlyApp = (
+  app: ArgoApplicationObject,
+  expected: { appName: string; pvcName: string; namespace: string },
+): { syncStatus: string; healthStatus: string; targetRevision: string; revision: string; pvcStatus: string } => {
+  const syncStatus = app.status?.sync?.status ?? 'Unknown'
+  const healthStatus = app.status?.health?.status ?? 'Unknown'
+  const targetRevision = app.spec?.source?.targetRevision ?? ''
+  const revision = app.status?.sync?.revision ?? ''
+
+  if (targetRevision !== 'main') {
+    throw new Error(`Application/${expected.appName} targetRevision is '${targetRevision}', expected 'main'`)
   }
-
-  const stateResponse = await fetchFn(new URL('/api/v1/state', serviceBaseUrl))
-  if (!stateResponse.ok) {
-    throw new Error(`/api/v1/state returned ${stateResponse.status}`)
+  if (syncStatus !== 'Synced' || healthStatus !== 'Healthy') {
+    throw new Error(`Application/${expected.appName} is not Synced/Healthy (${syncStatus}/${healthStatus})`)
   }
-
-  const stateBody = (await stateResponse.json()) as { leader?: { isLeader?: boolean }; instance?: { name?: string } }
-  if (stateBody.leader?.isLeader !== true) {
-    throw new Error('Symphony state endpoint did not report leader.isLeader=true')
-  }
-
-  return stateBody
-}
-
-const extractErrorCode = (error: unknown): string | undefined => {
-  if (!isRecord(error)) return undefined
-  const directCode = asString(error.code)
-  if (directCode) return directCode
-  return isRecord(error.cause) ? asString(error.cause.code) : undefined
-}
-
-export const verifyServiceInactive = async (
-  serviceBaseUrl: string,
-  fetchFn: typeof fetch = fetch,
-): Promise<InactiveServiceSummary> => {
-  const livezUrl = new URL('/livez', serviceBaseUrl)
-  try {
-    const response = await fetchFn(livezUrl, { signal: AbortSignal.timeout(5_000) })
+  const resources = app.status?.resources ?? []
+  if (resources.length !== 1) {
+    const summary = resources.map((r) => `${r.kind ?? '?'}/${r.name ?? '?'}`).join(', ')
     throw new Error(
-      `Expected disabled Symphony service at ${livezUrl.toString()} to refuse connections, but received HTTP ${response.status}`,
+      `Application/${expected.appName} expected exactly 1 managed resource (PVC), found ${resources.length}: ${summary}`,
     )
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('Expected disabled Symphony service')) {
-      throw error
-    }
-    const code = extractErrorCode(error)
-    const name = error instanceof Error ? error.name : undefined
-    const message = error instanceof Error ? error.message : String(error)
-
-    if (code === 'ConnectionRefused' || code === 'ECONNREFUSED') {
-      return {
-        url: livezUrl.toString(),
-        inactive: true,
-        reason: code,
-      }
-    }
-    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
-      throw new Error(
-        `Expected preserved Service DNS identity for disabled Symphony service at ${livezUrl.toString()}, but DNS resolution failed (${code}): ${message}`,
-      )
-    }
-    if (name === 'TimeoutError' || name === 'AbortError') {
-      throw new Error(
-        `Timed out probing disabled Symphony service at ${livezUrl.toString()}; expected active connection refusal from zero-endpoint Service`,
-      )
-    }
+  }
+  const [only] = resources
+  if (
+    only?.kind !== 'PersistentVolumeClaim' ||
+    only.name !== expected.pvcName ||
+    only.namespace !== expected.namespace
+  ) {
     throw new Error(
-      `Unexpected error probing disabled Symphony service at ${livezUrl.toString()} (${code ?? name ?? 'unknown'}): ${message}`,
+      `Application/${expected.appName} unexpected managed resource: ${JSON.stringify(only)} (expected PVC ${expected.namespace}/${expected.pvcName})`,
     )
+  }
+  if (only.status !== 'Synced' || only.health?.status !== 'Healthy') {
+    throw new Error(
+      `Retained PVC ${expected.namespace}/${expected.pvcName} is not Synced/Healthy (${only.status}/${only.health?.status})`,
+    )
+  }
+  return {
+    syncStatus,
+    healthStatus,
+    targetRevision,
+    revision,
+    pvcStatus: `${only.status}/${only.health.status}`,
   }
 }
 
-export const imageReferenceMatchesDigest = (imageReference: string, expectedDigest: string): boolean => {
-  const normalizedImageReference = imageReference.trim()
-  const normalizedDigest = expectedDigest.trim()
-  return (
-    normalizedImageReference === normalizedDigest ||
-    normalizedImageReference.endsWith(`@${normalizedDigest}`) ||
-    normalizedImageReference.endsWith(`://${normalizedDigest}`)
-  )
-}
-
-export const selectReadyContainerImages = (
-  podList: KubernetesPodList,
-  containerName: string,
-): Array<{ pod: string; image: string; imageID: string | null }> =>
-  (podList.items ?? []).flatMap((pod) => {
-    const image = (pod.spec?.containers ?? []).find((candidate) => candidate.name === containerName)?.image
-    if (!image) return []
-    return (pod.status?.containerStatuses ?? [])
-      .filter((status) => status.name === containerName && status.ready === true)
-      .map((status) => ({
-        pod: pod.metadata?.name ?? 'unknown',
-        image,
-        imageID: status.imageID?.trim() || null,
-      }))
+export const assertKargoDeliveryClean = (
+  app: ArgoApplicationObject,
+): { syncStatus: string; healthStatus: string; revision: string } => {
+  const syncStatus = app.status?.sync?.status ?? 'Unknown'
+  const healthStatus = app.status?.health?.status ?? 'Unknown'
+  const revision = app.status?.sync?.revision ?? ''
+  if (syncStatus !== 'Synced' || healthStatus !== 'Healthy') {
+    throw new Error(`Application/kargo-delivery is not Synced/Healthy (${syncStatus}/${healthStatus})`)
+  }
+  const leftovers = (app.status?.resources ?? []).filter((resource) => {
+    const hay = `${resource.kind ?? ''}/${resource.namespace ?? ''}/${resource.name ?? ''}`.toLowerCase()
+    return hay.includes('symphony') || hay.includes('kargo-http-inactive-smoke')
   })
-
-export const assertDisabledDeploymentState = (
-  deployment: KubernetesDeployment,
-  expected: {
-    deploymentName: string
-    containerName: string
-    expectedDigest: string
-    workspacePvcName: string
-  },
-): DisabledDeploymentSummary => {
-  if (deployment.spec?.replicas !== 0) {
-    throw new Error(
-      `Expected disabled deployment ${expected.deploymentName} to have spec.replicas=0, got ${String(deployment.spec?.replicas)}`,
-    )
+  if (leftovers.length > 0) {
+    throw new Error(`Application/kargo-delivery still manages Symphony resources: ${JSON.stringify(leftovers)}`)
   }
+  return { syncStatus, healthStatus, revision }
+}
 
-  const generation = deployment.metadata?.generation ?? 0
-  const observedGeneration = deployment.status?.observedGeneration ?? 0
-  if (observedGeneration < generation) {
-    throw new Error(
-      `Deployment ${expected.deploymentName} status.observedGeneration (${observedGeneration}) lags metadata.generation (${generation})`,
-    )
-  }
-
-  for (const field of ['replicas', 'readyReplicas', 'availableReplicas', 'updatedReplicas'] as const) {
-    const count = deployment.status?.[field] ?? 0
-    if (count !== 0) {
-      throw new Error(`Expected disabled deployment ${expected.deploymentName} status.${field}=0, got ${count}`)
+export const findSymphonyKsmMetrics = (metricsText: string, mode: RetirementMode): string[] => {
+  const matches: string[] = []
+  for (const rawLine of metricsText.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    if (!/symphony/i.test(line)) continue
+    if (mode === 'pruned' && line.startsWith('kube_argocd_application_deployment_history_info{')) {
+      continue
     }
+    matches.push(line)
+  }
+  return matches
+}
+
+const getArgoApplication = async (
+  name: string,
+  runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
+): Promise<ArgoApplicationObject | null> => {
+  const result = await runCommand('kubectl', ['get', 'application', name, '-n', 'argocd', '-o', 'json'], true)
+  if (isNotFound(result)) return null
+  if (result.exitCode !== 0) {
+    throw new Error(`kubectl get application ${name} failed: ${result.stderr || result.stdout}`)
+  }
+  return JSON.parse(result.stdout) as ArgoApplicationObject
+}
+
+const assertNoSymphonyWorkloadsInNamespace = async (
+  namespace: string,
+  runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
+) => {
+  const result = await runCommand('kubectl', ['get', 'deployments,replicasets,pods', '-n', namespace, '-o', 'json'])
+  const list = JSON.parse(result.stdout) as KubernetesList
+  const matches = (list.items ?? []).filter((item) => /symphony/i.test(item.metadata?.name ?? ''))
+  if (matches.length > 0) {
+    const names = matches.map((item) => `${item.kind ?? 'Object'}/${item.metadata?.name ?? '?'}`).join(', ')
+    throw new Error(`Namespace ${namespace} still has Symphony workloads: ${names}`)
+  }
+}
+
+const assertServiceDnsRemoved = async (
+  hostname: string,
+  lookupFn: (host: string) => Promise<{ address: string }>,
+): Promise<{ hostname: string; resolved: false; code: string }> => {
+  try {
+    const resolved = await lookupFn(hostname)
+    throw new Error(`Service DNS ${hostname} still resolves to ${resolved.address}`)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code ?? ''
+    if (code === 'ENOTFOUND' || code === 'EAI_NONAME' || code === 'ENODATA') {
+      return { hostname, resolved: false, code }
+    }
+    throw error
+  }
+}
+
+const checkOnce = async (options: ResolvedOptions, deps: Required<VerifyDependencies>) => {
+  const { runCommand, fetchFn, lookupFn } = deps
+
+  const rootApp = await getArgoApplication('root', runCommand)
+  if (!rootApp) throw new Error('Application/root not found in argocd')
+  const rootSync = rootApp.status?.sync?.status ?? 'Unknown'
+  const rootHealth = rootApp.status?.health?.status ?? 'Unknown'
+  const rootRevision = rootApp.status?.sync?.revision ?? ''
+  if (rootSync !== 'Synced' || rootHealth !== 'Healthy') {
+    throw new Error(`Application/root is not Synced/Healthy (${rootSync}/${rootHealth})`)
+  }
+  if (!(await isRevisionAtLeast(rootRevision, options.expectedRevision, runCommand))) {
+    throw new Error(`Application/root revision ${rootRevision} does not yet contain ${options.expectedRevision}`)
   }
 
-  const container = (deployment.spec?.template?.spec?.containers ?? []).find(
-    (candidate) => candidate.name === expected.containerName,
-  )
-  if (!container?.image || !imageReferenceMatchesDigest(container.image, expected.expectedDigest)) {
+  const kargoApp = await getArgoApplication('kargo-delivery', runCommand)
+  if (!kargoApp) throw new Error('Application/kargo-delivery not found in argocd')
+  const kargoState = assertKargoDeliveryClean(kargoApp)
+  if (!(await isRevisionAtLeast(kargoState.revision, options.expectedRevision, runCommand))) {
     throw new Error(
-      `Disabled deployment ${expected.deploymentName} container '${expected.containerName}' image '${container?.image ?? 'missing'}' does not match expected digest ${expected.expectedDigest}`,
+      `Application/kargo-delivery revision ${kargoState.revision} does not yet contain ${options.expectedRevision}`,
     )
   }
 
-  const workspaceVolume = (deployment.spec?.template?.spec?.volumes ?? []).find((volume) => volume.name === 'workspace')
-  const claimName = workspaceVolume?.persistentVolumeClaim?.claimName
-  if (claimName !== expected.workspacePvcName) {
+  const obsApp = await getArgoApplication('observability', runCommand)
+  if (!obsApp) throw new Error('Application/observability not found in argocd')
+  const obsSync = obsApp.status?.sync?.status ?? 'Unknown'
+  const obsHealth = obsApp.status?.health?.status ?? 'Unknown'
+  const obsRevision = obsApp.status?.sync?.revision ?? ''
+  if (obsSync !== 'Synced' || obsHealth !== 'Healthy') {
+    throw new Error(`Application/observability is not Synced/Healthy (${obsSync}/${obsHealth})`)
+  }
+  if (!(await isRevisionAtLeast(obsRevision, options.expectedRevision, runCommand))) {
     throw new Error(
-      `Disabled deployment ${expected.deploymentName} workspace PVC claimName '${claimName ?? 'missing'}' does not match expected '${expected.workspacePvcName}'`,
+      `Application/observability revision ${obsRevision} does not yet contain ${options.expectedRevision}`,
     )
   }
+
+  const symphonyReleaseNs = await runCommand('kubectl', ['get', 'namespace', 'symphony-release', '-o', 'json'], true)
+  if (!isNotFound(symphonyReleaseNs)) {
+    throw new Error(
+      `Namespace/symphony-release still exists: ${symphonyReleaseNs.stdout.slice(0, 300) || symphonyReleaseNs.stderr}`,
+    )
+  }
+
+  const symphonyTorghutApp = await getArgoApplication('symphony-torghut', runCommand)
+  if (symphonyTorghutApp) {
+    throw new Error('Application/symphony-torghut still exists in argocd')
+  }
+
+  let symphonyApps: Record<string, unknown>
+  if (options.mode === 'pruned') {
+    const symApp = await getArgoApplication('symphony', runCommand)
+    if (!symApp) throw new Error('Application/symphony not found during pruned phase')
+    const symState = assertPrunedPvcOnlyApp(symApp, {
+      appName: 'symphony',
+      pvcName: 'symphony-workspace',
+      namespace: 'jangar',
+    })
+    if (!(await isRevisionAtLeast(symState.revision, options.expectedRevision, runCommand))) {
+      throw new Error(
+        `Application/symphony revision ${symState.revision} does not yet contain ${options.expectedRevision}`,
+      )
+    }
+
+    const symJangarApp = await getArgoApplication('symphony-jangar', runCommand)
+    if (!symJangarApp) throw new Error('Application/symphony-jangar not found during pruned phase')
+    const symJangarState = assertPrunedPvcOnlyApp(symJangarApp, {
+      appName: 'symphony-jangar',
+      pvcName: 'symphony-workspace-jangar',
+      namespace: 'jangar',
+    })
+    if (!(await isRevisionAtLeast(symJangarState.revision, options.expectedRevision, runCommand))) {
+      throw new Error(
+        `Application/symphony-jangar revision ${symJangarState.revision} does not yet contain ${options.expectedRevision}`,
+      )
+    }
+    symphonyApps = { symphony: symState, 'symphony-jangar': symJangarState, 'symphony-torghut': 'NotFound' }
+  } else {
+    const symApp = await getArgoApplication('symphony', runCommand)
+    if (symApp) throw new Error('Application/symphony still exists in argocd')
+    const symJangarApp = await getArgoApplication('symphony-jangar', runCommand)
+    if (symJangarApp) throw new Error('Application/symphony-jangar still exists in argocd')
+    symphonyApps = { symphony: 'NotFound', 'symphony-jangar': 'NotFound', 'symphony-torghut': 'NotFound' }
+  }
+
+  await assertNoSymphonyWorkloadsInNamespace('jangar', runCommand)
+  await assertNoSymphonyWorkloadsInNamespace('torghut', runCommand)
+
+  const dnsChecks = await Promise.all(symphonyServiceHosts.map((host) => assertServiceDnsRemoved(host, lookupFn)))
+
+  const rulerResp = await fetchFn(options.mimirRulerUrl, {
+    headers: { 'X-Scope-OrgID': 'anonymous' },
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!rulerResp.ok && rulerResp.status !== 404) {
+    throw new Error(`Mimir Ruler returned HTTP ${rulerResp.status}`)
+  }
+  const rulerBody = rulerResp.status === 404 ? '' : await rulerResp.text()
+  if (/symphony-fleet\.rules|symphony_deployment_enabled|SymphonyNoLeader/i.test(rulerBody)) {
+    throw new Error('Mimir Ruler still contains symphony-fleet.rules')
+  }
+
+  const ksmResp = await fetchFn(options.ksmMetricsUrl, { signal: AbortSignal.timeout(15_000) })
+  if (!ksmResp.ok) {
+    throw new Error(`kube-state-metrics returned HTTP ${ksmResp.status}`)
+  }
+  const ksmMatches = findSymphonyKsmMetrics(await ksmResp.text(), options.mode)
+  if (ksmMatches.length > 0) {
+    throw new Error(`kube-state-metrics still reports Symphony objects: ${ksmMatches.slice(0, 10).join(' | ')}`)
+  }
+
+  const [jangarApp, torghutApp] = await Promise.all([
+    getArgoApplication('jangar', runCommand),
+    getArgoApplication('torghut', runCommand),
+  ])
 
   return {
-    name: deployment.metadata?.name ?? expected.deploymentName,
-    specReplicas: 0,
-    statusReplicas: 0,
-    readyReplicas: 0,
-    availableReplicas: 0,
-    updatedReplicas: 0,
-    image: container.image,
-    workspacePvcName: claimName,
-  }
-}
-
-export const assertNoActivePods = (podList: KubernetesPodList, deploymentName: string): void => {
-  const pods = podList.items ?? []
-  if (pods.length > 0) {
-    const names = pods.map((pod) => pod.metadata?.name ?? 'unknown').join(', ')
-    throw new Error(`Expected zero pods for disabled deployment ${deploymentName}, found ${pods.length}: ${names}`)
-  }
-}
-
-const verifyRunningDigest = async (
-  options: ResolvedOptions,
-  expectedDigest: string,
-  runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
-) => {
-  const podsResult = await runCommand('kubectl', [
-    'get',
-    'pods',
-    '-n',
-    options.namespace,
-    '-l',
-    `app.kubernetes.io/name=${options.deployment}`,
-    '-o',
-    'json',
-  ])
-  const podList = JSON.parse(podsResult.stdout) as KubernetesPodList
-  const runningImages = selectReadyContainerImages(podList, options.containerName)
-  if (runningImages.length === 0) {
-    throw new Error(
-      `No ready '${options.containerName}' container image references were found for deployment ${options.deployment}`,
-    )
-  }
-  const mismatches = runningImages.filter((status) => !imageReferenceMatchesDigest(status.image, expectedDigest))
-  if (mismatches.length > 0) {
-    throw new Error(
-      `Running ${options.deployment} image digest does not match ${expectedDigest}: ${JSON.stringify(mismatches)}`,
-    )
-  }
-  return runningImages
-}
-
-const verifyDisabledRuntime = async (
-  options: ResolvedOptions,
-  expectedState: ExpectedDeploymentState,
-  runCommand: (command: string, args: string[], allowFailure?: boolean) => Promise<CommandResult>,
-  fetchFn: typeof fetch,
-) => {
-  const deploymentResult = await runCommand('kubectl', [
-    'get',
-    'deployment',
-    options.deployment,
-    '-n',
-    options.namespace,
-    '-o',
-    'json',
-  ])
-  const deployment = JSON.parse(deploymentResult.stdout) as KubernetesDeployment
-  const deploymentState = assertDisabledDeploymentState(deployment, {
-    deploymentName: options.deployment,
-    containerName: options.containerName,
-    expectedDigest: expectedState.digest,
-    workspacePvcName: expectedState.workspacePvcName,
-  })
-
-  const podsResult = await runCommand('kubectl', [
-    'get',
-    'pods',
-    '-n',
-    options.namespace,
-    '-l',
-    `app.kubernetes.io/name=${options.deployment}`,
-    '-o',
-    'json',
-  ])
-  const podList = JSON.parse(podsResult.stdout) as KubernetesPodList
-  assertNoActivePods(podList, options.deployment)
-
-  const serviceInactive = await verifyServiceInactive(options.serviceBaseUrl, fetchFn)
-  return { deploymentState, serviceInactive }
-}
-
-export const verifyDeployment = async (options: CliOptions = {}, dependencies: VerifyDeploymentDependencies = {}) => {
-  const checkCli = dependencies.ensureCli ?? ensureCli
-  const runCommand = dependencies.runCommand ?? defaultRunCommand
-  const fetchFn = dependencies.fetchFn ?? fetch
-  const sleepFn = dependencies.sleepFn ?? defaultSleep
-
-  checkCli('kubectl')
-  const resolved = resolveOptions(options)
-  const expectedState = extractExpectedDeploymentState(resolved.kustomizationPath, resolved.imageName)
-  if (expectedState.deploymentName !== resolved.deployment) {
-    throw new Error(
-      `Kustomization ${resolved.kustomizationPath} defines deployment '${expectedState.deploymentName}', expected '${resolved.deployment}'`,
-    )
-  }
-
-  await runCommand('kubectl', [
-    'rollout',
-    'status',
-    `deployment/${resolved.deployment}`,
-    '-n',
-    resolved.namespace,
-    `--timeout=${resolved.rolloutTimeout}`,
-  ])
-
-  const argoStatus = await verifyArgoHealth(
-    resolved,
-    expectedState.replicas === 0 ? expectedState.workspacePvcName : undefined,
-    runCommand,
-    sleepFn,
-  )
-
-  if (expectedState.replicas === 0) {
-    const { deploymentState, serviceInactive } = await retryOperation(
-      async () => await verifyDisabledRuntime(resolved, expectedState, runCommand, fetchFn),
-      {
-        attempts: resolved.healthAttempts,
-        intervalSeconds: resolved.healthIntervalSeconds,
-        sleepFn,
-        onRetry: (attempt, error) => {
-          console.log(
-            `Disabled-state convergence attempt ${attempt} failed for ${resolved.deployment}: ${error.message}`,
-          )
-        },
-      },
-    )
-
-    console.log(
-      JSON.stringify(
-        {
-          mode: 'disabled',
-          namespace: resolved.namespace,
-          deployment: resolved.deployment,
-          containerName: resolved.containerName,
-          expectedReplicas: 0,
-          workspacePvcName: expectedState.workspacePvcName,
-          argo: argoStatus,
-          expectedDigest: expectedState.digest,
-          deploymentState,
-          runningImages: [],
-          serviceInactive,
-        },
-        null,
-        2,
-      ),
-    )
-    return
-  }
-
-  const { runningImages, stateBody } = await retryOperation(
-    async () => ({
-      runningImages: await verifyRunningDigest(resolved, expectedState.digest, runCommand),
-      stateBody: await verifyServiceHealth(resolved.serviceBaseUrl, fetchFn),
-    }),
-    {
-      attempts: resolved.healthAttempts,
-      intervalSeconds: resolved.healthIntervalSeconds,
-      sleepFn,
-      onRetry: (attempt, error) => {
-        console.log(`Runtime convergence attempt ${attempt} failed for ${resolved.deployment}: ${error.message}`)
-      },
+    mode: options.mode,
+    expectedRevision: options.expectedRevision ?? null,
+    argocd: {
+      root: { syncStatus: rootSync, healthStatus: rootHealth, revision: rootRevision },
+      'kargo-delivery': kargoState,
+      observability: { syncStatus: obsSync, healthStatus: obsHealth, revision: obsRevision },
+      ...symphonyApps,
+      jangar: jangarApp
+        ? {
+            syncStatus: jangarApp.status?.sync?.status,
+            healthStatus: jangarApp.status?.health?.status,
+            revision: jangarApp.status?.sync?.revision,
+          }
+        : null,
+      torghut: torghutApp
+        ? {
+            syncStatus: torghutApp.status?.sync?.status,
+            healthStatus: torghutApp.status?.health?.status,
+            revision: torghutApp.status?.sync?.revision,
+          }
+        : null,
     },
-  )
-
-  console.log(
-    JSON.stringify(
-      {
-        mode: 'enabled',
-        namespace: resolved.namespace,
-        deployment: resolved.deployment,
-        containerName: resolved.containerName,
-        expectedReplicas: expectedState.replicas,
-        argo: argoStatus,
-        expectedDigest: expectedState.digest,
-        runningImages,
-        instance: stateBody.instance?.name ?? null,
-      },
-      null,
-      2,
-    ),
-  )
+    symphonyReleaseNamespace: 'NotFound',
+    workloadsInJangarAndTorghut: 0,
+    serviceDnsRemoved: dnsChecks,
+    mimirSymphonyFleetRulesPresent: false,
+    ksmSymphonySeriesCount: 0,
+  }
 }
 
-export const main = async () => {
-  await verifyDeployment(parseArgs(process.argv.slice(2)))
+export const verifyRetirement = async (options: CliOptions = {}, dependencies: VerifyDependencies = {}) => {
+  const deps: Required<VerifyDependencies> = {
+    ensureCli: dependencies.ensureCli ?? ensureCli,
+    runCommand: dependencies.runCommand ?? defaultRunCommand,
+    fetchFn: dependencies.fetchFn ?? fetch,
+    lookupFn: dependencies.lookupFn ?? (async (hostname: string) => await lookup(hostname)),
+    sleepFn: dependencies.sleepFn ?? defaultSleep,
+  }
+  deps.ensureCli('kubectl')
+
+  const resolved: ResolvedOptions = {
+    mode: options.mode ?? 'pruned',
+    expectedRevision: options.expectedRevision?.trim() || undefined,
+    attempts: options.attempts ?? 60,
+    intervalSeconds: options.intervalSeconds ?? 10,
+    mimirRulerUrl: options.mimirRulerUrl ?? defaultMimirRulerUrl,
+    ksmMetricsUrl: options.ksmMetricsUrl ?? defaultKsmMetricsUrl,
+  }
+
+  let lastError: Error | undefined
+  for (let attempt = 1; attempt <= resolved.attempts; attempt += 1) {
+    try {
+      const report = await checkOnce(resolved, deps)
+      console.log(JSON.stringify(report, null, 2))
+      return report
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error))
+      if (attempt < resolved.attempts) {
+        console.log(`Attempt ${attempt}/${resolved.attempts} pending: ${lastError.message}`)
+        await deps.sleepFn(resolved.intervalSeconds)
+      }
+    }
+  }
+  throw lastError ?? new Error('Symphony retirement verification failed')
 }
 
 if (import.meta.main) {
-  main().catch((error) => fatal('Failed to verify Symphony deployment', error))
+  verifyRetirement(parseArgs()).catch((error) => fatal('Symphony retirement verification failed', error))
 }
