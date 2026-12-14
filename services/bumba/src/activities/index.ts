@@ -11,6 +11,7 @@ import { currentActivityContext } from '@proompteng/temporal-bun-sdk/worker'
 import { resolveAtlasEmbeddings, type StoredAtlasEmbedding } from '../atlas/embedding-reuse'
 import { LEGACY_RECONCILE_PENDING_ERROR } from '../atlas/ingestion-status'
 import {
+  ATLAS_PUBLICATION_VERSION,
   assertAtlasManifestMatches,
   type AtlasCurrentFile,
   type AtlasGitFile,
@@ -1069,6 +1070,9 @@ const requestEmbeddingBatchOnce = async (texts: string[], config: EmbeddingRunti
           'EmbeddingDimensionMismatchError',
         )
       }
+      if (!embedding.some((value) => value !== 0)) {
+        throw createNonRetryableError('embedding response contains a zero vector', 'EmbeddingZeroVectorError')
+      }
     }
 
     return embeddings
@@ -1197,6 +1201,7 @@ type AtlasCurrentFileRow = AtlasCurrentFile & {
   file_key_id: string
   file_version_id: string
   repository_commit: string | null
+  reconciliation_build_id: string | null
 }
 
 type PreparedAtlasFile = {
@@ -1311,14 +1316,25 @@ const loadAtlasRepositoryState = async (db: SQL, repository: string) => {
   const repositoryRow = repositoryRows[0] ?? null
   if (!repositoryRow) return { repository: null, files: [] as AtlasCurrentFileRow[] }
 
+  const embeddingConfig = loadAtlasCodeSearchEmbeddingConfig()
   const files = (await db`
     SELECT
       fk.id AS file_key_id,
       fv.id AS file_version_id,
       fk.path,
       fv.content_hash AS "contentHash",
-      NULLIF(fv.metadata->>'gitObjectId', '') AS "gitObjectId",
-      fv.repository_commit
+      CASE WHEN EXISTS (
+        SELECT 1
+        FROM atlas.file_chunks fc
+        LEFT JOIN atlas.chunk_embeddings ce
+          ON ce.chunk_id = fc.id
+         AND ce.model = ${embeddingConfig.model}
+         AND ce.dimension = ${embeddingConfig.dimension}
+         AND vector_norm(ce.embedding) > 0
+        WHERE fc.file_version_id = fv.id AND ce.chunk_id IS NULL
+      ) THEN NULL ELSE NULLIF(fv.metadata->>'gitObjectId', '') END AS "gitObjectId",
+      fv.repository_commit,
+      fv.metadata->>'reconciliationBuildId' AS reconciliation_build_id
     FROM atlas.file_keys fk
     LEFT JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
     WHERE fk.repository_id = ${repositoryRow.id}
@@ -1641,6 +1657,7 @@ const applyAtlasReconciliation = async (input: {
             'source', 'git',
             'gitObjectId', git_object_id,
             'indexedCommit', ${commit}::text,
+            'reconciliationBuildId', ${buildId}::text,
             'eligibilityVersion', ${manifest.eligibilityVersion}::text,
             'chunkerVersion', ${ATLAS_CHUNKER_VERSION}::text
           ),
@@ -1863,6 +1880,7 @@ const applyAtlasReconciliation = async (input: {
         ON ce.chunk_id = fc.id
        AND ce.model = ${embeddingConfig.model}
        AND ce.dimension = ${embeddingConfig.dimension}
+       AND vector_norm(ce.embedding) > 0
       WHERE fk.repository_id = ${lockedRepository.id};
     `) as Array<{ chunks: unknown; embeddings: unknown; missing_embeddings: unknown }>
     const chunks = toDatabaseCount(coverageRows[0]?.chunks)
@@ -1876,6 +1894,7 @@ const applyAtlasReconciliation = async (input: {
 
     const readyMetadata = JSON.stringify({
       indexStatus: 'ready',
+      publicationVersion: ATLAS_PUBLICATION_VERSION,
       indexedCommit: commit,
       gitHead: commit,
       treeHash: manifest.treeHash,
@@ -1947,12 +1966,6 @@ const productionActivities = {
     const db = getAtlasDb()
     if (!db) throw new Error('DATABASE_URL is required for Atlas reconciliation')
 
-    const initialState = await loadAtlasRepositoryState(db, repository)
-    const initialMetadata = asMetadataRecord(initialState.repository?.metadata)
-    const baseIndexedCommit =
-      typeof initialMetadata.indexedCommit === 'string' && initialMetadata.indexedCommit.length > 0
-        ? initialMetadata.indexedCommit
-        : null
     const activityContext = currentActivityContext()
     const previousProgress = readAtlasReconciliationProgress(activityContext?.info.lastHeartbeatDetails[0])
     let buildId: string = randomUUID()
@@ -1972,13 +1985,6 @@ const productionActivities = {
       if (heartbeatFailure) throw heartbeatFailure
     }
 
-    logActivity('info', 'started', 'reconcileAtlasRepository', {
-      repository,
-      ref,
-      requestedCommit,
-      baseIndexedCommit,
-    })
-
     try {
       activityContext?.throwIfCancelled()
       heartbeatTimer = setInterval(() => {
@@ -1992,6 +1998,22 @@ const productionActivities = {
             heartbeatInFlight = false
           })
       }, ATLAS_RECONCILIATION_HEARTBEAT_INTERVAL_MS)
+      await sendHeartbeat()
+      // Stored-vector validation can read a cold corpus. Keep the activity
+      // heartbeating while checking unchanged files as well as the Git tree.
+      const initialState = await loadAtlasRepositoryState(db, repository)
+      const initialMetadata = asMetadataRecord(initialState.repository?.metadata)
+      const baseIndexedCommit =
+        typeof initialMetadata.indexedCommit === 'string' && initialMetadata.indexedCommit.length > 0
+          ? initialMetadata.indexedCommit
+          : null
+      assertHeartbeatHealthy()
+      logActivity('info', 'started', 'reconcileAtlasRepository', {
+        repository,
+        ref,
+        requestedCommit,
+        baseIndexedCommit,
+      })
       const commit = await resolveAtlasTargetCommit(repoRoot, ref, requestedCommit, previousProgress?.commit ?? null)
       const manifest = await loadAtlasGitManifest(repoRoot, commit)
       assertHeartbeatHealthy()
@@ -2012,14 +2034,21 @@ const productionActivities = {
       const changedFiles = configurationMatches ? planned.changed : manifest.files
       const unchangedFiles = configurationMatches ? planned.unchanged : []
       if (previousProgress?.commit === commit) buildId = previousProgress.buildId
-      const totalChangedFiles =
+      const unchangedPaths = new Set(unchangedFiles.map((file) => file.path))
+      // Count committed files from the database, including when this worker
+      // discovers additional repairs beyond the previous heartbeat's plan.
+      let preparedFileCount =
         previousProgress?.commit === commit
-          ? Math.max(previousProgress.changedFiles, changedFiles.length)
-          : changedFiles.length
+          ? initialState.files.filter(
+              (file) =>
+                unchangedPaths.has(file.path) &&
+                file.repository_commit === commit &&
+                (file.reconciliation_build_id === buildId || baseIndexedCommit !== commit),
+            ).length
+          : 0
+      const totalChangedFiles = preparedFileCount + changedFiles.length
       const deletedFiles = previousProgress?.commit === commit ? previousProgress.deletedFiles : planned.deleted.length
-      const originalUnchangedFiles =
-        previousProgress?.commit === commit ? previousProgress.unchangedFiles : unchangedFiles.length
-      let preparedFileCount = Math.max(0, totalChangedFiles - changedFiles.length)
+      const originalUnchangedFiles = unchangedFiles.length - preparedFileCount
       progress = {
         version: 1,
         buildId,

@@ -358,6 +358,7 @@ integration('Atlas code search PostgreSQL integration', () => {
       ensureSchema: async () => undefined,
       loadEmbeddingConfig: () => ({
         apiBaseUrl: 'http://embedding.test/v1',
+        interactiveApiBaseUrl: 'http://embedding.test/v1',
         apiKey: null,
         model: 'atlas-test-model',
         dimension: 3,

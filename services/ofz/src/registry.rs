@@ -55,7 +55,26 @@ pub struct Registry {
     pub version: u32,
     pub services: Vec<ServiceRegistration>,
     #[serde(default)]
+    pub initial_principal_bindings: Vec<InitialPrincipalBinding>,
+    #[serde(default)]
     pub workspaces: Vec<WorkspaceRegistration>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialPrincipalBinding {
+    pub issuer_namespace: String,
+    pub principal: String,
+    pub github_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialOwnerGrant {
+    pub github_id: String,
+    pub relations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,6 +93,8 @@ pub struct WorkspaceResource {
     pub kind: String,
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub initial_owner_grants: Vec<InitialOwnerGrant>,
 }
 
 pub fn identifier(value: &str) -> bool {
@@ -187,6 +208,33 @@ impl Registry {
                 }
             }
         }
+        if registry.initial_principal_bindings.len() > 32 {
+            return Err(Status::invalid_argument(
+                "initial principal binding registry exceeds its limit",
+            ));
+        }
+        let mut initial_bindings = BTreeSet::new();
+        for binding in &registry.initial_principal_bindings {
+            if !matches!(binding.issuer_namespace.as_str(), "kubernetes" | "oidc")
+                || binding.principal.is_empty()
+                || binding.principal.len() > 256
+                || !binding
+                    .principal
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b' ')
+                || crate::platform::agent_providers::is_forbidden_human_principal(
+                    &binding.principal,
+                )
+                || binding.reason.len() > 256
+                || binding.reason.chars().any(char::is_control)
+                || !initial_bindings.insert((&binding.issuer_namespace, &binding.principal))
+            {
+                return Err(Status::invalid_argument(
+                    "invalid or forbidden initial principal binding",
+                ));
+            }
+            crate::policy::github_human_id(&binding.github_id)?;
+        }
         if registry.workspaces.len() > 64 {
             return Err(Status::invalid_argument(
                 "workspace registry exceeds its limit",
@@ -225,11 +273,39 @@ impl Registry {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"/_|-=+".contains(&b))
                     || !display_name(&resource.name)
+                    || resource.initial_owner_grants.len() > 16
                     || !resources.insert((&resource.kind, &resource.id))
                 {
                     return Err(Status::invalid_argument(
                         "resource must belong to exactly one workspace",
                     ));
+                }
+                let mut grant_humans = BTreeSet::new();
+                for grant in &resource.initial_owner_grants {
+                    crate::policy::github_human_id(&grant.github_id)?;
+                    if !grant_humans.insert(&grant.github_id)
+                        || grant.relations.is_empty()
+                        || grant.relations.len() > 16
+                    {
+                        return Err(Status::invalid_argument(
+                            "invalid or duplicate initial owner grant",
+                        ));
+                    }
+                    let mut grant_relations = BTreeSet::new();
+                    for relation in &grant.relations {
+                        if relation.is_empty()
+                            || relation.len() > 64
+                            || !relation.as_bytes()[0].is_ascii_lowercase()
+                            || !relation
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                            || !grant_relations.insert(relation)
+                        {
+                            return Err(Status::invalid_argument(
+                                "invalid or duplicate initial owner grant relation",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -395,5 +471,58 @@ mod tests {
                 .service("spiffe://proompteng.ai/ns/opencode/sa/opencode-research")
                 .is_none()
         );
+        assert_eq!(registry.initial_principal_bindings.len(), 1);
+        assert_eq!(
+            registry.initial_principal_bindings[0].issuer_namespace,
+            "kubernetes"
+        );
+        assert_eq!(
+            registry.initial_principal_bindings[0].principal,
+            "oidc:greg"
+        );
+        assert_eq!(registry.initial_principal_bindings[0].github_id, "12027037");
+        let ultra = registry.workspaces[0]
+            .resources
+            .iter()
+            .find(|resource| {
+                resource.kind == "agents.provider" && resource.id == "agents/agy-ultra"
+            })
+            .expect("agy-ultra registered");
+        assert_eq!(ultra.initial_owner_grants.len(), 1);
+        assert_eq!(ultra.initial_owner_grants[0].github_id, "12027037");
+    }
+
+    #[test]
+    fn initial_principal_bindings_reject_reserved_control_plane_accounts_and_duplicates() {
+        let base: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../platform/services.json")).unwrap();
+        for forbidden in [
+            "system:serviceaccount:agents:agents-sa",
+            "system:serviceaccount:agents:agents-swarm",
+            "system:serviceaccount:agents:agents-provider-admission",
+            "system:serviceaccount:argocd:argocd-application-controller",
+            "system:admin",
+            "admin",
+            "Admin",
+        ] {
+            let mut input = base.clone();
+            input["initial_principal_bindings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "issuer_namespace": "kubernetes",
+                    "principal": forbidden,
+                    "github_id": "12027037",
+                    "reason": "must fail"
+                }));
+            assert!(Registry::parse(&serde_json::to_vec(&input).unwrap()).is_err());
+        }
+        let mut dup = base.clone();
+        let existing = dup["initial_principal_bindings"][0].clone();
+        dup["initial_principal_bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(existing);
+        assert!(Registry::parse(&serde_json::to_vec(&dup).unwrap()).is_err());
     }
 }

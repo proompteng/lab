@@ -19,6 +19,7 @@ async function inspect() {
   try {
     const context = await browser.newContext({
       viewport: { width: options.width, height: options.height },
+      deviceScaleFactor: options.deviceScaleFactor,
       reducedMotion: 'reduce',
       serviceWorkers: 'block',
       acceptDownloads: false,
@@ -65,6 +66,26 @@ async function inspect() {
     })
     const response = await page.goto(origin + options.path, { waitUntil: 'load', timeout: 15000 })
     if (!response?.ok() || new URL(page.url()).origin !== origin) return { error: 'the local page could not be loaded' }
+    // A local app can mount well after load. Use the same CSS semantics as
+    // the measurement below and keep zero matches useful for diagnostics.
+    if (options.selector) {
+      try {
+        await page.waitForFunction(
+          (selector) => {
+            try {
+              return Boolean(document.querySelector(selector)?.getClientRects().length)
+            } catch {
+              return true // Report invalid CSS during measurement.
+            }
+          },
+          options.selector,
+          { timeout: 3500 },
+        )
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error
+      }
+      if (new URL(page.url()).origin !== origin) return { error: 'the local page could not be loaded' }
+    }
     await page.evaluate(async (scrollY) => {
       await Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 1250))])
       if (scrollY) window.scrollTo({ top: scrollY, behavior: 'instant' })
@@ -122,6 +143,9 @@ async function inspect() {
               'position',
               'color',
               'backgroundColor',
+              'backdropFilter',
+              'boxShadow',
+              'cursor',
               'fontFamily',
               'fontSize',
               'lineHeight',
@@ -135,6 +159,9 @@ async function inspect() {
             ].map((name) => [name, style[name].slice(0, 90)]),
           ),
         }
+        const before = getComputedStyle(selected, '::before')
+        if (before.content !== 'none' && before.backdropFilter && before.backdropFilter !== 'none')
+          target.styles.beforeBackdropFilter = before.backdropFilter.slice(0, 90)
         if (x === null) {
           selected.style?.setProperty('outline', '2px solid #2890fd', 'important')
           selected.style?.setProperty('outline-offset', '-2px', 'important')
@@ -157,6 +184,7 @@ async function inspect() {
       }
       return {
         viewport: [innerWidth, innerHeight],
+        deviceScaleFactor: devicePixelRatio,
         scroll: [scrollX, scrollY],
         documentSize: [document.documentElement.scrollWidth, document.documentElement.scrollHeight],
         matches,

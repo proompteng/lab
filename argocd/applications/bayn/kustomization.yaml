@@ -44,6 +44,7 @@ resources:
   - research-networkpolicy.yaml
   - auto-ontology-networkpolicy.yaml
   - research-writer-networkpolicy.yaml
+  - pg-access-networkpolicy.yaml
 configMapGenerator:
   - name: bayn-telemetry
     files:

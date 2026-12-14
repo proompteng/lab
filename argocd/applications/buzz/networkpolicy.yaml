@@ -114,3 +114,45 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: redis-operator
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-db-admin-access
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: buzz-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pgadmin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgadmin4
+              app.kubernetes.io/instance: pgadmin
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/parent-resource: kubernetes-subnet-router
+        # Host-level Tailscale subnet router SNAT addresses (local cni0 .1, Flannel VTEP .0, and 100G inter-node links).
+        - ipBlock:
+            cidr: 10.244.0.0/31
+        - ipBlock:
+            cidr: 10.244.3.0/31
+        - ipBlock:
+            cidr: 10.244.4.0/31
+        - ipBlock:
+            cidr: 10.244.5.0/31
+        - ipBlock:
+            cidr: 10.100.0.11/32
+        - ipBlock:
+            cidr: 10.100.0.12/32
+      ports:
+        - port: 5432
+          protocol: TCP
