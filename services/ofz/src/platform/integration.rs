@@ -1,5 +1,5 @@
 use super::{
-    authorization, connections, executions,
+    agent_providers, authorization, connections, executions,
     mutations::{self, Command},
     onboarding,
 };
@@ -3281,6 +3281,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         Code::NotFound
     );
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), before);
+    agent_provider_authorization(&admin, &database, &native, &humans, &administrators[1]).await;
     acknowledge_fixture_archive(&admin).await;
     assert!(
         connection
@@ -3295,6 +3296,512 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
     );
     grpc.abort();
     kube_task.abort();
+}
+
+fn agent_provider_authorization<'a>(
+    owner: &'a crate::store::Database,
+    database: &'a crate::store::Database,
+    native: &'a crate::native::Native,
+    humans: &'a [(String, String)],
+    administrator: &'a p::PlatformHumanSession,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        let req = |stage: p::AgentProviderStage, action: &str| p::AuthorizeAgentProviderRequest {
+            operation_id: Uuid::new_v4().to_string(),
+            stage: stage as i32,
+            action: action.into(),
+            namespace: "agents".into(),
+            provider_resource_id: "agents/agy-ultra".into(),
+            provider_account: "personal-google-ai".into(),
+            ..Default::default()
+        };
+        let principal = |name: &str| {
+            Some(p::AgentProviderPrincipal {
+                issuer_namespace: "kubernetes".into(),
+                principal: name.into(),
+            })
+        };
+        const ADMISSION: &str = "spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission";
+        const CONTROLLERS: &str = "spiffe://proompteng.ai/ns/agents/sa/agents-sa";
+        const SWARM: &str = "spiffe://proompteng.ai/ns/agents/sa/agents-swarm";
+        const PROVIDER: &str = "agents/agy-ultra";
+
+        let owner_human = &humans[0].0;
+        let user_only_human = &humans[1].0;
+        let outsider_human = &humans[2].0;
+
+        // 1. Bind verified external Kubernetes principals via platform-admin with fresh MFA.
+        for (name, human_id) in [
+            ("oidc:owner", owner_human),
+            ("oidc:user-only", user_only_human),
+            ("oidc:outsider", outsider_human),
+        ] {
+            let bound = agent_providers::put_principal_binding(
+                database,
+                native,
+                ADMIN,
+                p::PutPrincipalBindingRequest {
+                    operation_id: Uuid::new_v4().to_string(),
+                    administrator: Some(administrator.clone()),
+                    issuer_namespace: "kubernetes".into(),
+                    principal: name.into(),
+                    human_id: human_id.clone(),
+                    enabled: true,
+                    reason: "fixture principal binding".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(bound.decision.unwrap().allowed);
+        }
+
+        // Reserved control-plane SAs can never be bound as human principals.
+        assert_eq!(
+            agent_providers::put_principal_binding(
+                database,
+                native,
+                ADMIN,
+                p::PutPrincipalBindingRequest {
+                    operation_id: Uuid::new_v4().to_string(),
+                    administrator: Some(administrator.clone()),
+                    issuer_namespace: "kubernetes".into(),
+                    principal: "system:serviceaccount:agents:agents-sa".into(),
+                    human_id: owner_human.clone(),
+                    enabled: true,
+                    reason: "must fail".into(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+
+        let version = owner.state().await.unwrap().version;
+        native
+            .apply(
+                &Uuid::new_v4().to_string(),
+                version,
+                &[
+                    Update::touch(Relationship::new(
+                        "agents_provider",
+                        PROVIDER,
+                        "user",
+                        "human",
+                        owner_human,
+                    )),
+                    Update::touch(Relationship::new(
+                        "agents_provider",
+                        PROVIDER,
+                        "delegator",
+                        "human",
+                        owner_human,
+                    )),
+                    Update::touch(Relationship::new(
+                        "agents_provider",
+                        PROVIDER,
+                        "interactive_user",
+                        "human",
+                        owner_human,
+                    )),
+                    Update::touch(Relationship::new(
+                        "agents_provider",
+                        PROVIDER,
+                        "administrator",
+                        "human",
+                        owner_human,
+                    )),
+                    Update::touch(Relationship::new(
+                        "agents_provider",
+                        PROVIDER,
+                        "user",
+                        "human",
+                        user_only_human,
+                    )),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // 2. Standalone AgentRun with arbitrary non-agy-ultra name: dry-run authorizes without creating a grant,
+        // and live admission creates a UID-bound grant that succeeds end-to-end.
+        let dry_run_uid = Uuid::new_v4().to_string();
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = "dryrun-standalone-run".into();
+        r.resource_uid = dry_run_uid.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.principal = principal("oidc:owner");
+        r.dry_run = true;
+        let standalone_dry_run = agent_providers::authorize(database, native, ADMISSION, r)
+            .await
+            .unwrap();
+        assert!(standalone_dry_run.decision.unwrap().allowed);
+        assert!(standalone_dry_run.grant_id.is_empty());
+
+        let mut r = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        r.run_name = "dryrun-standalone-run".into();
+        r.run_uid = dry_run_uid;
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        assert!(
+            !agent_providers::authorize(database, native, CONTROLLERS, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        let standalone_uid = Uuid::new_v4().to_string();
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = "arbitrary-standalone-run".into();
+        r.resource_uid = standalone_uid.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.principal = principal("oidc:owner");
+        let standalone_admit = agent_providers::authorize(database, native, ADMISSION, r)
+            .await
+            .unwrap();
+        assert!(standalone_admit.decision.unwrap().allowed);
+        assert!(!standalone_admit.grant_id.is_empty());
+
+        let mut r = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        r.run_name = "arbitrary-standalone-run".into();
+        r.run_uid = standalone_uid.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        let standalone_launch = agent_providers::authorize(database, native, CONTROLLERS, r)
+            .await
+            .unwrap();
+        assert!(standalone_launch.decision.unwrap().allowed);
+        assert!(!standalone_launch.lease_id.is_empty());
+
+        let mut r = req(p::AgentProviderStage::JobAdmission, "launch");
+        r.resource_name = "arbitrary-standalone-run-job".into();
+        r.run_name = "arbitrary-standalone-run".into();
+        r.run_uid = standalone_uid.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.lease_id = standalone_launch.lease_id.clone();
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // Wrong model fails closed at launch recheck.
+        let mut r = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        r.run_name = "arbitrary-standalone-run".into();
+        r.run_uid = standalone_uid.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "unauthorized-model".into();
+        assert!(
+            !agent_providers::authorize(database, native, CONTROLLERS, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // Unauthorized principal denied even with agy-ultra- name.
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = "agy-ultra-forged-name".into();
+        r.resource_uid = Uuid::new_v4().to_string();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.principal = principal("oidc:outsider");
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // Shared controller SA cannot assert human authority or invoke admission stages.
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = "agy-ultra-controller-run".into();
+        r.resource_uid = Uuid::new_v4().to_string();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.principal = principal("system:serviceaccount:agents:agents-sa");
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = "direct-controller".into();
+        r.resource_uid = Uuid::new_v4().to_string();
+        r.agent_ref = "agy-ultra".into();
+        assert_eq!(
+            agent_providers::authorize(database, native, CONTROLLERS, r)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // 3. Swarm delegation: user-only denied; owner with delegate succeeds.
+        let mut r = req(p::AgentProviderStage::SwarmAdmission, "create");
+        r.resource_name = "user-only-swarm".into();
+        r.resource_uid = Uuid::new_v4().to_string();
+        r.principal = principal("oidc:user-only");
+        r.swarm_scopes = vec![p::AgentProviderScope {
+            provider_resource_id: PROVIDER.into(),
+            provider_account: "personal-google-ai".into(),
+            allowed_agents: vec!["agy-ultra".into()],
+            allowed_models: vec!["gemini-4-neon".into()],
+        }];
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        let swarm_uid = Uuid::new_v4().to_string();
+        let mut r = req(p::AgentProviderStage::SwarmAdmission, "create");
+        r.resource_name = "owner-ultra-swarm".into();
+        r.resource_uid = swarm_uid.clone();
+        r.principal = principal("oidc:owner");
+        r.swarm_scopes = vec![p::AgentProviderScope {
+            provider_resource_id: PROVIDER.into(),
+            provider_account: "personal-google-ai".into(),
+            allowed_agents: vec!["agy-ultra".into()],
+            allowed_models: vec!["gemini-4-neon".into(), "gemini-4-neon-fast".into()],
+        }];
+        let swarm_admit = agent_providers::authorize(database, native, ADMISSION, r)
+            .await
+            .unwrap();
+        assert!(swarm_admit.decision.unwrap().allowed);
+        let swarm_grant_id = swarm_admit.grant_id.clone();
+
+        let member_nonce = Uuid::new_v4().to_string();
+        let member_run_name = "swarm-deadbeef0001-1";
+        let mut r = req(p::AgentProviderStage::SwarmAction, "create");
+        r.swarm_name = "owner-ultra-swarm".into();
+        r.swarm_uid = swarm_uid.clone();
+        r.member_name = "coordinator".into();
+        r.run_name = member_run_name.into();
+        r.run_nonce = member_nonce.clone();
+        r.attempt = 1;
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        let member_lease = agent_providers::authorize(database, native, CONTROLLERS, r)
+            .await
+            .unwrap();
+        assert!(member_lease.decision.unwrap().allowed);
+
+        let member_run_uid = Uuid::new_v4().to_string();
+        let mut r = req(p::AgentProviderStage::RunAdmission, "create");
+        r.resource_name = member_run_name.into();
+        r.resource_uid = member_run_uid.clone();
+        r.swarm_uid = swarm_uid.clone();
+        r.member_name = "coordinator".into();
+        r.run_nonce = member_nonce.clone();
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.lease_id = member_lease.lease_id.clone();
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, r.clone())
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // Replaying the same lease for a different AgentRun UID is denied.
+        r.operation_id = Uuid::new_v4().to_string();
+        r.resource_uid = Uuid::new_v4().to_string();
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        let mut r = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        r.swarm_uid = swarm_uid.clone();
+        r.member_name = "coordinator".into();
+        r.run_name = member_run_name.into();
+        r.run_uid = member_run_uid.clone();
+        r.run_nonce = member_nonce.clone();
+        r.attempt = 1;
+        r.agent_ref = "agy-ultra".into();
+        r.model = "gemini-4-neon".into();
+        r.lease_id = member_lease.lease_id.clone();
+        let member_launch = agent_providers::authorize(database, native, CONTROLLERS, r.clone())
+            .await
+            .unwrap();
+        assert!(member_launch.decision.unwrap().allowed);
+
+        let mut job_req = req(p::AgentProviderStage::JobAdmission, "launch");
+        job_req.resource_name = "swarm-deadbeef0001-1-job".into();
+        job_req.swarm_uid = swarm_uid.clone();
+        job_req.member_name = "coordinator".into();
+        job_req.run_name = member_run_name.into();
+        job_req.run_uid = member_run_uid.clone();
+        job_req.agent_ref = "agy-ultra".into();
+        job_req.model = "gemini-4-neon".into();
+        job_req.lease_id = member_launch.lease_id.clone();
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, job_req.clone())
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // Runner add/model within ceiling succeeds; unlisted model and non-owner operator denied.
+        let mut act = req(p::AgentProviderStage::SwarmAction, "add");
+        act.swarm_name = "owner-ultra-swarm".into();
+        act.swarm_uid = swarm_uid.clone();
+        act.member_name = "helper-1".into();
+        act.agent_ref = "agy-ultra".into();
+        act.model = "gemini-4-neon-fast".into();
+        act.actor_member_name = "coordinator".into();
+        act.actor_run_uid = member_run_uid.clone();
+        assert!(
+            agent_providers::authorize(database, native, SWARM, act.clone())
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        act.operation_id = Uuid::new_v4().to_string();
+        act.action = "model".into();
+        act.model = "unapproved-model".into();
+        assert!(
+            !agent_providers::authorize(database, native, SWARM, act)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        let mut board_req = req(p::AgentProviderStage::SwarmAction, "board");
+        board_req.swarm_name = "owner-ultra-swarm".into();
+        board_req.swarm_uid = swarm_uid.clone();
+        board_req.principal = principal("oidc:user-only");
+        assert!(
+            !agent_providers::authorize(database, native, SWARM, board_req)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // 4. Interactive pod access isolates interactive_user from plain user.
+        let mut exec_req = req(p::AgentProviderStage::InteractiveAccess, "interactive");
+        exec_req.resource_name = "swarm-deadbeef0001-1-job-xyz".into();
+        exec_req.principal = principal("oidc:owner");
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, exec_req.clone())
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        exec_req.operation_id = Uuid::new_v4().to_string();
+        exec_req.principal = principal("oidc:user-only");
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, exec_req)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // 5. Revoking Swarm grant cascades to all leases immediately.
+        let revoked = agent_providers::revoke(
+            database,
+            native,
+            ADMIN,
+            p::RevokeAgentProviderGrantRequest {
+                operation_id: Uuid::new_v4().to_string(),
+                administrator: Some(administrator.clone()),
+                grant_id: swarm_grant_id,
+                reason: "fixture revocation".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(revoked.decision.unwrap().allowed);
+        assert_eq!(revoked.revoked_grants, 1);
+        assert!(revoked.revoked_leases >= 2);
+
+        r.operation_id = Uuid::new_v4().to_string();
+        assert!(
+            !agent_providers::authorize(database, native, CONTROLLERS, r)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        job_req.operation_id = Uuid::new_v4().to_string();
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, job_req)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
+        // 6. Live SpiceDB permission removal revokes standalone launch recheck immediately.
+        native
+            .apply(
+                &Uuid::new_v4().to_string(),
+                version + 1,
+                &[Update::delete(Relationship::new(
+                    "agents_provider",
+                    PROVIDER,
+                    "user",
+                    "human",
+                    owner_human,
+                ))],
+            )
+            .await
+            .unwrap();
+        let mut recheck = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        recheck.run_name = "arbitrary-standalone-run".into();
+        recheck.run_uid = standalone_uid;
+        recheck.agent_ref = "agy-ultra".into();
+        recheck.model = "gemini-4-neon".into();
+        assert!(
+            !agent_providers::authorize(database, native, CONTROLLERS, recheck)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+    })
 }
 async fn kubernetes_fixture(
     directory: &std::path::Path,

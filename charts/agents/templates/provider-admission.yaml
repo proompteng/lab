@@ -1,0 +1,375 @@
+{{- if and .Values.providerAuthorization.enabled .Values.providerAuthorization.webhook.enabled }}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace }}
+{{- $name := include "agents.providerAdmissionName" . }}
+{{- $webhook := .Values.providerAuthorization.webhook }}
+{{- $port := $webhook.port | default 8443 }}
+{{- $servicePort := $webhook.servicePort | default 443 }}
+{{- $image := .Values.controllers.image | default dict }}
+{{- $imageRepo := $image.repository | default .Values.image.repository }}
+{{- $imageTag := $image.tag | default .Values.image.tag }}
+{{- $imageDigest := $image.digest | default .Values.image.digest }}
+{{- $imagePullPolicy := $image.pullPolicy | default .Values.image.pullPolicy }}
+{{- $imagePullSecrets := $image.pullSecrets | default .Values.image.pullSecrets }}
+{{- $namespacesCsv := include "agents.providerAdmissionNamespaces" . }}
+{{- $namespaces := splitList "," $namespacesCsv }}
+{{- $rbacKind := ternary "ClusterRole" "Role" .Values.rbac.clusterScoped }}
+{{- $bindingKind := ternary "ClusterRoleBinding" "RoleBinding" .Values.rbac.clusterScoped }}
+{{- $ofzNamespace := .Values.providerAuthorization.ofzNamespace | default "ofz" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+automountServiceAccountToken: true
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $rbacKind }}
+metadata:
+  name: {{ $name }}
+  {{- if not .Values.rbac.clusterScoped }}
+  namespace: {{ $namespace }}
+  {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentproviders"]
+    verbs: ["get", "list"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agents", "agentruns"]
+    verbs: ["get"]
+  - apiGroups: ["swarm.proompteng.ai"]
+    resources: ["swarms"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ $bindingKind }}
+metadata:
+  name: {{ $name }}
+  {{- if not .Values.rbac.clusterScoped }}
+  namespace: {{ $namespace }}
+  {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ $rbacKind }}
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agents.providerAdmissionSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: {{ $servicePort }}
+      targetPort: webhook
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-4"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $webhook.replicaCount | default 2 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "agents.providerAdmissionSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents.providerAdmissionSelectorLabels" . | nindent 8 }}
+        spiffe.io/spire-managed-identity: "true"
+      {{- with (include "agents.rolloutChecksumAnnotations" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "agents.providerAdmissionSelectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: provider-admission
+          image: "{{ $imageRepo }}:{{ $imageTag }}{{- if $imageDigest }}@{{ $imageDigest }}{{ end }}"
+          imagePullPolicy: {{ $imagePullPolicy }}
+          command: ["bun", "run", "src/server/controller-entrypoint.ts"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: AGENTS_PROVIDER_ADMISSION_PORT
+              value: {{ $port | quote }}
+            - name: AGENTS_PROVIDER_ADMISSION_TLS_CERT_FILE
+              value: /var/run/secrets/agents-provider-admission-tls/tls.crt
+            - name: AGENTS_PROVIDER_ADMISSION_TLS_KEY_FILE
+              value: /var/run/secrets/agents-provider-admission-tls/tls.key
+            - name: AGENTS_PROVIDER_ADMISSION_NAMESPACES
+              value: {{ $namespacesCsv | quote }}
+            - name: AGENTS_PROVIDER_ADMISSION_GITOPS_PRINCIPALS
+              value: {{ join "," ($webhook.gitopsPrincipals | default (list "system:serviceaccount:argocd:argocd-application-controller")) | quote }}
+            - name: AGENTS_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: OFZ_GRPC_ENDPOINT
+              value: {{ .Values.providerAuthorization.ofzEndpoint | quote }}
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: {{ .Values.providerAuthorization.spiffeSocketPath | quote }}
+            - name: SPIFFE_ID
+              value: {{ printf "spiffe://%s/ns/%s/sa/%s" (.Values.providerAuthorization.spiffeTrustDomain | default "proompteng.ai") $namespace $name | quote }}
+          ports:
+            - name: webhook
+              containerPort: {{ $port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: webhook
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: webhook
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          {{- with $webhook.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tls
+              mountPath: /var/run/secrets/agents-provider-admission-tls
+              readOnly: true
+            - name: workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $webhook.tlsSecretName }}
+            defaultMode: 0440
+        - name: workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+{{- if ($webhook.podDisruptionBudget | default dict).enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-4"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+spec:
+  {{- include "agents.podDisruptionBudgetAvailability" $webhook.podDisruptionBudget | nindent 2 }}
+  selector:
+    matchLabels:
+      {{- include "agents.providerAdmissionSelectorLabels" . | nindent 6 }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agents.providerAdmissionSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ $port }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ofzNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ofz-api
+      ports:
+        - protocol: TCP
+          port: 9443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+{{- $registerWebhook := true }}
+{{- if hasKey $webhook "registerValidatingWebhook" }}
+{{- $registerWebhook = $webhook.registerValidatingWebhook }}
+{{- end }}
+{{- if $registerWebhook }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: agents-provider-authorization
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+    {{- if $webhook.certManagerInjectCaFrom }}
+    cert-manager.io/inject-ca-from: {{ $webhook.certManagerInjectCaFrom | quote }}
+    {{- end }}
+  labels:
+    {{- include "agents.labels" . | nindent 4 }}
+webhooks:
+  - name: provider-authorization.agents.proompteng.ai
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    timeoutSeconds: {{ $webhook.timeoutSeconds | default 10 }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: {{ $namespaces | toJson }}
+    clientConfig:
+      service:
+        name: {{ $name }}
+        namespace: {{ $namespace }}
+        path: /validate
+        port: {{ $servicePort }}
+      {{- if $webhook.caBundle }}
+      caBundle: {{ $webhook.caBundle | quote }}
+      {{- end }}
+    rules:
+      - apiGroups: ["agents.proompteng.ai"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["agents", "agentproviders", "agentruns"]
+      - apiGroups: ["swarm.proompteng.ai"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["swarms"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/attach", "pods/exec", "pods/portforward", "pods/proxy"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["persistentvolumeclaims"]
+      - apiGroups: ["snapshot.storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["volumesnapshots"]
+{{- end }}
+{{- end }}

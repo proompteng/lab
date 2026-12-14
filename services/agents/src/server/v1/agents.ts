@@ -6,6 +6,7 @@ import { resolveAuditContextFromRequest as defaultResolveAuditContextFromRequest
 import { errorResponse, okResponse, parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace } from '../primitives'
+import { assertControlPlaneResourceMutationAllowed } from '../provider-auth/control-plane-guard'
 import {
   extractRequiredSecrets,
   type PolicyChecks,
@@ -245,7 +246,10 @@ export const makeAgentSubmitLayer = (deps: AgentsApiDependencies) =>
             }),
         }),
       applyAgent: (kube, resource, namespace) =>
-        kubeEffect('apply-agent', RESOURCE_MAP.Agent, namespace, () => kube.apply(resource)),
+        kubeEffect('apply-agent', RESOURCE_MAP.Agent, namespace, async () => {
+          await assertControlPlaneResourceMutationAllowed(kube, resource, namespace)
+          return kube.apply(resource)
+        }),
     }),
     Layer.succeed(AgentPolicyService, {
       validate: (namespace, checks, kube) =>

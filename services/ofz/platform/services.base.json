@@ -50,6 +50,24 @@
       "identities": ["spiffe://proompteng.ai/ns/opencode/sa/opencode"],
       "roles": ["relay.client", "platform.client"],
       "display_name": "OpenCode"
+    },
+    {
+      "id": "agents-provider-admission",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission"],
+      "roles": ["agents.admission"],
+      "display_name": "Agents provider admission"
+    },
+    {
+      "id": "agents-controllers",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-sa"],
+      "roles": ["agents.controller"],
+      "display_name": "Agents controllers"
+    },
+    {
+      "id": "agents-swarm",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-swarm"],
+      "roles": ["agents.swarm"],
+      "display_name": "Agents swarm coordination"
     }
   ],
   "workspaces": [

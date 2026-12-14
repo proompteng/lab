@@ -33,6 +33,7 @@ resources:
   - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
   - anypi-agent.yaml
+  - provider-admission-certificate.yaml
   - agy-ultra-admission.yaml
   - agy-ultra-agent.yaml
   - codex-agentprovider.yaml

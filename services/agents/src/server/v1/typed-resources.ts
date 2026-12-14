@@ -6,6 +6,8 @@ import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { errorResponse, okResponse, parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, normalizeNamespace } from '../primitives'
+import { assertControlPlaneResourceMutationAllowed } from '../provider-auth/control-plane-guard'
+import { ProviderAuthorizationError } from '../provider-auth/contract'
 
 export class TypedResourceInvalidRequestError extends Data.TaggedError('TypedResourceInvalidRequestError')<{
   readonly message: string
@@ -30,10 +32,15 @@ export class TypedResourceKubeError extends Data.TaggedError('TypedResourceKubeE
   readonly cause: unknown
 }> {}
 
+export class TypedResourceForbiddenError extends Data.TaggedError('TypedResourceForbiddenError')<{
+  readonly message: string
+}> {}
+
 type TypedResourceError =
   | TypedResourceInvalidRequestError
   | TypedResourceKindMismatchError
   | TypedResourceNotFoundError
+  | TypedResourceForbiddenError
   | TypedResourceKubeError
 
 type TypedResourceKubernetesServiceShape = {
@@ -246,6 +253,8 @@ const describeTypedResourceError = (error: TypedResourceError) => {
       return { message: error.message, status: 400 }
     case 'TypedResourceKindMismatchError':
       return { message: `kind must be ${error.expectedKind}`, status: 400 }
+    case 'TypedResourceForbiddenError':
+      return { message: error.message, status: 403 }
     case 'TypedResourceNotFoundError':
       return { message: `${error.kind} not found`, status: 404 }
     case 'TypedResourceKubeError':
@@ -346,13 +355,34 @@ export const patchTypedResourceMetadataEffect = (
           message: cause instanceof Error ? cause.message : 'metadata.annotations or metadata.labels is required',
         }),
     })
-    const resource = yield* kubeEffect(
-      'patch',
-      resolved.kind,
-      namespace,
-      (client) => client.patch(resolved.resource, name, namespace, patch),
-      name,
-    )
+    const resource = yield* Effect.gen(function* () {
+      const { client } = yield* TypedResourceKubernetesService
+      const existing = yield* kubeEffect(
+        'get',
+        resolved.kind,
+        namespace,
+        (c) => c.get(resolved.resource, name, namespace),
+        name,
+      )
+      if (existing) {
+        yield* Effect.tryPromise({
+          try: () => assertControlPlaneResourceMutationAllowed(client, existing, namespace),
+          catch: (cause) =>
+            cause instanceof ProviderAuthorizationError
+              ? new TypedResourceForbiddenError({ message: cause.message })
+              : new TypedResourceInvalidRequestError({
+                  message: cause instanceof Error ? cause.message : 'provider authorization check failed',
+                }),
+        })
+      }
+      return yield* kubeEffect(
+        'patch',
+        resolved.kind,
+        namespace,
+        (c) => c.patch(resolved.resource, name, namespace, patch),
+        name,
+      )
+    })
     return {
       ok: true,
       kind: resolved.kind,
@@ -382,6 +412,18 @@ export const postTypedResourceEffect = (
         cause instanceof TypedResourceKindMismatchError || cause instanceof TypedResourceInvalidRequestError
           ? cause
           : new TypedResourceInvalidRequestError({ message: 'invalid resource payload' }),
+    })
+    yield* Effect.gen(function* () {
+      const { client } = yield* TypedResourceKubernetesService
+      yield* Effect.tryPromise({
+        try: () => assertControlPlaneResourceMutationAllowed(client, parsed.resource, namespace),
+        catch: (cause) =>
+          cause instanceof ProviderAuthorizationError
+            ? new TypedResourceForbiddenError({ message: cause.message })
+            : new TypedResourceInvalidRequestError({
+                message: cause instanceof Error ? cause.message : 'provider authorization check failed',
+              }),
+      })
     })
     const applied = yield* kubeEffect('apply', resolved.kind, namespace, (client) => client.apply(parsed.resource))
     return {
