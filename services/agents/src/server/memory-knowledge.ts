@@ -62,6 +62,22 @@ export const sourceReference = (fact: Fact): SourceReference | null => {
   return { id: match[1]!.toLowerCase(), revision: match[2]!, checksum: checksum! }
 }
 
+export const canonicalizeKnowledgeCitations = (text: string, canonicalIds: ReadonlyMap<string, string>) => {
+  const uuid = /\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi
+  const canonical = new Set(canonicalIds.values())
+  // Bracketed UUIDs are citations. Keep unrelated domain UUIDs in prose, but
+  // never publish a citation that the response's hydrated facts cannot resolve.
+  for (const bracket of text.matchAll(/\[[^\]\n]*\]/g)) {
+    for (const match of bracket[0].matchAll(uuid)) {
+      const id = match[0].toLowerCase()
+      if (!canonicalIds.has(id) && !canonical.has(id)) {
+        throw new Error('Hindsight returned a citation without verified source provenance.')
+      }
+    }
+  }
+  return text.replace(uuid, (id) => canonicalIds.get(id.toLowerCase()) ?? id)
+}
+
 // Re-read the canonical row after every remote operation. A lagging projection,
 // retired source, edited scope or restored database can never authorize a result.
 export const validateKnowledgeSources = async (
@@ -140,7 +156,7 @@ export const reflectKnowledge = async (
   const result = await createHindsightClient().request<Reflection>(
     '/reflect',
     {
-      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six source memory IDs. Question: ${input.query}`,
+      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six source memory IDs as [memory UUID], using only IDs returned by retrieval tools. Question: ${input.query}`,
       budget: 'low',
       max_tokens: 1024,
       tag_groups: [
@@ -182,10 +198,7 @@ export const reflectKnowledge = async (
   }
   // Hindsight cites fact IDs. Its hydrated provenance maps them to immutable
   // canonical notes; the model is never trusted to invent that mapping.
-  const text = result.text.replace(
-    /\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi,
-    (id) => canonicalIds.get(id.toLowerCase()) ?? id,
-  )
+  const text = canonicalizeKnowledgeCitations(result.text, canonicalIds)
   return { text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
 }
 

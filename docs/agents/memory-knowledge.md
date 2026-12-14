@@ -51,7 +51,8 @@ Reflection uses the low retrieval budget (five iterations with Hindsight 1.3.2's
 the closing synthesis) and requests at most 250 words, six cited sources, and 1024 answer tokens. This bounds repeated
 searching and leaves the local model time for closing synthesis. Hindsight's hydrated `based_on.memories` records must map
 back to the validated canonical revision and checksum. Native fact UUIDs in the answer are replaced with their
-canonical note UUIDs; missing or invalid provenance fails the request. All allowed sources, including uncited
+canonical note UUIDs; missing or invalid provenance, including bracketed UUID citations absent from the hydrated
+facts, fails the request. All allowed sources, including uncited
 ones, remain in the saved evidence and are revalidated on every page read.
 
 ## Interfaces
