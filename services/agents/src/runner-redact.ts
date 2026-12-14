@@ -6,8 +6,22 @@ export const redactCredentials = (text: string): string =>
     .replace(/(?:gh[pousr]_|github_pat_)[a-z0-9_-]+/gi, '[REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
 
-export const runnerErrorMessage = (error: unknown): string =>
-  redactCredentials(error instanceof Error ? error.message : String(error))
+export const runnerErrorMessage = (error: unknown): string => {
+  if (error instanceof Error) {
+    const trimmed = error.message.trim()
+    if (trimmed) return redactCredentials(error.message)
+    const cause = 'cause' in error ? (error as { cause?: unknown }).cause : undefined
+    if (cause !== undefined && cause !== error) {
+      const causeMessage = runnerErrorMessage(cause).trim()
+      if (causeMessage) {
+        const prefix = error.name && error.name !== 'Error' ? `${error.name}: ` : ''
+        return redactCredentials(`${prefix}${causeMessage}`)
+      }
+    }
+    return redactCredentials(error.name || String(error))
+  }
+  return redactCredentials(String(error))
+}
 
 export const stringifyRunnerOutput = (value: unknown, space?: number): string =>
   JSON.stringify(

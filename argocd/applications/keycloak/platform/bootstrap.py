@@ -485,7 +485,11 @@ def reconcile_master_admin_broker(
         "linkOnly": False,
         "hideOnLogin": False,
         "firstBrokerLoginFlowAlias": MASTER_BROKER_FLOW_ALIAS,
-        "postBrokerLoginFlowAlias": "",
+        "postBrokerLoginFlowAlias": (
+            existing_idp.get("postBrokerLoginFlowAlias", "")
+            if existing_idp is not None
+            else ""
+        ),
         "config": {
             "issuer": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}",
             "authorizationUrl": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/auth",
