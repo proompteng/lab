@@ -306,6 +306,19 @@ The recursive discovery file CLI and playground `formal-eval` accept development
 requires the frozen candidate and dated observations from an independently committed source. The file commands reject
 caller-supplied prospective observations and peer e-values until that evidence is available.
 
+Both discovery commands require `candidateDailyTurnover` and `familyDailyTurnoverMatrix`. For each development
+session supply total traded notional across all legs divided by pre-cost NAV. Include zero on idle sessions.
+Pair each turnover row with its own zero-execution-fee returns, retaining borrow. The candidate must match a
+single family row on both arrays. The scorer charges slippage and market impact once.
+
+Add `--formal-input "$BIRTH" "$REQUEST"` to `bayn evaluate` to export these arrays during replay. The private
+birth JSON contains only `manifest` and `totalTrialsEvaluated`. Match the candidate ID to `--experiment-id` and
+the universe to the ordered symbols. Include all trials in the count. The receipt records the SHA-256 of the
+separate request. Run `bayn formal-eval "$REQUEST" --output "$RESULT"` against its committed cohort.
+
+Replay historical studies lacking daily turnover at their registered revision. Annual turnover cannot recover
+the timing of trades needed for nonlinear impact.
+
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
@@ -364,7 +377,8 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Reproduce ALPHA-39 on Colab
 
-Read the archived ALPHA-39 preregistration first. Use an authorized Colab bridge and
+Start from the source revision in the archived ALPHA-39 development receipt and read its preregistration.
+Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
 The separate sealed tape is not an input. The initial archived Colab conformance report
@@ -396,7 +410,8 @@ next-open fee, borrow, and deferral policy and compare their selected paths. No 
 
 ## Reproduce ALPHA-43 on Colab
 
-Follow the archived ALPHA-43 preregistration. Use a private scratch directory
+Start from the source revision in the archived ALPHA-43 development receipt and follow its preregistration.
+Use a private scratch directory
 `$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
 archived ALPHA-18 SEC collector instructions with output `$WORK/sec`.
 The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
