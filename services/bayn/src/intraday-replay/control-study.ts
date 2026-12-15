@@ -54,7 +54,7 @@ import {
   triggerControlExit,
   type ControlQuote,
 } from './control-portfolio'
-import { openBacktestSource, type BacktestSourceReceipt } from './source'
+import { prepareBacktestSource, type BacktestSourceReceipt } from './source'
 import { residualShockDefinition, selectResidualShock } from './residual-shock'
 import {
   BoundRidgeInputSchema,
@@ -1079,6 +1079,7 @@ export const runControlStudy = (
         yield* directory.sync
       }).pipe(Effect.scoped)
     }
+    const tape = yield* prepareBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
     const sessions = []
     for (const policy of boundRidge !== null
       ? [ControlPolicy.Ridge, ControlPolicy.TrainingMean]
@@ -1103,7 +1104,7 @@ export const runControlStudy = (
                 },
               }
             : null
-        const source = yield* openBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
+        const source = yield* tape.open
         const market: ControlMarket = {
           advanceTo: (atMs) =>
             source
@@ -1226,4 +1227,4 @@ export const runControlStudy = (
       sessions,
     }
     return { ...report, reportHash: yield* Effect.fromResult(canonicalHashV1Result(report)) }
-  })
+  }).pipe(Effect.scoped)
