@@ -782,9 +782,9 @@ const makeStore = Effect.gen(function* () {
         ), eligible AS MATERIALIZED (
         SELECT i.intent_id, i.account_id, latest.broker_order_id, latest.parent_broker_order_id, latest.content_hash,
           latest.observed_at, clock.admitted_at,
-          CASE WHEN latest.order_type='STOP_LIMIT' AND latest.filled_quantity_atoms > 0 THEN prior.requested_at END AS verify_after
+          CASE WHEN latest.filled_quantity_atoms > 0 THEN prior.requested_at END AS verify_after
         FROM intents i JOIN admission_clock clock USING (intent_id) JOIN LATERAL (
-          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, o.order_type,
+          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id,
             o.filled_quantity_atoms, e.occurred_at, e.observed_at, e.content_hash
           FROM orders o JOIN broker_events e USING (event_id)
           WHERE o.intent_id = i.intent_id AND o.broker_order_id = ${brokerOrderId}
@@ -820,7 +820,7 @@ const makeStore = Effect.gen(function* () {
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
           AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')
-          AND CASE WHEN latest.order_type='STOP_LIMIT' AND latest.filled_quantity_atoms > 0 THEN
+          AND CASE WHEN latest.filled_quantity_atoms > 0 THEN
             -- Both event clocks are truncated to milliseconds. The source digest retains the full provider timestamp.
             latest.status = 'PARTIALLY_FILLED' AND latest.occurred_at <= latest.observed_at
               AND prior.attempts < 2 AND prior.receipts = 0
@@ -858,7 +858,7 @@ const makeStore = Effect.gen(function* () {
                         _tag: 'PendingUnknown',
                         command: current.command,
                         ...(retry === undefined && rows[0] !== undefined
-                          ? { verifyWorkingStop: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
+                          ? { verifyWorkingOrder: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
                           : {}),
                       } as const)
                   : ({ _tag: 'Accepted', receipt: current.receipt } as const),
