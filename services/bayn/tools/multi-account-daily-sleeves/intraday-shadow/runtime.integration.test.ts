@@ -84,6 +84,7 @@ describeRestate('intraday shadow close', () => {
       ],
       bars: unexpected,
       closes: unexpected,
+      indications: unexpected,
       quotes: unexpected,
       audit: async (names, at, end) => {
         expect(names).toHaveLength(1)

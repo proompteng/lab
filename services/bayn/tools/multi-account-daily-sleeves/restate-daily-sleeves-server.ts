@@ -47,7 +47,7 @@ import {
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
 import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
-import { shadowAuditQuotes, shadowQuotes } from './intraday-shadow/quotes'
+import { shadowAuditQuotes, shadowIndications, shadowQuotes } from './intraday-shadow/quotes'
 import { makeIntradayShadow } from './intraday-shadow/runtime'
 import { dailyScorecard } from './paper-results'
 
@@ -417,6 +417,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
       },
       audit: (symbols, after, through, signal) =>
         runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
+      indications: (names, signal) => runWithLayer(shadowIndications(names), readBudget(signal)),
       quotes: (symbols, after, through, signal, use) =>
         runWithLayer(shadowQuotes(symbols, after, through, use), readBudget(signal)),
     },

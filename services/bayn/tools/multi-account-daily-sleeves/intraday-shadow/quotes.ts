@@ -1,3 +1,4 @@
+import { entryScreen } from './book'
 import { Clock, Config, Data, Effect, Redacted, Result, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
@@ -215,48 +216,88 @@ const readCredentials = Effect.gen(function* () {
   return { keyValue, secretValue }
 })
 
-const makeQuoteReader = Effect.gen(function* () {
-  const { keyValue, secretValue } = yield* readCredentials
-  const http = yield* HttpClient.HttpClient
-  return (url: URL) =>
-    Effect.gen(function* () {
-      const request = HttpClientRequest.get(url).pipe(
-        HttpClientRequest.acceptJson,
-        HttpClientRequest.setHeader('APCA-API-KEY-ID', keyValue),
-        HttpClientRequest.setHeader('APCA-API-SECRET-KEY', secretValue),
-      )
-      const rawJson = yield* Effect.gen(function* () {
-        const response = yield* http
-          .execute(request)
-          .pipe(Effect.mapError(() => fail('transport', 'Alpaca quotes HTTP transport failed')))
-        if (response.status >= 300 && response.status <= 399) {
-          return yield* fail('status', 'Alpaca quotes redirect responses are forbidden', response.status)
-        }
-        if (response.status !== 200) {
-          return yield* fail('status', `Alpaca quotes request returned HTTP ${response.status}`, response.status)
-        }
-        return yield* response.json.pipe(
-          Effect.mapError(() => fail('decode', 'Alpaca quotes response was not valid JSON')),
+const makeQuoteReader = <A>(decode: (input: unknown) => Result.Result<A, unknown>) =>
+  Effect.gen(function* () {
+    const { keyValue, secretValue } = yield* readCredentials
+    const http = yield* HttpClient.HttpClient
+    return (url: URL) =>
+      Effect.gen(function* () {
+        const request = HttpClientRequest.get(url).pipe(
+          HttpClientRequest.acceptJson,
+          HttpClientRequest.setHeader('APCA-API-KEY-ID', keyValue),
+          HttpClientRequest.setHeader('APCA-API-SECRET-KEY', secretValue),
         )
-      }).pipe(
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-        Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
-      )
-      const decoded = decodeWireQuotesPage(rawJson)
-      if (Result.isFailure(decoded)) {
-        return yield* fail('decode', 'Alpaca quotes response violated the expected wire schema')
-      }
+        const rawJson = yield* Effect.gen(function* () {
+          const response = yield* http
+            .execute(request)
+            .pipe(Effect.mapError(() => fail('transport', 'Alpaca quotes HTTP transport failed')))
+          if (response.status >= 300 && response.status <= 399) {
+            return yield* fail('status', 'Alpaca quotes redirect responses are forbidden', response.status)
+          }
+          if (response.status !== 200) {
+            return yield* fail('status', `Alpaca quotes request returned HTTP ${response.status}`, response.status)
+          }
+          return yield* response.json.pipe(
+            Effect.mapError(() => fail('decode', 'Alpaca quotes response was not valid JSON')),
+          )
+        }).pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+          Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
+        )
+        const decoded = decode(rawJson)
+        if (Result.isFailure(decoded)) {
+          return yield* fail('decode', 'Alpaca quotes response violated the expected wire schema')
+        }
 
-      return decoded.success
-    })
+        return decoded.success
+      })
+  })
+
+const decodeLatest = Schema.decodeUnknownResult(
+  Schema.Struct({
+    quotes: Schema.Record(Schema.String, Schema.NullOr(WireQuoteSchema)),
+    next_page_token: Schema.optionalKey(Schema.Null),
+  }),
+)
+
+// Historical windows can be empty for several seconds after publication. Freeze the
+// snapshot we can actually read before the decision. Reject future exchange clocks.
+export const shadowIndications = Effect.fn('intraday-shadow.indications')(function* (
+  names: readonly string[],
+): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
+  const symbols = yield* Effect.fromResult(validateSymbols(names))
+  if (symbols.length === 0) return Object.freeze({})
+  const url = new URL(alpacaQuotesEndpoint + '/latest')
+  url.searchParams.set('symbols', symbols.join(','))
+  url.searchParams.set('feed', 'iex')
+  const read = yield* makeQuoteReader(decodeLatest)
+  const latest = yield* read(url)
+  const received = yield* Clock.currentTimeMillis
+  const quotes = latest.quotes
+  if (Object.keys(quotes).some((s) => !symbols.includes(s)))
+    return yield* fail('response', 'Unexpected symbol in latest IEX snapshot')
+  const after = millisecondsAsNanos(received - entryScreen.maxAgeMs),
+    through = millisecondsAsNanos(received)
+  return Object.freeze(
+    Object.fromEntries(
+      symbols.map((symbol) => {
+        const q = quotes[symbol]
+        return [symbol, q == null ? null : toEligibleShadowQuote('iex', q, intradayInstantNanos(q.t), after, through)]
+      }),
+    ),
+  )
 })
+
+// Only the exact pre-recorded timestamp may confirm a snapshot. Other updates
+// cannot fill an empty screen or retrospectively choose a better price.
+export type QuoteRead = 'forward' | Readonly<Record<string, string>>
 
 const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
   feed: Feed,
   symbols: readonly string[],
   afterMs: number,
   throughMs: number,
-  use: 'indication' | 'forward' = 'forward',
+  use: QuoteRead = 'forward',
 ): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
   const window = yield* Effect.fromResult(validateWindow(afterMs, throughMs))
   const uniqueSymbols = yield* Effect.fromResult(validateSymbols(symbols))
@@ -264,7 +305,7 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
     return Object.freeze({})
   }
 
-  const readPage = yield* makeQuoteReader
+  const readPage = yield* makeQuoteReader(decodeWireQuotesPage)
   const symbolsCsv = uniqueSymbols.join(',')
   const requestedSet: ReadonlySet<string> = new Set(uniqueSymbols)
   const selected = new Map<string, ShadowQuote | null>(uniqueSymbols.map((symbol) => [symbol, null]))
@@ -282,6 +323,10 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
       if (!requestedSet.has(symbol)) {
         return yield* fail('response', 'Alpaca quotes response contained an unrequested symbol')
       }
+      const pin = use === 'forward' ? undefined : use[symbol]
+      if (use !== 'forward' && !Schema.is(UtcSourceTimestampSchema)(pin))
+        return yield* fail('invalid-input', 'Indication requires a recorded quote instant')
+      const at = pin === undefined ? undefined : intradayInstantNanos(pin)
       let lastNanos = lastNanosBySymbol.get(symbol)
       for (const wireQuote of wireQuotes) {
         pageRowCount += 1
@@ -306,11 +351,9 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
           }
         }
         const eligible = toEligibleShadowQuote(feed, wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
-        if (use === 'indication') {
-          // The final update before the cut controls, even if it withdraws a valid quote.
-          // Without a venue sequence a tied timestamp is ambiguous.
-          if (quoteNanos > window.afterNanos && quoteNanos <= window.throughNanos)
-            selected.set(symbol, tied ? null : eligible)
+        if (at !== undefined) {
+          // An equal-nanosecond sibling makes the frozen price ambiguous, including across pages.
+          if (quoteNanos === at) selected.set(symbol, tied ? null : eligible)
         } else if (eligible !== null) {
           if (tied) {
             selected.set(symbol, null)
@@ -351,7 +394,7 @@ export const shadowQuotes = (
   symbols: readonly string[],
   afterMs: number,
   throughMs: number,
-  use: 'indication' | 'forward' = 'forward',
+  use: QuoteRead = 'forward',
 ) => readQuotes('iex', symbols, afterMs, throughMs, use)
 
 // Historical comparisons use the same times with a separate feed, after the embargo.
@@ -434,7 +477,7 @@ export const paperFillQuotes = Effect.fn('daily-sleeves.paperFillQuotes')(functi
     }
   }
   if (windows.length > 96) return yield* fail('invalid-input', 'Too many paper fill windows')
-  const readPage = yield* makeQuoteReader
+  const readPage = yield* makeQuoteReader(decodeWireQuotesPage)
   const result = []
   for (const [index, { symbol, first, last, instants }] of windows.entries()) {
     if (index > 0) yield* Effect.sleep('500 millis')
