@@ -23,7 +23,10 @@ import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
-import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import {
+  readProfitability,
+  readTimedProfitability,
+} from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
   const date = '2026-11-27'
@@ -125,9 +128,12 @@ test.each([
         { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
       ),
     )
-    const evidence = Result.getOrThrow(
-      decodeAuditInput(await Effect.runPromise(readProfitability(sql, account, [date], BrokerEnvironment.Sandbox))),
+    const { input, clocks } = await Effect.runPromise(
+      readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox),
     )
+    const evidence = Result.getOrThrow(decodeAuditInput(input))
+    expect(clocks.get(date)?.decisions.get(document.orderedIntentIds[0]!)).toBe(document.createdAt)
+    expect(clocks.get(date)?.strategyProtocol).toBe(document.bindings.strategyProtocolHash)
     expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
     expect(evidence.sessions[0]?.entries).toEqual([
       expect.objectContaining({
@@ -316,6 +322,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     priceAtoms: id === 'entry-order' ? '271080000000' : id === 'timed-order' ? '275907588000' : '276027600000',
     feeMicros: '0',
     realizedMicros: null,
+    availableAt: date + 'T17:40:00.000123Z',
   }))
   const quote = {
     symbol,
@@ -356,7 +363,10 @@ test('measures timed and regular-close fills against separate benchmarks when a 
           return Effect.succeed(decisions)
         }
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
-        if (statement.includes('FROM fills f JOIN broker_events')) return Effect.succeed(fills)
+        if (statement.includes('FROM fills f JOIN broker_events')) {
+          expect(statement).toContain('greatest(r.recorded_at,e.observed_at)')
+          return Effect.succeed(fills)
+        }
         if (statement.startsWith('WITH history')) return Effect.succeed(orders)
         if (statement.includes('SELECT observation_id::text AS id')) return Effect.succeed(controllerRefs)
         if (statement.startsWith('WITH projected')) {
@@ -397,9 +407,12 @@ test('measures timed and regular-close fills against separate benchmarks when a 
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
     ),
   )
-  const evidence = Result.getOrThrow(
-    decodeAuditInput(await Effect.runPromise(readProfitability(sql, accountId, [date], BrokerEnvironment.Live))),
+  const { input, clocks } = await Effect.runPromise(
+    readTimedProfitability(sql, accountId, [date], BrokerEnvironment.Live),
   )
+  const evidence = Result.getOrThrow(decodeAuditInput(input))
+  expect(clocks.get(date)?.available.get(fills[0]!.id)).toBe(fills[0]!.availableAt)
+  expect(evidence.sessions[0]!.fills[0]).not.toHaveProperty('availableAt')
   expect(marketReads).toBe(2)
   expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
   expect(evidence.sessions[0]?.controller).toEqual([{ ...receipt, id: 'live-fixture:other' }])

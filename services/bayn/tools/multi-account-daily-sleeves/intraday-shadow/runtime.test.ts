@@ -123,7 +123,15 @@ const replay = async (full: boolean) => {
   expect(sends).toHaveLength(1)
   await wake(now)
   expect(sends.at(-1)).toBe(openMs - preOpenMs)
+  const original = (await worker.status(ctx)).challenge!
+  market.revision = 'b'.repeat(40)
+  await worker.ensureScheduled(ctx)
   const fixed = (await worker.status(ctx)).challenge
+  expect(fixed?.plan).toEqual({ ...original.plan, revision: market.revision })
+  expect([...state.keys()].filter((k) => k.includes(':superseded:'))).toHaveLength(1)
+  now = day.openMs - preOpenMs
+  await shadowHandlers({ ...market, revision: 'c'.repeat(40) }).ensureScheduled(ctx)
+  expect((await worker.status(ctx)).challenge).toEqual(fixed)
   expect(fixed?.plan).toMatchObject({ session: day.session, sessions: 0, blocked: null, weights: {} })
   expect(fixed?.plan.now).toBeLessThan(day.openMs)
   expect(fixed?.close).toBeNull()
