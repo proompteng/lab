@@ -414,6 +414,7 @@ jobs:
               bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter reviseur
               bun run --cwd apps/reviseur lint:oxlint
               bun run --cwd apps/reviseur lint:oxlint:type
+              bun run --cwd apps/reviseur typecheck
               bun run --cwd apps/reviseur build
               ;;
             root-scripts)
