@@ -503,9 +503,9 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
               exitTarget,
               reanchor,
             )
-            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingStop !== undefined) {
+            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
               // No SQL lease spans this network read. A child lookup may omit its verified parent.
-              const { parentBrokerOrderId } = admission.verifyWorkingStop
+              const { parentBrokerOrderId } = admission.verifyWorkingOrder
               const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
               const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
               if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
