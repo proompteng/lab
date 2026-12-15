@@ -185,6 +185,7 @@ export interface DailySleevesStatus {
   readonly latestCanary: SleeveReceiptRecord | null
   readonly latestV3: SleeveReceiptRecord | null
   readonly latestScorecard: ScorecardRecord | null
+  readonly scorecardRefresh: ScorecardRefresh | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -288,6 +289,7 @@ const stateKeys = {
   latestCanary: 'latestCanary',
   latestV3: 'latestV3',
   latestScorecard: 'latestScorecard',
+  scorecardRefresh: 'scorecardRefresh',
   nextScheduledFor: 'nextScheduledFor',
   lastRunAt: 'lastRunAt',
   lastScheduledRun: 'lastScheduledRun',
@@ -697,6 +699,31 @@ const dispatchPaperOpening = async (
   return completed
 }
 
+interface ScorecardRefresh {
+  readonly scheduledFor: string
+  readonly lastRunAt: string
+  readonly dueAt: string
+  readonly completedAt: string | null
+  readonly error: string | null
+}
+
+const scorecardReceipts = (
+  sessionDate: string,
+  core: SleeveReceiptRecord | null,
+  canary: SleeveReceiptRecord | null,
+  v3: SleeveReceiptRecord | null,
+): DailyReceipts => ({
+  sessionDate,
+  ...(core?.receipt === undefined ? {} : { core: core.receipt }),
+  ...(canary?.receipt === undefined ? {} : { canary: canary.receipt }),
+  ...(v3?.receipt === undefined ? {} : { v3: v3.receipt }),
+})
+
+const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
+  ctx.set(stateKeys.latestScorecard, record)
+  if (record.ok && record.intraday?.date === sessionDate) ctx.set('intraday:' + sessionDate, record.intraday)
+}
+
 const executeDailySession = async (
   ctx: restate.ObjectContext,
   runtime: DailySleevesRuntime,
@@ -714,21 +741,10 @@ const executeDailySession = async (
 
   const latestScorecard = await ctx.run(
     'daily-scorecard',
-    () =>
-      runtime.runScorecard(
-        {
-          sessionDate,
-          ...(latestCore.receipt === undefined ? {} : { core: latestCore.receipt }),
-          ...(latestCanary.receipt === undefined ? {} : { canary: latestCanary.receipt }),
-          ...(latestV3.receipt === undefined ? {} : { v3: latestV3.receipt }),
-        },
-        signal,
-      ),
+    () => runtime.runScorecard(scorecardReceipts(sessionDate, latestCore, latestCanary, latestV3), signal),
     { maxRetryAttempts: 1 },
   )
-  ctx.set(stateKeys.latestScorecard, latestScorecard)
-  if (latestScorecard.ok && latestScorecard.intraday?.date === sessionDate)
-    ctx.set('intraday:' + sessionDate, latestScorecard.intraday)
+  storeScorecard(ctx, sessionDate, latestScorecard)
 
   const lastRunAt = new Date(await ctx.date.now()).toISOString()
   ctx.set(stateKeys.lastRunAt, lastRunAt)
@@ -749,6 +765,47 @@ const scheduledInputSerde = restate.serde.json.schema<RunScheduledInput>({
   required: ['scheduledFor'],
   additionalProperties: false,
 })
+
+// Cash fees can post hours after the evening close. Re-read the standby at 05:20 ET,
+// allowing delayed delivery only until 07:20 ET, well before the opening window.
+const hourMs = 60 * 60_000
+const sendScorecardRefresh = (ctx: restate.ObjectContext, refresh: ScorecardRefresh, now: number) => {
+  ctx.set(stateKeys.scorecardRefresh, refresh)
+  ctx.genericSend({
+    service: baynDailySleevesName,
+    method: 'refreshScorecard',
+    key: ctx.key,
+    parameter: { scheduledFor: refresh.dueAt } satisfies RunScheduledInput,
+    inputSerde: scheduledInputSerde,
+    delay: Math.max(1000, Date.parse(refresh.dueAt) - now),
+    idempotencyKey: `refresh-scorecard-${ctx.key}-${refresh.dueAt}`,
+  })
+}
+
+const armScorecardRefresh = async (ctx: restate.ObjectContext) => {
+  const scheduledFor = await ctx.get<string>(stateKeys.lastScheduledRun)
+  if (
+    scheduledFor === null ||
+    (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh))?.scheduledFor === scheduledFor
+  )
+    return
+  const start = Date.parse(scheduledFor)
+  if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== scheduledFor) return
+  const now = await ctx.date.now()
+  const lastRunAt = await ctx.get<string>(stateKeys.lastRunAt)
+  if (
+    lastRunAt === null ||
+    !(start <= Date.parse(lastRunAt) && Date.parse(lastRunAt) <= now && now < start + 11 * hourMs)
+  )
+    return
+  const dueAt = new Date(start + 9 * hourMs).toISOString()
+  sendScorecardRefresh(ctx, { scheduledFor, lastRunAt, dueAt, completedAt: null, error: null }, now)
+}
+
+const refreshFailure = (record: ScorecardRecord, sessionDate: string) => {
+  if (!record.ok || record.intraday?.date !== sessionDate) return record.error ?? 'Missing or misdated intraday result'
+  return record.intraday.evidence.pendingFees > 0 ? 'Cash fees are still pending' : null
+}
 
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
@@ -781,6 +838,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => {
     const next = await armNextWeekdayRun(ctx)
+    await armScorecardRefresh(ctx)
     await restorePaperObservations(ctx)
     for (const sleeve of ['canary', 'v3'] as const)
       ctx.genericSend({
@@ -929,6 +987,47 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       ? paperReceiptStatus(retained.record)
       : null
   }),
+  refreshScorecard: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
+    const refresh = await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)
+    const now = await ctx.date.now()
+    if (
+      ctx.key !== dailyOwner ||
+      refresh === null ||
+      refresh.completedAt !== null ||
+      refresh.dueAt !== input?.scheduledFor ||
+      now < Date.parse(refresh.dueAt) ||
+      now >= Date.parse(refresh.scheduledFor) + 11 * hourMs ||
+      (await ctx.get<string>(stateKeys.lastScheduledRun)) !== refresh.scheduledFor ||
+      (await ctx.get<string>(stateKeys.lastRunAt)) !== refresh.lastRunAt
+    )
+      return { skipped: true }
+
+    const sessionDate = accountTradingDate(refresh.scheduledFor)
+    const receipts = scorecardReceipts(
+      sessionDate,
+      await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore),
+      await ctx.get<SleeveReceiptRecord>(stateKeys.latestCanary),
+      await ctx.get<SleeveReceiptRecord>(stateKeys.latestV3),
+    )
+    const signal = ctx.request().attemptCompletedSignal
+    const record = await ctx.run('refresh-scorecard', () => runtime.runScorecard(receipts, signal), {
+      maxRetryAttempts: 1,
+    })
+    const error = refreshFailure(record, sessionDate)
+    if (error === null) storeScorecard(ctx, sessionDate, record)
+    const finished = await ctx.date.now()
+    const retryAt = Date.parse(refresh.scheduledFor) + 10.5 * hourMs
+    if (error !== null && finished < retryAt) {
+      sendScorecardRefresh(ctx, { ...refresh, dueAt: new Date(retryAt).toISOString(), error }, finished)
+    } else {
+      ctx.set(stateKeys.scorecardRefresh, {
+        ...refresh,
+        completedAt: new Date(finished).toISOString(),
+        error,
+      } satisfies ScorecardRefresh)
+    }
+    return { skipped: false, sessionDate, error }
+  },
   runScheduled: async (ctx: restate.ObjectContext, input: RunScheduledInput) => {
     const lastScheduledRun = (await ctx.get<string>(stateKeys.lastScheduledRun)) ?? null
     const next = await armNextWeekdayRun(ctx)
@@ -938,6 +1037,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       ? accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
       : accountTradingDate(input.scheduledFor)
     const result = await executeDailySession(ctx, runtime, true, sessionDate)
+    await armScorecardRefresh(ctx)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }
   },
   status: restate.handlers.object.shared(
@@ -948,6 +1048,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       latestCanary: paperReceiptStatus(await currentSleeveReceipt(ctx, 'canary')),
       latestV3: paperReceiptStatus(await currentSleeveReceipt(ctx, 'v3')),
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
+      scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }),
