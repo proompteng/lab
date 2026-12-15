@@ -59,10 +59,8 @@ import {
 import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
-const terminal = (status: OrderStatus) =>
-  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
-    status,
-  )
+import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
+import { resumeResidualClose, terminalOrder as terminal, freshStopEvidence } from './stop-residual'
 
 // A broker may report the last stop fill before it publishes the smaller position.
 // "Canceled" releases only the unfilled balance, including during mandatory close.
@@ -74,21 +72,7 @@ const canReconcileStop = (
   now: number,
   maxAgeMs: number,
 ) => {
-  const observations = [
-    state.account.observedAt,
-    state.positionsObservedAt,
-    state.ordersObservedAt,
-    state.reconciliation.reconciledAt,
-    ...state.positions.map((p) => p.observedAt),
-    ...stops.map((order) => order.observedAt),
-  ]
-  if (
-    !observations.every((at) => {
-      const age = now - Date.parse(at)
-      return age >= 0 && age < maxAgeMs
-    })
-  )
-    return false
+  if (!freshStopEvidence(state, stops, now, maxAgeMs)) return false
   if (inventory <= 0n || stops.length === 0) return false
   const active = exits.filter((o) => !terminal(o.status))
   if (active.length > 1 || active.some((o) => !stops.includes(o))) return false
@@ -116,6 +100,7 @@ export const advancePositionProtection = (request: {
   readonly capability: ExecutionCapability
   readonly closeDue: boolean
   readonly closeExpiresAt: string
+  readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
@@ -197,6 +182,30 @@ export const advancePositionProtection = (request: {
       const owned = exits.filter((order) => protective.some((record) => record.intent.intentId === order.intentId))
       const open = owned.filter((order) => !terminal(order.status))
       const consumed = owned.filter((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
+      const priorStop = consumed[0]
+      if (
+        request.closeDue &&
+        request.committedClosure !== undefined &&
+        priorStop !== undefined &&
+        (exits.some((o) => !terminal(o.status)) ||
+          reconciliation.riskContext.unknownMutationCount > 0 ||
+          state.reconciliation.status !== 'EXACT') &&
+        terminal(priorStop.status)
+      ) {
+        if (consumed.length !== 1 || planEntries.length !== 1) return wait('PROTECTION_AWAITING_RECONCILIATION')
+        const step = yield* resumeResidualClose({
+          input,
+          cycle,
+          closure: yield* request.committedClosure,
+          stop: priorStop,
+          facts: reconciliation,
+          inventory: short ? -quantityAtoms : quantityAtoms,
+          observedAt,
+          maxAgeMs: policy.maxBrokerStateAgeMs,
+          canCancel: capability._tag !== 'RecoveryOnly',
+        })
+        return { _tag: 'Step', step } as const
+      }
       if (
         consumed.length > 0 &&
         quantityAtoms !== 0n &&

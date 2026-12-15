@@ -122,7 +122,7 @@ export type MutationPreparationDependencies<
   readonly restrictAuthority: (subject: string, reason: string) => Effect.Effect<void, CycleRunnerError, R>
 }
 
-const validateBoundMutationDocument = (
+export const validateBoundMutationDocument = (
   input: MutationIntentInput,
   cycle: AutonomousCycle,
   document: ExecutionDecisionDocument,
