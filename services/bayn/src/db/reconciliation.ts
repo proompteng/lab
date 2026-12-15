@@ -2,7 +2,7 @@ import { isStopProtection, isEquityShortProtection } from '../execution/contract
 import { PgClient } from '@effect/sql-pg'
 import { databaseUtcInstant, postgresWallClock, type DatabaseClock } from './clock'
 import { brokerActivitySourceContentIsConsistent } from './broker-activity-conflicts'
-import { Cause, Data, Effect, Option, Result, Schema } from 'effect'
+import { Data, Effect, Option, Result, Schema } from 'effect'
 import {
   CryptoFeeTierSchema,
   cryptoTakerFeeBps,
@@ -14,7 +14,7 @@ import type { AccountingTransaction } from '../accounting/schema'
 import { cashFeesPending, type BrokerReadError } from '../broker/alpaca/failures'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../config/model'
-import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
+import { retryWriterAcquisition, type WriterFenceService } from '../execution/writer-fence'
 import type { JournalService } from '../ledger'
 import {
   Authority,
@@ -273,20 +273,6 @@ const decodeContent = Schema.decodeUnknownEffect(ReconciliationContentRow, stric
 const decodeFinalExecutionRiskContext = Schema.decodeUnknownEffect(FinalExecutionRiskContextRow, strictParseOptions)
 const decodeRiskContext = Schema.decodeUnknownEffect(ReconciliationRiskContextRow, strictParseOptions)
 const encodeDiscrepancies = Schema.encodeSync(Schema.Array(DiscrepancySchema))
-
-const preparationContentionRetryDelayMs = 50
-
-const isPreEffectPreparationBusy = (cause: Cause.Cause<unknown>, preparationEntered: boolean): boolean => {
-  if (preparationEntered || cause.reasons.length !== 1) return false
-  const [reason] = cause.reasons
-  return (
-    reason !== undefined &&
-    Cause.isFailReason(reason) &&
-    reason.error instanceof WriterFenceError &&
-    reason.error.failure === 'busy' &&
-    reason.error.operation === 'transaction'
-  )
-}
 
 const storeError = (
   operation: ReconciliationStoreError['operation'],
@@ -1802,46 +1788,17 @@ export const makeReconciliation = (
               return { _tag: 'Completed', snapshot: prepared.snapshot, persisted }
             })
           : undefined
-      const runPreparation = (allowRetry: boolean): Effect.Effect<Phase, E | ReconciliationStoreError, R> =>
-        Effect.suspend(() => {
-          let preparationEntered = false
-          const enteredPreparation = Effect.suspend(() => {
-            preparationEntered = true
-            return preparation
-          })
-          return writerFence.transaction(enteredPreparation, finalizePreparation).pipe(
-            Effect.matchCauseEffect({
-              onSuccess: Effect.succeed,
-              onFailure: (cause) => {
-                const preEffectBusy = isPreEffectPreparationBusy(cause, preparationEntered)
-                // Retry once after a clean rollback before preparation entered, outside any transaction or pool reservation.
-                if (allowRetry && preEffectBusy) {
-                  return Effect.sleep(preparationContentionRetryDelayMs).pipe(
-                    withObservedStage('bayn.reconciliation.preparation-contention-backoff', {
-                      dependency: 'postgresql',
-                    }),
-                    Effect.andThen(runPreparation(false)),
-                  )
-                }
-                return Effect.failCause(
-                  Cause.map(
-                    cause,
-                    (error: E | ReconciliationStoreError | WriterFenceError): E | ReconciliationStoreError =>
-                      error instanceof WriterFenceError
-                        ? storeError(
-                            'reconcile',
-                            preEffectBusy ? 'preparation-contention' : 'query',
-                            'Reconciliation preparation transaction failed',
-                            error,
-                          )
-                        : error,
-                  ),
-                )
-              },
-            }),
-          )
-        })
-      const phase = yield* runPreparation(true)
+      const phase = yield* retryWriterAcquisition(writerFence, preparation, {
+        finalize: finalizePreparation,
+        stage: 'bayn.reconciliation.preparation-contention-backoff',
+        mapFenceError: (error, contended) =>
+          storeError(
+            'reconcile',
+            contended ? 'preparation-contention' : 'query',
+            'Reconciliation preparation transaction failed',
+            error,
+          ),
+      })
       const persisted =
         phase._tag === 'Completed'
           ? phase.persisted
