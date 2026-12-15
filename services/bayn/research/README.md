@@ -228,25 +228,31 @@ Use `bayn_research.intraday.paired.compare` offline, once per reconciled session
 Freeze each filter's decisions before joining outcomes. The function accepts data only.
 It cannot run a strategy, create a trade or change a protection.
 
-1. Build a `Slot` for every selected, approved opportunity using its original `Candidate`,
-   observation time in UTC nanoseconds and verified decision SHA-256. Keep rejected alternatives
-   in the ranking study. No filter may substitute one.
-2. Map each slot to an `Approval` with the final share count and limit in microdollars.
-   Supply verified `Fill` records in time order, with signed whole shares and prices in microdollars.
-   Use an empty tuple only for a confirmed nonfill. Withhold the session for an unresolved order.
-   Supply positive charges (or zero) and signed net in microdollars from the same settled ledger.
+1. Build a `Slot` for every original selection using its `Candidate`, observation time in UTC
+   nanoseconds and verified decision SHA-256. Keep pre-selection rejected alternatives
+   (`selected=False`) out of `paired.compare` and in the ranking study. No filter may substitute one.
+2. Map each slot to either an `Approval` or a `RiskRejection`. Use `Approval` with the final share
+   count, limit in microdollars and time-ordered verified `Fill` records (empty tuple only for a
+   confirmed nonfill). Use `RiskRejection` only for an original selection with verified terminal
+   `BLOCKED_RISK` evidence bound to the same cycle and decision digest, with integer zero intents
+   and zero orders; never use it for pre-selection rejects or unresolved states. Withhold the
+   session for an unresolved order or nonterminal cycle. Supply positive charges (or zero) and
+   signed net in microdollars from the same settled ledger.
 3. For each named filter, map those same slots to `Vote` records. Set availability to the later
    of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
    after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
    never extends a signal. Leave unavailable evidence out of the map.
 
-Inspect `kept`, `omitted` and `gaps` by cycle. A missing, late or stale vote withholds that
-filter's full `shadow` result. A foreign slot invalidates its comparison. On partial coverage,
-`paired_delta_micros` covers only timely pairs. Compare different filters on their common
-covered cycles. Retain all posted costs even when omitting a trade. `Book.stressed(5)`
-deducts five additional basis points on each retained fill. This measures the contribution
-of original trades. Freed cash, different orders, queue position and replacement fills
-are outside its scope.
+Inspect `kept`, `omitted`, `gaps` and `risk_rejected` by cycle. Validated risk rejections stay
+separate from approved slots, never create missing-vote gaps or alter control, shadow, paired
+delta or `net_bounds`, and ignore optional `Vote` records on those same slots (foreign slots or
+malformed values still invalidate that filter). A missing, late or stale vote on an approved slot
+withholds that filter's full `shadow` result. A foreign slot invalidates its comparison. On partial
+coverage, `paired_delta_micros` covers only timely pairs. Compare different filters on their common
+covered cycles. Retain all posted costs even when omitting a trade or when all selections are risk
+rejected. `Book.stressed(5)` deducts five additional basis points on each retained fill. This
+measures the contribution of original trades. Freed cash, different orders, queue position and
+replacement fills are outside its scope.
 
 Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
 It returns the worst and best net in fractional microdollars across all keep-or-omit choices for

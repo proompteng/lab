@@ -1,6 +1,6 @@
 """Recorded Jev outcomes can be omitted but never replaced by the research filters."""
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
 from itertools import product
 
@@ -8,7 +8,7 @@ import pytest
 
 from bayn_research.intraday.lagged import WINDOW
 from bayn_research.intraday.lagged_replay import Candidate
-from bayn_research.intraday.paired import Approval, Fill, Slot, Vote, compare
+from bayn_research.intraday.paired import Approval, Fill, RiskRejection, Slot, Vote, compare
 
 T = 1_795_442_400_000_000_000
 D = 1_000_000
@@ -217,3 +217,303 @@ def test_bounds_match_every_completion_even_when_stress_flips_a_winner():
             possible = [b.stressed(bp) for b in full]
             assert partial.net_bounds(bp) == (min(possible), max(possible))
         assert (partial.shadow is None) == (None in states)
+
+
+DENIED = Slot(Candidate("d", "DDD", "four", True, 1, 5, 95 * D, 2.0), T + 3 * WINDOW, "d" * 64)
+DENIED_TWO = Slot(Candidate("e", "EEE", "five", True, -1, 4, 75 * D, 2.0), T + 4 * WINDOW, "e" * 64)
+
+
+def reject(slot):
+    return RiskRejection(slot.candidate.cycle, slot.decision_hash, "BLOCKED_RISK", 0, 0)
+
+
+def test_risk_rejection_requires_explicit_terminal_zero_proof():
+    for missing in (("d", "d" * 64), ("d", "d" * 64, "BLOCKED_RISK"), ("d", "d" * 64, "BLOCKED_RISK", 0)):
+        with pytest.raises(TypeError):
+            RiskRejection(*missing)
+    proof = reject(DENIED)
+    with pytest.raises(FrozenInstanceError):
+        proof.orders = 1
+    for cycle in ("", "   ", None, 123):
+        with pytest.raises(ValueError):
+            RiskRejection(cycle, "d" * 64, "BLOCKED_RISK", 0, 0)
+    for digest in ("", "unbound", "D" * 64, "d" * 63, "d" * 65, "g" * 64, "d" * 64 + "\n", None):
+        with pytest.raises(ValueError):
+            RiskRejection("d", digest, "BLOCKED_RISK", 0, 0)
+    for reason in (
+        None,
+        "",
+        "PENDING",
+        "ACTIVE",
+        "COMPLETED",
+        "NO_TRADE",
+        "BLOCKED",
+        "BLOCKED_RECONCILIATION",
+        "BLOCKED_UNRESOLVED_MUTATION",
+        "BLOCKED_AUTHORITY",
+        "blocked_risk",
+        "BLOCKED_RISK ",
+        True,
+        0,
+    ):
+        with pytest.raises(ValueError):
+            RiskRejection("d", "d" * 64, reason, 0, 0)
+    for intents, orders in (
+        (False, 0),
+        (0, False),
+        (True, 0),
+        (0, True),
+        (1, 0),
+        (0, 1),
+        (-1, 0),
+        (0, -1),
+        (0.0, 0),
+        (0, 0.0),
+        ("0", 0),
+        (0, None),
+    ):
+        with pytest.raises(ValueError):
+            RiskRejection("d", "d" * 64, "BLOCKED_RISK", intents, orders)
+    with pytest.raises(ValueError):
+        Slot(replace(DENIED.candidate, selected=False), DENIED.as_of_ns, DENIED.decision_hash)
+
+
+def test_risk_rejection_misbinding_overlap_and_tampering_fail_closed():
+    mixed_roster = (LONG, SHORT, EMPTY, DENIED)
+    mixed_book = {**BOOK, DENIED: reject(DENIED)}
+
+    # Misbound cycle or digest, or swapped across two denied slots.
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: reject(DENIED_TWO)})
+    with pytest.raises(ValueError):
+        trial(
+            {"a": {}},
+            roster=mixed_roster,
+            book={**BOOK, DENIED: RiskRejection("x", DENIED.decision_hash, "BLOCKED_RISK", 0, 0)},
+        )
+    with pytest.raises(ValueError):
+        trial(
+            {"a": {}},
+            roster=mixed_roster,
+            book={**BOOK, DENIED: RiskRejection("d", "f" * 64, "BLOCKED_RISK", 0, 0)},
+        )
+    with pytest.raises(ValueError):
+        trial(
+            {"a": {}},
+            roster=(DENIED, DENIED_TWO),
+            book={DENIED: reject(DENIED_TWO), DENIED_TWO: reject(DENIED)},
+            net=-20_000,
+        )
+
+    # Missing, extra, or non-typed resolutions fail closed.
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book=BOOK)
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=tuple(BOOK), book=mixed_book)
+    for bad in (None, "BLOCKED_RISK", {}):
+        with pytest.raises(ValueError):
+            trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: bad})
+
+    # Reject/approve overlap by duplicate slot, cycle, digest, or hybrid subclass.
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=(LONG, LONG, SHORT, EMPTY), book=BOOK)
+    dup_cycle = replace(LONG, decision_hash="e" * 64)
+    with pytest.raises(ValueError):
+        trial(
+            {"a": {}},
+            roster=(LONG, dup_cycle, SHORT, EMPTY),
+            book={**BOOK, dup_cycle: reject(dup_cycle)},
+        )
+    dup_hash = replace(DENIED, decision_hash=LONG.decision_hash)
+    with pytest.raises(ValueError):
+        trial(
+            {"a": {}},
+            roster=(LONG, dup_hash, SHORT, EMPTY),
+            book={**BOOK, dup_hash: reject(dup_hash)},
+        )
+
+    class Hybrid(Approval, RiskRejection):
+        pass
+
+    class SubRejection(RiskRejection):
+        pass
+
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: SubRejection("d", "d" * 64, "BLOCKED_RISK", 0, 0)})
+    hybrid = object.__new__(Hybrid)
+    for k, v in (
+        ("shares", 5),
+        ("limit_micros", 95 * D),
+        ("fills", ()),
+        ("cycle", "d"),
+        ("decision_hash", "d" * 64),
+        ("terminal_reason", "BLOCKED_RISK"),
+        ("intents", 0),
+        ("orders", 0),
+    ):
+        object.__setattr__(hybrid, k, v)
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: hybrid})
+
+    # Post-construction tampering fails closed at the compare boundary.
+    for attr, bad_val in (("intents", 1), ("orders", False), ("terminal_reason", "ACTIVE")):
+        tampered = reject(DENIED)
+        object.__setattr__(tampered, attr, bad_val)
+        with pytest.raises(ValueError):
+            trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: tampered})
+
+    # Container and reconciliation invariants still fail closed.
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=set(mixed_roster), book=mixed_book)
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book=list(mixed_book.items()))
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=(*tuple(BOOK), "d"), book=mixed_book)
+    with pytest.raises(ValueError):
+        trial({"a": {}}, roster=mixed_roster, book=mixed_book, net=1_980_001)
+
+
+def test_mixed_selections_isolate_risk_rejections_and_ignore_optional_denied_votes():
+    approved_votes = {LONG: vote(LONG, True), SHORT: vote(SHORT, False), EMPTY: vote(EMPTY, True)}
+    base = trial({"rule": approved_votes})["rule"]
+    assert base.risk_rejected == ()
+
+    roster = (LONG, DENIED, SHORT, EMPTY)
+    settled = {**BOOK, DENIED: reject(DENIED)}
+    results = trial(
+        {
+            "absent": approved_votes,
+            "omit": {**approved_votes, DENIED: vote(DENIED, True)},
+            "keep": {**approved_votes, DENIED: vote(DENIED, False)},
+            "late": {**approved_votes, DENIED: Vote(DENIED.as_of_ns + 1, DENIED.as_of_ns + 2, True)},
+            "stale": {**approved_votes, DENIED: Vote(DENIED.as_of_ns - WINDOW, DENIED.as_of_ns, False)},
+            "only_denied": {DENIED: vote(DENIED, True)},
+        },
+        roster=roster,
+        book=settled,
+    )
+    ref = results["absent"]
+    for name in ("omit", "keep", "late", "stale"):
+        assert results[name] == ref
+    assert ref.risk_rejected == ("d",)
+    assert ref.kept == base.kept == ("b",)
+    assert ref.omitted == base.omitted == ("a", "c")
+    assert ref.gaps == base.gaps == ()
+    assert ref.control == base.control
+    assert ref.control.filled == 2 and ref.control.turnover_micros == 2672 * D and ref.control.net_micros == 1_980_000
+    assert ref.shadow == base.shadow
+    assert ref.shadow.filled == 1 and ref.shadow.turnover_micros == 895 * D and ref.shadow.net_micros == 14_980_000
+    assert ref.paired_delta_micros == base.paired_delta_micros == 13 * D
+    assert ref.net_bounds(5) == base.net_bounds(5) == (ref.shadow.stressed(5), ref.shadow.stressed(5))
+
+    only = results["only_denied"]
+    assert only.risk_rejected == ("d",)
+    assert only.kept == only.omitted == ()
+    assert only.gaps == (("a", "missing"), ("b", "missing"), ("c", "missing"))
+    assert only.shadow is None and only.paired_delta_micros is None
+    assert only.net_bounds(0) == (-13_020_000, 14_980_000)
+
+
+def test_zero_approved_risk_rejections_preserve_posted_charges_and_fail_foreign_votes():
+    roster = (DENIED, DENIED_TWO)
+    settled = {DENIED: reject(DENIED), DENIED_TWO: reject(DENIED_TWO)}
+    wrong_hash = replace(DENIED, decision_hash="f" * 64)
+    results = trial(
+        {
+            "empty": {},
+            "voted": {DENIED: vote(DENIED, True), DENIED_TWO: vote(DENIED_TWO, False)},
+            "foreign": {LONG: vote(LONG, True)},
+            "wrong_hash": {wrong_hash: vote(DENIED)},
+            "bad_value": {DENIED: "retain"},
+        },
+        roster=roster,
+        book=settled,
+        fees=20_000,
+        net=-20_000,
+    )
+    clean = results["empty"]
+    assert results["voted"] == clean
+    assert clean.control == clean.shadow
+    assert clean.control.filled == 0 and clean.control.turnover_micros == 0 and clean.control.net_micros == -20_000
+    assert clean.kept == clean.omitted == clean.gaps == ()
+    assert clean.risk_rejected == ("d", "e")
+    assert clean.paired_delta_micros is None
+    assert clean.net_bounds(0) == (Fraction(-20_000), Fraction(-20_000))
+    assert clean.net_bounds(5) == (Fraction(-20_000), Fraction(-20_000))
+    for name in ("foreign", "wrong_hash", "bad_value"):
+        bad = results[name]
+        assert bad.shadow is None and bad.paired_delta_micros is None and bad.net_bounds(5) is None
+        assert bad.kept == bad.omitted == bad.gaps == () and bad.risk_rejected == ("d", "e")
+    with pytest.raises(ValueError):
+        trial({"empty": {}}, roster=roster, book=settled, fees=20_000, net=0)
+
+
+def test_sibling_comparisons_stay_isolated_with_rejected_selections():
+    roster = [LONG, DENIED, SHORT, EMPTY]
+    settled = {**BOOK, DENIED: reject(DENIED)}
+    left = {k: vote(k, k != SHORT) for k in BOOK}
+    right = {**{k: vote(k, k == SHORT) for k in BOOK}, DENIED: vote(DENIED, True)}
+    wrong_hash = replace(DENIED, decision_hash="f" * 64)
+    wrong_clock = replace(DENIED, as_of_ns=DENIED.as_of_ns - 1)
+
+    pair = trial({"first": left, "second": right}, roster=roster, book=settled)
+    assert pair == trial({"second": right, "first": left}, roster=roster, book=settled)
+    assert pair["first"] == trial({"first": left}, roster=roster, book=settled)["first"]
+    assert pair["second"] == trial({"second": right}, roster=roster, book=settled)["second"]
+
+    mixed = trial(
+        {
+            "good": left,
+            "wrong_hash": {**left, wrong_hash: vote(DENIED)},
+            "wrong_clock": {**left, wrong_clock: vote(wrong_clock)},
+            "bad_denied": {**left, DENIED: False},
+            "bad_approved": {**left, SHORT: "retain"},
+        },
+        roster=roster,
+        book=settled,
+    )
+    assert mixed["good"] == pair["first"]
+    for name in ("wrong_hash", "wrong_clock", "bad_denied"):
+        bad = mixed[name]
+        assert bad.shadow is None and bad.paired_delta_micros is None and bad.net_bounds(0) is None
+        assert bad.kept == bad.omitted == () and bad.risk_rejected == ("d",)
+        assert bad.gaps == (("a", "mismatch"), ("b", "mismatch"), ("c", "mismatch"))
+    broken = mixed["bad_approved"]
+    assert broken.shadow is None and broken.net_bounds(0) is None
+    assert broken.omitted == ("a", "c") and broken.gaps == (("b", "invalid"),) and broken.risk_rejected == ("d",)
+    assert broken.paired_delta_micros == 13 * D
+
+    left.clear()
+    roster.clear()
+    settled.clear()
+    assert pair["first"].omitted == ("a", "c") and pair["first"].risk_rejected == ("d",)
+    replayed = trial({"second": right}, roster=(LONG, DENIED, SHORT, EMPTY), book={**BOOK, DENIED: reject(DENIED)})
+    assert pair["second"] == replayed["second"]
+
+
+def test_mixed_roster_preserves_vote_and_bounds_behavior_for_accepted_slots():
+    approved = tuple(BOOK)
+    mixed_roster = (LONG, DENIED, SHORT, EMPTY)
+    mixed_book = {**BOOK, DENIED: reject(DENIED)}
+    denied_options = (
+        {},
+        {DENIED: vote(DENIED, True)},
+        {DENIED: vote(DENIED, False)},
+        {DENIED: Vote(DENIED.as_of_ns + 1, DENIED.as_of_ns + 2, True)},
+        {DENIED: Vote(DENIED.as_of_ns - WINDOW, DENIED.as_of_ns, False)},
+    )
+    for states in product((True, False, None), repeat=len(approved)):
+        seen = {s: vote(s, omit) for s, omit in zip(approved, states, strict=True) if omit is not None}
+        base = trial({"rule": seen})["rule"]
+        variants = {f"d{i}": {**seen, **extra} for i, extra in enumerate(denied_options)}
+        mixed = trial(variants, roster=mixed_roster, book=mixed_book)
+        for result in mixed.values():
+            assert result.risk_rejected == ("d",)
+            assert result.control == base.control
+            assert result.shadow == base.shadow
+            assert result.kept == base.kept
+            assert result.omitted == base.omitted
+            assert result.gaps == base.gaps
+            assert result.paired_delta_micros == base.paired_delta_micros
+            for bp in (0, 1, 5, 200):
+                assert result.net_bounds(bp) == base.net_bounds(bp)
