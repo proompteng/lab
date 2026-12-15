@@ -55,9 +55,10 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Startup waits for a valid schedule and the `bayn.daily-sleeves-bootstrap.v2` acknowledgement from `ensureScheduled`.
-The handler requests recovery of both opening schedules and arms the intraday shadows. During a rollout the worker
-retries older responses within the startup budget. Read each object's status to verify its next run.
+Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
+An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
+the revision matches. The handler requests recovery of both opening schedules and arms the intraday shadows.
+Read each object's status to verify its next run.
 
 ### Intraday shadow results
 
