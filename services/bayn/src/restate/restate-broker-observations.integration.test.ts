@@ -883,12 +883,16 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           ])
           const expectSnapshot = (expectedCaptures: number, expectedInvalidations: number) =>
             Effect.gen(function* () {
-              yield* waitFor(() => Effect.sync(() => captures === expectedCaptures))
+              // The runtime increments captures before Restate commits the poll result.
+              const committed = Schema.is(
+                Schema.Struct({
+                  lastSnapshotHash: Schema.Literal(expectedCaptures.toString(16).padStart(64, '0')),
+                  captureScheduled: Schema.Literal(false),
+                }),
+              )
+              yield* waitFor(() => json(`${ingress}/${bridgeName}/status`, {}).pipe(Effect.map(committed)))
+              expect(captures).toBe(expectedCaptures)
               expect(invalidations).toBe(expectedInvalidations)
-              expect(yield* json(`${ingress}/${bridgeName}/status`, {})).toMatchObject({
-                lastSnapshotHash: expectedCaptures.toString(16).padStart(64, '0'),
-                captureScheduled: false,
-              })
             })
 
           const activationFiber = yield* json(`${ingress}/${bridgeName}/activate`, {}).pipe(
