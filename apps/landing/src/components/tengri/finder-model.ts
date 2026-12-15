@@ -1,4 +1,5 @@
 import type { TengriFileEntry } from '@/lib/tengri/types'
+import { finderItemFormSchema } from '@/schemas/finder-item'
 
 export const FINDER_WORKSPACE_PATH = '/workspace'
 export const FINDER_SEARCH_REFRESH_MS = 2_000
@@ -120,18 +121,8 @@ export function finderCanBeginRename<T extends Pick<TengriFileEntry, 'path'>>(
 
 export function finderChildPath(parentPath: string, name: string): string | null {
   const parent = normalizeFinderPath(parentPath)
-  const child = name
-  if (
-    !parent ||
-    !child.trim() ||
-    child === '.' ||
-    child === '..' ||
-    child.includes('/') ||
-    hasInvalidPathCharacter(child)
-  )
-    return null
-
-  return `${parent}/${child}`
+  const child = finderItemFormSchema.shape.name.safeParse(name)
+  return parent && child.success ? `${parent}/${child.data}` : null
 }
 
 export function finderRenamePath(sourcePath: string, name: string): string | null {
