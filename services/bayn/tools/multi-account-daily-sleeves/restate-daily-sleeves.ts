@@ -16,7 +16,6 @@ import {
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
-export const dailySleevesBootstrapProtocol = 'bayn.daily-sleeves-bootstrap.v2'
 
 const newYorkFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -227,6 +226,7 @@ export interface PaperSleeveRuntimeOps {
 }
 
 export interface DailySleevesRuntime {
+  readonly sourceRevision: string
   readonly runCore: (signal: AbortSignal) => Promise<SleeveReceiptRecord>
   readonly canary: PaperSleeveRuntimeOps
   readonly v3: PaperSleeveRuntimeOps
@@ -801,7 +801,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       parameter: {},
       inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
     })
-    return { ...next, protocol: dailySleevesBootstrapProtocol }
+    return { ...next, sourceRevision: runtime.sourceRevision }
   },
   ensurePaperObservations: async (ctx: restate.ObjectContext) => {
     if (ctx.key !== openingStateKeys.canary.owner && ctx.key !== openingStateKeys.v3.owner) return
