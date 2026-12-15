@@ -7,6 +7,7 @@ from hashlib import sha256
 
 import pytest
 
+from bayn_research.intraday import lagged_study
 from bayn_research.intraday.lagged import SECOND, WINDOW, Signal
 from bayn_research.intraday.lagged_study import main, walk_forward
 
@@ -134,4 +135,17 @@ def test_malformed_panel_cannot_earn_a_score(bad):
     if bad == "no_history":
         day["training"].append(day["training"][0])
     with pytest.raises(ValueError):
+        walk_forward(panel)
+
+
+@pytest.mark.parametrize("clock", ["open", "close", "labels_at"])
+def test_sealed_session_clock_rejects_entire_panel_before_scoring(clock, monkeypatch):
+    panel = prepared()
+    panel["sessions"][-1][clock] = 1704153600 * SECOND  # 2024-01-02T00:00:00Z
+
+    def unexpected_score(*args):
+        pytest.fail("protected panel reached scoring before its complete metadata was checked")
+
+    monkeypatch.setattr(lagged_study, "_score_day", unexpected_score)
+    with pytest.raises(ValueError, match="sealed holdout"):
         walk_forward(panel)
