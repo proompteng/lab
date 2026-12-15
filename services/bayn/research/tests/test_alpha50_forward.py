@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 
 import numpy as np
 import pytest
@@ -113,7 +114,8 @@ def test_frozen_inference_binds_the_last_close_and_excludes_unavailable_stocks(
     np.savez(checkpoint, **frozen_policy_weights)
     monkeypatch.setattr(study, "CHECKPOINT", study.sha256_file(checkpoint))
     digest = study.sha256_file(panel)
-    decision = study.decide(panel, digest, checkpoint, dt.datetime(2025, 7, 3, 18, tzinfo=dt.UTC))
+    forward = study.decide(panel, digest, checkpoint, dt.datetime(2025, 7, 3, 18, tzinfo=dt.UTC))
+    decision = forward.decision
     assert decision["as_of"] == "2025-07-03" and decision["session"] == "2025-07-07"
     assert decision["input_sha256"] == digest and decision["arm"] == "res_tug_xbrl:K4"
     assert decision["available"] == len(STOCKS) - 1
@@ -123,3 +125,24 @@ def test_frozen_inference_binds_the_last_close_and_excludes_unavailable_stocks(
     assert 0 < np.abs(weights).sum() <= 1 + 1e-12
     assert abs(weights.sum()) < 1e-12
     assert decision["audit"]["max_sector_beta_basis_error"] < 1e-12
+
+    shadow = forward.shadow_input
+    assert shadow["sessionDate"] == decision["session"]
+    assert tuple(shadow["symbols"]) == STOCKS
+    assert shadow["marksUsd"][0] is None
+    np.testing.assert_array_equal(shadow["marksUsd"][1:], bars[-1, 1:-1, 3])
+    assert shadow["xbrlQualityScores"][:2] == [None, None]
+    assert shadow["risk"]["available"][:2] == [False, True]
+    assert len(shadow["risk"]["returnHistory"]) == 63
+    assert np.shape(shadow["residualSeedScores"]) == np.shape(shadow["tugSeedScores"]) == (5, len(STOCKS))
+    assert json.loads(json.dumps(shadow, allow_nan=False)) == shadow
+
+    # The current close cannot change any older tranche in today's blend.
+    prior = shadow["priorSamePhaseTranches"]
+    assert np.shape(prior) == (3, len(STOCKS))
+    assert all(np.any(row) for row in prior)
+    quality[-1] *= -1
+    np.savez(panel, dates=dates, symbols=[*STOCKS, "SPY"], bars=bars, quality=quality)
+    revised = study.decide(panel, study.sha256_file(panel), checkpoint, dt.datetime(2025, 7, 3, 18, tzinfo=dt.UTC))
+    assert revised.shadow_input["priorSamePhaseTranches"] == prior
+    assert revised.decision["weights"] != decision["weights"]
