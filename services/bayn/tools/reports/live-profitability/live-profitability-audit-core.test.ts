@@ -992,6 +992,7 @@ test('the external paper touch shares depth and cannot change the qualification 
 test('an unavailable consolidated feed leaves the exact PAPER audit intact and fails no other step', async () => {
   const data = {
     input: wrap(healthy),
+    overnightCash: null,
     executionQuality: {
       windowSessions: 30,
       fillSlippage: [],
@@ -1018,6 +1019,10 @@ test('an unavailable consolidated feed leaves the exact PAPER audit intact and f
     date: healthy.date,
     fills: original.metrics.fills,
     realizedMicros: original.metrics.realizedMicros,
+    overnightCash: null,
+    flatToFlat: true,
+    extraCostSensitivity: original.extraCostSensitivity,
+    alerts: original.alerts,
     netRealizedMicros: original.metrics.netRealizedMicros,
     sip: { status: 'unavailable', reason: 'config' },
   })
