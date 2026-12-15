@@ -19,7 +19,7 @@ import {
 } from '@/tools/equity-ktranche-runner/receipt'
 import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorecard/bayn-daily-scorecard'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput, type AuditEntry } from '@/tools/reports/live-profitability/evidence'
 import type { Position } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import { etfs, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
@@ -42,7 +42,11 @@ const calendar = days.map((date) => ({
   openAt: at(date, '14:30:00.000000000'),
   closeAt: at(date, '21:00:00.000'),
 }))
-const report = ({ date, openAt, closeAt }: (typeof calendar)[number], pnl = '2000000') => {
+const report = (
+  { date, openAt, closeAt }: (typeof calendar)[number],
+  pnl = '2000000',
+  sleeve: AuditEntry['sleeve'] = IntradayAlphaPhase.NoiseAreaTrend,
+) => {
   const input = Result.getOrThrow(
     decodeAuditInput({
       schemaVersion: 'bayn.live-profitability-evidence.v3',
@@ -59,7 +63,7 @@ const report = ({ date, openAt, closeAt }: (typeof calendar)[number], pnl = '200
           entries: [
             {
               id: 'entry',
-              sleeve: IntradayAlphaPhase.NoiseAreaTrend,
+              sleeve,
               symbol: 'QQQ',
               side: OrderSide.Buy,
               quantityAtoms: '1000000000',
@@ -331,6 +335,34 @@ const setSlip = (bundle: Bundle, i: number, roundTripBps: number[]) =>
     audit.slippageGate.samples = roundTripBps.length
     audit.metrics.roundTrip.samples = roundTripBps.length
   })
+
+test.each(['JEV_V44', 'JEV_V45', 'JEV_V46', 'JEV_V47', 'JEV_V49'] as const)(
+  'keeps %s daily P&L separate from ETF qualification',
+  (sleeve) => {
+    const session = calendar[0]
+    const audit = report(session, '-43080000', sleeve)
+    const data = { intraday: [audit], macroCore: [], macroCanary: [] }
+    const result = Result.getOrThrow(buildScorecard(data, { date: session.date, intradayAccountId: 'paper' }))
+    expect(result.intraday.cumulativeNetMicros).toBe('-43080000')
+    expect(result.observedAuditSessions).toBe(1)
+    expect(result.intraday.slippage.samples).toBe(0)
+    expect(result.QUALIFICATION_GATE).toBe(Gate.Fail)
+    expect(result.blockingReasons.join(' ')).toContain('outside Pure-ETF v3')
+    expect(result.cleanPaperSessions).toBe(0)
+    expect(result.registeredSessions).toBe(0)
+  },
+)
+
+test('rejects unsupported strategy names in an audit', () => {
+  const audit = report(calendar[0])
+  const first = audit.sessions[0]
+  const replaced = { ...first, entries: first.entries.map((e) => ({ ...e, sleeve: 'JEV_UNREGISTERED' })) }
+  expect(
+    Result.isFailure(
+      buildScorecard({ intraday: [{ ...audit, sessions: [replaced] }], macroCore: [], macroCanary: [] }),
+    ),
+  ).toBe(true)
+})
 
 test('20 clean F2/F4 PAPER sessions pass exactly at $150k/$180k gross and 2.5 bp median', () => {
   for (const profile of [RunnerProfile.F2, RunnerProfile.F4] as const) {
@@ -1766,6 +1798,22 @@ test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without 
   } finally {
     await rm(root, { force: true, recursive: true })
   }
+})
+
+test('PostgreSQL scorecards reject a runtime that cannot reproduce recorded chart bytes before connecting', async () => {
+  const result = await Effect.runPromise(
+    runScorecard(['--postgres', '--macro-core-dir', '/unused', '--macro-canary-dir', '/unused']).pipe(
+      // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+      Effect.provide(
+        Layer.merge(
+          NodeFileSystem.layer,
+          ConfigProvider.layer(ConfigProvider.fromUnknown({ BAYN_AUDIT_ACCOUNT_ID: coreAccount })),
+        ),
+      ),
+      Effect.result,
+    ),
+  )
+  expect(result).toMatchObject({ _tag: 'Failure', failure: { message: expect.stringContaining('Nix Node') } })
 })
 
 test('CLI --session requires --postgres and validates ISO dates', async () => {

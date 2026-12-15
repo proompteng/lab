@@ -39,12 +39,13 @@ const jevSleeves = {
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 
+export const AuditEntrySleeve = Schema.Union([
+  Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
+  Schema.Enum(jevSleeves),
+])
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Union([
-    Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
-    Schema.Enum(jevSleeves),
-  ]),
+  sleeve: AuditEntrySleeve,
   symbol: SymbolSchema,
   side: Side,
   quantityAtoms: Positive,

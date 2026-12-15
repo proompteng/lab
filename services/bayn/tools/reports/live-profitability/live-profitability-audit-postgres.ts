@@ -15,6 +15,12 @@ import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 
+// A different deflate implementation changes chart bytes and leaves verified trades unattributed.
+export const auditRuntimeIssue =
+  process.versions['bun'] !== undefined || process.config.variables['node_shared_zlib'] !== true
+    ? 'Run the database audit with Bayn’s pinned Nix Node and shared zlib to verify production chart receipts.'
+    : null
+
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
 const Entry = Session.fields.entries.value
