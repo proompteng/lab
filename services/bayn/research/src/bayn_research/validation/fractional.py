@@ -83,6 +83,9 @@ def rebalance(
     paid = np.where(paid >= 1, paid, 0)
     bought = np.divide(paid, buy_ask, out=np.zeros_like(paid), where=buy_ask > 0)
     remaining = available - paid.sum(axis=1) * (1 + cost)
-    if not np.isfinite(remaining).all() or np.any(remaining < -1e-9):
+    # The divide, sum and fee multiplication each round. Allow a few units
+    # of last-place error per book, capped at one hundredth of a cent.
+    roundoff = np.minimum(8 * np.spacing(available), 0.0001)
+    if not np.isfinite(remaining).all() or np.any(remaining < -roundoff):
         raise ArithmeticError("Cash budget exceeded")
     return Rebalance(remaining.clip(min=0), shares - quantity + bought, proceeds, requested, paid)

@@ -122,3 +122,23 @@ def test_batched_portfolios_do_not_share_capital_or_liquidity():
         expected = rebalance(**one)
         for field in ("shares", "cash", "sell_usd", "requested_usd", "buy_usd"):
             np.testing.assert_array_equal(getattr(batched, field)[row], getattr(expected, field)[0])
+
+
+@pytest.mark.parametrize(
+    ("cash", "spend", "residual"), [(8398538.94, 8385960.00, 0.0), (8398538.939, 8385959.99, 0.009015)]
+)
+def test_exact_budget_and_real_shortfall_on_a_large_book(cash, spend, residual):
+    result = rebalance(
+        cash=np.array([cash]),
+        shares=np.zeros((1, 1)),
+        previous=np.zeros((1, 1)),
+        weights=np.ones((1, 1)),
+        cost_bps=np.array([15]),
+        decision=np.ones(1),
+        sell_bid=np.ones(1),
+        sell_depth=np.ones(1),
+        buy_ask=np.ones(1),
+        buy_depth=np.array([10_000_000]),
+    )
+    assert result.buy_usd[0, 0] == spend
+    assert result.cash[0] == pytest.approx(residual, abs=2e-9)
