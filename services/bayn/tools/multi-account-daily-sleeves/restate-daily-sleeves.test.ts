@@ -160,6 +160,10 @@ const emptyDay = (date: IntradayResult['date'], scheduledFor: string): IntradayR
   netRealizedMicros: '0',
   tradedNotionalMicros: '0',
   unallocatedPostedFeesMicros: '0',
+  flatToFlat: true,
+  overnightCash: { reconciledAt: scheduledFor, cashMicros: '1000000' },
+  extraCostSensitivity: { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null },
+  alerts: [],
   evidence: {
     brokerPositionCount: 0,
     eodEvidence: true,
@@ -227,6 +231,8 @@ describe('overnight fee refresh', () => {
         netRealizedMicros: '-43890000',
         unallocatedPostedFeesMicros: '810000',
         realizedMicros: '-43080000',
+        overnightCash: { reconciledAt: due, cashMicros: '92729550000' },
+        evidence: { ...emptyDay(sessionDate, due).evidence, openingEquityMicros: '92773440000' },
       },
     }
     const { ctx, handlers, sends, state, setNow, refresh, runCalls } = start(async (receipts) => {
@@ -266,6 +272,35 @@ describe('overnight fee refresh', () => {
     expect(state.get('latestScorecard')).toEqual(booked)
     expect(state.get('intraday:' + sessionDate)).toEqual(booked.intraday)
     expect((await handlers.status(ctx)).scorecardRefresh).toMatchObject({ completedAt: due, error: null })
+  })
+
+  test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
+    const day = emptyDay(sessionDate, due)
+    for (const intraday of [
+      { ...day, overnightCash: null },
+      { ...day, flatToFlat: false },
+      { ...day, netRealizedMicros: '1' },
+      { ...day, netRealizedMicros: null },
+      { ...day, evidence: { ...day.evidence, openingEquityMicros: null } },
+      { ...day, evidence: { ...day.evidence, reconciliationExact: false } },
+    ]) {
+      const { ctx, handlers, refresh, state, setNow } = start(async () => ({ ...first, ranAt: due, intraday }))
+      await handlers.ensureScheduled(ctx)
+      setNow(Date.parse(due))
+      expect((await refresh()).error).toBeTruthy()
+      expect(state.get('latestScorecard')).toEqual(first)
+      expect(state.has('intraday:' + sessionDate)).toBe(false)
+      expect((await handlers.status(ctx)).scorecardRefresh?.dueAt).toBe('2026-12-15T11:50:00.000Z')
+    }
+  })
+
+  test('a flat zero-fee session can pass the cash check without a fabricated charge', async () => {
+    const intraday = emptyDay(sessionDate, due)
+    const { ctx, handlers, refresh, state, setNow } = start(async () => ({ ...first, ranAt: due, intraday }))
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).error).toBeNull()
+    expect(state.get('intraday:' + sessionDate)).toEqual(intraday)
   })
 
   test('retries an unavailable standby or unposted cash once before the open and keeps the first card on failure', async () => {

@@ -61,9 +61,11 @@ Read an intraday result with `POST /BaynDailySleeves/daily/intradayResult` and `
 slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
 
 The evening result is provisional. At 05:20 New York time, `refreshScorecard` reads the same session again
-to include broker fees posted overnight. A failed read or a pending fee keeps the earlier result and allows
-one retry at 06:50. Check `scorecardRefresh.error` and `completedAt` in daily status. These reads never plan
-or dispatch orders. Fees reported later still require reconciliation.
+to include posted fees. Opening equity plus the day's net must match `overnightCash.cashMicros` on a fresh,
+flat broker reconciliation. A missing or mismatched balance keeps the earlier result and allows one retry
+at 06:50. Check `scorecardRefresh.error` and `completedAt` in daily status. This read cannot submit orders.
+`alerts` retains execution failures and `extraCostSensitivity` shows the effect of one extra basis point per side.
+Later fees still require reconciliation.
 
 Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
 An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
