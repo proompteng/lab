@@ -1499,12 +1499,21 @@ test('validates and persists Finder changes', async ({ page }) => {
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
   await finder.getByLabel('Rename item').fill('workspace-notes')
   await finder.getByLabel('Rename item').press('Enter')
+  await expectTengriCall(mock, 'move-file', {
+    sourcePath: '/workspace/sandbox',
+    destinationPath: '/workspace/workspace-notes',
+  })
   const renamed = finder.getByRole('button', { name: /workspace-notes/ })
   await expect(renamed).toBeVisible()
   await finder.getByRole('button', { name: 'Search files' }).click()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('workspace-notes')
+  const search = finder.getByRole('textbox', { name: 'Search files' })
+  await search.fill('workspace-notes')
+  await expectTengriCall(mock, 'search-files', { path: '/workspace', query: 'workspace-notes' })
+  await expect(finder.locator('[data-file-entry]')).toHaveCount(1)
   await expect(renamed).toBeVisible()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('')
+  await search.fill('')
+  const readme = exactButton(finder, 'README.md')
+  await expect(readme).toBeVisible()
 
   await renamed.click()
   await finder.getByRole('button', { name: 'Finder actions' }).click()
@@ -1512,7 +1521,9 @@ test('validates and persists Finder changes', async ({ page }) => {
   const deleteDialog = page.getByRole('alertdialog', { name: 'Delete this item?' })
   await expect(deleteDialog).toContainText('workspace-notes')
   await exactButton(deleteDialog, 'Delete').click()
-  await expect(finder.getByRole('button', { name: /workspace-notes/ })).toHaveCount(0)
+  await expectTengriCall(mock, 'delete-file', { path: '/workspace/workspace-notes' })
+  await expect(readme).toBeVisible()
+  await expect(renamed).toHaveCount(0)
 })
 
 test('keeps the application menu and status controls separate on narrow viewports', async ({ page }) => {
