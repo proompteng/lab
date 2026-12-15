@@ -11,6 +11,7 @@ import {
   maxShadowQuoteWindowMs,
   shadowQuotePageLimit,
   shadowQuotes,
+  shadowIndications,
   shadowAuditQuotes,
   paperFillQuotes,
   type ShadowQuote,
@@ -132,6 +133,74 @@ const makeMockHttp = (steps: readonly ScriptedStep[]) => {
   return { client, recorded }
 }
 
+const latestAt = (mock: ReturnType<typeof makeMockHttp>, names: readonly string[]) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(throughMs)
+      return yield* shadowIndications(names).pipe(Effect.provideService(Clock.Clock, clock))
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+
+test('the live screen reads one IEX snapshot and cannot replace stale, missing, withdrawn or future prices', async () => {
+  const t = new Date(throughMs - 15).toISOString()
+  const mock = makeMockHttp([
+    {
+      body: {
+        quotes: {
+          AMD: wireQuote(t),
+          NVDA: wireQuote(new Date(throughMs - 1001).toISOString()),
+          MU: wireQuote(t, { bs: 0 }),
+          QQQ: wireQuote('2026-12-10T14:35:10.000000001Z'),
+          AVGO: wireQuote(t, { bx: 'Q' }),
+          META: wireQuote(t, { c: ['H', 'C'] }),
+        },
+      },
+    },
+  ])
+  const q = await latestAt(mock, ['AMD', 'NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA', 'AMD'])
+  expect(q['AMD']?.at).toBe(t)
+  for (const name of ['NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA']) expect(q[name]).toBeNull()
+  expect(mock.recorded).toHaveLength(1)
+  const [call] = mock.recorded
+  expect(call?.url.origin + call!.url.pathname).toBe('https://data.alpaca.markets/v2/stocks/quotes/latest')
+  expect(call?.url.searchParams.get('feed')).toBe('iex')
+  expect(call?.url.searchParams.get('symbols')?.split(',').sort()).toEqual(Object.keys(q).sort())
+  expect(call?.url.searchParams.has('start')).toBe(false)
+  expect(call?.method).toBe('GET')
+  expect(call?.redirect).toBe('error')
+})
+
+test.each([
+  { quotes: { AMD: [wireQuote(new Date(throughMs).toISOString())] } },
+  { quotes: { MU: wireQuote(new Date(throughMs).toISOString()) } },
+  { quotes: {}, next_page_token: 'partial' },
+])('refuses a misrouted or partial snapshot %#', async (body) => {
+  const mock = makeMockHttp([{ body }])
+  await expect(latestAt(mock, ['AMD'])).rejects.toThrow()
+  expect(mock.recorded).toHaveLength(1)
+})
+
+test('a later quote cannot supply or change a frozen indication when the archive catches up', async () => {
+  const t = '2026-12-10T14:35:09.800Z'
+  const one = wireQuote(t)
+  const other = wireQuote('2026-12-10T14:35:09.900Z')
+  const mock = makeMockHttp([{ body: { quotes: { AMD: [one, other], QQQ: [other], MU: [one, one] } } }])
+  const confirmed = await Effect.runPromise(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: t, QQQ: t, MU: t }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+    ),
+  )
+  expect(confirmed['AMD']?.at).toBe(t)
+  expect(confirmed['QQQ']).toBeNull()
+  expect(confirmed['MU']).toBeNull()
+})
+
 test('the indication uses the last update across pages, including a withdrawal; a forward mark uses the first', async () => {
   const first = wireQuote('2026-12-10T14:35:00.200Z')
   const next = wireQuote('2026-12-10T14:35:00.700Z', { ap: 121 })
@@ -142,7 +211,7 @@ test('the indication uses the last update across pages, including a withdrawal; 
   ]
   const mock = makeMockHttp(steps)
   const latest = await Effect.runPromise(
-    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, 'indication').pipe(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: next.t, QQQ: invalid.t, MU: next.t }).pipe(
       Effect.provideService(HttpClient.HttpClient, mock.client),
       Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
     ),
@@ -904,7 +973,7 @@ describe('shadowQuotes IEX reader', () => {
     ])
 
     const latest = await Effect.runPromise(
-      shadowQuotes(['AMD', 'NVDA', 'QQQ', 'TSLA'], afterMs, throughMs, 'indication').pipe(
+      shadowQuotes(['AMD', 'NVDA', 'QQQ', 'TSLA'], afterMs, throughMs, { AMD: t1, NVDA: t2, QQQ: t2, TSLA: t2 }).pipe(
         Effect.provideService(HttpClient.HttpClient, mock.client),
         Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
       ),

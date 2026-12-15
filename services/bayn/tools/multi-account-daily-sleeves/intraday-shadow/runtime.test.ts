@@ -10,11 +10,22 @@ import { shadowHandlers, shadowKey, shadowService } from './runtime'
 
 const replay = async (
   full: boolean,
-  scenario: 'clean' | 'missed' | 'mixed' | 'no-close' | 'unbound' = 'clean',
+  scenario:
+    | 'clean'
+    | 'missed'
+    | 'mixed'
+    | 'no-close'
+    | 'unbound'
+    | 'no-proof'
+    | 'revision'
+    | 'offline'
+    | 'empty-latest' = 'clean',
   minutes: 210 | 390 = 210,
 ) => {
   const counts = new Map<string, number>()
   const calls: string[][] = []
+  let proofs = 0
+  let frozen: Awaited<ReturnType<Market['indications']>> = {}
   const closes = Object.fromEntries(openingStocks.map((symbol) => [symbol, 100]))
   const today = { ...panel(minutes), session: minutes === 390 ? '2026-11-25' : '2026-11-27' }
   const openMs = Date.parse(today.session + 'T14:30:00Z')
@@ -92,28 +103,39 @@ const replay = async (
         five: subset(todayFive, Math.floor((a + 1) / 5), Math.floor((b + 1) / 5)),
       }
     },
+    indications: async (symbols) => {
+      const end = now
+      screens++
+      calls.push([...symbols])
+      expect(state.has('pending')).toBe(false)
+      if (screens === 1) expect(symbols).toEqual(['AMD', 'QQQ'])
+      if (scenario === 'empty-latest') return {}
+      frozen = Object.fromEntries(
+        symbols.map((s) => [
+          s,
+          {
+            at: new Date(end - 80).toISOString(),
+            bid: 101,
+            ask: s === 'TSLA' || s === 'SHOP' ? 101.5 : 101.01,
+            bidSize: 5,
+            askSize: 10,
+          },
+        ]),
+      )
+      return frozen
+    },
     quotes: async (symbols, start, end, _signal, use) => {
-      if (end <= now && end - start === 1000) {
-        expect(use).toBe('indication')
-        screens++
-        calls.push([...symbols])
-        expect(state.has('pending')).toBe(false)
-        if (screens === 1) expect(symbols).toEqual(['AMD', 'QQQ'])
-        return Object.fromEntries(
-          symbols.map((s) => [
-            s,
-            {
-              at: new Date(end - 80).toISOString(),
-              bid: 101,
-              ask: s === 'TSLA' || s === 'SHOP' ? 101.5 : 101.01,
-              bidSize: 5,
-              askSize: 10,
-            },
-          ]),
-        )
-      }
       expect(state.has('pending')).toBe(true)
       expect(now).toBeGreaterThan(end)
+      if (use !== 'forward') {
+        proofs++
+        expect(end - start).toBe(1000)
+        for (const s of symbols) expect(use[s]).toBe(frozen[s]!.at)
+        if (scenario === 'offline') throw new Error('archive unavailable')
+        if (scenario === 'no-proof') return { ...frozen, QQQ: null }
+        if (scenario === 'revision') return { ...frozen, AMD: { ...frozen['AMD']!, ask: 104 } }
+        return frozen
+      }
       expect(use).toBe('forward')
       marks++
       return Object.fromEntries(
@@ -217,17 +239,26 @@ const replay = async (
   await worker.tick(ctx, firstSignal)
   expect(marks).toBe(1)
   expect(screens).toBe(1)
-  expect((await results())?.cuts.at(-1)?.screen?.slots).toEqual([24])
+  const closed = await results()
+  if (scenario === 'empty-latest' || scenario === 'revision' || scenario === 'offline' || scenario === 'no-proof') {
+    expect(proofs).toBe(scenario === 'empty-latest' ? 0 : 1)
+    expect(closed?.tickets).toHaveLength(1)
+    expect(closed?.admissionReview?.[0]).toMatchObject({ action: null, reason: 'indication' })
+    expect(closed?.scores[2]?.open).toBe(1)
+    return
+  }
+  expect(proofs).toBe(1)
+  expect(closed?.cuts.at(-1)?.screen?.slots).toEqual([24])
   if (full) {
     // A clean, full clock with three real signal families. Restrict the market
-    // object to four reads plus the delayed audit, including after a restart.
+    // object to read-only feeds and the delayed audit, including after a restart.
     expect(Object.keys(worker).sort()).toEqual(['ensureScheduled', 'results', 'status', 'tick'])
     await expect(worker.ensureScheduled({ ...ctx, key: 'main' } as restate.ObjectContext)).rejects.toThrow(
       'Unknown shadow feed',
     )
     const guarded = new Proxy(market, {
       get(target, key, receiver) {
-        if (!['revision', 'calendar', 'closes', 'bars', 'quotes', 'audit'].includes(String(key)))
+        if (!['revision', 'calendar', 'closes', 'bars', 'quotes', 'indications', 'audit'].includes(String(key)))
           throw new Error('Unexpected capability')
         return Reflect.get(target, key, receiver)
       },
@@ -316,4 +347,9 @@ test.each([210, 390] as const)(
   'six isolated shadow decisions share a %i minute session without access to an order client',
   (minutes) => replay(true, 'clean', minutes),
   20_000,
+)
+
+test.each(['empty-latest', 'revision', 'offline', 'no-proof'] as const)(
+  'shadow screen %s cannot alter the control or create an admission',
+  (s) => replay(false, s),
 )
