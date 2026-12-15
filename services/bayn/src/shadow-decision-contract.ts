@@ -562,6 +562,7 @@ const PersistedIntradaySnapshotRowsSchema = Schema.Struct({
 const RecordedPlannerInputSchema = Schema.Struct({
   ...TargetPlannerInputSchema.fields,
   brokerState: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState),
+  refreshedReconciliation: Schema.optionalKey(TargetPlannerInputSchema.fields.brokerState.fields.reconciliation),
 })
 
 const ExecutionDecisionMaterialSchema = Schema.Struct({
@@ -602,11 +603,16 @@ export const executionDecisionPlannerInput = (
 ): TargetPlannerInput | undefined => {
   const input = document.plannerInput
   if (input === undefined) return undefined
+  const { brokerState, refreshedReconciliation, ...facts } = input
+  if (brokerState !== undefined) return refreshedReconciliation === undefined ? { ...facts, brokerState } : undefined
   const source = document.strategyDecision
-  const brokerState =
-    input.brokerState ??
-    (isProtectedEntryTarget(source) ? source.evidence.observation.portfolio.brokerState : undefined)
-  return brokerState === undefined ? undefined : { ...input, brokerState }
+  if (!isProtectedEntryTarget(source)) return undefined
+  const observed = source.evidence.observation.portfolio.brokerState
+  return {
+    ...facts,
+    brokerState:
+      refreshedReconciliation === undefined ? observed : { ...observed, reconciliation: refreshedReconciliation },
+  }
 }
 
 const executionBindingMatchesIntradayMomentumProtocol = (binding: SnapshotExecutionMarketDataBinding): boolean =>

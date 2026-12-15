@@ -1,7 +1,7 @@
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
 import { intentPlanSchemaVersion } from './execution/contracts'
-import { canonicalHashV1Result } from './hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { instrumentMarket } from './instruments'
 import { cashSpotLimitTimeInForce } from './execution/order-terms'
 
@@ -925,6 +925,21 @@ export const constructObserveShadowDecision = (
     withObservedStage('bayn.execution.decision-build', { operation: Authority.Observe }),
   )
 
+const recordPlannerInput = (
+  input: TargetPlannerInput,
+  decision: RuntimeStrategyDecision,
+): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
+  if (!isProtectedEntryTarget(decision)) return input
+  const observed = decision.evidence.observation.portfolio.brokerState
+  const { brokerState, ...facts } = input
+  // A fresh reconciliation can attest to the same account, orders and positions.
+  const { reconciliation } = brokerState
+  if (!canonicalJsonEqualV1(brokerState, { ...observed, reconciliation })) return input
+  return canonicalJsonEqualV1(reconciliation, observed.reconciliation)
+    ? facts
+    : { ...facts, refreshedReconciliation: reconciliation }
+}
+
 const assembleExecutionDecisionDocument = (
   context: ShadowDecisionContext,
   reduction: ShadowReduction,
@@ -942,24 +957,6 @@ const assembleExecutionDecisionDocument = (
     (cause) => error('contract', 'planning broker state hash could not be derived', cause),
   )
   if (Result.isFailure(planningBrokerStateHash)) return Result.fail(planningBrokerStateHash.failure)
-  const sourceDecision = input.compiledDecision
-  const repeatsObservationState = isProtectedEntryTarget(sourceDecision)
-    ? Result.gen(function* () {
-        const planned = yield* hashValue(
-          input.plannerInput.brokerState,
-          'contract',
-          'planning broker state is not canonicalizable',
-        )
-        const observed = yield* hashValue(
-          sourceDecision.evidence.observation.portfolio.brokerState,
-          'contract',
-          'observation broker state is not canonicalizable',
-        )
-        return planned === observed
-      })
-    : Result.succeed(false)
-  if (Result.isFailure(repeatsObservationState)) return Result.fail(repeatsObservationState.failure)
-  const { brokerState: _brokerState, ...plannerFacts } = input.plannerInput
   return Result.mapError(
     makeExecutionDecisionDocument({
       schemaVersion: executionCycleDecisionSchemaVersion,
@@ -990,7 +987,7 @@ const assembleExecutionDecisionDocument = (
       ...(input.executionMarketDataRows === undefined
         ? {}
         : { executionMarketDataRows: input.executionMarketDataRows }),
-      plannerInput: repeatsObservationState.success ? plannerFacts : input.plannerInput,
+      plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
       riskPolicy: input.policy,
       ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
       ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
