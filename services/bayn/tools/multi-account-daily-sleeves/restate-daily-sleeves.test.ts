@@ -20,6 +20,7 @@ import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import type { IntradayResult } from './paper-results'
+import { reentryPolicy } from './reentry'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -274,6 +275,43 @@ describe('overnight fee refresh', () => {
     expect((await handlers.status(ctx)).scorecardRefresh).toMatchObject({ completedAt: due, error: null })
   })
 
+  test('only a settled refresh freezes a re-entry plan and duplicates cannot train twice', async () => {
+    const intraday = emptyDay(sessionDate, due)
+    const nextOpen = '2026-12-15T14:30:00.000Z'
+    const { ctx, handlers, refresh, setNow } = start(async () => ({
+      ...first,
+      intraday,
+      reentryDay: {
+        date: sessionDate,
+        accountHash: 'a'.repeat(64),
+        policy: reentryPolicy.hash,
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        evidenceHash: 'b'.repeat(64),
+        episodes: 0,
+        delayed: 0,
+        netMicros: '0',
+        units: '0',
+        buckets: reentryPolicy.groups.map((group) => ({ group, count: 0, pnlMicros: '0', units: '0' })),
+      },
+    }))
+    await handlers.ensureScheduled(ctx)
+    expect((await handlers.status(ctx)).reentry).toBeNull()
+    setNow(Date.parse(due))
+    await refresh()
+    const result = (await handlers.status(ctx)).reentry
+    expect(result).toMatchObject({
+      mode: 'shadow',
+      session: sessionDate,
+      paired: null,
+      next: { forOpen: nextOpen, skip: null },
+    })
+    expect((await refresh()).skipped).toBe(true)
+    expect((await handlers.status(ctx)).reentry).toEqual(result)
+    expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
+    expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
+  })
+
   test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
     const day = emptyDay(sessionDate, due)
     for (const intraday of [
@@ -290,6 +328,7 @@ describe('overnight fee refresh', () => {
       expect((await refresh()).error).toBeTruthy()
       expect(state.get('latestScorecard')).toEqual(first)
       expect(state.has('intraday:' + sessionDate)).toBe(false)
+      expect((await handlers.status(ctx)).reentry).toBeNull()
       expect((await handlers.status(ctx)).scorecardRefresh?.dueAt).toBe('2026-12-15T11:50:00.000Z')
     }
   })

@@ -69,7 +69,35 @@ type Trial = {
 const register = async (ctx: Context, window: Window, revision: string) => {
   const { day, previous } = window
   const key = trialKey(day.session)
-  if ((await ctx.get(key)) !== null) return
+  const existing = await ctx.get<Trial>(key)
+  // A release between the previous close and warmup must not invalidate every
+  // cut tomorrow. Keep the original plan and change only the pre-data revision.
+  if (existing !== null) {
+    if (
+      existing.plan.revision === revision ||
+      existing.plan.blocked !== null ||
+      existing.close !== null ||
+      existing.failure !== null
+    )
+      return
+    const now = await ctx.date.now()
+    if (
+      now >= day.openMs - preOpenMs ||
+      existing.plan.openMs !== day.openMs ||
+      existing.plan.previous !== previous.at(-1)!.session ||
+      existing.plan.session !== day.session ||
+      (await ctx.get('loading')) !== null ||
+      (await ctx.get('warm')) !== null ||
+      (await ctx.get(resultKey(day.session))) !== null
+    )
+      return
+    const track = await ctx.get<Track>(trackKey)
+    const plan = openChallenge(track, { ...existing.plan, now, revision })
+    if (plan.blocked !== null || JSON.stringify(plan) !== JSON.stringify({ ...existing.plan, now, revision })) return
+    ctx.set(key + ':superseded:' + existing.plan.revision + ':' + existing.plan.now, existing)
+    ctx.set(key, { ...existing, plan } satisfies Trial)
+    return
+  }
   const track = await ctx.get<Track>(trackKey)
   const plan = openChallenge(track, {
     session: day.session,

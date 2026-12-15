@@ -15,9 +15,33 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
-Protocol v2 starts a new track. Open a new cohort before warmup on a session boundary. A late
-plan, an interrupted series or mixed revisions cannot qualify. Prior keys remain untouched.
+Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
+entire plan reproduces with the same history, members and weights. The original stays archived.
+Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
+
+## Jev re-entry comparison
+
+Read `reentry` from `POST /BaynDailySleeves/daily/status` or use
+`POST /BaynDailySleeves/daily/reentryResult` with `{"session":"YYYY-MM-DD"}` for a settled day.
+The overnight refresh checks flat positions, complete verified decisions, fills, fees and broker cash.
+Only the exact v49 paper protocol contributes. The first reconciled day seeds a plan for the next
+provider open. A missed open is recorded in `missedOpen` and begins a separate unpaired series.
+The earlier daily receipts stay available. Check `scorecardRefresh` for settlement failures.
+
+For each symbol, reconstruct complete flat-to-flat trades, including partial fills. Count a re-entry
+only when the previous trade lost money after direct fees and every fill, broker observation and
+accounting receipt preceded the new decision. Delayed labels leave the entry unchanged.
+Group by the previous and current entry directions. Over up to 20 prior sessions, subtract each
+group's worst losing day from its accumulated losses. Freeze at most one group with positive remaining
+loss and at most 10% of historical two-sided notional, selecting the largest remaining loss.
+
+The next day measures that frozen exclusion on unchanged paper trades. All posted session fees stay
+charged. Stress adds one basis point on each traded dollar. Read `paired` for actual turnover retention
+and `rolling` for paired totals, including improvement without the best day. Money is in USD micros.
+Selection uses the full control history even after a simulated exclusion. This measures the contribution
+of existing slots. Replacement trades, changed fills, margin, inference and operating costs require
+separate evaluation. This comparison cannot qualify capital or send orders.
 
 ## Replay evidence
 
