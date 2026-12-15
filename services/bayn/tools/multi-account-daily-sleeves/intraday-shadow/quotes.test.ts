@@ -132,6 +132,30 @@ const makeMockHttp = (steps: readonly ScriptedStep[]) => {
   return { client, recorded }
 }
 
+test('the indication uses the last update across pages, including a withdrawal; a forward mark uses the first', async () => {
+  const first = wireQuote('2026-12-10T14:35:00.200Z')
+  const next = wireQuote('2026-12-10T14:35:00.700Z', { ap: 121 })
+  const invalid = wireQuote('2026-12-10T14:35:00.800Z', { bs: 0 })
+  const steps = [
+    { body: { quotes: { AMD: [first], QQQ: [first], MU: [first] }, next_page_token: 'next' } },
+    { body: { quotes: { AMD: [next], QQQ: [invalid], MU: [next, { ...next, ap: 122 }] }, next_page_token: null } },
+  ]
+  const mock = makeMockHttp(steps)
+  const latest = await Effect.runPromise(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, 'indication').pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+    ),
+  )
+  expect(mock.recorded).toHaveLength(2)
+  expect(latest['AMD']?.at).toBe(next.t)
+  expect(latest['QQQ']).toBeNull()
+  expect(latest['MU']).toBeNull()
+  expect((await runQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, makeMockHttp(steps).client))['AMD']?.at).toBe(
+    first.t,
+  )
+})
+
 const runQuotesExit = (
   symbols: readonly string[],
   startMs: number,

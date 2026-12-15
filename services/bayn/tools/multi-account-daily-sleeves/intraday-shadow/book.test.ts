@@ -1,6 +1,16 @@
 import { expect, test } from 'bun:test'
 import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
-import { auditPrices, comparePrices, decide, quoteSymbols, score, screenEntries, settleCut, type Journal } from './book'
+import {
+  auditPrices,
+  comparePrices,
+  decide,
+  decisionGaps,
+  quoteSymbols,
+  score,
+  screenEntries,
+  settleCut,
+  type Journal,
+} from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
 
 import { measureChallenge } from './paired-session'
@@ -10,6 +20,7 @@ const session = { session: day.session, openMs: Date.parse('2026-11-27T14:30:00Z
 const blank: Journal = {
   session: day.session,
   minutes: day.minutes,
+  openMs: session.openMs,
   historyHash: 'a'.repeat(64),
   cuts: [],
   tickets: [],
@@ -23,6 +34,7 @@ const decision = (through: number, journal = blank, tape = day) => ({
   bars: coverage({ one: tape.one, five: tape.core }),
   late: false,
   skipped: 0,
+  gaps: {},
   screen: null,
 })
 const q = (at: number, bid: number, ask: number) => ({
@@ -175,6 +187,50 @@ test('consolidated pricing compares the same shares and excludes both sides of a
   expect(score(marked)[0]?.closed).toBe(3)
 })
 
+test('a missing dependency blocks only the affected sleeve and flat marks cannot hide a gap', () => {
+  const start = decision(14)
+  const quotes = Object.fromEntries(quoteSymbols(blank, start).map((s) => [s, q(start.at, 100, 101)]))
+  const cut = { ...start, gaps: { 'W92-06': ['REGN'] } }
+  const book = settleCut(blank, cut, quotes)
+  expect(quoteSymbols(blank, cut)).toEqual(['AMD', 'TSLA'])
+  expect(score(book).map((s) => s.open)).toEqual([0, 2, 0])
+  expect(book.tickets.filter((t) => t.sleeve === 'W92-06').every((t) => t.miss === 'data_gap')).toBe(true)
+  expect(decisionGaps(day, 14, blank)['W92-06']).toContain('REGN')
+  expect(decisionGaps(day, 1, blank)['W9-1']).toContain('PLTR')
+  for (const broken of [
+    { ...start, skipped: 1 },
+    { ...start, bars: { ...start.bars, empty: true } },
+  ]) {
+    expect(quoteSymbols(blank, broken)).toEqual([])
+    expect(settleCut(blank, broken, quotes).tickets.every((t) => t.entry === null)).toBe(true)
+  }
+})
+
+test('neither side can book stale, same-cut, crossed, sizeless or out-of-window forward quotes', () => {
+  const start = decision(1)
+  const hit = q(start.at, 100, 101)
+  const live = settleCut(blank, start, { AMD: hit, QQQ: { ...hit, at: hit.at.replace('130Z', '130123456Z') } })
+  expect(live.tickets[0]?.entry).toHaveLength(2)
+  const end = decision(59, live)
+  const exit = q(end.at, 100, 101)
+  for (const invalid of [
+    q(start.at - 130, 100, 101),
+    q(start.at - 131, 100, 101),
+    q(start.at + 10_000, 100, 101),
+    { ...hit, bidSize: 0 },
+    { ...hit, ask: 99 },
+    { ...hit, at: 'invalid' },
+  ]) {
+    expect(settleCut(blank, start, { AMD: invalid, QQQ: hit }).tickets[0]?.entry).toBeNull()
+    const held = settleCut(live, end, { AMD: invalid, QQQ: exit })
+    expect(held.tickets[0]?.exit).toBeNull()
+    const closed = settleCut(live, end, { AMD: exit, QQQ: exit })
+    expect(
+      comparePrices(closed, { [start.at]: { AMD: invalid, QQQ: hit }, [end.at]: { AMD: exit, QQQ: exit } }).matched,
+    ).toBe(0)
+  }
+})
+
 test('checks all legs before the decision and never uses a future IEX quote to qualify a faster SIP mark', () => {
   const start = decision(1)
   const endAt = decision(59).at
@@ -191,7 +247,16 @@ test('checks all legs before the decision and never uses a future IEX quote to q
     )
     const end = decision(59, live)
     const closed = settleCut(live, end, { AMD: q(end.at, 101, 115), QQQ: q(end.at, 85, 105) })
-    return settleCut(closed, { ...terminal, entries: [], exits: [] }, {})
+    const journal = settleCut(closed, { ...terminal, entries: [], exits: [] }, {})
+    // Include every scheduled decision, even those with no eligible entry.
+    const cuts = []
+    for (let after = -1; after < session.minutes - 2; ) {
+      const at = dueAfter(session, after)
+      after = cutAt(session, at)
+      const actual = journal.cuts.find((c) => c.through === after)
+      cuts.push(actual ?? { ...terminal, through: after, at, screen: null, admissions: [] })
+    }
+    return { ...journal, cuts }
   }
   const audit = {
     [start.at]: { AMD: q(start.at, 93, 121), QQQ: q(start.at, 100, 104) },
@@ -205,9 +270,9 @@ test('checks all legs before the decision and never uses a future IEX quote to q
   expect(filteredMark?.iexBps).toBe(paired.iex[2]!.stress5Bps!)
   expect(filteredMark?.sipBps).toBe(paired.sip[2]!.stress5Bps!)
   expect(marks['W9-1']).toEqual(marks['W9-1-tight'])
-  expect(normal.cuts[0]!.screen?.slots).toEqual([24])
-  expect(run(100.01, -130).cuts[0]!.screen?.slots).toEqual([])
-  expect(run(100.01, -1140).cuts[0]!.screen?.slots).toEqual([])
+  expect(normal.cuts[1]!.screen?.slots).toEqual([24])
+  expect(run(100.01, -130).cuts[1]!.screen?.slots).toEqual([])
+  expect(run(100.01, -1140).cuts[1]!.screen?.slots).toEqual([])
   expect(screenEntries(start.entries, start.at, null)).toBeNull()
   expect(screenEntries(start.entries, start.at, { AMD: q(start.at - 140, 100.98, 101) })?.slots).toEqual([])
   expect(
@@ -224,5 +289,45 @@ test('checks all legs before the decision and never uses a future IEX quote to q
   expect(
     measureChallenge({ ...normal, cuts: normal.cuts.map((c) => ({ ...c, late: true })) }, audit).marks['W9-1'],
   ).toBeNull()
-  expect(measureChallenge(normal, audit)).toEqual({ session: day.session, marks })
+  expect(measureChallenge(normal, audit)).toMatchObject({ session: day.session, marks })
+  expect(measureChallenge(run(100.01, -1140), audit).marks['W9-1-tight']).toBeNull()
+  expect(measureChallenge(run(100.01, 0), audit).marks['W9-1-tight']).toBeNull()
+  const broken = (at: number, patch: Partial<Journal['cuts'][number]>) => ({
+    ...normal,
+    cuts: normal.cuts.map((cut, i) => (i === at ? { ...cut, ...patch } : cut)),
+  })
+  const dropped = measureChallenge({ ...normal, tickets: [] }, audit)
+  expect(dropped.marks['W9-1']).toBeNull()
+  expect(dropped.marks['W9-1-tight']).toBeNull()
+  expect(dropped.marks['W81-01']).toEqual(marks['W81-01'])
+  expect(
+    measureChallenge({ ...normal, tickets: normal.tickets.map((t) => ({ ...t, intent: -t.intent })) }, audit).marks[
+      'W9-1'
+    ],
+  ).toBeNull()
+  for (const damage of ['stale', 'unhedged', 'changed', 'lost-exit'] as const) {
+    const bad = structuredClone(normal)
+    const trade = bad.tickets[0]!
+    if (damage === 'stale') trade.entry![0]!.quote = q(start.at - 2000, 100.98, 101)
+    if (damage === 'unhedged') trade.exit!.pop()
+    if (damage === 'changed') trade.exit![0]!.shares *= 2
+    if (damage === 'lost-exit') trade.exitAttempts = []
+    expect(measureChallenge(bad, audit).marks['W9-1']).toBeNull()
+  }
+  const missing = measureChallenge(broken(20, { gaps: { 'W92-06': ['REGN'] } }), audit)
+  expect(missing.marks['W92-06']).toBeNull()
+  expect(missing.marks['W92-06-tight']).toBeNull()
+  expect(missing.marks['W9-1']).toEqual(marks['W9-1'])
+  for (const invalid of [
+    broken(12, { revision: 'e'.repeat(40) }),
+    broken(10, { at: start.at }),
+    { ...normal, cuts: normal.cuts.filter((_, i) => i !== 13) },
+  ])
+    expect(measureChallenge(invalid, audit).marks['W9-1']).toBeNull()
+  const forged = broken(1, { screen: { ...wide.cuts[1]!.screen!, slots: [24] } })
+  expect(measureChallenge(forged, audit).marks['W9-1-tight']).toBeNull()
+  expect(filtered.evidence['W9-1-tight']).toMatchObject({ control: 'W9-1', slots: [], excluded: [24], reason: null })
+  expect(filtered.evidence['W9-1-tight']?.inputHash).toBe(filtered.evidence['W9-1']?.inputHash)
+  expect(filtered.evidence['W9-1-tight']?.decisionHash).not.toBe(filtered.evidence['W9-1']?.decisionHash)
+  expect(filtered.evidence['W9-1-tight']?.delta?.iexBps).toBeCloseTo(-filtered.marks['W9-1']!.iexBps, 10)
 })
