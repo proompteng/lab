@@ -188,8 +188,12 @@ See `tests/test_intraday_lagged_study.py` for a complete input example.
   of the equity roster. Each session has `open`, `close`, `fee_bp` from charges posted before open,
   `labels_at` for the latest label availability, `training` and `decisions`.
 - Compute each `Signal` with `lagged.measure` on the symbol's session tape. Both event and ingest time
-  must precede the cut. Signed prints use strictly earlier quotes. Check feed, selection, receipt and
-  eligibility against the original decision. Carry missing evidence as a gap.
+  must precede the cut. Exclude prints ingested more than five seconds after the event. This allows
+  for the historical two-second polling cadence and filters late backfills. The archive lacks venue
+  IDs. Distinct trades can share time, price and size, and repeats inside the limit can still count
+  twice. Rebuild panels from raw tapes after a filter change. Signed prints use strictly earlier
+  quotes. Treat polled symbols as samples. Check feed, selection, receipt and eligibility against
+  the original decision. Carry missing evidence as a gap.
 - Each decision has `cycle`, `cut`, `as_of`, `created`, `candidates` (funded `Candidate` records),
   `signals` by symbol and `gaps` by symbol. The rank requires every same-side alternative to be scored.
 - Build training pairs of `Example` and forward five-minute midpoint return using `lagged_replay.label`.
