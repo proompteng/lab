@@ -1,18 +1,9 @@
 import { expect, test } from 'bun:test'
+import type { IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { bar, history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
-import {
-  auditPrices,
-  comparePrices,
-  decide,
-  decisionGaps,
-  quoteSymbols,
-  score,
-  screenEntries,
-  settleCut,
-  type Journal,
-} from './book'
+import { auditPrices, comparePrices, decide, quoteSymbols, score, screenEntries, settleCut, type Journal } from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
 
 import { measureChallenge, reviewAdmissions } from './paired-session'
@@ -234,6 +225,65 @@ test('a held gap uses the stock alone and needs no new bar to exit at deadline',
   }
 })
 
+test('a stock outside the opening watch still needs its first bar, but cannot trigger on a later hole', () => {
+  const priors = history.map((d) => ({
+    ...d,
+    previousClose: Object.fromEntries(openingStocks.map((s) => [s, 100])),
+    one: Object.fromEntries(openingStocks.map((s) => [s, d.one['AMD']!])),
+  }))
+  const base: IntradayTape = {
+    ...day,
+    previousClose: priors[0]!.previousClose,
+    one: {
+      ...Object.fromEntries(openingStocks.map((s) => [s, s === 'AMD' ? day.one['AMD']! : day.one['QQQ']!])),
+      QQQ: day.one['QQQ']!,
+    },
+  }
+  const remove = (name: 'COIN' | 'AMD' | 'QQQ', i: number) => ({
+    ...base,
+    one: { ...base.one, [name]: base.one[name]!.map((b, at) => (at === i ? null : b)) },
+  })
+  const control = decide(base, priors, 1, blank)
+  expect(control.entries.some((e) => e.symbol === 'AMD' && e.admitted)).toBeTrue()
+  expect(control.gaps).toEqual({})
+  expect(decide(remove('COIN', 1), priors, 1, blank)).toEqual(control)
+  for (const [name, at] of [
+    ['COIN', 0],
+    ['AMD', 1],
+    ['QQQ', 1],
+  ] as const)
+    expect(decide(remove(name, at), priors, 1, blank).gaps['W9-1']).toContain(name)
+})
+
+test('a missing follower blocks an active group, an unknown leader or an earlier reservation', () => {
+  const five = Object.fromEntries(
+    catchupGroups.flatMap((g) => [...g.leaders, ...g.followers]).map((s) => [s, day.core[s] ?? day.core['AMD']!]),
+  )
+  const previousClose = Object.fromEntries(openingStocks.map((s) => [s, 100]))
+  const priors = history.map((d) => ({ ...d, previousClose }))
+  const one = { ...day.one, ...Object.fromEntries(openingStocks.map((s) => [s, day.one['QQQ']!])) }
+  const tape = { ...day, previousClose, one, core: five, sectors: five }
+  const hole = (s: string, i: number) => five[s]!.map((b, j) => (i === j ? null : b))
+  const inactive = { ...five, XBI: five['XBI']!.map((b) => bar(b!.open, b!.close, 1000)) }
+  const quiet = decide({ ...tape, sectors: inactive }, priors, 14, blank)
+  expect(quiet.entries.some((e) => e.sleeve === 'W92-06' && e.admitted)).toBeTrue()
+  expect(quiet.gaps).toEqual({})
+  expect(decide({ ...tape, sectors: { ...inactive, REGN: hole('REGN', 1) } }, priors, 14, blank)).toEqual(quiet)
+  const affected = (sectors: IntradayTape['sectors']) => decide({ ...tape, sectors }, priors, 14, blank).gaps['W92-06']
+  expect(affected({ ...five, REGN: hole('REGN', 1) })).toContain('REGN')
+  expect(affected({ ...inactive, XBI: hole('XBI', 1), REGN: hole('REGN', 1) })).toContain('XBI')
+  expect(affected({ ...inactive, XBI: hole('XBI', 1), REGN: hole('REGN', 1) })).toContain('REGN')
+  const held = decide(tape, priors, 14, blank).entries.find((e) => e.slot === 8)!
+  expect(held.symbol).toBe('VRTX')
+  expect(decide({ ...tape, sectors: { ...five, VRTX: hole('VRTX', 3) } }, priors, 19, blank).gaps['W92-06']).toContain(
+    'VRTX',
+  )
+  const sparse = priors.map((d, i) => (i < 35 ? d : { ...d, sectors: { ...d.sectors, XBI: [] } }))
+  expect(
+    decide({ ...tape, sectors: { ...inactive, REGN: hole('REGN', 1) } }, sparse, 14, blank).gaps['W92-06'],
+  ).toContain('REGN')
+})
+
 test('a missing dependency blocks only the affected sleeve and flat marks cannot hide a gap', () => {
   const start = decision(14)
   const quotes = Object.fromEntries(quoteSymbols(blank, start).map((s) => [s, q(start.at, 100, 101)]))
@@ -242,8 +292,8 @@ test('a missing dependency blocks only the affected sleeve and flat marks cannot
   expect(quoteSymbols(blank, cut)).toEqual(['AMD', 'TSLA'])
   expect(score(book).map((s) => s.open)).toEqual([0, 2, 0])
   expect(book.tickets.filter((t) => t.sleeve === 'W92-06').every((t) => t.miss === 'data_gap')).toBe(true)
-  expect(decisionGaps(day, 14, blank)['W92-06']).toContain('REGN')
-  expect(decisionGaps(day, 1, blank)['W9-1']).toContain('PLTR')
+  expect(decide(day, history, 14, blank).gaps['W92-06']).toContain('REGN')
+  expect(decide(day, history, 1, blank).gaps['W9-1']).toContain('PLTR')
   for (const broken of [
     { ...start, skipped: 1 },
     { ...start, bars: { ...start.bars, empty: true } },
