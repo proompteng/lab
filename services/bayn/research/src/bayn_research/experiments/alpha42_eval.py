@@ -230,7 +230,9 @@ def run(directory: Path, binding: dict) -> None:
                 "test_executions_by_arm": np.count_nonzero(executions, axis=1).tolist(),
             }
         )
-    family = np.stack([simulate(anchor[:, i], anchor_mask[:, i], (0, *COSTS)).returns for i in range(len(LABELS))])
+    paths = [simulate(anchor[:, i], anchor_mask[:, i], (0, *COSTS)) for i in range(len(LABELS))]
+    family = np.stack([p.returns for p in paths])
+    turnover = np.stack([p.turnover[0] for p in paths])
     seed_weights, seed_masks, checkpoint, metrics = builders.detail
     seed_scores = {
         label: {
@@ -292,4 +294,11 @@ def run(directory: Path, binding: dict) -> None:
     write_json(directory / "canonical.json", canonical)
     write_json(directory / "gpu.json", gpu)
     np.savez_compressed(directory / "checkpoint.npz", **checkpoint)
-    np.savez_compressed(directory / "returns.npz", dates=review_dates, arms=LABELS, costs=(0, *COSTS), family=family)
+    np.savez_compressed(
+        directory / "returns.npz",
+        dates=review_dates,
+        arms=LABELS,
+        costs=(0, *COSTS),
+        family=family,
+        daily_turnover=turnover,
+    )
