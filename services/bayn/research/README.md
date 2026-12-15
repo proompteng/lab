@@ -235,24 +235,20 @@ It cannot run a strategy, create a trade or change a protection.
    count, limit in microdollars and time-ordered verified `Fill` records (empty tuple only for a
    confirmed nonfill). Use `RiskRejection` only for an original selection with verified terminal
    `BLOCKED_RISK` evidence bound to the same cycle and decision digest, with integer zero intents
-   and zero orders; never use it for pre-selection rejects or unresolved states. Withhold the
-   session for an unresolved order or nonterminal cycle. Supply positive charges (or zero) and
-   signed net in microdollars from the same settled ledger.
+   and zero orders. Withhold the session for an unresolved order or nonterminal cycle.
+   Supply charges and signed net in microdollars from the same settled ledger.
 3. For each named filter, map those same slots to `Vote` records. Set availability to the later
    of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
    after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
    never extends a signal. Leave unavailable evidence out of the map.
 
-Inspect `kept`, `omitted`, `gaps` and `risk_rejected` by cycle. Validated risk rejections stay
-separate from approved slots, never create missing-vote gaps or alter control, shadow, paired
-delta or `net_bounds`, and ignore optional `Vote` records on those same slots (foreign slots or
-malformed values still invalidate that filter). A missing, late or stale vote on an approved slot
-withholds that filter's full `shadow` result. A foreign slot invalidates its comparison. On partial
-coverage, `paired_delta_micros` covers only timely pairs. Compare different filters on their common
-covered cycles. Retain all posted costs even when omitting a trade or when all selections are risk
-rejected. `Book.stressed(5)` deducts five additional basis points on each retained fill. This
-measures the contribution of original trades. Freed cash, different orders, queue position and
-replacement fills are outside its scope.
+Read `risk_rejected` separately from `kept`, `omitted` and `gaps`. Votes on a verified rejection
+are optional and have no economic effect. Missing, late or stale votes on approved slots leave
+`shadow` unavailable. A foreign slot, a malformed map or an invalid vote withholds that filter’s
+full score and bounds. Compare `paired_delta_micros` only on common timely cycles. Retain all
+posted costs even if every selection was rejected. `Book.stressed(5)` deducts five additional
+basis points on each retained fill. Freed cash, different orders, queue position and replacement
+fills are outside this comparison.
 
 Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
 It returns the worst and best net in fractional microdollars across all keep-or-omit choices for

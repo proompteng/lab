@@ -228,109 +228,46 @@ def reject(slot):
 
 
 def test_risk_rejection_requires_explicit_terminal_zero_proof():
-    for missing in (("d", "d" * 64), ("d", "d" * 64, "BLOCKED_RISK"), ("d", "d" * 64, "BLOCKED_RISK", 0)):
-        with pytest.raises(TypeError):
-            RiskRejection(*missing)
     proof = reject(DENIED)
+    for count in (2, 3, 4):
+        with pytest.raises(TypeError):
+            RiskRejection(*("d", "d" * 64, "BLOCKED_RISK", 0, 0)[:count])
     with pytest.raises(FrozenInstanceError):
         proof.orders = 1
-    for cycle in ("", "   ", None, 123):
-        with pytest.raises(ValueError):
-            RiskRejection(cycle, "d" * 64, "BLOCKED_RISK", 0, 0)
-    for digest in ("", "unbound", "D" * 64, "d" * 63, "d" * 65, "g" * 64, "d" * 64 + "\n", None):
-        with pytest.raises(ValueError):
-            RiskRejection("d", digest, "BLOCKED_RISK", 0, 0)
-    for reason in (
-        None,
-        "",
-        "PENDING",
-        "ACTIVE",
-        "COMPLETED",
-        "NO_TRADE",
-        "BLOCKED",
-        "BLOCKED_RECONCILIATION",
-        "BLOCKED_UNRESOLVED_MUTATION",
-        "BLOCKED_AUTHORITY",
-        "blocked_risk",
-        "BLOCKED_RISK ",
-        True,
-        0,
-    ):
-        with pytest.raises(ValueError):
-            RiskRejection("d", "d" * 64, reason, 0, 0)
-    for intents, orders in (
-        (False, 0),
-        (0, False),
-        (True, 0),
-        (0, True),
-        (1, 0),
-        (0, 1),
-        (-1, 0),
-        (0, -1),
-        (0.0, 0),
-        (0, 0.0),
-        ("0", 0),
-        (0, None),
-    ):
-        with pytest.raises(ValueError):
-            RiskRejection("d", "d" * 64, "BLOCKED_RISK", intents, orders)
+    invalid = {
+        "cycle": ("", "   ", None, 123),
+        "decision_hash": ("", "unbound", "D" * 64, "d" * 63, "d" * 65, "g" * 64, "d" * 64 + "\n", None),
+        "terminal_reason": (
+            None,
+            "",
+            "PENDING",
+            "ACTIVE",
+            "COMPLETED",
+            "NO_TRADE",
+            "BLOCKED",
+            "BLOCKED_RECONCILIATION",
+            "BLOCKED_UNRESOLVED_MUTATION",
+            "BLOCKED_AUTHORITY",
+            "blocked_risk",
+            "BLOCKED_RISK ",
+            True,
+            0,
+        ),
+        "intents": (False, True, 1, -1, 0.0, "0", None),
+        "orders": (False, True, 1, -1, 0.0, "0", None),
+    }
+    for field, values in invalid.items():
+        for value in values:
+            with pytest.raises(ValueError):
+                replace(proof, **{field: value})
     with pytest.raises(ValueError):
-        Slot(replace(DENIED.candidate, selected=False), DENIED.as_of_ns, DENIED.decision_hash)
+        replace(DENIED, candidate=replace(DENIED.candidate, selected=False))
 
 
 def test_risk_rejection_misbinding_overlap_and_tampering_fail_closed():
-    mixed_roster = (LONG, SHORT, EMPTY, DENIED)
-    mixed_book = {**BOOK, DENIED: reject(DENIED)}
-
-    # Misbound cycle or digest, or swapped across two denied slots.
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: reject(DENIED_TWO)})
-    with pytest.raises(ValueError):
-        trial(
-            {"a": {}},
-            roster=mixed_roster,
-            book={**BOOK, DENIED: RiskRejection("x", DENIED.decision_hash, "BLOCKED_RISK", 0, 0)},
-        )
-    with pytest.raises(ValueError):
-        trial(
-            {"a": {}},
-            roster=mixed_roster,
-            book={**BOOK, DENIED: RiskRejection("d", "f" * 64, "BLOCKED_RISK", 0, 0)},
-        )
-    with pytest.raises(ValueError):
-        trial(
-            {"a": {}},
-            roster=(DENIED, DENIED_TWO),
-            book={DENIED: reject(DENIED_TWO), DENIED_TWO: reject(DENIED)},
-            net=-20_000,
-        )
-
-    # Missing, extra, or non-typed resolutions fail closed.
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book=BOOK)
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=tuple(BOOK), book=mixed_book)
-    for bad in (None, "BLOCKED_RISK", {}):
-        with pytest.raises(ValueError):
-            trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: bad})
-
-    # Reject/approve overlap by duplicate slot, cycle, digest, or hybrid subclass.
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=(LONG, LONG, SHORT, EMPTY), book=BOOK)
-    dup_cycle = replace(LONG, decision_hash="e" * 64)
-    with pytest.raises(ValueError):
-        trial(
-            {"a": {}},
-            roster=(LONG, dup_cycle, SHORT, EMPTY),
-            book={**BOOK, dup_cycle: reject(dup_cycle)},
-        )
-    dup_hash = replace(DENIED, decision_hash=LONG.decision_hash)
-    with pytest.raises(ValueError):
-        trial(
-            {"a": {}},
-            roster=(LONG, dup_hash, SHORT, EMPTY),
-            book={**BOOK, dup_hash: reject(dup_hash)},
-        )
+    roster = (*BOOK, DENIED)
+    proof = reject(DENIED)
+    settled = {**BOOK, DENIED: proof}
 
     class Hybrid(Approval, RiskRejection):
         pass
@@ -338,39 +275,43 @@ def test_risk_rejection_misbinding_overlap_and_tampering_fail_closed():
     class SubRejection(RiskRejection):
         pass
 
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: SubRejection("d", "d" * 64, "BLOCKED_RISK", 0, 0)})
     hybrid = object.__new__(Hybrid)
-    for k, v in (
-        ("shares", 5),
-        ("limit_micros", 95 * D),
-        ("fills", ()),
-        ("cycle", "d"),
-        ("decision_hash", "d" * 64),
-        ("terminal_reason", "BLOCKED_RISK"),
-        ("intents", 0),
-        ("orders", 0),
-    ):
-        object.__setattr__(hybrid, k, v)
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: hybrid})
-
-    # Post-construction tampering fails closed at the compare boundary.
-    for attr, bad_val in (("intents", 1), ("orders", False), ("terminal_reason", "ACTIVE")):
+    for name, value in {**vars(proof), **vars(Approval(5, 95 * D, ()))}.items():
+        object.__setattr__(hybrid, name, value)
+    bad_values = [
+        None,
+        "BLOCKED_RISK",
+        {},
+        hybrid,
+        SubRejection(**vars(proof)),
+        reject(DENIED_TWO),
+        replace(proof, cycle="x"),
+        replace(proof, decision_hash="f" * 64),
+    ]
+    for attr, value in (("intents", 1), ("orders", False), ("terminal_reason", "ACTIVE")):
         tampered = reject(DENIED)
-        object.__setattr__(tampered, attr, bad_val)
+        object.__setattr__(tampered, attr, value)
+        bad_values.append(tampered)
+    for bad in bad_values:
         with pytest.raises(ValueError):
-            trial({"a": {}}, roster=mixed_roster, book={**BOOK, DENIED: tampered})
-
-    # Container and reconciliation invariants still fail closed.
+            trial({"a": {}}, roster=roster, book={**BOOK, DENIED: bad})
+    for duplicate in (replace(LONG, decision_hash="e" * 64), replace(DENIED, decision_hash=LONG.decision_hash)):
+        with pytest.raises(ValueError):
+            trial({"a": {}}, roster=(*BOOK, duplicate), book={**BOOK, duplicate: reject(duplicate)})
+    for slots, book in (
+        (roster, BOOK),
+        (tuple(BOOK), settled),
+        ((*BOOK, LONG), BOOK),
+        (set(roster), settled),
+        (roster, list(settled.items())),
+        ((*BOOK, "d"), settled),
+    ):
+        with pytest.raises(ValueError):
+            trial({"a": {}}, roster=slots, book=book)
     with pytest.raises(ValueError):
-        trial({"a": {}}, roster=set(mixed_roster), book=mixed_book)
+        trial({"a": {}}, roster=roster, book=settled, net=1_980_001)
     with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book=list(mixed_book.items()))
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=(*tuple(BOOK), "d"), book=mixed_book)
-    with pytest.raises(ValueError):
-        trial({"a": {}}, roster=mixed_roster, book=mixed_book, net=1_980_001)
+        trial({"a": {}}, roster=(DENIED, DENIED_TWO), book={DENIED: reject(DENIED_TWO), DENIED_TWO: proof}, net=-20_000)
 
 
 def test_mixed_selections_isolate_risk_rejections_and_ignore_optional_denied_votes():
@@ -508,12 +449,22 @@ def test_mixed_roster_preserves_vote_and_bounds_behavior_for_accepted_slots():
         variants = {f"d{i}": {**seen, **extra} for i, extra in enumerate(denied_options)}
         mixed = trial(variants, roster=mixed_roster, book=mixed_book)
         for result in mixed.values():
-            assert result.risk_rejected == ("d",)
-            assert result.control == base.control
-            assert result.shadow == base.shadow
-            assert result.kept == base.kept
-            assert result.omitted == base.omitted
-            assert result.gaps == base.gaps
-            assert result.paired_delta_micros == base.paired_delta_micros
+            assert result == replace(base, risk_rejected=("d",))
             for bp in (0, 1, 5, 200):
                 assert result.net_bounds(bp) == base.net_bounds(bp)
+
+
+@pytest.mark.parametrize("invalid", [None, [], ("bogus",)])
+def test_malformed_filter_does_not_interrupt_its_sibling(invalid):
+    valid = {s: vote(s) for s in BOOK}
+    result = trial({"bad": invalid, "good": valid})
+    assert result["good"] == trial({"good": valid})["good"]
+    bad = result["bad"]
+    assert bad.gaps == (("a", "mismatch"), ("b", "mismatch"), ("c", "mismatch"))
+    assert bad.shadow is None and bad.paired_delta_micros is None and bad.net_bounds(5) is None
+
+
+def test_explicit_null_is_an_invalid_vote_distinct_from_missing_evidence():
+    result = trial({"rule": {LONG: None, SHORT: vote(SHORT)}})["rule"]
+    assert result.gaps == (("a", "invalid"), ("c", "missing"))
+    assert result.shadow is None and result.net_bounds(1) is None

@@ -73,6 +73,9 @@ class RiskRejection:
     orders: int
 
     def __post_init__(self):
+        self.validate()
+
+    def validate(self) -> None:
         if (
             type(self.cycle) is not str
             or not self.cycle.strip()
@@ -170,25 +173,23 @@ class Comparison:
 def _paired(
     control: Book,
     legs: dict[Slot, Book],
-    rejected: tuple[Slot, ...],
+    rejected: dict[Slot, str],
     votes: Mapping[Slot, Vote],
 ) -> Comparison:
     kept, omitted, gaps = [], [], []
-    rejected_slots = set(rejected)
-    mismatch = (
-        not all(type(slot) is Slot for slot in votes)
-        or not votes.keys() <= (legs.keys() | rejected_slots)
-        or any(type(votes[slot]) is not Vote for slot in rejected_slots if slot in votes)
+    mismatch = not isinstance(votes, Mapping) or any(
+        type(slot) is not Slot or (slot not in legs and (slot not in rejected or type(vote) is not Vote))
+        for slot, vote in votes.items()
     )
     filled, turnover, net = control.filled, control.turnover_micros, control.net_micros
     for slot, leg in legs.items():
         key = slot.candidate.cycle
-        vote = votes.get(slot)
         if mismatch:
             gaps.append((key, "mismatch"))
-        elif vote is None:
+            continue
+        if slot not in votes:
             gaps.append((key, "missing"))
-        elif type(vote) is not Vote:
+        elif type(vote := votes[slot]) is not Vote:
             gaps.append((key, "invalid"))
         elif vote.available_ns > slot.as_of_ns:
             gaps.append((key, "late"))
@@ -209,7 +210,7 @@ def _paired(
         tuple(kept),
         tuple(omitted),
         tuple(gaps),
-        tuple(slot.candidate.cycle for slot in rejected),
+        tuple(rejected.values()),
         net - control.net_micros if kept or omitted else None,
         tuple(by_cycle[key] for key in omitted),
         tuple(by_cycle[key] for key, _ in gaps) if boundable else None,
@@ -244,16 +245,16 @@ def compare(
     if not isinstance(filters, Mapping) or not filters or not all(isinstance(k, str) and k.strip() for k in filters):
         raise ValueError("expected named research filters")
     legs: dict[Slot, Book] = {}
-    rejected: list[Slot] = []
+    rejected: dict[Slot, str] = {}
     for slot in roster:
         resolution = settled[slot]
         if type(resolution) is Approval:
             legs[slot] = _cash(slot, resolution)
         elif type(resolution) is RiskRejection:
-            resolution.__post_init__()
+            resolution.validate()
             if resolution.cycle != slot.candidate.cycle or resolution.decision_hash != slot.decision_hash:
                 raise ValueError("expected risk rejection bound to the selection")
-            rejected.append(slot)
+            rejected[slot] = resolution.cycle
         else:
             raise ValueError("expected one explicit resolution per original selection")
     control = Book(
@@ -263,5 +264,4 @@ def compare(
     )
     if control.net_micros != net_micros:
         raise ValueError("control does not reconcile")
-    rejected_slots = tuple(rejected)
-    return {name: _paired(control, legs, rejected_slots, votes) for name, votes in filters.items()}
+    return {name: _paired(control, legs, rejected, votes) for name, votes in filters.items()}
