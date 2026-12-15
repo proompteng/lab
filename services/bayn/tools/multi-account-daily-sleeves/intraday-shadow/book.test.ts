@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
-import { auditPrices, decide, quoteSymbols, score, settleCut, type Journal } from './book'
+import { auditPrices, comparePrices, decide, quoteSymbols, score, settleCut, type Journal } from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
 
 const day = panel(210)
@@ -150,9 +150,24 @@ test('consolidated pricing compares the same shares and excludes both sides of a
       ]),
     ),
   )
-  expect(audit.eligible).toBe(3)
-  expect(audit.matched).toBe(2)
-  expect(audit.iex[0]?.closed).toBe(2)
-  expect(audit.sip[0]?.realizedBps).toBeCloseTo((audit.iex[0]!.realizedBps * 5) / 3, 9)
+  const comparison = comparePrices(marked, audit)
+  expect(comparison.eligible).toBe(3)
+  expect(comparison.matched).toBe(2)
+  expect(comparison.iex[0]?.closed).toBe(2)
+  expect(comparison.sip[0]?.realizedBps).toBeCloseTo((comparison.iex[0]!.realizedBps * 5) / 3, 9)
+  expect(comparison.missing).toEqual([
+    expect.objectContaining({ symbol: 'VRTX', phase: 'exit', reason: 'missing_quote' }),
+  ])
+  expect(comparison.legs).toHaveLength(4)
+  const sum = (key: 'midMoveBps' | 'spreadSavingsBps' | 'feeSavingsBps' | 'netDeltaBps') =>
+    comparison.legs.reduce((total, leg) => total + leg[key], 0)
+  expect(sum('midMoveBps')).toBeCloseTo(comparison.sip[0]!.midMoveBps - comparison.iex[0]!.midMoveBps, 9)
+  expect(sum('spreadSavingsBps')).toBeCloseTo(comparison.iex[0]!.spreadBps - comparison.sip[0]!.spreadBps, 9)
+  expect(sum('feeSavingsBps')).toBeCloseTo(comparison.iex[0]!.feeBps - comparison.sip[0]!.feeBps, 9)
+  expect(sum('netDeltaBps')).toBeCloseTo(comparison.sip[0]!.netBps! - comparison.iex[0]!.netBps!, 9)
+  const absent = comparePrices(marked, { ...audit, [start.at]: null })
+  expect(absent.matched).toBe(0)
+  expect(absent.legs).toEqual([])
+  expect(absent.missing.filter(({ reason }) => reason === 'quote_failure')).toHaveLength(3)
   expect(score(marked)[0]?.closed).toBe(3)
 })
