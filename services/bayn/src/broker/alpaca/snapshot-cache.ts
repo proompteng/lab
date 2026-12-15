@@ -597,20 +597,16 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 pages.orders,
                 previous?.historyHash,
                 readFeePages(fresh),
+                Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
               ),
               configuration: fresh.accountConfiguration,
-              openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
-            { concurrency: 3 },
+            { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, ...capture } = value.capture
+          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
           capturedOrderPageCursors = orderPageCursors
           capturedHistoryHash = historyHash
-          const openOrders = yield* completeOpenOrders(
-            value.openOrders,
-            capture.snapshot.history.orders,
-            fresh.orderById,
-          )
+          const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
             ...capture,
