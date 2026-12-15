@@ -63,16 +63,18 @@ test('PR moves select both owners but only surviving paths reach manifest valida
       git init -q -b main
       git config user.name Test
       git config user.email test@example.com
-      mkdir -p apps/landing apps/docs services/agents argocd
+      mkdir -p apps/landing apps/docs services/agents services/torghut argocd
       echo desktop > apps/landing/desktop.ts
       echo agent > services/agents/run.ts
+      echo service-code > services/torghut/check.py
       echo service > argocd/old.yaml
       echo job > argocd/deleted.yaml
-      git add apps/landing services/agents argocd
+      git add apps/landing services/agents services/torghut argocd
       git commit -qm initial
       git switch -qc pr
       git mv apps/landing/desktop.ts apps/docs/écran.ts
       git mv services/agents/run.ts apps/docs/run.ts
+      git mv services/torghut/check.py apps/docs/check.py
       git mv argocd/old.yaml 'argocd/new name.yaml'
       git rm -q argocd/deleted.yaml
       git commit -qm moves
@@ -96,16 +98,76 @@ test('PR moves select both owners but only surviving paths reach manifest valida
         .filter(Boolean)
         .sort()
     }
-    const active = ['apps/docs/run.ts', 'apps/docs/écran.ts', 'argocd/new name.yaml']
+    const active = ['apps/docs/check.py', 'apps/docs/run.ts', 'apps/docs/écran.ts', 'argocd/new name.yaml']
     expect(paths('changed_manifests')).toEqual(active)
     const plan = selectImpactPlan(paths('changed_files'), map)
     expect(plan.files).toEqual(
-      [...active, 'apps/landing/desktop.ts', 'services/agents/run.ts', 'argocd/old.yaml', 'argocd/deleted.yaml'].sort(),
+      [
+        ...active,
+        'apps/landing/desktop.ts',
+        'services/agents/run.ts',
+        'services/torghut/check.py',
+        'argocd/old.yaml',
+        'argocd/deleted.yaml',
+      ].sort(),
     )
     expect(plan.validationTargets).toEqual(['argo-lint', 'docs', 'kubeconform', 'landing'])
-    expect(plan.delegatedWorkflows).toEqual(['agents-ci'])
+    expect(plan.delegatedWorkflows).toEqual(['agents-ci', 'torghut-ci'])
+    const run = (workflow: string, job: string, event: string) => {
+      const step = yaml(workflow).jobs[job].steps?.find(({ id }) => id === (job === 'plan' ? 'files' : 'filter'))
+      if (!step?.run) throw new Error(`Missing changed-file step in ${workflow}`)
+      const file = join(dir, `${workflow}-${event}`)
+      execFileSync('bash', ['-c', step.run], {
+        cwd: dir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          RUNNER_TEMP: dir,
+          GITHUB_OUTPUT: file,
+          EVENT_NAME: event,
+          CHANGED_FILES_JSON: event === 'pull_request' ? JSON.stringify(plan.files) : '',
+          BASE_SHA: 'HEAD^1',
+          HEAD_SHA: 'HEAD',
+        },
+      })
+      return readFileSync(file, 'utf8')
+    }
+    for (const event of ['pull_request', 'push']) {
+      expect(run('torghut-ci.yml', 'changes', event)).toBe('service=true\nmanifests=false\n')
+      const agents = run('agents-ci.yml', 'plan', event).trim().slice('path='.length)
+      expect(readFileSync(agents, 'utf8').trim().split('\n').sort()).toEqual(plan.files)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('delegated service checks may skip only when the PR did not select them', () => {
+  const gate = yaml('pull-request.yml').jobs['ci-pr'].steps?.find((step) => step.env?.DELEGATED)
+  if (!gate?.run) throw new Error('Missing validation gate')
+  const successes = Object.fromEntries(Object.keys(gate.env ?? {}).map((name) => [name, 'success']))
+  for (const [workflow, key] of [
+    ['agents-ci', 'AGENTS_RESULT'],
+    ['torghut-ci', 'TORGHUT_RESULT'],
+  ]) {
+    for (const [full, delegated, expected] of [
+      ['true', '[]', 1],
+      ['false', JSON.stringify([workflow]), 1],
+      ['false', '[]', 0],
+    ] as const) {
+      for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
+        const check = Bun.spawnSync(['bash', '-c', gate.run], {
+          env: {
+            ...successes,
+            PATH: process.env.PATH ?? '',
+            FULL_VALIDATION: full,
+            DELEGATED: delegated,
+            [key]: result,
+          },
+        })
+        expect(check.exitCode).toBe(result === 'success' ? 0 : result === 'skipped' ? expected : 1)
+      }
+    }
   }
 })
 
@@ -397,6 +459,24 @@ describe('impact router', () => {
     const plan = selectImpactPlan(['services/torghut/src/main.py'], map)
     expect(plan.validationTargets).toEqual(['planner'])
     expect(plan.delegatedWorkflows).toEqual(['torghut-ci'])
+  })
+
+  test('schedules Torghut for its own workflow and release files but skips script tests and image workflows', () => {
+    for (const file of [
+      '.github/workflows/torghut-ci.yml',
+      'argocd/applications/torghut-options/ta/flinkdeployment.yaml',
+      'packages/scripts/src/torghut/publish.ts',
+    ]) {
+      expect(selectImpactPlan([file], map).delegatedWorkflows).toContain('torghut-ci')
+    }
+    for (const file of [
+      'packages/scripts/src/torghut/__tests__/helpers.ts',
+      'packages/scripts/src/torghut/report.test.ts',
+      'packages/scripts/src/torghut/nested/report.test.ts',
+      '.github/workflows/torghut-build-push.yaml',
+    ]) {
+      expect(selectImpactPlan([file], map).delegatedWorkflows).not.toContain('torghut-ci')
+    }
   })
 
   test('routes the shared Codex package to its dedicated validation', () => {
