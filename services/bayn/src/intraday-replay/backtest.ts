@@ -14,7 +14,7 @@ import { readReplayFreshAnchorReportEvidence } from './fresh-anchor-witness'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
-import { utcInstantFromEpochMillis } from '../time'
+import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -221,6 +221,7 @@ export const RetainedReplayOpeningRiskSchema = Schema.Struct({
   evidenceSha256: Sha256Schema,
   observedAt: UtcInstantSchema,
   dayStartEquityMicros: PositiveMicrosSchema,
+  postedCashFeesMicros: Schema.optionalKey(PositiveMicrosSchema),
   peakEquityMicros: PositiveMicrosSchema,
   dailyTradedNotionalMicros: Schema.Literal('0'),
 })
@@ -620,7 +621,10 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         brokerSessions[0] === undefined ||
         Date.parse(brokerSessions[0].openAt) !== openMs ||
         Date.parse(retained.observedAt) > openMs ||
-        retained.dayStartEquityMicros !== decoded.openingCashMicros ||
+        (retained.postedCashFeesMicros !== undefined &&
+          accountTradingDate(retained.observedAt) !== brokerSessions[0].date) ||
+        BigInt(retained.dayStartEquityMicros) !==
+          BigInt(decoded.openingCashMicros) + BigInt(retained.postedCashFeesMicros ?? '0') ||
         BigInt(retained.peakEquityMicros) < BigInt(retained.dayStartEquityMicros))
     )
       return yield* Result.fail(
@@ -636,7 +640,18 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
             retained.policyHash,
           ).pipe(
             Result.flatMap((policy) => canonicalHashV1Result({ ...policy, accountId: identity.accountId })),
-            Result.map((riskPolicyHash) => ({ riskPolicyHash, peakEquityMicros: retained.peakEquityMicros })),
+            Result.map((riskPolicyHash) => ({
+              riskPolicyHash,
+              peakEquityMicros: retained.peakEquityMicros,
+              ...(retained.postedCashFeesMicros === undefined
+                ? {}
+                : {
+                    firstSession: {
+                      date: accountTradingDate(retained.observedAt),
+                      dayStartEquityMicros: retained.dayStartEquityMicros,
+                    },
+                  }),
+            })),
           )
     const provenance = yield* makeRuntimeProvenanceResult({
       sourceRevision: decoded.build.sourceRevision,

@@ -60,32 +60,32 @@ import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
 import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
-import { resumeResidualClose, terminalOrder as terminal, freshStopEvidence } from './stop-residual'
+import { resumeResidualClose, isPartialTarget, terminalOrder as terminal, freshExitEvidence } from './stop-residual'
 
-// A broker may report the last stop fill before it publishes the smaller position.
+// A broker may report an exit fill before it publishes the smaller position.
 // "Canceled" releases only the unfilled balance, including during mandatory close.
-const canReconcileStop = (
+const canReconcileExit = (
   state: ReconciliationPassResult['brokerState'],
   exits: ReconciliationPassResult['brokerState']['orders'],
-  stops: ReconciliationPassResult['brokerState']['orders'],
+  disposals: ReconciliationPassResult['brokerState']['orders'],
   inventory: bigint,
   now: number,
   maxAgeMs: number,
 ) => {
-  if (!freshStopEvidence(state, stops, now, maxAgeMs)) return false
-  if (stops.length === 0) return false
+  if (!freshExitEvidence(state, disposals, now, maxAgeMs)) return false
+  if (disposals.length === 0) return false
   const active = exits.filter((o) => !terminal(o.status))
-  if (active.length > 1 || active.some((o) => !stops.includes(o))) return false
-  // Once the position is gone or reversed, an outstanding stop can add exposure.
-  // Only the original stop may be canceled. A closing sale is never admitted here.
+  if (active.length > 1 || active.some((o) => !disposals.includes(o))) return false
+  // Once the position is gone or reversed, an outstanding exit can add exposure.
+  // Only the original protective order may be canceled. A closing sale is never admitted here.
   if (inventory <= 0n)
     return (
-      stops.length === 1 &&
+      disposals.length === 1 &&
       active.length === 1 &&
       active[0]?.status === OrderStatus.PartiallyFilled &&
       BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms)
     )
-  return stops.every((order) => {
+  return disposals.every((order) => {
     const remaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
     return terminal(order.status)
       ? inventory <= remaining
@@ -191,24 +191,44 @@ export const advancePositionProtection = (request: {
       const owned = exits.filter((order) => protective.some((record) => record.intent.intentId === order.intentId))
       const open = owned.filter((order) => !terminal(order.status))
       const consumed = owned.filter((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
-      const priorStop = consumed[0]
+      // A partial target may leave a resized stop, or the broker may cancel it immediately.
+      // Only the latter shares the partial-stop recovery path.
+      for (const profit of owned.filter(isPartialTarget)) {
+        const siblings = owned.filter(
+          (o) =>
+            o.orderType === OrderType.StopLimit &&
+            o.status !== OrderStatus.Replaced &&
+            o.accountId === profit.accountId &&
+            o.intentId === profit.intentId &&
+            o.parentBrokerOrderId === profit.parentBrokerOrderId,
+        )
+        const [stop] = siblings
+        if (
+          siblings.length !== 1 ||
+          stop === undefined ||
+          !freshExitEvidence(state, [profit, stop], Date.parse(observedAt), policy.maxBrokerStateAgeMs)
+        )
+          return wait('PROTECTION_AWAITING_RECONCILIATION')
+        if (stop.status === OrderStatus.Canceled && stop.filledQuantityAtoms === '0') consumed.push(profit)
+      }
+      const priorExit = consumed[0]
       const inventory = short ? -quantityAtoms : quantityAtoms
       const workingPartial = consumed.some((o) => !terminal(o.status))
       if (
         request.closeDue &&
         request.committedClosure !== undefined &&
-        priorStop !== undefined &&
+        priorExit !== undefined &&
         (exits.some((o) => !terminal(o.status)) ||
           reconciliation.riskContext.unknownMutationCount > 0 ||
           state.reconciliation.status !== 'EXACT') &&
-        terminal(priorStop.status)
+        terminal(priorExit.status)
       ) {
         if (consumed.length !== 1 || planEntries.length !== 1) return wait('PROTECTION_AWAITING_RECONCILIATION')
         const step = yield* resumeResidualClose({
           input,
           cycle,
           closure: yield* request.committedClosure,
-          stop: priorStop,
+          exit: priorExit,
           facts: reconciliation,
           inventory,
           observedAt,
@@ -220,7 +240,7 @@ export const advancePositionProtection = (request: {
       if (
         consumed.length > 0 &&
         (quantityAtoms !== 0n || workingPartial) &&
-        !canReconcileStop(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
+        !canReconcileExit(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
       )
         return wait('PROTECTION_AWAITING_RECONCILIATION')
       let management: Effect.Success<ReturnType<typeof evaluateJevPositionManagement>> = {

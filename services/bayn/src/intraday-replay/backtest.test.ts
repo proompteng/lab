@@ -196,6 +196,8 @@ test('original arrival replay binds the historical policy and carries its inheri
   for (const change of [
     { observedAt: '2026-09-04T13:30:00.001Z' },
     { dayStartEquityMicros: '1' },
+    { postedCashFeesMicros: '10000' },
+    { dayStartEquityMicros: '100000010000', postedCashFeesMicros: '10000', observedAt: '2026-09-04T03:59:59Z' },
     { peakEquityMicros: '1' },
     { dailyTradedNotionalMicros: '1' },
     { policyHash: 'f'.repeat(64) },

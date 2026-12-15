@@ -1842,9 +1842,15 @@ describe('execution reconciliation loop', () => {
   })
 
   test('reads complete fill history beyond ten thousand rows', async () => {
-    const fills = Array.from({ length: 10_001 }, (_, index) => fill(index))
+    const orders = Array.from({ length: 10_001 }, (_, i) => ({
+      ...order(i),
+      submittedAt: utcInstantFromEpochMillis(i - 10_001),
+    }))
+    const fills = orders.map((row, index) => fill(index, row))
     const read: BrokerReadShape = {
       ...emptyRead(),
+      orders: (query = {}) =>
+        Effect.succeed({ value: descendingOrderPage(orders, query.until, query.limit), evidence: evidence('orders') }),
       fillActivities: (query = {}) => {
         const offset =
           query.pageToken === undefined ? 0 : fills.findIndex((row) => row.activityId === query.pageToken) + 1
