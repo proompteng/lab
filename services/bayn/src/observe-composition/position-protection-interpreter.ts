@@ -64,6 +64,42 @@ const terminal = (status: OrderStatus) =>
     status,
   )
 
+// A broker may report the last stop fill before it publishes the smaller position.
+// "Canceled" releases only the unfilled balance, including during mandatory close.
+const canReconcileStop = (
+  state: ReconciliationPassResult['brokerState'],
+  exits: ReconciliationPassResult['brokerState']['orders'],
+  stops: ReconciliationPassResult['brokerState']['orders'],
+  inventory: bigint,
+  now: number,
+  maxAgeMs: number,
+) => {
+  const observations = [
+    state.account.observedAt,
+    state.positionsObservedAt,
+    state.ordersObservedAt,
+    state.reconciliation.reconciledAt,
+    ...state.positions.map((p) => p.observedAt),
+    ...stops.map((order) => order.observedAt),
+  ]
+  if (
+    !observations.every((at) => {
+      const age = now - Date.parse(at)
+      return age >= 0 && age < maxAgeMs
+    })
+  )
+    return false
+  if (inventory <= 0n || stops.length === 0) return false
+  const active = exits.filter((o) => !terminal(o.status))
+  if (active.length > 1 || active.some((o) => !stops.includes(o))) return false
+  return stops.every((order) => {
+    const remaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
+    return terminal(order.status)
+      ? inventory <= remaining
+      : order.status === OrderStatus.PartiallyFilled && inventory === remaining
+  })
+}
+
 type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
@@ -157,20 +193,30 @@ export const advancePositionProtection = (request: {
       const short = isShortExitPlan(plan)
       const exitSide = short ? OrderSide.Buy : OrderSide.Sell
       const quantityAtoms = quantityForSymbol(symbol)
-      const open = state.orders.filter(
-        (order) =>
-          order.symbol === symbol &&
-          order.side === exitSide &&
-          !terminal(order.status) &&
-          protective.some((record) => record.intent.intentId === order.intentId),
+      const exits = state.orders.filter((order) => order.symbol === symbol && order.side === exitSide)
+      const owned = exits.filter((order) => protective.some((record) => record.intent.intentId === order.intentId))
+      const open = owned.filter((order) => !terminal(order.status))
+      const consumed = owned.filter((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
+      if (
+        consumed.length > 0 &&
+        quantityAtoms !== 0n &&
+        !canReconcileStop(
+          state,
+          exits,
+          consumed,
+          short ? -quantityAtoms : quantityAtoms,
+          Date.parse(observedAt),
+          policy.maxBrokerStateAgeMs,
+        )
       )
+        return wait('PROTECTION_AWAITING_RECONCILIATION')
       let management: Effect.Success<ReturnType<typeof evaluateJevPositionManagement>> = {
         _tag: 'Wait',
         details: { waitReason: 'JEV_POSITION_HELD' },
       }
       if (
         quantityAtoms !== 0n &&
-        !request.closeDue &&
+        (!request.closeDue || consumed.length > 0) &&
         (state.reconciliation.status !== 'EXACT' ||
           !reconciliation.report.metrics.accountingExact ||
           reconciliation.riskContext.unknownMutationCount !== 0 ||

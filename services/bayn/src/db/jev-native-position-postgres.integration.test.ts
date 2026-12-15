@@ -860,6 +860,7 @@ const seedProtectionReleaseReadback = (options?: {
     const ordersWithChildren = [
       {
         ...entryOrder,
+        timeInForce: TimeInForce.Day,
         quantityAtoms: position.quantityAtoms,
         filledQuantityAtoms: position.quantityAtoms,
         status: OrderStatus.Filled,
@@ -1091,6 +1092,7 @@ const seedProtectionReleaseReadback = (options?: {
       obsStore,
       basis,
       proof,
+      readMock,
       claimId,
       intentId,
       readAt,
@@ -1275,6 +1277,126 @@ describeNativeJevPostgres((postgres) => {
       )
     },
   )
+
+  test('refuses stale, partial, contradictory or overlapping protection readbacks after a cancel receipt', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, proof, readMock, stopBrokerOrderId, reconciledAt, readMs } =
+          yield* seedProtectionReleaseReadback()
+        const { root, account, positions } = proof
+        const legs = root.value.legs
+        if (legs === undefined) throw new Error('Expected bracket legs')
+        const rejected = (changes: Partial<typeof readMock>) =>
+          readProtectionRelease({ ...readMock, ...changes }, basis, 60_000).pipe(Effect.map((result) => result._tag))
+        for (const patch of [
+          { status: BrokerOrderStatus.PartiallyFilled },
+          { status: BrokerOrderStatus.PendingCancel },
+          { filledQuantityAtoms: '1000000' },
+          { observedAt: reconciledAt },
+          { canceledAt: reconciledAt },
+          { canceledAt: utcInstantFromEpochMillis(readMs + 500) },
+          { updatedAt: utcInstantFromEpochMillis(readMs + 500) },
+          { quantityAtoms: '100000000' },
+        ]) {
+          const value = {
+            ...root.value,
+            legs: legs.map((leg) => (leg.brokerOrderId === stopBrokerOrderId ? { ...leg, ...patch } : leg)),
+          }
+          expect([patch, yield* rejected({ orderByClientId: () => Effect.succeed({ ...root, value }) })]).toEqual([
+            patch,
+            'Unproven',
+          ])
+        }
+        expect(
+          yield* rejected({
+            account: Effect.succeed({ ...account, value: { ...account.value, observedAt: reconciledAt } }),
+          }),
+        ).toBe('Unproven')
+        expect(
+          yield* rejected({
+            positions: Effect.succeed({
+              ...positions,
+              value: positions.value.map((p) => ({ ...p, observedAt: reconciledAt })),
+            }),
+          }),
+        ).toBe('Unproven')
+        expect(
+          yield* rejected({
+            orders: () =>
+              Effect.succeed({ evidence: root.evidence, value: [{ ...root.value, status: BrokerOrderStatus.New }] }),
+          }),
+        ).toBe('Unproven')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('a partial stop needs post-request cancellation evidence and the same posted fills even on the fast path', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, proof, readMock, stopBrokerOrderId } = yield* seedProtectionReleaseReadback()
+        const portfolio = basis.trigger.evidence.portfolio
+        const state = portfolio.brokerState
+        const position = state.positions[0]
+        const legs = proof.root.value.legs
+        if (portfolio.purpose !== JevPurpose.Manage || !position || !legs) throw new Error('Expected managed bracket')
+        const filledQuantityAtoms = '1000000000'
+        const quantityAtoms = String(BigInt(position.quantityAtoms) - BigInt(filledQuantityAtoms))
+        const remaining = {
+          quantityAtoms,
+          costBasisMicros: String(
+            (BigInt(position.costBasisMicros) * BigInt(quantityAtoms)) / BigInt(position.quantityAtoms),
+          ),
+        }
+        const updated = {
+          ...state,
+          positions: state.positions.map((p) => ({ ...p, ...remaining })),
+          orders: state.orders.map((o) =>
+            o.brokerOrderId === stopBrokerOrderId
+              ? { ...o, filledQuantityAtoms, status: OrderStatus.PartiallyFilled }
+              : o,
+          ),
+        }
+        const postedFills = [
+          ...basis.postedFills,
+          { orderId: stopBrokerOrderId, filledQuantityAtoms, signedQuantityAtoms: '-' + filledQuantityAtoms },
+        ]
+        const trigger = {
+          ...basis.trigger,
+          evidence: { ...basis.trigger.evidence, portfolio: { ...portfolio, brokerState: updated } },
+        }
+        const verify = (
+          cancel: { readonly canceledAt?: string; readonly updatedAt?: string },
+          filled = filledQuantityAtoms,
+        ) =>
+          readProtectionRelease(
+            {
+              ...readMock,
+              positions: Effect.succeed({
+                ...proof.positions,
+                value: proof.positions.value.map((p) => ({ ...p, ...remaining })),
+              }),
+              orderByClientId: () =>
+                Effect.succeed({
+                  ...proof.root,
+                  value: {
+                    ...proof.root.value,
+                    legs: legs.map((o) =>
+                      o.brokerOrderId === stopBrokerOrderId ? { ...o, filledQuantityAtoms: filled, ...cancel } : o,
+                    ),
+                  },
+                }),
+            },
+            { ...basis, trigger, postedFills },
+            60_000,
+          ).pipe(Effect.map((result) => result._tag))
+        expect(yield* verify({})).toBe('Unproven')
+        expect(yield* verify({ updatedAt: state.reconciliation.reconciledAt })).toBe('Unproven')
+        expect(yield* verify({ canceledAt: basis.acceptedAt }, '2000000000')).toBe('Unproven')
+        expect(yield* verify({ canceledAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
+        expect(yield* verify({ updatedAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
 
   test('checks a stop cancellation that arrived before the release read and still fences any later event', async () => {
     await postgres.runtime.runPromise(
