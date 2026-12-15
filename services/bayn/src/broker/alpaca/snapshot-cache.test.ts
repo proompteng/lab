@@ -291,6 +291,33 @@ describe('durable broker observations', () => {
     )
   })
 
+  test('rejects identical incomplete order cuts and recovers when the missing fill order arrives', async () => {
+    const checkedAt = '2026-12-10T16:30:00.000Z'
+    const history = observedBrokerSnapshotFixture(accountId, checkedAt, '2026-12-10T15:30:00.28267Z').snapshot.history
+    const orders = history.orders.rows.map((row) => row.value)
+    const fills = history.fills.map((row) => row.value)
+    expect(fills.length).toBeGreaterThan(0)
+    const stale = fixture({ orders: [], fills })
+    const fresh = fixture({ orders, fills })
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const rejected = yield* capture(stale.read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(rejected)).toBe(true)
+        if (Result.isFailure(rejected)) {
+          expect(brokerPollFailureAnnotations(rejected.failure)).toEqual({
+            'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+            'broker.snapshot_failure_reason': 'FillOrderMissing',
+          })
+        }
+        const recovered = yield* capture(fresh.read, { generation: 2, startedAt: checkedAt }, 15_000)
+        expect(recovered.snapshot.history.fills.map((f) => f.value)).toEqual(fills)
+        expect(recovered.snapshot.history.orders.rows.map((o) => o.value)).toEqual(orders)
+      }),
+    )
+  })
+
   test('requires a new poll cut after history changes instead of retrying the original ticket', async () => {
     const source = fixture()
     let scans = 0
