@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadImpactMap, matchesGlob, selectImpactPlan } from '../impact-router'
 
 const map = loadImpactMap('.github/ci/impact-map.yml')
@@ -16,10 +19,95 @@ const yaml = (filename: string) =>
         uses?: string
         needs?: string | string[]
         secrets?: string
-        steps?: { if?: string; run?: string; env?: Record<string, string> }[]
+        env?: Record<string, string>
+        outputs?: Record<string, string>
+        steps?: {
+          id?: string
+          if?: string
+          run?: string
+          uses?: string
+          with?: Record<string, unknown>
+          env?: Record<string, string>
+        }[]
       }
     >
   }
+
+test('the PR planner derives changes locally and sends live paths to kubeconform', () => {
+  const { plan, validate } = yaml('pull-request.yml').jobs
+  const steps = plan.steps ?? []
+  const checkout = steps.findIndex((step) => step.uses?.startsWith('actions/checkout@'))
+  expect(steps[checkout]?.with?.['fetch-depth']).toBe(0)
+  expect(steps.findIndex((step) => step.id === 'files')).toBeGreaterThan(checkout)
+  const source = readFileSync('.github/workflows/pull-request.yml', 'utf8')
+  expect(source).not.toContain('/pulls/${PR_NUMBER}/files')
+  expect(source).not.toContain('check_changed_files:')
+  expect(steps.find((step) => step.id === 'impact')?.env?.CHANGED_FILES).toBe(
+    '${{ steps.files.outputs.changed_files }}',
+  )
+  expect(steps.find((step) => step.id === 'active_files')?.env?.CHANGED_MANIFESTS).toBe(
+    '${{ steps.files.outputs.changed_manifests }}',
+  )
+  expect(plan.outputs?.changed_manifests).toContain('steps.active_files.outputs.changed_manifests')
+  expect(validate.env?.CHANGED_MANIFESTS_JSON).toBe('${{ needs.plan.outputs.changed_manifests }}')
+  expect(validate.steps?.some((step) => step.run?.includes('<<< "${CHANGED_MANIFESTS_JSON}"'))).toBe(true)
+})
+
+test('PR moves select both owners but only surviving paths reach manifest validation', () => {
+  const derive = yaml('pull-request.yml').jobs.plan.steps?.find((step) => step.id === 'files')?.run
+  if (!derive) throw new Error('Missing PR changed-file step')
+  const dir = mkdtempSync(join(tmpdir(), 'ci-merge-'))
+  const output = join(dir, 'outputs')
+  try {
+    const fixture = `
+      git init -q -b main
+      git config user.name Test
+      git config user.email test@example.com
+      mkdir -p apps/landing apps/docs services/agents argocd
+      echo desktop > apps/landing/desktop.ts
+      echo agent > services/agents/run.ts
+      echo service > argocd/old.yaml
+      echo job > argocd/deleted.yaml
+      git add apps/landing services/agents argocd
+      git commit -qm initial
+      git switch -qc pr
+      git mv apps/landing/desktop.ts apps/docs/écran.ts
+      git mv services/agents/run.ts apps/docs/run.ts
+      git mv argocd/old.yaml 'argocd/new name.yaml'
+      git rm -q argocd/deleted.yaml
+      git commit -qm moves
+      git switch -q main
+      echo unrelated > base-only.txt
+      git add base-only.txt
+      git commit -qm unrelated
+      git merge -q --no-edit pr
+    `
+    execFileSync('bash', ['-euc', fixture + derive], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: output },
+    })
+    const paths = (name: string) => {
+      const line = readFileSync(output, 'utf8')
+        .split('\n')
+        .find((entry) => entry.startsWith(name + '='))
+      if (!line) throw new Error(`Missing ${name} output`)
+      return readFileSync(line.slice(name.length + 1), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .sort()
+    }
+    const active = ['apps/docs/run.ts', 'apps/docs/écran.ts', 'argocd/new name.yaml']
+    expect(paths('changed_manifests')).toEqual(active)
+    const plan = selectImpactPlan(paths('changed_files'), map)
+    expect(plan.files).toEqual(
+      [...active, 'apps/landing/desktop.ts', 'services/agents/run.ts', 'argocd/old.yaml', 'argocd/deleted.yaml'].sort(),
+    )
+    expect(plan.validationTargets).toEqual(['argo-lint', 'docs', 'kubeconform', 'landing'])
+    expect(plan.delegatedWorkflows).toEqual(['agents-ci'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('queued revisions require scripts and protobuf validation without sharing a concurrency group', () => {
   const router = yaml('pull-request.yml')

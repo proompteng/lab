@@ -7,11 +7,17 @@ import type { Quotes } from './book'
 export type Closes = Readonly<Record<string, Readonly<Record<string, number>>>>
 export interface Market {
   revision: string
-  audit: Market['quotes']
+  audit(names: readonly string[], after: number, through: number, signal: AbortSignal): Promise<Quotes>
   calendar(start: string, end: string, signal: AbortSignal): Promise<readonly ShadowSession[]>
   closes(start: string, end: string, signal: AbortSignal): Promise<Closes>
   bars(day: ShadowSession, after: number, through: number, signal: AbortSignal): Promise<ShadowBars>
-  quotes(names: readonly string[], after: number, through: number, signal: AbortSignal): Promise<Quotes>
+  quotes(
+    names: readonly string[],
+    after: number,
+    through: number,
+    signal: AbortSignal,
+    use: 'indication' | 'forward',
+  ): Promise<Quotes>
 }
 
 export const minuteMs = 60_000

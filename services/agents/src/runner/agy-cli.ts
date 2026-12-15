@@ -1186,10 +1186,12 @@ export const runAgyCliAdapter = async (
       operationId,
       promptText,
       explicitResumeId,
+      inProcessPendingDirectiveIds = [],
     }: {
       readonly operationId: string
       readonly promptText: string
       readonly explicitResumeId?: string
+      readonly inProcessPendingDirectiveIds?: readonly string[]
     }): Promise<{
       readonly action: 'start_fresh' | 'resume_turn' | 'reuse_completed_result'
       readonly resumeConversationId?: string
@@ -1321,6 +1323,7 @@ export const runAgyCliAdapter = async (
         nativeState,
         resultBodyVerified,
         canReadAuthoritativeTurnResult: false,
+        inProcessPendingDirectiveIds,
       })
 
       if (decision.action === 'refuse') {
@@ -1945,6 +1948,7 @@ ${steeringPrompt(directives)}`
         operationId: nextOperationId,
         promptText: nextPrompt,
         explicitResumeId: resume,
+        inProcessPendingDirectiveIds: directives.map((directive) => directive.id),
       })
       if (prepared.action === 'reuse_completed_result' && prepared.reusedResult) {
         conversationId = prepared.reusedResult.threadId ?? prepared.resumeConversationId ?? conversationId
@@ -2237,7 +2241,24 @@ ${steeringPrompt(directives)}`
       if (result.completedStepCount > 0 || result.hasUsage) {
         priorCompletedProgress = true
       }
-      if (recovery && turnFinalStatus === 'completed') {
+      if (result.unfinishedToolStepCount > 0) {
+        if (recovery) {
+          await saveRecoveryCheckpoint('needs_reconciliation', {
+            refusalReason: 'unresolved_tool_calls',
+            signal: remoteFlush.signal,
+          })
+        }
+        steering?.seal()
+        exitCode = exitCode || 1
+        throw new DurableSessionRecoveryError(
+          'unresolved_tool_calls',
+          'AGY turn ended with unresolved tool call(s) requiring reconciliation',
+        )
+      }
+      if (
+        recovery &&
+        (turnFinalStatus === 'completed' || (turnFinalStatus === 'interrupted' && !options.abortSignal?.aborted))
+      ) {
         await saveRecoveryCheckpoint('idle')
       }
       directives = options.abortSignal?.aborted ? [] : ((await steering?.boundary()) ?? [])

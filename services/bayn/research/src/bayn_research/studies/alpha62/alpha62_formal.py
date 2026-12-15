@@ -24,7 +24,7 @@ from bayn_research.experiments.alpha42_formal import (
     register,
     shadow_input,
 )
-from bayn_research.experiments.alpha44_formal import classify_discovery_failure, run_shadow
+from bayn_research.experiments.alpha44_formal import checked_daily_turnover, classify_discovery_failure, run_shadow
 from bayn_research.experiments.alpha54_formal import read_object, registered_alpha50
 from bayn_research.experiments.alpha58_protocol import read_returns
 from bayn_research.experiments.ledger import canonical_json_dumps
@@ -184,6 +184,7 @@ def verify_surfaces(paths, gpu, dates):
     n = len(dates)
     expected = {
         "pooled_gross": (len(ARMS), n),
+        "daily_turnover": (len(ARMS), n),
         "pooled_5bp": (len(ARMS), n),
         "train_sharpe": (20, 2, len(ARMS)),
         "test_sharpe": (20, 2, len(ARMS)),
@@ -194,6 +195,7 @@ def verify_surfaces(paths, gpu, dates):
     for key, shape in expected.items():
         if paths[key].shape != shape or paths[key].dtype != np.dtype("<f4") or not np.isfinite(paths[key]).all():
             raise ValueError(f"invalid compact float32 paths: {key}")
+    checked_daily_turnover(paths, np.asarray(gpu["annualized_turnover"])[:, FEES.index(0)])
     for fee, key in ((0, "pooled_gross"), (5, "pooled_5bp")):
         for arm, series in zip(ARMS, paths[key], strict=True):
             measured, recorded = performance(series.astype(float), 252), gpu["surface"][arm][str(fee)]
@@ -391,7 +393,8 @@ def peer_paths(dates):
     return (("ALPHA-50", alpha50), ("ALPHA-58", alpha58)), {"ALPHA-50": row50, "ALPHA-58": row58}
 
 
-def discovery(work, output, data, gross, binding):
+def discovery(work, output, data, paths, binding):
+    gross, turnover = paths["pooled_gross"], paths["daily_turnover"]
     directory = work / "registry"
     registry = directory / "registry.json"
     (record,) = read(registry)["records"]
@@ -438,6 +441,8 @@ def discovery(work, output, data, gross, binding):
                 "registeredCohort": cohort,
                 "candidateReturns": gross[i].tolist(),
                 "familyReturnMatrix": gross.tolist(),
+                "candidateDailyTurnover": turnover[i].tolist(),
+                "familyDailyTurnoverMatrix": turnover.tolist(),
                 "incumbentSleeveReturns": basis.T.tolist(),
                 "incumbentPortfolioReturns": basis.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(ARMS),
@@ -543,7 +548,7 @@ def run(work):
         "tensor_core_saturation_verified": saturated,
         "download_within_60s": 0 < transport["download_seconds"] < 60,
         "strict_replay_parity": all(err <= STRICT_REPLAY_PARITY for err in gpu["parity"].values()),
-        "recursive": discovery(work, out, data, paths["pooled_gross"], gpu["binding"]),
+        "recursive": discovery(work, out, data, paths, gpu["binding"]),
         "shadow": allocator(out, data, paths["pooled_5bp"]),
         "authority_state": "OBSERVE",
         "sealed_looks": 0,

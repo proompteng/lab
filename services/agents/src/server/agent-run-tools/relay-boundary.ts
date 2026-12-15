@@ -77,6 +77,8 @@ export type RelayExecutionSnapshot = {
   resultHashBase64: string
   requestHashBase64: string
   updatedAtUnixMs: number
+  resultReference?: string
+  resultAvailable?: boolean
 }
 
 export type RelayLookupResponse = {
@@ -84,9 +86,27 @@ export type RelayLookupResponse = {
   lookupReceiptId: string
 }
 
+export type RelayResultLookupRequest = {
+  operationId: string
+  resultReference: string
+  binding: RelayPlatformBinding
+  executionBody: Uint8Array
+  executionRequestHashBase64: string
+  lookupResultBody: Uint8Array
+}
+
+export type RelayResultLookupResponse = {
+  operationId: string
+  resultReference: string
+  resultBytes: Uint8Array
+  contentType: string
+  lookupReceiptId: string
+}
+
 export type RelayBoundaryClient = {
   execute: (request: RelayExecuteRequest, signal?: AbortSignal) => Promise<RelayExecuteResponse>
   getExecution: (request: RelayLookupRequest, signal?: AbortSignal) => Promise<RelayLookupResponse>
+  getExecutionResult?: (request: RelayResultLookupRequest, signal?: AbortSignal) => Promise<RelayResultLookupResponse>
 }
 
 export type RelayDispatchOutcome =
@@ -115,6 +135,7 @@ export type RelayPreparedExecution = {
   normalizedArguments: Record<string, unknown>
   executeRequest: RelayExecuteRequest
   lookupRequest: RelayLookupRequest
+  buildResultLookupRequest: (resultReference: string) => RelayResultLookupRequest
 }
 
 export type RelayActionRegistry = {
@@ -201,11 +222,33 @@ const validateLookupResponse = (request: RelayLookupRequest, response: RelayLook
     execution.updatedAtUnixMs <= 0 ||
     (execution.resultHashBase64 !== '' && !BASE64_SHA256_RE.test(execution.resultHashBase64)) ||
     ((execution.outcome === 'succeeded' || execution.outcome === 'withheld') &&
-      !BASE64_SHA256_RE.test(execution.resultHashBase64))
+      !BASE64_SHA256_RE.test(execution.resultHashBase64)) ||
+    (execution.resultReference !== undefined &&
+      (typeof execution.resultReference !== 'string' ||
+        execution.resultReference.length === 0 ||
+        execution.resultReference.length > 512))
   ) {
     throw new Error('Relay returned an invalid execution lookup snapshot')
   }
   return execution
+}
+
+const validateProtectedResultResponse = (
+  request: RelayResultLookupRequest,
+  expectedResultHashBase64: string,
+  response: RelayResultLookupResponse,
+): RelayResultLookupResponse => {
+  if (
+    response.operationId !== request.operationId ||
+    response.resultReference !== request.resultReference ||
+    !isNonNilUuid(response.lookupReceiptId) ||
+    !response.contentType.trim() ||
+    response.resultBytes.byteLength > MAX_RELAY_RESPONSE_BYTES ||
+    sha256Base64(response.resultBytes) !== expectedResultHashBase64
+  ) {
+    throw new Error('Relay protected result failed integrity or binding verification')
+  }
+  return response
 }
 
 export const createRelayBoundary = (options: {
@@ -264,6 +307,24 @@ export const createRelayBoundary = (options: {
         }
       }
       if (snapshot.outcome === 'succeeded') {
+        if (snapshot.resultAvailable === true && snapshot.resultReference && options.client.getExecutionResult) {
+          try {
+            const resultRequest = prepared.buildResultLookupRequest(snapshot.resultReference)
+            const rawProtected = await options.client.getExecutionResult(resultRequest, signal)
+            const verified = validateProtectedResultResponse(resultRequest, snapshot.resultHashBase64, rawProtected)
+            return {
+              kind: 'succeeded',
+              resultBytes: verified.resultBytes,
+              contentType: verified.contentType,
+              relayReceipt: {
+                ...relayReceipt,
+                lookupReceiptId: verified.lookupReceiptId,
+              },
+            }
+          } catch {
+            // Fall through fail-closed: unverified or unavailable protected bodies never restore execution results.
+          }
+        }
         return {
           kind: 'indeterminate',
           reason: 'relay_succeeded_body_unavailable',
@@ -372,6 +433,21 @@ export const createRelayBoundary = (options: {
           executionRequestHashBase64: requestHashBase64,
           lookupBody,
         },
+        buildResultLookupRequest: (resultReference: string) => ({
+          operationId: relayOperationId,
+          resultReference,
+          binding,
+          executionBody,
+          executionRequestHashBase64: requestHashBase64,
+          lookupResultBody: Buffer.from(
+            JSON.stringify({
+              executionBody: executionBodyString,
+              binding,
+              resultReference,
+            }),
+            'utf8',
+          ),
+        }),
       }
     },
 
@@ -425,7 +501,7 @@ const readBoundedJson = async (response: Response, maxBytes: number): Promise<un
 export const createHttpRelayBoundaryClient = (options: {
   endpoint: string
   headersForBody: (
-    kind: 'execute' | 'lookup',
+    kind: 'execute' | 'lookup' | 'lookup_result',
     body: Uint8Array,
   ) => Promise<Record<string, string>> | Record<string, string>
   fetch?: typeof fetch
@@ -446,7 +522,7 @@ export const createHttpRelayBoundaryClient = (options: {
   const fetchImpl = options.fetch ?? fetch
   const timeoutMs = options.timeoutMs ?? 30_000
 
-  const send = async (kind: 'execute' | 'lookup', bytes: Uint8Array, signal?: AbortSignal) => {
+  const send = async (kind: 'execute' | 'lookup' | 'lookup_result', bytes: Uint8Array, signal?: AbortSignal) => {
     const headers = await options.headersForBody(kind, bytes)
     const timeout = AbortSignal.timeout(timeoutMs)
     const response = await fetchImpl(url.toString(), {
@@ -493,7 +569,22 @@ export const createHttpRelayBoundaryClient = (options: {
           resultHashBase64: typeof execution?.resultHash === 'string' ? execution.resultHash : '',
           requestHashBase64: typeof execution?.requestHash === 'string' ? execution.requestHash : '',
           updatedAtUnixMs: Number(execution?.updatedAtUnixMs ?? 0),
+          ...(typeof execution?.resultReference === 'string' && execution.resultReference
+            ? { resultReference: execution.resultReference }
+            : {}),
+          ...(typeof execution?.resultAvailable === 'boolean' ? { resultAvailable: execution.resultAvailable } : {}),
         },
+      }
+    },
+    getExecutionResult: async (request, signal) => {
+      const payload = (await send('lookup_result', request.lookupResultBody, signal)) as Record<string, unknown>
+      if (typeof payload?.result !== 'string') throw new Error('Relay lookup_result response missing result')
+      return {
+        operationId: String(payload.operationId ?? ''),
+        resultReference: String(payload.resultReference ?? ''),
+        resultBytes: Buffer.from(payload.result, 'utf8'),
+        contentType: typeof payload.contentType === 'string' ? payload.contentType : 'application/json',
+        lookupReceiptId: String(payload.lookupReceiptId ?? ''),
       }
     },
   }

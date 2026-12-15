@@ -7,7 +7,12 @@ import type { ChartAssessmentsMaterial } from './chart-assessments'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import { chartImageAsset, imagePriceGuide } from './chart-questions'
-import { compositeEvidenceVersion, compositeQuestionNames, compositeRankPolicy } from './composite-scoring'
+import {
+  compositeEvidenceVersion,
+  compositeQuestionNames,
+  compositeRankPolicy,
+  verifiedStopPolicy,
+} from './composite-scoring'
 import { JevContractError, jevModel, prepareJevRequest, type JevRequest } from './contract'
 import type { EntryInferenceInput } from './entry-inference-input'
 import { EntrySetup } from './entry-proposals'
@@ -104,6 +109,8 @@ export const compositeEntryJudgmentPolicy = {
   minimumDepthBps: defaultMinimumShortBidDepthCoverageBps,
 }
 
+export const verifiedStopJudgmentPolicy = { ...compositeEntryJudgmentPolicy, verifiedStopPolicy } as const
+
 type Funding = EntryInferenceInput['funding']
 const bidDepthCoverage = (funding: Funding, proposal: NativeEntryProposal) => {
   if (funding.displayedBidQuantityAtoms === undefined) return 'UNAVAILABLE'
@@ -163,7 +170,8 @@ export const makeCompositeEntryJudgmentRequest = (input: {
     for (const proposal of proposals) {
       const short = isShortEntryProposal(proposal)
       const { source } = proposal
-      if (source.setup === ShortEntrySetup.BaseBreakdown) return yield* invalid('Base breakdown is not a v47 setup')
+      if (source.setup === ShortEntrySetup.BaseBreakdown)
+        return yield* invalid('Composite entry excludes base breakdown')
       const [startId, endId] =
         'firstBarId' in source
           ? [source.firstBarId, source.lastBarId]

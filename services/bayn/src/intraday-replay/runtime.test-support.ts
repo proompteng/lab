@@ -100,7 +100,7 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { strictParseOptions } from '../schemas'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -123,6 +123,7 @@ import { makeReplayExecutionRuntime } from './runtime'
 import { makeReplayInferenceTiming, type ReplayInferenceCall } from './inference-timing'
 import { makeRecoveryClockFixture } from './recovery-clock.test-support'
 import { BrokerRead } from '../broker/alpaca/model'
+import { orderObservation } from '../broker/observations'
 import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
@@ -2322,8 +2323,21 @@ export const testReplayRuntime = registerRuntimeScenarios(
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
                 ).toBeDefined()
+                if (mode === 'partial-exit-reentry-protection-proof') {
+                  // The cancellation notification reaches the event store ahead of the expedited read.
+                  const group = yield* broker.read.orderByClientId(pending.protectionIntent.clientOrderId)
+                  const canceled = [group.value, ...(group.value.legs ?? [])].find(
+                    (order) => order.brokerOrderId === pending.command.brokerOrderId,
+                  )
+                  if (canceled?.status !== OrderStatus.Canceled)
+                    throw new Error('Expected the canceled protection order')
+                  const event = Result.getOrThrow(orderObservation(canceled, group.evidence, pending.command.intentId))
+                  if (event._tag !== 'Order') throw new Error('Expected order event')
+                  yield* runtime.store.events.ingest(event)
+                }
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
+                if (mode === 'partial-exit-reentry-protection-proof') expect(basis.frontier.brokerEvents).toBe('1')
                 const claims = yield* Effect.all(
                   ['first-proof', 'duplicate-proof'].map((id) =>
                     observationStore.reserveProtectionRead(basis.command, id, 1_800),
@@ -2942,7 +2956,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
             bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
             FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
           expect(source?.count).toBeGreaterThan(0)
-          expect(isJevProtocolV47(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
+          expect(hasCompositeEntryProtocol(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
           expect(source?.current_protocol).toBe(true)
         }
         if (momentum) {

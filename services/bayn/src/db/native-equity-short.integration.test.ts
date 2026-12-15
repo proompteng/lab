@@ -405,6 +405,8 @@ integration('native equity short PostgreSQL execution', () => {
                   ...entryState,
                   account: held.account,
                   positions: held.positions,
+                  orders: held.orders,
+                  ordersObservedAt: held.ordersObservedAt,
                   reconciliation: { ...r, expectedHash: heldHash, observedHash: heldHash },
                   marketDataHash: protectionGeneration,
                   executionMarketDataHash: protectionGeneration,

@@ -28,7 +28,11 @@ import {
   brokerReadBackoffUntil,
   makeBrokerObservationBudget,
 } from '../broker/alpaca/poll-budget'
-import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
+import {
+  brokerSnapshotCacheConfig,
+  makeBrokerObservationCapture,
+  makeBrokerPageHints,
+} from '../broker/alpaca/snapshot-cache'
 import {
   observationUnavailable,
   type BrokerObservationTicket,
@@ -330,12 +334,14 @@ export const acquireBrokerObservationRuntime = (
       Layer.provide(pollingHttp),
       Layer.provideMerge(telemetry),
     )
+    // Reopening the HTTP pool must discard evidence, but the same account can reuse pagination boundaries.
+    const pages = makeBrokerPageHints()
     const acquireBroker = Effect.gen(function* () {
       const runtime = yield* Effect.acquireRelease(
         Effect.sync(() => ManagedRuntime.make(brokerResources)),
         (value) => value.disposeEffect,
       )
-      return { runtime, capture: yield* makeBrokerObservationCapture }
+      return { runtime, capture: yield* makeBrokerObservationCapture(pages) }
     })
     const brokerRuntimes = yield* ScopedRef.fromAcquire(acquireBroker)
     const protectionHttp = yield* Effect.acquireRelease(

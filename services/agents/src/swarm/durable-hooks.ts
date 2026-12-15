@@ -87,7 +87,7 @@ export const createSwarmDurableExecutionHooks = (options: SwarmDurableHooksOptio
         }
 
         const phase = asString(readNested(run, ['status', 'phase']))
-        if (phase === 'Succeeded' || phase === 'Failed' || phase === 'Cancelled') {
+        if (phase === 'Succeeded' || phase === 'Failed' || phase === 'Cancelled' || phase === 'NeedsReconciliation') {
           const resultRef = extractSwarmResultRefFromRun(run, {
             namespace: identity.namespace,
             agentRunName: identity.agentRunName,

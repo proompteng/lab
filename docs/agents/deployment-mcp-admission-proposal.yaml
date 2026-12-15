@@ -1,0 +1,92 @@
+# PROPOSED ONLY — NOT ACTIVATED IN argocd/applications/agents/kustomization.yaml
+#
+# Explicit owner approval is required before adding this ValidatingAdmissionPolicy
+# to GitOps. It enforces at Kubernetes API admission time that:
+#   1. Only explicit human owner principals may create AgentRuns carrying the
+#      agents.proompteng.ai/deployment-scope annotation (never agents-sa or any SA).
+#   2. agents.proompteng.ai/deployment-scope is immutable after creation.
+#   3. AgentRun spec.parameters may never carry forbidden deployment authority keys.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agents-deployment-mcp-scope
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agents
+    resourceRules:
+      - apiGroups: [agents.proompteng.ai]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [agentruns]
+  matchConditions:
+    - name: skip-gc-foreground-deletion
+      expression: >-
+        !(request.operation == 'UPDATE' &&
+          request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' &&
+          has(oldObject.metadata.deletionTimestamp) &&
+          has(oldObject.metadata.finalizers) && 'foregroundDeletion' in oldObject.metadata.finalizers &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+            oldObject.metadata.finalizers.filter(finalizer, finalizer != 'foregroundDeletion') &&
+          dyn(object).spec == dyn(oldObject).spec &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+            (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}))
+  variables:
+    - name: owner
+      expression: request.userInfo.username in ['admin', 'oidc:greg']
+    - name: hasScope
+      expression: >-
+        has(object.metadata.annotations) &&
+        'agents.proompteng.ai/deployment-scope' in object.metadata.annotations
+    - name: oldScope
+      expression: >-
+        oldObject != null && has(oldObject.metadata.annotations) &&
+        'agents.proompteng.ai/deployment-scope' in oldObject.metadata.annotations
+          ? oldObject.metadata.annotations['agents.proompteng.ai/deployment-scope']
+          : ''
+    - name: newScope
+      expression: >-
+        variables.hasScope ? object.metadata.annotations['agents.proompteng.ai/deployment-scope'] : ''
+    - name: params
+      expression: >-
+        has(object.spec) && has(object.spec.parameters) ? object.spec.parameters : {}
+  validations:
+    - expression: >-
+        !(request.operation == 'CREATE' && variables.hasScope) || variables.owner
+      message: Deployment-scoped AgentRuns may only be created directly by an approved human owner principal.
+    - expression: >-
+        request.operation != 'UPDATE' || variables.newScope == variables.oldScope
+      message: The agents.proompteng.ai/deployment-scope annotation is immutable after admission.
+    - expression: >-
+        !variables.params.exists(k,
+          k.lowerAscii().replace('-', '_') in [
+            'deploymentscope',
+            'deployment_scope',
+            'deploymentoperations',
+            'deployment_operations',
+            'deploymentapplications',
+            'deployment_applications',
+            'allowargosync',
+            'allow_argo_sync',
+            'allowkargoretry',
+            'allow_kargo_retry',
+            'allowsync',
+            'allow_sync',
+            'approvedby',
+            'approved_by'
+          ] || k.lowerAscii().replace('-', '_').startsWith('deployment_auth'))
+      message: AgentRun spec.parameters may not grant or expand deployment MCP authority.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agents-deployment-mcp-scope
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  policyName: agents-deployment-mcp-scope
+  validationActions: [Deny]

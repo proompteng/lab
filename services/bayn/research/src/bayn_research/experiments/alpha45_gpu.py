@@ -132,6 +132,7 @@ class Study:
         shocks = {i: self.signals.xbrl_aim(self.panel.filing_shocks[i]) for i in probes}
         price_pivots = self.pivots if full else (int(fold.test_indices[len(fold.test_indices) // 2]),)
         ensemble_weights, ensemble_masks, phase_net, nominal_net = [], [], [], []
+        nominal_turnover = []
         price_digests = {p: [] for p in price_pivots}
         details, checkpoint, train_sr, test_sr = {}, {}, [], []
         for expert, schedule in zip(self.experts, SCHEDULES, strict=True):
@@ -188,6 +189,7 @@ class Study:
                     self.tape, (first_col[slots], weights[days, None], mask[days, None]), costs, self.device
                 )
                 nominal_net.append(nominal[:, 0, :, -1, :])
+                nominal_turnover.append(traded[:, 0, :, -1, costs.index(0)])
                 phase_net.append(avg[:, :, -1])
                 detail.update(
                     {
@@ -211,7 +213,13 @@ class Study:
         nominal = np.concatenate(ensemble_weights, axis=1), np.concatenate(ensemble_masks, axis=1), price_digests
         self.reference[fit.tobytes()] = nominal
         if full:
-            return details, torch.cat(nominal_net, dim=1), torch.cat(phase_net, dim=1), checkpoint
+            return (
+                details,
+                torch.cat(nominal_net, dim=1),
+                torch.cat(nominal_turnover, dim=1),
+                torch.cat(phase_net, dim=1),
+                checkpoint,
+            )
         return details, torch.cat(train_sr).cpu().numpy(), torch.cat(test_sr).cpu().numpy()
 
     def build(self, idx, dates, symbols, bars, fit):
@@ -263,7 +271,7 @@ def run(directory: Path, binding: dict) -> None:
     print(f"Scoring the registered CUDA study on {torch.cuda.get_device_name(0)}", flush=True)
     study = Study(panel, device)
     full_fit = np.ones(len(study.dates), dtype=bool)
-    detail, nominal, averaged, checkpoint = study.score(full_fit)
+    detail, nominal, traded, averaged, checkpoint = study.score(full_fit)
     print("Completed full-review native phases across all 12 arms and 5 seeds", flush=True)
     folds, train, test = [], [], []
     for fold in study.folds:
@@ -313,6 +321,7 @@ def run(directory: Path, binding: dict) -> None:
         rebalance_mask=mask[:, chosen],
         defer_unquoted=True,
     )
+    np.testing.assert_allclose(traded[:, chosen].cpu().numpy(), truth.turnover[COSTS.index(0)], rtol=0, atol=1e-11)
     error = float(np.max(np.abs(nominal[:, chosen].T.cpu().numpy() - truth.returns)))
     if error > 1e-11:
         raise ValueError(f"CUDA next-open replay disagrees with canonical accounting: {error}")
@@ -352,5 +361,12 @@ def run(directory: Path, binding: dict) -> None:
     # Only the two nominal fee tiers consumed by the formal CLIs need a daily readback.
     formal_costs = (0, 5)
     family = nominal[..., [COSTS.index(bp) for bp in formal_costs]].permute(1, 2, 0).cpu().numpy()
-    np.savez_compressed(directory / "returns.npz", dates=study.dates, arms=LABELS, costs=formal_costs, family=family)
+    np.savez_compressed(
+        directory / "returns.npz",
+        dates=study.dates,
+        arms=LABELS,
+        costs=formal_costs,
+        family=family,
+        daily_turnover=traded.T.cpu().numpy(),
+    )
     print("Canonical, native CUDA and checkpoint receipts written", flush=True)
