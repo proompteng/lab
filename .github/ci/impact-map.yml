@@ -358,7 +358,11 @@ targets:
   torghut:
     kind: delegated
     workflow: torghut-ci
+    exclude:
+      - packages/scripts/src/torghut/__tests__/**
+      - packages/scripts/src/torghut/**/*.test.ts
     paths:
+      - .github/workflows/torghut-ci.yml
       - services/torghut/**
       - packages/scripts/src/torghut/**
       - packages/scripts/src/shared/cli.ts
