@@ -180,9 +180,9 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const [role] = yield* sql`SELECT pg_is_in_recovery() AS standby`
       if (role?.['standby'] !== true) return yield* scorecardError('Scorecard requires a PostgreSQL standby', null)
       const input = yield* readProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
-      const audit = analyzeProfitability(yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input))
+      const validated = yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input)
       const executionQuality = yield* readExecutionQuality(sql, date, account)
-      return { audit, executionQuality }
+      return { input: validated, executionQuality }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -212,6 +212,18 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
     ),
   )
 
+export const readPaperDay = (session?: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
+      Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
+    )
+    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
+    const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+    const { input, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
+    return { input, executionQuality, daily: { intradayAccountId, date } }
+  })
+
 const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>
   Effect.gen(function* () {
     const coreDir = options['macro-core-dir']
@@ -233,22 +245,17 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
         daily: undefined,
       }
     }
-    const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
-      Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
-    )
-    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
-    const date = options.session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
+    const { input, executionQuality, daily } = yield* readPaperDay(options.session)
     const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
     const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)
     return {
-      intraday: [audit],
+      intraday: [analyzeProfitability(input)],
       macroCore: yield* readLatest(fs, coreDir),
       macroCanary: yield* readLatest(fs, canaryDir),
       ...(macroV3 === undefined ? {} : { macroV3 }),
       ...(equityKTranche === undefined ? {} : { equityKTranche }),
       executionQuality,
-      daily: { intradayAccountId, date },
+      daily,
     }
   })
 

@@ -1,5 +1,5 @@
 import { createServer } from 'node:http2'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -49,7 +49,7 @@ import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-accou
 import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
 import { shadowAuditQuotes, shadowQuotes } from './intraday-shadow/quotes'
 import { makeIntradayShadow } from './intraday-shadow/runtime'
-import { runScorecard } from '@/tools/reports/scorecard/runner'
+import { dailyScorecard } from './paper-results'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
   readonly message: string
@@ -305,41 +305,11 @@ const makeLiveDailySleevesRuntime = (accounts: {
     },
   },
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
-    const dir = await mkdtemp(join(tmpdir(), 'bayn-scorecard-'))
     const ranAt = new Date().toISOString()
     try {
-      const coreDir = join(dir, 'core')
-      const canaryDir = join(dir, 'canary')
-      const v3Dir = join(dir, 'macro-v3')
-      await Promise.all([mkdir(coreDir), mkdir(canaryDir), mkdir(v3Dir)])
-      if (receipts.core !== undefined) await writeFile(join(coreDir, 'latest.json'), JSON.stringify(receipts.core))
-      if (receipts.canary !== undefined)
-        await writeFile(join(canaryDir, 'latest.json'), JSON.stringify(receipts.canary))
-      if (receipts.v3 !== undefined) await writeFile(join(v3Dir, 'latest.json'), JSON.stringify(receipts.v3))
-      const outputPath = join(dir, 'scorecard.json')
-      await runWithLayer(
-        runScorecard([
-          '--postgres',
-          ...(receipts.sessionDate === undefined ? [] : ['--session', receipts.sessionDate]),
-          '--macro-core-dir',
-          coreDir,
-          '--macro-canary-dir',
-          canaryDir,
-          '--macro-v3-dir',
-          v3Dir,
-          '--format',
-          'json',
-          '--output',
-          outputPath,
-        ]),
-        signal,
-      )
-      const scorecard = JSON.parse(await readFile(outputPath, 'utf8')) as unknown
-      return { ok: true, ranAt, scorecard }
+      return { ok: true, ranAt, ...(await runWithLayer(dailyScorecard(receipts), signal)) }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
-    } finally {
-      await rm(dir, { recursive: true, force: true })
     }
   },
 })

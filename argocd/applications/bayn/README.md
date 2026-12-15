@@ -55,6 +55,11 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
+Read an intraday result with `POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
+`latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
+`sip` compares each fill to the last consolidated quote strictly before it, at most two seconds old. Positive
+slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
+
 Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
 An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
 the revision matches. The handler requests recovery of both opening schedules and arms the intraday shadows.
