@@ -20,6 +20,20 @@ entire plan reproduces with the same history, members and weights. The original 
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
 
+During the session, `results.admissionReview` shows which control admissions each spread
+filter would keep or skip. The decision hash binds the original indication before any
+forward mark. After the delayed SIP audit, each complete pair shows both returns and
+their difference at five basis points of round-trip stress. A missing leg, a stale
+indication, an interrupted clock or a dependency gap during the position leaves the
+comparison empty. A separate gap outside that position can still invalidate the whole
+day. These conditional comparisons never enter allocation or qualification.
+
+If an exit quote is absent, the position stays open and the next cut must try again. A stale
+or invalid quote, failed read or skipped retry disqualifies the affected trade. The delayed SIP
+audit reads each leg separately and retries transient errors up to two times. A missing or
+incompatible frozen history stops that session. Check `status.fault` during the session and
+`status.lastMissedWarmup` after rollover for a session with no usable journal.
+
 ## Jev re-entry comparison
 
 Read `reentry` from `POST /BaynDailySleeves/daily/status` or use

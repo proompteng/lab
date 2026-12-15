@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
-import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
+import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import { bar, history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
 import {
   auditPrices,
   comparePrices,
@@ -13,7 +15,7 @@ import {
 } from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
 
-import { measureChallenge } from './paired-session'
+import { measureChallenge, reviewAdmissions } from './paired-session'
 
 const day = panel(210)
 const session = { session: day.session, openMs: Date.parse('2026-11-27T14:30:00Z'), minutes: 210 as const }
@@ -187,6 +189,51 @@ test('consolidated pricing compares the same shares and excludes both sides of a
   expect(score(marked)[0]?.closed).toBe(3)
 })
 
+test('a missing reference breakout cannot free capacity for the shadow books', () => {
+  const base = panel(210)
+  const close = Object.fromEntries(openingStocks.map((s) => [s, 100]))
+  const priors = history.map((d) => ({ ...d, previousClose: close }))
+  const breakout = Array.from({ length: 120 }, (_, i) =>
+    i === 5 ? bar(100.3, 100.5, 200000) : i < 5 ? bar(100, i === 0 ? 100 : 100.2, 200000) : bar(100.1, 100.1, 200000),
+  )
+  const names = ['AMD', 'MU', 'AVGO', 'PLTR', 'NFLX', 'HOOD']
+  const core = Object.fromEntries(
+    catchupGroups.flatMap((g) => [...g.leaders, ...g.followers]).map((s) => [s, base.core[s] ?? base.core['AMD']!]),
+  )
+  const one = {
+    ...base.one,
+    ...Object.fromEntries(openingStocks.map((s) => [s, names.includes(s) ? breakout : base.one['QQQ']!])),
+  }
+  const full = { ...base, core, sectors: core, one, previousClose: close }
+  expect(decide(full, priors, 14, blank).entries.filter((s) => s.admitted)).toHaveLength(0)
+  const holes = { ...full, one: { ...one, TLT: base.one['TLT']!.map((b, i) => (i === 5 ? null : b)) } }
+  const decisions = decide(holes, priors, 14, blank)
+  expect(decisions.entries.filter((s) => s.admitted)).toHaveLength(5)
+  expect(decisions.gaps['W81-01']).toContain('TLT')
+  expect(decisions.gaps['W92-06']).toContain('TLT')
+  expect(quoteSymbols(blank, { ...decision(14), ...decisions })).toEqual([])
+  const badHistory = priors.map((d, i) => (i === 26 ? { ...d, previousClose: { ...close, AMD: Number.NaN } } : d))
+  expect(decide(full, badHistory, 1, blank).gaps['W9-1']).toEqual(['AMD'])
+  expect(
+    decide(full, [{ ...badHistory[26]!, session: priors[0]!.session }, ...priors.slice(1)], 1, blank).gaps,
+  ).toEqual({})
+})
+
+test('a held gap uses the stock alone and needs no new bar to exit at deadline', () => {
+  const cut = decision(1)
+  const live = settleCut(blank, cut, { AMD: q(cut.at, 100.98, 101), QQQ: q(cut.at, 100, 100.03) })
+  for (const [symbol, through, blocks] of [
+    ['QQQ', 25, false],
+    ['AMD', 25, true],
+    ['AMD', 59, false],
+  ] as const) {
+    const tape = { ...day, one: { ...day.one, [symbol]: day.one[symbol]!.map((b, i) => (i === through ? null : b)) } }
+    const outcome = decide(tape, history, through, live)
+    expect(outcome.gaps['W9-1']).toEqual(blocks ? ['AMD'] : undefined)
+    if (through === 59) expect(outcome.exits).toEqual([24])
+  }
+})
+
 test('a missing dependency blocks only the affected sleeve and flat marks cannot hide a gap', () => {
   const start = decision(14)
   const quotes = Object.fromEntries(quoteSymbols(blank, start).map((s) => [s, q(start.at, 100, 101)]))
@@ -224,6 +271,7 @@ test('neither side can book stale, same-cut, crossed, sizeless or out-of-window 
     expect(settleCut(blank, start, { AMD: invalid, QQQ: hit }).tickets[0]?.entry).toBeNull()
     const held = settleCut(live, end, { AMD: invalid, QQQ: exit })
     expect(held.tickets[0]?.exit).toBeNull()
+    expect(held.tickets[0]?.exitAttempts[0]?.status).toBe('quote_failure')
     const closed = settleCut(live, end, { AMD: exit, QQQ: exit })
     expect(
       comparePrices(closed, { [start.at]: { AMD: invalid, QQQ: hit }, [end.at]: { AMD: exit, QQQ: exit } }).matched,
@@ -326,6 +374,107 @@ test('checks all legs before the decision and never uses a future IEX quote to q
     expect(measureChallenge(invalid, audit).marks['W9-1']).toBeNull()
   const forged = broken(1, { screen: { ...wide.cuts[1]!.screen!, slots: [24] } })
   expect(measureChallenge(forged, audit).marks['W9-1-tight']).toBeNull()
+  const at = { session: normal.session, openMs: normal.openMs, revision: start.revision }
+  const before = reviewAdmissions(normal, at, null)
+  expect(before[0]).toMatchObject({
+    control: 'W9-1',
+    challenger: 'W9-1-tight',
+    slot: 24,
+    action: 'keep',
+    reason: 'pending',
+    comparison: null,
+  })
+  const original = structuredClone(normal)
+  const reviewed = reviewAdmissions(normal, at, audit)[0]!
+  expect(reviewed.decisionHash).toEqual(before[0]!.decisionHash)
+  expect(reviewed.comparison?.control).toEqual(marks['W9-1']!)
+  expect(reviewed.comparison?.delta).toEqual({ iexBps: 0, sipBps: 0 })
+  expect(normal).toEqual(original)
+  const skip = reviewAdmissions(wide, at, audit)[0]!
+  expect(skip.decisionHash).not.toBe(reviewed.decisionHash)
+  expect(skip.action).toBe('skip')
+  expect(skip.comparison?.delta.iexBps).toBe(-skip.comparison!.control.iexBps)
+  expect(skip.comparison?.delta.sipBps).toBe(-skip.comparison!.control.sipBps)
+  // A later unrelated gap cannot erase this comparison or create a qualifying session.
+  const later = broken(61, { gaps: { 'W9-1': ['COIN'] } })
+  expect(measureChallenge(later, audit).marks['W9-1']).toBeNull()
+  expect(reviewAdmissions(later, at, audit)).toEqual([reviewed])
+  expect(reviewAdmissions(broken(20, { gaps: { 'W92-06': ['REGN'] } }), at, audit)).toEqual([reviewed])
+  for (const [journal, reason] of [
+    [broken(20, { gaps: { 'W9-1': ['AMD'] } }), 'bars'],
+    [broken(1, { gaps: { 'W9-1': ['COIN'] } }), 'bars'],
+    [broken(15, { skipped: 1 }), 'clock'],
+    [broken(9, { revision: 'e'.repeat(40) }), 'revision'],
+    [forged, 'indication'],
+    [run(100.01, -1140), 'indication'],
+    [run(100.01, 0), 'indication'],
+    [broken(1, { screen: { ...normal.cuts[1]!.screen!, unavailable: [24] } }), 'indication'],
+    [{ ...normal, tickets: [] }, 'execution'],
+    [{ ...normal, tickets: normal.tickets.concat(normal.tickets) }, 'execution'],
+    [{ ...normal, tickets: normal.tickets.map((t) => ({ ...t, intent: -t.intent })) }, 'execution'],
+    [broken(59, { exits: [] }), 'execution'],
+    [{ ...normal, cuts: normal.cuts.slice(0, -1) }, 'clock'],
+  ] satisfies [Journal, string][]) {
+    expect(reviewAdmissions(journal, at, audit)[0]).toMatchObject({ reason, comparison: null })
+  }
+  const outside = structuredClone(wide)
+  Object.assign(outside.tickets[0]!, { miss: 'missing_quote', entry: null, exit: null, exitAttempts: [] })
+  outside.cuts[59]!.exits = []
+  const missed = measureChallenge(outside, {})
+  expect(missed.marks['W9-1']).toBeNull()
+  expect(missed.marks['W9-1-tight']).toEqual({ trades: 0, iexBps: 0, sipBps: 0 })
+  expect(missed.evidence['W9-1-tight']?.delta).toBeNull()
+  expect(reviewAdmissions(outside, at, audit)[0]).toMatchObject({
+    action: 'skip',
+    reason: 'execution',
+    comparison: null,
+  })
+  const lostBar = structuredClone(wide)
+  lostBar.cuts[20]!.gaps = { 'W9-1': ['AMD'] }
+  expect(measureChallenge(lostBar, audit).marks['W9-1']).toBeNull()
+  expect(measureChallenge(lostBar, audit).marks['W9-1-tight']?.trades).toBe(0)
+  lostBar.cuts[1]!.gaps = { 'W9-1': ['AMD'] }
+  expect(measureChallenge(lostBar, audit).marks['W9-1-tight']).toBeNull()
+  const duplicate: Journal = structuredClone(wide)
+  duplicate.tickets.push({ ...duplicate.tickets[0]! })
+  duplicate.cuts[1]!.admissions.push({ ...duplicate.cuts[1]!.admissions[0]! })
+  expect(measureChallenge(duplicate, audit).marks['W9-1-tight']).toBeNull()
+
+  const retry = structuredClone(normal)
+  const retried = retry.tickets[0]!
+  const first = retry.cuts[58]!
+  first.exits = [retried.slot]
+  retried.exitAttempts.unshift({ at: first.at, status: 'missing_quote' })
+  expect(measureChallenge(retry, audit).marks).toEqual(marks)
+  expect(reviewAdmissions(retry, at, audit)[0]?.comparison).toEqual(reviewed.comparison)
+  for (const damage of [
+    'transport',
+    'earlier-price',
+    'out-of-order',
+    'not-recorded',
+    'skipped-retry',
+    'duplicate',
+  ] as const) {
+    const bad = structuredClone(retry)
+    const attempt = bad.tickets[0]!.exitAttempts[0]!
+    if (damage === 'transport') attempt.status = 'quote_failure'
+    if (damage === 'earlier-price') attempt.status = 'priced'
+    if (damage === 'out-of-order') attempt.at = endAt
+    if (damage === 'not-recorded') bad.cuts[58]!.exits = []
+    if (damage === 'duplicate') bad.cuts[58]!.exits.push(retried.slot)
+    if (damage === 'skipped-retry') {
+      attempt.at = bad.cuts[57]!.at
+      bad.cuts[57]!.exits = [retried.slot]
+      bad.cuts[58]!.exits = []
+    }
+    expect(measureChallenge(bad, audit).marks['W9-1']).toBeNull()
+    expect(reviewAdmissions(bad, at, audit)[0]?.comparison).toBeNull()
+  }
+  // A skipped position needs evidence of the matched control too.
+  expect(reviewAdmissions(wide, at, {})[0]).toMatchObject({ reason: 'audit', comparison: null })
+  expect(reviewAdmissions(normal, at, { ...audit, [start.at]: { AMD: q(start.at - 2000, 93, 121) } })[0]).toMatchObject(
+    { reason: 'audit', comparison: null },
+  )
   expect(filtered.evidence['W9-1-tight']).toMatchObject({ control: 'W9-1', slots: [], excluded: [24], reason: null })
   expect(filtered.evidence['W9-1-tight']?.inputHash).toBe(filtered.evidence['W9-1']?.inputHash)
   expect(filtered.evidence['W9-1-tight']?.decisionHash).not.toBe(filtered.evidence['W9-1']?.decisionHash)
