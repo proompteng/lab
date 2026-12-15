@@ -12,6 +12,7 @@ import {
 import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
 import { decide, settleCut, type Journal } from './book'
 import { minuteMs, quoteWindowMs, type Market } from './data'
+import { openChallenge } from './challenge'
 import { ShadowQuoteError } from './quotes'
 import { shadowHandlers, shadowKey, shadowService } from './runtime'
 
@@ -41,6 +42,7 @@ describeRestate('intraday shadow close', () => {
           bars: { expected: 1, missing: 0, empty: false },
           late: false,
           skipped: 0,
+          screen: null,
         },
         quotes(at),
       )
@@ -50,6 +52,13 @@ describeRestate('intraday shadow close', () => {
       59,
     )
     const [entry, exit] = journal.cuts.map((cut) => cut.at)
+    const plan = openChallenge(null, {
+      session: day.session,
+      previous: history.at(-1)!.session,
+      openMs: day.openMs,
+      now: day.openMs - 10_000,
+      revision,
+    })
     const requests: [number, number][] = []
     const unexpected = async (): Promise<never> => {
       throw new Error('Unexpected market access')
@@ -82,6 +91,7 @@ describeRestate('intraday shadow close', () => {
             ctx.set('window', { day, previous: [] })
             ctx.set('next', scheduled)
             ctx.set('result:' + day.session, journal)
+            ctx.set('challenge:' + day.session, { plan, close: null, failure: null })
           },
         },
       }),
@@ -99,6 +109,11 @@ describeRestate('intraday shadow close', () => {
           expect(result).toMatchObject({
             tickets: journal.tickets,
             comparison: { eligible: 1, matched: 1, missing: [] },
+            complete: false,
+            challenge: { plan, close: { session: day.session, marks: { 'W9-1': null } }, failure: null },
+          })
+          expect(yield* json(route + '/status', {})).toMatchObject({
+            challenge: { plan: { session: '2026-11-30', sessions: 1, blocked: null, weights: {} }, close: null },
           })
           expect(requests).toEqual([entry, exit, exit].map((at) => [at, at! + quoteWindowMs]))
         }),
