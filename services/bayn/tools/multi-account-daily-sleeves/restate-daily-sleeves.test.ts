@@ -19,6 +19,7 @@ import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import type { IntradayResult } from './paper-results'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -490,7 +491,41 @@ describe('BaynDailySleeves virtual object', () => {
       verifyWindow: async () => ({ ok: false as const, error: 'unused' }),
       submitOrder: async () => ({ ok: false as const, error: 'unused' }),
     }
-    const seenSessionDates: (string | undefined)[] = []
+    const seenSessionDates: string[] = []
+    const intraday = {
+      date: '2026-12-10',
+      asOf: scheduledFor,
+      entries: 0,
+      fills: 0,
+      realizedMicros: '0',
+      netRealizedMicros: '0',
+      tradedNotionalMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      evidence: {
+        brokerPositionCount: 0,
+        eodEvidence: true,
+        missingFillEvents: 0,
+        openingEquityMicros: '1000000',
+        pendingFees: 0,
+        positionEvidence: true,
+        positionsAt: scheduledFor,
+        reconciliationAt: scheduledFor,
+        reconciliationExact: true,
+        unresolvedFills: 0,
+        unresolvedOrders: 0,
+        unverifiedDecisions: 0,
+      },
+      bySleeve: [],
+      sip: {
+        status: 'empty',
+        coveredFills: 0,
+        coveredTradedNotionalMicros: '0',
+        overdrawnQuoteSides: 0,
+        outsideRecordedLimitFills: 0,
+        excessNotionalMicros: null,
+        touchSlippageMicros: null,
+      },
+    } satisfies IntradayResult
     const handlers = makeBaynDailySleevesHandlers({
       sourceRevision,
       runCore: async () => ({ ok: true, ranAt: '2026-12-11T05:05:00.000Z' }),
@@ -498,13 +533,28 @@ describe('BaynDailySleeves virtual object', () => {
       v3: unusedOps,
       runScorecard: async (receipts) => {
         seenSessionDates.push(receipts.sessionDate)
-        return { ok: true, ranAt: '2026-12-11T05:05:02.000Z', scorecard: { sessionDate: receipts.sessionDate } }
+        return {
+          ok: true,
+          ranAt: '2026-12-11T05:05:02.000Z',
+          intraday,
+          scorecard: { sessionDate: receipts.sessionDate },
+        }
       },
     })
     const outcome = await handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })
     expect(outcome.skipped).toBe(false)
     expect('result' in outcome ? outcome.result?.scorecard.ok : false).toBe(true)
     expect(seenSessionDates).toEqual(['2026-12-10'])
+    const context = ctx as unknown as restate.ObjectSharedContext
+    ctx.set('latestScorecard', null)
+    expect(await handlers.intradayResult(context, { session: '2026-12-10' })).toEqual(intraday)
+    expect(await handlers.intradayResult(context, { session: '2026-12-11' })).toBeNull()
+    expect(await handlers.intradayResult(context, { session: 'invalid' })).toBeNull()
+    expect(
+      await handlers.intradayResult({ ...ctx, key: 'macro-core' } as unknown as restate.ObjectSharedContext, {
+        session: '2026-12-10',
+      }),
+    ).toBeNull()
   })
 
   test('ensureScheduled is idempotent and arms Restate delayed self-send once', async () => {
