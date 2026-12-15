@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
-import { makeFeePageReader, readBrokerSnapshotWithOpenOrders } from '../../simulation-reconciliation/broker-history'
+import { makeFeePageReader, readBrokerSnapshotOnce } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
 import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
@@ -589,7 +589,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             {
               // Restart unstable cuts through the owner, with a new durable ticket and the existing quota wait.
               // Retrying under a ticket invalidated by that mutation only adds unusable history reads and debt.
-              capture: readBrokerSnapshotWithOpenOrders(
+              capture: readBrokerSnapshotOnce(
                 fresh,
                 currentUtcInstant,
                 previous?.history,
@@ -597,6 +597,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 pages.orders,
                 previous?.historyHash,
                 readFeePages(fresh),
+                Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
               ),
               configuration: fresh.accountConfiguration,
             },
