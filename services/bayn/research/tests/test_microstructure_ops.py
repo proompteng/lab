@@ -101,6 +101,27 @@ def test_levy_area_captures_exact_path_order_asymmetry_and_antisymmetry() -> Non
     assert abs(a2) < 1e-3
 
 
+@pytest.mark.parametrize("fast_step", [1, 2])
+def test_triton_realized_variances_match_numpy_on_cuda(fast_step: int) -> None:
+    from bayn_research.kernels.gpu_ops import has_cuda, has_triton
+
+    if not (has_cuda() and has_triton()):
+        pytest.skip("no CUDA and Triton device")
+    import torch
+
+    cube = _synthetic_5m_cube(t_len=24, a_len=3, s_len=78)
+    closes = cube["closes"]
+    closes[0, 0, :60] = np.nan
+    closes[2, 1, 10] = np.nan
+    closes[15, :, cube["slots"][15] :] = 1.0
+    cpu = rough_volatility_scaling(closes, session_slots=cube["slots"], fast_step=fast_step)
+    gpu = rough_volatility_scaling(
+        torch.as_tensor(closes, device="cuda"), session_slots=cube["slots"], fast_step=fast_step
+    )
+    for field in ("rv_fast", "rv_mid", "rv_daily"):
+        np.testing.assert_allclose(getattr(gpu, field).cpu().numpy(), getattr(cpu, field), atol=1e-14, rtol=1e-11)
+
+
 def test_rough_volatility_distinguishes_mean_reverting_from_trending_intraday_paths() -> None:
     """Mean-reverting 5m paths yield H_ret < 0.5 and fast/mid vol ratio > 1; trending paths yield H_ret > 0.5."""
     rng = np.random.default_rng(77)
