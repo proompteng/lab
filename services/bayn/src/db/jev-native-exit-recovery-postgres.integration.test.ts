@@ -13,6 +13,7 @@ describeNativeJevPostgres((postgres) => {
     'protection-receipt-missing',
     'protection-native-tp-keeps-coverage',
     'protection-partial-stop-lost-receipt',
+    'protection-partial-stop-lease-exhausted',
   ])('native exit persistence: %s', (scenario) => nativeExitPersistence(postgres, scenario), 30_000)
 })
 
