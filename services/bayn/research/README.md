@@ -222,6 +222,32 @@ On a valid window, `signal.adverse(side)` flags a differential of at least 10 bp
 existing long (+1) or short (−1). Freeze flags before joining fills and fees. The comparison
 cannot authorize an entry, free capital for a replacement or alter protection.
 
+### Compare filters against the same Jev fills
+
+Use `bayn_research.intraday.paired.compare` offline, once per reconciled session.
+Freeze each filter's decisions before joining outcomes. The function accepts data only.
+It cannot run a strategy, create a trade or change a protection.
+
+1. Build a `Slot` for every selected, approved opportunity using its original `Candidate`,
+   observation time in UTC nanoseconds and verified decision SHA-256. Keep rejected alternatives
+   in the ranking study. No filter may substitute one.
+2. Map each slot to an `Approval` with the final share count and limit in microdollars.
+   Supply verified `Fill` records in time order, with signed whole shares and prices in microdollars.
+   Use an empty tuple only for a confirmed nonfill. Withhold the session for an unresolved order.
+   Supply positive charges (or zero) and signed net in microdollars from the same settled ledger.
+3. For each named filter, map those same slots to `Vote` records. Set availability to the later
+   of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
+   after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
+   never extends a signal. Leave unavailable evidence out of the map.
+
+Inspect `kept`, `omitted` and `gaps` by cycle. A missing, late or stale vote withholds that
+filter's full `shadow` result. A foreign slot invalidates its comparison. On partial coverage,
+`paired_delta_micros` covers only timely pairs. Compare different filters on their common
+covered cycles. Retain all posted costs even when omitting a trade. `Book.stressed(5)`
+deducts five additional basis points on each retained fill. This measures the contribution
+of original trades. Freed cash, different orders, queue position and replacement fills
+are outside its scope.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,

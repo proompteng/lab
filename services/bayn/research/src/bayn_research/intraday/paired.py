@@ -1,0 +1,189 @@
+"""Paired omission tests on a frozen set of Jev selections and settled executions.
+
+No callbacks or portfolio simulation. Individual filters can only remove whole
+slots. Cash flows, both legs and all posted fees come from the same control.
+"""
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+
+from .lagged import WINDOW
+from .lagged_replay import Candidate
+
+
+def _positive(*values: int) -> bool:
+    return all(type(x) is int and x > 0 for x in values)
+
+
+@dataclass(frozen=True)
+class Slot:
+    candidate: Candidate
+    as_of_ns: int
+    decision_hash: str
+
+    def __post_init__(self):
+        if not isinstance(self.candidate, Candidate) or not self.candidate.selected or not _positive(self.as_of_ns):
+            raise ValueError("expected an original selection and its observation clock")
+        if not isinstance(self.decision_hash, str) or not re.fullmatch("[a-f0-9]{64}", self.decision_hash):
+            raise ValueError("expected the decision digest")
+
+
+@dataclass(frozen=True)
+class Vote:
+    available_ns: int
+    expires_ns: int
+    omit: bool
+
+    def __post_init__(self):
+        if (
+            type(self.omit) is not bool
+            or not _positive(self.available_ns, self.expires_ns)
+            or not 0 < self.expires_ns - self.available_ns <= 3 * WINDOW
+        ):
+            raise ValueError("expected a time-bounded omission decision")
+
+
+@dataclass(frozen=True)
+class Fill:
+    at_ns: int
+    shares: int  # buys positive, sells negative
+    price_micros: int
+
+
+@dataclass(frozen=True)
+class Approval:
+    """Final risk-approved terms. An empty tuple requires a confirmed nonfill."""
+
+    shares: int
+    limit_micros: int
+    fills: tuple[Fill, ...]
+
+
+@dataclass(frozen=True)
+class Book:
+    filled: int
+    turnover_micros: int
+    net_micros: int
+
+    def stressed(self, bp: int) -> Fraction:
+        if type(bp) is not int or bp < 0:
+            raise ValueError("expected nonnegative integer basis points")
+        return self.net_micros - Fraction(self.turnover_micros * bp, 10_000)
+
+
+def _cash(slot: Slot, order: Approval) -> Book:
+    if (
+        not isinstance(order, Approval)
+        or not _positive(order.shares, order.limit_micros)
+        or not isinstance(order.fills, tuple)
+    ):
+        raise ValueError("expected verified terms and frozen fills")
+    side = slot.candidate.side
+    prior = slot.as_of_ns
+    position = cash = turnover = 0
+    closing = False
+    for fill in order.fills:
+        if (
+            not isinstance(fill, Fill)
+            or not _positive(fill.at_ns, fill.price_micros)
+            or fill.at_ns <= prior
+            or type(fill.shares) is not int
+            or fill.shares == 0
+        ):
+            raise ValueError("invalid or ambiguous fill")
+        prior = fill.at_ns
+        change = side * fill.shares
+        if change > 0:
+            if closing or side * (fill.price_micros - order.limit_micros) > 0:
+                raise ValueError("entry violates the approval or reopens the position")
+        else:
+            closing = True
+        position += change
+        if not 0 <= position <= order.shares:
+            raise ValueError("fill exceeds approved size or crosses flat")
+        amount = fill.shares * fill.price_micros
+        turnover += abs(amount)
+        cash -= amount
+    if position:
+        raise ValueError("unresolved position")
+    return Book(int(bool(order.fills)), turnover, cash)
+
+
+@dataclass(frozen=True)
+class Comparison:
+    control: Book
+    shadow: Book | None
+    kept: tuple[str, ...]
+    omitted: tuple[str, ...]
+    gaps: tuple[tuple[str, str], ...]
+    paired_delta_micros: int | None
+
+
+def _paired(control: Book, legs: dict[Slot, Book], votes: Mapping[Slot, Vote]) -> Comparison:
+    kept, omitted, gaps = [], [], []
+    mismatch = not votes.keys() <= legs.keys()
+    filled, turnover, net = control.filled, control.turnover_micros, control.net_micros
+    for slot, leg in legs.items():
+        key = slot.candidate.cycle
+        vote = votes.get(slot)
+        if mismatch:
+            gaps.append((key, "mismatch"))
+        elif vote is None:
+            gaps.append((key, "missing"))
+        elif not isinstance(vote, Vote):
+            gaps.append((key, "invalid"))
+        elif vote.available_ns > slot.as_of_ns:
+            gaps.append((key, "late"))
+        elif vote.expires_ns <= slot.as_of_ns:
+            gaps.append((key, "stale"))
+        elif vote.omit:
+            filled -= leg.filled
+            turnover -= leg.turnover_micros
+            net -= leg.net_micros
+            omitted.append(key)
+        else:
+            kept.append(key)
+    return Comparison(
+        control,
+        None if gaps or mismatch else Book(filled, turnover, net),
+        tuple(kept),
+        tuple(omitted),
+        tuple(gaps),
+        net - control.net_micros if kept or omitted else None,
+    )
+
+
+def compare(
+    roster: Sequence[Slot],
+    settled: Mapping[Slot, Approval],
+    filters: Mapping[str, Mapping[Slot, Vote]],
+    *,
+    fees_micros: int,
+    net_micros: int,
+) -> dict[str, Comparison]:
+    """Reconcile the complete control first. Assess each filter on that ledger.
+
+    A gap prevents a full shadow result. The paired difference only describes
+    slots with timely votes. Fees stay fixed even when all trades are omitted.
+    """
+    if type(fees_micros) is not int or fees_micros < 0 or type(net_micros) is not int:
+        raise ValueError("expected posted charges and net in integer microdollars")
+    if (
+        len({s.candidate.cycle for s in roster}) != len(roster)
+        or len({s.decision_hash for s in roster}) != len(roster)
+        or set(roster) != settled.keys()
+    ):
+        raise ValueError("expected one explicit resolution per original selection")
+    if not filters or not all(isinstance(k, str) and k.strip() for k in filters):
+        raise ValueError("expected named research filters")
+    legs = {slot: _cash(slot, settled[slot]) for slot in roster}
+    control = Book(
+        sum(v.filled for v in legs.values()),
+        sum(v.turnover_micros for v in legs.values()),
+        sum(v.net_micros for v in legs.values()) - fees_micros,
+    )
+    if control.net_micros != net_micros:
+        raise ValueError("control does not reconcile")
+    return {name: _paired(control, legs, votes) for name, votes in filters.items()}
