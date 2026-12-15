@@ -176,6 +176,9 @@ jobs:
               - 'flake.nix'
               - 'flake.lock'
 
+      - name: Check repository hygiene
+        run: bun test ./packages/scripts/src/docs/__tests__/agent-instructions-hygiene.test.ts
+
       - name: Resolve impact targets
         id: impact
         env:
