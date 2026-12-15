@@ -68,9 +68,11 @@ const runBindControlInputCommand = (args: readonly string[]) =>
       Effect.gen(function* () {
         const text = yield* fs.readFileString(file)
         if (sha256(text) !== expected) return yield* new ControlStudyFailure({ message: `Input hash differs: ${file}` })
-        return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(text)
+        return text
       })
-    const plan = yield* readPinned(planPath, planHash)
+    const plan = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+      yield* readPinned(planPath, planHash),
+    )
     const opening = yield* readPinned(openingPath, openingHash)
     const decodeFile = (name: string) =>
       fs
