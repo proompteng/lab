@@ -263,7 +263,12 @@ export const paperTouch = (session: Session, book: readonly Quote[]) => {
   return touch
 }
 
-const auditSession = (session: Session) => {
+export interface ClosedEpisode {
+  entry: Entry
+  entered: readonly Fill[]
+  exited: readonly Fill[]
+}
+const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => void) => {
   const { orderById, fills, symbolFills, boundOrder } = executionBook(session)
   const entryById = new Map(session.entries.map((entry) => [entry.id, entry]))
   const fillsByOrder = group(fills, ({ orderId }) => orderId)
@@ -459,6 +464,7 @@ const auditSession = (session: Session) => {
           })
       }
       if (!open) {
+        closed?.({ entry: owner, entered, exited })
         const entryBps = slippage(entered, () => owner?.signalMicros ?? owner?.referenceMicros ?? null)
         const exitBps = slippage(exited, (fill) => {
           const order = boundOrder(fill)
@@ -763,7 +769,7 @@ const auditSession = (session: Session) => {
   }
 }
 
-export const analyzeProfitability = ({ sessions }: AuditInput) => ({
+export const analyzeProfitability = ({ sessions }: AuditInput, closed?: (episode: ClosedEpisode) => void) => ({
   schemaVersion: 'bayn.live-profitability-audit.v4' as const,
-  sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map(auditSession),
+  sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map((session) => auditSession(session, closed)),
 })
