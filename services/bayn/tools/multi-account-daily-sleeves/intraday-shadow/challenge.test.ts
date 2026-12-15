@@ -29,6 +29,8 @@ test('starts from cash with all six hypotheses frozen before any prices and no b
   const initial = open(null)
   expect(initial).toMatchObject({ blocked: null, sessions: 0, cashMicros: 1_000_000, weights: {} })
   expect(initial.members).toHaveLength(6)
+  const early = openChallenge(null, { ...initial, now: initial.openMs - challenge.preOpenMs - 1 })
+  expect(early.blocked).toBe('early')
   expect(
     openChallenge(null, { session: date(0), previous: date(-1), openMs: 100, now: 100, revision: 'a'.repeat(40) })
       .blocked,

@@ -15,8 +15,10 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
-Protocol v2 starts a new track. Open a new cohort before warmup on a session boundary. A late
-plan, an interrupted series or mixed revisions cannot qualify. Prior keys remain untouched.
+Protocol v3 freezes the cohort on the first warmup tick, 15 minutes before the open. Until then
+`status` shows the scheduled day and policy with a null challenge. The revision binds before any
+warmup reads and survives retries. An early or late plan, an interrupted series or mixed revisions
+cannot qualify. Prior keys remain untouched.
 No shadow allocation grants execution authority.
 
 ## Replay evidence

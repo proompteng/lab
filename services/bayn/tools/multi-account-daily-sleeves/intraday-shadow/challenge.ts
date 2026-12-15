@@ -5,6 +5,7 @@ import { v48EquityMarketProfile } from '@/src/jev/markets'
 import { intradayRisk } from '@/src/strategy/deterministic-intraday-core/model'
 import { defaultSequentialEProcessConfig, runCohortSequentialEBh } from '@/src/system-assessment/sequential-confidence'
 import { entryScreen, shadowSleeves } from './book'
+import { preOpenMs } from './data'
 
 const digest = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const members = shadowSleeves.flatMap((sleeve) => [
@@ -12,7 +13,9 @@ const members = shadowSleeves.flatMap((sleeve) => [
   { sleeve, id: sleeve + '-tight', spreadBps: entryScreen.maxSpreadBps },
 ])
 const policy = {
-  version: 'bayn.shadow.paired.v2',
+  version: 'bayn.shadow.paired.v3',
+  registration: 'first-warmup',
+  preOpenMs,
   members,
   market: v48EquityMarketProfile.universeSymbolHash,
   risk: intradayRisk,
@@ -110,8 +113,9 @@ const evaluate = (days: ChallengeFrame[]) => {
   })
 }
 
-type Block = 'protocol' | 'late' | 'gap' | 'bound' | 'horizon'
+type Block = 'protocol' | 'early' | 'late' | 'gap' | 'bound' | 'horizon'
 const check = (track: Track | null, at: Opening): Block | null => {
+  if (at.now < at.openMs - preOpenMs) return 'early'
   if (at.now >= at.openMs) return 'late'
   if (at.previous >= at.session) return 'gap'
   if (track === null) return null

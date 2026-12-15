@@ -251,8 +251,6 @@ export const shadowHandlers = (market: Market) => {
       requireOwner(ctx)
       const next = await ctx.get<number>('next')
       const now = await ctx.date.now()
-      const window = await ctx.get<Window>('window')
-      if (window !== null && now < window.day.openMs) await register(ctx, window, market.revision)
       return next === null || next < now - 2 * minuteMs ? arm(ctx, now) : next
     },
     tick: async (ctx: Context, scheduled: number) => {
@@ -298,13 +296,14 @@ export const shadowHandlers = (market: Market) => {
           ctx.clear('fault')
         }
         const { day } = window
-        const current = await ctx.get<Warm>('warm')
-        if (current === null) await register(ctx, window, market.revision)
         if (now < day.openMs - preOpenMs) {
           await arm(ctx, day.openMs - preOpenMs)
           return
         }
         stage = 'warmup'
+        // Pin the first warmup worker before any input read. Retries cannot replace its plan.
+        const current = await ctx.get<Warm>('warm')
+        if (current === null) await register(ctx, window, market.revision)
         const warm = current ?? (await prepare(ctx, market, window, signal))
         const journal = await ctx.get<Journal>(resultKey(day.session))
         if (journal === null || journal.historyHash !== warm.hash) throw new RangeError('Inconsistent daily result')

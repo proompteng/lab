@@ -74,7 +74,8 @@ describeRestate('intraday shadow close', () => {
     const unexpected = async (): Promise<never> => {
       throw new Error('Unexpected market access')
     }
-    const future = day.openMs + 2 * 86_400_000
+    let warmups = 0
+    const future = Date.now() + 10 * minuteMs
     const market: Market = {
       revision,
       calendar: async () => [
@@ -83,7 +84,10 @@ describeRestate('intraday shadow close', () => {
         { ...day, session: '2026-11-30', openMs: future },
       ],
       bars: unexpected,
-      closes: unexpected,
+      closes: async () => {
+        warmups++
+        return {}
+      },
       quotes: unexpected,
       audit: async (_names, at, end) => {
         requests.push([at, end])
@@ -124,8 +128,13 @@ describeRestate('intraday shadow close', () => {
             challenge: { plan, close: { session: day.session, marks: { 'W9-1': null } }, failure: null },
           })
           expect(yield* json(route + '/status', {})).toMatchObject({
-            challenge: { plan: { session: '2026-11-30', sessions: 1, blocked: null, weights: {} }, close: null },
+            challenge: {
+              plan: { session: '2026-11-30', sessions: 1, blocked: null, weights: {}, revision },
+              close: null,
+            },
+            fault: { stage: 'warmup' },
           })
+          expect(warmups).toBe(1)
           expect(requests).toEqual([entry, exit, exit].map((at) => [at, at! + quoteWindowMs]))
         }),
       ),
