@@ -218,7 +218,39 @@ export const score = (journal: Journal) =>
     }
   })
 
-// Compare identical decision times and share quantities. Never reselect names or fill an IEX miss with SIP.
+export type AuditPrices = Readonly<Record<string, Quotes | null>>
+
+const closedTickets = (journal: Journal) => journal.tickets.filter((ticket) => ticket.exit !== null)
+
+const midpoint = (leg: Leg) => (leg.quote.ask + leg.quote.bid) / 2
+
+const attribute = (slot: number, sleeve: Sleeve, phase: 'entry' | 'exit', iex: Leg, sip: Leg) => {
+  const { symbol, shares } = iex
+  const midMoveBps = (midpoint(iex) - midpoint(sip)) * shares * 10_000
+  const grossDeltaBps = (iex.price - sip.price) * shares * 10_000
+  const feeSavingsBps = ((iex.price - sip.price) * Math.abs(shares) * intradayRisk.shadowRoundTripBps) / 2
+  return {
+    slot,
+    sleeve,
+    phase,
+    symbol,
+    shares,
+    iexAt: iex.quote.at,
+    sipAt: sip.quote.at,
+    midMoveBps,
+    spreadSavingsBps: grossDeltaBps - midMoveBps,
+    feeSavingsBps,
+    netDeltaBps: grossDeltaBps + feeSavingsBps,
+  }
+}
+
+interface MissingMark {
+  slot: number
+  symbol: string
+  phase: 'entry' | 'exit'
+  reason: 'quote_failure' | 'missing_quote'
+}
+
 export const auditPrices = async (
   journal: Journal,
   read: (at: number, symbols: string[]) => Promise<Quotes | null>,
@@ -229,21 +261,42 @@ export const auditPrices = async (
     for (const leg of legs) names.add(leg.symbol)
     requests.set(at, names)
   }
-  const closed = journal.tickets.filter((t) => t.exit !== null)
-  for (const ticket of closed) {
+  for (const ticket of closedTickets(journal)) {
     add(ticket.decidedAt, ticket.entry!)
     add(ticket.exitAttempts.at(-1)!.at, ticket.exit!)
   }
   const prices: Record<string, Quotes | null> = {}
   for (const [at, names] of requests) prices[at] = await read(at, [...names])
-  const reprice = (at: number, legs: Leg[]) =>
-    together(legs.map((leg) => mark(prices[at] ?? {}, leg.symbol, leg.shares, 'shares')))
+  return prices
+}
+
+// Execution remains tied to IEX. Reprice only complete pairs, retaining both forward timestamps.
+export const comparePrices = (journal: Journal, prices: AuditPrices) => {
+  const closed = closedTickets(journal)
+  const missing: MissingMark[] = []
+  const legs: ReturnType<typeof attribute>[] = []
+  const reprice = (ticket: Ticket, phase: 'entry' | 'exit', at: number) => {
+    const quotes = prices[at]
+    return together(
+      ticket[phase]!.map(({ symbol, shares }) => {
+        const leg = mark(quotes ?? {}, symbol, shares, 'shares')
+        if (leg === null)
+          missing.push({ slot: ticket.slot, symbol, phase, reason: quotes == null ? 'quote_failure' : 'missing_quote' })
+        return leg
+      }),
+    )
+  }
   const original: Ticket[] = [],
     consolidated: Ticket[] = []
   for (const t of closed) {
-    const entry = reprice(t.decidedAt, t.entry!)
-    const exit = reprice(t.exitAttempts.at(-1)!.at, t.exit!)
+    const entry = reprice(t, 'entry', t.decidedAt)
+    const exit = reprice(t, 'exit', t.exitAttempts.at(-1)!.at)
     if (entry === null || exit === null) continue
+    for (const [phase, paired] of [
+      ['entry', entry],
+      ['exit', exit],
+    ] as const)
+      for (const [i, leg] of paired.entries()) legs.push(attribute(t.slot, t.sleeve, phase, t[phase]![i]!, leg))
     original.push(t)
     consolidated.push({ ...t, entry, exit })
   }
@@ -252,6 +305,8 @@ export const auditPrices = async (
     matched: original.length,
     slots: original.map((t) => t.slot),
     prices,
+    missing,
+    legs,
     iex: score({ ...journal, tickets: original }),
     sip: score({ ...journal, tickets: consolidated }),
   }

@@ -4,7 +4,19 @@ import { isIsoDate } from '@/src/schemas'
 import { utcDateFromEpochMillis } from '@/src/time'
 import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
 import type { ShadowBars } from './market'
-import { auditPrices, decide, quoteSymbols, score, settleCut, shadowSleeves, type Cut, type Journal } from './book'
+import { ShadowQuoteError } from './quotes'
+import {
+  auditPrices,
+  comparePrices,
+  type AuditPrices,
+  decide,
+  quoteSymbols,
+  score,
+  settleCut,
+  shadowSleeves,
+  type Cut,
+  type Journal,
+} from './book'
 import {
   asTape,
   closeTime,
@@ -139,6 +151,41 @@ const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal
   return settleCut(journal, cut, quotes)
 }
 
+// Consolidated quotes are fetched only after close. Retry the identical time range on a
+// transport or server failure. A successful response with no tradeable quote is conclusive.
+const consolidated = async (
+  ctx: Context,
+  market: Market,
+  signal: AbortSignal,
+  names: string[],
+  at: number,
+  close: number,
+) => {
+  const through = Math.min(at + quoteWindowMs, close - 1)
+  try {
+    return await ctx.run(
+      'consolidated-' + at,
+      async () => {
+        try {
+          return await market.audit(names, at, through, signal)
+        } catch (error) {
+          if (signal.aborted) throw error
+          if (error instanceof ShadowQuoteError && error.reason !== 'transport' && (error.status ?? 0) < 500) {
+            ctx.console.warn('Consolidated quote read rejected', at, error.reason, error.status)
+            return null
+          }
+          throw new Error('Consolidated quote read failed')
+        }
+      },
+      { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },
+    )
+  } catch (error) {
+    if (!(error instanceof restate.TerminalError)) throw error
+    ctx.console.warn('Consolidated quote retries exhausted', at)
+    return null
+  }
+}
+
 const requireOwner = (ctx: Context | restate.ObjectSharedContext) => {
   if (ctx.key !== shadowKey) throw new restate.TerminalError('Unknown shadow feed')
 }
@@ -170,20 +217,10 @@ export const shadowHandlers = (market: Market) => {
           }
           const result = await ctx.get<Journal>(resultKey(day.session))
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
-            const audit = await auditPrices(result, (at, names) =>
-              ctx.run(
-                'consolidated-' + at,
-                async () => {
-                  try {
-                    return await market.audit(names, at, Math.min(at + quoteWindowMs, closeTime(day) - 1), signal)
-                  } catch {
-                    return null
-                  }
-                },
-                noRetry,
-              ),
+            const prices = await auditPrices(result, (at, names) =>
+              consolidated(ctx, market, signal, names, at, closeTime(day)),
             )
-            ctx.set(auditKey(day.session), { ...audit, at: now })
+            ctx.set(auditKey(day.session), { prices, at: await ctx.date.now() })
           }
         }
         if (window === null || now >= closeTime(window.day)) {
@@ -305,6 +342,7 @@ export const shadowHandlers = (market: Market) => {
       const expectedBars = journal.cuts.reduce((sum, c) => sum + c.bars.expected, 0)
       const emptyCuts = journal.cuts.filter((c) => c.bars.empty).length
       const scores = score(journal)
+      const audit = await ctx.get<{ prices: AuditPrices; at: number }>(auditKey(input.session))
       return {
         mode: 'shadow',
         feed: shadowKey,
@@ -322,7 +360,7 @@ export const shadowHandlers = (market: Market) => {
           emptyCuts === 0 &&
           scores.every((s) => s.open === 0) &&
           journal.tickets.every((t) => !t.admitted || t.entry !== null),
-        comparison: await ctx.get<Awaited<ReturnType<typeof auditPrices>> & { at: number }>(auditKey(input.session)),
+        comparison: audit === null ? null : { ...comparePrices(journal, audit.prices), at: audit.at },
       }
     }),
   }
