@@ -444,14 +444,36 @@ Pass a timezone-aware timestamp and the SHA-256 of an NPZ with 440 consecutive c
 - `quality` with the five point-in-time filing factors for each stock in `FACTORS` order. Follow the original filing
   availability lag. Omit SPY from this array.
 
-Retain and verify each decision, panel digest and an independent storage timestamp before the open. The caller
-must verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
+The returned plan carries two separate JSON documents. Retain `plan.decision` for marking. Save
+`plan.shadow_input` as strict JSON for the equity shadow runner. Both come from one inference. The input carries
+the three earlier same-phase tranches, so omit `--prior-receipts-dir`. Run from `services/bayn` with one slot's
+budget in dollars.
+
+```sh
+bun tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts \
+  --profile ALPHA-50 --require-steady-k4 --capital-budget-usd "$SLOT_USD" \
+  --input "$CONTEXT" --output "$RECEIPT"
+```
+
+Retain and verify the decision, shadow input, panel digest and an independent storage timestamp before the open.
+Verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
 
 At the close, call `mark(decisions, dates, STOCKS, bars)` with every recorded decision since inception, the
 preceding session and all subsequent sessions, and aligned adjusted stock bars. Ten equal slots start in cash.
 One slot rebalances at each open. The first day has at most 10% gross exposure. A missing quote defers the
 affected rebalance. A missing close on a held name makes the mark unavailable. Report one-way costs and overnight
 borrow separately from actual paper fills. This comparison cannot grant trading authority.
+
+For the separate long-only comparison, save `cash_targets(plan)` before the open. It invests 99% of one slot
+in positive weights in their original proportions. Its two stock controls divide the same budget equally
+across available names, either within each chosen sector or across the full universe. An empty positive book
+stays in cash. The sector control follows it into cash.
+
+Call `mark_cash(plans, dates, (*STOCKS, "SPY"), bars)` with the paired documents and SPY as the last column.
+Each stock book starts ten independently funded slots in cash. Each slot keeps its own gains and costs.
+SPY invests 99% once at the first quoted open, so the initial market exposure differs. Report daily and cumulative
+returns for each cost in basis points. All prices and fractional positions are simulated. Keep this diagnostic
+separate from the frozen primary and paper ledger.
 
 ## Reproduce the Wave 4 IEX capacity audit
 

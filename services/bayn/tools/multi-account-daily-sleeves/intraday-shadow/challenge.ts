@@ -12,11 +12,14 @@ const members = shadowSleeves.flatMap((sleeve) => [
   { sleeve, id: sleeve + '-tight', spreadBps: entryScreen.maxSpreadBps },
 ])
 const policy = {
-  version: 'bayn.shadow.paired.v1',
+  version: 'bayn.shadow.paired.v2',
   members,
   market: v48EquityMarketProfile.universeSymbolHash,
   risk: intradayRisk,
   entryScreen,
+  indication: 'latest-unambiguous-pre-cut',
+  coverage: 'complete-dependencies-by-sleeve',
+  control: 'same-sleeve-same-admission',
   sessions: intradayRisk.annualSessions,
   minActive: 20,
   recent: 20,
@@ -33,6 +36,7 @@ const bound = Number(policy.config.returnBoundMicros)
 type Mark = { trades: number; iexBps: number; sipBps: number }
 export interface ChallengeFrame {
   session: string
+  previous: string
   marks: Record<string, Mark | null>
 }
 export interface Track {
@@ -115,7 +119,14 @@ const check = (track: Track | null, at: Opening): Block | null => {
   const { days } = track
   if (
     days.at(-1)?.session !== at.previous ||
-    days.some((d, i) => !valid(d) || (i > 0 && days[i - 1]!.session >= d.session))
+    days.some(
+      (d, i) =>
+        !valid(d) ||
+        typeof d.previous !== 'string' ||
+        d.previous.length !== 10 ||
+        d.previous >= d.session ||
+        (i > 0 && days[i - 1]!.session !== d.previous),
+    )
   )
     return 'gap'
   if (days.length >= policy.sessions) return 'horizon'
@@ -183,6 +194,7 @@ export const closeChallenge = (track: Track | null, plan: ChallengePlan, frame: 
   if (
     plan.blocked !== null ||
     plan.session !== frame.session ||
+    plan.previous !== frame.previous ||
     plan.protocol !== challenge.protocol ||
     !valid(frame) ||
     digest(openChallenge(track, plan)) !== digest(plan)
