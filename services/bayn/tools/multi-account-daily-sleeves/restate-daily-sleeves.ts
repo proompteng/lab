@@ -15,6 +15,7 @@ import {
 
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
+import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -177,6 +178,7 @@ export interface ScorecardRecord {
   readonly scorecard?: unknown
   readonly intraday?: IntradayResult
   readonly reentryDay?: ReentryDay | null
+  readonly pressureDay?: PressureResult | null
   readonly error?: string
 }
 
@@ -189,6 +191,7 @@ export interface DailySleevesStatus {
   readonly latestScorecard: ScorecardRecord | null
   readonly scorecardRefresh: ScorecardRefresh | null
   readonly reentry: ReentryStatus | null
+  readonly pressure: PressureStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -827,6 +830,32 @@ const refreshFailure = (record: ScorecardRecord, sessionDate: string) => {
     : 'Overnight broker cash does not match intraday net'
 }
 
+type PressureStatus =
+  | NonNullable<ReturnType<typeof learnPressure>>['report']
+  | { mode: 'shadow'; session: string; blocked: string }
+const pressureKey = 'pressure:' + pressurePolicy.hash
+const settlePressure = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  session: string,
+  frozenAt: string,
+  revision: string,
+) => {
+  const day = record.pressureDay
+  const result =
+    day != null && 'open' in day && day.open.slice(0, 10) === session
+      ? learnPressure(await ctx.get<PressureTrack>(pressureKey), day, frozenAt, revision)
+      : null
+  if (result !== null) ctx.set(pressureKey, result.track)
+  const status: PressureStatus = result?.report ?? {
+    mode: 'shadow',
+    session,
+    blocked: day == null ? 'evidence' : 'blocked' in day ? day.blocked : 'continuity',
+  }
+  ctx.set('latestPressure', status)
+  ctx.set(pressureKey + ':' + session, status)
+}
+
 type ReentryStatus =
   | NonNullable<ReturnType<typeof learnReentries>>['report']
   | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
@@ -973,6 +1002,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return { skipped: false, record }
     },
   ),
+  pressureResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }) => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<PressureStatus>(pressureKey + ':' + input.session)
+    },
+  ),
   reentryResult: restate.handlers.object.shared(
     async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<ReentryStatus | null> => {
       if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
@@ -1075,6 +1111,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     if (error === null) {
       storeScorecard(ctx, sessionDate, record)
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = Date.parse(refresh.scheduledFor) + 10.5 * hourMs
     if (error !== null && finished < retryAt) {
@@ -1110,6 +1147,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
+      pressure: await ctx.get<PressureStatus>('latestPressure'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }),

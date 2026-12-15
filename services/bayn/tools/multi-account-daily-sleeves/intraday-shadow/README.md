@@ -43,6 +43,33 @@ Selection uses the full control history even after a simulated exclusion. This m
 of existing slots. Replacement trades, changed fills, margin, inference and operating costs require
 separate evaluation. This comparison cannot qualify capital or send orders.
 
+## Quote imbalance
+
+The overnight refresh separately tests a long-only signal on the ten approved Jev equities.
+Read `pressure` from daily status or `POST /BaynDailySleeves/daily/pressureResult` with
+`{"session":"YYYY-MM-DD"}`. This shadow has no order path. Its sample is conditional on
+Jev collecting an observation, including decisions that funded nothing. Compare `captured`
+with `slots` to see gaps. Missing windows generate no signal. A malformed universe blocks the day.
+
+Starting at the regular open, use the first retained snapshot between one and four minutes
+into each ten-minute interval. Require a prior IEX event at most two seconds old, already
+ingested, with a positive spread within the entry cap. Choose the largest absolute difference
+between bid and ask size divided by their sum. Break ties by ticker. Separate bid-heavy and
+ask-heavy signals. Both buy one share after two seconds and exit five minutes later.
+
+Only the overnight audit uses consolidated quotes. Cross the latest prior ask and bid within
+two seconds. Conflicting, stale, withdrawn or unavailable marks invalidate that group's total.
+`depthCovered` counts pairs showing enough shares on both sides for a hypothetical $10,000
+clip sized at the original IEX ask. It gives no credit for additional shares. Dollar results
+are in micros. The one and five basis point charges per side are cost scenarios. Actual fills,
+impact and incremental portfolio returns remain unknown.
+
+After broker cash settles, use at most twenty consecutive sessions. A group needs five active
+days and positive five-basis-point stressed P&L after removing its best day. Freeze the strongest
+qualifying group for the next exchange open, otherwise hold cash. The first day and a restart
+after a missed open receive no paired credit. Rolling totals count only previously frozen choices.
+The two shadows are independent. Do not add their returns or infer a capital allocation.
+
 ## Replay evidence
 
 - `s3://agents-artifacts/bayn-research-results/BAYN-AUTONOMY-20261214/ca42a448a42a646064cb329b3105d028769b6a7e2d0007144966cd77a940b762.zip`
