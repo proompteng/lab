@@ -2,10 +2,14 @@ import { planIntradayExit, replayIntradayCore, type IntradayTape } from '@/src/s
 import { intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
 import { currentEquityMarketProfile } from '@/src/jev/markets'
 import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
+import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { isUtcSourceTimestamp } from '@/src/schemas'
+import { closeTime, quoteWindowMs } from './data'
 import type { ShadowQuote } from './quotes'
 
 export const shadowSleeves = ['W92-06', 'W81-01', 'W9-1'] as const
-type Sleeve = (typeof shadowSleeves)[number]
+export type Sleeve = (typeof shadowSleeves)[number]
 export type Quotes = Readonly<Record<string, ShadowQuote | null>>
 
 // Independent unit NAVs. Cash intent is signed notional, share intent is already scaled by signal price.
@@ -36,7 +40,7 @@ interface Leg {
 interface Ticket extends Signal {
   decidedAt: number
   entry: Leg[] | null
-  miss: 'no_capacity' | 'late' | 'missing_quote' | 'quote_failure' | null
+  miss: 'data_gap' | 'no_capacity' | 'late' | 'missing_quote' | 'quote_failure' | null
   exit: Leg[] | null
   exitAttempts: { at: number; status: 'priced' | 'missing_quote' | 'quote_failure' }[]
 }
@@ -49,15 +53,45 @@ export interface Cut extends Decisions {
   bars: { expected: number; missing: number; empty: boolean }
   late: boolean
   skipped: number
+  gaps: Partial<Record<Sleeve, string[]>>
   screen: ReturnType<typeof screenEntries>
 }
 
 export interface Journal {
   session: string
+  openMs: number
   minutes: 210 | 390
   historyHash: string
-  cuts: Omit<Cut, 'entries' | 'exits'>[]
+  cuts: (Omit<Cut, 'entries'> & { admissions: Signal[] })[]
   tickets: Ticket[]
+}
+
+// The opening gap screens through minute 10. Catch-up compares three consecutive
+// five-minute bars across all leaders and followers sharing that sleeve's budget.
+export const decisionGaps = (tape: IntradayTape, through: number, journal: Journal): Cut['gaps'] => {
+  const gaps: Cut['gaps'] = {}
+  const missing = (sleeve: Sleeve, symbol: string) => {
+    const names = (gaps[sleeve] ??= [])
+    if (!names.includes(symbol)) names.push(symbol)
+  }
+  if (through <= 10) {
+    for (const name of [...openingStocks, 'QQQ'])
+      for (let i = 0; i <= through; i++) if (tape.one[name]?.[i] == null) missing('W9-1', name)
+  }
+  for (const t of journal.tickets) {
+    if (t.entry === null || t.exit !== null || t.sleeve !== 'W9-1' || through >= t.exitBy) continue
+    for (const leg of t.entry) if (tape.one[leg.symbol]?.[through] == null) missing(t.sleeve, leg.symbol)
+  }
+  const b = (through + 1) / 5 - 1
+  if (Number.isInteger(b) && b >= 2 && b + 4 <= tape.minutes / 5 - 1) {
+    for (const group of catchupGroups) {
+      if (group.panel === 'sectors' && b + 1 > 53) continue
+      for (const name of [...group.leaders, ...group.followers])
+        for (let i = b - 2; i <= b; i++)
+          if (tape[group.panel][name]?.[i] == null) missing(group.panel === 'core' ? 'W81-01' : 'W92-06', name)
+    }
+  }
+  return gaps
 }
 
 export const decide = (
@@ -116,40 +150,109 @@ const symbols = (signal: Signal) => (signal.qqqShares === 0 ? [signal.symbol] : 
 export const entryNames = (entries: Signal[]) => [...new Set(entries.filter((s) => s.admitted).flatMap(symbols))]
 export const entryScreen = { maxAgeMs: 1000, maxSpreadBps: currentEquityMarketProfile.maximumEntrySpreadBps } as const
 
+const validQuote = (q: ShadowQuote) =>
+  typeof q.at === 'string' &&
+  isUtcSourceTimestamp(q.at) &&
+  Number.isSafeInteger(Math.round(q.bid * 1e6)) &&
+  Math.round(q.bid * 1e6) > 0 &&
+  Number.isSafeInteger(Math.round(q.ask * 1e6)) &&
+  q.ask >= q.bid &&
+  Number.isSafeInteger(q.bidSize) &&
+  q.bidSize > 0 &&
+  Number.isSafeInteger(q.askSize) &&
+  q.askSize > 0
+
 // Freeze admission before either feed's forward window. The faster SIP mark may
 // predate the first forward IEX quote, which therefore cannot be used as a filter.
 export const screenEntries = (entries: Signal[], at: number, quotes: Quotes | null) => {
   if (quotes === null) return null
-  const eligible = (symbol: string) => {
+  const check = (symbol: string) => {
     const q = quotes[symbol]
-    if (q == null) return false
+    if (q == null || !validQuote(q)) return null
     const age = millisecondsAsNanos(at) - intradayInstantNanos(q.at)
+    if (age <= 0n || age > millisecondsAsNanos(entryScreen.maxAgeMs)) return null
     const bid = micros(q.bid),
       ask = micros(q.ask)
-    return (
-      age > 0n &&
-      age <= millisecondsAsNanos(entryScreen.maxAgeMs) &&
-      (ask - bid) * 20_000n <= (ask + bid) * BigInt(entryScreen.maxSpreadBps)
-    )
+    return (ask - bid) * 20_000n <= (ask + bid) * BigInt(entryScreen.maxSpreadBps)
   }
-  return { quotes, slots: entries.filter((s) => s.admitted && symbols(s).every(eligible)).map((s) => s.slot) }
+  const slots: number[] = [],
+    unavailable: number[] = []
+  for (const s of entries) {
+    if (!s.admitted) continue
+    const checks = symbols(s).map(check)
+    if (checks.includes(null)) unavailable.push(s.slot)
+    else if (checks.every(Boolean)) slots.push(s.slot)
+  }
+  return { quotes, slots, unavailable }
 }
+
+const blocked = (cut: Cut, s: Signal) => cut.skipped > 0 || cut.bars.empty || cut.gaps[s.sleeve] !== undefined
 
 export const quoteSymbols = (journal: Journal, cut: Cut) => [
   ...new Set([
-    ...(cut.late ? [] : entryNames(cut.entries)),
+    ...(cut.late ? [] : entryNames(cut.entries.filter((s) => !blocked(cut, s)))),
     ...journal.tickets
       .filter((t) => cut.exits.includes(t.slot))
       .flatMap((t) => t.entry?.map((leg) => leg.symbol) ?? []),
   ]),
 ]
 
-const mark = (quotes: Quotes, symbol: string, intent: number, units: Signal['units']): Leg | null => {
+const mark = (
+  journal: Journal,
+  at: number,
+  quotes: Quotes,
+  symbol: string,
+  intent: number,
+  units: Signal['units'],
+): Leg | null => {
   const quote = quotes[symbol]
-  if (quote == null) return null
+  if (quote == null || !validQuote(quote) || !Number.isSafeInteger(at) || at < journal.openMs) return null
+  const event = intradayInstantNanos(quote.at)
+  if (
+    event <= millisecondsAsNanos(at) ||
+    event > millisecondsAsNanos(Math.min(at + quoteWindowMs, closeTime(journal) - 1))
+  )
+    return null
   const price = intent > 0 ? quote.ask : quote.bid
   const shares = units === 'shares' ? intent : intent / price
   return { symbol, price, shares, quote }
+}
+
+// Validate both sides against the recorded admission before using persisted prices.
+export const closedAsRecorded = (journal: Journal, t: Ticket) => {
+  const attempt = t.exitAttempts[0]
+  if (
+    t.miss !== null ||
+    attempt?.status !== 'priced' ||
+    t.exitAttempts.length !== 1 ||
+    attempt.at <= t.decidedAt ||
+    !journal.cuts.some((c) => c.at === attempt.at && c.exits.includes(t.slot))
+  )
+    return false
+  const legs = symbols(t)
+  if (t.entry?.length !== legs.length || t.exit?.length !== legs.length) return false
+  return legs.every((symbol, i) => {
+    const buy = t.entry![i]!,
+      sell = t.exit![i]!
+    if (buy.symbol !== symbol || sell.symbol !== symbol) return false
+    const open = mark(
+      journal,
+      t.decidedAt,
+      { [symbol]: buy.quote },
+      symbol,
+      i === 0 ? t.intent : t.qqqShares,
+      i === 0 ? t.units : 'shares',
+    )
+    const close = mark(journal, attempt.at, { [symbol]: sell.quote }, symbol, -buy.shares, 'shares')
+    return (
+      open !== null &&
+      close !== null &&
+      open.price === buy.price &&
+      open.shares === buy.shares &&
+      close.price === sell.price &&
+      close.shares === sell.shares
+    )
+  })
 }
 
 const together = (legs: (Leg | null)[]) => (legs.every((leg): leg is Leg => leg !== null) ? legs : null)
@@ -158,9 +261,10 @@ const together = (legs: (Leg | null)[]) => (legs.every((leg): leg is Leg => leg 
 export const settleCut = (journal: Journal, cut: Cut, quotes: Quotes | null): Journal => {
   if ((journal.cuts.at(-1)?.through ?? -1) >= cut.through) return journal
   const { entries, exits, ...record } = cut
+  const admissions = entries.filter((s) => s.admitted).map((s) => ({ ...s }))
   const tickets = journal.tickets.map((t) => {
     if (!exits.includes(t.slot) || t.entry === null || t.exit !== null) return t
-    const exit = together(t.entry.map((leg) => mark(quotes ?? {}, leg.symbol, -leg.shares, 'shares')))
+    const exit = together(t.entry.map((leg) => mark(journal, cut.at, quotes ?? {}, leg.symbol, -leg.shares, 'shares')))
     return {
       ...t,
       exit,
@@ -179,12 +283,20 @@ export const settleCut = (journal: Journal, cut: Cut, quotes: Quotes | null): Jo
     }
   })
   for (const s of entries) {
-    const declined = !s.admitted ? 'no_capacity' : cut.late ? 'late' : quotes === null ? 'quote_failure' : null
+    const declined = !s.admitted
+      ? 'no_capacity'
+      : cut.late
+        ? 'late'
+        : blocked(cut, s)
+          ? 'data_gap'
+          : quotes === null
+            ? 'quote_failure'
+            : null
     const entry =
       declined === null
         ? together([
-            mark(quotes ?? {}, s.symbol, s.intent, s.units),
-            ...(s.qqqShares === 0 ? [] : [mark(quotes ?? {}, 'QQQ', s.qqqShares, 'shares')]),
+            mark(journal, cut.at, quotes ?? {}, s.symbol, s.intent, s.units),
+            ...(s.qqqShares === 0 ? [] : [mark(journal, cut.at, quotes ?? {}, 'QQQ', s.qqqShares, 'shares')]),
           ])
         : null
     tickets.push({
@@ -196,7 +308,7 @@ export const settleCut = (journal: Journal, cut: Cut, quotes: Quotes | null): Jo
       exitAttempts: [],
     })
   }
-  return { ...journal, cuts: [...journal.cuts, record], tickets }
+  return { ...journal, cuts: [...journal.cuts, { ...record, admissions, exits }], tickets }
 }
 
 export const score = (journal: Journal) =>
@@ -303,7 +415,7 @@ export const comparePrices = (journal: Journal, prices: AuditPrices) => {
     const quotes = prices[at]
     return together(
       ticket[phase]!.map(({ symbol, shares }) => {
-        const leg = mark(quotes ?? {}, symbol, shares, 'shares')
+        const leg = mark(journal, at, quotes ?? {}, symbol, shares, 'shares')
         if (leg === null)
           missing.push({ slot: ticket.slot, symbol, phase, reason: quotes == null ? 'quote_failure' : 'missing_quote' })
         return leg
