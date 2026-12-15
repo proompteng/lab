@@ -20,7 +20,13 @@ import torch
 
 from bayn_research.data.alpha31 import load_alpha31
 from bayn_research.data.etf_regime import DEV_END, ETFS, INTRADAY, SESSIONS
-from bayn_research.experiments.alpha31_formal import _write, incumbent_projection, recursive, shadow_lift
+from bayn_research.experiments.alpha31_formal import (
+    DISCOVERY_FEES,
+    _write,
+    incumbent_projection,
+    recursive,
+    shadow_lift,
+)
 from bayn_research.experiments.alpha31_gpu import develop, replay
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha27 import pack_intraday
@@ -296,7 +302,7 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
     builders = run_path(str(STRATEGY))["make_trials"](input_path)
     tape = OpeningReplay(data.dates, data.bars)
     outcomes = {
-        key: replay(tape, *build(data.dates, ETFS, daily, np.ones(len(data.dates), dtype=bool)), fees=(0, 5, 10))
+        key: replay(tape, *build(data.dates, ETFS, daily, np.ones(len(data.dates), dtype=bool)), fees=DISCOVERY_FEES)
         for key, build in builders.items()
     }
     registration = subprocess.check_output(
@@ -318,7 +324,7 @@ def score(source: Path, work: Path, checkpoint_path: Path) -> dict:
         data.baseline,
         data.bars,
         daily[..., 4],
-        {key: value.returns[0] for key, value in outcomes.items()},
+        outcomes,
         work,
         registration,
     )

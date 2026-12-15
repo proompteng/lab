@@ -125,7 +125,7 @@ def run(work: Path) -> None:
     fold_by_mask = {mask.tobytes(): fold for mask, fold in zip(masks[1:], folds, strict=True)}
     budget = _budget(study, masks)
     print(f"ALPHA-37 {props.name}, {n} sessions, {len(folds)} CPCV folds. Fit plan: {budget}", flush=True)
-    full_returns, fold_stats, checkpoints = {}, {}, {}
+    full_returns, full_turnover, fold_stats, checkpoints = {}, {}, {}, {}
     reference_bars = None
     tape = OpeningReplay(panel.dates, panel.bars)
     replays, probes, max_replay_delta = 0, 0, 0.0
@@ -152,6 +152,7 @@ def run(work: Path) -> None:
                 np.testing.assert_allclose(trial_returns.cpu().numpy(), host.returns, rtol=0, atol=5e-12)
                 if full:
                     full_returns[trial.label] = trial_returns
+                    full_turnover[trial.label] = host.turnover[FEES.index(0)]
                     checkpoints[trial.label] = active.checkpoint(targets)
                 else:
                     fold = fold_by_mask[train.tobytes()]
@@ -284,7 +285,8 @@ def run(work: Path) -> None:
     # Preserve the CUDA paths that passed day-by-day canonical replay parity.
     np.savez_compressed(
         work / "formal-returns.npz",
-        zero_fee=family[:, 0].cpu().numpy(),
+        zero_fee=family[:, FEES.index(0)].cpu().numpy(),
+        daily_turnover=np.stack([full_turnover[trial.label] for trial in GRID]),
         primary=(full_returns[PRIMARY.label][[FEES.index(fee) for fee in FOLD_FEES]].cpu().numpy()),
     )
     with zipfile.ZipFile(work / "evidence.zip", "x", zipfile.ZIP_DEFLATED) as evidence:

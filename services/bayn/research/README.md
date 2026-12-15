@@ -432,6 +432,27 @@ fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical e
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
 
+## Measure ALPHA-50 from the next open
+
+Use `bayn_research.studies.alpha50_forward.decide(panel, digest, checkpoint, at)` after the XNYS close and
+before the next open. The frozen primary uses the original development checkpoint, with no refit or broker access.
+Pass a timezone-aware timestamp and the SHA-256 of an NPZ with 440 consecutive completed sessions:
+
+- `dates` in ISO order and `symbols` in the original `STOCKS` order followed by SPY. Resolve corporate name changes by
+  issuer before building the panel.
+- `bars` with adjusted open, high, low, close, volume and VWAP for every symbol. Use NaN for an entire missing bar.
+- `quality` with the five point-in-time filing factors for each stock in `FACTORS` order. Follow the original filing
+  availability lag. Omit SPY from this array.
+
+Retain and verify each decision, panel digest and an independent storage timestamp before the open. The caller
+must verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
+
+At the close, call `mark(decisions, dates, STOCKS, bars)` with every recorded decision since inception, the
+preceding session and all subsequent sessions, and aligned adjusted stock bars. Ten equal slots start in cash.
+One slot rebalances at each open. The first day has at most 10% gross exposure. A missing quote defers the
+affected rebalance. A missing close on a held name makes the mark unavailable. Report one-way costs and overnight
+borrow separately from actual paper fills. This comparison cannot grant trading authority.
+
 ## Reproduce the Wave 4 IEX capacity audit
 
 This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the

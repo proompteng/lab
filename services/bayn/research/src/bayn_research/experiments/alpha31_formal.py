@@ -12,9 +12,13 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.data.etf_regime import ETFS, SECTORS
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.models.alpha31_etf_vol_dispersion import A_DEADBAND, B_HOLDINGS, SHY, TRIALS
 from bayn_research.playground.dev_pack import ROOT, check_dates
+from bayn_research.validation.portfolio import PortfolioPath
+
+DISCOVERY_FEES = (0, 5, 10)
 
 SCALE = 1_000_000
 EXPERIMENT = 25_000
@@ -211,9 +215,9 @@ def shadow_lift(
     }
 
 
-def recursive(dates, baseline, bars, volume, paths: Mapping[str, np.ndarray], work: Path, commit: str) -> dict:
+def recursive(dates, baseline, bars, volume, paths: Mapping[str, PortfolioPath], work: Path, commit: str) -> dict:
     check_dates(dates)
-    if tuple(paths) != TRIALS or not all(series.shape == dates.shape for series in paths.values()):
+    if tuple(paths) != TRIALS or not all(p.returns[0].shape == dates.shape for p in paths.values()):
         raise ValueError("recursive discovery requires every registered trial on the dev calendar")
     committed_at = subprocess.check_output(
         ["git", "show", "-s", "--format=%cI", commit], cwd=ROOT.parents[2], text=True
@@ -234,7 +238,7 @@ def recursive(dates, baseline, bars, volume, paths: Mapping[str, np.ndarray], wo
     [record] = json.loads(registry.read_bytes())["records"]
     adv = np.nanmedian(bars[..., 3] * volume, axis=0)
     results = {}
-    for key in TRIALS:
+    for i, key in enumerate(TRIALS):
         universe = holdings(key)
         reference_adv = min(float(adv[ETFS.index(s)]) for s in universe)
         manifest = {
@@ -267,8 +271,7 @@ def recursive(dates, baseline, bars, volume, paths: Mapping[str, np.ndarray], wo
             "manifest": manifest,
             "registeredCohort": cohort,
             "cpcvDesign": {"testGroups": 3, "purgeBars": 20, "embargoBars": 5},
-            "candidateReturns": paths[key].tolist(),
-            "familyReturnMatrix": [paths[trial].tolist() for trial in TRIALS],
+            **opening_paths(list(paths.values()), DISCOVERY_FEES, i),
             "incumbentSleeveReturns": baseline.T.tolist(),
             "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
             "totalTrialsEvaluated": len(TRIALS),
