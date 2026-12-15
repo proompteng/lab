@@ -46,3 +46,33 @@ def test_pead_lean_charges_impact_on_actual_trade_dates():
     assert net == pytest.approx(np.mean(result))
     assert ortho[1] == 703
     assert capacity == [1_000_000, 844, 281, 500_000]
+
+
+def test_formal_scoring_uses_each_arms_trades_and_only_the_zero_fee_return(tmp_path):
+    pytest.importorskip("torch")
+    from bayn_research.data.alpha34_equities import STOCKS
+    from bayn_research.experiments import alpha38_deliver as study
+
+    rng = np.random.default_rng(38)
+    sessions = 240
+    panel = study.Panel(
+        dates=np.arange(sessions),
+        symbols=STOCKS,
+        sectors=(),
+        bars=np.full((sessions, len(STOCKS), 5), [100, 100, 100, 100, 1_000_000]),
+        baseline=rng.normal(0, 0.005, (sessions, 2)),
+        accounting=np.empty(0),
+    )
+    traded = np.zeros((len(study.TRIALS), sessions))
+    traded[:, ::10] = np.arange(1, len(traded) + 1)[:, None] / len(traded)
+    gross = rng.normal(0, 0.005, traded.shape)
+    daily = gross[:, None] - np.array(study.FEES)[None, :, None] / 10_000 * traded[:, None]
+    results = study.recursive(panel, daily, traded, "HEAD", tmp_path)["evaluation"]
+    assert list(results) == list(study.TRIALS)
+    for i, result in enumerate(results.values()):
+        growth = result["logGrowth"]
+        cost = 5 * traded[i] + 15 * np.sqrt(250_000 / 100_000_000) * traded[i] ** 1.5
+        expected = np.log1p(gross[i] - cost / 10_000) - np.log1p(panel.baseline.mean(axis=1))
+        assert growth["meanDailyTurnover"] == pytest.approx(traded[i].mean())
+        assert growth["meanModeledPeriodCostBps"] == pytest.approx(cost.mean())
+        assert growth["incrementalLogGrowthMean"] == pytest.approx(expected.mean())
