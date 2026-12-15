@@ -2,7 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
-import { IntentState, OrderSide, OrderType } from '../execution/contracts'
+import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
@@ -170,6 +170,48 @@ const readReleaseFrontier = (
     Effect.map(([row]) => row),
   )
 
+// The feed can project our own accepted cancellation before the four-read proof starts.
+// Keep the event in the frontier count. A second event, including a second copy of this
+// one, still invalidates the proof at record, admission and submission.
+const projectedCancelMatches = (
+  sql: PgClient.PgClient,
+  latch: typeof LatchRows.value.Type,
+  intent: ProtectionReleaseBasis['protectionIntent'],
+) =>
+  Effect.gen(function* () {
+    const { command, trigger } = latch
+    const state = trigger.evidence.portfolio.brokerState
+    const prior = state.orders.find((o) => o.brokerOrderId === command.brokerOrderId)
+    if (
+      prior === undefined ||
+      prior.intentId !== command.intentId ||
+      prior.accountId !== command.accountId ||
+      (prior.parentBrokerOrderId === undefined &&
+        (!isOcoProtection(intent.protection) || prior.clientOrderId !== intent.clientOrderId)) ||
+      prior.quantityAtoms === undefined ||
+      (prior.status !== OrderStatus.New && prior.status !== OrderStatus.PartiallyFilled)
+    )
+      return false
+    const now = yield* currentUtcInstant
+    const [observed] = yield* sql`
+      SELECT 1 FROM broker_events e JOIN orders o USING (account_id,event_id)
+      WHERE e.account_id=${command.accountId} AND e.broker='ALPACA' AND e.event_kind='ORDER'
+        AND e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
+        AND e.occurred_at >= ${command.requestedAt}::timestamptz
+        AND o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz
+        AND e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz
+        AND o.status='CANCELED' AND o.intent_id=${command.intentId}
+        AND o.broker_order_id=${command.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
+        AND o.parent_broker_order_id IS NOT DISTINCT FROM ${prior.parentBrokerOrderId ?? null}
+        AND o.symbol=${prior.symbol}
+        AND o.side=${prior.side} AND o.order_type=${prior.orderType} AND o.time_in_force=${prior.timeInForce}
+        AND o.quantity_atoms=${prior.quantityAtoms}::numeric AND o.filled_quantity_atoms=${prior.filledQuantityAtoms}::numeric
+        AND o.limit_price_micros IS NOT DISTINCT FROM ${prior.limitPriceMicros ?? null}::numeric
+        AND o.stop_price_micros IS NOT DISTINCT FROM ${prior.stopPriceMicros ?? null}::numeric
+    `
+    return observed !== undefined
+  })
+
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
 export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =>
   Effect.gen(function* () {
@@ -205,10 +247,14 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
       frontier === undefined ||
       frontier.authorityGenerationHash !== stored.value.intent.authorityGenerationHash ||
       frontier.reconciliationId !== reconciliation.reconciliationId ||
-      frontier.brokerEvents !== '0' ||
       frontier.mutations !== '0' ||
       frontier.protectionCommands !== '1' ||
       !canonicalJsonEqualV1(frontier.latestCommand, latch.command)
+    )
+      return undefined
+    if (
+      frontier.brokerEvents !== '0' &&
+      (frontier.brokerEvents !== '1' || !(yield* projectedCancelMatches(sql, latch, stored.value.intent)))
     )
       return undefined
     const postedFills = yield* sql`
