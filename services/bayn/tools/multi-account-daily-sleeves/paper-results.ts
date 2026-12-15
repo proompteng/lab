@@ -1,6 +1,11 @@
 import { Effect } from 'effect'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
-import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import {
+  analyzeProfitability,
+  paperTouch,
+  type ClosedEpisode,
+} from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { measureReentries } from './reentry'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperFillQuotes } from './intraday-shadow/quotes'
@@ -37,7 +42,7 @@ export const compareFills = (session: AuditSession) =>
 
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
-  { input, executionQuality, daily, overnightCash }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  { input, executionQuality, daily, overnightCash, clocks }: Effect.Success<ReturnType<typeof readPaperDay>>,
 ) {
   const session = input.sessions[0]
   if (
@@ -47,7 +52,8 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     session.date !== daily.date
   )
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
-  const audit = analyzeProfitability(input)
+  const episodes: ClosedEpisode[] = []
+  const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
@@ -90,7 +96,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     })),
     sip: yield* compareFills(session),
   }
-  return { scorecard, intraday }
+  return { scorecard, intraday, reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks) }
 })
 
 export type IntradayResult = Effect.Success<ReturnType<typeof scorePaperDay>>['intraday']

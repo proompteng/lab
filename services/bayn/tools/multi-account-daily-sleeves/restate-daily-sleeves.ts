@@ -14,6 +14,7 @@ import {
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 
 import type { DailyReceipts, IntradayResult } from './paper-results'
+import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -175,6 +176,7 @@ export interface ScorecardRecord {
   readonly ranAt: string
   readonly scorecard?: unknown
   readonly intraday?: IntradayResult
+  readonly reentryDay?: ReentryDay | null
   readonly error?: string
 }
 
@@ -186,6 +188,7 @@ export interface DailySleevesStatus {
   readonly latestV3: SleeveReceiptRecord | null
   readonly latestScorecard: ScorecardRecord | null
   readonly scorecardRefresh: ScorecardRefresh | null
+  readonly reentry: ReentryStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -824,6 +827,36 @@ const refreshFailure = (record: ScorecardRecord, sessionDate: string) => {
     : 'Overnight broker cash does not match intraday net'
 }
 
+type ReentryStatus =
+  | NonNullable<ReturnType<typeof learnReentries>>['report']
+  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
+const reentryKey = 'reentry:' + reentryPolicy.hash
+const settleReentry = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const day = record.reentryDay
+  const intraday = record.intraday!
+  const complete =
+    day != null &&
+    day.date === intraday.date &&
+    day.netMicros === intraday.netRealizedMicros &&
+    !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+    !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+    !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+  const result = complete ? learnReentries(await ctx.get<ReentryTrack>(reentryKey), day, frozenAt, revision) : null
+  if (result !== null) ctx.set(reentryKey, result.track)
+  const status: ReentryStatus = result?.report ?? {
+    mode: 'shadow',
+    session: intraday.date,
+    blocked: complete ? 'continuity' : 'evidence',
+  }
+  ctx.set('latestReentry', status)
+  ctx.set(reentryKey + ':' + intraday.date, status)
+}
+
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
@@ -940,6 +973,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return { skipped: false, record }
     },
   ),
+  reentryResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<ReentryStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<ReentryStatus>(reentryKey + ':' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -1031,8 +1071,11 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       maxRetryAttempts: 1,
     })
     const error = refreshFailure(record, sessionDate)
-    if (error === null) storeScorecard(ctx, sessionDate, record)
     const finished = await ctx.date.now()
+    if (error === null) {
+      storeScorecard(ctx, sessionDate, record)
+      await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
+    }
     const retryAt = Date.parse(refresh.scheduledFor) + 10.5 * hourMs
     if (error !== null && finished < retryAt) {
       sendScorecardRefresh(ctx, { ...refresh, dueAt: new Date(retryAt).toISOString(), error }, finished)
@@ -1066,6 +1109,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       latestV3: paperReceiptStatus(await currentSleeveReceipt(ctx, 'v3')),
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
+      reentry: await ctx.get<ReentryStatus>('latestReentry'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }),
