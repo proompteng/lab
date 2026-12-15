@@ -46,8 +46,11 @@ jobs:
           changed_manifests="${RUNNER_TEMP}/changed-manifests.txt"
           git rev-parse --verify 'HEAD^1' >/dev/null
           git rev-parse --verify 'HEAD^2' >/dev/null
-          git diff --merge-base --find-renames --name-only --diff-filter=ACDMRTUXB 'HEAD^1' 'HEAD^2' > "${changed_files}"
-          git diff --merge-base --find-renames --name-only --diff-filter=ACMRTUXB 'HEAD^1' 'HEAD^2' > "${changed_manifests}"
+          changed_paths() {
+            git -c core.quotePath=false diff --merge-base --no-renames --name-only "$@" 'HEAD^1' 'HEAD^2'
+          }
+          changed_paths > "${changed_files}"
+          changed_paths --diff-filter=d > "${changed_manifests}"
           printf 'changed_files=%s\n' "${changed_files}" >> "${GITHUB_OUTPUT}"
           printf 'changed_manifests=%s\n' "${changed_manifests}" >> "${GITHUB_OUTPUT}"
 
@@ -776,9 +779,9 @@ jobs:
         run: |
           set -euo pipefail
           while IFS='=' read -r target result; do
-            affected="$(jq -er --arg target "${target}" '.[$target] | if type == "boolean" then tostring else error("Missing PR impact decision: \($target)") end' <<< "${AFFECTED}")"
+            selected="$(jq -er --arg target "${target}" '.[$target] | if type == "boolean" then tostring else error("Missing PR impact decision: \($target)") end' <<< "${AFFECTED}")"
             expected=skipped
-            if [[ "${affected}" == true ]]; then expected=success; fi
+            if [[ "${selected}" == true ]]; then expected=success; fi
             if [[ "${result}" != "${expected}" ]]; then
               echo "PR service validation failed: ${target}=${result}, expected=${expected}" >&2
               exit 1
