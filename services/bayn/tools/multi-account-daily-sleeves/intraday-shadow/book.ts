@@ -1,5 +1,7 @@
 import { planIntradayExit, replayIntradayCore, type IntradayTape } from '@/src/strategy/deterministic-intraday-core'
 import { intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
+import { currentEquityMarketProfile } from '@/src/jev/markets'
+import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import type { ShadowQuote } from './quotes'
 
 export const shadowSleeves = ['W92-06', 'W81-01', 'W9-1'] as const
@@ -47,6 +49,7 @@ export interface Cut extends Decisions {
   bars: { expected: number; missing: number; empty: boolean }
   late: boolean
   skipped: number
+  screen: ReturnType<typeof screenEntries>
 }
 
 export interface Journal {
@@ -109,11 +112,32 @@ export const decide = (
   return { entries, exits }
 }
 
+const symbols = (signal: Signal) => (signal.qqqShares === 0 ? [signal.symbol] : [signal.symbol, 'QQQ'])
+export const entryNames = (entries: Signal[]) => [...new Set(entries.filter((s) => s.admitted).flatMap(symbols))]
+export const entryScreen = { maxAgeMs: 1000, maxSpreadBps: currentEquityMarketProfile.maximumEntrySpreadBps } as const
+
+// Freeze admission before either feed's forward window. The faster SIP mark may
+// predate the first forward IEX quote, which therefore cannot be used as a filter.
+export const screenEntries = (entries: Signal[], at: number, quotes: Quotes | null) => {
+  if (quotes === null) return null
+  const eligible = (symbol: string) => {
+    const q = quotes[symbol]
+    if (q == null) return false
+    const age = millisecondsAsNanos(at) - intradayInstantNanos(q.at)
+    const bid = micros(q.bid),
+      ask = micros(q.ask)
+    return (
+      age > 0n &&
+      age <= millisecondsAsNanos(entryScreen.maxAgeMs) &&
+      (ask - bid) * 20_000n <= (ask + bid) * BigInt(entryScreen.maxSpreadBps)
+    )
+  }
+  return { quotes, slots: entries.filter((s) => s.admitted && symbols(s).every(eligible)).map((s) => s.slot) }
+}
+
 export const quoteSymbols = (journal: Journal, cut: Cut) => [
   ...new Set([
-    ...cut.entries
-      .filter((s) => s.admitted && !cut.late)
-      .flatMap((s) => (s.qqqShares === 0 ? [s.symbol] : [s.symbol, 'QQQ'])),
+    ...(cut.late ? [] : entryNames(cut.entries)),
     ...journal.tickets
       .filter((t) => cut.exits.includes(t.slot))
       .flatMap((t) => t.entry?.map((leg) => leg.symbol) ?? []),

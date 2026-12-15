@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
 import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
-import { auditPrices, comparePrices, decide, quoteSymbols, score, settleCut, type Journal } from './book'
+import { auditPrices, comparePrices, decide, quoteSymbols, score, screenEntries, settleCut, type Journal } from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
+
+import { measureChallenge } from './paired-session'
 
 const day = panel(210)
 const session = { session: day.session, openMs: Date.parse('2026-11-27T14:30:00Z'), minutes: 210 as const }
@@ -21,6 +23,7 @@ const decision = (through: number, journal = blank, tape = day) => ({
   bars: coverage({ one: tape.one, five: tape.core }),
   late: false,
   skipped: 0,
+  screen: null,
 })
 const q = (at: number, bid: number, ask: number) => ({
   at: new Date(at + 130).toISOString(),
@@ -170,4 +173,56 @@ test('consolidated pricing compares the same shares and excludes both sides of a
   expect(absent.legs).toEqual([])
   expect(absent.missing.filter(({ reason }) => reason === 'quote_failure')).toHaveLength(3)
   expect(score(marked)[0]?.closed).toBe(3)
+})
+
+test('checks all legs before the decision and never uses a future IEX quote to qualify a faster SIP mark', () => {
+  const start = decision(1)
+  const endAt = decision(59).at
+  const terminal = decision(day.minutes - 2)
+  const run = (hedgeAsk: number, ms = -700) => {
+    const screen = screenEntries(start.entries, start.at, {
+      AMD: q(start.at - 500, 100.98, 101),
+      QQQ: q(start.at + ms, 100, hedgeAsk),
+    })
+    const live = settleCut(
+      blank,
+      { ...start, screen },
+      { AMD: q(start.at + 2000, 100.98, 101), QQQ: q(start.at + 2000, 100, 102) },
+    )
+    const end = decision(59, live)
+    const closed = settleCut(live, end, { AMD: q(end.at, 101, 115), QQQ: q(end.at, 85, 105) })
+    return settleCut(closed, { ...terminal, entries: [], exits: [] }, {})
+  }
+  const audit = {
+    [start.at]: { AMD: q(start.at, 93, 121), QQQ: q(start.at, 100, 104) },
+    [endAt]: { AMD: q(endAt, 99, 100), QQQ: q(endAt, 101, 102) },
+  }
+  const normal = run(100.01)
+  const paired = comparePrices(normal, audit)
+  const marks = measureChallenge(normal, audit).marks
+  const filteredMark = marks['W9-1-tight']
+  expect(filteredMark?.trades).toBe(1)
+  expect(filteredMark?.iexBps).toBe(paired.iex[2]!.stress5Bps!)
+  expect(filteredMark?.sipBps).toBe(paired.sip[2]!.stress5Bps!)
+  expect(marks['W9-1']).toEqual(marks['W9-1-tight'])
+  expect(normal.cuts[0]!.screen?.slots).toEqual([24])
+  expect(run(100.01, -130).cuts[0]!.screen?.slots).toEqual([])
+  expect(run(100.01, -1140).cuts[0]!.screen?.slots).toEqual([])
+  expect(screenEntries(start.entries, start.at, null)).toBeNull()
+  expect(screenEntries(start.entries, start.at, { AMD: q(start.at - 140, 100.98, 101) })?.slots).toEqual([])
+  expect(
+    measureChallenge({ ...normal, cuts: normal.cuts.map((c) => ({ ...c, screen: null })) }, audit).marks['W9-1-tight'],
+  ).toBeNull()
+  const wide = run(100.1)
+  const filtered = measureChallenge(wide, audit)
+  expect(filtered.marks['W9-1-tight']).toEqual({ trades: 0, iexBps: 0, sipBps: 0 })
+  expect(filtered.marks['W9-1']?.trades).toBe(1)
+  expect(measureChallenge(normal, {}).marks['W9-1-tight']).toBeNull()
+  expect(measureChallenge(wide, {}).marks['W9-1']).toBeNull()
+  expect(measureChallenge(wide, {}).marks['W9-1-tight']?.trades).toBe(0)
+  expect(measureChallenge({ ...normal, cuts: normal.cuts.slice(0, -1) }, audit).marks['W9-1']).toBeNull()
+  expect(
+    measureChallenge({ ...normal, cuts: normal.cuts.map((c) => ({ ...c, late: true })) }, audit).marks['W9-1'],
+  ).toBeNull()
+  expect(measureChallenge(normal, audit)).toEqual({ session: day.session, marks })
 })
