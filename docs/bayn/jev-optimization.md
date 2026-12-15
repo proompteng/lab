@@ -59,6 +59,10 @@ zero. Check `BaynResearchWorkerStale` and worker telemetry separately before int
   Inspect the existing projector and ledger verification. Zero lag means no pending priced receipt, not that unknown
   allocations have been resolved. The warning retains the greater-than-300-second threshold and ten-minute hold.
 
+Use `max by (reason) (bayn_research_unpriced_by_reason)` for completed attempts missing an allocation, incomplete
+attempts and unexplained receipts. `max(bayn_research_last_unpriced_timestamp_seconds)` gives the newest retained
+unpriced timestamp in Unix seconds, or zero if none exist.
+
 For a bounded read-only diagnosis, use the existing authorized database connection and retain only aggregate results:
 
 ```sql
@@ -81,6 +85,10 @@ ROLLBACK;
 Do not clear the warning by deleting receipts, changing their immutable run or cost hashes, substituting zero cost,
 manually marking expenses verified, or retrying inference. A new priced registration needs the original source evidence
 hash, its effective interval, the declared reserved-capacity allocation and a positive rate covering its attempt.
+From `services/bayn`, run `bun tools/jev/autoresearch/cli.ts editor <rate.json> <source-evidence>` with a
+`costBasis` object and the original bytes matching its `sourceEvidenceHash`. Omitting both files creates an
+unpriced diagnostic. Registration checks the effective interval against the actual request.
+
 Historical attribution requires separately reviewed evidence that preserves the original unknown receipt; this runbook
 does not authorize financial postings or invent a recovery mechanism. The alert covers the retained research-inference
 store, not every external study artifact. Its absence would not establish an all-cost or economically qualified result.

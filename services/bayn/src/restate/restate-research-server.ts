@@ -2,6 +2,8 @@ import { OtlpMetrics, OtlpSerialization } from 'effect/observability'
 import {
   researchHeartbeat,
   researchUnpriced,
+  researchUnpricedReason,
+  researchLastUnpriced,
   researchPendingExpenses,
   researchExpenseLag,
   researchAmbiguous,
@@ -71,6 +73,16 @@ export const researchServerProgram = Effect.gen(function* () {
           Effect.flatMap((row) =>
             Effect.all([
               Metric.update(researchUnpriced, row.unpriced),
+              Metric.update(researchLastUnpriced, row.lastUnpriced),
+              Metric.update(
+                Metric.withAttributes(researchUnpricedReason, { reason: 'missing_allocation' }),
+                row.unallocated,
+              ),
+              Metric.update(Metric.withAttributes(researchUnpricedReason, { reason: 'incomplete' }), row.unsuccessful),
+              Metric.update(
+                Metric.withAttributes(researchUnpricedReason, { reason: 'unexplained' }),
+                row.unpriced - row.unallocated - row.unsuccessful,
+              ),
               Metric.update(researchPendingExpenses, row.pending),
               Metric.update(researchExpenseLag, row.lag),
               Metric.update(researchAmbiguous, row.ambiguous),
