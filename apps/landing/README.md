@@ -313,17 +313,31 @@ The mocked desktop tests run independently with four workers in CI and two local
 once and serves it for both the mocked browser suite and real acceptance fixtures, avoiding a second development
 compilation. The real editor fixture restores compiled Rust dependencies from a toolchain and dependency keyed cache.
 PR browser validation uses hosted Ubuntu capacity instead of competing with native image builds on ARC.
-Failure screenshots remain enabled; video and traces are recorded on the first retry instead of encoding discarded
-videos for passing tests. Frontend-only PRs skip the VM image workflow; main still builds and validates the coordinated
-Tengri and Nanoagent release pair.
+Playwright keeps a screenshot and trace on failure. Frontend-only PRs skip the VM image workflow.
+Main still builds and validates the coordinated Tengri and Nanoagent release pair.
 
 ```sh
 cd apps/landing
 bunx tsc --noEmit
 bun run lint:oxlint
-bun test src/lib/tengri
+bun run test
 bun run build
 ```
+
+### Replay a desktop interaction
+
+From `apps/landing`, run one flow against a fresh local Next.js server with the mock workspace.
+Finder rejects a 256-byte folder name without sending a create request. The test then creates the folder
+with a valid name, renames it, finds it in search, and deletes it.
+
+```sh
+bunx playwright install chromium
+evidence=$(mktemp -d)
+TENGRI_PLAYWRIGHT_PORT=4174 bun run test:e2e --grep 'validates and persists Finder changes' --trace on --output "$evidence"
+bunx playwright show-trace "$evidence"/*/trace.zip
+```
+
+Use `bun run test:e2e --list` to find other flows. The trace includes the page at each action and the network requests.
 
 ## VS Code in the desktop
 
