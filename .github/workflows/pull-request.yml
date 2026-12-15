@@ -414,6 +414,7 @@ jobs:
               bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter reviseur
               bun run --cwd apps/reviseur lint:oxlint
               bun run --cwd apps/reviseur lint:oxlint:type
+              bun run --cwd apps/reviseur typecheck
               bun run --cwd apps/reviseur build
               ;;
             root-scripts)
@@ -663,12 +664,15 @@ jobs:
 
   torghut:
     name: Torghut CI
-    if: github.event_name == 'merge_group'
+    needs: plan
+    if: ${{ needs.plan.result == 'success' && (github.event_name == 'merge_group' || contains(fromJSON(needs.plan.outputs.delegated), 'torghut-ci')) }}
     permissions:
       actions: read
       contents: read
       pull-requests: read
     uses: ./.github/workflows/torghut-ci.yml
+    with:
+      changed_files_json: ${{ needs.plan.outputs.changed_files }}
 
   torghut-schema:
     name: Torghut ClickHouse schema
@@ -742,10 +746,18 @@ jobs:
             echo "Landing validation failed: landing=${LANDING_RESULT}, expected=${LANDING_EXPECTED}" >&2
             exit 1
           fi
-          if [[ "${AGENTS_RESULT}" != success && ( "${FULL_VALIDATION}" == true || "${AGENTS_RESULT}" != skipped ) ]]; then
-            echo "Agents validation failed: agents=${AGENTS_RESULT}" >&2
+          require_delegated() {
+            local workflow="$1" result="$2"
+            if [[ "${result}" == success ]]; then return; fi
+            if [[ "${FULL_VALIDATION}" == false && "${result}" == skipped ]] &&
+              jq -e --arg workflow "${workflow}" 'type == "array" and index($workflow) == null' <<< "${DELEGATED}" >/dev/null; then
+              return
+            fi
+            echo "Delegated validation failed: ${workflow}=${result}" >&2
             exit 1
-          fi
+          }
+          require_delegated agents-ci "${AGENTS_RESULT}"
+          require_delegated torghut-ci "${TORGHUT_RESULT}"
           if [[ "${FULL_VALIDATION}" == true && "${BAYN_RESULT}" != success ]]; then
             echo "Bayn validation failed: bayn=${BAYN_RESULT}" >&2
             exit 1
@@ -758,7 +770,7 @@ jobs:
             echo "Tooling validation failed: buf=${BUF_RESULT}, scripts=${SCRIPTS_RESULT}" >&2
             exit 1
           fi
-          if [[ "${FULL_VALIDATION}" == true && ( "${TORGHUT_RESULT}" != success || "${TORGHUT_SCHEMA_RESULT}" != success || "${TORGHUT_NOTEBOOKS_RESULT}" != success ) ]]; then
+          if [[ "${FULL_VALIDATION}" == true && ( "${TORGHUT_SCHEMA_RESULT}" != success || "${TORGHUT_NOTEBOOKS_RESULT}" != success ) ]]; then
             echo "Torghut validation failed: core=${TORGHUT_RESULT}, schema=${TORGHUT_SCHEMA_RESULT}, notebooks=${TORGHUT_NOTEBOOKS_RESULT}" >&2
             exit 1
           fi
