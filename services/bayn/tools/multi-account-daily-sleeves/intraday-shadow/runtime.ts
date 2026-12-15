@@ -4,14 +4,18 @@ import { isIsoDate } from '@/src/schemas'
 import { utcDateFromEpochMillis } from '@/src/time'
 import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
 import type { ShadowBars } from './market'
+import { openChallenge, closeChallenge, challenge, type Track, type ChallengePlan } from './challenge'
+import { summarize, measureChallenge } from './paired-session'
 import { ShadowQuoteError } from './quotes'
 import {
   auditPrices,
   comparePrices,
   type AuditPrices,
   decide,
+  entryScreen,
+  entryNames,
+  screenEntries,
   quoteSymbols,
-  score,
   settleCut,
   shadowSleeves,
   type Cut,
@@ -49,6 +53,48 @@ const noRetry = { maxRetryAttempts: 1 }
 const resultKey = (date: string) => 'result:' + date
 const auditKey = (date: string) => 'audit:' + date
 const priorKey = (i: number) => 'prior:' + i
+const trialKey = (date: string) => 'challenge:' + date
+type Trial = {
+  plan: ChallengePlan
+  close: ReturnType<typeof closeChallenge>['close'] | null
+  failure: 'unbound' | null
+}
+
+const register = async (ctx: Context, window: Window, revision: string) => {
+  const { day, previous } = window
+  const key = trialKey(day.session)
+  if ((await ctx.get(key)) !== null) return
+  const track = await ctx.get<Track>('challenge')
+  const plan = openChallenge(track, {
+    session: day.session,
+    previous: previous.at(-1)!.session,
+    openMs: day.openMs,
+    now: await ctx.date.now(),
+    revision,
+  })
+  ctx.set(key, { plan, close: null, failure: null } satisfies Trial)
+}
+
+const conclude = async (ctx: Context, session: string, journal: Journal | null, prices: AuditPrices) => {
+  const key = trialKey(session)
+  const trial = await ctx.get<Trial>(key)
+  if (trial === null || trial.plan.blocked !== null || trial.close !== null || trial.failure !== null) return
+  const track = await ctx.get<Track>('challenge')
+  try {
+    const frame =
+      journal === null
+        ? { session, marks: Object.fromEntries(challenge.members.map((m) => [m.id, null])) }
+        : measureChallenge(journal, prices)
+    const result = closeChallenge(track, trial.plan, frame)
+    ctx.set('challenge', result.track)
+    ctx.set(key, { ...trial, close: result.close } satisfies Trial)
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+    // A changed contract must not rewrite an already frozen plan or block the original books.
+    ctx.console.error('Shadow challenge cannot bind closing evidence', session)
+    ctx.set(key, { ...trial, failure: 'unbound' } satisfies Trial)
+  }
+}
 const alarm = restate.serde.json.schema<number>({ type: 'integer' })
 
 const arm = async (ctx: Context, due: number) => {
@@ -198,6 +244,8 @@ export const shadowHandlers = (market: Market) => {
       requireOwner(ctx)
       const next = await ctx.get<number>('next')
       const now = await ctx.date.now()
+      const window = await ctx.get<Window>('window')
+      if (window !== null && now < window.day.openMs) await register(ctx, window, market.revision)
       return next === null || next < now - 2 * minuteMs ? arm(ctx, now) : next
     },
     tick: async (ctx: Context, scheduled: number) => {
@@ -220,8 +268,9 @@ export const shadowHandlers = (market: Market) => {
             const prices = await auditPrices(result, (at, names) =>
               consolidated(ctx, market, signal, names, at, closeTime(day)),
             )
+            await conclude(ctx, day.session, result, prices)
             ctx.set(auditKey(day.session), { prices, at: await ctx.date.now() })
-          }
+          } else if (result === null) await conclude(ctx, day.session, null, {})
         }
         if (window === null || now >= closeTime(window.day)) {
           const calendar = await ctx.run(
@@ -242,12 +291,14 @@ export const shadowHandlers = (market: Market) => {
           ctx.clear('fault')
         }
         const { day } = window
+        const current = await ctx.get<Warm>('warm')
+        if (current === null) await register(ctx, window, market.revision)
         if (now < day.openMs - preOpenMs) {
           await arm(ctx, day.openMs - preOpenMs)
           return
         }
         stage = 'warmup'
-        const warm = (await ctx.get<Warm>('warm')) ?? (await prepare(ctx, market, window, signal))
+        const warm = current ?? (await prepare(ctx, market, window, signal))
         const journal = await ctx.get<Journal>(resultKey(day.session))
         if (journal === null || journal.historyHash !== warm.hash) throw new RangeError('Inconsistent daily result')
         const after = journal.cuts.at(-1)?.through ?? -1
@@ -287,10 +338,34 @@ export const shadowHandlers = (market: Market) => {
           )
         const decisions = (await compute()) ?? (await compute(await hydrate(ctx, warm)))
         if (decisions === null) throw new RangeError('Missing frozen priors')
+        const names = entryNames(decisions.entries)
+        let indications = null
+        if (names.length > 0) {
+          const throughMs = await ctx.date.now()
+          indications = await ctx.run(
+            'entry-screen',
+            async () => {
+              try {
+                return await market.quotes(
+                  names,
+                  throughMs - entryScreen.maxAgeMs,
+                  throughMs,
+                  AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
+                )
+              } catch (error) {
+                if (signal.aborted) throw error
+                return null
+              }
+            },
+            noRetry,
+          )
+          if (indications === null) ctx.console.warn('Shadow spread screen unavailable', throughMs)
+        }
         // The clock is millisecond-granular. Start at the next whole millisecond to exclude the decision bucket.
         const at = (await ctx.date.now()) + 1
         const cut = {
           ...decisions,
+          screen: screenEntries(decisions.entries, at, indications),
           through,
           at,
           bars,
@@ -322,6 +397,8 @@ export const shadowHandlers = (market: Market) => {
         mode: 'shadow',
         feed: shadowKey,
         sleeves: shadowSleeves,
+        policy: challenge,
+        challenge: window === null ? null : await ctx.get<Trial>(trialKey(window.day.session)),
         day: window?.day ?? null,
         historyHash: warm?.hash ?? null,
         next: await ctx.get<number>('next'),
@@ -336,30 +413,13 @@ export const shadowHandlers = (market: Market) => {
         throw new restate.TerminalError('Invalid session')
       const journal = await ctx.get<Journal>(resultKey(input.session))
       if (journal === null) return null
-      const missedCuts = journal.cuts.reduce((sum, c) => sum + c.skipped, 0)
-      const lateCuts = journal.cuts.filter((c) => c.late).length
-      const missingBars = journal.cuts.reduce((sum, c) => sum + c.bars.missing, 0)
-      const expectedBars = journal.cuts.reduce((sum, c) => sum + c.bars.expected, 0)
-      const emptyCuts = journal.cuts.filter((c) => c.bars.empty).length
-      const scores = score(journal)
       const audit = await ctx.get<{ prices: AuditPrices; at: number }>(auditKey(input.session))
       return {
         mode: 'shadow',
         feed: shadowKey,
         ...journal,
-        scores,
-        missedCuts,
-        lateCuts,
-        missingBars,
-        expectedBars,
-        emptyCuts,
-        complete:
-          journal.cuts.at(-1)?.through === journal.minutes - 2 &&
-          missedCuts === 0 &&
-          lateCuts === 0 &&
-          emptyCuts === 0 &&
-          scores.every((s) => s.open === 0) &&
-          journal.tickets.every((t) => !t.admitted || t.entry !== null),
+        ...summarize(journal),
+        challenge: await ctx.get<Trial>(trialKey(input.session)),
         comparison: audit === null ? null : { ...comparePrices(journal, audit.prices), at: audit.at },
       }
     }),
