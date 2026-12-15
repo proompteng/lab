@@ -852,7 +852,7 @@ const makeStore = Effect.gen(function* () {
               onNone: () => ({ _tag: 'NotEligible' }) as const,
               onSome: (current) =>
                 current.receipt === undefined
-                  ? rows[0]?.inserted
+                  ? rows[0]?.inserted === true
                     ? ({ _tag: 'New', command: current.command } as const)
                     : ({
                         _tag: 'PendingUnknown',
