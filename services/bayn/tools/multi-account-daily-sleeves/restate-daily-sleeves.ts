@@ -13,6 +13,7 @@ import {
   type PaperExecutionObservation,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 
+import type { DailyReceipts, IntradayResult } from './paper-results'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -173,6 +174,7 @@ export interface ScorecardRecord {
   readonly ok: boolean
   readonly ranAt: string
   readonly scorecard?: unknown
+  readonly intraday?: IntradayResult
   readonly error?: string
 }
 
@@ -230,15 +232,7 @@ export interface DailySleevesRuntime {
   readonly runCore: (signal: AbortSignal) => Promise<SleeveReceiptRecord>
   readonly canary: PaperSleeveRuntimeOps
   readonly v3: PaperSleeveRuntimeOps
-  readonly runScorecard: (
-    receipts: {
-      readonly sessionDate?: string
-      readonly core?: unknown
-      readonly canary?: unknown
-      readonly v3?: unknown
-    },
-    signal: AbortSignal,
-  ) => Promise<ScorecardRecord>
+  readonly runScorecard: (receipts: DailyReceipts, signal: AbortSignal) => Promise<ScorecardRecord>
 }
 
 const receiptSession = (receipt: unknown): string | null => {
@@ -733,6 +727,8 @@ const executeDailySession = async (
     { maxRetryAttempts: 1 },
   )
   ctx.set(stateKeys.latestScorecard, latestScorecard)
+  if (latestScorecard.ok && latestScorecard.intraday?.date === sessionDate)
+    ctx.set('intraday:' + sessionDate, latestScorecard.intraday)
 
   const lastRunAt = new Date(await ctx.date.now()).toISOString()
   ctx.set(stateKeys.lastRunAt, lastRunAt)
@@ -867,6 +863,21 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
           ctx.set(openingReceiptKey, { ...opening, record: withObservation(opening.record) })
       }
       return { skipped: false, record }
+    },
+  ),
+  intradayResult: restate.handlers.object.shared(
+    {
+      input: restate.serde.json.schema<{ session: string }>({
+        type: 'object',
+        additionalProperties: false,
+        required: ['session'],
+        properties: { session: { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' } },
+      }),
+    },
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<IntradayResult | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<IntradayResult>('intraday:' + input.session)
     },
   ),
   paperExecution: restate.handlers.object.shared(

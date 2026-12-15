@@ -233,12 +233,40 @@ const controllerWindow = ({ calendar, expectedSession, asOf, controller }: Sessi
   return { ...window, passes: completions.length, longestGapMs: Math.max(longestGapMs, tail) }
 }
 
-const auditSession = (session: Session) => {
+const executionBook = (session: Session) => {
   const orderById = new Map(session.orders.map((order) => [order.id, order]))
-  const entryById = new Map(session.entries.map((entry) => [entry.id, entry]))
   const fills = session.fills.toSorted((a, b) => compareIntradayInstants(a.at, b.at) || byKey(a.id, b.id))
-  const fillsByOrder = group(fills, ({ orderId }) => orderId)
   const symbolFills = group(fills, ({ symbol }) => symbol)
+  const boundOrder = (fill: Fill) => {
+    const order = orderById.get(fill.orderId)
+    return order?.symbol === fill.symbol && order.side === fill.side ? order : undefined
+  }
+
+  return { orderById, fills, symbolFills, boundOrder }
+}
+
+// This comparison has no effect on the recorded evidence, audit hash or qualification.
+export const paperTouch = (session: Session, book: readonly Quote[]) => {
+  const { fills, symbolFills, boundOrder } = executionBook(session)
+  const quotes = group(
+    book.toSorted((a, b) => compareIntradayInstants(a.at, b.at)),
+    (q) => q.symbol,
+  )
+  const { repricedNetRealizedMicros: _, ...touch } = sipFillSensitivity(
+    fills,
+    symbolFills,
+    quotes,
+    boundOrder,
+    session.calendar,
+    null,
+  )
+  return touch
+}
+
+const auditSession = (session: Session) => {
+  const { orderById, fills, symbolFills, boundOrder } = executionBook(session)
+  const entryById = new Map(session.entries.map((entry) => [entry.id, entry]))
+  const fillsByOrder = group(fills, ({ orderId }) => orderId)
   const openingQty = new Map(
     session.openingPositions.map(({ symbol, quantityAtoms }) => [symbol, BigInt(quantityAtoms)]),
   )
@@ -246,10 +274,6 @@ const auditSession = (session: Session) => {
     if (order === undefined || order.entryId === null || order.parentId !== null || order.protective) return undefined
     const entry = entryById.get(order.entryId)
     return entry?.symbol === order.symbol && entry.side === order.side ? entry : undefined
-  }
-  const boundOrder = (fill: Fill) => {
-    const order = orderById.get(fill.orderId)
-    return order?.symbol === fill.symbol && order.side === fill.side ? order : undefined
   }
   const ordersByEntry = group(session.orders, (order) => entryFor(order)?.id ?? '')
   const quotes = group(
