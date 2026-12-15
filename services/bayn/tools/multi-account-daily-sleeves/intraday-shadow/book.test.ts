@@ -519,6 +519,32 @@ test('checks all legs before the decision and never uses a future IEX quote to q
   expect(skip.action).toBe('skip')
   expect(skip.comparison?.delta.iexBps).toBe(-skip.comparison!.control.iexBps)
   expect(skip.comparison?.delta.sipBps).toBe(-skip.comparison!.control.sipBps)
+  const changed = { revision: 'e'.repeat(40) }
+  for (const [journal, reason] of [
+    [broken(9, changed), 'revision'],
+    [broken(15, { skipped: 1 }), 'clock'],
+    [broken(9, { bars: { ...normal.cuts[9]!.bars, empty: true } }), 'bars'],
+    [{ ...normal, cuts: normal.cuts.slice(0, -1) }, 'clock'],
+  ] satisfies [Journal, 'revision' | 'clock' | 'bars'][]) {
+    expect(reviewAdmissions(journal, at, audit)).toEqual([{ ...reviewed, reason, comparison: null }])
+    expect(Object.values(measureChallenge(journal, audit).marks).every((m) => m === null)).toBe(true)
+  }
+  for (const journal of [broken(0, changed), broken(1, changed)]) {
+    expect(reviewAdmissions(journal, at, null)[0]).toMatchObject({ action: null, reason: 'revision', comparison: null })
+  }
+  expect(reviewAdmissions(normal, { ...at, openMs: at.openMs + 1 }, null)[0]).toMatchObject({
+    action: null,
+    reason: 'clock',
+    comparison: null,
+  })
+  for (const original of [wide, run(100.01, -1140)]) {
+    const interrupted = structuredClone(original)
+    Object.assign(interrupted.cuts[9]!, changed)
+    const decision = reviewAdmissions(original, at, null)[0]!
+    expect(reviewAdmissions(interrupted, at, null)).toEqual([
+      { ...decision, reason: decision.action === null ? 'indication' : 'revision', comparison: null },
+    ])
+  }
   // A later unrelated gap cannot erase this comparison or create a qualifying session.
   const later = broken(61, { gaps: { 'W9-1': ['COIN'] } })
   expect(measureChallenge(later, audit).marks['W9-1']).toBeNull()
@@ -527,8 +553,6 @@ test('checks all legs before the decision and never uses a future IEX quote to q
   for (const [journal, reason] of [
     [broken(20, { gaps: { 'W9-1': ['AMD'] } }), 'bars'],
     [broken(1, { gaps: { 'W9-1': ['COIN'] } }), 'bars'],
-    [broken(15, { skipped: 1 }), 'clock'],
-    [broken(9, { revision: 'e'.repeat(40) }), 'revision'],
     [forged, 'indication'],
     [run(100.01, -1140), 'indication'],
     [run(100.01, 0), 'indication'],
@@ -537,7 +561,6 @@ test('checks all legs before the decision and never uses a future IEX quote to q
     [{ ...normal, tickets: normal.tickets.concat(normal.tickets) }, 'execution'],
     [{ ...normal, tickets: normal.tickets.map((t) => ({ ...t, intent: -t.intent })) }, 'execution'],
     [broken(59, { exits: [] }), 'execution'],
-    [{ ...normal, cuts: normal.cuts.slice(0, -1) }, 'clock'],
   ] satisfies [Journal, string][]) {
     expect(reviewAdmissions(journal, at, audit)[0]).toMatchObject({ reason, comparison: null })
   }
