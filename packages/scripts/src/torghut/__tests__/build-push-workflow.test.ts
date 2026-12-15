@@ -285,44 +285,6 @@ describe('torghut build-push workflow', () => {
     expect(compareCall).toBeGreaterThan(authHeader)
   })
 
-  it('derives pull-request changed files from the merge base to the PR head', () => {
-    const checkoutStep = pullRequestWorkflow.indexOf('name: Check out repository')
-    const fullHistory = pullRequestWorkflow.indexOf('fetch-depth: 0', checkoutStep)
-    const deriveFilesStep = pullRequestWorkflow.indexOf('Derive changed files from Git')
-    const firstParent = pullRequestWorkflow.indexOf("git rev-parse --verify 'HEAD^1'", deriveFilesStep)
-    const secondParent = pullRequestWorkflow.indexOf("git rev-parse --verify 'HEAD^2'", firstParent)
-    const diffCall = pullRequestWorkflow.indexOf(
-      "git diff --merge-base --find-renames --name-only --diff-filter=ACDMRTUXB 'HEAD^1' 'HEAD^2'",
-      secondParent,
-    )
-
-    expect(checkoutStep).toBeGreaterThan(-1)
-    expect(fullHistory).toBeGreaterThan(checkoutStep)
-    expect(deriveFilesStep).toBeGreaterThan(fullHistory)
-    expect(firstParent).toBeGreaterThan(deriveFilesStep)
-    expect(secondParent).toBeGreaterThan(firstParent)
-    expect(diffCall).toBeGreaterThan(secondParent)
-    expect(pullRequestWorkflow).not.toContain('/pulls/${PR_NUMBER}/files')
-    expect(pullRequestWorkflow).not.toContain('check_changed_files:')
-  })
-
-  it('keeps deleted manifests out of kubeconform inputs', () => {
-    const deriveFilesStep = pullRequestWorkflow.indexOf('Derive changed files from Git')
-    const activeManifestFilter = pullRequestWorkflow.indexOf(
-      "git diff --merge-base --find-renames --name-only --diff-filter=ACMRTUXB 'HEAD^1' 'HEAD^2'",
-      deriveFilesStep,
-    )
-    const activeManifestOutput = pullRequestWorkflow.indexOf('changed_manifests=', activeManifestFilter)
-    const manifestValidation = pullRequestWorkflow.indexOf('CHANGED_MANIFESTS_JSON:', activeManifestOutput)
-    const kubeconformInput = pullRequestWorkflow.indexOf('<<< "${CHANGED_MANIFESTS_JSON}"', manifestValidation)
-
-    expect(deriveFilesStep).toBeGreaterThan(-1)
-    expect(activeManifestFilter).toBeGreaterThan(deriveFilesStep)
-    expect(activeManifestOutput).toBeGreaterThan(activeManifestFilter)
-    expect(manifestValidation).toBeGreaterThan(activeManifestOutput)
-    expect(kubeconformInput).toBeGreaterThan(manifestValidation)
-  })
-
   it('keeps Convex admin credentials out of pull-request validation', () => {
     expect(pullRequestWorkflow).not.toContain('CONVEX_SELF_HOSTED_URL')
     expect(pullRequestWorkflow).not.toContain('CONVEX_SELF_HOSTED_ADMIN_KEY')

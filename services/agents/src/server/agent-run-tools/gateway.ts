@@ -685,6 +685,23 @@ export const createAgentRunOperationGateway = (
             allowRetryFromStates = ['in_flight']
           } else if (parsed.operation === 'relay.execute' && deps.relay) {
             const reconciled = await deps.relay.reconcile(parsed.relayPrepared, signal)
+            if (reconciled.kind === 'succeeded') {
+              await verified.reverify()
+              await deps.receipts.claim(verified.fence.agentRunUid, req.operationId, receiptFence, {
+                allowRetryFromStates: ['in_flight'],
+              })
+              return await persistAndCompleteSuccess({
+                verified,
+                receiptFence,
+                operationId: req.operationId,
+                effectPolicy: parsed.effectPolicy,
+                contentType: reconciled.contentType,
+                bodyBytes: reconciled.resultBytes,
+                decodedResult: decodeStoredBody(reconciled.resultBytes, reconciled.contentType),
+                relayReceipt: reconciled.relayReceipt,
+                signal,
+              })
+            }
             if (reconciled.kind === 'failed') {
               const updated = await deps.receipts.complete(verified.fence.agentRunUid, req.operationId, receiptFence, {
                 state: 'failed',

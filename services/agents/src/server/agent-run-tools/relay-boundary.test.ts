@@ -354,4 +354,89 @@ describe('Typed Relay external action boundary', () => {
     expect(lookupOutcome.kind).toBe('failed')
     expect(seenKinds).toEqual(['execute', 'lookup'])
   })
+
+  it('recovers verified protected result body via GetExecutionResult without resending Execute and fails closed on digest mismatch', async () => {
+    const authReceipt = randomUUID()
+    const execReceipt = randomUUID()
+    const metaLookupReceipt = randomUUID()
+    const bodyLookupReceipt = randomUUID()
+    const protectedBody = Buffer.from(
+      JSON.stringify({ commentId: 88, url: 'https://github.com/org/repo/issues/1' }),
+      'utf8',
+    )
+    const resultHash = createHash('sha256').update(protectedBody).digest('base64')
+    const seenKinds: string[] = []
+
+    let returnTamperedBody = false
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { kind: string; body: string }
+      seenKinds.push(parsed.kind)
+      const decoded = JSON.parse(Buffer.from(parsed.body, 'base64').toString('utf8')) as Record<string, unknown>
+      if (parsed.kind === 'execute') {
+        throw new Error('socket closed after dispatch')
+      }
+      if (parsed.kind === 'lookup') {
+        const origBytes = Buffer.from(String(decoded.executionBody), 'utf8')
+        const orig = JSON.parse(String(decoded.executionBody)) as Record<string, unknown>
+        return Response.json({
+          lookupReceiptId: metaLookupReceipt,
+          execution: {
+            operationId: orig.operationId,
+            outcome: 'succeeded',
+            authorizationReceiptId: authReceipt,
+            executionReceiptId: execReceipt,
+            upstreamStatus: 201,
+            resultHash,
+            requestHash: createHash('sha256').update(origBytes).digest('base64'),
+            updatedAtUnixMs: Date.now(),
+            resultReference: 'res_protected_88',
+            resultAvailable: true,
+          },
+        })
+      }
+      expect(parsed.kind).toBe('lookup_result')
+      expect(decoded.resultReference).toBe('res_protected_88')
+      const orig = JSON.parse(String(decoded.executionBody)) as Record<string, unknown>
+      return Response.json({
+        operationId: orig.operationId,
+        resultReference: decoded.resultReference,
+        result: returnTamperedBody ? '{"commentId":999}' : protectedBody.toString('utf8'),
+        contentType: 'application/json',
+        lookupReceiptId: bodyLookupReceipt,
+      })
+    }) as unknown as typeof fetch
+
+    const client = createHttpRelayBoundaryClient({
+      endpoint: 'https://relay.internal.example/execute',
+      headersForBody: (kind) => ({ 'x-workload-kind': kind }),
+      fetch: fetchMock,
+    })
+    const boundary = createRelayBoundary({
+      clientService: 'agents-run-tools',
+      registry: createRegistry(),
+      client,
+    })
+    const prepared = boundary.prepare(sampleFence, makeAuthority(['github.issue.comment']), 'step-protected-1', {
+      actionId: 'github.issue.comment',
+      arguments: { repository: 'proompteng/lab', issueNumber: 1, body: 'protected recovery' },
+    })
+
+    const recovered = await boundary.execute(prepared)
+    expect(seenKinds).toEqual(['execute', 'lookup', 'lookup_result'])
+    expect(recovered.kind).toBe('succeeded')
+    if (recovered.kind === 'succeeded') {
+      expect(Buffer.from(recovered.resultBytes).toString('utf8')).toBe(protectedBody.toString('utf8'))
+      expect(recovered.relayReceipt.lookupReceiptId).toBe(bodyLookupReceipt)
+      expect(recovered.relayReceipt.resultHashBase64).toBe(resultHash)
+    }
+
+    // Tampered protected payload MUST fail closed (never fabricate or resend Execute).
+    returnTamperedBody = true
+    const tampered = await boundary.reconcile(prepared)
+    expect(tampered.kind).toBe('indeterminate')
+    if (tampered.kind === 'indeterminate') {
+      expect(tampered.reason).toBe('relay_succeeded_body_unavailable')
+    }
+    expect(seenKinds).toEqual(['execute', 'lookup', 'lookup_result', 'lookup', 'lookup_result'])
+  })
 })

@@ -155,6 +155,7 @@ def validate(pack_path, inputs, cuda):
         raise ValueError("CUDA evidence must cover the full native phase grid in every fold")
     verify_bootstrap(gpu["bootstrap"], n)
     with np.load(cuda / "phases.npz", allow_pickle=False) as phases:
+        daily_turnover = phases["daily_turnover"]
         family, pooled = phases["family"], phases["phase_pooled_family"]
         expected = (len(ARMS), len(COSTS), n)
         if (
@@ -199,7 +200,7 @@ def validate(pack_path, inputs, cuda):
                 )
             ):
                 raise ValueError(f"CUDA next-open and canonical replay disagree: {bp} bp {key}")
-    return transport, gpu, receipt, panel, family, pooled
+    return transport, gpu, receipt, panel, family, pooled, daily_turnover
 
 
 def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: bool) -> dict:
@@ -216,6 +217,27 @@ def classify_discovery_failure(result: subprocess.CompletedProcess, *, cash: boo
     }
 
 
+def checked_daily_turnover(paths, annual):
+    if "daily_turnover" not in paths:
+        raise ValueError("missing zero-fee daily_turnover")
+    daily = paths["daily_turnover"]
+    if (
+        daily.ndim != 2
+        or daily.shape[0] != len(annual)
+        or not daily.shape[1]
+        or not np.isfinite(daily).all()
+        or (daily < 0).any()
+        or not np.allclose(daily.mean(axis=1, dtype=float) * 252, annual, rtol=1e-6, atol=1e-10)
+    ):
+        raise ValueError("daily_turnover must reproduce annual zero-fee traded notional")
+    return daily
+
+
+def pooled_daily_turnover(paths):
+    annual = paths["phase_full_turnover"][:, :, COSTS.index(0)].mean(axis=1)
+    return checked_daily_turnover(paths, annual)
+
+
 def formal_replays(
     panel,
     zero_fee,
@@ -228,7 +250,7 @@ def formal_replays(
     cohort_id,
     member_ids,
     policy_parameters,
-    daily_turnover=None,
+    daily_turnover,
 ):
     registry = registered / "registry.json"
     (record,) = read_json(registry)["records"]
@@ -246,17 +268,13 @@ def formal_replays(
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stocks = reference_adv(panel.stocks[study.warmup - ADV_SESSIONS : study.warmup])
     zero_fee_rows = zero_fee.tolist()  # Still charges borrow; the formal CLI adds its own execution model.
-    turnover_rows = None
-    if daily_turnover is not None:
-        turnover_array = np.asarray(daily_turnover, dtype=np.float64)
-        if (
-            turnover_array.shape != np.asarray(zero_fee).shape
-            or not (np.isfinite(turnover_array) & (turnover_array >= 0)).all()
-        ):
-            raise ValueError(
-                "daily_turnover must align with zero_fee and contain finite non-negative traded NAV fractions"
-            )
-        turnover_rows = turnover_array.tolist()
+    turnover_array = np.asarray(daily_turnover, dtype=np.float64)
+    if (
+        turnover_array.shape != np.asarray(zero_fee).shape
+        or not (np.isfinite(turnover_array) & (turnover_array >= 0)).all()
+    ):
+        raise ValueError("daily_turnover must align with zero_fee and contain finite non-negative traded NAV fractions")
+    turnover_rows = turnover_array.tolist()
     discovery = {}
     for i, (label, candidate, parameters) in enumerate(zip(study.labels, member_ids, policy_parameters, strict=True)):
         path = directory / f"{candidate}.input.json"
@@ -287,14 +305,13 @@ def formal_replays(
             "registeredCohort": cohort,
             "candidateReturns": zero_fee_rows[i],
             "familyReturnMatrix": zero_fee_rows,
+            "candidateDailyTurnover": turnover_rows[i],
+            "familyDailyTurnoverMatrix": turnover_rows,
             "incumbentSleeveReturns": reference.T.tolist(),
             "incumbentPortfolioReturns": reference.mean(axis=1).tolist(),
             "totalTrialsEvaluated": len(study.labels),
             "cpcvDesign": {"testGroups": TEST_GROUPS, "purgeBars": PURGE, "embargoBars": EMBARGO},
         }
-        if turnover_rows is not None:
-            payload["candidateDailyTurnover"] = turnover_rows[i]
-            payload["familyDailyTurnoverMatrix"] = turnover_rows
         write_json(path, payload)
         attempt = subprocess.run(
             ["bun", "--no-install", DISCOVERY, str(path), "--registry", str(registry)],
@@ -359,7 +376,7 @@ def run_shadow(directory, mode, replay):
 
 
 def run_formal(pack, inputs, cuda, registered, directory):
-    _, gpu, receipt, panel, family, pooled = validate(pack, inputs, cuda)
+    _, gpu, receipt, panel, family, pooled, daily_turnover = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
         family[:, 0],
@@ -368,6 +385,7 @@ def run_formal(pack, inputs, cuda, registered, directory):
         directory,
         gpu["binding"],
         study=ALPHA44,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=[

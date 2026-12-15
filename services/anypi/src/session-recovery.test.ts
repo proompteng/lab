@@ -26,6 +26,7 @@ import {
   restorePiSessionState,
   SESSION_CHECKPOINT_SCHEMA_VERSION,
   type DurableWriterFence,
+  type ToolCallIdentity,
 } from './session-recovery'
 import type { SteeringAck, SteeringDirective, SteeringTransport } from './steering'
 
@@ -855,5 +856,80 @@ describe('AnyPi durable runAnypi recovery and failure modes', () => {
       .catch((error: unknown) => error)
     expect(err).toBeInstanceOf(DurableSessionRecoveryError)
     expect((err as DurableSessionRecoveryError).code).toBe('stale_writer_fence')
+  })
+
+  it('fails closed to needs_reconciliation and seals steering when a turn finishes with unresolved tool calls', async () => {
+    const dir = await makeTempDir('anypi-unresolved-tools-')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const { env } = await makeAnypiEnv(dir, {
+      ANYPI_STATUS_PATH: statusPath,
+      ANYPI_LOG_PATH: logPath,
+      AGENT_RUN_UID: 'anypi-unres-uid',
+      AGENT_RUN_WORKSPACE_UID: 'ws-unres',
+      AGENT_RUN_ATTEMPT_GENERATION: '1',
+    })
+
+    const store = createInMemorySessionCheckpointStore()
+    const fence = { agentRunUid: 'anypi-unres-uid', workspaceUid: 'ws-unres', attemptGeneration: 1 }
+    const acks: Array<{ id: string; status: string }> = []
+    const dirQueued: SteeringDirective = {
+      id: '00000000-0000-4000-8000-000000000222',
+      seq: 1,
+      mode: 'steer',
+      message: 'follow up after crash',
+      sender: 'ops',
+      createdAt: '2026-12-14T00:00:00Z',
+      status: 'queued',
+    }
+    let turnFinished = false
+    const err = await runAnypi(env, {
+      prepareRepository: async () => undefined,
+      waitForModelEndpoint: async () => undefined,
+      verifyRequiredRuntimeTools: async () => [],
+      steeringPollIntervalMs: 5,
+      steeringTransport: {
+        list: async () => (turnFinished ? [dirQueued] : []),
+        ack: async (id, ack) => {
+          acks.push({ id, status: ack.status })
+          return { ...dirQueued, status: ack.status }
+        },
+      },
+      recovery: {
+        checkpointStore: store,
+        fence,
+        operationId: 'initial',
+      },
+      runPiAgent: async (_cfg, _prompt, _log, opts) => {
+        opts?.onTurnStart?.()
+        await opts?.onSessionReady?.({ sessionId: 'sess-unres-1' })
+        const unfinished: ToolCallIdentity = {
+          toolCallId: 'tool-exec-1',
+          toolName: 'bash',
+          kind: 'commandExecution',
+          status: 'in_progress',
+        }
+        opts?.onToolEvent?.(unfinished)
+        turnFinished = true
+        return {
+          text: 'started side effect',
+          tools: ['bash'],
+          sessionId: 'sess-unres-1',
+          interrupted: true,
+          toolCalls: [unfinished],
+        }
+      },
+    }).catch((error: unknown) => error)
+
+    expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+    expect((err as DurableSessionRecoveryError).code).toBe('unresolved_tool_calls')
+    const loaded = await store.load(fence)
+    expect(loaded?.checkpoint).toMatchObject({
+      status: 'needs_reconciliation',
+      refusalReason: 'unresolved_tool_calls',
+    })
+    expect(acks).toEqual([])
+    const finalStatus = JSON.parse(await readFile(statusPath, 'utf8')) as { reconciliationReason?: string }
+    expect(finalStatus.reconciliationReason).toBe('unresolved_tool_calls')
   })
 })

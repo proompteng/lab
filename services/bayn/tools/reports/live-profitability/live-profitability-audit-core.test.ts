@@ -5,10 +5,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { HttpClient } from 'effect/http'
+import { scorePaperDay } from '@/tools/multi-account-daily-sleeves/paper-results'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { parseAuditArguments, runAudit } from '@/tools/reports/live-profitability/audit-bayn-live-profitability'
-import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { analyzeProfitability, paperTouch } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { AuditInput, decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import { renderAuditJson, renderAuditMarkdown } from '@/tools/reports/live-profitability/render'
 
@@ -970,4 +972,59 @@ test('regular-session coverage counts distinct in-window completions and measure
   )
   const partial = audited({ ...session, asOf: at('16:00'), reconciliation: null, controller: passes(['15:00']) })
   expect(partial.controller.window?.longestGapMs).toBe(3_600_000)
+})
+
+test('the external paper touch shares depth and cannot change the qualification audit or substitute a fill', () => {
+  const before = audited(healthy)
+  const exit = { ...sip, at: '2026-11-27T15:30:58Z', bidMicros: '102000000', askMicros: '102010000' }
+  expect(paperTouch(healthy, [exit, sip, { ...sip }, { ...sip, at: at('15:01'), askMicros: '100500000' }])).toEqual({
+    coveredFills: 3,
+    coveredTradedNotionalMicros: '2020050000',
+    overdrawnQuoteSides: 1,
+    outsideRecordedLimitFills: 0,
+    excessNotionalMicros: '300000000',
+    touchSlippageMicros: '150000',
+  })
+  expect(paperTouch(healthy, [{ ...sip, feed: 'iex' }]).coveredFills).toBe(0)
+  expect(audited(healthy)).toEqual(before)
+})
+
+test('an unavailable consolidated feed leaves the exact PAPER audit intact and fails no other step', async () => {
+  const data = {
+    input: wrap(healthy),
+    clocks: undefined,
+    overnightCash: null,
+    executionQuality: {
+      windowSessions: 30,
+      fillSlippage: [],
+      orderChurn: [],
+      windowFilledIntents: { overall: 0, byStrategySymbol: [] },
+    },
+    daily: { intradayAccountId: 'intraday-paper', date: healthy.date },
+  }
+  const run = (date: string) =>
+    Effect.runPromise(
+      scorePaperDay({ sessionDate: date }, data).pipe(
+        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({})),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die('must not contact the network')),
+        ),
+        Effect.result,
+      ),
+    )
+  expect(Result.isFailure(await run(monday))).toBe(true)
+  const { intraday } = Result.getOrThrow(await run(healthy.date))
+  const original = audited(healthy)
+  expect(intraday).toMatchObject({
+    date: healthy.date,
+    fills: original.metrics.fills,
+    realizedMicros: original.metrics.realizedMicros,
+    overnightCash: null,
+    flatToFlat: true,
+    extraCostSensitivity: original.extraCostSensitivity,
+    alerts: original.alerts,
+    netRealizedMicros: original.metrics.netRealizedMicros,
+    sip: { status: 'unavailable', reason: 'config' },
+  })
 })

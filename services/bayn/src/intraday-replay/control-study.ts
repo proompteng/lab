@@ -1,3 +1,4 @@
+import { hasPostStopCooldownProtocol } from '../jev/protocol-features'
 import type { InferenceRateCardSchema } from '../inference-costs'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { momentumExitDefinition } from '../strategy/repeated-momentum/policy'
@@ -53,7 +54,7 @@ import {
   triggerControlExit,
   type ControlQuote,
 } from './control-portfolio'
-import { openBacktestSource, type BacktestSourceReceipt } from './source'
+import { prepareBacktestSource, type BacktestSourceReceipt } from './source'
 import { residualShockDefinition, selectResidualShock } from './residual-shock'
 import {
   BoundRidgeInputSchema,
@@ -974,12 +975,7 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'Control net outcomes require a priced data allocation' }),
       )
     const falsification = input.falsificationCandidate != null
-    const expectedHoldMinutes =
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v47'
-        ? 45
-        : 15
+    const expectedHoldMinutes = hasPostStopCooldownProtocol(prepared.protocol) ? 45 : 15
     if (
       falsification &&
       (prepared.input.cadence.pollIntervalMs !== residualShockDefinition.pollIntervalMs ||
@@ -1083,6 +1079,7 @@ export const runControlStudy = (
         yield* directory.sync
       }).pipe(Effect.scoped)
     }
+    const tape = yield* prepareBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
     const sessions = []
     for (const policy of boundRidge !== null
       ? [ControlPolicy.Ridge, ControlPolicy.TrainingMean]
@@ -1107,7 +1104,7 @@ export const runControlStudy = (
                 },
               }
             : null
-        const source = yield* openBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
+        const source = yield* tape.open
         const market: ControlMarket = {
           advanceTo: (atMs) =>
             source
@@ -1230,4 +1227,4 @@ export const runControlStudy = (
       sessions,
     }
     return { ...report, reportHash: yield* Effect.fromResult(canonicalHashV1Result(report)) }
-  })
+  }).pipe(Effect.scoped)

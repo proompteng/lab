@@ -25,6 +25,7 @@ import {
   NonNegativeIntSchema,
   SessionDateSchema,
   verifyEquityKTrancheShadowReceipt,
+  wholeShareEstimate,
 } from '@/tools/equity-ktranche-runner/receipt'
 import { Mode } from '@/tools/macro-canary-runner/contract'
 import { newPrivateFile, writeRecord } from '@/tools/macro-canary-runner/paper-rebalance'
@@ -550,6 +551,7 @@ if (import.meta.main) {
                 authority: receipt.authority,
                 grossNotionalMicros: receipt.grossNotionalMicros,
                 activeNames: receipt.audit.activeNames,
+                wholeShares: wholeShareEstimate(receipt),
                 planSha256: receipt.planSha256,
               }),
             ),

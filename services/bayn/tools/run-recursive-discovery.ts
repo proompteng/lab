@@ -38,9 +38,9 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
     manifest: CandidateBirthManifestSchema,
     registeredCohort: RegisteredCohortSchema,
     candidateReturns: Schema.Array(Schema.Finite),
-    candidateDailyTurnover: Schema.optional(Schema.Array(Schema.Finite)),
+    candidateDailyTurnover: Schema.Array(Schema.Finite),
     familyReturnMatrix: Schema.Array(Schema.Array(Schema.Finite)),
-    familyDailyTurnoverMatrix: Schema.optional(Schema.Array(Schema.Array(Schema.Finite))),
+    familyDailyTurnoverMatrix: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentPortfolioReturns: Schema.Array(Schema.Finite),
     totalTrialsEvaluated: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -136,16 +136,22 @@ const runDemo = Effect.gen(function* () {
     cohortAlphaDenominator: 40,
     bornAt: '2026-10-01T13:30:00.000Z',
   }
+  const dailyTurnover = Array.from({ length: T }, () => 1)
+  const evidence = {
+    registeredCohort: demoCohort,
+    cohortRegistry: registry,
+    candidateReturns: ortho,
+    candidateDailyTurnover: dailyTurnover,
+    familyReturnMatrix: [ortho, noise],
+    familyDailyTurnoverMatrix: [dailyTurnover, dailyTurnover],
+    incumbentSleeveReturns: [inc1, inc2],
+    incumbentPortfolioReturns: incPort,
+    totalTrialsEvaluated: 6,
+  }
   const first = yield* Effect.fromResult(
     evaluateRecursiveCandidate({
       manifest: baseManifest,
-      registeredCohort: demoCohort,
-      cohortRegistry: registry,
-      candidateReturns: ortho,
-      familyReturnMatrix: [ortho, noise],
-      incumbentSleeveReturns: [inc1, inc2],
-      incumbentPortfolioReturns: incPort,
-      totalTrialsEvaluated: 6,
+      ...evidence,
       prospectiveReturnDiffsMicros: Array.from({ length: 180 }, (_, i) => (i % 2 === 0 ? 7_500n : -1_500n)),
     }),
   )
@@ -157,13 +163,7 @@ const runDemo = Effect.gen(function* () {
         targetAumUsd: 50_000_000_000,
         referenceAdvUsd: 100_000_000,
       },
-      registeredCohort: demoCohort,
-      cohortRegistry: registry,
-      candidateReturns: ortho,
-      familyReturnMatrix: [ortho, noise],
-      incumbentSleeveReturns: [inc1, inc2],
-      incumbentPortfolioReturns: incPort,
-      totalTrialsEvaluated: 6,
+      ...evidence,
     }),
   )
   yield* Effect.sync(() => {
@@ -325,13 +325,9 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
         registeredCohort: decoded.registeredCohort,
         cohortRegistry: registry,
         candidateReturns: decoded.candidateReturns,
-        ...(decoded.candidateDailyTurnover === undefined
-          ? {}
-          : { candidateDailyTurnover: decoded.candidateDailyTurnover }),
+        candidateDailyTurnover: decoded.candidateDailyTurnover,
         familyReturnMatrix: decoded.familyReturnMatrix,
-        ...(decoded.familyDailyTurnoverMatrix === undefined
-          ? {}
-          : { familyDailyTurnoverMatrix: decoded.familyDailyTurnoverMatrix }),
+        familyDailyTurnoverMatrix: decoded.familyDailyTurnoverMatrix,
         incumbentSleeveReturns: decoded.incumbentSleeveReturns,
         incumbentPortfolioReturns: decoded.incumbentPortfolioReturns,
         totalTrialsEvaluated: decoded.totalTrialsEvaluated,

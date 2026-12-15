@@ -1191,6 +1191,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               runName,
               stepName: stepSpec.name,
               workspaceUid: durableWorkspace.workspaceUid,
+              attemptGeneration: attempt,
+              operationId: logicalOperationId,
+              inputDigest,
               ...(reconciled.restateInvocationId ? { restateInvocationId: reconciled.restateInvocationId } : {}),
             })
             workflowRunning = true
@@ -1213,6 +1216,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               runName,
               stepName: stepSpec.name,
               workspaceUid: durableWorkspace.workspaceUid,
+              attemptGeneration: attempt,
+              operationId: logicalOperationId,
+              inputDigest,
             })
             workflowRunning = true
             break
@@ -1233,6 +1239,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 runName,
                 stepName: stepSpec.name,
                 workspaceUid: durableWorkspace.workspaceUid,
+                attemptGeneration: attempt,
+                operationId: logicalOperationId,
+                inputDigest,
               },
             )
             workflowRunning = true
@@ -1273,6 +1282,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 runName,
                 stepName: stepSpec.name,
                 workspaceUid: durableWorkspace.workspaceUid,
+                attemptGeneration: attempt,
+                operationId: logicalOperationId,
+                inputDigest,
               })
               workflowRunning = true
               break
@@ -1294,6 +1306,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 runName,
                 stepName: stepSpec.name,
                 workspaceUid: durableWorkspace.workspaceUid,
+                attemptGeneration: attempt,
+                operationId: logicalOperationId,
+                inputDigest,
               })
               workflowRunning = true
               break
@@ -1370,6 +1385,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 runName,
                 stepName: stepSpec.name,
                 workspaceUid: durableWorkspace.workspaceUid,
+                attemptGeneration: attempt,
+                operationId: logicalOperationId,
+                inputDigest,
               })
               workflowRunning = true
               break
@@ -1417,6 +1435,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             runName,
             stepName: stepSpec.name,
             workspaceUid: durableWorkspace.workspaceUid,
+            attemptGeneration: attempt,
+            operationId: logicalOperationId,
+            inputDigest,
             ...(restateInvocationId ? { restateInvocationId } : {}),
           })
           workflowRunning = true

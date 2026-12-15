@@ -781,7 +781,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const freightGitRepo = 'freightGitRepo' in contract ? contract.freightGitRepo : gitRepo
       const warehouse = warehouseMap.get(stageName)
       const sourceFromImage = contract.creationCriteria === 'image-revision'
-      expect(warehouse).toBeDefined()
+      expect(warehouse?.kind).toBe('Warehouse')
       expect(warehouse?.metadata?.namespace).toBe(projectForStage(stageName))
       expect(warehouse?.spec?.interval).toBe('1m0s')
       expect(warehouse?.spec?.freightCreationPolicy).toBe('Automatic')

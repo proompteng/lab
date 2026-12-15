@@ -4,6 +4,8 @@ import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_rewar
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
@@ -16,6 +18,7 @@ import {
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -2518,8 +2521,16 @@ integration('committed sequential provider handoff', () => {
       label: 'v47 admits only equity (5,5), preserves v46 receipts and rejects retired dispatch',
       admission: v47ProtocolCutover,
       priorProtocol: retainedJevProtocolV46Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV47Document,
       cutoverErrorPrefix: 'v47 protocol cutover requires',
+    },
+    {
+      migrationId: 248,
+      label: 'v49 accepts the verified stop policy, preserves v47 receipts and rejects retired dispatch',
+      admission: v49ProtocolCutover,
+      priorProtocol: retainedJevProtocolV47Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v49 protocol cutover requires',
     },
   ])
     test(label, async () =>
@@ -2546,13 +2557,13 @@ integration('committed sequential provider handoff', () => {
             entryEvaluationRequestFixture(request.observedAt, 'AAPL', undefined, nextProtocol),
             '2'.repeat(64),
           )
-          const equityOnly = nextProtocol.schemaVersion === 'bayn.jev.protocol.v47'
+          const equityOnly = hasCompositeEntryProtocol(nextProtocol)
           const cryptoSource = bindCycle(
             entryEvaluationRequestFixture(
               request.observedAt,
               'BTC/USD',
               undefined,
-              equityOnly ? priorProtocol : nextProtocol,
+              equityOnly ? retainedJevProtocolV46Document : nextProtocol,
             ),
             '3'.repeat(64),
           )
