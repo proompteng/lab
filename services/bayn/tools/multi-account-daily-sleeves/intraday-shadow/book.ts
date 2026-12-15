@@ -1,5 +1,5 @@
 import { planIntradayExit, replayIntradayCore, type IntradayTape } from '@/src/strategy/deterministic-intraday-core'
-import { intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
+import { intradayLimits, intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
 import { currentEquityMarketProfile } from '@/src/jev/markets'
 import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
@@ -79,8 +79,15 @@ export const decisionGaps = (tape: IntradayTape, through: number, journal: Journ
       for (let i = 0; i <= through; i++) if (tape.one[name]?.[i] == null) missing('W9-1', name)
   }
   for (const t of journal.tickets) {
-    if (t.entry === null || t.exit !== null || t.sleeve !== 'W9-1' || through >= t.exitBy) continue
-    for (const leg of t.entry) if (tape.one[leg.symbol]?.[through] == null) missing(t.sleeve, leg.symbol)
+    if (
+      t.entry === null ||
+      t.exit !== null ||
+      t.sleeve !== 'W9-1' ||
+      t.exitAttempts.length > 0 ||
+      through + 1 >= t.exitBy
+    )
+      continue
+    if (tape.one[t.symbol]?.[through] == null) missing(t.sleeve, t.symbol)
   }
   const b = (through + 1) / 5 - 1
   if (Number.isInteger(b) && b >= 2 && b + 4 <= tape.minutes / 5 - 1) {
@@ -99,14 +106,14 @@ export const decide = (
   history: readonly IntradayTape[],
   through: number,
   journal: Journal,
-): Decisions => {
+): Decisions & Pick<Cut, 'gaps'> => {
   if (
     journal.session !== tape.session ||
     history.length !== intradayRisk.lookback ||
-    history.some((day) => day.session >= tape.session)
+    history.some((day, i) => day.session >= tape.session || (i > 0 && day.session <= history[i - 1]!.session))
   )
     throw new RangeError('Shadow decisions require the previous 40 sessions')
-  const { attempts } = replayIntradayCore(tape, history, through, { requireReferenceLiquidation: false })
+  const { attempts, orbWatch } = replayIntradayCore(tape, history, through, { requireReferenceLiquidation: false })
   const entries: Signal[] = []
   const exits: number[] = []
   for (const { candidate: c, admitted } of attempts) {
@@ -143,7 +150,45 @@ export const decide = (
     )
       exits.push(t.slot)
   }
-  return { entries, exits }
+  const gaps = decisionGaps(tape, through, journal)
+  const opening = [...history.slice(-14), tape]
+  const missingClose = openingStocks.filter((name) =>
+    opening.some((d) => !Number.isFinite(d.previousClose[name]) || (d.previousClose[name] ?? 0) <= 0),
+  )
+  const add = (sleeve: Sleeve, missing: readonly string[]) => {
+    if (missing.length > 0) gaps[sleeve] = [...new Set([...(gaps[sleeve] ?? []), ...missing])]
+  }
+  if (through <= 10) add('W9-1', missingClose)
+
+  // W8 is not traded here, but its runners reserve streams first. Bound the possible
+  // roster before allowing a missing reference bar to free space for another sleeve.
+  if (entries.length > 0 && through >= 5 && through < 119 + 15) {
+    const hole = (symbol: string, last: number) => {
+      const bars = tape.one[symbol]
+      if (bars === undefined || bars.length <= last) return true
+      for (let m = 0; m <= last; m++) if (bars[m] == null) return true
+      return false
+    }
+    const ranking = [...missingClose, ...openingStocks.filter((s) => hole(s, 4))]
+    const runners = ranking.length > 0 ? openingStocks : orbWatch
+    const uncertain = [
+      ...ranking,
+      ...runners.filter((s) => hole(s, Math.min(through, 119))),
+      ...intradayLimits.benchmarks.filter((s) => hole(s, Math.min(through, 29))),
+    ]
+    if (uncertain.length > 0) {
+      for (const entry of entries) {
+        const potential = new Set([
+          ...intradayLimits.benchmarks,
+          ...runners,
+          ...attempts.map((o) => o.candidate.symbol),
+        ])
+        if (entry.units === 'signed_notional') for (const name of intradayLimits.extraLeaders) potential.add(name)
+        if (potential.size > intradayLimits.maxSymbols) add(entry.sleeve, uncertain)
+      }
+    }
+  }
+  return { entries, exits, gaps }
 }
 
 const symbols = (signal: Signal) => (signal.qqqShares === 0 ? [signal.symbol] : [signal.symbol, 'QQQ'])
@@ -220,15 +265,28 @@ const mark = (
 
 // Validate both sides against the recorded admission before using persisted prices.
 export const closedAsRecorded = (journal: Journal, t: Ticket) => {
-  const attempt = t.exitAttempts[0]
-  if (
-    t.miss !== null ||
-    attempt?.status !== 'priced' ||
-    t.exitAttempts.length !== 1 ||
-    attempt.at <= t.decidedAt ||
-    !journal.cuts.some((c) => c.at === attempt.at && c.exits.includes(t.slot))
-  )
-    return false
+  const attempt = t.exitAttempts.at(-1)
+  if (t.miss !== null || attempt?.status !== 'priced') return false
+  // An unpriced exit stays due on every subsequent cut until the first complete mark.
+  let seen = 0
+  let previous = t.decidedAt
+  for (const cut of journal.cuts) {
+    if (!cut.exits.includes(t.slot)) {
+      if (seen < t.exitAttempts.length && (seen > 0 || cut.through + 1 >= t.exitBy)) return false
+      continue
+    }
+    const receipt = t.exitAttempts[seen++]
+    if (
+      receipt === undefined ||
+      receipt.at !== cut.at ||
+      receipt.at <= previous ||
+      cut.exits.indexOf(t.slot) !== cut.exits.lastIndexOf(t.slot) ||
+      (receipt !== attempt && receipt.status !== 'missing_quote')
+    )
+      return false
+    previous = cut.at
+  }
+  if (seen !== t.exitAttempts.length) return false
   const legs = symbols(t)
   if (t.entry?.length !== legs.length || t.exit?.length !== legs.length) return false
   return legs.every((symbol, i) => {
@@ -264,7 +322,9 @@ export const settleCut = (journal: Journal, cut: Cut, quotes: Quotes | null): Jo
   const admissions = entries.filter((s) => s.admitted).map((s) => ({ ...s }))
   const tickets = journal.tickets.map((t) => {
     if (!exits.includes(t.slot) || t.entry === null || t.exit !== null) return t
-    const exit = together(t.entry.map((leg) => mark(journal, cut.at, quotes ?? {}, leg.symbol, -leg.shares, 'shares')))
+    const legs = t.entry.map((leg) => mark(journal, cut.at, quotes ?? {}, leg.symbol, -leg.shares, 'shares'))
+    const exit = together(legs)
+    const invalid = t.entry.some(({ symbol }, i) => quotes?.[symbol] != null && legs[i] === null)
     return {
       ...t,
       exit,
@@ -275,7 +335,7 @@ export const settleCut = (journal: Journal, cut: Cut, quotes: Quotes | null): Jo
           status:
             exit !== null
               ? ('priced' as const)
-              : quotes === null
+              : quotes === null || invalid
                 ? ('quote_failure' as const)
                 : ('missing_quote' as const),
         },
@@ -417,7 +477,12 @@ export const comparePrices = (journal: Journal, prices: AuditPrices) => {
       ticket[phase]!.map(({ symbol, shares }) => {
         const leg = mark(journal, at, quotes ?? {}, symbol, shares, 'shares')
         if (leg === null)
-          missing.push({ slot: ticket.slot, symbol, phase, reason: quotes == null ? 'quote_failure' : 'missing_quote' })
+          missing.push({
+            slot: ticket.slot,
+            symbol,
+            phase,
+            reason: quotes == null || !Object.hasOwn(quotes, symbol) ? 'quote_failure' : 'missing_quote',
+          })
         return leg
       }),
     )
