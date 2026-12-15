@@ -248,6 +248,14 @@ deducts five additional basis points on each retained fill. This measures the co
 of original trades. Freed cash, different orders, queue position and replacement fills
 are outside its scope.
 
+Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
+It returns the worst and best net in fractional microdollars across all keep-or-omit choices for
+missing, stale or late votes. Timely votes are fixed. The calculation preserves posted fees and
+applies the extra cost in basis points on both legs before finding the range. An invalid vote or
+foreign slot returns `None`. If the upper endpoint is below the daily goal, even hindsight on those
+gaps cannot reach it with these fills. A narrow range can still hide missing evidence. Only
+`shadow` reports a complete comparison.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
