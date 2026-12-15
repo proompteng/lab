@@ -3318,3 +3318,773 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     )
   })
 })
+
+describe('mid-bracket open order collection', () => {
+  const buildNflxBracketFixture = (entryAt: string, startAt: string, cancelAt: string, fillerCount: number) => {
+    const template = observedBrokerSnapshotFixture(accountId, startAt, entryAt)
+    const baseParent = template.snapshot.history.orders.rows[0]?.value
+    const baseFill = template.snapshot.history.fills[0]?.value
+    if (baseParent === undefined || baseFill === undefined) throw new Error('Expected broker fixture')
+    const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseParent
+
+    const profitOpen: Order = {
+      ...openBase,
+      brokerOrderId: 'nflx-profit',
+      parentBrokerOrderId: 'nflx-parent',
+      clientOrderId: 'nflx-profit-client',
+      symbol: 'NFLX',
+      side: OrderSide.Sell,
+      quantityAtoms: '242000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Bracket,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.New,
+      limitPriceMicros: '59200000',
+      createdAt: entryAt,
+      submittedAt: entryAt,
+      updatedAt: entryAt,
+    }
+    const profitCanceled: Order = {
+      ...profitOpen,
+      status: OrderStatus.Canceled,
+      canceledAt: cancelAt,
+      updatedAt: cancelAt,
+    }
+    const stopOpen: Order = {
+      ...profitOpen,
+      brokerOrderId: 'nflx-stop',
+      clientOrderId: 'nflx-stop-client',
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.New,
+      stopPriceMicros: '58100000',
+      limitPriceMicros: '58050000',
+    }
+    const makeParent = (profit: Order, stop: Order = stopOpen): Order => ({
+      ...baseParent,
+      brokerOrderId: 'nflx-parent',
+      clientOrderId: 'nflx-parent-client',
+      symbol: 'NFLX',
+      side: OrderSide.Buy,
+      quantityAtoms: '242000000000',
+      filledQuantityAtoms: '242000000000',
+      filledAveragePriceMicros: '58670000',
+      limitPriceMicros: '58700000',
+      orderClass: OrderClass.Bracket,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.Filled,
+      createdAt: entryAt,
+      submittedAt: entryAt,
+      updatedAt: entryAt,
+      filledAt: entryAt,
+      legs: [profit, stop],
+    })
+    const fillers: readonly Order[] = Array.from({ length: fillerCount }, (_, index) => {
+      const ts = new Date(Date.parse(entryAt) - (index + 1) * 1_000).toISOString()
+      return {
+        ...openBase,
+        brokerOrderId: `history-filler-${index}`,
+        clientOrderId: `history-filler-client-${index}`,
+        symbol: 'AAPL',
+        side: OrderSide.Buy,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        orderClass: OrderClass.Simple,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        status: OrderStatus.Canceled,
+        limitPriceMicros: '200000000',
+        createdAt: ts,
+        submittedAt: ts,
+        updatedAt: ts,
+        canceledAt: ts,
+      }
+    })
+    const fill: FillActivity = {
+      ...baseFill,
+      activityId: '20261215155408::nflx-entry',
+      brokerOrderId: 'nflx-parent',
+      symbol: 'NFLX',
+      side: OrderSide.Buy,
+      quantityAtoms: '242000000000',
+      cumulativeQuantityAtoms: '242000000000',
+      leavesQuantityAtoms: '0',
+      priceAtoms: '58670000000',
+      transactionTime: entryAt,
+    }
+    const standalone = ({ parentBrokerOrderId: _parent, ...order }: Order): Order => order
+    return { profitOpen, profitCanceled, stopOpen, makeParent, fillers, fill, standalone }
+  }
+
+  test('Dec 15 NFLX cancel during initial multi-page history does not fail closed from an early open-order cut', async () => {
+    const entryAt = '2026-12-15T20:54:08.903Z'
+    const startAt = '2026-12-15T20:55:02.023Z'
+    const cancelAt = '2026-12-15T20:55:03.961Z'
+    const cancelAtMs = Date.parse(cancelAt)
+    const f = buildNflxBracketFixture(entryAt, startAt, cancelAt, 500)
+    const source = fixture({ fills: [f.fill] })
+
+    const events: string[] = []
+    let allPageCalls = 0
+    let openCalls = 0
+    let midInFlight = 0
+    let maxMidInFlight = 0
+    const trackMid = <A, E>(name: string, delayMs: number, effect: Effect.Effect<A, E>) =>
+      Effect.gen(function* () {
+        events.push(`start:${name}`)
+        midInFlight += 1
+        maxMidInFlight = Math.max(maxMidInFlight, midInFlight)
+        yield* Effect.sleep(delayMs)
+        const result = yield* effect
+        midInFlight -= 1
+        events.push(`end:${name}`)
+        return result
+      })
+
+    const read: BrokerReadShape = {
+      ...source.read,
+      account: trackMid('account', 89, source.read.account),
+      positions: trackMid('positions', 163, source.read.positions),
+      orders: (query) => {
+        if (query?.status === OrderCollection.Open) {
+          openCalls += 1
+          return trackMid(
+            'openOrders',
+            459,
+            Effect.gen(function* () {
+              const nowMs = yield* Clock.currentTimeMillis
+              const observedAt = yield* currentUtcInstant
+              const rows =
+                nowMs >= cancelAtMs
+                  ? [{ ...f.standalone(f.stopOpen), observedAt }]
+                  : [
+                      { ...f.standalone(f.profitOpen), observedAt },
+                      { ...f.standalone(f.stopOpen), observedAt },
+                    ]
+              return {
+                value: rows,
+                evidence: {
+                  requestId: `open-${openCalls}`,
+                  status: 200,
+                  observedAt,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+                },
+              }
+            }),
+          )
+        }
+        return Effect.gen(function* () {
+          const call = ++allPageCalls
+          const isBeforePage0 = call === 1
+          const isBeforePage1 = call === 2
+          events.push(`start:all-${call}`)
+          // Match production latency shape: before page 0 finishes after cancelAt (6.241s),
+          // before page 1 takes 4.839s (~11s total), after pages overlap at 1s.
+          yield* Effect.sleep(isBeforePage0 ? 6_241 : isBeforePage1 ? 4_839 : 1_000)
+          const nowMs = yield* Clock.currentTimeMillis
+          const observedAt = yield* currentUtcInstant
+          const currentProfit = nowMs >= cancelAtMs ? f.profitCanceled : f.profitOpen
+          const allOrders = [f.makeParent(currentProfit), ...f.fillers]
+          const eligible = allOrders.filter(
+            (order) => query?.until === undefined || (order.submittedAt ?? '') < query.until,
+          )
+          const page: Order[] = []
+          let slots = 0
+          const limit = query?.limit ?? 500
+          for (const order of eligible) {
+            const cost = 1 + (order.legs?.length ?? 0)
+            if (slots + cost > limit && page.length > 0) break
+            page.push({
+              ...order,
+              observedAt,
+              ...(order.legs === undefined ? {} : { legs: order.legs.map((leg) => ({ ...leg, observedAt })) }),
+            })
+            slots += cost
+            if (slots >= limit) break
+          }
+          events.push(`end:all-${call}`)
+          return {
+            value: page,
+            evidence: {
+              requestId: `all-${call}`,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(page)),
+            },
+          }
+        })
+      },
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(startAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const fiber = yield* capture(read, { generation: 1, startedAt: startAt }, 30_000).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust(25_000)
+        const snapshot = yield* Fiber.join(fiber)
+        expect(openCalls).toBe(1)
+        expect(allPageCalls).toBe(4)
+        expect(maxMidInFlight).toBe(3)
+        expect(snapshot.openOrders.value.map((order) => order.brokerOrderId)).toEqual(['nflx-stop'])
+        expect(snapshot.openOrders.value[0]?.parentBrokerOrderId).toBe('nflx-parent')
+        expect(events.indexOf('end:all-2')).toBeLessThan(events.indexOf('start:openOrders'))
+        expect(events.indexOf('end:openOrders')).toBeLessThan(events.indexOf('start:all-3'))
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+        const now = yield* currentUtcInstant
+        expect(
+          Result.isSuccess(
+            yield* validateObservedBrokerSnapshot(snapshot, accountId, now, config.maxAgeMs).pipe(Effect.result),
+          ),
+        ).toBe(true)
+      }),
+    )
+  })
+
+  test('brackets openOrders strictly between before and after on cold and warm reuse captures without calling openOrders in generic reconciliation', async () => {
+    const entryAt = '2026-12-15T20:54:08.903Z'
+    const startAt = '2026-12-15T20:55:02.023Z'
+    const f = buildNflxBracketFixture(entryAt, startAt, startAt, 0)
+    const parent = f.makeParent(f.profitOpen)
+    const source = fixture({ orders: [parent], fills: [f.fill] })
+
+    const events: string[] = []
+    let allCalls = 0
+    let openCalls = 0
+    let midInFlight = 0
+    let maxMidInFlight = 0
+
+    const trackMid = <A, E>(name: string, delayMs: number, effect: Effect.Effect<A, E>) =>
+      Effect.gen(function* () {
+        events.push(`start:${name}`)
+        midInFlight += 1
+        maxMidInFlight = Math.max(maxMidInFlight, midInFlight)
+        yield* Effect.sleep(delayMs)
+        const result = yield* effect
+        midInFlight -= 1
+        events.push(`end:${name}`)
+        return result
+      })
+
+    const read: BrokerReadShape = {
+      ...source.read,
+      account: trackMid('account', 100, source.read.account),
+      positions: trackMid('positions', 100, source.read.positions),
+      orders: (query) => {
+        if (query?.status === OrderCollection.Open) {
+          openCalls += 1
+          // Make openOrders slower than account/positions to prove after-history waits for it.
+          return trackMid(
+            'openOrders',
+            300,
+            Effect.gen(function* () {
+              const observedAt = yield* currentUtcInstant
+              const rows = [
+                { ...f.standalone(f.profitOpen), observedAt },
+                { ...f.standalone(f.stopOpen), observedAt },
+              ]
+              return {
+                value: rows,
+                evidence: {
+                  requestId: `open-${openCalls}`,
+                  status: 200,
+                  observedAt,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+                },
+              }
+            }),
+          )
+        }
+        return Effect.gen(function* () {
+          const call = ++allCalls
+          events.push(`start:all-${call}`)
+          yield* Effect.sleep(200)
+          const result = yield* source.read.orders(query)
+          events.push(`end:all-${call}`)
+          return result
+        })
+      },
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(startAt))
+        const capture = yield* makeBrokerObservationCapture()
+
+        // Cold capture (generation 1): before (200ms) -> [account, positions, openOrders] (300ms) -> after (200ms) = 700ms
+        const coldStart = yield* Clock.currentTimeMillis
+        const coldFiber = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust(1_000)
+        const cold = yield* Fiber.join(coldFiber)
+        expect(Date.parse(cold.completedAt) - coldStart).toBe(700)
+        expect(allCalls).toBe(2)
+        expect(openCalls).toBe(1)
+        expect(maxMidInFlight).toBe(3)
+        expect(events.indexOf('end:all-1')).toBeLessThan(events.indexOf('start:openOrders'))
+        expect(events.indexOf('end:openOrders')).toBeLessThan(events.indexOf('start:all-2'))
+
+        // Warm reuse capture (generation 2): reuses before (0 before all-calls), overlaps mid (300ms), then after (200ms) = 500ms
+        events.length = 0
+        maxMidInFlight = 0
+        const warmStart = yield* Clock.currentTimeMillis
+        const warmFiber = yield* capture(read, { generation: 2, startedAt: yield* currentUtcInstant }, 15_000).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust(1_000)
+        const warm = yield* Fiber.join(warmFiber)
+        expect(Date.parse(warm.completedAt) - warmStart).toBe(500)
+        expect(allCalls).toBe(3)
+        expect(openCalls).toBe(2)
+        expect(maxMidInFlight).toBe(3)
+        expect(events.indexOf('end:openOrders')).toBeLessThan(events.indexOf('start:all-3'))
+        expect(warm.openOrders.value.map((order) => order.brokerOrderId)).toEqual(['nflx-profit', 'nflx-stop'])
+
+        // Generic reconciliation must never issue status=open reads.
+        const openBeforeReconcile = openCalls
+        const reconcileFiber = yield* readStableBrokerSnapshot(read, currentUtcInstant).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust(1_000)
+        const reconciled = yield* Fiber.join(reconcileFiber)
+        expect(reconciled.history.orders.rows).toHaveLength(1)
+        expect(openCalls).toBe(openBeforeReconcile)
+      }),
+    )
+  })
+
+  test('fails closed when a bracket child changes or goes missing after the opening sample on cold or warm cuts', async () => {
+    const entryAt = '2026-12-15T20:54:08.903Z'
+    const startAt = '2026-12-15T20:55:02.023Z'
+    const cancelAt = '2026-12-15T20:55:04.000Z'
+    const f = buildNflxBracketFixture(entryAt, startAt, cancelAt, 0)
+
+    // 1. Cold cut: child canceled AFTER Phase 2 openOrders completes, BEFORE after-history reads it -> HistoryChanged
+    {
+      const source = fixture({ fills: [f.fill] })
+      let profitState: Order = f.profitOpen
+      let openSeen = false
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          Effect.gen(function* () {
+            const observedAt = yield* currentUtcInstant
+            if (query?.status === OrderCollection.Open) {
+              const rows = [
+                { ...f.standalone(profitState), observedAt },
+                { ...f.standalone(f.stopOpen), observedAt },
+              ]
+              openSeen = true
+              // Child is canceled right after openOrders finishes, before after-history runs.
+              profitState = f.profitCanceled
+              return {
+                value: rows,
+                evidence: {
+                  requestId: 'open-before-cancel',
+                  status: 200,
+                  observedAt,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+                },
+              }
+            }
+            const parent = f.makeParent(profitState)
+            const rows: readonly Order[] = [
+              {
+                ...parent,
+                observedAt,
+                ...(parent.legs === undefined ? {} : { legs: parent.legs.map((leg) => ({ ...leg, observedAt })) }),
+              },
+            ]
+            return {
+              value: rows,
+              evidence: {
+                requestId: openSeen ? 'after-post-cancel' : 'before-pre-cancel',
+                status: 200,
+                observedAt,
+                contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+              },
+            }
+          }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(brokerPollFailureAnnotations(failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+        }),
+      )
+    }
+
+    // 2. Warm reuse cut: child canceled AFTER Phase 2 openOrders completes, BEFORE after-history -> HistoryChanged and discards previous
+    {
+      const source = fixture({ fills: [f.fill] })
+      let profitState: Order = f.profitOpen
+      let cancelAfterOpen = false
+      let allCalls = 0
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          Effect.gen(function* () {
+            const observedAt = yield* currentUtcInstant
+            if (query?.status === OrderCollection.Open) {
+              const rows =
+                profitState.status === OrderStatus.Canceled
+                  ? [{ ...f.standalone(f.stopOpen), observedAt }]
+                  : [
+                      { ...f.standalone(profitState), observedAt },
+                      { ...f.standalone(f.stopOpen), observedAt },
+                    ]
+              if (cancelAfterOpen) profitState = f.profitCanceled
+              return {
+                value: rows,
+                evidence: {
+                  requestId: 'open-warm',
+                  status: 200,
+                  observedAt,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+                },
+              }
+            }
+            allCalls += 1
+            const parent = f.makeParent(profitState)
+            const rows: readonly Order[] = [
+              {
+                ...parent,
+                observedAt,
+                ...(parent.legs === undefined ? {} : { legs: parent.legs.map((leg) => ({ ...leg, observedAt })) }),
+              },
+            ]
+            return {
+              value: rows,
+              evidence: {
+                requestId: `all-${allCalls}`,
+                status: 200,
+                observedAt,
+                contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+              },
+            }
+          }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+          expect(allCalls).toBe(2)
+
+          cancelAfterOpen = true
+          yield* TestClock.adjust(1_000)
+          const failure = yield* capture(read, { generation: 2, startedAt: yield* currentUtcInstant }, 15_000).pipe(
+            Effect.flip,
+          )
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(brokerPollFailureAnnotations(failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+          expect(allCalls).toBe(3)
+
+          // Generation 3 must rebuild with 2 fresh history scans (previous was discarded).
+          cancelAfterOpen = false
+          yield* TestClock.adjust(1_000)
+          const rebuilt = yield* capture(read, { generation: 3, startedAt: yield* currentUtcInstant }, 15_000)
+          expect(allCalls).toBe(5)
+          expect(rebuilt.openOrders.value.map((order) => order.brokerOrderId)).toEqual(['nflx-stop'])
+        }),
+      )
+    }
+
+    // 3. Before saw pre-cancel state, then cancel happened before openOrders/after -> HistoryChanged
+    {
+      const source = fixture({ fills: [f.fill] })
+      let profitState: Order = f.profitOpen
+      let allCalls = 0
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          Effect.gen(function* () {
+            const observedAt = yield* currentUtcInstant
+            if (query?.status === OrderCollection.Open) {
+              const rows = [{ ...f.standalone(f.stopOpen), observedAt }]
+              return {
+                value: rows,
+                evidence: {
+                  requestId: 'open-post-cancel',
+                  status: 200,
+                  observedAt,
+                  contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+                },
+              }
+            }
+            allCalls += 1
+            const parent = f.makeParent(profitState)
+            const rows: readonly Order[] = [
+              {
+                ...parent,
+                observedAt,
+                ...(parent.legs === undefined ? {} : { legs: parent.legs.map((leg) => ({ ...leg, observedAt })) }),
+              },
+            ]
+            // Cancel happens right after before-history already captured the open profit leg.
+            if (allCalls === 1) profitState = f.profitCanceled
+            return {
+              value: rows,
+              evidence: {
+                requestId: `all-${allCalls}`,
+                status: 200,
+                observedAt,
+                contentHash: Result.getOrThrow(canonicalHashV1Result(rows)),
+              },
+            }
+          }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(brokerPollFailureAnnotations(failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+        }),
+      )
+    }
+
+    // 4. Stale or missing non-held child in openOrders relative to stable history still fails closed.
+    for (const [label, historyProfit, openRows, expectedMessage] of [
+      [
+        'stale open protection child after both history cuts already show canceled',
+        f.profitCanceled,
+        [f.standalone(f.profitOpen), f.standalone(f.stopOpen)],
+        'Open protection child differs from the complete broker history',
+      ],
+      [
+        'missing non-held protection child omitted from openOrders',
+        f.profitOpen,
+        [f.standalone(f.profitOpen)],
+        'Open broker orders differ from the complete broker history',
+      ],
+    ] as const) {
+      const source = fixture({ orders: [f.makeParent(historyProfit)], fills: [f.fill] })
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          source.read.orders(query).pipe(
+            Effect.map((response) =>
+              query?.status !== OrderCollection.Open
+                ? response
+                : {
+                    value: openRows.map((row) => ({ ...row, observedAt: response.evidence.observedAt })),
+                    evidence: {
+                      ...response.evidence,
+                      contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)),
+                    },
+                  },
+            ),
+          ),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(failure.message, label).toBe(expectedMessage)
+        }),
+      )
+    }
+
+    // 5. Omitted held stop canceled AFTER opening sample and after-history (before orderById) still fails closed.
+    {
+      const heldStop: Order = { ...f.stopOpen, status: OrderStatus.Held }
+      const parentWithHeld = f.makeParent(f.profitOpen, heldStop)
+      const source = fixture({ orders: [parentWithHeld], fills: [f.fill] })
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          source.read.orders(query).pipe(
+            Effect.map((response) =>
+              query?.status !== OrderCollection.Open
+                ? response
+                : {
+                    value: [{ ...f.standalone(f.profitOpen), observedAt: response.evidence.observedAt }],
+                    evidence: {
+                      ...response.evidence,
+                      contentHash: Result.getOrThrow(canonicalHashV1Result([f.standalone(f.profitOpen)])),
+                    },
+                  },
+            ),
+          ),
+        orderById: () =>
+          Effect.gen(function* () {
+            const observedAt = yield* currentUtcInstant
+            const canceledStop: Order = {
+              ...f.standalone(heldStop),
+              status: OrderStatus.Canceled,
+              canceledAt: cancelAt,
+              updatedAt: cancelAt,
+              observedAt,
+            }
+            return {
+              value: canceledStop,
+              evidence: {
+                requestId: 'held-stop-canceled-after-sample',
+                status: 200,
+                observedAt,
+                contentHash: Result.getOrThrow(canonicalHashV1Result(canceledStop)),
+              },
+            }
+          }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(failure.message).toBe('Held broker stop differs from the complete broker history')
+        }),
+      )
+    }
+  })
+
+  test('skips openOrders when before-history fails and enforces deadline/interruption bounds during mid-bracket openOrders', async () => {
+    const startAt = '2026-12-15T20:55:02.023Z'
+    const beforeError = new BrokerReadError({
+      operation: 'orders',
+      kind: BrokerReadErrorKind.Transport,
+      retryable: true,
+      message: 'before history transport failure',
+    })
+
+    // 1. Failed before-history never issues an open-order read.
+    {
+      const source = fixture()
+      let openCalls = 0
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) => {
+          if (query?.status === OrderCollection.Open) {
+            openCalls += 1
+            return source.read.orders(query)
+          }
+          return Effect.fail(beforeError)
+        },
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(Effect.flip)
+          expect(failure).toBe(beforeError)
+          expect(openCalls).toBe(0)
+        }),
+      )
+    }
+
+    // 2. Hanging openOrders in Phase 2 cancels cleanly at deadline without starting after-history, discards previous, and releases permit.
+    {
+      const source = fixture()
+      let hangOpen = false
+      let openInterrupted = 0
+      let allCalls = 0
+      await run(
+        Effect.gen(function* () {
+          const openStarted = yield* Deferred.make<void>()
+          const read: BrokerReadShape = {
+            ...source.read,
+            orders: (query) => {
+              if (query?.status === OrderCollection.Open) {
+                return hangOpen
+                  ? Deferred.succeed(openStarted, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() =>
+                        Effect.sync(() => {
+                          openInterrupted += 1
+                        }),
+                      ),
+                    )
+                  : source.read.orders(query)
+              }
+              allCalls += 1
+              return source.read.orders(query)
+            },
+          }
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+          expect(allCalls).toBe(2)
+
+          hangOpen = true
+          yield* TestClock.adjust(1_000)
+          const pending = yield* capture(read, { generation: 2, startedAt: yield* currentUtcInstant }, 1_000).pipe(
+            Effect.result,
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* Deferred.await(openStarted)
+          yield* TestClock.adjust(1_000)
+          const result = yield* Fiber.join(pending)
+          expect(Result.isFailure(result)).toBe(true)
+          if (Result.isFailure(result)) {
+            expect(result.failure.pollFailureReason).toBe(BrokerPollFailureReason.PollDeadline)
+          }
+          expect(openInterrupted).toBe(1)
+          // After-history was never started while openOrders hung in Phase 2.
+          expect(allCalls).toBe(2)
+
+          // Permit is released and previous was discarded, so generation 3 rebuilds cleanly with 2 all-order scans.
+          hangOpen = false
+          yield* TestClock.adjust(1_000)
+          yield* capture(read, { generation: 3, startedAt: yield* currentUtcInstant }, 15_000)
+          expect(allCalls).toBe(4)
+        }),
+      )
+    }
+
+    // 3. Failed openOrders in Phase 2 interrupts in-flight account read without starting after-history.
+    {
+      const source = fixture()
+      const openError = new BrokerReadError({
+        operation: 'orders',
+        kind: BrokerReadErrorKind.RateLimited,
+        retryable: true,
+        message: 'open orders rate limited',
+      })
+      let accountInterrupted = 0
+      let allCalls = 0
+      const read: BrokerReadShape = {
+        ...source.read,
+        account: Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              accountInterrupted += 1
+            }),
+          ),
+        ),
+        orders: (query) => {
+          if (query?.status === OrderCollection.Open)
+            return Effect.sleep(50).pipe(Effect.andThen(Effect.fail(openError)))
+          allCalls += 1
+          return source.read.orders(query)
+        },
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(startAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const fiber = yield* capture(read, { generation: 1, startedAt: startAt }, 15_000).pipe(
+            Effect.flip,
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* TestClock.adjust(100)
+          const failure = yield* Fiber.join(fiber)
+          expect(failure).toBe(openError)
+          expect(accountInterrupted).toBe(1)
+          // Only before-history ran; after-history was never started.
+          expect(allCalls).toBe(1)
+        }),
+      )
+    }
+  })
+})

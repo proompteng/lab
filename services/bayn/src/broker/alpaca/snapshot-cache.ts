@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
-import { makeFeePageReader, readBrokerSnapshotOnce } from '../../simulation-reconciliation/broker-history'
+import { makeFeePageReader, readBrokerSnapshotWithOpenOrders } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
 import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
@@ -589,7 +589,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             {
               // Restart unstable cuts through the owner, with a new durable ticket and the existing quota wait.
               // Retrying under a ticket invalidated by that mutation only adds unusable history reads and debt.
-              capture: readBrokerSnapshotOnce(
+              capture: readBrokerSnapshotWithOpenOrders(
                 fresh,
                 currentUtcInstant,
                 previous?.history,
@@ -599,18 +599,13 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 readFeePages(fresh),
               ),
               configuration: fresh.accountConfiguration,
-              openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
-            { concurrency: 3 },
+            { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, ...capture } = value.capture
+          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
           capturedOrderPageCursors = orderPageCursors
           capturedHistoryHash = historyHash
-          const openOrders = yield* completeOpenOrders(
-            value.openOrders,
-            capture.snapshot.history.orders,
-            fresh.orderById,
-          )
+          const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
             ...capture,

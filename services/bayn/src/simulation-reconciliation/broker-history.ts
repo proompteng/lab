@@ -663,25 +663,32 @@ export const decideStableHistory = (
 ): Result.Result<BrokerHistory, ReconciliationError> =>
   Result.map(decideStableHistoryWithHash(before, after), ({ history }) => history)
 
-export const readBrokerSnapshotOnce = (
+interface BrokerSnapshotCapture {
+  readonly snapshot: StableBrokerSnapshot
+  readonly recentOrders: ReadResult<readonly BrokerOrder[]>
+  readonly recentFills: ReadResult<FillActivityPage>
+  readonly pendingCashFeeCount: number
+  readonly orderPageCursors: readonly string[]
+  readonly historyHash: string
+}
+
+const readBrokerSnapshot = <Extra>(
   read: BrokerReadShape,
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
-  paperActivities?: ReadPaperActivities,
-  orderCursorHints: readonly string[] = [],
-  previousHistoryHash?: string,
-  readFees = makeFeePageReader()(read),
-): Effect.Effect<
-  {
-    readonly snapshot: StableBrokerSnapshot
-    readonly recentOrders: ReadResult<readonly BrokerOrder[]>
-    readonly recentFills: ReadResult<FillActivityPage>
-    readonly pendingCashFeeCount: number
-    readonly orderPageCursors: readonly string[]
-    readonly historyHash: string
-  },
-  BrokerReadError | ReconciliationError
-> =>
+  paperActivities: ReadPaperActivities | undefined,
+  orderCursorHints: readonly string[],
+  previousHistoryHash: string | undefined,
+  readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
+  readPointInTime: () => Effect.Effect<
+    {
+      readonly account: Effect.Success<BrokerReadShape['account']>
+      readonly positions: Effect.Success<BrokerReadShape['positions']>
+      readonly extra: Extra
+    },
+    BrokerReadError | ReconciliationError
+  >,
+): Effect.Effect<BrokerSnapshotCapture & { readonly extra: Extra }, BrokerReadError | ReconciliationError> =>
   Effect.gen(function* () {
     const beforeUntil = yield* now
     let before: BrokerHistory
@@ -696,7 +703,7 @@ export const readBrokerSnapshotOnce = (
       before = beforeRead.history
       afterCursorHints = beforeRead.orderPageCursors
     }
-    const [account, positions] = yield* Effect.all([read.account, read.positions], { concurrency: 2 })
+    const { account, positions, extra } = yield* readPointInTime()
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
@@ -713,8 +720,47 @@ export const readBrokerSnapshotOnce = (
       pendingCashFeeCount: after.pendingCashFeeCount,
       orderPageCursors: after.orderPageCursors,
       historyHash,
+      extra,
     }
   })
+
+export const readBrokerSnapshotOnce = (
+  read: BrokerReadShape,
+  now: Effect.Effect<string, ReconciliationError>,
+  previous: BrokerHistory | undefined,
+  paperActivities?: ReadPaperActivities,
+  orderCursorHints: readonly string[] = [],
+  previousHistoryHash?: string,
+  readFees = makeFeePageReader()(read),
+): Effect.Effect<BrokerSnapshotCapture, BrokerReadError | ReconciliationError> =>
+  readBrokerSnapshot(read, now, previous, paperActivities, orderCursorHints, previousHistoryHash, readFees, () =>
+    Effect.all({ account: read.account, positions: read.positions }, { concurrency: 2 }).pipe(
+      Effect.map(({ account, positions }) => ({ account, positions, extra: undefined })),
+    ),
+  ).pipe(Effect.map(({ extra: _extra, ...capture }) => capture))
+
+export const readBrokerSnapshotWithOpenOrders = (
+  read: BrokerReadShape,
+  now: Effect.Effect<string, ReconciliationError>,
+  previous: BrokerHistory | undefined,
+  paperActivities?: ReadPaperActivities,
+  orderCursorHints: readonly string[] = [],
+  previousHistoryHash?: string,
+  readFees = makeFeePageReader()(read),
+): Effect.Effect<
+  BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
+  BrokerReadError | ReconciliationError
+> =>
+  readBrokerSnapshot(read, now, previous, paperActivities, orderCursorHints, previousHistoryHash, readFees, () =>
+    Effect.all(
+      {
+        account: read.account,
+        positions: read.positions,
+        extra: read.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
+      },
+      { concurrency: 3 },
+    ),
+  ).pipe(Effect.map(({ extra: openOrders, ...capture }) => ({ ...capture, openOrders })))
 
 export const readReconciliationSnapshot = (
   read: BrokerReadShape,
