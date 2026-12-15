@@ -218,6 +218,7 @@ def score(panel, builders, device):
             }
             arrays.update(
                 family=net[PHASE_ZERO, ENSEMBLE].cpu().numpy(),
+                daily_turnover=turnover[PHASE_ZERO, ENSEMBLE, COSTS.index(0)].cpu().numpy(),
                 phase_pooled_family=pool.cpu().numpy(),
                 phase_full_sharpe=sharpe(net).cpu().numpy(),
                 phase_full_executions=(turnover > 0).sum(dim=-1).cpu().numpy(),
