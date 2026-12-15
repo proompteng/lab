@@ -37,7 +37,6 @@ import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
   baynDailySleevesName,
-  dailySleevesBootstrapProtocol,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
   type PlannedSleeveResult,
@@ -164,9 +163,11 @@ export const readPaperExecution = (
   )
 
 const makeLiveDailySleevesRuntime = (accounts: {
+  readonly sourceRevision: string
   readonly macroCoreAccountId: string
   readonly macroCanaryAccountId: string
 }): DailySleevesRuntime => ({
+  sourceRevision: accounts.sourceRevision,
   runCore: async (signal): Promise<SleeveReceiptRecord> => {
     const dir = await mkdtemp(join(tmpdir(), 'bayn-macro-core-'))
     const ranAt = new Date().toISOString()
@@ -348,7 +349,7 @@ const scheduleBootstrapInterval = '5 seconds'
 const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
-      protocol: Schema.Literal(dailySleevesBootstrapProtocol),
+      sourceRevision: GitSourceRevisionSchema,
       scheduledFor: UtcSourceTimestampSchema,
       delayMs: NonNegativeIntegerSchema,
       alreadyArmed: Schema.Boolean,
@@ -358,6 +359,7 @@ const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
 
 export const bootstrapSchedule = (
   ingressOrigin: string,
+  sourceRevision: string,
   request: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ) =>
   Effect.gen(function* () {
@@ -381,7 +383,11 @@ export const bootstrapSchedule = (
         Result.isSuccess(outcome) && outcome.success.ok
           ? decodeScheduleBootstrapAcknowledgement(outcome.success.text)
           : null
-      if (acknowledgement !== null && Result.isSuccess(acknowledgement)) {
+      if (
+        acknowledgement !== null &&
+        Result.isSuccess(acknowledgement) &&
+        acknowledgement.success.sourceRevision === sourceRevision
+      ) {
         yield* Effect.logInfo('BaynDailySleeves recurring schedule armed via Restate', {
           attempt,
           ...acknowledgement.success,
@@ -391,7 +397,7 @@ export const bootstrapSchedule = (
       const detail = Result.isFailure(outcome)
         ? outcome.failure.message
         : outcome.success.ok
-          ? `HTTP ${outcome.success.status}: missing compatible ${dailySleevesBootstrapProtocol} acknowledgement`
+          ? `HTTP ${outcome.success.status}: expected schedule acknowledgement from ${sourceRevision}`
           : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
       if (attempt === scheduleBootstrapAttempts) {
         return yield* new DailySleevesServerError({
@@ -423,6 +429,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     serviceVersion: config.sourceRevision,
   })
   const runtime = makeLiveDailySleevesRuntime({
+    sourceRevision: config.sourceRevision,
     macroCoreAccountId: config.macroCoreAccountId,
     macroCanaryAccountId: config.macroCanaryAccountId,
   })
@@ -449,7 +456,7 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     createServer(restate.createEndpointHandler({ services: [dailySleeves, shadow], identityKeys: [...identityKeys] })),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin)
+  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 
