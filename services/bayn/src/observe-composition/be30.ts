@@ -102,6 +102,10 @@ export const advanceBe30 = (input: {
         IntradaySnapshotPurpose.ProtectionExcursion,
       ),
     )
+    const asOf = intradayInstantNanos(observedAt)
+    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
+    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
+    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
       rangeStartAt: utcInstantFromEpochMillis(start),
@@ -147,11 +151,7 @@ export const advanceBe30 = (input: {
         hold.evidence.source,
       ),
     )
-    const asOf = intradayInstantNanos(observedAt)
-    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
-    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
-    if (!fresh(intradayInstantNanos(quote.eventAt)) || !fresh(intradayInstantNanos(group.parent.evidence.observedAt)))
-      return
+    if (!fresh(intradayInstantNanos(quote.eventAt))) return
     const quantity = BigInt(group.quantityAtoms)
     const validUntil = utcInstantFromEpochMillis(
       Math.min(
