@@ -151,9 +151,10 @@ const tailwind = (today: IntradayTape, b: number) => {
   return support >= 2
 }
 
-const findBreakout = (stock: Stock, through: number, supported: (b: number) => boolean) => {
-  const { bars, first } = stock
-  if (bars[4]!.close <= first.open) return null
+// The last breakout check bounds the benchmark VWAP prefix, even when the signal was rejected.
+export const openingBreakout = (today: IntradayTape, bars: Series, through: number) => {
+  let checkedThrough = -1
+  if (bars[4]!.close <= bars[0]!.open) return { b: null, checkedThrough }
   const high = Math.max(...bars.slice(0, 5).map((bar) => bar!.high))
   for (let b = 5; b <= Math.min(through, 29); b++) {
     const bar = bars[b],
@@ -163,12 +164,18 @@ const findBreakout = (stock: Stock, through: number, supported: (b: number) => b
       bar.close > high &&
       bar.close > sessionVwap(bars, b) &&
       bar.vwap > prior.vwap &&
-      pressure(bar) + pressure(prior) > 0 &&
-      supported(b)
-    )
-      return { b, rvol: stock.orbRvol, hedge: false }
+      pressure(bar) + pressure(prior) > 0
+    ) {
+      checkedThrough = b
+      if (tailwind(today, b)) return { b, checkedThrough }
+    }
   }
-  return null
+  return { b: null, checkedThrough }
+}
+
+const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
+  const { b } = openingBreakout(today, stock.bars, through)
+  return b === null ? null : { b, rvol: stock.orbRvol, hedge: false }
 }
 
 const findGap = (today: IntradayTape, stock: Stock, through: number) => {
@@ -304,16 +311,9 @@ export const openingHourMomentum = (
     .filter((stock) => Number.isFinite(stock.gapScore))
     .sort((a, b) => b.gapScore - a.gapScore)
     .slice(0, 9)
-  // Each check reads the benchmark VWAP prefix. Preserve its last dependency
-  // even on a rejection so missing inputs cannot turn a rejection into certainty.
-  let lastTailwindMinute = -1
-  const supported = (b: number) => {
-    lastTailwindMinute = Math.max(lastTailwindMinute, b)
-    return tailwind(today, b)
-  }
   for (const runner of [true, false]) {
     for (const stock of runner ? orb : gap) {
-      const signal = runner ? findBreakout(stock, through, supported) : findGap(today, stock, through)
+      const signal = runner ? findBreakout(today, stock, through) : findGap(today, stock, through)
       if (signal == null) continue
       const { b, rvol, hedge } = signal
       const { index, symbol, first, atr, bars, deadline } = stock
@@ -349,5 +349,5 @@ export const openingHourMomentum = (
       orders.push(observeOpeningOrder(today, bars, candidate, through, requireReferenceLiquidation))
     }
   }
-  return { orders, lastTailwindMinute, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }
+  return { orders, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }
 }

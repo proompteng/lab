@@ -6,7 +6,10 @@ import {
   catchupFollowersIdle,
   catchupGroups,
 } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
-import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import {
+  openingBreakout,
+  openingStocks,
+} from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { isUtcSourceTimestamp } from '@/src/schemas'
 import { closeTime, minuteMs, quoteWindowMs } from './data'
 import type { ShadowQuote } from './quotes'
@@ -161,7 +164,7 @@ export const decide = (
   )
     throw new RangeError('Shadow decisions require the previous 40 sessions')
   const replay = replayIntradayCore(tape, history, through, { requireReferenceLiquidation: false })
-  const { attempts, orbWatch, gapWatch, lastTailwindMinute } = replay
+  const { attempts, orbWatch, gapWatch } = replay
   const entries: Signal[] = []
   const exits: number[] = []
   for (const { candidate: c, admitted } of attempts) {
@@ -225,6 +228,10 @@ export const decide = (
     const runners = unknownWatch
       ? openingStocks
       : [...orbWatch, ...openingStocks.filter((s) => hole(s, 4) || (gapWatch.includes(s) && hole(s, gapThrough)))]
+    const lastTailwindMinute = Math.max(
+      -1,
+      ...orbWatch.map((s) => openingBreakout(tape, tape.one[s]!, through).checkedThrough),
+    )
     const uncertain = [
       ...missingClose,
       ...runners.filter((s) => hole(s, Math.min(through, 119))),

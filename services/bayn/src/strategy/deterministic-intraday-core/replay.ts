@@ -48,12 +48,7 @@ export const replayIntradayCore = (
   const prior = priorSessions(history, today.session, intradayRisk.lookback)
   for (const day of prior) checkTape(day, day.minutes - 1)
   const requireReferenceLiquidation = options?.requireReferenceLiquidation ?? true
-  const { orders, orbWatch, gapWatch, lastTailwindMinute } = openingHourMomentum(
-    today,
-    prior,
-    throughMinute,
-    requireReferenceLiquidation,
-  )
+  const { orders, orbWatch, gapWatch } = openingHourMomentum(today, prior, throughMinute, requireReferenceLiquidation)
   const five = crossAssetCatchup(today, prior, throughMinute, requireReferenceLiquidation)
   const native = [...orders, ...five]
   const { streams, attempts } = scheduleStreams(native, orbWatch, gapWatch, throughMinute)
@@ -61,7 +56,7 @@ export const replayIntradayCore = (
   const candidates = native
     .map((order) => order.candidate)
     .filter((c) => c.decisionMinute === throughMinute && c.nativeWeight > 0)
-  return { attempts, streams, orbWatch, gapWatch, lastTailwindMinute, candidates }
+  return { attempts, streams, orbWatch, gapWatch, candidates }
 }
 
 /** Settle the reference schedule at session end, never on an unfinished prefix. */
