@@ -638,7 +638,10 @@ test('reprice signed partial fills at decision quotes once, with posted and dire
     repricedNetRealizedMicros: '39730000',
   })
   expect(result.metrics.netRealizedMicros).toBe('39530000')
-  expect(renderAuditMarkdown(analyzeProfitability(wrap(healthy)))).toContain('6/6 fills')
+  const markdown = renderAuditMarkdown(analyzeProfitability(wrap(healthy)))
+  expect(markdown).toContain('6/6 fills')
+  expect(markdown).toContain('Prior SIP quotes cover 0/6 fills. Repricing unavailable.')
+  expect(markdown).not.toContain('Repricing at those quotes')
 })
 
 test('keep protective fills and missing references at their actual prices without substituting signal or limit', () => {
@@ -884,7 +887,11 @@ test('retain price stress while identifying both buy and sell quotes outside the
     { ...sip, askMicros: '100020001' },
     { ...sip, at: '2026-11-27T15:30:59Z', bidMicros: '101979999', askMicros: '102000000' },
   ]
-  const result = audited({ ...healthy, market: { bars: [], quotes } })
+  const fixture = { ...healthy, market: { bars: [], quotes } }
+  const result = audited(fixture)
+  const markdown = renderAuditMarkdown(analyzeProfitability(wrap(fixture)))
+  expect(markdown).toContain('Repricing at those quotes would put 3 of 3 covered fills outside their recorded limits.')
+  expect(markdown).toContain('on 1 quote side.')
   expect(result.sipFillSensitivity).toMatchObject({
     coveredFills: 3,
     outsideRecordedLimitFills: 3,
