@@ -15,6 +15,13 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
+Raw coverage counts every missing bar. A decision gap counts only a missing input to that
+decision. W9 needs every opening print, then the watch list and QQQ. W81 and W92 need
+each group's leaders. A missing follower can be irrelevant only when the observed leaders
+rule out that group and no prior attempt or ticket needs the symbol. Missing leaders,
+uncertain signals, held positions and shared stream reservations still block affected decisions.
+Existing evidence remains as recorded.
+
 Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
 entire plan reproduces with the same history, members and weights. The original stays archived.
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
