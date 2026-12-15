@@ -804,7 +804,24 @@ const armScorecardRefresh = async (ctx: restate.ObjectContext) => {
 
 const refreshFailure = (record: ScorecardRecord, sessionDate: string) => {
   if (!record.ok || record.intraday?.date !== sessionDate) return record.error ?? 'Missing or misdated intraday result'
-  return record.intraday.evidence.pendingFees > 0 ? 'Cash fees are still pending' : null
+  const { evidence, overnightCash, netRealizedMicros } = record.intraday
+  if (evidence.pendingFees > 0) return 'Cash fees are still pending'
+  if (overnightCash === null) return 'Missing fresh overnight broker cash'
+  if (
+    !evidence.eodEvidence ||
+    evidence.reconciliationExact !== true ||
+    !record.intraday.flatToFlat ||
+    evidence.unresolvedOrders !== 0 ||
+    evidence.unresolvedFills !== 0 ||
+    evidence.unverifiedDecisions !== 0 ||
+    evidence.missingFillEvents !== 0 ||
+    evidence.openingEquityMicros === null ||
+    netRealizedMicros === null
+  )
+    return 'Incomplete intraday ledger'
+  return BigInt(evidence.openingEquityMicros) + BigInt(netRealizedMicros) === BigInt(overnightCash.cashMicros)
+    ? null
+    : 'Overnight broker cash does not match intraday net'
 }
 
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
