@@ -726,6 +726,8 @@ export const nativeExitPersistence = async (
               ),
             },
             { positions: pending.positions.map((p) => ({ ...p, observedAt: stale })) },
+            { positions: [], ordersObservedAt: stale },
+            { positions: [], orders: [...pending.orders, other] },
             { orders: [...pending.orders, other] },
             {
               orders: pending.orders.map((o) =>
@@ -740,6 +742,28 @@ export const nativeExitPersistence = async (
             })
           }
           expect(fenceCalls).toBe(0)
+          const cancels: string[] = []
+          const verifyCancel = {
+            ...makeProgram(yield* IntentStore, fence),
+            cancelProtectionOrder: (_intent: string, id: string) =>
+              Effect.sync(() => {
+                cancels.push(id)
+                return { _tag: 'NotEligible' } as const
+              }),
+          }
+          for (const positions of [
+            [],
+            pending.positions.map((p) => ({ ...p, quantityAtoms: String(-BigInt(p.quantityAtoms)) })),
+          ]) {
+            for (const closeDue of [false, true]) {
+              const decision = yield* advance(verifyCancel, changedFacts(pendingFacts, { positions }), closeDue)
+              expect(decision).toMatchObject({
+                _tag: 'Step',
+                step: { _tag: 'Wait', waitReason: 'PROTECTION_CANCEL_PENDING' },
+              })
+            }
+          }
+          expect(cancels).toEqual(Array(4).fill(brokerOrderId))
           expect(brokerCalls).toBe(0)
         }
         const work = advance(makeProgram(cancelStore, cancelFence), pendingFacts)
