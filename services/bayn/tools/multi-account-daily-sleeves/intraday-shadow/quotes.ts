@@ -269,6 +269,7 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
   const requestedSet: ReadonlySet<string> = new Set(uniqueSymbols)
   const selected = new Map<string, ShadowQuote | null>(uniqueSymbols.map((symbol) => [symbol, null]))
   const remaining = new Set<string>(uniqueSymbols)
+  const candidateNanosBySymbol = new Map<string, bigint>()
   const lastNanosBySymbol = new Map<string, bigint>()
   const seenPageTokens = new Set<string>()
 
@@ -291,6 +292,19 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
         const tied = lastNanos === quoteNanos
         lastNanos = quoteNanos
         if (!remaining.has(symbol)) continue
+        if (use === 'forward') {
+          // A forward mark settles only after seeing a strictly later timestamp or a tie.
+          // Without a venue sequence, any equal-ns sibling voids the candidate with no fallback.
+          const candidateNanos = candidateNanosBySymbol.get(symbol)
+          if (candidateNanos !== undefined) {
+            if (quoteNanos === candidateNanos) {
+              selected.set(symbol, null)
+            }
+            candidateNanosBySymbol.delete(symbol)
+            remaining.delete(symbol)
+            continue
+          }
+        }
         const eligible = toEligibleShadowQuote(feed, wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
         if (use === 'indication') {
           // The final update before the cut controls, even if it withdraws a valid quote.
@@ -298,8 +312,13 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
           if (quoteNanos > window.afterNanos && quoteNanos <= window.throughNanos)
             selected.set(symbol, tied ? null : eligible)
         } else if (eligible !== null) {
-          selected.set(symbol, eligible)
-          remaining.delete(symbol)
+          if (tied) {
+            selected.set(symbol, null)
+            remaining.delete(symbol)
+          } else {
+            selected.set(symbol, eligible)
+            candidateNanosBySymbol.set(symbol, quoteNanos)
+          }
         }
       }
       if (lastNanos !== undefined) {
