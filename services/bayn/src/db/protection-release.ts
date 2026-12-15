@@ -6,7 +6,7 @@ import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from 
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
-import { withWriterFence } from '../execution/writer-fence'
+import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
@@ -177,6 +177,7 @@ const projectedCancelMatches = (
   sql: PgClient.PgClient,
   latch: typeof LatchRows.value.Type,
   intent: ProtectionReleaseBasis['protectionIntent'],
+  requireSource: boolean,
 ) =>
   Effect.gen(function* () {
     const { command, trigger } = latch
@@ -200,6 +201,13 @@ const projectedCancelMatches = (
         AND e.occurred_at >= ${command.requestedAt}::timestamptz
         AND o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz
         AND e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz
+        AND (NOT ${requireSource}::boolean OR EXISTS (
+          SELECT 1 FROM broker_source_events s JOIN broker_source_event_projections p USING (account_id,event_id)
+          WHERE s.account_id=e.account_id AND s.event_kind='TradeUpdate'
+            AND s.recorded_at>=${state.reconciliation.reconciledAt}::timestamptz
+            AND p.source_revision=s.source_revision AND p.outcome='PROJECTED'
+            AND p.order_event_id=e.event_id AND p.fill_event_id IS NULL
+        ))
         AND o.status='CANCELED' AND o.intent_id=${command.intentId}
         AND o.broker_order_id=${command.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
         AND o.parent_broker_order_id IS NOT DISTINCT FROM ${prior.parentBrokerOrderId ?? null}
@@ -252,11 +260,16 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
       !canonicalJsonEqualV1(frontier.latestCommand, latch.command)
     )
       return undefined
-    if (
-      frontier.brokerEvents !== '0' &&
-      (frontier.brokerEvents !== '1' || !(yield* projectedCancelMatches(sql, latch, stored.value.intent)))
-    )
-      return undefined
+    // A notification already present when the first snapshot is taken is not
+    // fenced by subsequent generation equality. It must prove this exact cancel.
+    if (frontier.brokerEvents !== '0' || frontier.notifications !== '0') {
+      if (
+        frontier.brokerEvents !== '1' ||
+        (frontier.notifications !== '0' && frontier.notifications !== '1') ||
+        !(yield* projectedCancelMatches(sql, latch, stored.value.intent, frontier.notifications === '1'))
+      )
+        return undefined
+    }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
              sum(abs(t.quantity_delta_atoms))::text AS "filledQuantityAtoms",
@@ -297,6 +310,9 @@ export const readProtectionReleaseReference = (accountId: string, cycleId: strin
     return reference
   })
 
+const withProtectionWriter = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(WriterFence, (fence) => protectionWrite(fence, work))
+
 /** Store readback evidence. The later order admission still needs to check its current frontier under the writer fence. */
 export const recordProtectionReleaseProof = (
   basis: RetainedReleaseBasis,
@@ -304,7 +320,7 @@ export const recordProtectionReleaseProof = (
   maximumObservationAgeMs: number,
   claimId: string,
 ) =>
-  withWriterFence(
+  withProtectionWriter(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const { command, trigger, frontier } = basis

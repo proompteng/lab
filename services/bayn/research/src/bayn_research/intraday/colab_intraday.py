@@ -37,7 +37,8 @@ from bayn_research.playground.colab_runner import (
 
 from .dataset import verified_file
 
-CHUNK_BYTES = 256 * 1024
+# Six 960 KiB Base64 writes can carry 4 MiB and leave a seventh call for compute.
+CHUNK_BYTES = 720 * 1024
 DOWNLOAD_BYTES = 512 * 1024
 MIN_CHUNK_BYTES = 128 * 1024
 MIN_DOWNLOAD_BYTES = 24 * 1024

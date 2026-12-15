@@ -14,7 +14,14 @@ from bayn_research.data.alpha34_equities import DEV_END, STOCKS
 from bayn_research.data.alpha44 import load_panel
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator, register
-from bayn_research.experiments.alpha44_formal import formal_replays, publish, read_json, verify_bootstrap, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    publish,
+    read_json,
+    verify_bootstrap,
+    verify_source,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_protocol import (
     ARMS,
@@ -194,16 +201,17 @@ def validate(pack_path, inputs, cuda):
         ):
             raise ValueError("invalid macro-free bank checkpoint")
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         _, pooled = verify_phase_arrays(paths, dates, gpu)
         turnover = paths["phase_full_turnover"][:, :, COSTS.index(5)]
         all_phases_active = bool(
             np.isfinite(paths["phase_full_sharpe"]).all() and (paths["phase_full_fills"] > 0).all()
         )
-    return gpu, canonical, panel, pooled, turnover, all_phases_active
+    return gpu, canonical, panel, pooled, turnover, all_phases_active, daily_turnover
 
 
 def evaluate(pack, inputs, cuda, registered, output):
-    gpu, canonical, panel, pooled, turnover, all_phases_active = validate(pack, inputs, cuda)
+    gpu, canonical, panel, pooled, turnover, all_phases_active, daily_turnover = validate(pack, inputs, cuda)
     formal = formal_replays(
         panel,
         pooled[:, 0],
@@ -212,6 +220,7 @@ def evaluate(pack, inputs, cuda, registered, output):
         output,
         gpu["binding"],
         study=ALPHA49,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=[

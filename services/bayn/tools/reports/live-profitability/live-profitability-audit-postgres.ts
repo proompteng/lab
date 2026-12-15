@@ -24,6 +24,10 @@ export const auditRuntimeIssue =
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
 const Entry = Session.fields.entries.value
+const TimedFill = Schema.Struct({
+  ...Session.fields.fills.value.fields,
+  availableAt: Schema.NullOr(Session.fields.fills.value.fields.at),
+})
 const Id = StrictNonEmptyStringSchema
 const nullableId = Schema.NullOr(Id)
 // Runtime decision verification owns both versions; only use a verified intraday alpha target.
@@ -149,6 +153,9 @@ const readDecisions = (
   Effect.gen(function* () {
     const entries: (typeof Entry.Type)[] = []
     const calendars: Calendar[] = []
+    const decisions = new Map<string, string>()
+    const nextOpens = new Set<string>()
+    const protocols = new Set<string>()
     const exits = new Map<string, string>()
     const entryBindings = new Map<string, string | null>()
     let unverifiedDecisions = 0
@@ -175,11 +182,15 @@ const readDecisions = (
         }
         const calendar = document.executionSession?.calendar
         if (calendar !== undefined && !isContinuousMarket(calendar)) {
-          const regular = regularEquitySessions(calendar).find((day) => day.date === date)
+          const sessions = regularEquitySessions(calendar)
+          const regular = sessions.find((day) => day.date === date)
+          const next = sessions.find((day) => day.date > date)
+          if (regular !== undefined && next !== undefined) nextOpens.add(next.openAt)
           if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
         }
 
         const target = document.strategyDecision
+        if (row.source === 'entry') protocols.add(document.bindings.strategyProtocolHash)
         if (row.source !== 'entry') {
           for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
             const intentId = document.orderedIntentIds[index]
@@ -230,6 +241,7 @@ const readDecisions = (
           }
           const key = JSON.stringify([document.contentHash, leg.symbol])
           entryBindings.set(key, entryBindings.has(key) ? null : id)
+          decisions.set(id, document.createdAt)
           entries.push({
             id,
             sleeve,
@@ -246,7 +258,16 @@ const readDecisions = (
       if (pending.size !== 0)
         return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
     }
-    return { entries, calendars, exits, unverifiedDecisions, entryBindings }
+    return {
+      entries,
+      calendars,
+      exits,
+      unverifiedDecisions,
+      entryBindings,
+      decisions,
+      strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+      nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
+    }
   })
 
 const readController = (
@@ -349,9 +370,12 @@ const readSession = (
     )
       return yield* new AuditScopeError({ message: `Conflicting provider regular-session bounds for ${date}` })
 
-    const fills = yield* sql`
+    const timedFills = yield* sql`
       SELECT f.fill_id AS id,f.broker_order_id AS "orderId",f.symbol,f.side,
         f.source_timestamp AS at,
+        CASE WHEN r.recorded_at IS NOT NULL AND e.observed_at IS NOT NULL
+          THEN to_char(greatest(r.recorded_at,e.observed_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        END AS "availableAt",
         f.quantity_atoms::text AS "quantityAtoms",f.price_atoms::text AS "priceAtoms",f.fee_micros::text AS "feeMicros",
         CASE WHEN r.receipt_id IS NOT NULL AND t.account_id=f.account_id AND t.symbol=f.symbol
           AND t.side=f.side AND t.quantity_atoms=f.quantity_atoms AND t.price_atoms=f.price_atoms
@@ -364,7 +388,9 @@ const readSession = (
       LEFT JOIN accounting_receipts r ON r.broker_event_id=f.event_id
       WHERE f.account_id=${account} AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
         AND f.symbol NOT LIKE '%/%'
-    `.pipe(read(Session.fields.fills.value))
+    `.pipe(read(TimedFill))
+    const available = new Map(timedFills.map((f) => [f.id, f.availableAt]))
+    const fills = timedFills.map(({ availableAt: _, ...fill }) => fill)
 
     const storedOrders = yield* sql`
       WITH history AS MATERIALIZED (
@@ -525,6 +551,7 @@ const readSession = (
       entries,
       orders,
       fills,
+      available,
       controllerRefs,
       observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
@@ -617,7 +644,7 @@ const readControllerKeys = (sql: PgClient.PgClient, account: string, environment
     }),
   )
 
-export const readProfitability = (
+export const readTimedProfitability = (
   sql: PgClient.PgClient,
   account: string,
   dates: readonly string[],
@@ -638,7 +665,7 @@ export const readProfitability = (
         if (initial === null) return null
         const { cut, refs } = initial
         const decisions = yield* readDecisions(sql, account, date, refs)
-        const { observations, controllerRefs, ...session } = yield* auditSnapshot(sql)(
+        const { observations, controllerRefs, available, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
         const timing = yield* readController(sql, date, cut, controllerRefs, session.calendar)
@@ -651,11 +678,27 @@ export const readProfitability = (
           ]),
         ]
         const market = yield* readMarket(sql, date, cut, observations, marketSymbols, session.orders.length > 0)
-        return { ...session, ...timing, market }
+        return {
+          session: { ...session, ...timing, market },
+          clocks: {
+            available,
+            decisions: decisions.decisions,
+            nextOpen: decisions.nextOpen,
+            strategyProtocol: decisions.strategyProtocol,
+          },
+        }
       }),
     )
+    const rows = sessions.filter((row) => row !== null)
     return {
-      schemaVersion: 'bayn.live-profitability-evidence.v3' as const,
-      sessions: sessions.filter((row) => row !== null),
+      input: {
+        schemaVersion: 'bayn.live-profitability-evidence.v3' as const,
+        sessions: rows.map((row) => row.session),
+      },
+      clocks: new Map(rows.map((row) => [row.session.date, row.clocks])),
     }
   })
+
+// Keep the sidecar out of the immutable v3 audit evidence and qualification hashes.
+export const readProfitability = (...args: Parameters<typeof readTimedProfitability>) =>
+  readTimedProfitability(...args).pipe(Effect.map(({ input }) => input))

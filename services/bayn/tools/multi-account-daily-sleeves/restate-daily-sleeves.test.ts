@@ -20,6 +20,7 @@ import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import type { IntradayResult } from './paper-results'
+import { reentryPolicy } from './reentry'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -150,6 +151,263 @@ const bootstrapAcknowledgement = {
   delayMs: 1_000,
   alreadyArmed: true,
 }
+
+const emptyDay = (date: IntradayResult['date'], scheduledFor: string): IntradayResult => ({
+  date,
+  asOf: scheduledFor,
+  entries: 0,
+  fills: 0,
+  realizedMicros: '0',
+  netRealizedMicros: '0',
+  tradedNotionalMicros: '0',
+  unallocatedPostedFeesMicros: '0',
+  flatToFlat: true,
+  overnightCash: { reconciledAt: scheduledFor, cashMicros: '1000000' },
+  extraCostSensitivity: { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null },
+  alerts: [],
+  evidence: {
+    brokerPositionCount: 0,
+    eodEvidence: true,
+    missingFillEvents: 0,
+    openingEquityMicros: '1000000',
+    pendingFees: 0,
+    positionEvidence: true,
+    positionsAt: scheduledFor,
+    reconciliationAt: scheduledFor,
+    reconciliationExact: true,
+    unresolvedFills: 0,
+    unresolvedOrders: 0,
+    unverifiedDecisions: 0,
+  },
+  bySleeve: [],
+  sip: {
+    status: 'empty',
+    coveredFills: 0,
+    coveredTradedNotionalMicros: '0',
+    overdrawnQuoteSides: 0,
+    outsideRecordedLimitFills: 0,
+    excessNotionalMicros: null,
+    touchSlippageMicros: null,
+  },
+})
+
+describe('overnight fee refresh', () => {
+  const scheduledFor = '2026-12-15T01:20:00.000Z'
+  const lastRunAt = '2026-12-15T01:20:20.000Z'
+  const due = '2026-12-15T10:20:00.000Z'
+  const sessionDate = '2026-12-14'
+  const first = { ok: true, ranAt: lastRunAt, scorecard: { sessions: [{ date: sessionDate, netMicros: '-43080000' }] } }
+  const start = (runScorecard: DailySleevesRuntime['runScorecard']) => {
+    const noOrders = async (): Promise<never> => {
+      throw new Error('A fee refresh cannot run the trading workflow')
+    }
+    const ops = { plan: noOrders, verifyWindow: noOrders, submitOrder: noOrders, observeExecution: noOrders }
+    const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
+      canary: ops,
+      v3: ops,
+      runScorecard,
+      runCore: noOrders,
+    })
+    const mock = createMockContext(Date.parse(lastRunAt), {
+      lastScheduledRun: scheduledFor,
+      lastRunAt,
+      latestScorecard: first,
+      latestCore: { receipt: { id: 'core' } },
+      latestCanary: { receipt: { id: 'canary' } },
+      latestV3: { receipt: { id: 'v3' } },
+    })
+    const ctx = mock.ctx as unknown as restate.ObjectContext
+    return { ...mock, ctx, handlers, refresh: () => handlers.refreshScorecard(ctx, { scheduledFor: due }) }
+  }
+
+  test('a rollout recovers one refresh for the prior session and accounts for late fees without submitting', async () => {
+    const reads: unknown[] = []
+    const booked = {
+      ...first,
+      ranAt: due,
+      scorecard: { sessions: [{ date: sessionDate, netMicros: '-43890000' }] },
+      intraday: {
+        ...emptyDay(sessionDate, due),
+        netRealizedMicros: '-43890000',
+        unallocatedPostedFeesMicros: '810000',
+        realizedMicros: '-43080000',
+        overnightCash: { reconciledAt: due, cashMicros: '92729550000' },
+        evidence: { ...emptyDay(sessionDate, due).evidence, openingEquityMicros: '92773440000' },
+      },
+    }
+    const { ctx, handlers, sends, state, setNow, refresh, runCalls } = start(async (receipts) => {
+      reads.push(receipts)
+      return booked
+    })
+    await handlers.ensureScheduled(ctx)
+    await handlers.ensureScheduled(ctx)
+    const timers = () =>
+      sends.filter(
+        (send) => typeof send === 'object' && send !== null && 'method' in send && send.method === 'refreshScorecard',
+      )
+    expect(timers()).toEqual([
+      expect.objectContaining({
+        key: 'daily',
+        parameter: { scheduledFor: due },
+        delay: Date.parse(due) - Date.parse(lastRunAt),
+      }),
+    ])
+    expect((await refresh()).skipped).toBe(true)
+    setNow(Date.parse(due))
+    expect((await handlers.refreshScorecard(ctx, { scheduledFor })).skipped).toBe(true)
+    expect(
+      (
+        await handlers.refreshScorecard({ ...ctx, key: 'macro-core' } as unknown as restate.ObjectContext, {
+          scheduledFor: due,
+        })
+      ).skipped,
+    ).toBe(true)
+    expect((await refresh()).skipped).toBe(false)
+    expect((await refresh()).skipped).toBe(true)
+    await handlers.ensureScheduled(ctx)
+    expect(timers()).toHaveLength(1)
+    expect(reads).toEqual([{ sessionDate, core: { id: 'core' }, canary: { id: 'canary' }, v3: { id: 'v3' } }])
+    expect(runCalls.map(({ name }) => name)).toEqual(['refresh-scorecard'])
+    expect(state.get('lastRunAt')).toBe(lastRunAt)
+    expect(state.get('latestScorecard')).toEqual(booked)
+    expect(state.get('intraday:' + sessionDate)).toEqual(booked.intraday)
+    expect((await handlers.status(ctx)).scorecardRefresh).toMatchObject({ completedAt: due, error: null })
+  })
+
+  test('only a settled refresh freezes a re-entry plan and duplicates cannot train twice', async () => {
+    const intraday = emptyDay(sessionDate, due)
+    const nextOpen = '2026-12-15T14:30:00.000Z'
+    const { ctx, handlers, refresh, setNow } = start(async () => ({
+      ...first,
+      intraday,
+      reentryDay: {
+        date: sessionDate,
+        accountHash: 'a'.repeat(64),
+        policy: reentryPolicy.hash,
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        evidenceHash: 'b'.repeat(64),
+        episodes: 0,
+        delayed: 0,
+        netMicros: '0',
+        units: '0',
+        buckets: reentryPolicy.groups.map((group) => ({ group, count: 0, pnlMicros: '0', units: '0' })),
+      },
+    }))
+    await handlers.ensureScheduled(ctx)
+    expect((await handlers.status(ctx)).reentry).toBeNull()
+    setNow(Date.parse(due))
+    await refresh()
+    const result = (await handlers.status(ctx)).reentry
+    expect(result).toMatchObject({
+      mode: 'shadow',
+      session: sessionDate,
+      paired: null,
+      next: { forOpen: nextOpen, skip: null },
+    })
+    expect((await refresh()).skipped).toBe(true)
+    expect((await handlers.status(ctx)).reentry).toEqual(result)
+    expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
+    expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
+  })
+
+  test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
+    const day = emptyDay(sessionDate, due)
+    for (const intraday of [
+      { ...day, overnightCash: null },
+      { ...day, flatToFlat: false },
+      { ...day, netRealizedMicros: '1' },
+      { ...day, netRealizedMicros: null },
+      { ...day, evidence: { ...day.evidence, openingEquityMicros: null } },
+      { ...day, evidence: { ...day.evidence, reconciliationExact: false } },
+    ]) {
+      const { ctx, handlers, refresh, state, setNow } = start(async () => ({ ...first, ranAt: due, intraday }))
+      await handlers.ensureScheduled(ctx)
+      setNow(Date.parse(due))
+      expect((await refresh()).error).toBeTruthy()
+      expect(state.get('latestScorecard')).toEqual(first)
+      expect(state.has('intraday:' + sessionDate)).toBe(false)
+      expect((await handlers.status(ctx)).reentry).toBeNull()
+      expect((await handlers.status(ctx)).scorecardRefresh?.dueAt).toBe('2026-12-15T11:50:00.000Z')
+    }
+  })
+
+  test('a flat zero-fee session can pass the cash check without a fabricated charge', async () => {
+    const intraday = emptyDay(sessionDate, due)
+    const { ctx, handlers, refresh, state, setNow } = start(async () => ({ ...first, ranAt: due, intraday }))
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).error).toBeNull()
+    expect(state.get('intraday:' + sessionDate)).toEqual(intraday)
+  })
+
+  test('retries an unavailable standby or unposted cash once before the open and keeps the first card on failure', async () => {
+    const retryAt = '2026-12-15T11:50:00.000Z'
+    const pending = emptyDay(sessionDate, due)
+    const results = [
+      { ...first, ranAt: due, intraday: { ...pending, evidence: { ...pending.evidence, pendingFees: 1 } } },
+      { ok: false, ranAt: retryAt, error: 'standby unavailable' },
+    ]
+    const { ctx, handlers, refresh, setNow, state, sends, runCalls } = start(async () => results.shift()!)
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).skipped).toBe(false)
+    expect(sends).toContainEqual(
+      expect.objectContaining({ method: 'refreshScorecard', parameter: { scheduledFor: retryAt }, delay: 90 * 60_000 }),
+    )
+    expect((await refresh()).skipped).toBe(true)
+    setNow(Date.parse(retryAt))
+    expect((await handlers.refreshScorecard(ctx, { scheduledFor: retryAt })).skipped).toBe(false)
+    expect((await handlers.refreshScorecard(ctx, { scheduledFor: retryAt })).skipped).toBe(true)
+    expect(state.get('latestScorecard')).toEqual(first)
+    expect(runCalls).toHaveLength(2)
+    expect((await handlers.status(ctx)).scorecardRefresh).toMatchObject({
+      completedAt: retryAt,
+      error: 'standby unavailable',
+    })
+  })
+
+  test('rejects malformed and off-schedule source runs and recovers a late deployment while there is time', async () => {
+    for (const source of ['invalid', '2026-12-15T04:55:00.000Z', '2026-12-15T01:20:00.000Z']) {
+      const { ctx, handlers, setNow, state, sends } = start(async () => first)
+      state.set('lastScheduledRun', source)
+      state.set('lastRunAt', '2026-12-15T05:00:00.000Z')
+      setNow(Date.parse('2026-12-15T10:30:00.000Z'))
+      await handlers.ensureScheduled(ctx)
+      if (source === scheduledFor)
+        expect(sends).toContainEqual(expect.objectContaining({ method: 'refreshScorecard', delay: 1000 }))
+      else expect(state.has('scorecardRefresh')).toBe(false)
+    }
+  })
+
+  test('a stale or displaced refresh cannot overwrite a newer session or start during the open', async () => {
+    for (const change of ['lastRunAt', 'lastScheduledRun', 'late']) {
+      const { ctx, handlers, refresh, setNow, runCalls, state } = start(async () => first)
+      await handlers.ensureScheduled(ctx)
+      if (change !== 'late') state.set(change, '2026-12-15T02:00:00.000Z')
+      setNow(Date.parse(change === 'late' ? '2026-12-15T14:30:00.000Z' : due))
+      expect((await refresh()).skipped).toBe(true)
+      expect(runCalls).toHaveLength(0)
+      expect(state.get('latestScorecard')).toEqual(first)
+    }
+  })
+
+  test('a failed or misdated refresh retains the original scorecard and reports the failure', async () => {
+    for (const result of [
+      { ok: false, ranAt: due, error: 'standby unavailable' },
+      { ...first, ranAt: due, intraday: emptyDay('2026-12-15', due) },
+    ]) {
+      const { ctx, handlers, refresh, setNow, state } = start(async () => result)
+      await handlers.ensureScheduled(ctx)
+      setNow(Date.parse(due))
+      expect((await refresh()).skipped).toBe(false)
+      expect(state.get('latestScorecard')).toEqual(first)
+      expect(state.has('intraday:2026-12-15')).toBe(false)
+      expect((await handlers.status(ctx)).scorecardRefresh?.error).toBeTruthy()
+    }
+  })
+})
 
 describe('nextWeekdayEveningRunMs', () => {
   test('schedules Monday 20:20 EST on Sunday evening in winter (EST = UTC-5)', () => {
@@ -484,7 +742,7 @@ describe('BaynDailySleeves virtual object', () => {
   test('pins scorecard sessionDate to scheduledFor even when runScheduled executes after midnight Eastern', async () => {
     const scheduledFor = '2026-12-11T01:20:00.000Z' // 20:20 EST on 2026-12-10
     const afterMidnightEt = Date.parse('2026-12-11T05:05:00.000Z') // 00:05 EST on 2026-12-11
-    const { ctx } = createMockContext(afterMidnightEt, { nextScheduledFor: scheduledFor })
+    const { ctx, sends } = createMockContext(afterMidnightEt, { nextScheduledFor: scheduledFor })
     const unusedOps = {
       observeExecution: unusedObservation,
       plan: async () => ({ ok: false as const, ranAt: '2026-12-11T05:05:01.000Z', error: 'unused' }),
@@ -492,40 +750,7 @@ describe('BaynDailySleeves virtual object', () => {
       submitOrder: async () => ({ ok: false as const, error: 'unused' }),
     }
     const seenSessionDates: string[] = []
-    const intraday = {
-      date: '2026-12-10',
-      asOf: scheduledFor,
-      entries: 0,
-      fills: 0,
-      realizedMicros: '0',
-      netRealizedMicros: '0',
-      tradedNotionalMicros: '0',
-      unallocatedPostedFeesMicros: '0',
-      evidence: {
-        brokerPositionCount: 0,
-        eodEvidence: true,
-        missingFillEvents: 0,
-        openingEquityMicros: '1000000',
-        pendingFees: 0,
-        positionEvidence: true,
-        positionsAt: scheduledFor,
-        reconciliationAt: scheduledFor,
-        reconciliationExact: true,
-        unresolvedFills: 0,
-        unresolvedOrders: 0,
-        unverifiedDecisions: 0,
-      },
-      bySleeve: [],
-      sip: {
-        status: 'empty',
-        coveredFills: 0,
-        coveredTradedNotionalMicros: '0',
-        overdrawnQuoteSides: 0,
-        outsideRecordedLimitFills: 0,
-        excessNotionalMicros: null,
-        touchSlippageMicros: null,
-      },
-    } satisfies IntradayResult
+    const intraday = emptyDay('2026-12-10', scheduledFor)
     const handlers = makeBaynDailySleevesHandlers({
       sourceRevision,
       runCore: async () => ({ ok: true, ranAt: '2026-12-11T05:05:00.000Z' }),
@@ -545,6 +770,9 @@ describe('BaynDailySleeves virtual object', () => {
     expect(outcome.skipped).toBe(false)
     expect('result' in outcome ? outcome.result?.scorecard.ok : false).toBe(true)
     expect(seenSessionDates).toEqual(['2026-12-10'])
+    expect(sends).toContainEqual(
+      expect.objectContaining({ method: 'refreshScorecard', parameter: { scheduledFor: '2026-12-11T10:20:00.000Z' } }),
+    )
     const context = ctx as unknown as restate.ObjectSharedContext
     ctx.set('latestScorecard', null)
     expect(await handlers.intradayResult(context, { session: '2026-12-10' })).toEqual(intraday)

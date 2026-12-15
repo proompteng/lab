@@ -1709,7 +1709,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controller = { controllerKey: 'a'.repeat(64), planHash: 'c'.repeat(64) }
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
 
       const [clockRow] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ nowIso: Schema.String })]))(
         yield* sql`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "nowIso"`,
@@ -3517,6 +3517,85 @@ describePostgres('Durable per-account broker observations', () => {
       return { boundary, hb, receipt }
     })
 
+  test('a fresh heartbeat renewal leaves the execution writer available through commit', async () =>
+    run(function* (sql, store) {
+      const { hb, receipt } = yield* seedReadyActivity(store, activityEvent(1, 1, 'fill'))
+      const peer = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const connection = yield* sql.reserve
+          const executionAvailable = connection.executeValues(
+            'SELECT pg_try_advisory_xact_lock($1::integer,$2::integer)',
+            [1_111_578_958, 1],
+          )
+          const test = (heartbeat: BrokerActivityHeartbeat, activated: boolean) =>
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const observed = accepted<BrokerActivityHeartbeatReceipt>(
+                  yield* store.recordActivityHeartbeat(heartbeat),
+                )
+                expect(observed).toEqual({ ...receipt, activated })
+                return yield* executionAvailable
+              }),
+            )
+          const fresh = activityHeartbeat(hb.cursor)
+          expect(yield* test(fresh, false)).toEqual([[true]])
+          expect(yield* test(hb, false)).toEqual([[true]])
+          expect(
+            yield* sql`SELECT heartbeat_at=${fresh.receivedAt}::timestamptz AS retained FROM broker_activity_cursors WHERE account_id=${accountId}`,
+          ).toEqual([{ retained: true }])
+          yield* sql`UPDATE broker_activity_cursors SET heartbeat_at=clock_timestamp()-interval '60 seconds' WHERE account_id=${accountId}`
+          expect(yield* test(fresh, false)).toEqual([[false]])
+          const reconnect = { ...fresh, session: { ...fresh.session, requestId: 'new-request' } }
+          expect(yield* test(reconnect, true)).toEqual([[false]])
+          yield* sql`UPDATE broker_activity_cursors SET fill_fee_complete=false WHERE account_id=${accountId}`
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const observed = accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(reconnect))
+              expect(observed.fillFeeComplete).toBe(false)
+              return yield* executionAvailable
+            }),
+          )
+        }),
+      )
+      expect(peer).toEqual([[false]])
+    }))
+
+  test('a renewal racing a handover rechecks ownership and cannot advance the retired cursor', async () =>
+    run(function* (sql, store) {
+      const { hb } = yield* seedReadyActivity(store, activityEvent(1, 1, 'fill'))
+      const successorRevision = 'b'.repeat(40)
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* sql.reserve
+          yield* owner.executeUnprepared('BEGIN', [], undefined)
+          yield* Effect.addFinalizer(() => owner.executeUnprepared('ROLLBACK', [], undefined).pipe(Effect.ignore))
+          yield* owner.executeValues('SELECT pg_advisory_xact_lock($1::integer,$2::integer)', [1_111_578_958, 1])
+          yield* owner.executeValues('UPDATE broker_observations SET source_revision=$1 WHERE account_id=$2', [
+            successorRevision,
+            accountId,
+          ])
+          const renewal = yield* store
+            .recordActivityHeartbeat(activityHeartbeat(hb.cursor))
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          const waiting = yield* owner
+            .executeValues(
+              "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=$1 AND objid=$2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+              [1_111_578_958, 1],
+            )
+            .pipe(Effect.repeat({ until: (rows) => rows[0]?.[0] === true, times: 100 }))
+          expect(waiting).toEqual([[true]])
+          yield* owner.executeUnprepared('COMMIT', [], undefined)
+          expect(yield* Fiber.join(renewal)).toEqual({
+            _tag: 'RetiredRevision',
+            activeSourceRevision: successorRevision,
+          })
+          expect(
+            yield* sql`SELECT heartbeat_at=${hb.receivedAt}::timestamptz AS retained FROM broker_activity_cursors WHERE account_id=${accountId}`,
+          ).toEqual([{ retained: true }])
+        }),
+      )
+    }))
+
   const publishCut = (store: ReturnType<typeof makeBrokerObservationStore>) =>
     Effect.gen(function* () {
       const ticket = yield* claim(store)
@@ -3550,7 +3629,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controllerKey = activitySession.identityHash
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
       const initial = canonicalActivityEvent(1, 1)
       yield* seedReadyActivity(predecessor, initial)
 

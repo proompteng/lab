@@ -417,8 +417,8 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
       },
       audit: (symbols, after, through, signal) =>
         runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
-      quotes: (symbols, after, through, signal) =>
-        runWithLayer(shadowQuotes(symbols, after, through), readBudget(signal)),
+      quotes: (symbols, after, through, signal, use) =>
+        runWithLayer(shadowQuotes(symbols, after, through, use), readBudget(signal)),
     },
     telemetry.hooks,
   )

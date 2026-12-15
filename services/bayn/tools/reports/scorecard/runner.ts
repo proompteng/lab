@@ -12,9 +12,9 @@ import { AuditInput } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import {
   auditRuntimeIssue,
-  readProfitability,
+  readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
-import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
+import { readExecutionQuality, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
   renderScorecardJson,
@@ -179,10 +179,11 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const sql = yield* PgClient.PgClient
       const [role] = yield* sql`SELECT pg_is_in_recovery() AS standby`
       if (role?.['standby'] !== true) return yield* scorecardError('Scorecard requires a PostgreSQL standby', null)
-      const input = yield* readProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
+      const { input, clocks } = yield* readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
       const validated = yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input)
       const executionQuality = yield* readExecutionQuality(sql, date, account)
-      return { input: validated, executionQuality }
+      const overnightCash = yield* readOvernightCash(sql, date, account)
+      return { input: validated, executionQuality, overnightCash, clocks: clocks.get(date) }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -220,8 +221,8 @@ export const readPaperDay = (session?: string) =>
     )
     if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const { input, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
-    return { input, executionQuality, daily: { intradayAccountId, date } }
+    const audit = yield* readStandbyAudit(fs, intradayAccountId, date)
+    return { ...audit, daily: { intradayAccountId, date } }
   })
 
 const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>

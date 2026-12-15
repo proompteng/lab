@@ -12,6 +12,7 @@ import {
   comparePrices,
   type AuditPrices,
   decide,
+  decisionGaps,
   entryScreen,
   entryNames,
   screenEntries,
@@ -50,21 +51,54 @@ type Warm = { hash: string; previousClose: IntradayTape['previousClose'] }
 type Fault = { at: number; stage: string }
 type Loading = { closes: Closes; ready: number }
 const noRetry = { maxRetryAttempts: 1 }
-const resultKey = (date: string) => 'result:' + date
-const auditKey = (date: string) => 'audit:' + date
+export const resultKey = (date: string) => trialKey(date) + ':result'
+const auditKey = (date: string) => trialKey(date) + ':audit'
 const priorKey = (i: number) => 'prior:' + i
-const trialKey = (date: string) => 'challenge:' + date
+const trackKey = 'challenge:' + challenge.protocol
+export const trialKey = (date: string) => trackKey + ':' + date
 type Trial = {
   plan: ChallengePlan
-  close: ReturnType<typeof closeChallenge>['close'] | null
+  close:
+    | (ReturnType<typeof closeChallenge>['close'] & {
+        evidence: ReturnType<typeof measureChallenge>['evidence'] | null
+      })
+    | null
   failure: 'unbound' | null
 }
 
 const register = async (ctx: Context, window: Window, revision: string) => {
   const { day, previous } = window
   const key = trialKey(day.session)
-  if ((await ctx.get(key)) !== null) return
-  const track = await ctx.get<Track>('challenge')
+  const existing = await ctx.get<Trial>(key)
+  // A release between the previous close and warmup must not invalidate every
+  // cut tomorrow. Keep the original plan and change only the pre-data revision.
+  if (existing !== null) {
+    if (
+      existing.plan.revision === revision ||
+      existing.plan.blocked !== null ||
+      existing.close !== null ||
+      existing.failure !== null
+    )
+      return
+    const now = await ctx.date.now()
+    if (
+      now >= day.openMs - preOpenMs ||
+      existing.plan.openMs !== day.openMs ||
+      existing.plan.previous !== previous.at(-1)!.session ||
+      existing.plan.session !== day.session ||
+      (await ctx.get('loading')) !== null ||
+      (await ctx.get('warm')) !== null ||
+      (await ctx.get(resultKey(day.session))) !== null
+    )
+      return
+    const track = await ctx.get<Track>(trackKey)
+    const plan = openChallenge(track, { ...existing.plan, now, revision })
+    if (plan.blocked !== null || JSON.stringify(plan) !== JSON.stringify({ ...existing.plan, now, revision })) return
+    ctx.set(key + ':superseded:' + existing.plan.revision + ':' + existing.plan.now, existing)
+    ctx.set(key, { ...existing, plan } satisfies Trial)
+    return
+  }
+  const track = await ctx.get<Track>(trackKey)
   const plan = openChallenge(track, {
     session: day.session,
     previous: previous.at(-1)!.session,
@@ -79,15 +113,15 @@ const conclude = async (ctx: Context, session: string, journal: Journal | null, 
   const key = trialKey(session)
   const trial = await ctx.get<Trial>(key)
   if (trial === null || trial.plan.blocked !== null || trial.close !== null || trial.failure !== null) return
-  const track = await ctx.get<Track>('challenge')
+  const track = await ctx.get<Track>(trackKey)
   try {
-    const frame =
+    const { marks, evidence } =
       journal === null
-        ? { session, marks: Object.fromEntries(challenge.members.map((m) => [m.id, null])) }
-        : measureChallenge(journal, prices)
-    const result = closeChallenge(track, trial.plan, frame)
-    ctx.set('challenge', result.track)
-    ctx.set(key, { ...trial, close: result.close } satisfies Trial)
+        ? { marks: Object.fromEntries(challenge.members.map((m) => [m.id, null])), evidence: null }
+        : measureChallenge(journal, prices, trial.plan)
+    const result = closeChallenge(track, trial.plan, { session, previous: trial.plan.previous, marks })
+    ctx.set(trackKey, result.track)
+    ctx.set(key, { ...trial, close: { ...result.close, evidence } } satisfies Trial)
   } catch (error) {
     if (!(error instanceof RangeError)) throw error
     // A changed contract must not rewrite an already frozen plan or block the original books.
@@ -153,6 +187,7 @@ const prepare = async (ctx: Context, market: Market, window: Window, signal: Abo
   ctx.set(resultKey(window.day.session), {
     session: window.day.session,
     minutes: window.day.minutes,
+    openMs: window.day.openMs,
     historyHash: warm.hash,
     cuts: [],
     tickets: [],
@@ -185,7 +220,7 @@ const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal
           'forward-quotes',
           async () => {
             try {
-              return await market.quotes(names, cut.at, end, signal)
+              return await market.quotes(names, cut.at, end, signal, 'forward')
             } catch {
               return null
             }
@@ -351,6 +386,7 @@ export const shadowHandlers = (market: Market) => {
                   throughMs - entryScreen.maxAgeMs,
                   throughMs,
                   AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
+                  'indication',
                 )
               } catch (error) {
                 if (signal.aborted) throw error
@@ -365,6 +401,7 @@ export const shadowHandlers = (market: Market) => {
         const at = (await ctx.date.now()) + 1
         const cut = {
           ...decisions,
+          gaps: decisionGaps(tape, through, journal),
           screen: screenEntries(decisions.entries, at, indications),
           through,
           at,

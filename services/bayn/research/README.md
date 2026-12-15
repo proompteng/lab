@@ -306,6 +306,19 @@ The recursive discovery file CLI and playground `formal-eval` accept development
 requires the frozen candidate and dated observations from an independently committed source. The file commands reject
 caller-supplied prospective observations and peer e-values until that evidence is available.
 
+Both discovery commands require `candidateDailyTurnover` and `familyDailyTurnoverMatrix`. For each development
+session supply total traded notional across all legs divided by pre-cost NAV. Include zero on idle sessions.
+Pair each turnover row with its own zero-execution-fee returns, retaining borrow. The candidate must match a
+single family row on both arrays. The scorer charges slippage and market impact once.
+
+Add `--formal-input "$BIRTH" "$REQUEST"` to `bayn evaluate` to export these arrays during replay. The private
+birth JSON contains only `manifest` and `totalTrialsEvaluated`. Match the candidate ID to `--experiment-id` and
+the universe to the ordered symbols. Include all trials in the count. The receipt records the SHA-256 of the
+separate request. Run `bayn formal-eval "$REQUEST" --output "$RESULT"` against its committed cohort.
+
+Replay historical studies lacking daily turnover at their registered revision. Annual turnover cannot recover
+the timing of trades needed for nonlinear impact.
+
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
@@ -364,7 +377,8 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Reproduce ALPHA-39 on Colab
 
-Read the archived ALPHA-39 preregistration first. Use an authorized Colab bridge and
+Start from the source revision in the archived ALPHA-39 development receipt and read its preregistration.
+Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
 The separate sealed tape is not an input. The initial archived Colab conformance report
@@ -396,7 +410,8 @@ next-open fee, borrow, and deferral policy and compare their selected paths. No 
 
 ## Reproduce ALPHA-43 on Colab
 
-Follow the archived ALPHA-43 preregistration. Use a private scratch directory
+Start from the source revision in the archived ALPHA-43 development receipt and follow its preregistration.
+Use a private scratch directory
 `$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
 archived ALPHA-18 SEC collector instructions with output `$WORK/sec`.
 The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
@@ -416,6 +431,49 @@ Run the commands with the existing archive, Colab and artifact identities. Infer
 fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
+
+## Measure ALPHA-50 from the next open
+
+Use `bayn_research.studies.alpha50_forward.decide(panel, digest, checkpoint, at)` after the XNYS close and
+before the next open. The frozen primary uses the original development checkpoint, with no refit or broker access.
+Pass a timezone-aware timestamp and the SHA-256 of an NPZ with 440 consecutive completed sessions:
+
+- `dates` in ISO order and `symbols` in the original `STOCKS` order followed by SPY. Resolve corporate name changes by
+  issuer before building the panel.
+- `bars` with adjusted open, high, low, close, volume and VWAP for every symbol. Use NaN for an entire missing bar.
+- `quality` with the five point-in-time filing factors for each stock in `FACTORS` order. Follow the original filing
+  availability lag. Omit SPY from this array.
+
+The returned plan carries two separate JSON documents. Retain `plan.decision` for marking. Save
+`plan.shadow_input` as strict JSON for the equity shadow runner. Both come from one inference. The input carries
+the three earlier same-phase tranches, so omit `--prior-receipts-dir`. Run from `services/bayn` with one slot's
+budget in dollars.
+
+```sh
+bun tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts \
+  --profile ALPHA-50 --require-steady-k4 --capital-budget-usd "$SLOT_USD" \
+  --input "$CONTEXT" --output "$RECEIPT"
+```
+
+Retain and verify the decision, shadow input, panel digest and an independent storage timestamp before the open.
+Verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
+
+At the close, call `mark(decisions, dates, STOCKS, bars)` with every recorded decision since inception, the
+preceding session and all subsequent sessions, and aligned adjusted stock bars. Ten equal slots start in cash.
+One slot rebalances at each open. The first day has at most 10% gross exposure. A missing quote defers the
+affected rebalance. A missing close on a held name makes the mark unavailable. Report one-way costs and overnight
+borrow separately from actual paper fills. This comparison cannot grant trading authority.
+
+For the separate long-only comparison, save `cash_targets(plan)` before the open. It invests 99% of one slot
+in positive weights in their original proportions. Its two stock controls divide the same budget equally
+across available names, either within each chosen sector or across the full universe. An empty positive book
+stays in cash. The sector control follows it into cash.
+
+Call `mark_cash(plans, dates, (*STOCKS, "SPY"), bars)` with the paired documents and SPY as the last column.
+Each stock book starts ten independently funded slots in cash. Each slot keeps its own gains and costs.
+SPY invests 99% once at the first quoted open, so the initial market exposure differs. Report daily and cumulative
+returns for each cost in basis points. All prices and fractional positions are simulated. Keep this diagnostic
+separate from the frozen primary and paper ledger.
 
 ## Reproduce the Wave 4 IEX capacity audit
 

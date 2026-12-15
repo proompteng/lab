@@ -256,6 +256,7 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
   symbols: readonly string[],
   afterMs: number,
   throughMs: number,
+  use: 'indication' | 'forward' = 'forward',
 ): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
   const window = yield* Effect.fromResult(validateWindow(afterMs, throughMs))
   const uniqueSymbols = yield* Effect.fromResult(validateSymbols(symbols))
@@ -287,10 +288,16 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
         if (lastNanos !== undefined && quoteNanos < lastNanos) {
           return yield* fail('response', 'Alpaca quotes response timestamps were not sorted ascending')
         }
+        const tied = lastNanos === quoteNanos
         lastNanos = quoteNanos
         if (!remaining.has(symbol)) continue
         const eligible = toEligibleShadowQuote(feed, wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
-        if (eligible !== null) {
+        if (use === 'indication') {
+          // The final update before the cut controls, even if it withdraws a valid quote.
+          // Without a venue sequence a tied timestamp is ambiguous.
+          if (quoteNanos > window.afterNanos && quoteNanos <= window.throughNanos)
+            selected.set(symbol, tied ? null : eligible)
+        } else if (eligible !== null) {
           selected.set(symbol, eligible)
           remaining.delete(symbol)
         }
@@ -321,8 +328,12 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
 })
 
 // Only IEX can price a forward fill.
-export const shadowQuotes = (symbols: readonly string[], afterMs: number, throughMs: number) =>
-  readQuotes('iex', symbols, afterMs, throughMs)
+export const shadowQuotes = (
+  symbols: readonly string[],
+  afterMs: number,
+  throughMs: number,
+  use: 'indication' | 'forward' = 'forward',
+) => readQuotes('iex', symbols, afterMs, throughMs, use)
 
 // Historical comparisons use the same times with a separate feed, after the embargo.
 // A busy symbol can span thousands of SIP updates within ten seconds. Read its first page independently.

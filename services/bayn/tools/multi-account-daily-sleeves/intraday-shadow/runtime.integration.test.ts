@@ -14,7 +14,7 @@ import { decide, settleCut, type Journal } from './book'
 import { minuteMs, quoteWindowMs, type Market } from './data'
 import { openChallenge } from './challenge'
 import { ShadowQuoteError } from './quotes'
-import { shadowHandlers, shadowKey, shadowService } from './runtime'
+import { shadowHandlers, shadowKey, shadowService, resultKey, trialKey } from './runtime'
 
 describeRestate('intraday shadow close', () => {
   test('replays a failed consolidated read at the same cut without issuing another trade or re-reading settled marks', async () => {
@@ -43,12 +43,23 @@ describeRestate('intraday shadow close', () => {
           late: false,
           skipped: 0,
           screen: null,
+          gaps: {},
         },
         quotes(at),
       )
     }
     const journal = apply(
-      apply({ session: day.session, minutes: day.minutes, historyHash: 'c'.repeat(64), cuts: [], tickets: [] }, 1),
+      apply(
+        {
+          session: day.session,
+          openMs: day.openMs,
+          minutes: day.minutes,
+          historyHash: 'c'.repeat(64),
+          cuts: [],
+          tickets: [],
+        },
+        1,
+      ),
       59,
     )
     const [entry, exit] = journal.cuts.map((cut) => cut.at)
@@ -90,8 +101,8 @@ describeRestate('intraday shadow close', () => {
           seed: async (ctx: restate.ObjectContext) => {
             ctx.set('window', { day, previous: [] })
             ctx.set('next', scheduled)
-            ctx.set('result:' + day.session, journal)
-            ctx.set('challenge:' + day.session, { plan, close: null, failure: null })
+            ctx.set(resultKey(day.session), journal)
+            ctx.set(trialKey(day.session), { plan, close: null, failure: null })
           },
         },
       }),

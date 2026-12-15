@@ -1,0 +1,49 @@
+# Paired intraday shadows
+
+`BaynIntradayShadow/iex` consumes market reads and schedules its own next tick. It has no execution
+intent, account mutation or broker order interface. Main Jev runs separately.
+
+Each session freezes 40 prior sessions and one growing IEX history. W92-06, W81-01 and W9-1
+keep the original admission order. Each `-tight` variant can skip an admitted slot when the latest
+unambiguous quote before the decision exceeds the spread cap on either leg. Skipping a slot never
+reallocates capital or changes another book. The comparison measures that filter against its
+own sleeve. It cannot estimate an independent portfolio that changes position sizes or exits.
+
+Read `results` for the session. Inspect `coverage` and `challenge.close.evidence` before using returns.
+`scores` shows the raw tickets even on an incomplete day. A null mark excludes a comparison.
+Zero trades requires complete inputs or a valid exclusion. The shared input hash binds the tape
+and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
+audit reprices the same quantities. IEX and SIP marks both model fills and costs.
+
+Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
+entire plan reproduces with the same history, members and weights. The original stays archived.
+Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
+No shadow allocation grants execution authority.
+
+## Jev re-entry comparison
+
+Read `reentry` from `POST /BaynDailySleeves/daily/status` or use
+`POST /BaynDailySleeves/daily/reentryResult` with `{"session":"YYYY-MM-DD"}` for a settled day.
+The overnight refresh checks flat positions, complete verified decisions, fills, fees and broker cash.
+Only the exact v49 paper protocol contributes. The first reconciled day seeds a plan for the next
+provider open. A missed open is recorded in `missedOpen` and begins a separate unpaired series.
+The earlier daily receipts stay available. Check `scorecardRefresh` for settlement failures.
+
+For each symbol, reconstruct complete flat-to-flat trades, including partial fills. Count a re-entry
+only when the previous trade lost money after direct fees and every fill, broker observation and
+accounting receipt preceded the new decision. Delayed labels leave the entry unchanged.
+Group by the previous and current entry directions. Over up to 20 prior sessions, subtract each
+group's worst losing day from its accumulated losses. Freeze at most one group with positive remaining
+loss and at most 10% of historical two-sided notional, selecting the largest remaining loss.
+
+The next day measures that frozen exclusion on unchanged paper trades. All posted session fees stay
+charged. Stress adds one basis point on each traded dollar. Read `paired` for actual turnover retention
+and `rolling` for paired totals, including improvement without the best day. Money is in USD micros.
+Selection uses the full control history even after a simulated exclusion. This measures the contribution
+of existing slots. Replacement trades, changed fills, margin, inference and operating costs require
+separate evaluation. This comparison cannot qualify capital or send orders.
+
+## Replay evidence
+
+- `s3://agents-artifacts/bayn-research-results/BAYN-AUTONOMY-20261214/ca42a448a42a646064cb329b3105d028769b6a7e2d0007144966cd77a940b762.zip`
+- SHA-256 `ca42a448a42a646064cb329b3105d028769b6a7e2d0007144966cd77a940b762`

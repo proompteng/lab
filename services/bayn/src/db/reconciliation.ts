@@ -590,6 +590,7 @@ export const readFinalExecutionRiskContext = (
     }),
   )
 
+// Both ordinary submissions and protection releases depend on the same posted cash and activity evidence.
 export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: string, reconciledAt: string) =>
   sql`NOT EXISTS (SELECT 1 FROM broker_fee_accruals WHERE account_id = ${accountId} AND posted_at IS NULL)
       AND ${feeActivitiesCovered(sql, accountId, sql`${reconciledAt}::timestamptz`)}
@@ -597,7 +598,14 @@ export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: st
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
-          OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))`
+          OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
+        AND status = 'POISONED')`
 
 /** A candidate check has no reserved start. Final submission may exclude only its own. */
 export const brokerReconciliationVersionMatches = (
@@ -624,13 +632,6 @@ export const brokerReconciliationVersionMatches = (
       AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
       AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
         AND observed_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
-        AND status = 'POISONED')
     )`
 
 export const brokerReconciliationVersionIsCurrent = (

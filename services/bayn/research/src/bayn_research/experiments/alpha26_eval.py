@@ -304,7 +304,8 @@ def score(panel: Panel, device: str) -> tuple[dict, dict]:
             "cost_surface": full_surface,
             "folds": trials_fold,
             "stress": stress,
-            "returns_0bp_after_borrow": reference.returns[0].tolist(),
+            "returns_0bp_after_borrow": reference.returns[FEES.index(0)].tolist(),
+            "turnover_0bp": reference.turnover[FEES.index(0)].tolist(),
             "returns_5bp_net": reference.returns[FEES.index(5)].tolist(),
             "ever_targeted": int(np.any(w != 0, axis=0).sum()),
         }
