@@ -95,6 +95,7 @@ const validateOrderPage = (
   let normalizedCursor: string | undefined
   let oldestGroupStart = 0
   let pageOrderCount = 0
+  const predecessors = new Set<string>()
   for (let index = 0; index < page.value.length; index += 1) {
     const order = page.value[index]!
     const submittedAt = order.submittedAt
@@ -135,6 +136,14 @@ const validateOrderPage = (
     pageRows.push({ value: order, evidence: page.evidence })
     normalizedPrevious = normalizedSubmittedAt.success
     pageOrderCount += 1 + (order.legs?.length ?? 0)
+    for (const leg of order.legs ?? []) {
+      if (leg.replaces !== undefined) predecessors.add(leg.replaces)
+    }
+  }
+  // The limit applies before nesting hides replaced stops. Count their slots here, but
+  // only resolve missing orders after pagination, when all standalone IDs are known.
+  for (const id of predecessors) {
+    if (!pageIds.has(id)) pageOrderCount += 1
   }
   if (pageOrderCount < limit) {
     return Result.succeed({
