@@ -9,6 +9,7 @@ import { BrokerEnvironment, BrokerProvider } from '../identity'
 import { readStableBrokerSnapshot } from '../../simulation-reconciliation/broker-history'
 import { BrokerObservations, observationUnavailable } from './observed-snapshot'
 import { observedBrokerSnapshotFixture } from './observed-snapshot.fixture'
+import { filledOrderResponse } from './order-response.fixture'
 import { makeBrokerObservationCapture } from './snapshot-cache'
 import { makeBrokerObservationBudget } from './poll-budget'
 import { make as makeBrokerRead } from './http'
@@ -157,20 +158,24 @@ describe('Alpaca broker session acquisition retry', () => {
     expect(requests).toBe(0)
   })
   test('publishes complete history with 50 cold requests and 28 retained-history requests', async () => {
+    const time = '1969-12-31T23:00:00.000Z'
+    const buy = filledOrderResponse('61e69015-8549-4bfd-b9c3-01e75843f47d', 'buy', '1001', time)
+    const sell = filledOrderResponse('62e69015-8549-4bfd-b9c3-01e75843f47d', 'sell', '1001', time)
+    const orders = [buy, sell]
     const fills = Array.from({ length: 2_002 }, (_, index) => ({
       activity_type: 'FILL',
       id: `fill-${index}::62e69015-8549-4bfd-b9c3-01e75843f47d`,
       account_id: accountId,
-      cum_qty: '1',
-      leaves_qty: '0',
+      cum_qty: String(Math.floor(index / 2) + 1),
+      leaves_qty: String(1000 - Math.floor(index / 2)),
       price: '100',
       qty: '1',
       side: index % 2 === 0 ? 'buy' : 'sell',
       symbol: 'AAPL',
-      transaction_time: '1969-12-31T23:00:00.000Z',
-      order_id: '62e69015-8549-4bfd-b9c3-01e75843f47d',
-      type: 'fill',
-      order_status: 'filled',
+      transaction_time: time,
+      order_id: index % 2 === 0 ? buy.id : sell.id,
+      type: index < 2000 ? 'partial_fill' : 'fill',
+      order_status: index < 2000 ? 'partially_filled' : 'filled',
     }))
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -202,7 +207,9 @@ describe('Alpaca broker session acquisition retry', () => {
               }
               if (url.pathname === '/v2/account') return response(accountResponse)
               if (url.pathname === '/v2/account/configurations') return response(accountConfigurationResponse)
-              if (['/v2/positions', '/v2/orders', '/v2/account/activities'].includes(url.pathname)) return response([])
+              if (url.pathname === '/v2/orders')
+                return response(url.searchParams.get('status') === 'open' ? [] : orders)
+              if (['/v2/positions', '/v2/account/activities'].includes(url.pathname)) return response([])
               return yield* Effect.die(new Error('Unexpected request in the paginated capture fixture'))
             }),
           ),
@@ -234,8 +241,18 @@ describe('Alpaca broker session acquisition retry', () => {
         expect(yield* budget.nextPollNotBeforeMs).toBe(46_800)
         const last = fills.at(-1)
         if (last === undefined) throw new Error('Expected a complete fill fixture')
+        const nextOrder = filledOrderResponse(
+          '63e69015-8549-4bfd-b9c3-01e75843f47d',
+          'buy',
+          '1',
+          '1970-01-01T00:00:00.000Z',
+        )
+        orders.unshift(nextOrder)
         fills.push({
           ...last,
+          order_id: nextOrder.id,
+          side: nextOrder.side,
+          cum_qty: '1',
           id: 'fill-2002::62e69015-8549-4bfd-b9c3-01e75843f47d',
           transaction_time: '1970-01-01T00:00:00.000Z',
         })

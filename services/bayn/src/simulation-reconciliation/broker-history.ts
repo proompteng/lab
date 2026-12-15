@@ -622,6 +622,7 @@ const decideStableHistoryWithHash = (
     for (const { value: fill } of after.fills) {
       filledByOrder.set(fill.brokerOrderId, (filledByOrder.get(fill.brokerOrderId) ?? 0n) + BigInt(fill.quantityAtoms))
     }
+    const unmatched = new Set(filledByOrder.keys())
     for (const { value: order } of after.orders.rows) {
       const checkMember = (member: BrokerOrder, isLeg: boolean): Result.Result<void, ReconciliationError> => {
         const orderQuantity = BigInt(member.filledQuantityAtoms)
@@ -647,12 +648,16 @@ const decideStableHistoryWithHash = (
             }),
           )
         }
+        unmatched.delete(member.brokerOrderId)
         return Result.succeed(undefined)
       }
       yield* checkMember(order, false)
       if (order.legs !== undefined) {
         for (const leg of order.legs) yield* checkMember(leg, true)
       }
+    }
+    if (unmatched.size > 0) {
+      return yield* Result.fail(snapshotFailure('FillOrderMissing', 'Broker fill has no order in the complete history'))
     }
     return { history: after, historyHash: afterHash }
   })
