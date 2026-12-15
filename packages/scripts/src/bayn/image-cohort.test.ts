@@ -181,6 +181,10 @@ test.each([0, 23])('broker diagnostic logging preserves the exact Gradle targets
       ':websockets:test',
     ])
     const logging = readFileSync(join(temporary, 'bayn-broker-test-logging.gradle'), 'utf8')
+    expect(logging).toContain("if (project.path == ':websockets')")
+    expect(logging).toContain('maxParallelForks = 2')
+    expect(logging).toContain("systemProperty 'junit.jupiter.execution.timeout.test.method.default', '90 s'")
+    expect(logging).toContain("systemProperty 'junit.jupiter.execution.timeout.thread.mode.default', 'separate_thread'")
     expect(logging).toContain('exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL')
     for (const detail of ['showExceptions', 'showCauses', 'showStackTraces']) {
       expect(logging).toContain(`${detail} = true`)
