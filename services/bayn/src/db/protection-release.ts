@@ -1,3 +1,4 @@
+import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
@@ -518,7 +519,7 @@ export const readCurrentProtectionClose = (
   reference: ProtectionReleaseReference,
   accountId: string,
   maximumObservationAgeMs: number,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ) =>
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
@@ -540,7 +541,7 @@ export const readCurrentProtectionClose = (
         accountId,
         evidence.baselineReconciledAt,
         0,
-        replayOpeningPeakMicros,
+        replayOpening,
       )
       if (
         riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||
