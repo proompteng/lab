@@ -100,7 +100,7 @@ def turnover_signal(
         raise Gap("context")
 
     complete = {s for s in universe if len(data[s]) == 9}
-    if 5 * len(complete) < 4 * len(universe):
+    if len(complete) < 6 or 5 * len(complete) < 4 * len(universe):
         raise Gap("breadth")
     # Freeze membership before examining follow-through coverage.
     formation = range(6)

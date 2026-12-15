@@ -154,6 +154,16 @@ def test_attribution_stays_on_the_scheduled_cut():
     assert measure(z, FIRST) == before
 
 
+def test_six_distinct_members_required_even_if_breadth_passes():
+    names = NAMES[:6]
+    z = panel(names)
+    result = measure(z, names=names)
+    assert result.high == ("F", "E", "D") and result.low == ("C", "B", "A")
+    z["B"].volume[0] = 0
+    with pytest.raises(Gap, match="breadth"):
+        measure(z, names=names)
+
+
 def test_earlier_missing_bucket_excludes_stock_from_formation():
     z = panel()
     z["J"].volume[0] = 0
