@@ -341,7 +341,7 @@ export type ProtectionCancelAdmission =
   | {
       readonly _tag: 'PendingUnknown'
       readonly command: NativeProtectionCancelCommand
-      readonly verifyWorkingStop?: { readonly parentBrokerOrderId: string | null }
+      readonly verifyWorkingOrder?: { readonly parentBrokerOrderId: string | null }
     }
   | { readonly _tag: 'NotEligible' }
 

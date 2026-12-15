@@ -33,7 +33,14 @@ export const terminalOrder = (status: OrderStatus) =>
     status,
   )
 
-export const freshStopEvidence = (
+export const isPartialTarget = (order: Order) =>
+  order.orderType === OrderType.Limit &&
+  order.parentBrokerOrderId !== undefined &&
+  order.intentId !== undefined &&
+  BigInt(order.filledQuantityAtoms) > 0n &&
+  BigInt(order.filledQuantityAtoms) < BigInt(order.quantityAtoms ?? '0')
+
+export const freshExitEvidence = (
   state: ReconciliationPassResult['brokerState'],
   orders: readonly Order[],
   now: number,
@@ -68,13 +75,13 @@ const onlyThisMutation = (facts: ReconciliationPassResult, intent: Intent) => {
   )
 }
 
-// The old stop is terminal. The only allowed work here is a lookup or cancellation
+// The old exit is terminal. The only allowed work here is a lookup or cancellation
 // of the already committed liquidation. A replacement needs the normal terminal pass.
 export const resumeResidualClose = (request: {
   readonly input: MutationIntentInput
   readonly cycle: AutonomousCycle
   readonly closure: ExecutionCycleClosure
-  readonly stop: Order
+  readonly exit: Order
   readonly facts: ReconciliationPassResult
   readonly inventory: bigint
   readonly observedAt: string
@@ -82,7 +89,7 @@ export const resumeResidualClose = (request: {
   readonly canCancel: boolean
 }) =>
   Effect.gen(function* () {
-    const { input, cycle, closure, stop, facts, inventory, observedAt, maxAgeMs, canCancel } = request
+    const { input, cycle, closure, exit, facts, inventory, observedAt, maxAgeMs, canCancel } = request
     const wait: PreparedMutationCycleStep = {
       _tag: 'Wait',
       observedAt,
@@ -104,31 +111,31 @@ export const resumeResidualClose = (request: {
       state.reconciliation.accountId !== input.accountId ||
       facts.report.reconciliation.accountId !== input.accountId ||
       state.reconciliation.contentHash !== facts.report.reconciliation.contentHash ||
-      stop.accountId !== input.accountId ||
+      exit.accountId !== input.accountId ||
       !facts.report.metrics.accountingExact ||
       state.unknownOrderCount !== 0 ||
       state.reconciliation.status !== facts.report.reconciliation.status ||
-      !terminalOrder(stop.status) ||
-      stop.orderType !== OrderType.StopLimit ||
-      BigInt(stop.filledQuantityAtoms) <= 0n
+      !terminalOrder(exit.status) ||
+      (exit.orderType !== OrderType.StopLimit && !isPartialTarget(exit)) ||
+      BigInt(exit.filledQuantityAtoms) <= 0n
     )
       return wait
     const planned = executionDecisionPlannerInput(document)?.brokerState.orders.find(
-      (o) => o.brokerOrderId === stop.brokerOrderId,
+      (o) => o.brokerOrderId === exit.brokerOrderId,
     )
     if (
       planned === undefined ||
-      planned.accountId !== stop.accountId ||
-      planned.clientOrderId !== stop.clientOrderId ||
-      planned.intentId !== stop.intentId ||
-      planned.symbol !== stop.symbol ||
-      planned.side !== stop.side ||
-      planned.orderType !== stop.orderType ||
-      planned.quantityAtoms !== stop.quantityAtoms ||
-      planned.filledQuantityAtoms !== stop.filledQuantityAtoms ||
-      planned.parentBrokerOrderId !== stop.parentBrokerOrderId ||
-      planned.stopPriceMicros !== stop.stopPriceMicros ||
-      planned.limitPriceMicros !== stop.limitPriceMicros ||
+      planned.accountId !== exit.accountId ||
+      planned.clientOrderId !== exit.clientOrderId ||
+      planned.intentId !== exit.intentId ||
+      planned.symbol !== exit.symbol ||
+      planned.side !== exit.side ||
+      planned.orderType !== exit.orderType ||
+      planned.quantityAtoms !== exit.quantityAtoms ||
+      planned.filledQuantityAtoms !== exit.filledQuantityAtoms ||
+      planned.parentBrokerOrderId !== exit.parentBrokerOrderId ||
+      planned.stopPriceMicros !== exit.stopPriceMicros ||
+      planned.limitPriceMicros !== exit.limitPriceMicros ||
       !(
         terminalOrder(planned.status) ||
         (planned.status === OrderStatus.PartiallyFilled && document.plannerInput?.protectionClose !== undefined)
@@ -147,15 +154,15 @@ export const resumeResidualClose = (request: {
     const quantity = BigInt(intent.quantityAtoms)
     if (
       intent.state === IntentState.Terminal ||
-      intent.symbol !== stop.symbol ||
-      intent.side !== stop.side ||
+      intent.symbol !== exit.symbol ||
+      intent.side !== exit.side ||
       intent.orderType !== OrderType.Limit ||
       intent.protection !== undefined ||
       intent.replanGenerationHash !== document.replanGenerationHash ||
       intent.riskDecisionId !== riskBinding.evaluation.decision.decisionId ||
       (decision !== undefined && decision.decisionId !== intent.riskDecisionId) ||
       quantity <= 0n ||
-      quantity > BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms) ||
+      quantity > BigInt(exit.quantityAtoms ?? '0') - BigInt(exit.filledQuantityAtoms) ||
       BigInt(prepared.target.currentQuantityAtoms) !== (intent.side === OrderSide.Sell ? quantity : -quantity) ||
       latestSubmit?.intentId !== intent.intentId ||
       (latestCancel !== undefined && latestCancel.intentId !== intent.intentId)
@@ -182,8 +189,8 @@ export const resumeResidualClose = (request: {
     const [order] = matches
     if (
       matches.length > 1 ||
-      state.orders.some((o) => o !== order && !terminalOrder(o.status) && o.symbol === stop.symbol) ||
-      !freshStopEvidence(state, order !== undefined ? [stop, order] : [stop], Date.parse(observedAt), maxAgeMs) ||
+      state.orders.some((o) => o !== order && !terminalOrder(o.status) && o.symbol === exit.symbol) ||
+      !freshExitEvidence(state, order !== undefined ? [exit, order] : [exit], Date.parse(observedAt), maxAgeMs) ||
       state.reconciliation.reconciledAt < pending.event.occurredAt ||
       state.positionsObservedAt < pending.event.occurredAt ||
       state.ordersObservedAt < pending.event.occurredAt ||

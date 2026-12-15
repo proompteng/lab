@@ -59,7 +59,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: execution-controller
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:d3fee5e4f293797ec17d457a324533e3a254d7c54009cc20c756182e3ce4e9a2
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:1e2a0cccefac6ec7fab589a89a8f4b400249bb01f119776060fca66f717dd137
           imagePullPolicy: IfNotPresent
           command:
             - node
@@ -75,7 +75,7 @@ spec:
             - name: BAYN_REPORTING_ALLOWED
               value: "false"
             - name: BAYN_CODE_REVISION
-              value: 3c1a97a9e5a7017be0a252f6cefc022403242532
+              value: ceb4f9498b29ca6e9324838d5370d937c3338a88
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -84,7 +84,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:d3fee5e4f293797ec17d457a324533e3a254d7c54009cc20c756182e3ce4e9a2
+              value: sha256:1e2a0cccefac6ec7fab589a89a8f4b400249bb01f119776060fca66f717dd137
             # Bind the replacement to the exact immutable execution generation
             # currently owned by the active controller. The deployment stays
             # read-only; only the sealed, validated research mandate can
@@ -104,7 +104,7 @@ spec:
                   key: capital-activation-request
                   optional: true
             - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
-              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:d3fee5e4f293797ec17d457a324533e3a254d7c54009cc20c756182e3ce4e9a2\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"3c1a97a9e5a7017be0a252f6cefc022403242532\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:dc90e5d50ca30b56e240fb812e2673144ce4b7ccdba97d5182d0f9dc6c4cb7a0\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"bd2b4f7d709e9f62cfbc769d61200ae20163a083\"\n  },\n  \"requestHash\": \"5798dac65e39314a5c49018a26cae623e4bf6eda1d85d3c313bc182a90d7f361\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
+              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:1e2a0cccefac6ec7fab589a89a8f4b400249bb01f119776060fca66f717dd137\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"ceb4f9498b29ca6e9324838d5370d937c3338a88\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:dc90e5d50ca30b56e240fb812e2673144ce4b7ccdba97d5182d0f9dc6c4cb7a0\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"bd2b4f7d709e9f62cfbc769d61200ae20163a083\"\n  },\n  \"requestHash\": \"5798dac65e39314a5c49018a26cae623e4bf6eda1d85d3c313bc182a90d7f361\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT

@@ -85,7 +85,7 @@ import {
 } from '../reconciliation/algebra'
 
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
-import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
+import { firstSessionEquityQuery, peakEquityQuery, type ReplayOpeningEquity } from './risk-valuation-query'
 import { postCashSettlements, prepareCashSettlementsTracked, type CashSettlementAccounting } from './cash-settlements'
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
 import { prepareFeeActivitiesTracked, postBrokerFeePlans, type BrokerFeeAccounting } from './broker-fees'
@@ -732,7 +732,7 @@ export const readReconciliationRiskContext = (
   accountId: string,
   reconciledAt: string,
   unknownMutationCount: number,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
   runStore(
     'reconcile',
@@ -760,10 +760,10 @@ export const readReconciliationRiskContext = (
               AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
           ), '0') AS daily_traded_notional_micros,
           (
-            ${firstSessionEquityQuery(sql, accountId, reconciledAt)}
+            ${firstSessionEquityQuery(sql, accountId, reconciledAt, replayOpening?.firstSession)}
           ) AS day_start_equity_micros,
           (
-            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpeningPeakMicros)}
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpening?.peakEquityMicros)}
           ) AS peak_equity_micros
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
@@ -983,7 +983,7 @@ export const makeReconciliation = (
   config: Pick<RuntimeConfig, 'tigerBeetle'>,
   writerFence: WriterFenceService,
   clock: DatabaseClock = postgresWallClock(sql),
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
   const verifyAccountingReceipts = makeAccountingReceiptVerifier(config)
@@ -1662,7 +1662,7 @@ export const makeReconciliation = (
           accountId,
           snapshot.reconciledAt,
           accounting.unknownMutationCount,
-          replayOpeningPeakMicros,
+          replayOpening,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
         return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
       }),
