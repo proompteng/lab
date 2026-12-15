@@ -2738,6 +2738,152 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     }
   }
 
+  // Alpaca's nested history can contain just the successor, while the open filter hides it when held.
+  const nestedOnly = (status: OrderStatus, prior: (value: Order, pass: number) => Order) => {
+    const f = buildBracketOrders('nested-replacement', status)
+    const source = fixture({ orders: [f.parent], fills: f.fills })
+    const open = status === OrderStatus.Held ? [f.standaloneProfit] : [f.standaloneProfit, f.standaloneReplacementStop]
+    const requested: string[] = []
+    let pass = 0
+    const read: BrokerReadShape = {
+      ...source.read,
+      orders: (query) =>
+        source.read.orders(query).pipe(
+          Effect.map((page) =>
+            query?.status !== OrderCollection.Open
+              ? page
+              : {
+                  value: open,
+                  evidence: { ...page.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(open)) },
+                },
+          ),
+        ),
+      orderById: (id) =>
+        Effect.gen(function* () {
+          requested.push(id)
+          const observedAt = yield* currentUtcInstant
+          const order =
+            id === f.standalonePriorStop.brokerOrderId
+              ? prior(f.standalonePriorStop, ++pass)
+              : f.standaloneReplacementStop
+          const value = { ...order, observedAt }
+          return {
+            value,
+            evidence: {
+              requestId: 'direct-' + requested.length,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+            },
+          }
+        }),
+    }
+    return { f, read, requested }
+  }
+
+  test('reads an omitted predecessor on both sides of the account cut, then verifies the held successor', async () => {
+    const { f, read, requested } = nestedOnly(OrderStatus.Held, (prior) => prior)
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const snapshot = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+        const priorId = f.standalonePriorStop.brokerOrderId
+        expect(requested).toEqual([priorId, priorId, f.standaloneReplacementStop.brokerOrderId])
+        expect(snapshot.snapshot.history.orders.rows).toHaveLength(2)
+        expect(snapshot.snapshot.history.orders.rows[1]).toMatchObject({
+          value: { ...f.standalonePriorStop, observedAt: checkedAt },
+          evidence: { requestId: 'direct-2' },
+        })
+        expect(snapshot.recentOrders.value).toEqual([f.parent])
+        expect(snapshot.openOrders.value).toEqual([f.profit, { ...f.replacementStopNested, observedAt: checkedAt }])
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+      }),
+    )
+  })
+
+  test('reconciles the terminal successor fill without reopening the canceled profit or the replaced stop', async () => {
+    const { f, read, requested } = nestedOnly(OrderStatus.Filled, (prior) => prior)
+    const stop: Order = {
+      ...f.replacementStopNested,
+      filledQuantityAtoms: '1000000000',
+      filledAt: checkedAt,
+      filledAveragePriceMicros: '200050000',
+      updatedAt: checkedAt,
+    }
+    const profit = { ...f.profit, status: OrderStatus.Canceled, canceledAt: checkedAt, updatedAt: checkedAt }
+    const source = fixture({
+      orders: [{ ...f.parent, legs: [profit, stop] }],
+      fills: [
+        ...f.fills,
+        {
+          ...f.fills[0]!,
+          activityId: 'ratchet-stop-fill',
+          brokerOrderId: stop.brokerOrderId,
+          priceAtoms: '200050000000',
+          side: OrderSide.Sell,
+          transactionTime: checkedAt,
+        },
+      ],
+    })
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const snapshot = yield* capture(
+          { ...source.read, orderById: read.orderById },
+          { generation: 1, startedAt: checkedAt },
+          15_000,
+        )
+        expect(requested).toEqual([f.standalonePriorStop.brokerOrderId, f.standalonePriorStop.brokerOrderId])
+        expect(snapshot.openOrders.value).toEqual([])
+        expect(snapshot.snapshot.history.fills.map(({ value }) => value.brokerOrderId)).toEqual([
+          f.parent.brokerOrderId,
+          stop.brokerOrderId,
+        ])
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+      }),
+    )
+  })
+
+  test('rejects a wrong, unrelated, filled or changing direct predecessor', async () => {
+    for (const tamper of [
+      { brokerOrderId: 'other' },
+      { replacedBy: 'other' },
+      { accountId: 'other' },
+      { status: OrderStatus.New },
+      { parentBrokerOrderId: 'other' },
+      { filledQuantityAtoms: '1' },
+      { symbol: 'OTHER' },
+      { orderType: OrderType.Limit },
+      { legs: [] },
+    ]) {
+      const { read, requested } = nestedOnly(OrderStatus.New, (prior) => ({ ...prior, ...tamper }))
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkedAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const result = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+          expect(Result.isFailure(result)).toBe(true)
+          expect(requested.length).toBeGreaterThan(0)
+        }),
+      )
+    }
+    const { read } = nestedOnly(OrderStatus.New, (prior, pass) =>
+      pass === 1 ? prior : { ...prior, limitPriceMicros: '197810000' },
+    )
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const result = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(result)).toBe(true)
+        if (Result.isFailure(result))
+          expect(brokerPollFailureAnnotations(result.failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+      }),
+    )
+  })
+
   test.each(['nested-replacement', 'nested-prior'] as const)(
     'reconciles an active ratcheted bracket stop without blackout (%s)',
     async (mode) => {
