@@ -59,10 +59,8 @@ import {
 import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
-const terminal = (status: OrderStatus) =>
-  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
-    status,
-  )
+import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
+import { resumeResidualClose, terminalOrder as terminal, freshStopEvidence } from './stop-residual'
 
 // A broker may report the last stop fill before it publishes the smaller position.
 // "Canceled" releases only the unfilled balance, including during mandatory close.
@@ -74,24 +72,19 @@ const canReconcileStop = (
   now: number,
   maxAgeMs: number,
 ) => {
-  const observations = [
-    state.account.observedAt,
-    state.positionsObservedAt,
-    state.ordersObservedAt,
-    state.reconciliation.reconciledAt,
-    ...state.positions.map((p) => p.observedAt),
-    ...stops.map((order) => order.observedAt),
-  ]
-  if (
-    !observations.every((at) => {
-      const age = now - Date.parse(at)
-      return age >= 0 && age < maxAgeMs
-    })
-  )
-    return false
-  if (inventory <= 0n || stops.length === 0) return false
+  if (!freshStopEvidence(state, stops, now, maxAgeMs)) return false
+  if (stops.length === 0) return false
   const active = exits.filter((o) => !terminal(o.status))
   if (active.length > 1 || active.some((o) => !stops.includes(o))) return false
+  // Once the position is gone or reversed, an outstanding stop can add exposure.
+  // Only the original stop may be canceled. A closing sale is never admitted here.
+  if (inventory <= 0n)
+    return (
+      stops.length === 1 &&
+      active.length === 1 &&
+      active[0]?.status === OrderStatus.PartiallyFilled &&
+      BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms)
+    )
   return stops.every((order) => {
     const remaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
     return terminal(order.status)
@@ -116,6 +109,7 @@ export const advancePositionProtection = (request: {
   readonly capability: ExecutionCapability
   readonly closeDue: boolean
   readonly closeExpiresAt: string
+  readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
@@ -197,17 +191,36 @@ export const advancePositionProtection = (request: {
       const owned = exits.filter((order) => protective.some((record) => record.intent.intentId === order.intentId))
       const open = owned.filter((order) => !terminal(order.status))
       const consumed = owned.filter((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
+      const priorStop = consumed[0]
+      const inventory = short ? -quantityAtoms : quantityAtoms
+      const workingPartial = consumed.some((o) => !terminal(o.status))
+      if (
+        request.closeDue &&
+        request.committedClosure !== undefined &&
+        priorStop !== undefined &&
+        (exits.some((o) => !terminal(o.status)) ||
+          reconciliation.riskContext.unknownMutationCount > 0 ||
+          state.reconciliation.status !== 'EXACT') &&
+        terminal(priorStop.status)
+      ) {
+        if (consumed.length !== 1 || planEntries.length !== 1) return wait('PROTECTION_AWAITING_RECONCILIATION')
+        const step = yield* resumeResidualClose({
+          input,
+          cycle,
+          closure: yield* request.committedClosure,
+          stop: priorStop,
+          facts: reconciliation,
+          inventory,
+          observedAt,
+          maxAgeMs: policy.maxBrokerStateAgeMs,
+          canCancel: capability._tag !== 'RecoveryOnly',
+        })
+        return { _tag: 'Step', step } as const
+      }
       if (
         consumed.length > 0 &&
-        quantityAtoms !== 0n &&
-        !canReconcileStop(
-          state,
-          exits,
-          consumed,
-          short ? -quantityAtoms : quantityAtoms,
-          Date.parse(observedAt),
-          policy.maxBrokerStateAgeMs,
-        )
+        (quantityAtoms !== 0n || workingPartial) &&
+        !canReconcileStop(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
       )
         return wait('PROTECTION_AWAITING_RECONCILIATION')
       let management: Effect.Success<ReturnType<typeof evaluateJevPositionManagement>> = {
@@ -215,7 +228,7 @@ export const advancePositionProtection = (request: {
         details: { waitReason: 'JEV_POSITION_HELD' },
       }
       if (
-        quantityAtoms !== 0n &&
+        (quantityAtoms !== 0n || workingPartial) &&
         (!request.closeDue || consumed.length > 0) &&
         (state.reconciliation.status !== 'EXACT' ||
           !reconciliation.report.metrics.accountingExact ||
@@ -223,7 +236,8 @@ export const advancePositionProtection = (request: {
           state.unknownOrderCount !== 0)
       )
         return wait('PROTECTION_AWAITING_RECONCILIATION')
-      if (quantityAtoms !== 0n && !request.closeDue && !brokerManagedExits) {
+      const manageOpenPosition = quantityAtoms !== 0n && !request.closeDue && !(workingPartial && inventory < 0n)
+      if (manageOpenPosition && !brokerManagedExits) {
         if (input.intradayMarketData === undefined || document.executionSession === undefined)
           return yield* mutationRunnerError({
             message: 'Strategy protection requires its bound market reader and session',
@@ -242,7 +256,7 @@ export const advancePositionProtection = (request: {
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
-      if (fillAnchored && quantityAtoms !== 0n && !request.closeDue) {
+      if (fillAnchored && manageOpenPosition) {
         const portfolio = yield* JevPositionStore.pipe(
           Effect.flatMap((store) =>
             store.read({
