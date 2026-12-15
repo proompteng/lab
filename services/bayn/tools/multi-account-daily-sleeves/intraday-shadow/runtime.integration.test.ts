@@ -1,0 +1,108 @@
+import { expect, test } from 'bun:test'
+import * as restate from '@restatedev/restate-sdk'
+import { Effect } from 'effect'
+
+import {
+  alwaysReplay,
+  deployRestate,
+  describeRestate,
+  json,
+  localTargets,
+} from '@/src/restate/local-restate.test-support'
+import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
+import { decide, settleCut, type Journal } from './book'
+import { minuteMs, quoteWindowMs, type Market } from './data'
+import { ShadowQuoteError } from './quotes'
+import { shadowHandlers, shadowKey, shadowService } from './runtime'
+
+describeRestate('intraday shadow close', () => {
+  test('replays a failed consolidated read at the same cut without issuing another trade or re-reading settled marks', async () => {
+    const { admin, ingress } = localTargets()
+    const tape = panel(210)
+    const day = { session: tape.session, minutes: tape.minutes, openMs: Date.now() - 86_400_000 }
+    const revision = 'a'.repeat(40)
+    const quotes = (at: number) =>
+      Object.fromEntries(
+        ['AMD', 'QQQ'].map((s) => [
+          s,
+          { at: new Date(at + 1).toISOString(), bid: 100, ask: 100.1, bidSize: 20, askSize: 25 },
+        ]),
+      )
+    const apply = (journal: Journal, through: number) => {
+      const at = day.openMs + (through + 1) * minuteMs + 5000
+      return settleCut(
+        journal,
+        {
+          ...decide(tape, history, through, journal),
+          through,
+          at,
+          revision,
+          inputHash: 'b'.repeat(64),
+          bars: { expected: 1, missing: 0, empty: false },
+          late: false,
+          skipped: 0,
+        },
+        quotes(at),
+      )
+    }
+    const journal = apply(
+      apply({ session: day.session, minutes: day.minutes, historyHash: 'c'.repeat(64), cuts: [], tickets: [] }, 1),
+      59,
+    )
+    const [entry, exit] = journal.cuts.map((cut) => cut.at)
+    const requests: [number, number][] = []
+    const unexpected = async (): Promise<never> => {
+      throw new Error('Unexpected market access')
+    }
+    const future = day.openMs + 2 * 86_400_000
+    const market: Market = {
+      revision,
+      calendar: async () => [
+        ...history.map((h) => ({ ...day, session: h.session })),
+        day,
+        { ...day, session: '2026-11-30', openMs: future },
+      ],
+      bars: unexpected,
+      closes: unexpected,
+      quotes: unexpected,
+      audit: async (_names, at, end) => {
+        requests.push([at, end])
+        if (requests.length === 2) throw new ShadowQuoteError({ reason: 'transport', message: 'transient read' })
+        return quotes(at)
+      },
+    }
+    const handlers = shadowHandlers(market)
+    const scheduled = day.openMs
+    const owner = alwaysReplay(
+      restate.object({
+        name: shadowService,
+        handlers: {
+          ...handlers,
+          seed: async (ctx: restate.ObjectContext) => {
+            ctx.set('window', { day, previous: [] })
+            ctx.set('next', scheduled)
+            ctx.set('result:' + day.session, journal)
+          },
+        },
+      }),
+    )
+    const route = `${ingress}/${shadowService}/${shadowKey}`
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* deployRestate(admin, [owner])
+          expect(yield* json(`${admin}/services/${shadowService}`)).toMatchObject({ inactivity_timeout: '0s' })
+          yield* json(route + '/seed', {})
+          yield* json(route + '/tick', scheduled)
+          yield* json(route + '/tick', scheduled)
+          const result = yield* json(route + '/results', { session: day.session })
+          expect(result).toMatchObject({
+            tickets: journal.tickets,
+            comparison: { eligible: 1, matched: 1, missing: [] },
+          })
+          expect(requests).toEqual([entry, exit, exit].map((at) => [at, at! + quoteWindowMs]))
+        }),
+      ),
+    )
+  }, 30000)
+})
