@@ -86,6 +86,14 @@ export const retryWriterAcquisition = <A, E, R, F>(
   return attempt(true)
 }
 
+// Retry the database boundary only. A cancellation request and a broker read
+// must never be repeated when persisting their receipts loses the lease.
+export const protectionWrite = <A, E, R>(fence: WriterFenceService, work: Effect.Effect<A, E, R>) =>
+  retryWriterAcquisition(fence, work, {
+    stage: 'bayn.execution.protection-contention-backoff',
+    mapFenceError: (error) => error,
+  })
+
 const unavailable = (operation: 'acquire' | 'check' | 'transaction', cause: unknown) =>
   new WriterFenceError({
     failure: 'unavailable',

@@ -9,7 +9,7 @@ import { canonicalHashV1Result } from '../../hash'
 
 import { type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
-import { retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
+import { protectionWrite, retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
 import {
   IntentStore,
@@ -757,7 +757,8 @@ const makeStore = Effect.gen(function* () {
       }),
     beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false) =>
       runProtectionCancel(
-        fence.transaction(
+        protectionWrite(
+          fence,
           Effect.gen(function* () {
             const portfolio = exitTarget?.evidence.portfolio
             const rows = yield* sql`
@@ -771,7 +772,8 @@ const makeStore = Effect.gen(function* () {
         SELECT i.intent_id, i.account_id, latest.broker_order_id, date_trunc('milliseconds', clock.admitted_at),
           ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
         FROM intents i JOIN admission_clock clock USING (intent_id) JOIN LATERAL (
-          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, e.observed_at
+          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, o.order_type,
+            o.filled_quantity_atoms, o.broker_updated_at, e.observed_at
           FROM orders o JOIN broker_events e USING (event_id)
           WHERE o.intent_id = i.intent_id AND o.broker_order_id = ${brokerOrderId}
           ORDER BY e.source_sequence DESC LIMIT 1
@@ -799,6 +801,19 @@ const makeStore = Effect.gen(function* () {
                 AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
+          -- A partial stop still owns the residual. One retry is possible only after
+          -- an unacknowledged request and a newer provider update confirming it works.
+          AND (latest.order_type <> 'STOP_LIMIT' OR latest.filled_quantity_atoms = 0 OR (
+            latest.status = 'PARTIALLY_FILLED' AND latest.broker_updated_at::timestamptz <= latest.observed_at
+            AND NOT EXISTS (
+              SELECT 1 FROM native_protection_cancel_commands c
+              LEFT JOIN native_protection_cancel_receipts r USING (intent_id, account_id, broker_order_id, requested_at)
+              WHERE c.intent_id = i.intent_id AND c.broker_order_id = latest.broker_order_id
+              GROUP BY c.intent_id
+              HAVING count(*) >= 2 OR count(r.requested_at) > 0
+                OR max(c.requested_at) >= latest.broker_updated_at::timestamptz
+            )
+          ))
           AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.broker_order_id = latest.broker_order_id
             AND (c.requested_at > clock.admitted_at - interval '5 seconds' OR c.requested_at > latest.observed_at))
         RETURNING broker_order_id
@@ -830,7 +845,8 @@ const makeStore = Effect.gen(function* () {
         Effect.flatMap((accepted) => {
           const write: Effect.Effect<ProtectionCancelAcceptance, IntentStoreError | WriterFenceError> =
             runProtectionCancel(
-              fence.transaction(
+              protectionWrite(
+                fence,
                 Effect.gen(function* () {
                   yield* sql`
                   INSERT INTO native_protection_cancel_receipts (
