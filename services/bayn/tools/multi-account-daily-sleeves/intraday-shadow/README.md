@@ -20,6 +20,14 @@ entire plan reproduces with the same history, members and weights. The original 
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
 
+During the session, `results.admissionReview` shows which control admissions each spread
+filter would keep or skip. The decision hash binds the original indication before any
+forward mark. After the delayed SIP audit, each complete pair shows both returns and
+their difference at five basis points of round-trip stress. A missing leg, a stale
+indication, an interrupted clock or a dependency gap during the position leaves the
+comparison empty. A separate gap outside that position can still invalidate the whole
+day. These conditional comparisons never enter allocation or qualification.
+
 ## Jev re-entry comparison
 
 Read `reentry` from `POST /BaynDailySleeves/daily/status` or use

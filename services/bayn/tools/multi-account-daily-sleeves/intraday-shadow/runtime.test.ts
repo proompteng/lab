@@ -171,6 +171,8 @@ const replay = async (full: boolean) => {
     expect(sends.at(-1)).toBe(closeTime(day) + 20 * minuteMs)
     const before = (await results())!
     expect(before.complete).toBe(true)
+    expect(before.admissionReview?.length).toBeGreaterThan(0)
+    expect(before.admissionReview?.every((r) => r.reason === 'pending' && r.comparison === null)).toBe(true)
     expect(before.challenge?.close).toBeNull()
     expect(before.scores.every((s) => s.closed > 0)).toBe(true)
     expect(audits).toBe(0)
@@ -188,6 +190,11 @@ const replay = async (full: boolean) => {
     expect(close.marks['W92-06-tight']!.trades).toBe(close.marks['W92-06']!.trades - 1)
     expect(close.marks['W9-1-tight']).toEqual(close.marks['W9-1'])
     expect(close.evidence!['W9-1-tight']!.delta).toEqual({ iexBps: 0, sipBps: 0 })
+    const pairs = end.admissionReview!
+    expect(pairs.map((r) => r.decisionHash)).toEqual(before.admissionReview!.map((r) => r.decisionHash))
+    expect(pairs.filter((r) => r.action === 'skip')).toHaveLength(2)
+    expect(pairs.every((r) => r.reason === null && r.comparison !== null)).toBe(true)
+    expect(new Set(pairs.map((r) => r.challenger)).size).toBe(3)
     const snapshot = structuredClone(end)
     close.evidence!['W81-01-tight']!.slots.length = 0
     expect(await results()).toEqual(snapshot)

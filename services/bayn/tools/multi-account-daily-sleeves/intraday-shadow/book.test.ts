@@ -13,7 +13,7 @@ import {
 } from './book'
 import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
 
-import { measureChallenge } from './paired-session'
+import { measureChallenge, reviewAdmissions } from './paired-session'
 
 const day = panel(210)
 const session = { session: day.session, openMs: Date.parse('2026-11-27T14:30:00Z'), minutes: 210 as const }
@@ -326,6 +326,54 @@ test('checks all legs before the decision and never uses a future IEX quote to q
     expect(measureChallenge(invalid, audit).marks['W9-1']).toBeNull()
   const forged = broken(1, { screen: { ...wide.cuts[1]!.screen!, slots: [24] } })
   expect(measureChallenge(forged, audit).marks['W9-1-tight']).toBeNull()
+  const at = { session: normal.session, openMs: normal.openMs, revision: start.revision }
+  const before = reviewAdmissions(normal, at, null)
+  expect(before[0]).toMatchObject({
+    control: 'W9-1',
+    challenger: 'W9-1-tight',
+    slot: 24,
+    action: 'keep',
+    reason: 'pending',
+    comparison: null,
+  })
+  const original = structuredClone(normal)
+  const reviewed = reviewAdmissions(normal, at, audit)[0]!
+  expect(reviewed.decisionHash).toEqual(before[0]!.decisionHash)
+  expect(reviewed.comparison?.control).toEqual(marks['W9-1']!)
+  expect(reviewed.comparison?.delta).toEqual({ iexBps: 0, sipBps: 0 })
+  expect(normal).toEqual(original)
+  const skip = reviewAdmissions(wide, at, audit)[0]!
+  expect(skip.decisionHash).not.toBe(reviewed.decisionHash)
+  expect(skip.action).toBe('skip')
+  expect(skip.comparison?.delta.iexBps).toBe(-skip.comparison!.control.iexBps)
+  expect(skip.comparison?.delta.sipBps).toBe(-skip.comparison!.control.sipBps)
+  // A later unrelated gap cannot erase this comparison or create a qualifying session.
+  const later = broken(61, { gaps: { 'W9-1': ['COIN'] } })
+  expect(measureChallenge(later, audit).marks['W9-1']).toBeNull()
+  expect(reviewAdmissions(later, at, audit)).toEqual([reviewed])
+  expect(reviewAdmissions(broken(20, { gaps: { 'W92-06': ['REGN'] } }), at, audit)).toEqual([reviewed])
+  for (const [journal, reason] of [
+    [broken(20, { gaps: { 'W9-1': ['AMD'] } }), 'bars'],
+    [broken(1, { gaps: { 'W9-1': ['COIN'] } }), 'bars'],
+    [broken(15, { skipped: 1 }), 'clock'],
+    [broken(9, { revision: 'e'.repeat(40) }), 'revision'],
+    [forged, 'indication'],
+    [run(100.01, -1140), 'indication'],
+    [run(100.01, 0), 'indication'],
+    [broken(1, { screen: { ...normal.cuts[1]!.screen!, unavailable: [24] } }), 'indication'],
+    [{ ...normal, tickets: [] }, 'execution'],
+    [{ ...normal, tickets: normal.tickets.concat(normal.tickets) }, 'execution'],
+    [{ ...normal, tickets: normal.tickets.map((t) => ({ ...t, intent: -t.intent })) }, 'execution'],
+    [broken(59, { exits: [] }), 'execution'],
+    [{ ...normal, cuts: normal.cuts.slice(0, -1) }, 'clock'],
+  ] satisfies [Journal, string][]) {
+    expect(reviewAdmissions(journal, at, audit)[0]).toMatchObject({ reason, comparison: null })
+  }
+  // A skipped position needs evidence of the matched control too.
+  expect(reviewAdmissions(wide, at, {})[0]).toMatchObject({ reason: 'audit', comparison: null })
+  expect(reviewAdmissions(normal, at, { ...audit, [start.at]: { AMD: q(start.at - 2000, 93, 121) } })[0]).toMatchObject(
+    { reason: 'audit', comparison: null },
+  )
   expect(filtered.evidence['W9-1-tight']).toMatchObject({ control: 'W9-1', slots: [], excluded: [24], reason: null })
   expect(filtered.evidence['W9-1-tight']?.inputHash).toBe(filtered.evidence['W9-1']?.inputHash)
   expect(filtered.evidence['W9-1-tight']?.decisionHash).not.toBe(filtered.evidence['W9-1']?.decisionHash)

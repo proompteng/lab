@@ -5,7 +5,7 @@ import { utcDateFromEpochMillis } from '@/src/time'
 import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
 import type { ShadowBars } from './market'
 import { openChallenge, closeChallenge, challenge, type Track, type ChallengePlan } from './challenge'
-import { summarize, measureChallenge } from './paired-session'
+import { summarize, measureChallenge, reviewAdmissions } from './paired-session'
 import { ShadowQuoteError } from './quotes'
 import {
   auditPrices,
@@ -451,12 +451,24 @@ export const shadowHandlers = (market: Market) => {
       const journal = await ctx.get<Journal>(resultKey(input.session))
       if (journal === null) return null
       const audit = await ctx.get<{ prices: AuditPrices; at: number }>(auditKey(input.session))
+      const trial = await ctx.get<Trial>(trialKey(input.session))
       return {
         mode: 'shadow',
         feed: shadowKey,
         ...journal,
         ...summarize(journal),
-        challenge: await ctx.get<Trial>(trialKey(input.session)),
+        challenge: trial,
+        admissionReview:
+          trial === null ||
+          trial.plan.blocked !== null ||
+          trial.plan.protocol !== challenge.protocol ||
+          trial.failure !== null
+            ? null
+            : reviewAdmissions(
+                journal,
+                trial.plan,
+                trial.close?.evidence != null && audit !== null ? audit.prices : null,
+              ),
         comparison: audit === null ? null : { ...comparePrices(journal, audit.prices), at: audit.at },
       }
     }),
