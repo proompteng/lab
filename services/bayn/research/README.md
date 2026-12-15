@@ -464,6 +464,17 @@ One slot rebalances at each open. The first day has at most 10% gross exposure. 
 affected rebalance. A missing close on a held name makes the mark unavailable. Report one-way costs and overnight
 borrow separately from actual paper fills. This comparison cannot grant trading authority.
 
+For the separate long-only comparison, save `cash_targets(plan)` before the open. It invests 99% of one slot
+in positive weights in their original proportions. Its two stock controls divide the same budget equally
+across available names, either within each chosen sector or across the full universe. An empty positive book
+stays in cash. The sector control follows it into cash.
+
+Call `mark_cash(plans, dates, (*STOCKS, "SPY"), bars)` with the paired documents and SPY as the last column.
+Each stock book starts ten independently funded slots in cash. Each slot keeps its own gains and costs.
+SPY invests 99% once at the first quoted open, so the initial market exposure differs. Report daily and cumulative
+returns for each cost in basis points. All prices and fractional positions are simulated. Keep this diagnostic
+separate from the frozen primary and paper ledger.
+
 ## Reproduce the Wave 4 IEX capacity audit
 
 This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the

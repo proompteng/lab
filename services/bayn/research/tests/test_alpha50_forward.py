@@ -55,6 +55,111 @@ def test_refuses_misdated_or_unbound_forecasts(replacement):
         study.mark([_decision() | replacement], ("2025-07-03", "2025-07-07"), STOCKS, bars)
 
 
+def _cash_plan():
+    a, b, *_ = study.SECTOR_COLUMNS["XLK"]
+    c = study.SECTOR_COLUMNS["XLE"][0]
+    weights = {s: 0.0 for s in STOCKS}
+    weights[STOCKS[a]], weights[STOCKS[c]] = 0.5, -0.5
+    context = {
+        "sessionDate": "2025-07-07",
+        "symbols": list(STOCKS),
+        "risk": {"available": [i in (a, b, c) for i in range(len(STOCKS))]},
+    }
+    return study.ForwardPlan(_decision() | {"weights": weights, "available": 3}, context), a, b, c
+
+
+def test_cash_targets_preserve_sector_budgets_and_exclude_unavailable_names():
+    plan, a, b, c = _cash_plan()
+    targets = study.cash_targets(plan)
+    assert targets["long"] == {STOCKS[a]: 0.99}
+    assert targets["sector"] == {STOCKS[a]: 0.495, STOCKS[b]: 0.495}
+    assert targets["equal"] == {STOCKS[i]: 0.33 for i in (a, b, c)}
+    assert plan.decision["weights"][STOCKS[c]] == -0.5
+    plan.decision["weights"].update({STOCKS[a]: 0.0, STOCKS[c]: 0.0})
+    assert study.cash_targets(plan) == {"long": {}, "sector": {}, "equal": targets["equal"]}
+
+
+def test_cash_mark_funds_ten_independent_slots_and_buys_spy_once():
+    plan, a, _, _ = _cash_plan()
+    dates = ("2025-07-03", "2025-07-07", "2025-07-08")
+    symbols = (*STOCKS, "SPY")
+    bars = np.full((3, len(symbols), 4), 100.0)
+    bars[1, a] = [100, 110, 100, 110]
+    bars[1, -1] = [100, 105, 100, 105]
+    bars[2, a], bars[2, -1] = 121, 105
+    first = study.mark_cash([plan], dates[:2], symbols, bars[:2])
+    assert first["session"] == dates[1]
+    for arm, expected in (("long", 99), ("sector", 49.5), ("equal", 33)):
+        assert first[arm]["net_bps"][5] == pytest.approx(expected - 0.495)
+    assert first["SPY"]["net_bps"][5] == pytest.approx(495 - 4.95)
+
+    second = study.ForwardPlan(
+        plan.decision | {"as_of": dates[1], "session": dates[2], "at": "2025-07-07T20:01:00+00:00"},
+        plan.shadow_input | {"sessionDate": dates[2]},
+    )
+    result = study.mark_cash([plan, second], dates, symbols, bars)
+    fee = 0.99 * 0.0005
+    assert result["long"]["net_bps"][5] == pytest.approx(10000 * (0.1089 - fee) / (10 + 0.099 - fee))
+    assert result["long"]["cumulative_net_bps"][5] == pytest.approx(1000 * (0.2079 - 2 * fee))
+    assert result["SPY"]["net_bps"][5] == pytest.approx(0.0)
+    assert result["SPY"]["cumulative_net_bps"][5] == pytest.approx(495 - 4.95)
+    bars[2, a] = np.nan
+    with pytest.raises(ValueError, match="existing holding"):
+        study.mark_cash([plan, second], dates, symbols, bars)
+
+
+def test_cash_slots_return_to_their_own_phase_after_ten_opens():
+    first, a, b, _ = _cash_plan()
+    symbols = (*STOCKS, "SPY")
+    calendar = study.xc.get_calendar("XNYS")
+    dates = tuple(calendar.sessions_in_range("2025-07-03", "2025-07-21").strftime("%Y-%m-%d")[:12])
+    plans = [first]
+    for i in range(1, 11):
+        d = first.decision | {
+            "as_of": dates[i],
+            "session": dates[i + 1],
+            "at": calendar.session_close(dates[i]).isoformat(),
+        }
+        if i == 10:
+            d["weights"] = d["weights"] | {STOCKS[a]: 0.0, STOCKS[b]: 0.5}
+        plans.append(study.ForwardPlan(d, first.shadow_input | {"sessionDate": dates[i + 1]}))
+    bars = np.full((len(dates), len(symbols), 4), 100.0)
+    bars[-1, b] = (100, 120, 100, 120)
+    last = study.mark_cash(plans, dates, symbols, bars)
+    fee = 0.99 * 0.0005
+    # Ten opening buys. Only the first phase sells its old position and buys the replacement.
+    swap_cost = 0.0005 * (0.99 + 0.99 * (1 - fee))
+    pnl = (1 - fee) * 0.99 * 0.2 - swap_cost
+    assert last["long"]["net_bps"][5] == pytest.approx(10000 * pnl / (10 * (1 - fee)))
+    assert last["SPY"]["net_bps"][5] == pytest.approx(0)
+
+
+def test_cash_controls_defer_independently_and_refuse_unbound_inputs():
+    plan, a, b, c = _cash_plan()
+    dates, symbols = ("2025-07-03", "2025-07-07"), (*STOCKS, "SPY")
+    bars = np.full((2, len(symbols), 4), 100.0)
+    bars[1, b] = np.nan
+    day = study.mark_cash([plan], dates, symbols, bars)
+    assert day["long"]["net_bps"][5] == pytest.approx(-0.495)
+    for name in ("equal", "sector"):
+        assert day[name]["new_signal_deferred"] and day[name]["net_bps"][5] == 0
+    for changed in ({"symbols": list(reversed(STOCKS))}, {"sessionDate": "2025-07-08"}):
+        with pytest.raises(ValueError):
+            study.cash_targets(study.ForwardPlan(plan.decision, plan.shadow_input | changed))
+    with pytest.raises(ValueError):
+        study.mark_cash([plan], dates, symbols[::-1], bars)
+    with pytest.raises(ValueError):
+        study.mark_cash([plan], ("2025-07-07", "2025-07-08"), symbols, bars)
+    for value in (float("nan"), float("inf"), 1, 0.25, True):
+        broken = plan.decision | {"weights": plan.decision["weights"] | {STOCKS[a]: value}}
+        with pytest.raises(ValueError):
+            study.cash_targets(study.ForwardPlan(broken, plan.shadow_input))
+    plan.shadow_input["risk"]["available"][c] = False
+    plan.decision["available"] = 2
+    with pytest.raises(ValueError):
+        study.cash_targets(plan)
+
+
 def test_inference_requires_complete_past_calendar_and_bound_panel(tmp_path):
     panel = tmp_path / "panel.npz"
     np.savez(panel, dates=["2025-07-03"], symbols=[*STOCKS, "SPY"])
