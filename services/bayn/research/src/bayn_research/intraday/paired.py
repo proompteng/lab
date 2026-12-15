@@ -119,6 +119,26 @@ class Comparison:
     omitted: tuple[str, ...]
     gaps: tuple[tuple[str, str], ...]
     paired_delta_micros: int | None
+    _omitted_legs: tuple[Book, ...]
+    _unknown_legs: tuple[Book, ...] | None
+
+    def net_bounds(self, bp: int) -> tuple[Fraction, Fraction] | None:
+        """Hindsight limits if every missing, late or stale vote could go either way.
+
+        Charge the original fees in every completion. Stress each round trip before
+        deciding which side of the range it affects. Invalid bindings have no range.
+        """
+        base = self.control.stressed(bp)
+        if self._unknown_legs is None:
+            return None
+        lower = upper = base - sum(leg.stressed(bp) for leg in self._omitted_legs)
+        for leg in self._unknown_legs:
+            amount = leg.stressed(bp)
+            if amount > 0:
+                lower -= amount
+            else:
+                upper -= amount
+        return lower, upper
 
 
 def _paired(control: Book, legs: dict[Slot, Book], votes: Mapping[Slot, Vote]) -> Comparison:
@@ -145,6 +165,8 @@ def _paired(control: Book, legs: dict[Slot, Book], votes: Mapping[Slot, Vote]) -
             omitted.append(key)
         else:
             kept.append(key)
+    by_cycle = {slot.candidate.cycle: leg for slot, leg in legs.items()}
+    boundable = not mismatch and all(why in {"missing", "late", "stale"} for _, why in gaps)
     return Comparison(
         control,
         None if gaps or mismatch else Book(filled, turnover, net),
@@ -152,6 +174,8 @@ def _paired(control: Book, legs: dict[Slot, Book], votes: Mapping[Slot, Vote]) -
         tuple(omitted),
         tuple(gaps),
         net - control.net_micros if kept or omitted else None,
+        tuple(by_cycle[key] for key in omitted),
+        tuple(by_cycle[key] for key, _ in gaps) if boundable else None,
     )
 
 

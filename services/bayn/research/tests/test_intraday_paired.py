@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from fractions import Fraction
+from itertools import product
 
 import pytest
 
@@ -167,3 +168,52 @@ def test_cash_and_identity_are_exact():
     for k in (True, -1, 0.1):
         with pytest.raises(ValueError):
             trial({"k": {}})["k"].control.stressed(k)
+
+
+def test_missing_evidence_limits_daily_payout_without_awarding_a_score():
+    # From -13 and +15 gross with fixed $0.02 in fees, only the two
+    # unobserved choices may change. Missing nonfills do not widen the range.
+    results = trial(
+        {
+            "none": {},
+            "known": {LONG: vote(LONG), SHORT: vote(SHORT, True)},
+            "partial": {LONG: vote(LONG, True), EMPTY: vote(EMPTY)},
+            "timed": {LONG: Vote(T - 10, T, False), SHORT: Vote(T + WINDOW + 1, T + WINDOW + 2, True)},
+        }
+    )
+    assert results["none"].net_bounds(0) == (-13_020_000, 14_980_000)
+    assert results["timed"].net_bounds(0) == results["none"].net_bounds(0)
+    assert results["known"].net_bounds(0) == (-13_020_000, -13_020_000)
+    assert results["partial"].net_bounds(0) == (-20_000, 14_980_000)
+    for result in results.values():
+        assert result.shadow is None
+        with pytest.raises(ValueError):
+            result.net_bounds(True)
+
+
+def test_malformed_or_foreign_votes_do_not_get_an_envelope():
+    bad_slot = replace(LONG, decision_hash="d" * 64)
+    results = trial({"bad": {LONG: False}, "foreign": {bad_slot: vote(LONG)}, "good": {LONG: vote(LONG, True)}})
+    assert results["bad"].net_bounds(0) is None
+    assert results["foreign"].net_bounds(0) is None
+    assert results["good"].net_bounds(0) == (-20_000, 14_980_000)
+    empty = trial({"valid": {}, "foreign": {SHORT: vote(SHORT)}}, roster=(), book={}, net=-20_000)
+    assert empty["valid"].net_bounds(5) == (-20_000, -20_000)
+    assert empty["foreign"].net_bounds(5) is None
+
+
+def test_bounds_match_every_completion_even_when_stress_flips_a_winner():
+    roster = tuple(BOOK)
+    # Exhaust all 27 states of a partial vote, including no gaps.
+    for states in product((True, False, None), repeat=len(roster)):
+        seen = {s: vote(s, omit) for s, omit in zip(roster, states, strict=True) if omit is not None}
+        partial = trial({"rule": seen})["rule"]
+        full = []
+        for bits in product((True, False), repeat=states.count(None)):
+            unseen = (s for s in roster if s not in seen)
+            completed = {**seen, **{s: vote(s, o) for s, o in zip(unseen, bits, strict=True)}}
+            full.append(trial({"rule": completed})["rule"].shadow)
+        for bp in (0, 1, 5, 200):
+            possible = [b.stressed(bp) for b in full]
+            assert partial.net_bounds(bp) == (min(possible), max(possible))
+        assert (partial.shadow is None) == (None in states)
