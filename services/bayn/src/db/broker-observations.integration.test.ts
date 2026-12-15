@@ -1709,7 +1709,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controller = { controllerKey: 'a'.repeat(64), planHash: 'c'.repeat(64) }
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
 
       const [clockRow] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ nowIso: Schema.String })]))(
         yield* sql`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "nowIso"`,
@@ -3550,7 +3550,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controllerKey = activitySession.identityHash
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
       const initial = canonicalActivityEvent(1, 1)
       yield* seedReadyActivity(predecessor, initial)
 

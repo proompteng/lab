@@ -174,7 +174,7 @@ describe('Alpaca broker session acquisition retry', () => {
     }))
     await Effect.runPromise(
       Effect.gen(function* () {
-        const captureBrokerObservation = yield* makeBrokerObservationCapture
+        const captureBrokerObservation = yield* makeBrokerObservationCapture()
         const budget = yield* makeBrokerObservationBudget
         let requests = 0
         const client = budget.decorate(
@@ -262,7 +262,7 @@ describe('Alpaca broker session acquisition retry', () => {
     const http = Layer.succeed(HttpClient.HttpClient, client)
     const observation = await Effect.runPromise(
       Effect.gen(function* () {
-        const captureBrokerObservation = yield* makeBrokerObservationCapture
+        const captureBrokerObservation = yield* makeBrokerObservationCapture()
         const session = yield* BrokerSession
         return yield* captureBrokerObservation(
           session.read,
