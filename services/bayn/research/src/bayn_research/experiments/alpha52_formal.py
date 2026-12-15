@@ -13,7 +13,13 @@ from bayn_research.data.alpha44 import filing_pivot, load_panel
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import _matches_accelerator, register
-from bayn_research.experiments.alpha44_formal import formal_replays, publish, read_json, verify_source
+from bayn_research.experiments.alpha44_formal import (
+    formal_replays,
+    pooled_daily_turnover,
+    publish,
+    read_json,
+    verify_source,
+)
 from bayn_research.experiments.alpha44_protocol import COSTS, GROUPS, TEST_GROUPS
 from bayn_research.experiments.alpha49_protocol import EXPERTS, MAX_CORRELATION, MAX_PBO, MIN_DSR, MIN_SHARPE, PHASES
 from bayn_research.experiments.alpha50_formal import native_prefix_passes, verify_phase_evidence
@@ -151,6 +157,7 @@ def evaluate(pack, inputs, cuda, registry, output):
     gpu, canonical, panel = verify_admission(pack, inputs, cuda)
     dates = panel.dates[WARMUP:]
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         pooled, turnover, cpcv, active = verify_phase_evidence(paths, dates, gpu, canonical)
         concentration = concentration_evidence(paths["concentration"], len(dates), len(gpu["folds"]))
     formal = formal_replays(
@@ -161,6 +168,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA52,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=[
