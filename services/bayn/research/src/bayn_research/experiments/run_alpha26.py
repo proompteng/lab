@@ -18,6 +18,7 @@ import numpy as np
 
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
 from bayn_research.experiments.alpha26_eval import STOCK_COUNT, load_panel, score
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.kernels.xbrl_factor_ops import align_factors, fetch_company_facts, load_company_facts
 from bayn_research.models.xbrl_multifactor_gpu import REBALANCE, TRIAL_NAMES
@@ -163,9 +164,10 @@ def recursive_diagnostics(
     reference_adv = float(np.quantile(np.nanmedian(dollar_volume, axis=0), 0.10))
     baseline = data["baseline"]
     family = [trials[name]["returns_0bp_after_borrow"] for name in TRIAL_NAMES]
+    turnover = [trials[name]["turnover_0bp"] for name in TRIAL_NAMES]
     scenario = {"oneWaySlippageBps": 5, "impactCoeffBps": 10, "targetAumUsd": 250_000, "referenceAdvUsd": reference_adv}
     results = {}
-    for name, returns in zip(TRIAL_NAMES, family, strict=True):
+    for i, name in enumerate(TRIAL_NAMES):
         request = {
             "manifest": {
                 "schemaVersion": "bayn.recursive-candidate-manifest.v1",
@@ -192,8 +194,7 @@ def recursive_diagnostics(
                 "bornAt": born_at,
             },
             "registeredCohort": cohort,
-            "candidateReturns": returns,
-            "familyReturnMatrix": family,
+            **discovery_paths(family, turnover, i),
             "incumbentSleeveReturns": baseline.T.tolist(),
             "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
             "totalTrialsEvaluated": len(family),
