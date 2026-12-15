@@ -84,6 +84,35 @@ def test_ties_and_timestamps():
         measure(simultaneous, CUT)
 
 
+def test_late_republication_cannot_multiply_prints():
+    x = tape()
+
+    # The same trade reappears on a second offset before the cut.
+    def duplicate(delay_ns):
+        return replace(
+            x,
+            trade_ns=np.insert(x.trade_ns, 1, x.trade_ns[0]),
+            trade_ingest=np.insert(x.trade_ingest, 1, x.trade_ns[0] + delay_ns),
+            price=np.insert(x.price, 1, x.price[0]),
+            volume=np.insert(x.volume, 1, x.volume[0]),
+        )
+
+    expected = measure(x, CUT)
+    assert measure(duplicate(5 * SECOND + 1), CUT) == expected
+    # Simultaneous venue fills can have identical prices and sizes.
+    timely = measure(duplicate(5 * SECOND), CUT)
+    assert timely.signed == 61
+    assert timely.count == timely.flow == pytest.approx(np.log1p(61))
+
+
+def test_only_late_prints_cannot_satisfy_trade_freshness():
+    x = tape()
+    with pytest.raises(Gap, match="trade"):
+        measure(replace(x, trade_ingest=x.trade_ns + 5 * SECOND + 1), CUT)
+    with pytest.raises(Gap, match="trade_clock"):
+        measure(replace(x, trade_ingest=x.trade_ns - 1), CUT)
+
+
 def test_missing_and_ambiguous_never_reuse_a_previous_touch():
     x = tape()
     with pytest.raises(Gap, match="quote"):
