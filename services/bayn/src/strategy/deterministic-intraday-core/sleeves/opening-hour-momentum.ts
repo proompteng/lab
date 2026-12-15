@@ -151,7 +151,7 @@ const tailwind = (today: IntradayTape, b: number) => {
   return support >= 2
 }
 
-const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
+const findBreakout = (stock: Stock, through: number, supported: (b: number) => boolean) => {
   const { bars, first } = stock
   if (bars[4]!.close <= first.open) return null
   const high = Math.max(...bars.slice(0, 5).map((bar) => bar!.high))
@@ -164,7 +164,7 @@ const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
       bar.close > sessionVwap(bars, b) &&
       bar.vwap > prior.vwap &&
       pressure(bar) + pressure(prior) > 0 &&
-      tailwind(today, b)
+      supported(b)
     )
       return { b, rvol: stock.orbRvol, hedge: false }
   }
@@ -304,9 +304,16 @@ export const openingHourMomentum = (
     .filter((stock) => Number.isFinite(stock.gapScore))
     .sort((a, b) => b.gapScore - a.gapScore)
     .slice(0, 9)
+  // Each check reads the benchmark VWAP prefix. Preserve its last dependency
+  // even on a rejection so missing inputs cannot turn a rejection into certainty.
+  let lastTailwindMinute = -1
+  const supported = (b: number) => {
+    lastTailwindMinute = Math.max(lastTailwindMinute, b)
+    return tailwind(today, b)
+  }
   for (const runner of [true, false]) {
     for (const stock of runner ? orb : gap) {
-      const signal = runner ? findBreakout(today, stock, through) : findGap(today, stock, through)
+      const signal = runner ? findBreakout(stock, through, supported) : findGap(today, stock, through)
       if (signal == null) continue
       const { b, rvol, hedge } = signal
       const { index, symbol, first, atr, bars, deadline } = stock
@@ -342,5 +349,5 @@ export const openingHourMomentum = (
       orders.push(observeOpeningOrder(today, bars, candidate, through, requireReferenceLiquidation))
     }
   }
-  return { orders, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }
+  return { orders, lastTailwindMinute, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }
 }
