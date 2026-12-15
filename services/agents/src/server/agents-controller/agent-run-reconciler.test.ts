@@ -1882,4 +1882,112 @@ describe('agents controller agent-run reconciler', () => {
     )
     expect(kube.delete).not.toHaveBeenCalled()
   })
+
+  it('retries Attempt 2 recovery on transient Ofz 503 and surfaces ProviderAuthorizationDenied on 403', async () => {
+    const statuses: Record<string, unknown>[] = []
+    const setStatus = vi.fn(async (_kube, _resource, status: Record<string, unknown>) => {
+      statuses.push(structuredClone(status))
+    })
+    const { ProviderAuthorizationError } = await import('../provider-auth/contract')
+    let submitCalls = 0
+    const submitJobRun = vi.fn(async () => {
+      submitCalls += 1
+      if (submitCalls === 1) {
+        throw new ProviderAuthorizationError(503, 'Ofz temporarily unavailable', 'ProviderAuthUnavailable')
+      }
+      throw new ProviderAuthorizationError(403, 'Grant revoked before attempt 2', 'ProviderAuthorizationDenied')
+    })
+
+    const baseRun = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'ofz-a2-run', namespace: 'agents', uid: '22222222-2222-4222-8222-222222222222', generation: 1 },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Test Ofz Attempt 2 recovery errors' } },
+      },
+    }
+    const specHash = hashAgentRunImmutableSpec(baseRun)
+    const runWithRecovery = {
+      ...baseRun,
+      status: {
+        phase: 'Running',
+        specHash,
+        runtimeRef: {
+          type: 'job',
+          name: 'ofz-a2-run-job',
+          namespace: 'agents',
+          uid: 'job-uid-a1',
+          restateInvocationId: 'inv_ofz_a2',
+          workspaceUid: 'pvc-uid-a2',
+          attemptGeneration: 1,
+          recovery: {
+            fromAttemptGeneration: 1,
+            targetAttemptGeneration: 2,
+            operationId: 'op-a2',
+            inputDigest: specHash,
+            checkpointId: 'cp-1',
+            resultRef: 'agentruns/agents/ofz-a2-run/22222222-2222-4222-8222-222222222222/cp-1.json',
+            resultDigest: 'c'.repeat(64),
+            workspaceUid: 'pvc-uid-a2',
+            restateInvocationId: 'inv_ofz_a2',
+            reason: 'DisruptionTarget',
+            authorizedAt: '2026-12-14T00:00:00Z',
+          },
+        },
+      },
+    }
+    const kube = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name: 'agy-ultra', namespace: 'agents' },
+            spec: { providerRef: { name: 'agy-ultra' }, defaults: { systemPrompt: 'You are a test agent.' } },
+          }
+        }
+        if (resource === RESOURCE_MAP.AgentProvider) {
+          return {
+            metadata: { name: 'agy-ultra', namespace: 'agents' },
+            spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'agy-cli', agy: {} } },
+          }
+        }
+        return null
+      }),
+      list: vi.fn(async () => ({ items: [] })),
+      patch: vi.fn(),
+      delete: vi.fn(),
+      apply: vi.fn(),
+      createManifest: vi.fn(),
+      applyStatus: vi.fn(),
+    }
+
+    const reconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus,
+        submitJobRun,
+        resolveJobImage: () => 'registry.example/runner:latest',
+      }),
+    )
+
+    // 1. Transient Ofz 503 MUST schedule retry instead of wedging into NeedsReconciliation (CheckpointInputConflict).
+    const retryAt = await reconcileRun(reconciler, kube, structuredClone(runWithRecovery))
+    expect(typeof retryAt).toBe('number')
+    expect(statuses).toHaveLength(0)
+
+    // 2. Explicit 403 ProviderAuthorizationDenied transitions cleanly to Failed with ProviderAuthorization: False.
+    await reconcileRun(reconciler, kube, structuredClone(runWithRecovery))
+    expect(statuses.at(-1)).toMatchObject({
+      phase: 'Failed',
+      runtimeRef: { recovery: null },
+      conditions: expect.arrayContaining([
+        expect.objectContaining({
+          type: 'ProviderAuthorization',
+          status: 'False',
+          reason: 'ProviderAuthorizationDenied',
+        }),
+        expect.objectContaining({ type: 'Failed', status: 'True', reason: 'ProviderAuthorizationDenied' }),
+      ]),
+    })
+  })
 })

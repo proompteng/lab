@@ -14,12 +14,14 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
 UPSTREAM_REVISION = "8f287de942f41a6d1e0e7e5b2d576247c4bedee9"
+MAX_SLOTS = 128
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -181,6 +183,21 @@ class Storage:
             ),
         )
 
+    def inventory(self):
+        # Registration, reservations, receipts and result all fit on one page.
+        page = self.client.list_objects_v2(
+            Bucket=self.bucket, Prefix=self.prefix + "re", MaxKeys=2 * MAX_SLOTS + 2
+        )
+        if page["IsTruncated"]:
+            raise ValueError("Truncated GEPA reservation inventory")
+        return {
+            item["Key"][len(self.prefix) :]: item["ETag"]
+            for item in page.get("Contents", [])
+            if item["Key"].startswith(
+                (self.prefix + "reservations/", self.prefix + "receipts/")
+            )
+        }
+
     def read(self, key):
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=self.prefix + key)
@@ -216,7 +233,8 @@ class Storage:
 
 
 def retain(storage, key, value):
-    if not storage.create(key, value) and storage.read(key) != value:
+    storage.create(key, value)
+    if identity(storage.read(key)) != identity(value):
         raise ValueError("Retained GEPA evidence conflicts")
 
 
@@ -250,6 +268,15 @@ def invoke(command, directory, timeout):
         )
 
 
+class Completed(NamedTuple):
+    index: int
+    kind: str
+    budget: int
+    registered_at: float | None
+    request_hash: str
+    receipt_hash: str
+
+
 class Study:
     def __init__(
         self,
@@ -269,6 +296,9 @@ class Study:
             clock,
         )
         self.lock = threading.Lock()
+        self.versions = {}
+        self.pending = None
+        self.completed: dict[str, Completed] = {}
         registration = storage.read("registration.json")
         if registration is None:
             storage.create(
@@ -287,63 +317,122 @@ class Study:
             raise ValueError("Study or optimizer differs from its frozen registration")
         self.deadline = registration["startedAt"] + study["maximumWallSeconds"]
 
-    def reserve(self, kind, key, request, budget):
-        with self.lock:
-            slots = [self.storage.read(f"reservations/{i}.json") for i in range(128)]
-            for index, slot in enumerate(slots):
-                if slot:
-                    retained = self.storage.read(f"receipts/{index}.json")
-                    if retained is None or (
-                        slot["kind"] == "editor" and retained["outcome"] != "COMPLETE"
-                    ):
-                        raise ValueError(
-                            "An incomplete paid reservation cannot be retransmitted or bypassed"
-                        )
-            for index, slot in enumerate(slots):
-                if slot and slot["key"] == key:
-                    if slot["requestHash"] != identity(request):
-                        raise ValueError("A retained reservation changed input")
-                    receipt = self.storage.read(f"receipts/{index}.json")
-                    if receipt is None:
-                        raise ValueError(
-                            "An incomplete paid reservation cannot be retransmitted"
-                        )
-                    return index, receipt
-            if self.clock() >= self.deadline:
-                raise ValueError("GEPA wall-time budget exhausted")
-            counts = [slot for slot in slots if slot and slot["kind"] == kind]
-            if kind == "editor" and len(counts) >= self.study["maximumEditorCalls"]:
-                raise ValueError("GEPA editor-call budget exhausted")
+    def refresh(self):
+        versions = self.storage.inventory()
+        count = len(versions) // 2
+        expected = {
+            f"{kind}/{i}.json"
+            for i in range(count)
+            for kind in ("reservations", "receipts")
+        }
+        if (
+            count > MAX_SLOTS
+            or expected != versions.keys()
+            or (self.pending is not None and count <= len(self.completed))
+        ):
+            raise ValueError(
+                "An incomplete paid reservation cannot be retransmitted or bypassed"
+            )
+        if not self.versions.items() <= versions.items():
+            raise ValueError("Retained reservation or receipt changed")
+        completed = self.completed.copy()
+        for index in range(len(completed), count):
+            slot = self.storage.read(f"reservations/{index}.json")
+            retained = self.storage.read(f"receipts/{index}.json")
+            if not slot or not retained:
+                raise ValueError(
+                    "An incomplete paid reservation cannot be retransmitted or bypassed"
+                )
             if (
-                kind == "native"
-                and sum(slot["requestBudget"] for slot in counts) + budget
-                > self.study["maximumNativeCalls"]
+                self.pending is not None
+                and index == len(self.completed)
+                and identity(slot) != self.pending
             ):
+                raise ValueError("Reservation changed after dispatch")
+            kind, key, request = slot["kind"], slot["key"], slot["request"]
+            digest = identity(request)
+            if key in completed or slot["requestHash"] != digest:
+                raise ValueError("A retained reservation changed input")
+            if kind == "editor" and key.startswith("editor/"):
+                if (
+                    retained["outcome"] != "COMPLETE"
+                    or retained["instructions"] is None
+                ):
+                    raise ValueError(
+                        "An incomplete paid reservation cannot be retransmitted or bypassed"
+                    )
+                registered_at = datetime.fromisoformat(
+                    request["registeredAt"]
+                ).timestamp()
+                budget = 1
+            elif kind == "native" and key == "native/" + digest:
+                registered_at = None
+                budget = request["task"]["input"]["inference"]["maximumCalls"]
+            else:
+                raise ValueError("Invalid GEPA reservation key")
+            if (
+                type(slot["requestBudget"]) is not int
+                or slot["requestBudget"] != budget
+            ):
+                raise ValueError("A retained reservation changed budget")
+            completed[key] = Completed(
+                index, kind, budget, registered_at, digest, identity(retained)
+            )
+        self.versions, self.completed = versions, completed
+        self.pending = None
+
+    def reserve(self, kind, key, budget, build):
+        with self.lock:
+            self.refresh()
+            previous = self.completed.get(key)
+            if previous:
+                request = build(previous.registered_at)
+                if (
+                    previous.request_hash != identity(request)
+                    or previous.budget != budget
+                ):
+                    raise ValueError("A retained reservation changed input")
+                receipt = self.storage.read(f"receipts/{previous.index}.json")
+                if previous.receipt_hash != identity(receipt):
+                    raise ValueError("A retained receipt changed")
+                return previous.index, request, receipt
+            now = self.clock()
+            if now >= self.deadline:
+                raise ValueError("GEPA wall-time budget exhausted")
+            used = sum(
+                slot.budget for slot in self.completed.values() if slot.kind == kind
+            )
+            if kind == "editor" and used + budget > self.study["maximumEditorCalls"]:
+                raise ValueError("GEPA editor-call budget exhausted")
+            if kind == "native" and used + budget > self.study["maximumNativeCalls"]:
                 raise ValueError(
                     "GEPA total native-call budget exhausted, including evaluation and failures"
                 )
-            index = next((i for i, slot in enumerate(slots) if slot is None), None)
-            if index is None or not self.storage.create(
-                f"reservations/{index}.json",
-                {
-                    "kind": kind,
-                    "key": key,
-                    "requestHash": identity(request),
-                    "requestBudget": budget,
-                    "request": request,
-                },
-            ):
+            index = len(self.completed)
+            request = build(now)
+            name = f"reservations/{index}.json"
+            reservation = {
+                "kind": kind,
+                "key": key,
+                "requestHash": identity(request),
+                "requestBudget": budget,
+                "request": request,
+            }
+            if index >= MAX_SLOTS or not self.storage.create(name, reservation):
                 raise ValueError(
                     "Concurrent study ownership or reservation budget exhausted"
                 )
-            return index, None
+            self.pending = identity(reservation)
+            if identity(self.storage.read(name)) != self.pending:
+                raise ValueError("Reservation readback differs")
+            return index, request, None
 
     def evaluate(self, candidate, task, *, replicate="primary"):
         document = instructions(json.loads(candidate))
         request = {"instructions": document, "task": task, "replicate": replicate}
         key = "native/" + identity(request)
-        index, previous = self.reserve(
-            "native", key, request, task["input"]["inference"]["maximumCalls"]
+        index, _, previous = self.reserve(
+            "native", key, task["input"]["inference"]["maximumCalls"], lambda _: request
         )
         if previous is not None:
             return previous["score"], previous["feedback"]
@@ -420,27 +509,8 @@ class Study:
         )
         return score, feedback
 
-    def propose(self, candidate, reflective_dataset, components_to_update):
-        if components_to_update != ["current_candidate"] or set(candidate) != {
-            "current_candidate"
-        }:
-            raise ValueError("GEPA can edit only the complete native question document")
-        prompt = (
-            "Improve the actual-entry complete-plan instruction for TypeSafe Jev, a typed System One decision model. "
-            "Jev receives immutable trading signal state and code-supplied plans. It cannot execute tools or generate text. "
-            "The independent setup judgment, plan construction, arithmetic, risk, quantities and authority remain in code. "
-            "Only one entry instruction string of at most 2000 characters is editable. Return only its complete JSON document. "
-            "Use the supplied development execution feedback. Do not embed dates, future outcomes or invented observations in the instruction.\n"
-            + encode(
-                {"candidate": candidate, "developmentFeedback": reflective_dataset}
-            ).decode()
-        )
-        if len(prompt) > 90_000:
-            raise ValueError(
-                "Development feedback exceeds the frozen editor context bound"
-            )
-        now = self.clock()
-        run = {
+    def editor_run(self, prompt, now):
+        return {
             "schemaVersion": "bayn.jev-editor.v1",
             "purpose": "prompt-edit",
             "sourceRevision": self.study["sourceRevision"],
@@ -463,12 +533,32 @@ class Study:
             },
             **self.study["editor"],
         }
-        index, previous = self.reserve(
+
+    def propose(self, candidate, reflective_dataset, components_to_update):
+        if components_to_update != ["current_candidate"] or set(candidate) != {
+            "current_candidate"
+        }:
+            raise ValueError("GEPA can edit only the complete native question document")
+        prompt = (
+            "Improve the actual-entry complete-plan instruction for TypeSafe Jev, a typed System One decision model. "
+            "Jev receives immutable trading signal state and code-supplied plans. It cannot execute tools or generate text. "
+            "The independent setup judgment, plan construction, arithmetic, risk, quantities and authority remain in code. "
+            "Only one entry instruction string of at most 2000 characters is editable. Return only its complete JSON document. "
+            "Use the supplied development execution feedback. Do not embed dates, future outcomes or invented observations in the instruction.\n"
+            + encode(
+                {"candidate": candidate, "developmentFeedback": reflective_dataset}
+            ).decode()
+        )
+        if len(prompt) > 90_000:
+            raise ValueError(
+                "Development feedback exceeds the frozen editor context bound"
+            )
+        index, run, previous = self.reserve(
             "editor",
             "editor/"
             + identity({"candidate": candidate, "feedback": reflective_dataset}),
-            run,
             1,
+            lambda now: self.editor_run(prompt, now),
         )
         if previous is None:
             directory = self.root / "editor" / str(index)

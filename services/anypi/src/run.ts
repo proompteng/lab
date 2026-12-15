@@ -547,11 +547,13 @@ export const runAnypi = async (
       turnPrompt,
       sessionLabel,
       onTurnStart,
+      inProcessPendingDirectiveIds = [],
     }: {
       readonly operationId: string
       readonly turnPrompt: string
       readonly sessionLabel: string
       readonly onTurnStart: () => void
+      readonly inProcessPendingDirectiveIds?: readonly string[]
     }): Promise<PiRunResult> => {
       const turnId = `turn-${++turnCounter}`
       if (!recovery || !recoveryFence || !recoveryCapabilities) {
@@ -721,6 +723,7 @@ export const runAnypi = async (
         nativeState,
         resultBodyVerified,
         canReadAuthoritativeTurnResult: Boolean(activeSessionFile),
+        inProcessPendingDirectiveIds,
       })
 
       if (decision.action === 'refuse') {
@@ -844,6 +847,7 @@ export const runAnypi = async (
             hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
           ).catch(() => undefined)
         }
+        if (hasUnfinishedTools) steering?.seal()
         throw error
       }
 
@@ -874,6 +878,13 @@ export const runAnypi = async (
         hasUnfinishedTools ? 'needs_reconciliation' : 'idle',
         hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
       )
+      if (hasUnfinishedTools) {
+        steering?.seal()
+        throw new DurableSessionRecoveryError(
+          'unresolved_tool_calls',
+          'AnyPi turn ended with unresolved tool call(s) requiring reconciliation',
+        )
+      }
       return result
     }
 
@@ -892,6 +903,7 @@ export const runAnypi = async (
             operationId: sessionLabel,
             turnPrompt: buildSteeringFollowUpPrompt(followUpDirectives, config.worktree),
             sessionLabel,
+            inProcessPendingDirectiveIds: followUpDirectives.map((directive) => directive.id),
             onTurnStart: () => {
               started = true
               steering.settle(followUpDirectives, 'applied')
@@ -919,6 +931,7 @@ export const runAnypi = async (
           operationId,
           turnPrompt: effectivePrompt,
           sessionLabel,
+          inProcessPendingDirectiveIds: preDirectives.map((directive) => directive.id),
           onTurnStart: () => {
             started = true
             if (preDirectives.length > 0) steering?.settle(preDirectives, 'applied')

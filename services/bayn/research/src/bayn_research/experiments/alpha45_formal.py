@@ -35,6 +35,7 @@ from bayn_research.experiments.alpha45_protocol import (
     SCHEDULES,
     TURNOVER,
 )
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha45 import FILES, POLL_SECONDS, REGISTRATION
 from bayn_research.models.alpha42_features import (
     BOOTSTRAP_DRAWS,
@@ -137,9 +138,9 @@ def load_results(pack_path: Path, inputs: Path, cuda: Path, registry: Path):
         ):
             raise ValueError("ALPHA-45 calendar, bars or benchmarks do not match the authenticated pack")
     with np.load(cuda / "returns.npz", allow_pickle=False) as returns:
-        dates, family = returns["dates"], returns["family"]
+        dates, family, turnover = returns["dates"], returns["family"], returns["daily_turnover"]
         if (
-            set(returns.files) != {"dates", "arms", "costs", "family"}
+            set(returns.files) != {"dates", "arms", "costs", "family", "daily_turnover"}
             or tuple(returns["arms"]) != LABELS
             or tuple(returns["costs"]) != (0, 5)
             or not np.array_equal(dates, panel.dates[WARMUP:])
@@ -153,11 +154,11 @@ def load_results(pack_path: Path, inputs: Path, cuda: Path, registry: Path):
     observed = performance(primary, 252)["sharpe"]
     if observed is None or reported is None or abs(observed - reported) > 1e-9:
         raise ValueError("ALPHA-45 formal series does not reproduce the canonical primary")
-    return canonical, gpu, panel, family
+    return canonical, gpu, panel, family, turnover
 
 
 def formal(pack: Path, inputs: Path, cuda: Path, registry: Path, output: Path) -> dict:
-    canonical, gpu, panel, family = load_results(pack, inputs, cuda, registry)
+    canonical, gpu, panel, family, turnover = load_results(pack, inputs, cuda, registry)
     binding = gpu["binding"]
     lookup = registry / "registry.json"
     (record,) = json.loads(lookup.read_bytes())["records"]
@@ -171,7 +172,7 @@ def formal(pack: Path, inputs: Path, cuda: Path, registry: Path, output: Path) -
     adv, count = reference_adv(panel.stocks[WARMUP - ADV_SESSIONS : WARMUP])
     output.mkdir(mode=0o700)
     recursive = {}
-    gross = family[:, 0].tolist()
+    gross = family[:, 0]
     for i, (label, candidate) in enumerate(zip(LABELS, MEMBERS, strict=True)):
         schedule = SCHEDULES[i // len(MIXES)]
         manifest = {
@@ -207,8 +208,7 @@ def formal(pack: Path, inputs: Path, cuda: Path, registry: Path, output: Path) -
             {
                 "manifest": manifest,
                 "registeredCohort": cohort,
-                "candidateReturns": gross[i],
-                "familyReturnMatrix": gross,
+                **discovery_paths(gross, turnover, i),
                 "incumbentSleeveReturns": baseline.T.tolist(),
                 "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(MEMBERS),

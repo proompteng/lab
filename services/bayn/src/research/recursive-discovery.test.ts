@@ -36,6 +36,17 @@ const seededSeries = (seed: number, length: number, mean: number, amplitude: num
   return out
 }
 
+const dailyRebalancedFamily = (familyReturnMatrix: number[][]) => {
+  const [candidateReturns] = familyReturnMatrix
+  if (!candidateReturns) throw new Error('Missing test candidate')
+  return {
+    candidateReturns,
+    familyReturnMatrix,
+    candidateDailyTurnover: candidateReturns.map(() => 1),
+    familyDailyTurnoverMatrix: familyReturnMatrix.map((row) => row.map(() => 1)),
+  }
+}
+
 const commitCohort = (
   cohort: RegisteredCohort,
   committedAt = '2026-10-01T13:00:00.000Z',
@@ -338,6 +349,7 @@ describe('programmatic recursive discovery funnel', () => {
     const diag = Result.getOrThrow(
       computeMatrixLogGrowthAndCapacity({
         candidateReturns: grossSeries,
+        candidateDailyTurnover: grossSeries.map(() => 1),
         incumbentSleeveReturns: [zeroIncumbent],
         incumbentPortfolioReturns: zeroIncumbent,
         oneWaySlippageBps: 10,
@@ -356,8 +368,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest,
         registeredCohort: cohort,
         cohortRegistry: registry,
-        candidateReturns: grossSeries,
-        familyReturnMatrix: [grossSeries, worseFamilyMember],
+        ...dailyRebalancedFamily([grossSeries, worseFamilyMember]),
         incumbentSleeveReturns: [zeroIncumbent],
         incumbentPortfolioReturns: zeroIncumbent,
         totalTrialsEvaluated: 2,
@@ -379,8 +390,7 @@ describe('programmatic recursive discovery funnel', () => {
       manifest: ruinSetup.manifest,
       registeredCohort: ruinSetup.cohort,
       cohortRegistry: ruinSetup.registry,
-      candidateReturns: ruinSeries,
-      familyReturnMatrix: [ruinSeries, ruinSeries.map((r) => r - 0.001)],
+      ...dailyRebalancedFamily([ruinSeries, ruinSeries.map((r) => r - 0.001)]),
       incumbentSleeveReturns: [zeroInc1000],
       incumbentPortfolioReturns: zeroInc1000,
       totalTrialsEvaluated: 2,
@@ -415,8 +425,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
         cohortRegistry: m2Registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: family,
+        ...dailyRebalancedFamily(family),
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 4,
@@ -434,8 +443,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
         cohortRegistry: m2Registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: family,
+        ...dailyRebalancedFamily(family),
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 4,
@@ -458,8 +466,7 @@ describe('programmatic recursive discovery funnel', () => {
       manifest: m2Manifest,
       registeredCohort: shrunkCohort,
       cohortRegistry: m2Registry,
-      candidateReturns: ortho,
-      familyReturnMatrix: family,
+      ...dailyRebalancedFamily(family),
       incumbentSleeveReturns: [inc1, inc2],
       incumbentPortfolioReturns: incPort,
       totalTrialsEvaluated: 4,
@@ -479,8 +486,7 @@ describe('programmatic recursive discovery funnel', () => {
           manifest: shrunkManifest,
           registeredCohort: shrunkCohort,
           cohortRegistry: m2Registry,
-          candidateReturns: ortho,
-          familyReturnMatrix: family,
+          ...dailyRebalancedFamily(family),
           incumbentSleeveReturns: [inc1, inc2],
           incumbentPortfolioReturns: incPort,
           totalTrialsEvaluated: 4,
@@ -506,8 +512,7 @@ describe('programmatic recursive discovery funnel', () => {
           manifest: m2Manifest,
           registeredCohort: m2Cohort,
           cohortRegistry: lateRegistry,
-          candidateReturns: ortho,
-          familyReturnMatrix: family,
+          ...dailyRebalancedFamily(family),
           incumbentSleeveReturns: [inc1, inc2],
           incumbentPortfolioReturns: incPort,
           totalTrialsEvaluated: 4,
@@ -530,8 +535,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: m100Manifest,
         registeredCohort: m100Cohort,
         cohortRegistry: m100Registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: family,
+        ...dailyRebalancedFamily(family),
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 6,
@@ -552,8 +556,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: m2Manifest,
         registeredCohort: m2Cohort,
         cohortRegistry: m2Registry,
-        candidateReturns: ortho,
-        familyReturnMatrix: family,
+        ...dailyRebalancedFamily(family),
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 4,
@@ -572,8 +575,7 @@ describe('programmatic recursive discovery funnel', () => {
           manifest: m2Manifest,
           registeredCohort: m2Cohort,
           cohortRegistry: m2Registry,
-          candidateReturns: ortho,
-          familyReturnMatrix: family,
+          ...dailyRebalancedFamily(family),
           incumbentSleeveReturns: [inc1, inc2],
           incumbentPortfolioReturns: incPort,
           totalTrialsEvaluated: 4,
@@ -602,8 +604,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest,
         registeredCohort: cohort,
         cohortRegistry: registry,
-        candidateReturns: orthoAlpha,
-        familyReturnMatrix: familyMatrix,
+        ...dailyRebalancedFamily(familyMatrix),
         incumbentSleeveReturns: [incumbent1, incumbent2],
         incumbentPortfolioReturns: incumbentPortfolio,
         totalTrialsEvaluated: 6,
@@ -616,8 +617,7 @@ describe('programmatic recursive discovery funnel', () => {
       manifest: { ...manifest, candidateId: 'unregistered-dev-candidate' },
       registeredCohort: cohort,
       cohortRegistry: registry,
-      candidateReturns: orthoAlpha,
-      familyReturnMatrix: familyMatrix,
+      ...dailyRebalancedFamily(familyMatrix),
       incumbentSleeveReturns: [incumbent1, incumbent2],
       incumbentPortfolioReturns: incumbentPortfolio,
       totalTrialsEvaluated: 6,
@@ -654,8 +654,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest,
         registeredCohort: cohort,
         cohortRegistry: registry,
-        candidateReturns: orthoAlpha,
-        familyReturnMatrix: familyMatrix,
+        ...dailyRebalancedFamily(familyMatrix),
         incumbentSleeveReturns: [incumbent1, incumbent2],
         incumbentPortfolioReturns: incumbentPortfolio,
         totalTrialsEvaluated: 6,
@@ -671,8 +670,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest,
         registeredCohort: cohort,
         cohortRegistry: registry,
-        candidateReturns: orthoAlpha,
-        familyReturnMatrix: familyMatrix,
+        ...dailyRebalancedFamily(familyMatrix),
         incumbentSleeveReturns: [incumbent1, incumbent2],
         incumbentPortfolioReturns: incumbentPortfolio,
         totalTrialsEvaluated: 6,
@@ -692,8 +690,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: cloneSetup.manifest,
         registeredCohort: cloneSetup.cohort,
         cohortRegistry: cloneSetup.registry,
-        candidateReturns: correlatedClone,
-        familyReturnMatrix: [correlatedClone, weakNoise],
+        ...dailyRebalancedFamily([correlatedClone, weakNoise]),
         incumbentSleeveReturns: [incumbent1, incumbent2],
         incumbentPortfolioReturns: incumbentPortfolio,
         totalTrialsEvaluated: 4,
@@ -711,8 +708,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: overCapSetup.manifest,
         registeredCohort: overCapSetup.cohort,
         cohortRegistry: overCapSetup.registry,
-        candidateReturns: orthoAlpha,
-        familyReturnMatrix: familyMatrix,
+        ...dailyRebalancedFamily(familyMatrix),
         incumbentSleeveReturns: [incumbent1, incumbent2],
         incumbentPortfolioReturns: incumbentPortfolio,
         totalTrialsEvaluated: 6,
@@ -756,8 +752,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: costSetup.manifest,
         registeredCohort: costSetup.cohort,
         cohortRegistry: costSetup.registry,
-        candidateReturns: costSensitive,
-        familyReturnMatrix: [costSensitive, costSensitive.map((r) => r - 0.0005)],
+        ...dailyRebalancedFamily([costSensitive, costSensitive.map((r) => r - 0.0005)]),
         incumbentSleeveReturns: [zeroInc],
         incumbentPortfolioReturns: zeroInc,
         totalTrialsEvaluated: 2,
@@ -776,8 +771,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: dispersedSetup.manifest,
         registeredCohort: dispersedSetup.cohort,
         cohortRegistry: dispersedSetup.registry,
-        candidateReturns: strongSeries,
-        familyReturnMatrix: [strongSeries, weakSeries],
+        ...dailyRebalancedFamily([strongSeries, weakSeries]),
         incumbentSleeveReturns: [inc1],
         incumbentPortfolioReturns: inc1,
         totalTrialsEvaluated: 6,
@@ -827,8 +821,7 @@ describe('programmatic recursive discovery funnel', () => {
         manifest: spanSetup.manifest,
         registeredCohort: spanSetup.cohort,
         cohortRegistry: spanSetup.registry,
-        candidateReturns: grossCopyOfX,
-        familyReturnMatrix: [grossCopyOfX, grossCopyOfX.map((r) => r - 0.0002)],
+        ...dailyRebalancedFamily([grossCopyOfX, grossCopyOfX.map((r) => r - 0.0002)]),
         incumbentSleeveReturns: [xSleeve, s2Sleeve],
         incumbentPortfolioReturns: compPort,
         totalTrialsEvaluated: 2,
@@ -859,24 +852,23 @@ describe('programmatic recursive discovery funnel', () => {
       evaluationMode: 'retrospective-only',
     })
 
-    // Without daily turnover (legacy tau=1.0 per bar): 5 bp/day = 1,260 bp/yr wipes out ~950 bp/yr gross edge -> REJECT_CAPACITY
-    const legacyEval = Result.getOrThrow(
+    // Trading a full NAV each day exhausts the same candidate's capacity.
+    const fullTurnoverEval = Result.getOrThrow(
       evaluateRecursiveCandidate({
         manifest: setup.manifest,
         registeredCohort: setup.cohort,
         cohortRegistry: setup.registry,
-        candidateReturns: grossCandidate,
-        familyReturnMatrix: [grossCandidate, grossNoise],
+        ...dailyRebalancedFamily([grossCandidate, grossNoise]),
         incumbentSleeveReturns: [inc1, inc2],
         incumbentPortfolioReturns: incPort,
         totalTrialsEvaluated: 2,
       }),
     )
-    expect(legacyEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
-    expect(legacyEval.gates.capacityPassed).toBe(false)
-    expect(legacyEval.logGrowth.turnoverWeightedCosts).toBe(false)
-    expect(legacyEval.logGrowth.annualizedTurnover).toBeCloseTo(252, 8)
-    expect(legacyEval.logGrowth.meanModeledPeriodCostBps).toBeGreaterThan(5)
+    expect(fullTurnoverEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
+    expect(fullTurnoverEval.gates.capacityPassed).toBe(false)
+    expect(fullTurnoverEval.logGrowth.turnoverWeightedCosts).toBe(true)
+    expect(fullTurnoverEval.logGrowth.annualizedTurnover).toBeCloseTo(252, 8)
+    expect(fullTurnoverEval.logGrowth.meanModeledPeriodCostBps).toBeGreaterThan(5)
 
     // With true per-session turnover (7.0x/yr): ~35 bp/yr linear + ~1.2 bp/yr impact -> passes all retrospective gates!
     const weightedEval = Result.getOrThrow(
@@ -950,9 +942,10 @@ describe('programmatic recursive discovery funnel', () => {
     expect(zeroTurnEval.gates.capacityPassed).toBe(false)
     expect(zeroTurnEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
 
-    // Missing familyDailyTurnoverMatrix or negative turnover must fail closed
+    // An untyped caller must also supply every family row.
     expect(
       Result.isFailure(
+        // @ts-expect-error missing familyDailyTurnoverMatrix
         evaluateRecursiveCandidate({
           manifest: setup.manifest,
           registeredCohort: setup.cohort,
@@ -994,8 +987,7 @@ describe('programmatic recursive discovery funnel', () => {
       manifest: setup.manifest,
       registeredCohort: setup.cohort,
       cohortRegistry: setup.registry,
-      candidateReturns: ortho,
-      familyReturnMatrix: [ortho, noise],
+      ...dailyRebalancedFamily([ortho, noise]),
       incumbentSleeveReturns: [inc1],
       incumbentPortfolioReturns: inc1,
       totalTrialsEvaluated: 2,

@@ -34,16 +34,18 @@ const jevSleeves = {
   'bayn.jev.protocol.v45': 'JEV_V45',
   'bayn.jev.protocol.v46': 'JEV_V46',
   'bayn.jev.protocol.v47': 'JEV_V47',
+  'bayn.jev.protocol.v49': 'JEV_V49',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 
+export const AuditEntrySleeve = Schema.Union([
+  Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
+  Schema.Enum(jevSleeves),
+])
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Union([
-    Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
-    Schema.Enum(jevSleeves),
-  ]),
+  sleeve: AuditEntrySleeve,
   symbol: SymbolSchema,
   side: Side,
   quantityAtoms: Positive,

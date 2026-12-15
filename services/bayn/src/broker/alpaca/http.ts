@@ -165,6 +165,10 @@ const releaseDiscardedResponse = (response: HttpClientResponse.HttpClientRespons
 const calendarDeadlineError = (timeoutMs: number) =>
   new Cause.TimeoutError(`Operation timed out after '${timeoutMs}ms'`)
 
+const isolatedCalendarRetry = Context.Reference<boolean>('@proompteng/bayn/IsolatedCalendarRetry', {
+  defaultValue: () => false,
+})
+
 const executeMarketCalendarHeaders = (
   client: HttpClient.HttpClient,
   request: HttpClientRequest.HttpClientRequest,
@@ -186,9 +190,13 @@ const executeMarketCalendarHeaders = (
         !stalledHeaderRecovered &&
         retriesUsed < retryAttempts &&
         remainingMs >= marketCalendarHeaderAttemptTimeoutMs + marketCalendarRetryReserveMs
+      // Cancelling a timed-out request does not free a stalled proxy CONNECT or TLS handshake.
+      const headers = stalledHeaderRecovered
+        ? client.execute(request).pipe(Effect.provideService(isolatedCalendarRetry, true))
+        : client.execute(request)
       const attempt = canRecoverStall
-        ? Effect.timeoutOption(client.execute(request), marketCalendarHeaderAttemptTimeoutMs)
-        : Effect.map(client.execute(request), Option.some)
+        ? Effect.timeoutOption(headers, marketCalendarHeaderAttemptTimeoutMs)
+        : Effect.map(headers, Option.some)
       const outcome = yield* Effect.result(attempt)
       if (Result.isSuccess(outcome)) {
         if (Option.isNone(outcome.success)) {
@@ -278,20 +286,37 @@ export const alpacaHttpLayer = (
   connection: BrokerConnection,
   dependencies: ProxyDispatcherDependencies = defaultProxyDispatcherDependencies,
 ): Layer.Layer<HttpClient.HttpClient, BrokerReadError> =>
-  HttpClient.layerMergedContext(
+  Layer.effect(
+    HttpClient.HttpClient,
     Effect.gen(function* () {
-      const rawDispatcher = yield* NodeHttpClient.Dispatcher
-      // Bun's compatibility dispatcher lacks interceptors; preserve that fallback and report its coverage.
-      const interceptorAvailable = typeof rawDispatcher.compose === 'function'
-      const dispatcher = interceptorAvailable ? rawDispatcher.compose(brokerTransportInterceptor) : rawDispatcher
-      const client = yield* NodeHttpClient.makeUndici.pipe(Effect.provideService(NodeHttpClient.Dispatcher, dispatcher))
-      // A composed dispatcher reaching this point installed the interceptor successfully, not necessarily invoked it.
-      return HttpClient.transformResponse(client, withBrokerTransportCoverage(interceptorAvailable))
+      const acquire = Effect.gen(function* () {
+        const rawDispatcher = yield* makeVerifiedProxyDispatcher(connection.proxyUrl, dependencies)
+        // Bun's compatibility dispatcher lacks interceptors; preserve that fallback and report its coverage.
+        const interceptorAvailable = typeof rawDispatcher.compose === 'function'
+        const dispatcher = interceptorAvailable ? rawDispatcher.compose(brokerTransportInterceptor) : rawDispatcher
+        const client = yield* NodeHttpClient.makeUndici.pipe(
+          Effect.provideService(NodeHttpClient.Dispatcher, dispatcher),
+        )
+        // A composed dispatcher reaching this point installed the interceptor successfully, not necessarily invoked it.
+        return HttpClient.transformResponse(client, withBrokerTransportCoverage(interceptorAvailable))
+      })
+      const primary = yield* acquire
+      const scope = yield* Effect.scope
+      // One lazy pool per broker session, with the same verified proxy and lifecycle.
+      const retryClient = yield* Effect.cached(acquire.pipe(Scope.provide(scope)))
+      return HttpClient.transform(primary, (read, request) =>
+        Effect.gen(function* () {
+          if (request.method !== 'GET' || !(yield* isolatedCalendarRetry)) return yield* read
+          const retry = yield* retryClient.pipe(
+            Effect.mapError(
+              (cause) =>
+                new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request, cause }) }),
+            ),
+          )
+          return yield* retry.execute(request)
+        }),
+      )
     }),
-  ).pipe(
-    Layer.provide(
-      Layer.effect(NodeHttpClient.Dispatcher, makeVerifiedProxyDispatcher(connection.proxyUrl, dependencies)),
-    ),
   )
 
 export const make = (connection: BrokerConnection) =>

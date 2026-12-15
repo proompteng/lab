@@ -10,7 +10,6 @@ from bayn_research.kernels.xbrl_factor_ops import (
     parse_admitted_company_facts,
     parse_company_facts,
 )
-from bayn_research.models.alpha42_features import RESIDUAL_NAMES, RISK_NAMES, SEEDS, TUG_NAMES, WIDTH
 from bayn_research.studies.alpha58.inputs import require_prefix
 
 torch = pytest.importorskip("torch")
@@ -23,40 +22,23 @@ from bayn_research.models.alpha42_features import CADENCE, WARMUP  # noqa: E402
 from bayn_research.studies.alpha58 import sealed  # noqa: E402
 
 
-@pytest.fixture
-def weights():
-    policies = len(EXPERTS) * len(SEEDS)
-    features = len(RISK_NAMES) + len(TUG_NAMES) + len(RESIDUAL_NAMES)
-    tensors = {
-        "embed": np.zeros((policies, features, WIDTH), dtype=np.float32),
-        "attention": np.zeros((policies, WIDTH, 1), dtype=np.float32),
-        "gate": np.zeros((policies, WIDTH, WIDTH), dtype=np.float32),
-        "residual": np.zeros((policies, WIDTH, WIDTH), dtype=np.float32),
-        "score": np.zeros((policies, WIDTH, 1), dtype=np.float32),
-        "log_tau": np.zeros(policies, dtype=np.float32),
-    }
-    tensors["embed"][:, 0, 0] = np.arange(1, policies + 1) / policies
-    tensors["score"][:, 0, 0] = 2
-    return tensors
-
-
-def test_frozen_policy_runs_exact_forward_without_parameters_or_gradients(tmp_path, weights):
+def test_frozen_policy_runs_exact_forward_without_parameters_or_gradients(tmp_path, frozen_policy_weights):
     checkpoint = tmp_path / "checkpoint.npz"
-    np.savez(checkpoint, **weights)
+    np.savez(checkpoint, **frozen_policy_weights)
     digest = sha256(checkpoint.read_bytes()).hexdigest()
     device = torch.device("cpu")
     rng = torch.random.get_rng_state()
     bank = FrozenPolicyBank(checkpoint, digest, device, arms=EXPERTS)
     assert torch.equal(torch.random.get_rng_state(), rng)
     assert not bank.training and not list(bank.parameters())
-    for name, values in weights.items():
+    for name, values in frozen_policy_weights.items():
         assert np.array_equal(getattr(bank, name).numpy(), values)
-    stock = torch.zeros((1, 2, weights["embed"].shape[1]))
+    stock = torch.zeros((1, 2, frozen_policy_weights["embed"].shape[1]))
     stock[..., 0] = torch.tensor([0.5, -0.25])
     stock.requires_grad_()
     args = (stock, torch.empty((1, 0)), torch.tensor([[True, True]]))
     actual = bank(*args)
-    expected = 2 * (stock.detach()[0, :, 0] * torch.from_numpy(weights["embed"][:, :1, 0])).tanh()[None]
+    expected = 2 * (stock.detach()[0, :, 0] * torch.from_numpy(frozen_policy_weights["embed"][:, :1, 0])).tanh()[None]
     assert torch.equal(actual, expected) and torch.equal(bank(*args), actual)
     assert not actual.requires_grad
     with pytest.raises(ValueError, match="inference-only"):
@@ -68,19 +50,19 @@ def test_frozen_policy_runs_exact_forward_without_parameters_or_gradients(tmp_pa
 
 
 @pytest.mark.parametrize("defect", ["extra", "missing", "dtype", "nonfinite", "width"])
-def test_frozen_policy_rejects_incompatible_or_unbound_bytes(tmp_path, weights, defect):
+def test_frozen_policy_rejects_incompatible_or_unbound_bytes(tmp_path, frozen_policy_weights, defect):
     checkpoint = tmp_path / "checkpoint.npz"
     if defect == "extra":
-        weights["regime"] = weights["attention"]
+        frozen_policy_weights["regime"] = frozen_policy_weights["attention"]
     elif defect == "missing":
-        weights.pop("log_tau")
+        frozen_policy_weights.pop("log_tau")
     elif defect == "dtype":
-        weights["gate"] = weights["gate"].astype(np.float64)
+        frozen_policy_weights["gate"] = frozen_policy_weights["gate"].astype(np.float64)
     elif defect == "nonfinite":
-        weights["residual"][0, 0, 0] = np.nan
+        frozen_policy_weights["residual"][0, 0, 0] = np.nan
     else:
-        weights["embed"] = weights["embed"][..., :-1]
-    np.savez(checkpoint, **weights)
+        frozen_policy_weights["embed"] = frozen_policy_weights["embed"][..., :-1]
+    np.savez(checkpoint, **frozen_policy_weights)
     with pytest.raises(ValueError, match="SHA-256"):
         FrozenPolicyBank(checkpoint, "0" * 64, torch.device("cpu"), arms=EXPERTS)
     with pytest.raises(ValueError, match=r"checkpoint (members|tensor)"):

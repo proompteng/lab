@@ -113,7 +113,48 @@ test('CLI validates all NDJSON and pins the input bytes', async () => {
   }
   const editor = nativeEditor()
   expect(Object.keys(editor.baseline)).toEqual(['entry'])
+  expect(editor.editor.costBasis).toBeNull()
   expect(editor.editor.policy).toMatchObject({ model: 'glm-5.3-flash-free', maximumModelCalls: 1 })
+})
+
+test('freezes a documented capacity rate and rejects missing, mismatched or invalid sources', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bayn-editor-'))
+  try {
+    const rate = join(dir, 'rate.json')
+    const evidence = join(dir, 'source')
+    writeFileSync(evidence, 'reserved fixture')
+    const basis = {
+      sourceEvidenceHash: sha256('reserved fixture'),
+      effectiveFrom: '2026-12-01T00:00:00.000Z',
+      effectiveUntil: '2026-12-30T00:00:00.000Z',
+      allocation: 'reserved-capacity-wall-time',
+      picoUsdPerSecond: '12000000000',
+    } as const
+    writeFileSync(rate, JSON.stringify(basis))
+    const loaded = nativeEditor({ rate, evidence })
+    expect(loaded.editor.costBasis).toEqual(basis)
+    expect(loaded.editor.policy).toEqual(nativeEditor().editor.policy)
+    for (const invalid of [
+      null,
+      { ...basis, sourceEvidenceHash: '0'.repeat(64) },
+      { ...basis, extra: 0 },
+      { ...basis, effectiveUntil: basis.effectiveFrom },
+      { ...basis, picoUsdPerSecond: '0' },
+      { ...basis, picoUsdPerSecond: String(2n ** 128n) },
+    ]) {
+      writeFileSync(rate, JSON.stringify(invalid))
+      expect(() => nativeEditor({ rate, evidence })).toThrow()
+    }
+    writeFileSync(rate, JSON.stringify(basis))
+    writeFileSync(evidence, '')
+    writeFileSync(rate, JSON.stringify({ ...basis, sourceEvidenceHash: sha256('') }))
+    expect(() => nativeEditor({ rate, evidence })).toThrow()
+    writeFileSync(rate, JSON.stringify(basis))
+    writeFileSync(evidence, 'changed')
+    expect(() => nativeEditor({ rate, evidence })).toThrow()
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
 })
 
 test('binds projected candles and prices to the canonical native proposal ID', () => {

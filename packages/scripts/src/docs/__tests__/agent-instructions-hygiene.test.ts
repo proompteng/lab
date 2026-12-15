@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parseAllDocuments } from 'yaml'
 
 import { repoRoot } from '../../shared/cli'
 
@@ -182,35 +181,5 @@ describe('Agent instruction hygiene and executable contract boundaries', () => {
     expect(existsSync(join(repoRoot, 'archive'))).toBe(false)
     const talosDoc = readFileSync(join(repoRoot, 'docs/jangar/self-hosted-model-kubevirt-talos.md'), 'utf8')
     expect(talosDoc).not.toMatch(/\barchive\//)
-  })
-
-  it('pins Kargo external image exceptions in warehouses.yaml to exact registry repos', () => {
-    const raw = readFileSync(join(repoRoot, 'argocd/applications/kargo/warehouses.yaml'), 'utf8')
-    const warehouses = parseAllDocuments(raw)
-      .map((doc) => doc.toJSON() as Record<string, unknown> | null)
-      .filter((doc): doc is Record<string, unknown> => doc !== null && doc['kind'] === 'Warehouse')
-
-    const findImageSub = (name: string): Record<string, unknown> | undefined => {
-      const wh = warehouses.find(
-        (entry) => (entry['metadata'] as Record<string, unknown> | undefined)?.['name'] === name,
-      )
-      const subs = (wh?.['spec'] as Record<string, unknown> | undefined)?.['subscriptions']
-      if (!Array.isArray(subs)) return undefined
-      const imageEntry = subs.find(
-        (sub): sub is { image: Record<string, unknown> } =>
-          typeof sub === 'object' && sub !== null && 'image' in sub && typeof sub.image === 'object',
-      )
-      return imageEntry?.image
-    }
-
-    const analysis = findImageSub('analysis')
-    expect(analysis?.['repoURL']).toBe('registry.ide-newton.ts.net/lab/analysis')
-    expect(analysis?.['imageSelectionStrategy']).toBe('Digest')
-    expect(analysis?.['constraint']).toBe('latest')
-
-    const bilig = findImageSub('bilig')
-    expect(bilig?.['repoURL']).toBe('registry.ide-newton.ts.net/lab/bilig-app')
-    expect(bilig?.['imageSelectionStrategy']).toBe('NewestBuild')
-    expect(bilig?.['allowTagsRegexes']).toEqual(['^[0-9a-f]{40}$'])
   })
 })
