@@ -82,15 +82,35 @@ const scheduleGap = (journal: Journal, plan?: Binding, complete = true): Gap | n
   return !complete || after === journal.minutes - 2 ? null : 'clock'
 }
 
-const sleeveGap = (journal: Journal, sleeve: Sleeve): Gap | null => {
-  if (journal.cuts.some((c) => c.gaps[sleeve] !== undefined)) return 'bars'
+const sleeveGap = (journal: Journal, sleeve: Sleeve, excluded: readonly number[] = []): Gap | null => {
+  const actual = journal.tickets.filter((t) => t.sleeve === sleeve && t.admitted)
+  for (const cut of journal.cuts) {
+    const gaps = cut.gaps[sleeve]
+    if (gaps === undefined) continue
+    // Only W9 holding marks after the entry window can be irrelevant to a pre-cut exclusion.
+    const skippedHold = (symbol: string) => {
+      const open = actual.filter(
+        (t) =>
+          t.symbol === symbol &&
+          t.entry !== null &&
+          t.minute < cut.through &&
+          cut.through + 1 < t.exitBy &&
+          (t.exit === null || cut.at <= (t.exitAttempts.at(-1)?.at ?? -1)),
+      )
+      return open.length > 0 && open.every((t) => excluded.includes(t.slot))
+    }
+    if (sleeve !== 'W9-1' || cut.through <= 10 || gaps.length === 0 || !gaps.every(skippedHold)) return 'bars'
+  }
   const expected = journal.cuts.flatMap((c) =>
     c.admissions.filter((s) => s.sleeve === sleeve).map((signal) => ({ at: c.at, signal })),
   )
-  const actual = journal.tickets.filter((t) => t.sleeve === sleeve && t.admitted)
-  if (actual.length !== expected.length || expected.some(({ at, signal }, i) => !matches(actual[i]!, at, signal)))
+  if (
+    new Set(actual.map((t) => t.slot)).size !== actual.length ||
+    actual.length !== expected.length ||
+    expected.some(({ at, signal }, i) => !matches(actual[i]!, at, signal))
+  )
     return 'execution'
-  if (!actual.every((t) => closedAsRecorded(journal, t))) return 'execution'
+  if (!actual.every((t) => excluded.includes(t.slot) || closedAsRecorded(journal, t))) return 'execution'
   return null
 }
 
@@ -132,7 +152,7 @@ export const measureChallenge = (journal: Journal, prices: AuditPrices, plan?: C
   for (const { sleeve, id, spreadBps } of challenge.members) {
     const tickets: Journal['tickets'] = []
     const excluded: number[] = []
-    let reason = gap ?? sleeveGap(journal, sleeve)
+    let reason: Gap | null = gap
     for (const t of journal.tickets) {
       if (t.sleeve !== sleeve || !t.admitted) continue
       const cut = byTime.get(t.decidedAt)
@@ -153,6 +173,7 @@ export const measureChallenge = (journal: Journal, prices: AuditPrices, plan?: C
       }
       tickets.push(t)
     }
+    reason ??= sleeveGap(journal, sleeve, excluded)
     const slots = tickets.map((t) => t.slot)
     const decisionHash = digest([inputHash, id, slots, excluded])
     let mark: Mark | null = null
@@ -212,7 +233,7 @@ export const reviewAdmissions = (journal: Journal, plan: Binding, prices: AuditP
       return unavailable('execution')
     if (prices === null) return unavailable('pending')
     if (!closedAsRecorded(journal, t)) return unavailable('execution')
-    const exitAt = t.exitAttempts[0]!.at
+    const exitAt = t.exitAttempts.at(-1)!.at
     if (journal.cuts.some((c) => c.at > at && c.at <= exitAt && c.gaps[sleeve] !== undefined))
       return unavailable('bars')
     const control = priced(journal, [t], sleeve, prices)

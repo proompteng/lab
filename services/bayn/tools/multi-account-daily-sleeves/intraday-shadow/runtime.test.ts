@@ -5,11 +5,19 @@ import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeve
 import type { Panel } from '@/src/strategy/deterministic-intraday-core/model'
 import { closeTime, dueAfter, minuteMs, preOpenMs, type Market } from './data'
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import { ShadowQuoteError } from './quotes'
 import { shadowHandlers, shadowKey, shadowService } from './runtime'
 
-const replay = async (full: boolean) => {
-  const today = panel(210)
-  const openMs = Date.parse('2026-11-27T14:30:00Z')
+const replay = async (
+  full: boolean,
+  scenario: 'clean' | 'missed' | 'mixed' | 'no-close' | 'unbound' = 'clean',
+  minutes: 210 | 390 = 210,
+) => {
+  const counts = new Map<string, number>()
+  const calls: string[][] = []
+  const closes = Object.fromEntries(openingStocks.map((symbol) => [symbol, 100]))
+  const today = { ...panel(minutes), session: minutes === 390 ? '2026-11-25' : '2026-11-27' }
+  const openMs = Date.parse(today.session + 'T14:30:00Z')
   const day = { session: today.session, openMs, minutes: today.minutes }
   const dates = [{ ...history[0]!, session: '2026-08-31' }, ...history]
   let now = openMs - preOpenMs - minuteMs
@@ -28,7 +36,7 @@ const replay = async (full: boolean) => {
     key: 'iex',
     date: { now: async () => now },
     request: () => ({ attemptCompletedSignal: new AbortController().signal }),
-    console: { error: () => {} },
+    console: { error: () => {}, warn: () => {} },
     get: async (name: string) => structuredClone(state.get(name) ?? null),
     set: (name: string, value: unknown) => state.set(name, structuredClone(value)),
     clear: (name: string) => state.delete(name),
@@ -39,7 +47,15 @@ const replay = async (full: boolean) => {
     sleep: async (ms: number) => {
       now += ms
     },
-    run: async (_name: string, step: () => unknown) => structuredClone(await step()),
+    run: async (_name: string, step: () => unknown, options: { maxRetryAttempts: number }) => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return structuredClone(await step())
+        } catch (error) {
+          if (error instanceof restate.TerminalError || attempt >= options.maxRetryAttempts) throw error
+        }
+      }
+    },
   } as unknown as restate.ObjectContext
   const subset = (p: Panel, a: number, b: number) =>
     Object.fromEntries(Object.entries(p).map(([s, v]) => [s, v!.slice(a, b)]))
@@ -50,7 +66,13 @@ const replay = async (full: boolean) => {
       day,
       { session: '2026-11-30', openMs: openMs + 3 * 86400000, minutes: 390 },
     ],
-    closes: async () => Object.fromEntries(dates.map((d) => [d.session, { AMD: 100 }])),
+    closes: async () =>
+      Object.fromEntries(
+        dates.map((d, i) => [
+          d.session,
+          scenario === 'no-close' && i === dates.length - 1 ? { ...closes, AMD: 0 } : closes,
+        ]),
+      ),
     bars: async (d, a, b) => {
       if (d.session !== today.session) {
         if (warmReads === 36 && !failed) {
@@ -74,6 +96,7 @@ const replay = async (full: boolean) => {
       if (end <= now && end - start === 1000) {
         expect(use).toBe('indication')
         screens++
+        calls.push([...symbols])
         expect(state.has('pending')).toBe(false)
         if (screens === 1) expect(symbols).toEqual(['AMD', 'QQQ'])
         return Object.fromEntries(
@@ -103,6 +126,15 @@ const replay = async (full: boolean) => {
     audit: async (symbols, start) => {
       expect(now).toBeGreaterThanOrEqual(closeTime(day) + 20 * minuteMs)
       audits++
+      if (scenario === 'mixed') {
+        expect(symbols.length).toBe(1)
+        const symbol = symbols[0]!,
+          id = symbol + ':' + start
+        const count = (counts.get(id) ?? 0) + 1
+        counts.set(id, count)
+        const status = symbol === 'VRTX' ? 400 : symbol === 'AMD' ? 429 : symbol === 'QQQ' ? 408 : 0
+        if (status !== 0 && count === 1) throw new ShadowQuoteError({ reason: 'status', status, message: 'injected' })
+      }
       return Object.fromEntries(
         symbols.map((s) => [
           s,
@@ -135,17 +167,51 @@ const replay = async (full: boolean) => {
   expect(fixed?.plan).toMatchObject({ session: day.session, sessions: 0, blocked: null, weights: {} })
   expect(fixed?.plan.now).toBeLessThan(day.openMs)
   expect(fixed?.close).toBeNull()
-  await wake(sends.at(-1)!)
+  await worker.tick(ctx, sends.at(-1)! - 1)
+  expect(warmReads).toBe(0)
+  await wake(sends.at(-1)! - 1)
   expect(warmReads).toBe(36)
   expect((await worker.status(ctx)).fault?.stage).toBe('warmup')
   expect(await results()).toBeNull()
+  if (scenario === 'missed') {
+    await wake(closeTime(day) + 20 * minuteMs)
+    const missed = (await worker.status(ctx)).lastMissedWarmup
+    expect(missed?.plan.session).toBe(day.session)
+    expect(missed?.close?.evidence).toBeNull()
+    expect(Object.values(missed!.close!.marks)).toEqual(Array(6).fill(null))
+    expect((await worker.status(ctx)).challenge?.plan.sessions).toBe(1)
+    expect(await results()).toBeNull()
+    return
+  }
   worker = shadowHandlers(market)
   await wake(sends.at(-1)!)
   expect(warmReads).toBe(40)
   expect((await worker.status(ctx)).fault).toBeNull()
+  if (scenario === 'unbound') {
+    const before = await results()
+    state.set('warm', { ...(state.get('warm') as object), key: 'another-protocol' })
+    await wake(sends.at(-1)!)
+    expect((await worker.status(ctx)).fault?.stage).toBe('history')
+    expect(sends.at(-1)).toBe(closeTime(day))
+    expect(await results()).toEqual(before)
+    expect(warmReads).toBe(40)
+    await wake(closeTime(day) + 20 * minuteMs)
+    expect((await worker.status(ctx)).fault).toBeNull()
+    expect((await worker.status(ctx)).day?.session).toBe('2026-11-30')
+    expect(marks + screens + audits).toBe(0)
+    return
+  }
   await wake(sends.at(-1)!)
   const firstSignal = sends.at(-1)!
   await wake(firstSignal)
+  if (scenario === 'no-close') {
+    const first = await results()
+    expect(first?.cuts.at(-1)?.gaps['W9-1']).toContain('AMD')
+    expect(first?.scores[2]?.open).toBe(0)
+    expect(calls).toEqual([])
+    expect(marks).toBe(0)
+    return
+  }
   expect((await results())?.scores[2]?.open).toBe(1)
   worker = shadowHandlers(market)
   await worker.tick(ctx, firstSignal)
@@ -171,6 +237,7 @@ const replay = async (full: boolean) => {
     expect(sends.at(-1)).toBe(closeTime(day) + 20 * minuteMs)
     const before = (await results())!
     expect(before.complete).toBe(true)
+    if (minutes === 390) expect(before.cuts).toHaveLength(177)
     expect(before.admissionReview?.length).toBeGreaterThan(0)
     expect(before.admissionReview?.every((r) => r.reason === 'pending' && r.comparison === null)).toBe(true)
     expect(before.challenge?.close).toBeNull()
@@ -185,6 +252,15 @@ const replay = async (full: boolean) => {
     const evidence = Object.values(close.evidence!)
     expect(new Set(evidence.map((v) => v.inputHash)).size).toBe(1)
     expect(new Set(evidence.map((v) => v.decisionHash)).size).toBe(6)
+    if (scenario === 'mixed') {
+      expect(close.evidence!['W92-06']?.reason).toBe('audit')
+      expect(close.evidence!['W81-01']?.reason).toBeNull()
+      expect(close.evidence!['W9-1']?.reason).toBeNull()
+      expect(end.comparison?.missing.every((m) => m.symbol === 'VRTX' && m.reason === 'quote_failure')).toBe(true)
+      expect(end.comparison!.missing.length).toBeGreaterThan(0)
+      for (const [id, count] of counts) expect(count).toBe(/^(AMD|QQQ):/.test(id) ? 2 : 1)
+      return
+    }
     expect(evidence.every((v) => v.reason === null)).toBe(true)
     expect(close.marks['W81-01-tight']!.trades).toBe(close.marks['W81-01']!.trades - 1)
     expect(close.marks['W92-06-tight']!.trades).toBe(close.marks['W92-06']!.trades - 1)
@@ -226,10 +302,18 @@ const replay = async (full: boolean) => {
   expect((await worker.status(ctx)).challenge).toEqual(next)
   expect(marks).toBe(2)
   expect(screens).toBe(1)
-  expect(audits).toBe(2)
+  expect(audits).toBe(4)
   expect((await worker.status(ctx)).day?.session).toBe('2026-11-30')
 }
 
 test('one shared feed survives restart, ignores duplicate wakes and keeps the close audit out of intraday decisions', () =>
   replay(false))
-test('six isolated shadow decisions share the same day without access to an order client', () => replay(true), 20_000)
+test('an incompatible frozen history parks until close and the next day starts clean', () => replay(false, 'unbound'))
+test('a warmup failure stays attributable after the next session is scheduled', () => replay(false, 'missed'))
+test('a missing prior close blocks the affected entry before requesting indications', () => replay(false, 'no-close'))
+test('429 and 408 are retried while a bad symbol cannot discard another audit', () => replay(true, 'mixed'), 20_000)
+test.each([210, 390] as const)(
+  'six isolated shadow decisions share a %i minute session without access to an order client',
+  (minutes) => replay(true, 'clean', minutes),
+  20_000,
+)

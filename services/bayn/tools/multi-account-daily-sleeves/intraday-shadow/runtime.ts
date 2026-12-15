@@ -6,13 +6,12 @@ import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-in
 import type { ShadowBars } from './market'
 import { openChallenge, closeChallenge, challenge, type Track, type ChallengePlan } from './challenge'
 import { summarize, measureChallenge, reviewAdmissions } from './paired-session'
-import { ShadowQuoteError } from './quotes'
+import { ShadowQuoteError, type ShadowQuote } from './quotes'
 import {
   auditPrices,
   comparePrices,
   type AuditPrices,
   decide,
-  decisionGaps,
   entryScreen,
   entryNames,
   screenEntries,
@@ -47,9 +46,9 @@ import {
 export const shadowService = 'BaynIntradayShadow'
 export const shadowKey = 'iex'
 type Context = restate.ObjectContext
-type Warm = { hash: string; previousClose: IntradayTape['previousClose'] }
+type Warm = { key: string; hash: string; previousClose: IntradayTape['previousClose'] }
 type Fault = { at: number; stage: string }
-type Loading = { closes: Closes; ready: number }
+type Loading = { key: string; closes: Closes; ready: number }
 const noRetry = { maxRetryAttempts: 1 }
 export const resultKey = (date: string) => trialKey(date) + ':result'
 const auditKey = (date: string) => trialKey(date) + ':audit'
@@ -121,6 +120,7 @@ const conclude = async (ctx: Context, session: string, journal: Journal | null, 
         : measureChallenge(journal, prices, trial.plan)
     const result = closeChallenge(track, trial.plan, { session, previous: trial.plan.previous, marks })
     ctx.set(trackKey, result.track)
+    if (journal === null) ctx.set('lastMissedWarmup', key)
     ctx.set(key, { ...trial, close: { ...result.close, evidence } } satisfies Trial)
   } catch (error) {
     if (!(error instanceof RangeError)) throw error
@@ -150,7 +150,9 @@ const arm = async (ctx: Context, due: number) => {
 const prepare = async (ctx: Context, market: Market, window: Window, signal: AbortSignal) => {
   const prior = window.previous
   // On a failed read resume at that day, without reloading every good day on every retry.
-  const loading = await ctx.get<Loading>('loading')
+  const key = resultKey(window.day.session)
+  const staged = await ctx.get<Loading>('loading')
+  const loading = staged?.key === key ? staged : null
   const closes =
     loading?.closes ??
     (await ctx.run(
@@ -178,13 +180,13 @@ const prepare = async (ctx: Context, market: Market, window: Window, signal: Abo
       noRetry,
     )
     ctx.set(priorKey(i), packed)
-    ctx.set('loading', { closes, ready: i } satisfies Loading)
+    ctx.set('loading', { key, closes, ready: i } satisfies Loading)
     days.push(packed)
   }
   ctx.clear('loading')
-  const warm = { hash: historyHash(days, previousClose), previousClose }
+  const warm = { key, hash: historyHash(days, previousClose), previousClose }
   ctx.set('warm', warm)
-  ctx.set(resultKey(window.day.session), {
+  ctx.set(key, {
     session: window.day.session,
     minutes: window.day.minutes,
     openMs: window.day.openMs,
@@ -238,21 +240,27 @@ const consolidated = async (
   ctx: Context,
   market: Market,
   signal: AbortSignal,
-  names: string[],
+  symbol: string,
   at: number,
   close: number,
 ) => {
   const through = Math.min(at + quoteWindowMs, close - 1)
   try {
     return await ctx.run(
-      'consolidated-' + at,
+      'consolidated-' + at + '-' + symbol,
       async () => {
         try {
-          return await market.audit(names, at, through, signal)
+          return await market.audit([symbol], at, through, signal)
         } catch (error) {
           if (signal.aborted) throw error
-          if (error instanceof ShadowQuoteError && error.reason !== 'transport' && (error.status ?? 0) < 500) {
-            ctx.console.warn('Consolidated quote read rejected', at, error.reason, error.status)
+          if (
+            error instanceof ShadowQuoteError &&
+            error.reason !== 'transport' &&
+            error.status !== 408 &&
+            error.status !== 429 &&
+            (error.status ?? 0) < 500
+          ) {
+            ctx.console.warn('Consolidated quote read rejected', at, symbol, error.reason, error.status)
             return null
           }
           throw new Error('Consolidated quote read failed')
@@ -262,7 +270,7 @@ const consolidated = async (
     )
   } catch (error) {
     if (!(error instanceof restate.TerminalError)) throw error
-    ctx.console.warn('Consolidated quote retries exhausted', at)
+    ctx.console.warn('Consolidated quote retries exhausted', at, symbol)
     return null
   }
 }
@@ -285,8 +293,13 @@ export const shadowHandlers = (market: Market) => {
     },
     tick: async (ctx: Context, scheduled: number) => {
       requireOwner(ctx)
-      const now = await ctx.date.now()
-      if (!Number.isSafeInteger(scheduled) || scheduled > now || scheduled !== (await ctx.get<number>('next'))) return
+      if (!Number.isSafeInteger(scheduled) || scheduled !== (await ctx.get<number>('next'))) return
+      // A slightly early delivery still owns this alarm. Re-sending its idempotency key would lose it.
+      let now = await ctx.date.now()
+      while (now < scheduled) {
+        await ctx.sleep(scheduled - now)
+        now = await ctx.date.now()
+      }
       const signal = ctx.request().attemptCompletedSignal
       let stage = 'calendar'
       try {
@@ -298,11 +311,20 @@ export const shadowHandlers = (market: Market) => {
             await arm(ctx, due)
             return
           }
-          const result = await ctx.get<Journal>(resultKey(day.session))
+          const key = resultKey(day.session)
+          const warm = await ctx.get<Warm>('warm')
+          const recorded = await ctx.get<Journal>(key)
+          const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
-            const prices = await auditPrices(result, (at, names) =>
-              consolidated(ctx, market, signal, names, at, closeTime(day)),
-            )
+            const prices = await auditPrices(result, async (at, names) => {
+              const entries: [string, ShadowQuote | null][] = []
+              for (const name of names) {
+                const page = await consolidated(ctx, market, signal, name, at, closeTime(day))
+                // Missing key means read failure. Explicit null means a successful read with no executable quote.
+                if (page !== null) entries.push([name, page[name] ?? null])
+              }
+              return Object.fromEntries(entries)
+            })
             await conclude(ctx, day.session, result, prices)
             ctx.set(auditKey(day.session), { prices, at: await ctx.date.now() })
           } else if (result === null) await conclude(ctx, day.session, null, {})
@@ -333,9 +355,16 @@ export const shadowHandlers = (market: Market) => {
           return
         }
         stage = 'warmup'
-        const warm = current ?? (await prepare(ctx, market, window, signal))
-        const journal = await ctx.get<Journal>(resultKey(day.session))
-        if (journal === null || journal.historyHash !== warm.hash) throw new RangeError('Inconsistent daily result')
+        const key = resultKey(day.session)
+        const savedJournal = await ctx.get<Journal>(key)
+        const warm = current === null && savedJournal === null ? await prepare(ctx, market, window, signal) : current
+        const journal = savedJournal ?? (await ctx.get<Journal>(key))
+        if (warm?.key !== key || journal === null || journal.historyHash !== warm.hash) {
+          // A retry cannot restore a different frozen history. Never overwrite its journal.
+          ctx.set('fault', { at: now, stage: 'history' } satisfies Fault)
+          await arm(ctx, closeTime(day))
+          return
+        }
         const after = journal.cuts.at(-1)?.through ?? -1
         const through = cutAt(day, await ctx.date.now())
         if (through <= after) {
@@ -373,7 +402,11 @@ export const shadowHandlers = (market: Market) => {
           )
         const decisions = (await compute()) ?? (await compute(await hydrate(ctx, warm)))
         if (decisions === null) throw new RangeError('Missing frozen priors')
-        const names = entryNames(decisions.entries)
+        const skipped = skippedCuts(day, after, through)
+        const names =
+          skipped > 0 || bars.empty
+            ? []
+            : entryNames(decisions.entries.filter((s) => decisions.gaps[s.sleeve] === undefined))
         let indications = null
         if (names.length > 0) {
           const throughMs = await ctx.date.now()
@@ -401,12 +434,11 @@ export const shadowHandlers = (market: Market) => {
         const at = (await ctx.date.now()) + 1
         const cut = {
           ...decisions,
-          gaps: decisionGaps(tape, through, journal),
           screen: screenEntries(decisions.entries, at, indications),
           through,
           at,
           bars,
-          skipped: skippedCuts(day, after, through),
+          skipped,
           revision: market.revision,
           inputHash: sha256(JSON.stringify(prefix)),
           late: at > day.openMs + (through + 1) * minuteMs + 30_000,
@@ -430,7 +462,9 @@ export const shadowHandlers = (market: Market) => {
       requireOwner(ctx)
       const window = await ctx.get<Window>('window')
       const warm = await ctx.get<Warm>('warm')
+      const missed = await ctx.get<string>('lastMissedWarmup')
       return {
+        lastMissedWarmup: missed === null ? null : await ctx.get<Trial>(missed),
         mode: 'shadow',
         feed: shadowKey,
         sleeves: shadowSleeves,
