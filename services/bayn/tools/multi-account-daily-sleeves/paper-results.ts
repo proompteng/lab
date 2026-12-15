@@ -6,6 +6,7 @@ import {
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { measureReentries } from './reentry'
+import { measurePressure } from './pressure'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperFillQuotes } from './intraday-shadow/quotes'
@@ -42,7 +43,7 @@ export const compareFills = (session: AuditSession) =>
 
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
-  { input, executionQuality, daily, overnightCash, clocks }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  { input, executionQuality, daily, overnightCash, clocks, quoteCuts }: Effect.Success<ReturnType<typeof readPaperDay>>,
 ) {
   const session = input.sessions[0]
   if (
@@ -96,9 +97,18 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     })),
     sip: yield* compareFills(session),
   }
-  return { scorecard, intraday, reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks) }
+  const pressureDay =
+    overnightCash !== null && session.calendar !== null && clocks?.nextOpen != null
+      ? yield* measurePressure(quoteCuts, session.calendar, clocks.nextOpen, daily.intradayAccountId)
+      : null
+  return {
+    scorecard,
+    intraday,
+    pressureDay,
+    reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks),
+  }
 })
 
 export type IntradayResult = Effect.Success<ReturnType<typeof scorePaperDay>>['intraday']
 export const dailyScorecard = (receipts: DailyReceipts) =>
-  readPaperDay(receipts.sessionDate).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))
+  readPaperDay(receipts.sessionDate, true).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))

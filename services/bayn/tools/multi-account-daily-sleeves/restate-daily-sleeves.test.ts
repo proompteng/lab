@@ -21,6 +21,7 @@ import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
+import { pressurePolicy, pricePressure } from './pressure'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -281,6 +282,15 @@ describe('overnight fee refresh', () => {
     const { ctx, handlers, refresh, setNow } = start(async () => ({
       ...first,
       intraday,
+      pressureDay: {
+        ...pricePressure(
+          { policy: pressurePolicy.hash, slots: 39, captured: 35, inputHash: 'c'.repeat(64), signals: [] },
+          [],
+        ),
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        accountHash: 'a'.repeat(64),
+      },
       reentryDay: {
         date: sessionDate,
         accountHash: 'a'.repeat(64),
@@ -299,6 +309,15 @@ describe('overnight fee refresh', () => {
     expect((await handlers.status(ctx)).reentry).toBeNull()
     setNow(Date.parse(due))
     await refresh()
+    const pressure = (await handlers.status(ctx)).pressure
+    expect(pressure).toMatchObject({
+      mode: 'shadow',
+      applied: null,
+      day: { captured: 35 },
+      next: { forOpen: nextOpen, bucket: null },
+    })
+    expect(await handlers.pressureResult(ctx, { session: sessionDate })).toEqual(pressure)
+    expect(await handlers.pressureResult(ctx, { session: 'invalid' })).toBeNull()
     const result = (await handlers.status(ctx)).reentry
     expect(result).toMatchObject({
       mode: 'shadow',
@@ -308,6 +327,7 @@ describe('overnight fee refresh', () => {
     })
     expect((await refresh()).skipped).toBe(true)
     expect((await handlers.status(ctx)).reentry).toEqual(result)
+    expect((await handlers.status(ctx)).pressure).toEqual(pressure)
     expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
     expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
   })
