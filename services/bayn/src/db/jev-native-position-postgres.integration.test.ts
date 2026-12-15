@@ -1112,6 +1112,32 @@ const interveningRaceCases: {
   readonly race: (seeded: SeededRelease) => Effect.Effect<void, unknown>
 }[] = [
   {
+    label: 'late account activity conflict',
+    expectedReason: 'frontier-unavailable',
+    race: ({ sql, readAt, revision }) =>
+      sql`INSERT INTO broker_activity_source_conflicts(
+        account_id,source_event_id,conflicting_source_event_hash,transport_event_id,
+        source_revision,session_id,request_id,received_at,recorded_at,activity_json)
+        VALUES (${replayAccountId},'00000000000000000000000001',${'a'.repeat(64)},${'b'.repeat(64)},
+          ${revision},'session-1','request-1',${readAt},${readAt},'{}')`.pipe(Effect.asVoid),
+  },
+  {
+    label: 'poisoned activity coverage',
+    expectedReason: 'frontier-unavailable',
+    race: ({ sql, readAt, revision }) => {
+      const hash = 'c'.repeat(64)
+      const cursor = '00000000000000000000000001'
+      return sql`INSERT INTO broker_activity_coverage_receipts(
+       account_id,transport_event_id,source_revision,session_id,request_id,received_at,
+       replay_from_id,replay_until_id,event_count,prefix_hash,range_request_hash,completion_hash,
+       observed_event_count,observed_prefix_hash,observed_range_request_hash,observed_completion_hash,status,reason)
+       VALUES (${replayAccountId},${hash},${revision},'session-1','request-1',${readAt},
+         ${cursor},${cursor},0,${hash},${hash},${hash},1,${hash},${hash},${hash},'POISONED','CATCHUP_CURSOR_MISMATCH')`.pipe(
+        Effect.asVoid,
+      )
+    },
+  },
+  {
     label: 'trade_updates notification via recordNotification (first mismatch beats notifications)',
     expectedReason: 'frontier-observation-generation',
     race: ({ obsStore, readAt, revision }) =>
@@ -1397,6 +1423,58 @@ describeNativeJevPostgres((postgres) => {
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })
+
+  test.each(['TRD', 'FEE', 'BUST'])(
+    'protection frontier rechecks %s activity before reading or reusing the proof',
+    async (kind) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, basis, proof, claimId, readAt, revision } = yield* seedProtectionReleaseReadback()
+          const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+          if (proofId === undefined) throw new Error('Unrecorded release')
+          const reopen = withCurrentProtectionReleaseProof(
+            { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+            60_000,
+            (stored) => Effect.succeed(stored.readback),
+          )
+          expect(yield* reopen).toEqual(proof)
+          const activity = (account: string) => sql`INSERT INTO broker_activity_events(
+         account_id,source_event_id,transport_event_id,source_event_hash,source_revision,ref_id,activity_type,
+         session_id,request_id,received_at,recorded_at,activity_json)
+         VALUES (${account},'00000000000000000000000001',${'1'.repeat(64)},${'2'.repeat(64)},${revision},
+          '00000000-0000-4000-8000-000000000001',${kind},'session-1','request-1',${readAt},${readAt},'{}')`
+          yield* activity('unrelated-account')
+          expect(yield* reopen).toEqual(proof)
+          yield* activity(replayAccountId)
+          expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+          expect(yield* reopen).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test.each(['pending', 'different', 'fill', 'matching', 'unrelated'])(
+    'protection frontier binds the one notification to a fill-free cancel projection: %s',
+    async (kind) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, readAt, revision } = yield* seedProtectionReleaseReadback({
+            earlyCancellation: kind !== 'unrelated',
+          })
+          yield* sql`INSERT INTO broker_source_events (account_id,event_id,source_revision,received_at,recorded_at,event_kind,session_id,notification)
+        VALUES (${replayAccountId},${'e'.repeat(64)},${revision},${readAt},${readAt},'TradeUpdate','session-1','{}'::jsonb)`
+          if (kind !== 'pending' && kind !== 'unrelated') {
+            yield* sql`INSERT INTO broker_source_event_projections(account_id,event_id,source_revision,outcome,order_event_id,fill_event_id,observed_at)
+          VALUES (${replayAccountId},${'e'.repeat(64)},${revision},'PROJECTED',${(kind === 'different' ? 'f' : 'a').repeat(64)},
+              ${kind === 'fill' ? '2'.repeat(64) : null},${readAt})`
+          }
+          const value = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
+          if (kind === 'matching') expect(value?.frontier.notifications).toBe('1')
+          else expect(value).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
 
   test('checks a stop cancellation that arrived before the release read and still fences any later event', async () => {
     await postgres.runtime.runPromise(
