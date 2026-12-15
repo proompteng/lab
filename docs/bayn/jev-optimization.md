@@ -201,7 +201,9 @@ per-evaluation provider cap across search, held-out evaluation, unchanged repeat
 a separate finite cap. Library test passes occur outside the library search budget but inside Bayn's reservations.
 
 Every paid operation has a conditional private storage reservation before transmission under
-`gepa/jev-v1/<studyId>/`. A completed exact evaluation may be reused within the study. An incomplete or rejected paid
+`gepa/jev-v1/<studyId>/`. The runner checks a bounded list of reservations and receipts before each call.
+A resumed editor reuses its original registration time and verifies the full request before reading the completed
+receipt. An incomplete or rejected paid
 attempt cannot be retransmitted or bypassed through a fresh slot. Native subprocess timeouts terminate their process
 group. Retained ambiguous work remains inconclusive. There are no automatic paid retries.
 
