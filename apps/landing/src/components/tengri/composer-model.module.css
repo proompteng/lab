@@ -1,0 +1,328 @@
+.controls,
+.pill,
+.context,
+.heading,
+.heading button,
+.choose,
+.levels,
+.persistent,
+.contextInfo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.controls {
+  justify-content: flex-end;
+  min-width: 0;
+  padding: 2px;
+}
+.controls button,
+.popup button,
+.popup input {
+  cursor: default;
+}
+.context,
+.pill {
+  height: 32px;
+  border-radius: 999px;
+}
+.context {
+  flex: 0 0 28px;
+  color: #aaaab2;
+}
+.context:is(:hover, [data-popup-open]) {
+  color: white;
+  background: #ffffff0c;
+}
+.pill {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--color-zinc-300);
+  background: #ffffff09;
+  transition: background-color 140ms ease-out;
+}
+.pill:is(:hover, :focus-within, :has([data-popup-open])) {
+  background: #ffffff14;
+}
+.pill .model,
+.effort {
+  min-width: 0;
+  height: 100%;
+  color: inherit;
+  padding: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 18px;
+  border-radius: inherit;
+  opacity: 1;
+}
+.pill .model {
+  gap: 5px;
+  padding-inline: 10px 2px;
+}
+.pill .model:hover,
+.pill .model:focus-visible,
+.pill .effort:hover {
+  background: none;
+}
+.model > svg:last-child {
+  display: none;
+}
+.model > svg:first-child {
+  color: currentColor;
+  flex: none;
+}
+.model [data-slot='select-value'] {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.model [data-reserve]::after {
+  display: block;
+  content: attr(data-reserve);
+  height: 0;
+  visibility: hidden;
+  overflow: hidden;
+}
+.pill .effort {
+  flex: none;
+  padding-inline: 2px 10px;
+}
+.pill .effort:is(:hover, [data-popup-open]),
+.pill .model:is(:hover, [data-popup-open]) {
+  background: none;
+  color: #fff;
+}
+:is(.pill, .content):is([data-effort='max'], [data-effort='ultra'], [data-effort='persistent']) {
+  --effort: #c9aaff;
+}
+.effort {
+  color: var(--effort, inherit);
+}
+.pill .effort:disabled {
+  color: inherit;
+}
+.pill .model[disabled],
+.pill .effort[disabled] {
+  color: var(--color-zinc-300);
+  opacity: 1;
+}
+.pill .model svg {
+  color: currentColor;
+}
+.controls button:focus-visible,
+.popup :is(input, button):focus-visible {
+  outline: 2px solid #82baff;
+  outline-offset: 1px;
+  box-shadow: none;
+}
+.contextInfo,
+.popup {
+  width: min(256px, calc(100vw - 20px));
+  max-height: var(--available-height);
+  overflow: auto;
+  padding: 9px 12px 11px;
+  cursor: default;
+  border-radius: 16px;
+  color: #eeeef0;
+  box-shadow:
+    inset 0 0 0 1px #ffffff12,
+    0 10px 32px #0003;
+  font-size: 13px;
+  line-height: 20px;
+}
+.contextInfo {
+  gap: 0;
+  width: max-content;
+  max-width: calc(100vw - 20px);
+  align-items: center;
+  flex-direction: column;
+  padding: 7px 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.contextInfo h2 {
+  font: inherit;
+  color: #afafb5;
+}
+.heading {
+  position: relative;
+  height: 22px;
+  color: var(--effort, #e7e7ed);
+}
+.heading h2 {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 530;
+}
+.heading > svg {
+  position: absolute;
+  left: 0;
+}
+.heading button {
+  position: absolute;
+  right: -6px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: #a1a1a8;
+}
+.heading button:hover {
+  background: #ffffff10;
+  color: white;
+}
+.choose {
+  gap: 1px;
+  max-width: 100%;
+  margin: -1px auto 8px;
+  padding-inline: 5px;
+  border-radius: 6px;
+  color: #afafb5;
+  font-size: 12px;
+  font-weight: 430;
+}
+.choose span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.choose:hover {
+  color: #f7f7fa;
+}
+.levels {
+  gap: 8px;
+  min-height: 30px;
+}
+.track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #44444c, #77778a);
+}
+.content:is([data-effort='max'], [data-effort='ultra'], [data-effort='persistent']) .track {
+  background:
+    radial-gradient(circle at 22% 80%, #ffffffaa 1px, transparent 1.6px),
+    radial-gradient(circle at 21% 64%, #ffffff77 0.7px, transparent 1.2px),
+    radial-gradient(circle at 49% 24%, #ffffff95 1px, transparent 1.6px),
+    radial-gradient(circle at 48% 14%, #ffffff99 0.6px, transparent 1.2px),
+    radial-gradient(circle at 66% 80%, #ffffffaa 1.1px, transparent 1.8px),
+    radial-gradient(circle at 74% 26%, #ffffff88 0.8px, transparent 1.4px),
+    radial-gradient(ellipse 55% 140% at 43% 108%, #c7b0ff99, transparent 75%),
+    linear-gradient(106deg, #4162aa, #8b78cf 58%, #5151a0);
+}
+.content[data-effort='persistent'] .track {
+  opacity: 0.65;
+}
+.dots {
+  position: absolute;
+  inset: 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dots i {
+  width: 3px;
+  height: 3px;
+  background: #ffffff87;
+  border-radius: 50%;
+}
+.track input {
+  position: absolute;
+  inset: -4px -1px;
+  height: 34px;
+  width: calc(100% + 2px);
+  margin: 0;
+  appearance: none;
+  background: transparent;
+  border-radius: 999px;
+}
+.track input::-webkit-slider-thumb {
+  appearance: none;
+  height: 28px;
+  width: 28px;
+  background: white;
+  box-shadow: 0 1px 4px #0002;
+  border-radius: 50%;
+}
+.track input::-moz-range-thumb {
+  height: 28px;
+  width: 28px;
+  border: 0;
+  background: white;
+  box-shadow: 0 1px 4px #0002;
+  border-radius: 50%;
+}
+.persistent,
+.only {
+  background: #fff;
+  color: #68686f;
+  border-radius: 999px;
+  height: 28px;
+  width: 28px;
+}
+.only {
+  width: auto;
+  padding-inline: 16px;
+}
+.levels button[aria-pressed='true'] {
+  background: #c9aaff;
+  color: #261a3c;
+}
+.levels button:hover {
+  box-shadow: 0 0 0 3px #ffffff25;
+}
+@container composer (max-width: 24rem) {
+  .pill .model {
+    padding-left: 7px;
+  }
+  .pill .effort {
+    padding-right: 7px;
+  }
+  .model > svg:first-child {
+    display: none;
+  }
+  .context {
+    flex-basis: 24px;
+  }
+  .pill .model,
+  .effort {
+    font-size: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pill,
+  .popup,
+  .contextInfo {
+    animation: none;
+    transition: none;
+  }
+}
+@container composer (max-width: 19rem) {
+  .pill .model {
+    padding-left: 5px;
+  }
+  .pill .effort {
+    padding-right: 5px;
+  }
+  .context {
+    flex-basis: 21px;
+  }
+}
+@media (forced-colors: active) {
+  .track input {
+    appearance: auto;
+  }
+  .context svg {
+    forced-color-adjust: none;
+    color: ButtonText;
+  }
+  .levels button[aria-pressed='true'] {
+    outline: 2px solid Highlight;
+  }
+}

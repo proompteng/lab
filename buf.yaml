@@ -15,3 +15,6 @@ breaking:
     - FILE
   except:
     - FILE_NO_DELETE
+    # The repository rejects reservations outright in buf-ci.yml.
+    - RESERVED_ENUM_NO_DELETE
+    - RESERVED_MESSAGE_NO_DELETE

@@ -15,6 +15,7 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
   const sends: number[] = []
   let warmReads = 0,
     marks = 0,
+    screens = 0,
     audits = 0,
     failed = false
   const ctx = {
@@ -60,6 +61,17 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
       }
     },
     quotes: async (symbols, start, end) => {
+      if (end <= now && end - start === 1000) {
+        screens++
+        expect(state.has('pending')).toBe(false)
+        expect(symbols).toEqual(['AMD', 'QQQ'])
+        return Object.fromEntries(
+          symbols.map((s) => [
+            s,
+            { at: new Date(end - 80).toISOString(), bid: 101, ask: 101.01, bidSize: 5, askSize: 10 },
+          ]),
+        )
+      }
       expect(state.has('pending')).toBe(true)
       expect(now).toBeGreaterThan(end)
       marks++
@@ -93,6 +105,10 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
   expect(sends).toHaveLength(1)
   await wake(now)
   expect(sends.at(-1)).toBe(openMs - preOpenMs)
+  const fixed = (await worker.status(ctx)).challenge
+  expect(fixed?.plan).toMatchObject({ session: day.session, sessions: 0, blocked: null, weights: {} })
+  expect(fixed?.plan.now).toBeLessThan(day.openMs)
+  expect(fixed?.close).toBeNull()
   await wake(sends.at(-1)!)
   expect(warmReads).toBe(36)
   expect((await worker.status(ctx)).fault?.stage).toBe('warmup')
@@ -108,6 +124,8 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
   worker = shadowHandlers(market)
   await worker.tick(ctx, firstSignal)
   expect(marks).toBe(1)
+  expect(screens).toBe(1)
+  expect((await results())?.cuts.at(-1)?.screen?.slots).toEqual([24])
   await wake(dueAfter(day, 58))
   const live = await results()
   expect(live?.scores[2]?.closed).toBe(1)
@@ -115,6 +133,7 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
   expect(live?.expectedBars).toBeGreaterThan(0)
   expect(live?.emptyCuts).toBe(0)
   expect(live?.comparison).toBeNull()
+  expect(live?.challenge).toEqual(fixed)
   expect(warmReads).toBe(40)
   await wake(closeTime(day))
   expect(audits).toBe(0)
@@ -123,7 +142,15 @@ test('one shared feed survives restart, ignores duplicate wakes and keeps the cl
   expect(saved?.complete).toBe(false)
   expect(saved?.tickets).toEqual(live?.tickets)
   expect(saved?.comparison).toMatchObject({ eligible: 1, matched: 1 })
+  expect(saved?.challenge?.plan).toEqual(fixed!.plan)
+  expect(saved?.challenge?.close?.marks['W9-1']).toBeNull()
+  const next = (await worker.status(ctx)).challenge!
+  expect(next.plan.sessions).toBe(1)
+  expect(next.plan.members.every((m) => m.missing === 1)).toBe(true)
+  await worker.ensureScheduled(ctx)
+  expect((await worker.status(ctx)).challenge).toEqual(next)
   expect(marks).toBe(2)
+  expect(screens).toBe(1)
   expect(audits).toBe(2)
   expect((await worker.status(ctx)).day?.session).toBe('2026-11-30')
 })

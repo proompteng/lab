@@ -23,7 +23,12 @@ import { hasRequiredRewardRiskRatio, meetsMinimumProtectiveStopDistance } from '
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
 import { makeJevEntryQuery } from './observation-query'
-import { decodeJevProtocol, defaultJevProtocolDocument as protocol, retainedJevProtocolV46Document } from './protocol'
+import {
+  decodeJevProtocol,
+  defaultJevProtocolDocument as protocol,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
+} from './protocol'
 import { compileJevEntry } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals } from './short-entry'
@@ -54,7 +59,13 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
   )
   if (prepared === null) throw new Error('Missing composite judgment')
   const { request } = prepared
-  const evaluate = (setup: number, stop: number, weak = false) => {
+  const evaluate = (
+    setup: number,
+    stop: number,
+    weak = false,
+    version: typeof protocol | typeof retainedJevProtocolV47Document = protocol,
+    verifiedRequest = request,
+  ) => {
     const names = compositeQuestionNames(proposal.source.setup)
     const answers: Record<string, JevResponse['answers'][string]> = fixtureEntryAnswers(request, (name) =>
       name === names.setup ? setup : stop,
@@ -74,13 +85,13 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
       decodeJevResponse(request, { model: request.model, answers, usage: { input_tokens: 200, output_tokens: 0 } }),
     )
     return Result.getOrThrow(
-      evaluateSupportedEntryProposals({ proposals: [proposal], response, verifiedRequest: request, protocol }),
+      evaluateSupportedEntryProposals({ proposals: [proposal], response, verifiedRequest, protocol: version }),
     )
   }
   return { chart, proposal, request, evaluate }
 }
 
-test('v47 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
+test('v49 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
   expect(protocol.marketProfiles.map((m) => m.feed)).toEqual(['iex'])
   expect(protocol.universe.includes('SPY')).toBe(true)
   expect(protocol.candidateSymbols.some((s) => s.includes('/') || String(s) === 'SPY')).toBe(false)
@@ -90,6 +101,8 @@ test('v47 cannot regain the continuous market, admit a mismatched policy, or amp
     { ...protocol, candidateSymbols: ['BTC/USD'] },
     { ...protocol, entryQuestionPolicyHash: retained.entryQuestionPolicyHash },
     { ...protocol, equityPolicyHash: undefined },
+    { ...protocol, entryQuestionPolicyHash: retainedJevProtocolV47Document.entryQuestionPolicyHash },
+    { ...retainedJevProtocolV47Document, entryQuestionPolicyHash: protocol.entryQuestionPolicyHash },
     { ...protocol, maximumGrossWeight: 0.21 },
     { ...protocol, horizonMinutes: 46, maximumHoldingMinutes: 46 },
     { ...retained, equityPolicyHash: protocol.equityPolicyHash },
@@ -160,17 +173,45 @@ for (const short of [false, true]) {
     expect(isSideInPostStopCooldown(stopped, 'AAPL', side, expired)).toBe(false)
     expect(isSideInPostStopCooldown([{ symbol: 'AAPL', side }], 'AAPL', side, expired)).toBe(true)
   })
-  test(side + ' preserves both structural gates and never vetoes a supported clear setup based on quality', () => {
-    const { evaluate } = judgment(short, 'ABSENT')
+  test(side + ' v49 admits a jointly confirmed setup only with an intact protective stop', () => {
+    const { evaluate, request, proposal } = judgment(short, 'ABSENT')
+    expect(evaluate(0.8, 0.6).supported).toHaveLength(1)
+    expect(evaluate(0.8, 0.599999).supported).toHaveLength(0)
+    expect(evaluate(0.699999, 1).supported).toHaveLength(0)
+    expect(evaluate(1, 0.5).supported).toHaveLength(0)
+    expect(evaluate(0.7, 0.7, true).supported[0]?.compositeRank).toBe(5_600_000n)
+    expect(evaluate(0.8, 0.6).supported[0]?.structuralSupport).toBe(0.6)
+    expect(judgment(short, 'PRESENT').evaluate(0.8, 0.6).supported).toHaveLength(0)
+    expect(judgment(short, 'UNKNOWN').evaluate(0.8, 0.6).supported).toHaveLength(0)
+    const withFacts = (facts: Record<string, boolean>) => ({
+      ...request,
+      state: {
+        schemaVersion: compositeEvidenceVersion,
+        proposals: {
+          [proposal.source.setup]: { deterministicTargetObstruction: 'ABSENT', ...facts },
+        },
+      },
+    })
+    for (const facts of [
+      { stopBeyondStructure: false, stopTouchedSinceStructure: false },
+      { stopBeyondStructure: true, stopTouchedSinceStructure: true },
+    ])
+      expect(evaluate(1, 1, false, protocol, withFacts(facts)).supported).toHaveLength(0)
+    expect(() => evaluate(1, 1, false, protocol, withFacts({}))).toThrow()
+  })
+  test(side + ' v47 preserves both structural gates and never vetoes a supported clear setup based on quality', () => {
+    const original = judgment(short, 'ABSENT')
+    const evaluate = (setup: number, stop: number, weak = false) =>
+      original.evaluate(setup, stop, weak, retainedJevProtocolV47Document)
     expect(evaluate(0.699999, 1).supported).toHaveLength(0)
     expect(evaluate(1, 0.699999).supported).toHaveLength(0)
     expect(evaluate(0.7, 0.7, true).supported[0]?.compositeRank).toBe(5_600_000n)
     expect(evaluate(1, 1).supported[0]?.compositeRank).toBe(24_000_000n)
-    expect(judgment(short, 'PRESENT').evaluate(1, 1)).toMatchObject({
+    expect(judgment(short, 'PRESENT').evaluate(1, 1, false, retainedJevProtocolV47Document)).toMatchObject({
       supported: [],
       rejections: [{ reason: 'OBJECTIVE_OBSTRUCTED' }],
     })
-    expect(judgment(short, 'UNKNOWN').evaluate(1, 1)).toMatchObject({
+    expect(judgment(short, 'UNKNOWN').evaluate(1, 1, false, retainedJevProtocolV47Document)).toMatchObject({
       supported: [],
       rejections: [{ reason: 'JUDGMENT_UNCERTAIN' }],
     })
@@ -208,12 +249,17 @@ test('replay rejects a rehashed handoff that substitutes the deterministic gate'
   const input = { ...source, input: source.request }
   expect(Result.isSuccess(decodeEntryHandoff(input, handoff))).toBe(true)
   const { handoffHash: _prior, ...material } = handoff
-  const jevRequest = {
-    ...disposition.jevRequest,
-    state: JSON.parse(JSON.stringify(disposition.jevRequest.state).replace('"ABSENT"', '"PRESENT"')),
+  for (const [before, after] of [
+    ['"ABSENT"', '"PRESENT"'],
+    ['"stopBeyondStructure":true', '"stopBeyondStructure":false'],
+    ['"stopTouchedSinceStructure":false', '"stopTouchedSinceStructure":true'],
+  ] as const) {
+    const state = JSON.stringify(disposition.jevRequest.state)
+    expect(state).toContain(before)
+    const jevRequest = { ...disposition.jevRequest, state: JSON.parse(state.replace(before, after)) }
+    const changed = { ...material, disposition: { ...disposition, jevRequest, jevRequestHash: hash(jevRequest) } }
+    expect(Result.isFailure(decodeEntryHandoff(input, { ...changed, handoffHash: hash(changed) }))).toBe(true)
   }
-  const changed = { ...material, disposition: { ...disposition, jevRequest, jevRequestHash: hash(jevRequest) } }
-  expect(Result.isFailure(decodeEntryHandoff(input, { ...changed, handoffHash: hash(changed) }))).toBe(true)
 })
 
 test('short funding applies the headwind once, then gates displayed bid coverage at exactly 90%', () => {
@@ -253,7 +299,7 @@ for (const [bps, regime, shares] of [
   ['stale', 'BENCHMARK_UNAVAILABLE', 56],
 ] as const)
   test(
-    'v47 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
+    'v49 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
     () => {
       const source = nativeJevFixture()
       const { snapshot } = source
@@ -306,7 +352,7 @@ for (const [bps, regime, shares] of [
     30_000,
   )
 
-test('v47 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
+test('v49 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
   const { snapshot, query, protocol: compiled } = nativeJevFixture()
   const q = makeJevEntryQuery({
     protocol: compiled,
@@ -356,7 +402,7 @@ test('v47 keeps IEX trade anchoring for a 40-share print and a wide quote at the
   expect(() => source(10_001)).toThrow('No candidate has complete raw data')
 }, 30_000)
 
-test('v47 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
+test('v49 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
   const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z')
   const evidence = nativeJevDecisionEvidence(warmup)
   const { plan, preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
@@ -380,7 +426,7 @@ test('v47 spends no inference slots before the fifth bar and rearms on the next 
   expect(Result.getOrThrow(decideJevEntry(ready)).selectedSymbols).toEqual(['AAPL'])
 })
 
-test('a missing interior minute excludes only that v47 symbol and leaves the v46 batch unchanged', () => {
+test('a missing interior minute excludes only that v49 symbol and leaves the v46 batch unchanged', () => {
   for (const doc of [protocol, retainedJevProtocolV46Document]) {
     const source = nativeJevFixture(undefined, undefined, undefined, { ...doc, candidateSymbols: ['AAPL', 'AMZN'] })
     const { snapshot } = streamingFixtureFromRaw(

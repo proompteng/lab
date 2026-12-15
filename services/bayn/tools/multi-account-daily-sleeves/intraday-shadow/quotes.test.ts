@@ -12,6 +12,7 @@ import {
   shadowQuotePageLimit,
   shadowQuotes,
   shadowAuditQuotes,
+  paperFillQuotes,
   type ShadowQuote,
 } from './quotes'
 
@@ -874,4 +875,89 @@ test('consolidated marks wait for the embargo and keep non-IEX quotes out of for
   expect(result.value['AMD']?.at).toBe(t)
   expect(await runQuotes(['AMD'], afterMs, throughMs, client)).toEqual({ AMD: null })
   expect(recorded.map((r) => r.url.searchParams.get('feed'))).toEqual(['sip', 'iex'])
+})
+
+const readTouches = async (
+  fills: readonly { symbol: string; at: string }[],
+  step: ScriptedStep,
+  now = throughMs + 16 * 60_000,
+) => {
+  const { client, recorded } = makeMockHttp([step])
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(now)
+      return yield* paperFillQuotes(fills).pipe(Effect.provideService(Clock.Clock, clock))
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+  return { exit, recorded }
+}
+
+describe('consolidated paper fill benchmark', () => {
+  const symbol = 'AAPL'
+  const t = '2026-12-10T14:35:00.000000031Z'
+  const u = '2026-12-10T14:35:00.000000032Z'
+  const fills = [
+    { symbol, at: '2026-12-10T14:35:01.000000001Z' },
+    { symbol, at: u },
+    { symbol, at: u },
+  ]
+  const quotes = (...rows: WireQuoteInput[]) => ({ body: { quotes: { AAPL: rows }, next_page_token: null } })
+  test('batches partial fills, keeps equal-time conflicts and invalidates stale prices on a nonfirm update', async () => {
+    const { exit, recorded } = await readTouches(
+      fills,
+      quotes(wireQuote(t), wireQuote(t, { bs: 17 }), wireQuote(u, { c: ['H', 'C'] }), wireQuote(fills[0]!.at)),
+    )
+    if (Exit.isFailure(exit)) throw new Error(Cause.pretty(exit.cause))
+    expect(recorded).toHaveLength(1)
+    expect(Object.fromEntries(recorded[0]!.url.searchParams)).toMatchObject({
+      feed: 'sip',
+      asof: '-',
+      symbols: symbol,
+      sort: 'asc',
+      limit: '10000',
+    })
+    expect(recorded[0]!.redirect).toBe('error')
+    expect(exit.value).toEqual([
+      { symbol, feed: 'sip', at: t, bidMicros: '120500000', askMicros: '120550000', bidShares: 3, askShares: 7 },
+      { symbol, feed: 'sip', at: t, bidMicros: '120500000', askMicros: '120550000', bidShares: 17, askShares: 7 },
+      { symbol, feed: 'sip', at: u, bidMicros: null, askMicros: null, bidShares: 0, askShares: 0 },
+    ])
+  })
+  test('does not read empty, out-of-bounds, unapproved or recent inputs', async () => {
+    const none = await readTouches([], {})
+    expect(Exit.isSuccess(none.exit) && none.exit.value).toEqual([])
+    expect(none.recorded).toHaveLength(0)
+    for (const probe of [
+      await readTouches(fills, {}, afterMs + 16 * 60_000),
+      await readTouches([{ symbol: 'X-UNLISTED', at: t }], {}),
+      await readTouches([{ symbol, at: 'invalid' }], {}),
+      await readTouches(
+        Array.from({ length: 100 }, (_, i) => ({ symbol, at: new Date(afterMs - i * 11_000).toISOString() })),
+        {},
+      ),
+    ]) {
+      expect(Exit.isFailure(probe.exit)).toBe(true)
+      expect(probe.recorded).toHaveLength(0)
+    }
+  })
+  test('never uses stale prices from a truncated, invalid, mixed or reordered book', async () => {
+    for (const step of [
+      { body: { quotes: { AAPL: [wireQuote(t)] }, next_page_token: 'truncated' } },
+      { body: { quotes: { AMD: [wireQuote(t)] } } },
+      quotes(wireQuote(u), wireQuote(t)),
+      quotes(wireQuote('2026-12-10T14:30:00Z')),
+      { status: 429 },
+      { status: 302 },
+      { transportError: true },
+    ]) {
+      const { exit, recorded } = await readTouches(fills, step)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(recorded).toHaveLength(1)
+    }
+  })
 })

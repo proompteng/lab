@@ -55,9 +55,15 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Startup waits for a valid schedule and the `bayn.daily-sleeves-bootstrap.v2` acknowledgement from `ensureScheduled`.
-The handler requests recovery of both opening schedules and arms the intraday shadows. During a rollout the worker
-retries older responses within the startup budget. Read each object's status to verify its next run.
+Read an intraday result with `POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
+`latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
+`sip` compares each fill to the last consolidated quote strictly before it, at most two seconds old. Positive
+slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
+
+Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
+An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
+the revision matches. The handler requests recovery of both opening schedules and arms the intraday shadows.
+Read each object's status to verify its next run.
 
 ### Intraday shadow results
 
@@ -74,6 +80,8 @@ Use the two read-only handlers on Restate ingress.
   A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
   input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
   check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
+  Turnover and modeled fees include every priced entry and exit leg, including open tickets; realized P&L
+  includes completed tickets only, and net and stress P&L remain unavailable while any ticket is open.
 
 The first check runs five seconds after the first regular minute closes. The worker records each opening minute
 through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible

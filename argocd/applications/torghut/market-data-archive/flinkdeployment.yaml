@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "4"
 spec:
   # The TA release workflow pins the same immutable image used by the live and simulation TA jobs.
-  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:864d95e2adaf1872382e181b2ed229aa7d50d8ae6a53cab3e7b9fe029311336d
+  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:9cc88faac98a55c2ed8e314645584d910aeb4c5c843d07c76c93ebaa82be3ff4
   imagePullPolicy: IfNotPresent
   # Cut over from the skewed v2 quote consumer to the repartitioned v3 consumer.
   # Existing ClickHouse history stays intact; the new group begins at each topic's live head.
@@ -70,9 +70,9 @@ spec:
                   name: signal-publisher-clickhouse-auth
                   key: password
             - name: TORGHUT_TA_VERSION
-              value: kargo-sha-0db9a9ce4f48056140cfc22337486be533cbb6f1
+              value: kargo-sha-c0be35fe5e92437f469a0a208a5077d6b0c35eb5
             - name: TORGHUT_TA_COMMIT
-              value: 0db9a9ce4f48056140cfc22337486be533cbb6f1
+              value: c0be35fe5e92437f469a0a208a5077d6b0c35eb5
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:

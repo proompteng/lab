@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { summarizeMemoryNote } from '@proompteng/agent-contracts'
 
+import type { MemoriesStore } from '../memory-notes-store'
 import {
   getMemoryNotesCountHandler,
   getMemoryNotesHandler,
@@ -42,12 +43,13 @@ const makeStore = () => {
       saved.push(record)
       return record
     }),
-    retrieve: vi.fn(async ({ namespace, query, limit = 10 }) =>
-      saved
+    retrieve: vi.fn<MemoriesStore['retrieve']>(async ({ namespace, query, limit = 10 }) => ({
+      memories: saved
         .filter((record) => (!namespace ? true : record.namespace === namespace))
         .filter((record) => record.content.includes(query) || (record.summary ?? '').includes(query))
         .slice(0, limit),
-    ),
+      status: { state: 'ready', canonical: 'ready', knowledge: 'ready' },
+    })),
     count: vi.fn(
       async ({ namespace } = {}) =>
         saved.filter((record) => (namespace ? record.namespace === namespace : true)).length,
@@ -109,6 +111,42 @@ describe('memory notes v1 handlers', () => {
     await expect(getResponse.json()).resolves.toMatchObject({
       ok: true,
       memories: [{ namespace: 'demo', content: 'hello world' }],
+      status: { state: 'ready', canonical: 'ready', knowledge: 'ready' },
+    })
+
+    store.retrieve.mockResolvedValueOnce({
+      memories: [
+        {
+          id: 'mem-1',
+          namespace: 'demo',
+          content: 'hello world',
+          summary: 'hello',
+          tags: ['a'],
+          metadata: {},
+          createdAt: '2026-05-20T00:00:00.000Z',
+          retiredAt: null,
+          retirementReason: null,
+          replacementId: null,
+        },
+      ],
+      status: {
+        state: 'degraded',
+        canonical: 'ready',
+        knowledge: 'degraded',
+        message: 'Hindsight recall timed out; returning canonical memory notes only.',
+      },
+    })
+    const degradedResponse = await getMemoryNotesHandler(
+      new Request('http://agents.local/v1/memory-notes?query=hello&namespace=demo&limit=5'),
+      deps,
+    )
+    expect(degradedResponse.status).toBe(200)
+    await expect(degradedResponse.json()).resolves.toMatchObject({
+      ok: true,
+      degraded: true,
+      message: 'Hindsight recall timed out; returning canonical memory notes only.',
+      status: { state: 'degraded', canonical: 'ready', knowledge: 'degraded' },
+      memories: [{ id: 'mem-1', content: 'hello world' }],
     })
   })
 

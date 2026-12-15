@@ -73,7 +73,7 @@
   border-radius: 7px;
   min-height: 34px;
   min-width: 34px;
-  cursor: pointer;
+  cursor: default;
 }
 .row button svg {
   width: 16px;

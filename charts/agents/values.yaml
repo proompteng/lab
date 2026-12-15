@@ -182,6 +182,38 @@ colabMcpGateway:
       cpu: '1'
       memory: 512Mi
 
+# Provider-neutral Deployment MCP gateway. Strictly disabled by default; requires
+# explicit owner approval before enabling or granting mutations.
+deploymentMcpGateway:
+  enabled: false
+  enableMutations: false
+  replicaCount: 2
+  # Empty scopes identity verification to the controller's namespaces.
+  namespaces: []
+  # Optional Secret name/key for read-only GitHub CI/PR verification (blocked from AgentRuns).
+  githubTokenSecretRef: null
+  # Optional read-only Argo CD API URL and token Secret for live managed-resources diff reads.
+  argocdApiUrl: ''
+  argocdTokenSecretRef: null
+  policy:
+    environment: production
+    repository: proompteng/lab
+    enableMutations: false
+    requireOfzForProtectedProviders: true
+    maxEvidenceAgeSeconds: 120
+    maxKargoRetriesPerFreight: 2
+    applications: []
+  # Restrict gateway egress to DB, Kubernetes API, GitHub API, DNS, and approved app check ports.
+  egress: []
+  runnerEgress: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+
 agentsShell:
   enabled: false
   replicaCount: 1
@@ -345,6 +377,41 @@ swarm:
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
       steer: false
+
+providerAuthorization:
+  # Enable only after Ofz platform migration 0011, SPIRE workload identities, and
+  # the provider-admission TLS certificate are in place.
+  enabled: false
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: false
+    # Set false during Stage 0 rollout to deploy the HA webhook Deployment/Service/TLS
+    # without registering ValidatingWebhookConfiguration before Ofz principal bindings and
+    # provider grants exist.
+    registerValidatingWebhook: true
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    caBundle: ''
+    certManagerInjectCaFrom: ''
+    namespaces: []
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: '1'
+        memory: 512Mi
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
 
 validation:
   reservedEnvKeysEnforced: true

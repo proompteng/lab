@@ -26,6 +26,7 @@ Start here when deciding which documentation to trust.
 - Incidents: `incidents/README.md`
 - Temporal Bun SDK docs: `temporal-bun-sdk/README.md`
 - Secure action gateway: `secure-action-gateway/README.md`
+- PostgreSQL passwordless OAuth (`psql` & `pgAdmin`): `postgres-oauth.md`
 
 ## Active Architecture Proposals
 

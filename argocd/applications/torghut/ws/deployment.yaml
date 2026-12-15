@@ -34,7 +34,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: torghut-ws
-          image: registry.ide-newton.ts.net/lab/torghut-ws@sha256:d982f0314bba5d9db0a2751301a4a324fcab8f2e1a5b1a0ad1c4c167eb23a348
+          image: registry.ide-newton.ts.net/lab/torghut-ws@sha256:1b17260b58776ae92813165f75fb97201951eddf73521163abaf367c6ab9043e
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -73,9 +73,9 @@ spec:
                   name: torghut-ws
                   key: password
             - name: TORGHUT_WS_VERSION
-              value: kargo-sha-0db9a9ce4f48056140cfc22337486be533cbb6f1
+              value: kargo-sha-c0be35fe5e92437f469a0a208a5077d6b0c35eb5
             - name: TORGHUT_WS_COMMIT
-              value: 0db9a9ce4f48056140cfc22337486be533cbb6f1
+              value: c0be35fe5e92437f469a0a208a5077d6b0c35eb5
             - name: JAVA_TOOL_OPTIONS
               value: -XX:+UseContainerSupport -XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError
             - name: DORVUD_GLITCHTIP_DSN

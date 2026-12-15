@@ -13,6 +13,7 @@ import {
   AGENT_RUN_TOOLS_OPERATIONS_PATH,
   AgentRunOperationError,
   BUILTIN_OPERATION_EFFECT_POLICIES,
+  computeCanonicalInputDigest,
   createAgentRunOperationGateway,
   createAgentRunToolsHttpClient,
   createAgentRunToolsHttpHandler,
@@ -735,6 +736,105 @@ describe('AgentRun operation gateway — cancellation, stale attempts, and indet
     expect(retry.outcome).toBe('indeterminate')
     expect(retry.replayed).toBe(true)
     expect(readFileSync(marker, 'utf8')).toBe('1')
+  })
+
+  it('recovers orphaned in_flight relay.execute via GetExecutionResult, persists S3 body, and replays without resending Execute', async () => {
+    const authReceipt = randomUUID()
+    const execReceipt = randomUUID()
+    const bodyLookupReceipt = randomUUID()
+    const responseBody = Buffer.from(JSON.stringify({ commentId: 17272, ok: true }), 'utf8')
+    const responseHash = createHash('sha256').update(responseBody).digest('base64')
+    const getExecutionResult = vi.fn(async (req: { operationId: string; resultReference: string }) => ({
+      operationId: req.operationId,
+      resultReference: req.resultReference,
+      resultBytes: responseBody,
+      contentType: 'application/json',
+      lookupReceiptId: bodyLookupReceipt,
+    }))
+    const relayExecute = vi.fn()
+    const h = createTestHarness({
+      allowedRelayActions: ['github.issue.comment'],
+      relayClient: {
+        execute: relayExecute,
+        getExecution: async (req) => ({
+          lookupReceiptId: randomUUID(),
+          execution: {
+            operationId: req.operationId,
+            outcome: 'succeeded',
+            authorizationReceiptId: authReceipt,
+            executionReceiptId: execReceipt,
+            upstreamStatus: 201,
+            resultHashBase64: responseHash,
+            requestHashBase64: req.executionRequestHashBase64,
+            updatedAtUnixMs: Date.now(),
+            resultReference: 'res_17272',
+            resultAvailable: true,
+          },
+        }),
+        getExecutionResult,
+      },
+    })
+    const verified = await h.fx.verifier.verify(h.fx.token)
+    const fence = {
+      workspaceUid: h.fx.workspaceUid,
+      attemptGeneration: h.fx.attemptGeneration,
+      podUid: h.fx.podUid,
+      jobUid: h.fx.jobUid,
+      restateInvocationId: h.fx.restateInvocationId,
+    }
+
+    const prepared = h.relay.prepare(verified.fence, verified.authority, 'orphaned-protected-relay', {
+      actionId: 'github.issue.comment',
+      arguments: { repository: 'proompteng/lab', issueNumber: 17272, body: 'protected check' },
+    })
+
+    await h.receipts.reserve({
+      agentRunUid: h.fx.runUid,
+      agentRun: h.fx.runName,
+      namespace: h.fx.namespace,
+      logicalStepId: 'step-protected-relay',
+      operationId: 'orphaned-protected-relay',
+      operation: 'relay.execute',
+      inputDigest: computeCanonicalInputDigest('relay.execute', 'step-protected-relay', {
+        actionId: 'github.issue.comment',
+        arguments: { repository: 'proompteng/lab', issueNumber: 17272, body: 'protected check' },
+      }),
+      effectPolicy: prepared.effectPolicy,
+      authorityDigest: verified.authority.authorityDigest,
+      fence,
+    })
+    await h.receipts.claim(h.fx.runUid, 'orphaned-protected-relay', fence)
+
+    const recovered = await h.gateway.execute(h.fx.token, {
+      operationId: 'orphaned-protected-relay',
+      logicalStepId: 'step-protected-relay',
+      operation: 'relay.execute',
+      input: {
+        actionId: 'github.issue.comment',
+        arguments: { repository: 'proompteng/lab', issueNumber: 17272, body: 'protected check' },
+      },
+    })
+    expect(relayExecute).not.toHaveBeenCalled()
+    expect(getExecutionResult).toHaveBeenCalledTimes(1)
+    expect(recovered.outcome).toBe('succeeded')
+    if (recovered.outcome === 'succeeded') {
+      expect(recovered.result).toEqual({ commentId: 17272, ok: true })
+      expect(recovered.receipt.relayReceipt?.lookupReceiptId).toBe(bodyLookupReceipt)
+    }
+
+    // Attempt 3 replays cached S3 body directly without touching Relay again.
+    const replayed = await h.gateway.execute(h.fx.token, {
+      operationId: 'orphaned-protected-relay',
+      logicalStepId: 'step-protected-relay',
+      operation: 'relay.execute',
+      input: {
+        actionId: 'github.issue.comment',
+        arguments: { repository: 'proompteng/lab', issueNumber: 17272, body: 'protected check' },
+      },
+    })
+    expect(getExecutionResult).toHaveBeenCalledTimes(1)
+    expect(replayed.outcome).toBe('succeeded')
+    expect(replayed.replayed).toBe(true)
   })
 })
 

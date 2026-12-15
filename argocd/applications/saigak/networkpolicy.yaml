@@ -1,0 +1,47 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: saigak
+  labels:
+    app.kubernetes.io/name: saigak
+    app.kubernetes.io/component: embeddings
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: saigak
+      app.kubernetes.io/component: embeddings
+  policyTypes:
+    - Ingress
+  ingress:
+    # Default/background listener plus health and metrics probes remain open to existing cluster callers.
+    - ports:
+        - protocol: TCP
+          port: 11434
+    # Interactive listener is restricted to verified low-latency query callers only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents
+                  - agents-memory-mcp-gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-hindsight
+              app.kubernetes.io/component: api
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jangar
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: jangar
+      ports:
+        - protocol: TCP
+          port: 11436

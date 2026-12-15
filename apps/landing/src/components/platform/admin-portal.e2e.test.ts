@@ -5,6 +5,7 @@ import tailwind from '@tailwindcss/postcss'
 import { createRequire } from 'node:module'
 import { policyWriteSchema, type PolicyWrite } from '@/lib/platform/policies'
 import { accessRequestMutationSchema, type AccessRequestMutation } from '@/lib/platform/access-requests'
+import { principalBindingWriteSchema, type PrincipalBindingWrite } from '@/lib/platform/principal-bindings'
 import { providerMutationSchema, type ProviderMutation } from '@/lib/platform/provider-connections'
 
 // This fixture exercises the UI against the public JSON contracts. The real Ofz platform fixture separately proves
@@ -38,6 +39,21 @@ let requestMfa = false
 let providerEnabled = false
 let providerConnected = false
 let providerLoseReply = false
+let bindingMfa = false
+const bindingWrites: PrincipalBindingWrite[] = []
+const bindingOutcomes = new Map<string, string>()
+const principalBindings = new Map<
+  string,
+  {
+    issuerNamespace: string
+    principal: string
+    humanId: string
+    enabled: boolean
+    reason: string
+    updatedBy: string
+    updatedAtUnixMs: string
+  }
+>()
 const providerWrites: ProviderMutation[] = []
 const providerOutcomes = new Set<string>()
 const requestWrites: AccessRequestMutation[] = []
@@ -210,6 +226,31 @@ beforeAll(async () => {
       }
       if (url.pathname === `/api/platform/workspaces/${workspace}/people`)
         return Response.json({ humanId: newHuman, name: 'Synthetic teammate' })
+      if (url.pathname === '/api/platform/principal-bindings') {
+        if (request.method === 'GET') {
+          return Response.json({
+            bindings: [...principalBindings.values()].sort((a, b) =>
+              `${a.issuerNamespace}:${a.principal}`.localeCompare(`${b.issuerNamespace}:${b.principal}`),
+            ),
+          })
+        }
+        const write = principalBindingWriteSchema.parse(await request.json())
+        bindingWrites.push(write)
+        if (bindingMfa) return Response.json({ error: 'Verify with your passkey before continuing.' }, { status: 428 })
+        if (!bindingOutcomes.has(write.operationId)) {
+          bindingOutcomes.set(write.operationId, crypto.randomUUID())
+          principalBindings.set(`${write.issuerNamespace}:${write.principal}`, {
+            issuerNamespace: write.issuerNamespace,
+            principal: write.principal,
+            humanId: write.humanId,
+            enabled: write.enabled,
+            reason: write.reason,
+            updatedBy: human,
+            updatedAtUnixMs: '1793510000000',
+          })
+        }
+        return Response.json({ decision: { allowed: true, auditReceiptId: bindingOutcomes.get(write.operationId) } })
+      }
       if (url.pathname === `/api/platform/workspaces/${workspace}`) {
         if (workspaceDelay) await Bun.sleep(workspaceDelay)
         if (workspaceStatus)
@@ -987,3 +1028,50 @@ test('releases definitively rejected changes without discarding uncertain author
     await page.close()
   }
 }, 20_000)
+
+test('binds and updates an external principal with fresh-MFA recovery and reserved-SA rejection', async () => {
+  const page = await browser.newPage()
+  page.setDefaultTimeout(7000)
+  bindingMfa = true
+  bindingWrites.length = 0
+  bindingOutcomes.clear()
+  principalBindings.clear()
+  try {
+    await page.goto(`${base}/workspaces/${workspace}/people`)
+    const section = page.getByRole('region', { name: 'External principal bindings', exact: true })
+    await browserExpect(section.getByText('No external principal bindings configured.', { exact: true })).toBeVisible()
+    await section.getByRole('button', { name: 'Bind principal', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('External principal', { exact: true }).fill('system:serviceaccount:agents:agents-sa')
+    await dialog.getByLabel('Reason', { exact: true }).fill('Must reject control plane SA')
+    await dialog.getByRole('button', { name: 'Save binding', exact: true }).click()
+    await browserExpect(
+      dialog.getByText('Reserved control-plane service accounts cannot be bound', { exact: true }),
+    ).toBeVisible()
+    expect(bindingWrites).toHaveLength(0)
+
+    await dialog.getByLabel('External principal', { exact: true }).fill('oidc:alex')
+    await dialog.getByLabel('Reason', { exact: true }).fill('Bind owner cluster principal')
+    await dialog.getByRole('button', { name: 'Save binding', exact: true }).click()
+    await browserExpect(dialog.getByRole('button', { name: 'Verify & continue', exact: true })).toBeVisible()
+    const original = structuredClone(bindingWrites[0])
+
+    bindingMfa = false
+    await page.reload()
+    await section.getByRole('button', { name: 'Retry saved binding', exact: true }).click()
+    await browserExpect(section.getByText('oidc:alex', { exact: true })).toBeVisible()
+    await browserExpect(section.getByText('Enabled', { exact: true })).toBeVisible()
+    expect(bindingWrites).toEqual([original, original])
+
+    await section.getByRole('button', { name: 'Edit binding kubernetes:oidc:alex', exact: true }).click()
+    await dialog.getByRole('checkbox').uncheck()
+    await dialog.getByLabel('Reason', { exact: true }).fill('Disable cluster principal binding')
+    await dialog.getByRole('button', { name: 'Save binding', exact: true }).click()
+    await browserExpect(dialog).toBeHidden()
+    await browserExpect(section.getByText('Disabled', { exact: true })).toBeVisible()
+  } finally {
+    bindingMfa = false
+    principalBindings.clear()
+    await page.close()
+  }
+}, 30_000)

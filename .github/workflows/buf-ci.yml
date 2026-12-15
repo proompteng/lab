@@ -7,6 +7,7 @@ on:
       - main
     paths:
       - 'proto/**'
+      - 'services/**/*.proto'
       - 'buf.work.yaml'
       - 'buf.yaml'
       - 'buf.lock'
@@ -15,6 +16,7 @@ on:
   pull_request:
     paths:
       - 'proto/**'
+      - 'services/**/*.proto'
       - 'buf.work.yaml'
       - 'buf.yaml'
       - 'buf.lock'
@@ -48,6 +50,15 @@ jobs:
 
       - name: Buf lint
         run: buf lint
+
+      - name: Reject Protobuf reservations
+        run: |
+          if git grep -nE '(^|[;{}])[[:space:]]*reserved([[:space:]]|$)' -- '*.proto'; then
+            echo "::error::Remove reserved names and numbers from the listed schemas."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
 
       - name: Buf breaking
         env:

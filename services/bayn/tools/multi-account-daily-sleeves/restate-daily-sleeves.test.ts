@@ -19,10 +19,10 @@ import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import { TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import type { IntradayResult } from './paper-results'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
-  dailySleevesBootstrapProtocol,
   makeBaynDailySleeves,
   makeBaynDailySleevesHandlers,
   nextWeekdayEveningRunMs,
@@ -143,8 +143,9 @@ const mockOrder = (symbol: string, clientOrderId: string): OrderRequest => ({
 const unusedObservation = async (binding: PaperExecutionBinding) =>
   unresolvedPaperExecution(binding, '2026-11-30T14:40:00.000Z', 'unused')
 
+const sourceRevision = 'a'.repeat(40)
 const bootstrapAcknowledgement = {
-  protocol: dailySleevesBootstrapProtocol,
+  sourceRevision,
   scheduledFor: '2026-12-01T01:20:00.000Z',
   delayMs: 1_000,
   alreadyArmed: true,
@@ -209,6 +210,7 @@ describe('BaynDailySleeves virtual object', () => {
     let canaryWindow = mockWindow
     let canaryOrders = [canaryOrder1, canaryOrder2, canaryOrder3]
     const runtime: DailySleevesRuntime = {
+      sourceRevision,
       runCore: async () => dirtyCore,
       canary: {
         observeExecution: unusedObservation,
@@ -460,6 +462,7 @@ describe('BaynDailySleeves virtual object', () => {
       submitOrder: async () => ({ ok: false as const, error: 'unused' }),
     }
     const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
       runCore: async () => {
         throw new Error('simulated terminal Restate step failure')
       },
@@ -488,20 +491,70 @@ describe('BaynDailySleeves virtual object', () => {
       verifyWindow: async () => ({ ok: false as const, error: 'unused' }),
       submitOrder: async () => ({ ok: false as const, error: 'unused' }),
     }
-    const seenSessionDates: (string | undefined)[] = []
+    const seenSessionDates: string[] = []
+    const intraday = {
+      date: '2026-12-10',
+      asOf: scheduledFor,
+      entries: 0,
+      fills: 0,
+      realizedMicros: '0',
+      netRealizedMicros: '0',
+      tradedNotionalMicros: '0',
+      unallocatedPostedFeesMicros: '0',
+      evidence: {
+        brokerPositionCount: 0,
+        eodEvidence: true,
+        missingFillEvents: 0,
+        openingEquityMicros: '1000000',
+        pendingFees: 0,
+        positionEvidence: true,
+        positionsAt: scheduledFor,
+        reconciliationAt: scheduledFor,
+        reconciliationExact: true,
+        unresolvedFills: 0,
+        unresolvedOrders: 0,
+        unverifiedDecisions: 0,
+      },
+      bySleeve: [],
+      sip: {
+        status: 'empty',
+        coveredFills: 0,
+        coveredTradedNotionalMicros: '0',
+        overdrawnQuoteSides: 0,
+        outsideRecordedLimitFills: 0,
+        excessNotionalMicros: null,
+        touchSlippageMicros: null,
+      },
+    } satisfies IntradayResult
     const handlers = makeBaynDailySleevesHandlers({
+      sourceRevision,
       runCore: async () => ({ ok: true, ranAt: '2026-12-11T05:05:00.000Z' }),
       canary: unusedOps,
       v3: unusedOps,
       runScorecard: async (receipts) => {
         seenSessionDates.push(receipts.sessionDate)
-        return { ok: true, ranAt: '2026-12-11T05:05:02.000Z', scorecard: { sessionDate: receipts.sessionDate } }
+        return {
+          ok: true,
+          ranAt: '2026-12-11T05:05:02.000Z',
+          intraday,
+          scorecard: { sessionDate: receipts.sessionDate },
+        }
       },
     })
     const outcome = await handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })
     expect(outcome.skipped).toBe(false)
     expect('result' in outcome ? outcome.result?.scorecard.ok : false).toBe(true)
     expect(seenSessionDates).toEqual(['2026-12-10'])
+    const context = ctx as unknown as restate.ObjectSharedContext
+    ctx.set('latestScorecard', null)
+    expect(await handlers.intradayResult(context, { session: '2026-12-10' })).toEqual(intraday)
+    expect(await handlers.intradayResult(context, { session: '2026-12-11' })).toBeNull()
+    expect(await handlers.intradayResult(context, { session: 'invalid' })).toBeNull()
+    expect(
+      await handlers.intradayResult({ ...ctx, key: 'macro-core' } as unknown as restate.ObjectSharedContext, {
+        session: '2026-12-10',
+      }),
+    ).toBeNull()
   })
 
   test('ensureScheduled is idempotent and arms Restate delayed self-send once', async () => {
@@ -512,6 +565,7 @@ describe('BaynDailySleeves virtual object', () => {
       submitOrder: async () => ({ ok: false as const, error: 'unused' }),
     }
     const runtime: DailySleevesRuntime = {
+      sourceRevision,
       runCore: async () => ({ ok: true, ranAt: '2026-11-30T04:20:00.000Z' }),
       canary: emptyOps,
       v3: emptyOps,
@@ -521,7 +575,7 @@ describe('BaynDailySleeves virtual object', () => {
     const { ctx, sends } = createMockContext(Date.parse('2026-11-30T04:15:00.000Z'))
 
     const first = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
-    expect(first.protocol).toBe(dailySleevesBootstrapProtocol)
+    expect(first.sourceRevision).toBe(sourceRevision)
     expect(first.alreadyArmed).toBe(false)
     expect(first.scheduledFor).toBe('2026-12-01T01:20:00.000Z')
     expect(
@@ -552,12 +606,17 @@ test.each(['unavailable', 'legacy', 'compatible'] as const)(
     let attempts = 0
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
-        const bootstrap = bootstrapSchedule('http://ingress.test', async (url, init) => {
+        const bootstrap = bootstrapSchedule('http://ingress.test', sourceRevision, async (url, init) => {
           expect(url).toBe('http://ingress.test/BaynDailySleeves/daily/ensureScheduled')
           expect(init.method).toBe('POST')
           attempts++
           if (responseKind === 'compatible' && attempts === 24) return Response.json(bootstrapAcknowledgement)
-          if (responseKind === 'legacy') return Response.json({ ...bootstrapAcknowledgement, protocol: undefined })
+          if (responseKind === 'legacy')
+            return Response.json({
+              ...bootstrapAcknowledgement,
+              sourceRevision: undefined,
+              protocol: 'bayn.daily-sleeves-bootstrap.v2',
+            })
           return new Response('', { status: 503 })
         })
         const fiber = yield* Effect.result(bootstrap).pipe(Effect.forkChild({ startImmediately: true }))
@@ -574,7 +633,7 @@ test.each(['unavailable', 'legacy', 'compatible'] as const)(
         failure: {
           message:
             responseKind === 'legacy'
-              ? `BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 200: missing compatible ${dailySleevesBootstrapProtocol} acknowledgement`
+              ? `BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 200: expected schedule acknowledgement from ${sourceRevision}`
               : 'BaynDailySleeves schedule could not be armed after 24 attempts: HTTP 503: ',
         },
       })
@@ -587,20 +646,31 @@ describe('versioned schedule bootstrap', () => {
     throw new Error('Bootstrap attempted trading or planning work')
   }
   const ops = { plan: noWork, verifyWindow: noWork, submitOrder: noWork, observeExecution: noWork }
-  const handlers = makeBaynDailySleevesHandlers({ runCore: noWork, canary: ops, v3: ops, runScorecard: noWork })
+  const handlers = makeBaynDailySleevesHandlers({
+    sourceRevision,
+    runCore: noWork,
+    canary: ops,
+    v3: ops,
+    runScorecard: noWork,
+  })
 
   test('retries old HTTP 200 and malformed acknowledgements until registered recovery code responds', async () => {
     const { ctx, sends } = createMockContext(Date.parse('2026-11-30T23:30:00.000Z'))
     const incompatible = [
-      Response.json({ ...bootstrapAcknowledgement, protocol: undefined }),
+      Response.json({ ...bootstrapAcknowledgement, sourceRevision: 'b'.repeat(40) }),
+      Response.json({ ...bootstrapAcknowledgement, sourceRevision: undefined }),
       new Response('not-json'),
-      Response.json({ ...bootstrapAcknowledgement, protocol: 'bayn.daily-sleeves-bootstrap.v1' }),
+      Response.json({
+        ...bootstrapAcknowledgement,
+        sourceRevision: undefined,
+        protocol: 'bayn.daily-sleeves-bootstrap.v2',
+      }),
       Response.json({ ...bootstrapAcknowledgement, scheduledFor: 'not-a-timestamp' }),
     ]
     let attempts = 0
     await Effect.runPromise(
       Effect.gen(function* () {
-        const fiber = yield* bootstrapSchedule('http://ingress.test', async (_url, init) => {
+        const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
           expect(new Headers(init.headers).has('idempotency-key')).toBe(false)
           const old = incompatible[attempts++]
           if (old !== undefined) return old
@@ -618,7 +688,7 @@ describe('versioned schedule bootstrap', () => {
       expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-core' }),
       expect.objectContaining({ service: 'BaynIntradayShadow', method: 'ensureScheduled', key: 'iex', parameter: {} }),
     ])
-    expect(attempts).toBe(5)
+    expect(attempts).toBe(incompatible.length + 1)
   })
 
   test.each(['restore', 'owner-send'] as const)('withholds acknowledgement when %s fails', async (failure) => {
@@ -650,7 +720,7 @@ describe('versioned schedule bootstrap', () => {
     let aborted = false
     await Effect.runPromise(
       Effect.gen(function* () {
-        const fiber = yield* bootstrapSchedule('http://ingress.test', async (_url, init) => {
+        const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
           attempts++
           return new Promise<Response>((_resolve, reject) => {
             init.signal?.addEventListener(
@@ -754,6 +824,7 @@ describe('durable paper execution observation', () => {
       observeExecution,
     }
     return {
+      sourceRevision,
       runCore: async () => ({ ok: false, ranAt: '2026-11-30T05:00:00.000Z' }),
       canary: ops,
       v3: ops,

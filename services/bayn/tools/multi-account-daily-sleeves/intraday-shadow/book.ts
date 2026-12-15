@@ -1,5 +1,7 @@
 import { planIntradayExit, replayIntradayCore, type IntradayTape } from '@/src/strategy/deterministic-intraday-core'
 import { intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
+import { currentEquityMarketProfile } from '@/src/jev/markets'
+import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import type { ShadowQuote } from './quotes'
 
 export const shadowSleeves = ['W92-06', 'W81-01', 'W9-1'] as const
@@ -47,6 +49,7 @@ export interface Cut extends Decisions {
   bars: { expected: number; missing: number; empty: boolean }
   late: boolean
   skipped: number
+  screen: ReturnType<typeof screenEntries>
 }
 
 export interface Journal {
@@ -109,11 +112,32 @@ export const decide = (
   return { entries, exits }
 }
 
+const symbols = (signal: Signal) => (signal.qqqShares === 0 ? [signal.symbol] : [signal.symbol, 'QQQ'])
+export const entryNames = (entries: Signal[]) => [...new Set(entries.filter((s) => s.admitted).flatMap(symbols))]
+export const entryScreen = { maxAgeMs: 1000, maxSpreadBps: currentEquityMarketProfile.maximumEntrySpreadBps } as const
+
+// Freeze admission before either feed's forward window. The faster SIP mark may
+// predate the first forward IEX quote, which therefore cannot be used as a filter.
+export const screenEntries = (entries: Signal[], at: number, quotes: Quotes | null) => {
+  if (quotes === null) return null
+  const eligible = (symbol: string) => {
+    const q = quotes[symbol]
+    if (q == null) return false
+    const age = millisecondsAsNanos(at) - intradayInstantNanos(q.at)
+    const bid = micros(q.bid),
+      ask = micros(q.ask)
+    return (
+      age > 0n &&
+      age <= millisecondsAsNanos(entryScreen.maxAgeMs) &&
+      (ask - bid) * 20_000n <= (ask + bid) * BigInt(entryScreen.maxSpreadBps)
+    )
+  }
+  return { quotes, slots: entries.filter((s) => s.admitted && symbols(s).every(eligible)).map((s) => s.slot) }
+}
+
 export const quoteSymbols = (journal: Journal, cut: Cut) => [
   ...new Set([
-    ...cut.entries
-      .filter((s) => s.admitted && !cut.late)
-      .flatMap((s) => (s.qqqShares === 0 ? [s.symbol] : [s.symbol, 'QQQ'])),
+    ...(cut.late ? [] : entryNames(cut.entries)),
     ...journal.tickets
       .filter((t) => cut.exits.includes(t.slot))
       .flatMap((t) => t.entry?.map((leg) => leg.symbol) ?? []),
@@ -185,16 +209,17 @@ export const score = (journal: Journal) =>
       closed = 0
     for (const { entry, exit } of orders) {
       if (entry === null) continue
-      if (exit === null) {
-        open++
-        continue
-      }
-      closed++
-      for (const leg of [...entry, ...exit]) {
+      if (exit === null) open++
+      else closed++
+      // Entry marks already incur turnover and modeled fees, even when the exit is unpriced.
+      // Keep realized P&L and spread restricted to completed tickets.
+      for (const leg of [...entry, ...(exit ?? [])]) {
         const amount = leg.price * leg.shares
-        cash -= amount
-        mid -= (leg.shares * (leg.quote.ask + leg.quote.bid)) / 2
         turnover += Math.abs(amount)
+        if (exit !== null) {
+          cash -= amount
+          mid -= (leg.shares * (leg.quote.ask + leg.quote.bid)) / 2
+        }
       }
     }
     const grossBps = cash * 10000
@@ -217,7 +242,39 @@ export const score = (journal: Journal) =>
     }
   })
 
-// Compare identical decision times and share quantities. Never reselect names or fill an IEX miss with SIP.
+export type AuditPrices = Readonly<Record<string, Quotes | null>>
+
+const closedTickets = (journal: Journal) => journal.tickets.filter((ticket) => ticket.exit !== null)
+
+const midpoint = (leg: Leg) => (leg.quote.ask + leg.quote.bid) / 2
+
+const attribute = (slot: number, sleeve: Sleeve, phase: 'entry' | 'exit', iex: Leg, sip: Leg) => {
+  const { symbol, shares } = iex
+  const midMoveBps = (midpoint(iex) - midpoint(sip)) * shares * 10_000
+  const grossDeltaBps = (iex.price - sip.price) * shares * 10_000
+  const feeSavingsBps = ((iex.price - sip.price) * Math.abs(shares) * intradayRisk.shadowRoundTripBps) / 2
+  return {
+    slot,
+    sleeve,
+    phase,
+    symbol,
+    shares,
+    iexAt: iex.quote.at,
+    sipAt: sip.quote.at,
+    midMoveBps,
+    spreadSavingsBps: grossDeltaBps - midMoveBps,
+    feeSavingsBps,
+    netDeltaBps: grossDeltaBps + feeSavingsBps,
+  }
+}
+
+interface MissingMark {
+  slot: number
+  symbol: string
+  phase: 'entry' | 'exit'
+  reason: 'quote_failure' | 'missing_quote'
+}
+
 export const auditPrices = async (
   journal: Journal,
   read: (at: number, symbols: string[]) => Promise<Quotes | null>,
@@ -228,21 +285,42 @@ export const auditPrices = async (
     for (const leg of legs) names.add(leg.symbol)
     requests.set(at, names)
   }
-  const closed = journal.tickets.filter((t) => t.exit !== null)
-  for (const ticket of closed) {
+  for (const ticket of closedTickets(journal)) {
     add(ticket.decidedAt, ticket.entry!)
     add(ticket.exitAttempts.at(-1)!.at, ticket.exit!)
   }
   const prices: Record<string, Quotes | null> = {}
   for (const [at, names] of requests) prices[at] = await read(at, [...names])
-  const reprice = (at: number, legs: Leg[]) =>
-    together(legs.map((leg) => mark(prices[at] ?? {}, leg.symbol, leg.shares, 'shares')))
+  return prices
+}
+
+// Execution remains tied to IEX. Reprice only complete pairs, retaining both forward timestamps.
+export const comparePrices = (journal: Journal, prices: AuditPrices) => {
+  const closed = closedTickets(journal)
+  const missing: MissingMark[] = []
+  const legs: ReturnType<typeof attribute>[] = []
+  const reprice = (ticket: Ticket, phase: 'entry' | 'exit', at: number) => {
+    const quotes = prices[at]
+    return together(
+      ticket[phase]!.map(({ symbol, shares }) => {
+        const leg = mark(quotes ?? {}, symbol, shares, 'shares')
+        if (leg === null)
+          missing.push({ slot: ticket.slot, symbol, phase, reason: quotes == null ? 'quote_failure' : 'missing_quote' })
+        return leg
+      }),
+    )
+  }
   const original: Ticket[] = [],
     consolidated: Ticket[] = []
   for (const t of closed) {
-    const entry = reprice(t.decidedAt, t.entry!)
-    const exit = reprice(t.exitAttempts.at(-1)!.at, t.exit!)
+    const entry = reprice(t, 'entry', t.decidedAt)
+    const exit = reprice(t, 'exit', t.exitAttempts.at(-1)!.at)
     if (entry === null || exit === null) continue
+    for (const [phase, paired] of [
+      ['entry', entry],
+      ['exit', exit],
+    ] as const)
+      for (const [i, leg] of paired.entries()) legs.push(attribute(t.slot, t.sleeve, phase, t[phase]![i]!, leg))
     original.push(t)
     consolidated.push({ ...t, entry, exit })
   }
@@ -251,6 +329,8 @@ export const auditPrices = async (
     matched: original.length,
     slots: original.map((t) => t.slot),
     prices,
+    missing,
+    legs,
     iex: score({ ...journal, tickets: original }),
     sip: score({ ...journal, tickets: consolidated }),
   }

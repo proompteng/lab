@@ -1065,13 +1065,16 @@ impl MicroVmControlPlane for ControlPlane {
         let principal = self.authorize(&request, "ResumeCodexThread").await?;
         let request = request.into_inner();
         validate_codex_id(&request.thread_id)?;
+        if request.cursor.len() > 4096 || request.cursor.chars().any(char::is_control) {
+            return Err(Status::invalid_argument("invalid history cursor"));
+        }
         let (_, guest, access) = self
             .guest_access(&principal, &request.agent_id, &request.thread_id)
             .await?;
         let history = guest
-            .read_codex_thread(&request.thread_id)
+            .read_codex_thread(&request.thread_id, &request.cursor)
             .await
-            .map_err(map_guest_error)?;
+            .map_err(map_history_error)?;
         access.require().await?;
         let stream = history.map(|page| {
             page.map(|page| CodexHistoryPage {
@@ -1084,7 +1087,7 @@ impl MicroVmControlPlane for ControlPlane {
                 raw_json: page.snapshot.result.to_string(),
                 event_sequence: page.snapshot.event_sequence,
             })
-            .map_err(map_guest_error)
+            .map_err(map_history_error)
         });
         Ok(Response::new(access.guard_stream(stream)))
     }
@@ -1372,14 +1375,31 @@ impl MicroVmControlPlane for ControlPlane {
         principal.audit_scope = crate::ofz::AuditScope::Observation;
         let request = request.into_inner();
         let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
-        let prepared = if request.registration_id.is_empty() && request.port == 0 {
-            None
-        } else {
-            let port = validate_preview_port(request.port)?;
-            let guest = self.guest_from_access(&agent, &access).await?;
-            app_publications::prepared(&guest, &request.registration_id, port)
-                .await?
-                .map(|build| build.summary)
+        let (prepared, saved) = match (
+            request.registration_id.is_empty(),
+            request.port,
+            request.saved,
+        ) {
+            (true, 0, None) => (None, None),
+            (true, 0, Some(query)) => {
+                let guest = self.guest_from_access(&agent, &access).await?;
+                (
+                    None,
+                    Some(app_publications::saved::page(&guest, &query.cursor).await?),
+                )
+            }
+            (false, port, None) => {
+                let port = validate_preview_port(port)?;
+                let guest = self.guest_from_access(&agent, &access).await?;
+                let build =
+                    app_publications::prepared(&guest, &request.registration_id, port).await?;
+                (build.map(|b| b.summary), None)
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "Choose a single preview or a saved app page.",
+                ));
+            }
         };
         let published = crate::publications::list(
             self.tickets.database(),
@@ -1391,6 +1411,7 @@ impl MicroVmControlPlane for ControlPlane {
         Ok(Response::new(proto::AppPublications {
             prepared,
             published,
+            saved,
         }))
     }
 
@@ -2899,6 +2920,15 @@ fn created_terminal_cleanup_id(error: &GuestError) -> Option<&str> {
     }
 }
 
+fn map_history_error(error: GuestError) -> Status {
+    if let GuestError::ResponseTooLarge(limit) = error {
+        metrics::global().record_guest_failure();
+        tracing::warn!(limit, "Codex history exceeded its byte limit");
+        return Status::resource_exhausted("Conversation history exceeded its byte limit");
+    }
+    map_guest_error(error)
+}
+
 fn map_guest_error(error: GuestError) -> Status {
     metrics::global().record_guest_failure();
     match error {
@@ -3121,6 +3151,7 @@ pub(crate) mod tests {
                                 ResumeCodexThreadRequest {
                                     agent_id: "agent-current".into(),
                                     thread_id: "thread-current".into(),
+                                    cursor: String::new(),
                                 },
                                 &principal,
                                 &path,
@@ -3845,6 +3876,16 @@ pub(crate) mod tests {
         assert_eq!(
             power_settings_from_request(&request).unwrap_err().code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn oversized_history_is_a_permanent_limit_error() {
+        let status = map_history_error(GuestError::ResponseTooLarge(64 << 20));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            "Conversation history exceeded its byte limit"
         );
     }
 

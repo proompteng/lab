@@ -20,6 +20,8 @@ export const researchReplayCounter = Metric.counter('bayn_research_retained_repl
 export const researchHeartbeat = Metric.gauge('bayn_research_worker_heartbeat_seconds')
 
 export const researchUnpriced = Metric.gauge('bayn_research_unpriced_attempts')
+export const researchUnpricedReason = Metric.gauge('bayn_research_unpriced_by_reason')
+export const researchLastUnpriced = Metric.gauge('bayn_research_last_unpriced_timestamp_seconds')
 export const researchPendingExpenses = Metric.gauge('bayn_research_pending_expense_receipts')
 export const researchExpenseLag = Metric.gauge('bayn_research_oldest_pending_expense_seconds')
 export const researchAmbiguous = Metric.gauge('bayn_research_ambiguous_attempts')

@@ -20,8 +20,8 @@ Current inventory from the repo guardrail:
 - Repo-image apps must be either `nix-image`, explicitly `deferred`, or a documented manifest-only exception.
 - Helm values that override chart images with `registry.ide-newton.ts.net/lab/...` count as repo-image references. `headlamp`
   is a build-owning migration target because the live chart values pin `lab/headlamp`.
-- Derived apps that reuse a migrated repo image, such as `symphony-jangar` and `symphony-torghut`, are tracked as
-  `nix-image` consumers of that shared image rather than deferred migration proof gaps.
+- Derived apps that reuse a migrated repo image are tracked as `nix-image` consumers of that shared image rather than
+  deferred migration proof gaps.
 - `tigresse` is not an in-repo Nix migration gap: this repo vendors the Helm chart and pins
   `registry.ide-newton.ts.net/lab/tigresse`, but the operator source/build ownership is the separate private
   `proompteng/tigresse` repository.

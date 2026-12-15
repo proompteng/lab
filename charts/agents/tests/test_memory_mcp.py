@@ -763,6 +763,51 @@ class MemoryMcpRenderTest(unittest.TestCase):
                 policies, "agents", {RUN_LABEL: "uid-4", "agents.proompteng.ai/provider": "agy-ultra"}, "agents", gateway_labels, 8080
             )
         )
+        obs_proxy = {"app.kubernetes.io/name": "agents-observability-query"}
+        agy_run = {
+            RUN_LABEL: "uid-4",
+            "agents.proompteng.ai/agent-run": "agy-ultra-run-1",
+            "agents.proompteng.ai/provider": "agy-ultra",
+        }
+        codex_run = {
+            RUN_LABEL: "uid-1",
+            "agents.proompteng.ai/agent-run": "codex-run-1",
+            "agents.proompteng.ai/provider": "codex",
+        }
+        anypi_run = {
+            RUN_LABEL: "uid-3",
+            "agents.proompteng.ai/agent-run": "anypi-run-1",
+            "agents.proompteng.ai/provider": "anypi",
+        }
+        retired_google_run = {
+            RUN_LABEL: "uid-2",
+            "agents.proompteng.ai/agent-run": "google-run-1",
+            "agents.proompteng.ai/provider": "google",
+        }
+        self.assertTrue(_connection_allowed(policies, "agents", agy_run, "agents", obs_proxy, 8080))
+        self.assertTrue(_connection_allowed(policies, "agents", codex_run, "agents", obs_proxy, 8080))
+        self.assertFalse(_connection_allowed(policies, "agents", anypi_run, "agents", obs_proxy, 8080))
+        self.assertFalse(_connection_allowed(policies, "agents", retired_google_run, "agents", obs_proxy, 8080))
+        self.assertFalse(
+            _connection_allowed(
+                policies,
+                "agents",
+                agy_run,
+                "observability",
+                {"app.kubernetes.io/instance": "observability-mimir", "app.kubernetes.io/component": "gateway"},
+                8080,
+            )
+        )
+        self.assertFalse(
+            _connection_allowed(
+                policies,
+                "agents",
+                agy_run,
+                "agents",
+                {"app.kubernetes.io/name": "agents", "app.kubernetes.io/instance": "agents"},
+                80,
+            )
+        )
 
 
 if __name__ == "__main__":

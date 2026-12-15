@@ -2,12 +2,15 @@ type Version = { readonly schemaVersion: string }
 
 export const isJevProtocolV45 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v45'
 export const isJevProtocolV46 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v46'
-export const isJevProtocolV47 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v47'
+export const hasVerifiedStopProtocol = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v49'
+export const hasCompositeEntryProtocol = (protocol: Version) =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v47' || hasVerifiedStopProtocol(protocol)
 
 export const isJevProtocolV48 = (protocol: Version): protocol is { readonly schemaVersion: 'bayn.jev.protocol.v48' } =>
   protocol.schemaVersion === 'bayn.jev.protocol.v48'
 
-export const usesTimedAlphaFilter = (protocol: Version) => isJevProtocolV46(protocol) || isJevProtocolV47(protocol)
+export const usesTimedAlphaFilter = (protocol: Version) =>
+  isJevProtocolV46(protocol) || hasCompositeEntryProtocol(protocol)
 
 export const hasPostStopCooldownProtocol = (protocol: Version) =>
   isJevProtocolV45(protocol) || usesTimedAlphaFilter(protocol)
@@ -21,7 +24,7 @@ export const hasRiskSymmetryProtocol = (protocol: Version) =>
   hasPostStopCooldownProtocol(protocol)
 
 export const usesRetainedObstructionNoul = (protocol: Version) =>
-  hasRiskSymmetryProtocol(protocol) && !isJevProtocolV47(protocol)
+  hasRiskSymmetryProtocol(protocol) && !hasCompositeEntryProtocol(protocol)
 
 export const hasEquityShortProtocol = (protocol: Version) =>
   protocol.schemaVersion === 'bayn.jev.protocol.v41' || hasRiskSymmetryProtocol(protocol) || isJevProtocolV48(protocol)

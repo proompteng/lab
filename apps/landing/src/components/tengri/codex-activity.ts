@@ -1,3 +1,4 @@
+import type { SubagentActivity } from './codex-events'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriCodexEventKind } from '@/lib/tengri/types'
 import { codexOutputImagePaths, type CodexImageGeneration } from '@/lib/tengri/codex-images'
@@ -9,11 +10,22 @@ export function groupCodexActivity<
     kind: TengriCodexEventKind
     text?: string
     imageGeneration?: CodexImageGeneration
+    subagent?: SubagentActivity
     appPreview?: AppPreviewTarget | null
   },
 >(items: readonly T[]) {
-  const groups: { id: string; activity: boolean; items: T[] }[] = []
+  const groups: { id: string; activity: boolean; items: T[]; subagents?: { id: string; event: SubagentActivity }[] }[] =
+    []
   for (const item of items) {
+    const previous = groups.at(-1)
+    if (item.subagent) {
+      const entry = { id: item.id, event: item.subagent }
+      if (previous?.subagents) {
+        previous.items.push(item)
+        previous.subagents.push(entry)
+      } else groups.push({ id: item.id, activity: false, items: [item], subagents: [entry] })
+      continue
+    }
     const isTool = item.kind === 'tool-call' || item.kind === 'tool-output'
     const activity =
       !item.imageGeneration &&
@@ -22,7 +34,6 @@ export function groupCodexActivity<
         (isTool &&
           !codexOutputImagePaths(item.text ?? '').length &&
           (item.kind !== 'tool-output' || !parseAgentRunView(item.text))))
-    const previous = groups.at(-1)
     if (activity && previous?.activity) previous.items.push(item)
     else groups.push({ id: item.id, activity, items: [item] })
   }

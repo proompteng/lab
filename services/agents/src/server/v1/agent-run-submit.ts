@@ -2,15 +2,19 @@ import { randomUUID } from 'node:crypto'
 
 import { Context, Effect, Layer } from 'effect'
 
+import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
+import { findForbiddenDeploymentAuthorityParameters } from '../../deployment-mcp/scope'
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
 import { extractProviderSecretEnvNames } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
 import { validateExecutionConfig } from '../durable-agent-run/launch'
+import { isManagedExecutionEnabled } from '../durable-agent-run/managed'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
+import { parseProviderAuthorization } from '../provider-auth/contract'
 import {
   extractAllowedImplementationSourceProviders,
   extractAllowedServiceAccounts,
@@ -605,6 +609,10 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     runtimeType,
     runtimeConfig: config,
     hasWorkflow: Boolean(workflowSteps && workflowSteps.length > 0),
+    allowWorkflow: Boolean(
+      workflowSteps && workflowSteps.length > 0 && !workflowSteps.some((step) => step.loop != null),
+    ),
+    allowManaged: isManagedExecutionEnabled(),
   })
   if (runtimeType === 'job' || runtimeType === 'workflow') {
     validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')
@@ -1003,6 +1011,27 @@ const submitAgentRunWithServicesEffect = (
           cause,
         }),
     })
+    if (parsed.metadata?.annotations?.[DEPLOYMENT_SCOPE_ANNOTATION] !== undefined) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message:
+            'deployment-scoped AgentRuns require direct authenticated owner submission; shared control-plane API submission is denied',
+        }),
+      )
+    }
+    const forbiddenDeploymentParams = [
+      ...findForbiddenDeploymentAuthorityParameters({ spec: { parameters: parsed.parameters ?? {} } }),
+      ...(parsed.workflow?.steps ?? []).flatMap((step) =>
+        findForbiddenDeploymentAuthorityParameters({ spec: { parameters: step.parameters ?? {} } }),
+      ),
+    ]
+    if (forbiddenDeploymentParams.length > 0) {
+      return yield* Effect.fail(
+        new AgentRunForbiddenError({
+          message: `AgentRun parameters may not grant or expand deployment authority (${[...new Set(forbiddenDeploymentParams)].sort().join(', ')})`,
+        }),
+      )
+    }
     const dryRun = yield* Effect.try({
       try: () => parseDryRunQuery(request),
       catch: (cause) =>
@@ -1111,6 +1140,25 @@ const submitAgentRunWithServicesEffect = (
                 namespace: parsed.namespace,
               }),
             )
+          }
+          if (provider) {
+            let providerAuth = null
+            try {
+              providerAuth = parseProviderAuthorization(provider, parsed.namespace)
+            } catch (error) {
+              return yield* Effect.fail(
+                new AgentRunForbiddenError({
+                  message: error instanceof Error ? error.message : 'invalid provider authorization policy',
+                }),
+              )
+            }
+            if (providerAuth) {
+              return yield* Effect.fail(
+                new AgentRunForbiddenError({
+                  message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
+                }),
+              )
+            }
           }
           const allowedServiceAccounts = extractAllowedServiceAccounts(agentSpec)
           const effectiveServiceAccount = resolveEffectiveServiceAccount(
