@@ -165,9 +165,27 @@ const releaseDiscardedResponse = (response: HttpClientResponse.HttpClientRespons
 const calendarDeadlineError = (timeoutMs: number) =>
   new Cause.TimeoutError(`Operation timed out after '${timeoutMs}ms'`)
 
-const isolatedCalendarRetry = Context.Reference<boolean>('@proompteng/bayn/IsolatedCalendarRetry', {
+const isolatedReadRetry = Context.Reference<boolean>('@proompteng/bayn/IsolatedReadRetry', {
   defaultValue: () => false,
 })
+
+const isHeaderTimeout = (error: HttpClientError.HttpClientError) =>
+  error.reason._tag === 'TransportError' && Cause.isTimeoutError(error.reason.cause)
+
+const boundedRead = (client: HttpClient.HttpClient) =>
+  HttpClient.transformResponse(client.pipe(HttpClient.timeout(readAttemptTimeoutMs)), (attempt) => {
+    // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
+    let stalled = false
+    return Effect.suspend(() =>
+      stalled ? attempt.pipe(Effect.provideService(isolatedReadRetry, true)) : attempt,
+    ).pipe(
+      Effect.tapError((error) =>
+        Effect.sync(() => {
+          if (isHeaderTimeout(error)) stalled = true
+        }),
+      ),
+    )
+  })
 
 const executeMarketCalendarHeaders = (
   client: HttpClient.HttpClient,
@@ -192,7 +210,7 @@ const executeMarketCalendarHeaders = (
         remainingMs >= marketCalendarHeaderAttemptTimeoutMs + marketCalendarRetryReserveMs
       // Cancelling a timed-out request does not free a stalled proxy CONNECT or TLS handshake.
       const headers = stalledHeaderRecovered
-        ? client.execute(request).pipe(Effect.provideService(isolatedCalendarRetry, true))
+        ? client.execute(request).pipe(Effect.provideService(isolatedReadRetry, true))
         : client.execute(request)
       const attempt = canRecoverStall
         ? Effect.timeoutOption(headers, marketCalendarHeaderAttemptTimeoutMs)
@@ -217,7 +235,7 @@ const executeMarketCalendarHeaders = (
         continue
       }
       const error = outcome.failure
-      const timedOut = error.reason._tag === 'TransportError' && Cause.isTimeoutError(error.reason.cause)
+      const timedOut = isHeaderTimeout(error)
       if (
         retriesUsed >= retryAttempts ||
         !HttpClient.isTransientError(error) ||
@@ -306,7 +324,7 @@ export const alpacaHttpLayer = (
       const retryClient = yield* Effect.cached(acquire.pipe(Scope.provide(scope)))
       return HttpClient.transform(primary, (read, request) =>
         Effect.gen(function* () {
-          if (request.method !== 'GET' || !(yield* isolatedCalendarRetry)) return yield* read
+          if (request.method !== 'GET' || !(yield* isolatedReadRetry)) return yield* read
           const retry = yield* retryClient.pipe(
             Effect.mapError(
               (cause) =>
@@ -341,10 +359,7 @@ export const make = (connection: BrokerConnection) =>
       const client =
         operation === 'market-calendar'
           ? undefined
-          : (timeoutMs > readAttemptTimeoutMs
-              ? baseClient.pipe(HttpClient.timeout(readAttemptTimeoutMs))
-              : baseClient
-            ).pipe(
+          : (timeoutMs > readAttemptTimeoutMs ? boundedRead(baseClient) : baseClient).pipe(
               HttpClient.retryTransient({
                 times: connection.retryAttempts,
                 ...(respectAssetQuota ? { schedule: assetReadRetrySchedule } : {}),

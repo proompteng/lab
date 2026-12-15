@@ -170,6 +170,35 @@ evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner d
 Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
 The runner checks every page length and the full digest before writing the requested file.
 
+### Replay a frozen five-minute stock panel
+
+This offline command scores already funded proposals. It can flag a prior selection for omission.
+Every rejected proposal stays rejected. It has no broker adapter.
+
+```bash
+uv run --directory services/bayn/research python -m bayn_research.intraday.lagged_study \
+  "$PANEL_JSON" --sha256 "$PANEL_SHA256" > "$WORK/forecasts.json"
+```
+
+Use a local panel prepared before joining realized outcomes. All clocks are integer UTC nanoseconds,
+prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.
+See `tests/test_intraday_lagged_study.py` for a complete input example.
+
+- Supply `universe` and chronological `sessions`, including empty sessions. Keep SPY and QQQ out
+  of the equity roster. Each session has `open`, `close`, `fee_bp` from charges posted before open,
+  `labels_at` for the latest label availability, `training` and `decisions`.
+- Compute each `Signal` with `lagged.measure` on the symbol's session tape. Both event and ingest time
+  must precede the cut. Signed prints use strictly earlier quotes. Check feed, selection, receipt and
+  eligibility against the original decision. Carry missing evidence as a gap.
+- Each decision has `cycle`, `cut`, `as_of`, `created`, `candidates` (funded `Candidate` records),
+  `signals` by symbol and `gaps` by symbol. The rank requires every same-side alternative to be scored.
+- Build training pairs of `Example` and forward five-minute midpoint return using `lagged_replay.label`.
+  Use `lagged.cross_section` for the seven raw features and their equity ranks. Context is the lagged
+  return and risk for SPY followed by QQQ. The fit requires six earlier sessions and omits the prior session.
+- Freeze forecasts before scoring against actual closed trades. Use `lagged_replay.mark` separately
+  to check crossing at request and fill and available exit depth. An exit gap leaves shares unpriced.
+  These marks omit protective exits, order queuing and capacity freed by an omitted trade.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
