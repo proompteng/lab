@@ -108,6 +108,45 @@ export type EquityKTrancheShadowReceipt = Readonly<{
   readonly targets: readonly EquityKTrancheShadowTargetLeg[]
 }>
 
+// Calculate from signed USD micros so an exact one-share position survives decimal price conversion.
+export const wholeShareEstimate = (receipt: EquityKTrancheShadowReceipt) => {
+  let gross = 0n
+  let net = 0n
+  let longCount = 0
+  let shortCount = 0
+  let fractionalShortCount = 0
+  let droppedCount = 0
+  let targetGross = 0n
+  let targetNet = 0n
+  for (const { markUsd, targetNotionalMicros, side } of receipt.targets) {
+    if (markUsd === undefined || !/^-?[1-9]\d*$/.test(targetNotionalMicros)) return null
+    const price = Math.round(markUsd * 1_000_000)
+    if (!Number.isSafeInteger(price) || price <= 0 || price / 1_000_000 !== markUsd) return null
+    const target = BigInt(targetNotionalMicros)
+    if (side !== (target < 0n ? 'SHORT' : 'LONG')) return null
+    const rounded = target - (target % BigInt(price))
+    if (target < 0n && rounded !== target) fractionalShortCount++
+    if (rounded > 0n) longCount++
+    else if (rounded < 0n) shortCount++
+    else droppedCount++
+    gross += rounded < 0n ? -rounded : rounded
+    net += rounded
+    targetGross += target < 0n ? -target : target
+    targetNet += target
+  }
+  if (targetGross.toString() !== receipt.grossNotionalMicros || targetNet.toString() !== receipt.netNotionalMicros) {
+    return null
+  }
+  return {
+    longCount,
+    shortCount,
+    droppedCount,
+    fractionalShortCount,
+    grossNotionalMicros: gross.toString(),
+    netNotionalMicros: net.toString(),
+  }
+}
+
 export const verifyEquityKTrancheShadowReceipt = (
   raw: unknown,
   label = 'prior receipt',
