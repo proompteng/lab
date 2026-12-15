@@ -897,6 +897,7 @@ const makeStore = Effect.gen(function* () {
                     )
                   return state.value.receipt
                 }),
+                'PersistReceipt',
               ),
             ).pipe(Effect.map((persisted) => ({ _tag: 'Accepted', receipt: persisted }) as const))
           return write.pipe(

@@ -6,7 +6,7 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from '../intraday-replay/inference-timing'
 import { expect } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
+import { Cause, Clock, Duration, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import { makeReplayInferenceTiming } from '../intraday-replay/inference-timing'
 import { makeSimulatedExecutionClock } from '../intraday-replay/clock'
@@ -75,7 +75,8 @@ export const nativeExitPersistence = async (
   const short = entrySide === OrderSide.Sell
   const lateFill = scenario === 'protection-partial-stop-late-fill'
   const retryFence = lateFill || scenario === 'protection-partial-stop'
-  const partialStop = retryFence || scenario === 'protection-partial-stop-lost-receipt'
+  const exhausted = scenario === 'protection-partial-stop-lease-exhausted'
+  const partialStop = retryFence || exhausted || scenario === 'protection-partial-stop-lost-receipt'
   const fixture = short ? nativeJevFixture(undefined, undefined, true) : longFixture
   const source = fixture.portfolio.brokerState
   const material = { ...source, account: { ...source.account, cryptoFeeTier: CryptoFeeTier.Four } }
@@ -553,7 +554,10 @@ export const nativeExitPersistence = async (
           transaction: (effect, finalize) =>
             Effect.suspend(() => {
               fenceCalls += 1
-              if (retryFence && (fenceCalls === 1 || fenceCalls === 3))
+              if (
+                (retryFence && (fenceCalls === 1 || (fenceCalls >= 3 && fenceCalls <= 8))) ||
+                (exhausted && fenceCalls >= 2)
+              )
                 return Effect.fail(
                   new WriterFenceError({ failure: 'busy', operation: 'transaction', message: 'competing heartbeat' }),
                 )
@@ -703,6 +707,7 @@ export const nativeExitPersistence = async (
         }
         const work = advance(makeProgram(cancelStore, cancelFence), pendingFacts)
         const clock = yield* Clock.clockWith(Effect.succeed)
+        const backoff: number[] = []
         const first = yield* work.pipe(
           Effect.provideService(Clock.Clock, {
             currentTimeMillis: clock.currentTimeMillis,
@@ -711,7 +716,11 @@ export const nativeExitPersistence = async (
             currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
             monotonicTimeNanos: clock.monotonicTimeNanos,
             monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-            sleep: (duration) => providerClock.sleep(duration),
+            sleep: (duration) => {
+              if (!partialStop) return providerClock.sleep(duration)
+              backoff.push(Duration.toMillis(duration))
+              return Effect.void
+            },
           }),
         )
         if (keepNative) {
@@ -736,7 +745,8 @@ export const nativeExitPersistence = async (
           ])
           return
         }
-        expect(fenceCalls).toBe(retryFence ? 4 : 2)
+        if (retryFence || exhausted) expect(backoff).toEqual([...(retryFence ? [50] : []), 50, 100, 200, 400, 800, 450])
+        expect(fenceCalls).toBe(retryFence ? 9 : exhausted ? 8 : 2)
         expect(first._tag).toBe(
           retryFence || scenario === 'protection-committed-ack-loss' ? 'PostMutationReconciliation' : 'Step',
         )
