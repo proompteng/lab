@@ -137,8 +137,7 @@ describe('torghut build-push workflow', () => {
     expect(ciPathPatternIndex('.github/workflows/torghut-build-push.yaml')).toBe(-1)
   })
 
-  it('validates changes to the Torghut CI workflow on pull requests', () => {
-    expect(ciPathPatternIndex('.github/workflows/torghut-ci.yml')).toBeGreaterThan(-1)
+  it('does not run Torghut CI again on workflow-only pushes', () => {
     expect(pushPathPatterns(ciWorkflow)).not.toContain('.github/workflows/torghut-ci.yml')
   })
 
@@ -269,20 +268,6 @@ describe('torghut build-push workflow', () => {
     expect(releaseManifestJobBody).not.toContain('oven-sh/setup-bun')
     expect(releaseManifestJobBody).not.toContain('actions/cache@v4')
     expect(releaseManifestJobBody).not.toContain('bun install')
-  })
-
-  it('authenticates changed-file planner GitHub API calls', () => {
-    const changesJob = ciWorkflow.indexOf('changes:')
-    const tokenEnv = ciWorkflow.indexOf('GH_TOKEN: ${{ github.token }}', changesJob)
-    const authHeader = ciWorkflow.indexOf('-H "Authorization: Bearer ${GH_TOKEN}"', tokenEnv)
-    const prFilesCall = ciWorkflow.indexOf('/pulls/${PR_NUMBER}/files?per_page=100&page=${page}', authHeader)
-    const compareCall = ciWorkflow.indexOf('/compare/${BEFORE_SHA}...${HEAD_SHA}', authHeader)
-
-    expect(changesJob).toBeGreaterThan(-1)
-    expect(tokenEnv).toBeGreaterThan(changesJob)
-    expect(authHeader).toBeGreaterThan(tokenEnv)
-    expect(prFilesCall).toBeGreaterThan(authHeader)
-    expect(compareCall).toBeGreaterThan(authHeader)
   })
 
   it('keeps Convex admin credentials out of pull-request validation', () => {

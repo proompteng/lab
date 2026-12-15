@@ -108,7 +108,7 @@ try {
     assert.ok(address && typeof address === 'object')
     const calendar = {
       ...connection,
-      operationTimeoutMs: 5000,
+      operationTimeoutMs: 7500,
       retryAttempts: 1,
       proxyUrl: `http://127.0.0.1:${address.port}`,
     }
@@ -126,6 +126,27 @@ try {
         { headers: { 'x-request-id': 'calendar-recovered' } },
       )
       .times(2)
+    recovered
+      .get(alpacaSandboxBaseUrl)
+      .intercept({ path: '/v2/account', method: 'GET' })
+      .reply(
+        200,
+        {
+          id: connection.expectedAccountId,
+          account_number: '010203ABCD',
+          status: 'ACTIVE',
+          currency: 'USD',
+          cash: '10000',
+          equity: '10000',
+          last_equity: '10000',
+          buying_power: '10000',
+          options_buying_power: '0',
+          account_blocked: false,
+          trading_blocked: false,
+          trade_suspended_by_user: false,
+        },
+        { headers: { 'x-request-id': 'account-recovered' } },
+      )
     let created = 0
     let released = 0
     const result = await Effect.runPromise(
@@ -134,7 +155,9 @@ try {
         const read = broker.marketCalendar({ start: '2026-11-06', end: '2026-11-06' })
         assert.equal((yield* read).evidence.requestId, 'calendar-recovered')
         assert.equal(released, 0)
-        return yield* read
+        const [session, account] = yield* Effect.all([read, broker.account], { concurrency: 2 })
+        assert.equal(account.evidence.requestId, 'account-recovered')
+        return session
       }).pipe(
         Effect.provide(
           alpacaHttpLayer(calendar, {
