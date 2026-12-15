@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass
 from pathlib import Path
 
 import exchange_calendars as xc
@@ -39,8 +40,18 @@ def _calendar(dates) -> None:
         raise ValueError("Incomplete XNYS calendar")
 
 
+@dataclass(frozen=True)
+class ForwardPlan:
+    decision: dict
+    shadow_input: dict
+
+
+def _nullable(row: np.ndarray) -> list[float | None]:
+    return [None if np.isnan(value) else float(value) for value in row]
+
+
 @torch.no_grad()
-def decide(panel: Path, digest: str, checkpoint: Path, at: dt.datetime) -> dict:
+def decide(panel: Path, digest: str, checkpoint: Path, at: dt.datetime) -> ForwardPlan:
     """Use only pre-open inputs. The caller retains the output independently before the next session."""
     if sha256_file(panel) != digest:
         raise ValueError("Forward panel digest mismatch")
@@ -79,10 +90,11 @@ def decide(panel: Path, digest: str, checkpoint: Path, at: dt.datetime) -> dict:
     filings = pillar(torch.as_tensor(quality[start:]).transpose(1, 2), available, 2)
     if not filings[-1].isfinite().any():
         raise ValueError("No eligible filing scores")
-    daily = targets(price.double().unflatten(1, (len(EXPERTS), -1)), filings, risk, mixes=(MIXES["res_tug_xbrl"],))
+    seeds = price.double().unflatten(1, (len(EXPERTS), -1))
+    daily = targets(seeds, filings, risk, mixes=(MIXES["res_tug_xbrl"],))
     selected = daily[:, -1:]
     audit = constraint_audit(selected, risk)
-    return {
+    decision = {
         "arm": PRIMARY,
         "checkpoint": CHECKPOINT,
         "input_sha256": digest,
@@ -94,6 +106,24 @@ def decide(panel: Path, digest: str, checkpoint: Path, at: dt.datetime) -> dict:
         "audit": audit,
         "weights": dict(zip(STOCKS, selected[-1, 0].tolist(), strict=True)),
     }
+    shadow_input = {
+        "sessionDate": session,
+        "symbols": list(STOCKS),
+        "residualSeedScores": seeds[-1, 0].tolist(),
+        "tugSeedScores": seeds[-1, 1].tolist(),
+        "xbrlQualityScores": _nullable(filings[-1].numpy()),
+        # The inference window starts three cadences ago. Send only the older K1 books.
+        # The runner projects today's seeds and blends the four tranches itself.
+        "priorSamePhaseTranches": daily[:-1:CADENCE, 0].tolist(),
+        "marksUsd": _nullable(bars[-1, :-1, 3]),
+        "risk": {
+            "available": available[-1].tolist(),
+            "spyBeta": _nullable(data.spy_beta[-1]),
+            "returnHistory": risk.history[-1].tolist(),
+            "diagonalVol": _nullable(data.diagonal_vol[-1]),
+        },
+    }
+    return ForwardPlan(decision, shadow_input)
 
 
 def mark(decisions: list[dict], dates: tuple[str, ...], symbols: tuple[str, ...], bars: np.ndarray) -> dict:

@@ -444,8 +444,19 @@ Pass a timezone-aware timestamp and the SHA-256 of an NPZ with 440 consecutive c
 - `quality` with the five point-in-time filing factors for each stock in `FACTORS` order. Follow the original filing
   availability lag. Omit SPY from this array.
 
-Retain and verify each decision, panel digest and an independent storage timestamp before the open. The caller
-must verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
+The returned plan carries two separate JSON documents. Retain `plan.decision` for marking. Save
+`plan.shadow_input` as strict JSON for the equity shadow runner. Both come from one inference. The input carries
+the three earlier same-phase tranches, so omit `--prior-receipts-dir`. Run from `services/bayn` with one slot's
+budget in dollars.
+
+```sh
+bun tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts \
+  --profile ALPHA-50 --require-steady-k4 --capital-budget-usd "$SLOT_USD" \
+  --input "$CONTEXT" --output "$RECEIPT"
+```
+
+Retain and verify the decision, shadow input, panel digest and an independent storage timestamp before the open.
+Verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
 
 At the close, call `mark(decisions, dates, STOCKS, bars)` with every recorded decision since inception, the
 preceding session and all subsequent sessions, and aligned adjusted stock bars. Ten equal slots start in cash.
