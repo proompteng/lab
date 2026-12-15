@@ -168,3 +168,21 @@ def test_odd_lot_alone_does_not_elect_a_stop():
 
 def test_no_optimism_when_the_book_first_crosses_at_the_entry_timestamp():
     assert replay([q(0, 10025, 10026), q(1, 10030, 10031)])["control"].reason == "during_entry"
+
+
+@pytest.mark.parametrize("update", [q(1, 10020, 10020, 7), q(1, 10021, 10020), q(1, 10025, 10026, 0)])
+def test_invalid_update_before_a_touch_cannot_be_repaired_by_a_new_quote(update):
+    out = replay([update, q(2, 10040, 10041)])["control"]
+    assert out.reason == "gap" and out.price is None and out.at_ns == T + 1
+
+
+def test_gap_after_election_keeps_stop_unresolved():
+    out = replay([q(1, 9890, 9891), q(3, 9890, 9890, 7), q(4, 9890, 9893)], [(2, 9891)])["control"]
+    assert out.reason == "gap" and out.price is None and out.elected_ns == T + 2
+
+
+def test_pre_entry_lock_must_clear_before_first_fill():
+    quotes = [q(-1, 10000, 10000), q(1, 10034, 10035)]
+    out = replay(quotes)["control"]
+    assert out.reason == "gap" and out.at_ns == T
+    assert replay([q(-3, 10000, 10000), quotes[1]])["control"].price == LONG.target

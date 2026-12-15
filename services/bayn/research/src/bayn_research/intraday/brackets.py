@@ -114,10 +114,11 @@ def compare_targets(
     stop = int(times[elections[0]]) if elections.size else end
     uncertain = np.flatnonzero(adverse & (labels >= PrintClass.INVALID) & (labels <= PrintClass.MISSING))
     t = book.timestamp_ns
-    # The ambiguous group could have hidden a partial fill. Later quotes cannot disambiguate it.
-    conflicts = np.flatnonzero(book.ambiguous & (t >= begin) & (t < end))
+    # An invalid book at entry or afterwards can hide a partial fill, even with a unique timestamp.
+    prior = max(0, t.searchsorted(begin, "left") - 1)
+    invalid = np.flatnonzero(~book.valid[prior : t.searchsorted(end, "left")])
     gap = min(
-        int(t[conflicts[0]]) if conflicts.size else end,
+        max(begin, int(t[prior + invalid[0]])) if invalid.size else end,
         _expiry(t[book.valid], position, 5 * _SECOND),
         _expiry(times[qualified], position, 10 * _SECOND),
         int(times[uncertain[0]]) if uncertain.size else end,
