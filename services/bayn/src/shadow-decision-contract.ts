@@ -108,7 +108,15 @@ import {
 import { deriveExecutionIntentPricing } from './execution/intent-pricing'
 import { legacyExecutionAuthorityToken, legacyObserveAuthorityToken } from './execution/legacy-wire'
 import { reconciledStateHash } from './simulation-reconciliation/broker-model'
-import { EvaluationSchema, PolicySchema, Reason, StateSchema, evaluate, isAuthorityNotGrantedReason } from './risk'
+import {
+  EvaluationSchema,
+  PolicySchema,
+  Reason,
+  type State,
+  StateSchema,
+  evaluate,
+  isAuthorityNotGrantedReason,
+} from './risk'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema,
@@ -403,19 +411,35 @@ const ShadowDecisionBindingsSchema = Schema.Struct({
   executionMarketData: Schema.optionalKey(ExecutionMarketDataBindingSchema),
 })
 
-const DeltaRiskEvaluationSchema = Schema.Struct({
-  protection: Schema.optionalKey(NativeProtectionSchema),
-  notionalLimitMicros: PositiveMicrosSchema,
-  limitPriceMicros: PositiveMicrosSchema,
-  facts: Schema.optionalKey(
-    Schema.Struct({
-      state: StateSchema,
-      proposedPositions: Schema.Array(PositionSchema),
-    }),
-  ),
-  evaluation: EvaluationSchema,
-})
+const deltaRiskEvaluationSchema = <S extends Schema.Top>(state: S) =>
+  Schema.Struct({
+    protection: Schema.optionalKey(NativeProtectionSchema),
+    notionalLimitMicros: PositiveMicrosSchema,
+    limitPriceMicros: PositiveMicrosSchema,
+    facts: Schema.optionalKey(
+      Schema.Struct({
+        state,
+        proposedPositions: Schema.Array(PositionSchema),
+      }),
+    ),
+    evaluation: EvaluationSchema,
+  })
+const DeltaRiskEvaluationSchema = deltaRiskEvaluationSchema(StateSchema)
 export type DeltaRiskEvaluation = typeof DeltaRiskEvaluationSchema.Type
+
+const RecordedState = Schema.Union([
+  Schema.Struct({ ...StateSchema.fields, orders: Schema.Literal('PLANNER') }),
+  StateSchema,
+])
+const RecordedDeltaRisk = deltaRiskEvaluationSchema(RecordedState)
+
+export const executionRiskState = (
+  state: typeof RecordedState.Type,
+  planner: TargetPlannerInput | undefined,
+): State | undefined => {
+  const orders = state.orders === 'PLANNER' ? planner?.brokerState.orders : state.orders
+  return orders === undefined ? undefined : { ...state, orders }
+}
 
 const ObserveShadowDecisionMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal(observeShadowDecisionSchemaVersion),
@@ -584,7 +608,7 @@ const ExecutionDecisionMaterialSchema = Schema.Struct({
   entryLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
   closeLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
   targetPlan: TargetPlanResultSchema,
-  deltaRisk: Schema.Array(DeltaRiskEvaluationSchema),
+  deltaRisk: Schema.Array(RecordedDeltaRisk),
   orderedIntentIds: Schema.Array(Sha256Schema),
   riskBlock: Schema.optionalKey(ExecutionRiskBlockSchema),
   /** Previous close-plan content hash used to derive a distinct residual close identity. */
@@ -2360,7 +2384,19 @@ const executionMaterialIssues = (
     if (risk.evaluation.input.intentId !== document.orderedIntentIds[index]) {
       issues.push({ path: ['deltaRisk', index], issue: 'must bind the corresponding ordered intent identity' })
     }
-    const facts = risk.facts
+    // Rehydrate before evaluate() runs the full StateSchema checks and reproduces every approval hash.
+    if (
+      risk.facts?.state.orders === 'PLANNER' &&
+      (!requiresDurableRiskFacts || !isProtectedEntryTarget(document.strategyDecision) || plannerInput === undefined)
+    ) {
+      issues.push({
+        path: ['deltaRisk', index, 'facts', 'state', 'orders'],
+        issue: 'requires the verified entry planner order history',
+      })
+      continue
+    }
+    const state = risk.facts === undefined ? undefined : executionRiskState(risk.facts.state, plannerInput)
+    const facts = risk.facts === undefined || state === undefined ? undefined : { ...risk.facts, state }
     if (
       (plannerInput?.protectionClose !== undefined || facts?.state.protectionClose !== undefined) &&
       !canonicalJsonEqualV1(plannerInput?.protectionClose, facts?.state.protectionClose)

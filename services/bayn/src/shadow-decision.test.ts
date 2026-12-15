@@ -103,6 +103,7 @@ import {
 import {
   decodeExecutionDecisionDocument,
   executionDecisionPlannerInput,
+  executionRiskState,
   decodeObserveShadowDecisionDocument,
   makeExecutionDecisionDocument,
   reconstructBoundIntradaySnapshot,
@@ -822,6 +823,27 @@ describe('intraday shadow decision', () => {
       const decoded = value(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))
       expect(executionDecisionPlannerInput(decoded)).toEqual(plannerInput)
       const { contentHash: _hash, ...material } = document
+      if (document.orderedIntentIds.length > 0) {
+        const risk = decoded.deltaRisk[0]
+        if (risk?.facts === undefined) throw new Error('Missing execution risk facts')
+        expect(risk.facts.state.orders).toBe('PLANNER')
+        const state = { ...risk.facts.state, orders: plannerInput.brokerState.orders }
+        const expanded = value(
+          makeExecutionDecisionDocument({ ...material, deltaRisk: [{ ...risk, facts: { ...risk.facts, state } }] }),
+        )
+        expect(expanded.deltaRisk[0]?.evaluation).toEqual(risk.evaluation)
+        expect(expanded.orderedIntentIds).toEqual(document.orderedIntentIds)
+        expect(expanded.contentHash).not.toBe(document.contentHash)
+        const inconsistent = { ...risk.facts.state, ordersObservedAt: '2026-08-18T16:00:00.002Z' }
+        expect(
+          Result.isFailure(
+            makeExecutionDecisionDocument({
+              ...material,
+              deltaRisk: [{ ...risk, facts: { ...risk.facts, state: inconsistent } }],
+            }),
+          ),
+        ).toBe(true)
+      }
       const full = value(makeExecutionDecisionDocument({ ...material, plannerInput }))
       expect(document.targetPlan).toEqual(full.targetPlan)
       expect(document.deltaRisk).toEqual(full.deltaRisk)
@@ -2235,7 +2257,9 @@ describe('intraday shadow decision', () => {
         authorityGenerationHash,
       ),
     )
-    const forgedState = rewrite(risk.facts.state)
+    const state = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+    if (state === undefined) throw new Error('Missing risk orders')
+    const forgedState = rewrite(state)
     const forgedEvaluation = value(
       evaluate({
         intent,
@@ -2283,8 +2307,10 @@ describe('intraday shadow decision', () => {
         authorityGenerationHash,
       ),
     )
+    const state = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+    if (state === undefined) throw new Error('Missing risk orders')
     const forgedState = {
-      ...risk.facts.state,
+      ...state,
       expectedExecutionPriceMicros: forgedLimitPriceMicros,
     }
     const forgedEvaluation = value(
