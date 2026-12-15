@@ -7,6 +7,7 @@ const open = (track: Track | null, day = track?.days.length ?? 0) =>
 const paired = (iexBps: number, sipBps = iexBps) => ({ trades: 1, iexBps, sipBps })
 const frame = (i: number, patch: Partial<ChallengeFrame['marks']> = {}): ChallengeFrame => ({
   session: date(i),
+  previous: date(i - 1),
   marks: {
     ...Object.fromEntries(challenge.members.map(({ id }) => [id, { trades: 0, iexBps: 0, sipBps: 0 }])),
     ...patch,
@@ -73,6 +74,7 @@ test('demotes deteriorating or dormant hypotheses even after the first selection
 test('never restarts the test after a gap, policy change, broken bound or exhausted horizon', () => {
   const track = lead(25)
   expect(open(track, 27).blocked).toBe('gap')
+  expect(open({ ...track, days: track.days.filter((_, i) => i !== 12) }, 25).blocked).toBe('gap')
   expect(open({ ...track, protocol: 'changed' }).blocked).toBe('protocol')
   expect(open({ ...track, days: [frame(0, { [first]: paired(-501) })] }).blocked).toBe('bound')
   expect(open(lead(252)).blocked).toBe('horizon')
@@ -80,10 +82,11 @@ test('never restarts the test after a gap, policy change, broken bound or exhaus
   expect(() => closeChallenge(track, plan, frame(26))).toThrow()
   expect(() => closeChallenge(track, { ...plan, weights: { [first]: 900_000 } }, frame(25))).toThrow()
   expect(() => closeChallenge(track, { ...plan, now: 101 }, frame(25))).toThrow()
+  expect(() => closeChallenge(track, plan, { ...frame(25), previous: date(23) })).toThrow()
   const altered = lead(25)
   altered.days[0] = frame(0)
   expect(() => closeChallenge(altered, plan, frame(25))).toThrow()
-  expect(() => closeChallenge(track, plan, { session: date(25), marks: {} })).toThrow()
+  expect(() => closeChallenge(track, plan, { session: date(25), previous: date(24), marks: {} })).toThrow()
 })
 
 test('an outage can never improve selection or be silently priced as cash', () => {
