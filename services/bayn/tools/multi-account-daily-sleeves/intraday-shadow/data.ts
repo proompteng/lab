@@ -1,3 +1,4 @@
+import type { QuoteRead } from './quotes'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { sha256 } from '@/src/hash'
 import { intradayRisk, type IntradayTape, type Panel } from '@/src/strategy/deterministic-intraday-core/model'
@@ -11,13 +12,8 @@ export interface Market {
   calendar(start: string, end: string, signal: AbortSignal): Promise<readonly ShadowSession[]>
   closes(start: string, end: string, signal: AbortSignal): Promise<Closes>
   bars(day: ShadowSession, after: number, through: number, signal: AbortSignal): Promise<ShadowBars>
-  quotes(
-    names: readonly string[],
-    after: number,
-    through: number,
-    signal: AbortSignal,
-    use: 'indication' | 'forward',
-  ): Promise<Quotes>
+  indications(names: readonly string[], signal: AbortSignal): Promise<Quotes>
+  quotes(names: readonly string[], after: number, through: number, signal: AbortSignal, use: QuoteRead): Promise<Quotes>
 }
 
 export const minuteMs = 60_000

@@ -12,12 +12,12 @@ const members = shadowSleeves.flatMap((sleeve) => [
   { sleeve, id: sleeve + '-tight', spreadBps: entryScreen.maxSpreadBps },
 ])
 const policy = {
-  version: 'bayn.shadow.paired.v2',
+  version: 'bayn.shadow.paired.v3',
   members,
   market: v48EquityMarketProfile.universeSymbolHash,
   risk: intradayRisk,
   entryScreen,
-  indication: 'latest-unambiguous-pre-cut',
+  indication: 'latest-iex-snapshot-confirmed-at-event-time',
   coverage: 'complete-dependencies-by-sleeve',
   control: 'same-sleeve-same-admission',
   sessions: intradayRisk.annualSessions,

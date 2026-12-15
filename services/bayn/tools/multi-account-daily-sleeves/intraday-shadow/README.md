@@ -15,7 +15,13 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
-Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
+Protocol v3 uses the latest IEX snapshot before the decision. Reject future or invalid
+quotes and require both legs to be at most one second old at the decision. After recording
+the forward marks, confirm each frozen timestamp in the historical tape. A tie, missing
+quote or changed price or size makes that indication unavailable. Later data cannot
+supply a missing leg or change a skip to an entry.
+
+Protocol v3 starts a new track. Before warmup, a release can bind the new revision only when the
 entire plan reproduces with the same history, members and weights. The original stays archived.
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
