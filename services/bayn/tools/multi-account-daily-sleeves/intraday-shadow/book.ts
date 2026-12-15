@@ -2,10 +2,16 @@ import { planIntradayExit, replayIntradayCore, type IntradayTape } from '@/src/s
 import { intradayLimits, intradayRisk, micros } from '@/src/strategy/deterministic-intraday-core/model'
 import { currentEquityMarketProfile } from '@/src/jev/markets'
 import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
-import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
-import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import {
+  catchupFollowersIdle,
+  catchupGroups,
+} from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import {
+  openingBreakout,
+  openingStocks,
+} from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { isUtcSourceTimestamp } from '@/src/schemas'
-import { closeTime, quoteWindowMs } from './data'
+import { closeTime, minuteMs, quoteWindowMs } from './data'
 import type { ShadowQuote } from './quotes'
 
 export const shadowSleeves = ['W92-06', 'W81-01', 'W9-1'] as const
@@ -66,17 +72,24 @@ export interface Journal {
   tickets: Ticket[]
 }
 
-// The opening gap screens through minute 10. Catch-up compares three consecutive
-// five-minute bars across all leaders and followers sharing that sleeve's budget.
-export const decisionGaps = (tape: IntradayTape, through: number, journal: Journal): Cut['gaps'] => {
+const decisionGaps = (
+  tape: IntradayTape,
+  history: readonly IntradayTape[],
+  through: number,
+  journal: Journal,
+  { gapWatch, attempts }: ReturnType<typeof replayIntradayCore>,
+): Cut['gaps'] => {
   const gaps: Cut['gaps'] = {}
   const missing = (sleeve: Sleeve, symbol: string) => {
     const names = (gaps[sleeve] ??= [])
     if (!names.includes(symbol)) names.push(symbol)
   }
   if (through <= 10) {
-    for (const name of [...openingStocks, 'QQQ'])
-      for (let i = 0; i <= through; i++) if (tape.one[name]?.[i] == null) missing('W9-1', name)
+    // The first print fixes the watch list. Later bars cannot add an unwatched stock.
+    for (const name of [...openingStocks, 'QQQ'] as const) {
+      const last = name === 'QQQ' || gapWatch.includes(name) ? through : 0
+      for (let i = 0; i <= last; i++) if (tape.one[name]?.[i] == null) missing('W9-1', name)
+    }
   }
   for (const t of journal.tickets) {
     if (
@@ -93,9 +106,46 @@ export const decisionGaps = (tape: IntradayTape, through: number, journal: Journ
   if (Number.isInteger(b) && b >= 2 && b + 4 <= tape.minutes / 5 - 1) {
     for (const group of catchupGroups) {
       if (group.panel === 'sectors' && b + 1 > 53) continue
-      for (const name of [...group.leaders, ...group.followers])
-        for (let i = b - 2; i <= b; i++)
-          if (tape[group.panel][name]?.[i] == null) missing(group.panel === 'core' ? 'W81-01' : 'W92-06', name)
+      const sleeve = group.panel === 'core' ? 'W81-01' : 'W92-06'
+      const indices = [b - 2, b - 1, b]
+      const firstHole = (name: string) => indices.find((i) => tape[group.panel][name]?.[i] == null)
+      const missingLeaders = group.leaders.filter((name) => firstHole(name) !== undefined)
+      for (const name of missingLeaders) missing(sleeve, name)
+      for (const name of group.followers) {
+        const hole = firstHole(name)
+        if (hole === undefined) continue
+        const start = 5 * hole
+        // A pre-gap reservation lasts at least until its deadline. The second
+        // slot exhausts the group. Never rely on a decision made after the gap.
+        const reserved = attempts.some(
+          ({ candidate: c }) =>
+            c.decisionMinute < start &&
+            (c.slot === group.slot + 1 || (c.slot === group.slot && c.exitByMinute > 5 * b)),
+        )
+        if (missingLeaders.length > 0 || (!reserved && !catchupFollowersIdle(group, tape, history, b))) {
+          missing(sleeve, name)
+          continue
+        }
+        // The reference schedule and the shadow can close at different times.
+        // A later hole cannot affect either after both exits are accounted for.
+        const prior = attempts.filter(({ candidate }) => candidate.symbol === name)
+        const tickets = journal.tickets.filter((t) => t.symbol === name)
+        const cutoff = millisecondsAsNanos(journal.openMs + start * minuteMs)
+        if (
+          prior.length !== tickets.length ||
+          prior.some(({ candidate, exitFillMinute }) => {
+            const t = tickets.find((t) => t.slot === candidate.slot)
+            return (
+              exitFillMinute === null ||
+              exitFillMinute >= start ||
+              t === undefined ||
+              !closedAsRecorded(journal, t) ||
+              t.exit!.some((leg) => intradayInstantNanos(leg.quote.at) >= cutoff)
+            )
+          })
+        )
+          missing(sleeve, name)
+      }
     }
   }
   return gaps
@@ -113,7 +163,8 @@ export const decide = (
     history.some((day, i) => day.session >= tape.session || (i > 0 && day.session <= history[i - 1]!.session))
   )
     throw new RangeError('Shadow decisions require the previous 40 sessions')
-  const { attempts, orbWatch } = replayIntradayCore(tape, history, through, { requireReferenceLiquidation: false })
+  const replay = replayIntradayCore(tape, history, through, { requireReferenceLiquidation: false })
+  const { attempts, orbWatch, gapWatch } = replay
   const entries: Signal[] = []
   const exits: number[] = []
   for (const { candidate: c, admitted } of attempts) {
@@ -150,7 +201,7 @@ export const decide = (
     )
       exits.push(t.slot)
   }
-  const gaps = decisionGaps(tape, through, journal)
+  const gaps = decisionGaps(tape, history, through, journal, replay)
   const opening = [...history.slice(-14), tape]
   const missingClose = openingStocks.filter((name) =>
     opening.some((d) => !Number.isFinite(d.previousClose[name]) || (d.previousClose[name] ?? 0) <= 0),
@@ -169,12 +220,24 @@ export const decide = (
       for (let m = 0; m <= last; m++) if (bars[m] == null) return true
       return false
     }
-    const ranking = [...missingClose, ...openingStocks.filter((s) => hole(s, 4))]
-    const runners = ranking.length > 0 ? openingStocks : orbWatch
+    // A missing opening print can change either watch list. Later gaps in the first
+    // five bars exclude only that stock from the volume ranking. Restoring it
+    // can displace a ranked name, never promote another unranked name.
+    const gapThrough = Math.min(through, 10)
+    const unknownWatch = missingClose.length > 0 || hole('QQQ', gapThrough) || openingStocks.some((s) => hole(s, 0))
+    const runners = unknownWatch
+      ? openingStocks
+      : [...orbWatch, ...openingStocks.filter((s) => hole(s, 4) || (gapWatch.includes(s) && hole(s, gapThrough)))]
+    const lastTailwindMinute = Math.max(
+      -1,
+      ...orbWatch.map((s) => openingBreakout(tape, tape.one[s]!, through).checkedThrough),
+    )
     const uncertain = [
-      ...ranking,
+      ...missingClose,
       ...runners.filter((s) => hole(s, Math.min(through, 119))),
-      ...intradayLimits.benchmarks.filter((s) => hole(s, Math.min(through, 29))),
+      ...intradayLimits.benchmarks.filter((s) =>
+        s === 'QQQ' ? hole(s, Math.min(through, 29)) : lastTailwindMinute >= 0 && hole(s, lastTailwindMinute),
+      ),
     ]
     if (uncertain.length > 0) {
       for (const entry of entries) {

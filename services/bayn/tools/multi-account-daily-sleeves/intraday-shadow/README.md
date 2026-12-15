@@ -15,6 +15,15 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
+Raw coverage counts every missing bar. A decision gap counts only a missing input to that
+decision. W9 needs every opening print, then the watch list and QQQ. W81 and W92 need
+each group's leaders. Missing followers still block the group unless its leaders rule out
+an entry or older reservations preclude another slot. For a previous attempt, both the
+reference fill and the recorded shadow exit must precede the gap. An incomplete five-minute
+opening rank can add its own stock to the possible stream reservations. A missing first
+print keeps the entire stock list in scope. Capacity uncertainty blocks affected decisions.
+Existing evidence remains as recorded.
+
 Protocol v3 uses the latest IEX snapshot before the decision. Reject future or invalid
 quotes and require both legs to be at most one second old at the decision. After recording
 the forward marks, confirm each frozen timestamp in the historical tape. A tie, missing

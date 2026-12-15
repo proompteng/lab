@@ -2,6 +2,9 @@ import { Effect, Fiber, HashSet, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
+  OrderClass,
+  OrderStatus,
+  OrderType,
   SortDirection,
   type BrokerReadProjection,
   type BrokerReadShape,
@@ -22,6 +25,7 @@ import {
   ordersPageSize,
   paginationFailure,
   snapshotFailure,
+  validationFailure,
   type BrokerHistory,
   type HistoryHashFailure,
   type Observed,
@@ -91,6 +95,7 @@ const validateOrderPage = (
   let normalizedCursor: string | undefined
   let oldestGroupStart = 0
   let pageOrderCount = 0
+  const predecessors = new Set<string>()
   for (let index = 0; index < page.value.length; index += 1) {
     const order = page.value[index]!
     const submittedAt = order.submittedAt
@@ -131,6 +136,14 @@ const validateOrderPage = (
     pageRows.push({ value: order, evidence: page.evidence })
     normalizedPrevious = normalizedSubmittedAt.success
     pageOrderCount += 1 + (order.legs?.length ?? 0)
+    for (const leg of order.legs ?? []) {
+      if (leg.replaces !== undefined) predecessors.add(leg.replaces)
+    }
+  }
+  // The limit applies before nesting hides replaced stops. Count their slots here, but
+  // only resolve missing orders after pagination, when all standalone IDs are known.
+  for (const id of predecessors) {
+    if (!pageIds.has(id)) pageOrderCount += 1
   }
   if (pageOrderCount < limit) {
     return Result.succeed({
@@ -296,6 +309,54 @@ const readCursorPages = <A, E>(
     return first.head
   })
 
+// Nested order pages can expose only the successor. Complete each history cut before hashing
+// it, keeping the replaced stop's own broker evidence separate from the parent page.
+const readMissingStopPredecessors = (
+  rows: readonly Observed<BrokerOrder>[],
+  listed: ReadonlySet<string>,
+  orderById: BrokerReadShape['orderById'],
+) =>
+  Effect.gen(function* () {
+    const missing = new Map<string, BrokerOrder>()
+    for (const { value: parent } of rows) {
+      if (parent.orderClass !== OrderClass.Bracket && parent.orderClass !== OrderClass.OneCancelsOther) continue
+      for (const leg of parent.legs ?? []) {
+        if (leg.orderType !== OrderType.StopLimit || leg.replaces === undefined || listed.has(leg.replaces)) continue
+        if (
+          leg.parentBrokerOrderId !== parent.brokerOrderId ||
+          leg.replaces === leg.brokerOrderId ||
+          missing.has(leg.replaces)
+        )
+          return yield* validationFailure('UnexpectedOrderEvent', 'Ambiguous replaced stop identity')
+        missing.set(leg.replaces, leg)
+      }
+    }
+    return yield* Effect.forEach(
+      missing,
+      ([id, successor]) =>
+        Effect.gen(function* () {
+          const response = yield* orderById(id)
+          const prior = response.value
+          if (
+            prior.brokerOrderId !== id ||
+            prior.replacedBy !== successor.brokerOrderId ||
+            prior.status !== OrderStatus.Replaced ||
+            prior.orderType !== OrderType.StopLimit ||
+            prior.legs !== undefined ||
+            prior.filledQuantityAtoms !== '0' ||
+            prior.accountId !== successor.accountId ||
+            prior.assetId !== successor.assetId ||
+            prior.symbol !== successor.symbol ||
+            prior.side !== successor.side ||
+            (prior.parentBrokerOrderId !== undefined && prior.parentBrokerOrderId !== successor.parentBrokerOrderId)
+          )
+            return yield* validationFailure('UnexpectedOrderEvent', 'Unverified replaced stop readback')
+          return response
+        }),
+      { concurrency: 4 },
+    )
+  })
+
 const readOrderPages = (
   read: BrokerReadShape,
   until: string,
@@ -339,6 +400,10 @@ const readOrderPages = (
       )
 
     const firstPage = yield* readCursorPages(fetchPage, applyPage, cursorHints, orderPageConcurrency, prefetchHead)
+    for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
+      rows.push(prior)
+      if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
+    }
     return {
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },

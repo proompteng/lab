@@ -1,3 +1,5 @@
+import { blockedTargetPlanReasons } from '../../target-planner/index'
+import { cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
 import { unusedEntryExpiresAt } from '../entry-admission'
 import { withProviderSessions } from '../../testing/market-calendar-fixture'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
@@ -582,6 +584,48 @@ describePostgres('PostgreSQL intraday cycle store', () => {
     expect(result.replayed).toMatchObject({ changed: false, cycle: { state: CycleState.Blocked } })
     expect(Option.isNone(result.after)).toBeTrue()
   })
+
+  test.each([...blockedTargetPlanReasons, 'UNKNOWN_PLAN_REASON'] as const)(
+    'the lifecycle trigger enforces the recovery reason for %s',
+    async (reason) => {
+      const expected = reason === 'UNKNOWN_PLAN_REASON' ? undefined : cycleTerminalReasonForBlockedTargetPlan(reason)
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* CycleStore
+          const sql = yield* PgClient.PgClient
+          const id = (yield* store.acquire(draft(), acquiredAt)).cycle.identity.cycleId
+          yield* store.activate(id, activatedAt)
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              // Exercise the installed trigger on an already-bound cycle without creating broker orders.
+              yield* sql`CREATE TEMP TABLE bound_cycle ON COMMIT DROP AS SELECT * FROM autonomous_cycles WHERE cycle_id=${id}`
+              yield* sql`UPDATE bound_cycle SET snapshot_id=repeat('a',64),decision_hash=repeat('b',64)`
+              yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP AS
+            SELECT cycle_id,decision_hash,jsonb_build_object(
+              'schemaVersion','bayn.paper-cycle-decision.v2','mode','PAPER',
+              'targetPlan',jsonb_build_object('status','BLOCKED','reason',${reason}::text)
+            ) AS document FROM bound_cycle`
+              yield* sql`CREATE TRIGGER verify_lifecycle BEFORE UPDATE ON bound_cycle
+            FOR EACH ROW EXECUTE FUNCTION enforce_autonomous_cycle_lifecycle()`
+              const block = (
+                terminal: CycleTerminalReason,
+              ) => sql`UPDATE bound_cycle SET state='BLOCKED',terminal_reason=${terminal},
+            state_version=state_version+1,updated_at=submission_cutoff_at,terminal_at=submission_cutoff_at
+            RETURNING state,terminal_reason`
+              const wrong =
+                expected === CycleTerminalReason.Risk ? CycleTerminalReason.DataInvalid : CycleTerminalReason.Risk
+              const rejected = yield* sql.withTransaction(block(wrong)).pipe(Effect.result)
+              if (Result.isSuccess(rejected) || rejected.failure.reason._tag !== 'ConstraintError')
+                throw new Error(`Expected a lifecycle constraint for ${reason}`)
+              expect(String(rejected.failure.reason.cause)).toContain('autonomous cycle blocked reason does not match')
+              if (expected !== undefined)
+                expect(yield* block(expected)).toEqual([{ state: CycleState.Blocked, terminal_reason: expected }])
+            }),
+          )
+        }),
+      )
+    },
+  )
 
   test('unfinished recovery avoids historical decision payload reads', async () => {
     await runtime.runPromise(
