@@ -42,6 +42,50 @@ export const withWriterFence = <A, E, R>(
 ): Effect.Effect<A, E | WriterFenceError, R | WriterFence> =>
   Effect.flatMap(WriterFence, (fence) => fence.transaction(effect))
 
+/** A single retry after complete rollback, before any work or finalization could have run. */
+export const retryWriterAcquisition = <A, E, R, F>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+  options: {
+    readonly stage: string
+    readonly mapFenceError: (error: WriterFenceError, contended: boolean) => F
+    readonly finalize?: (prepared: A) => Effect.Effect<A, E, R> | undefined
+  },
+) => {
+  const attempt = (retry: boolean): Effect.Effect<A, E | F, R> =>
+    Effect.suspend(() => {
+      let entered = false
+      const guarded = Effect.suspend(() => {
+        entered = true
+        return work
+      })
+      return fence.transaction(guarded, options.finalize).pipe(
+        Effect.catchCause((cause) => {
+          const [reason] = cause.reasons
+          const contended =
+            !entered &&
+            cause.reasons.length === 1 &&
+            reason !== undefined &&
+            Cause.isFailReason(reason) &&
+            reason.error instanceof WriterFenceError &&
+            reason.error.failure === 'busy' &&
+            reason.error.operation === 'transaction'
+          if (retry && contended)
+            return Effect.sleep(50).pipe(
+              withObservedStage(options.stage, { dependency: 'postgresql' }),
+              Effect.andThen(attempt(false)),
+            )
+          return Effect.failCause(
+            Cause.map(cause, (error: E | WriterFenceError): E | F =>
+              error instanceof WriterFenceError ? options.mapFenceError(error, contended) : error,
+            ),
+          )
+        }),
+      )
+    })
+  return attempt(true)
+}
+
 const unavailable = (operation: 'acquire' | 'check' | 'transaction', cause: unknown) =>
   new WriterFenceError({
     failure: 'unavailable',

@@ -9,7 +9,7 @@ import { canonicalHashV1Result } from '../../hash'
 
 import { type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
-import { WriterFence, WriterFenceError } from '../writer-fence'
+import { retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
 import { expiredRiskClockRejection } from '../risk-clock'
 import {
   IntentStore,
@@ -727,7 +727,12 @@ const makeStore = Effect.gen(function* () {
       runCommit(
         Effect.fromResult(validateCommitIdentity(intent, decision)).pipe(
           Effect.mapError(commitMaterialError),
-          Effect.flatMap((prepared) => fence.transaction(commitTransaction(sql, prepared, true))),
+          Effect.flatMap((prepared) =>
+            retryWriterAcquisition(fence, commitTransaction(sql, prepared, true), {
+              stage: 'bayn.execution.close-contention-backoff',
+              mapFenceError: (error) => error,
+            }),
+          ),
         ),
       ),
     read: (intentId) => runRead(readById(sql, 'read', intentId)),
