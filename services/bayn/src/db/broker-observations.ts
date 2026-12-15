@@ -108,6 +108,14 @@ const ActivityCursorRows = Schema.Array(
   }),
 ).check(Schema.isMaxLength(1))
 
+const ActivityRenewalRows = Schema.Array(
+  Schema.Struct({
+    replayFromId: activityCursorFields.replayFromId,
+    replayUntilId: activityCursorFields.replayUntilId,
+    completionHash: Schema.String,
+  }),
+).check(Schema.isMaxLength(1))
+
 const ActivityOwnerRows = Schema.Array(Schema.Struct({ sourceRevision: Schema.String })).check(Schema.isMaxLength(1))
 
 const ActivityCursorOwnerRow = Schema.Tuple([
@@ -867,7 +875,7 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
-  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+  const recordFencedHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
     run(
       sql.withTransaction(
         Effect.gen(function* () {
@@ -946,6 +954,43 @@ export const makeBrokerObservationStore = (
           } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
         }),
       ),
+    )
+  // Only extend an already healthy cursor. Lock it with its active owner so a
+  // handover, new fill or changed session cannot turn a renewal into activation.
+  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+    run(
+      Effect.gen(function* () {
+        const [renewed] = yield* sql`
+        WITH renewal AS MATERIALIZED (
+          SELECT c.account_id FROM broker_activity_cursors c
+          JOIN broker_observations owner USING (account_id)
+          WHERE c.account_id = ${accountId} AND owner.source_revision = ${sourceRevision}
+            AND c.source_revision = owner.source_revision
+            AND c.coverage_status = 'COMPLETE' AND c.completion_hash IS NOT NULL AND c.fill_fee_complete
+            AND c.last_source_event_id IS NOT DISTINCT FROM ${heartbeat.cursor}
+            AND c.session_id = ${heartbeat.session.sessionId} AND c.request_id = ${heartbeat.session.requestId}
+            AND c.heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond')
+          FOR UPDATE OF c SKIP LOCKED FOR SHARE OF owner SKIP LOCKED
+        )
+        UPDATE broker_activity_cursors c
+        SET heartbeat_at = GREATEST(c.heartbeat_at,${heartbeat.receivedAt}::timestamptz), updated_at = clock_timestamp()
+        FROM renewal WHERE c.account_id = renewal.account_id
+        RETURNING c.replay_from_id AS "replayFromId", c.replay_until_id AS "replayUntilId",
+          c.completion_hash AS "completionHash"
+      `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityRenewalRows, strictParseOptions)))
+        if (renewed === undefined) return yield* recordFencedHeartbeat(heartbeat)
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            ...renewed,
+            cursor: heartbeat.cursor,
+            sourceRevision,
+            caughtUp: true,
+            fillFeeComplete: true,
+            activated: false,
+          },
+        } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+      }),
     )
   let activityView: AccountActivityCut | undefined
   const activeActivityFees = sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
