@@ -496,13 +496,38 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         Effect.andThen(
           Effect.gen(function* () {
             const observedAt = yield* dependencies.currentUtcInstant
-            const admission = yield* dependencies.intentStore.beginProtectionCancel(
+            let admission = yield* dependencies.intentStore.beginProtectionCancel(
               intentId,
               brokerOrderId,
               observedAt,
               exitTarget,
               reanchor,
             )
+            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingStop !== undefined) {
+              // No SQL lease spans this network read. A child lookup may omit its verified parent.
+              const { parentBrokerOrderId } = admission.verifyWorkingStop
+              const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+              const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+              if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
+              const { value, evidence } = read.success
+              admission = yield* dependencies.intentStore.beginProtectionCancel(
+                intentId,
+                brokerOrderId,
+                observedAt,
+                exitTarget,
+                reanchor,
+                {
+                  requestedAt: admission.command.requestedAt,
+                  read: {
+                    evidence,
+                    value:
+                      parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                        ? { ...value, parentBrokerOrderId }
+                        : value,
+                  },
+                },
+              )
+            }
             switch (admission._tag) {
               case 'NotEligible':
                 return { _tag: 'NotEligible' } as const
