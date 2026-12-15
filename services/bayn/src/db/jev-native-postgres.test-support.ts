@@ -333,11 +333,17 @@ export const seedManagedPosition = (
               stopLimitPriceMicros: levels.stopLimitPriceMicros,
               profitLimitPriceMicros: levels.profitLimitPriceMicros,
             }
+      const quantity =
+        boundTarget?.quantityAtoms ??
+        (protection === null ? '10000000000' : portfolio.brokerState.positions[0]?.quantityAtoms)
+      if (quantity === undefined) throw new Error('Missing protected fixture quantity')
+      const limit = boundRisk?.limitPriceMicros ?? '100000000'
+      const notional = boundRisk?.notionalLimitMicros ?? String((BigInt(quantity) * BigInt(limit)) / 1_000_000_000n)
       yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
         time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at, cycle_id,
         strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
         VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, ${side}, 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
-        ${boundTarget?.quantityAtoms ?? '10000000000'}, ${boundRisk?.notionalLimitMicros ?? '1000000000'}, ${boundRisk?.limitPriceMicros ?? '100000000'}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
+        ${quantity}, ${notional}, ${limit}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
         ${document.bindings.strategyDecisionHash}, ${boundRisk === undefined ? '3'.repeat(64) : document.bindings.policyHash}, ${nativeInput.authorityGenerationHash}, ${protection === null ? null : sql.json(protection)})`
     }
     if (options.settleEntry)

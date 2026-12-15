@@ -6,7 +6,7 @@ import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from 
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
-import { withWriterFence } from '../execution/writer-fence'
+import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
@@ -297,6 +297,9 @@ export const readProtectionReleaseReference = (accountId: string, cycleId: strin
     return reference
   })
 
+const withProtectionWriter = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(WriterFence, (fence) => protectionWrite(fence, work))
+
 /** Store readback evidence. The later order admission still needs to check its current frontier under the writer fence. */
 export const recordProtectionReleaseProof = (
   basis: RetainedReleaseBasis,
@@ -304,7 +307,7 @@ export const recordProtectionReleaseProof = (
   maximumObservationAgeMs: number,
   claimId: string,
 ) =>
-  withWriterFence(
+  withProtectionWriter(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const { command, trigger, frontier } = basis
