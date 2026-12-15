@@ -10,7 +10,10 @@ import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
 import { AuditInput } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import {
+  auditRuntimeIssue,
+  readProfitability,
+} from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
@@ -44,7 +47,7 @@ const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
   '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD]) --macro-core-dir <dir> --macro-canary-dir <dir>',
   '  [--macro-v3-dir <dir>] [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
-  '  --postgres reads the pinned --session (or today’s New York) PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
+  '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
 const parseOptions = (args: readonly string[]) =>
@@ -233,6 +236,7 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
+    if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
     const date = options.session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
     const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
