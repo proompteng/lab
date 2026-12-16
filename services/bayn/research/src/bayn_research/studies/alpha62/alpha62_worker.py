@@ -14,7 +14,6 @@ import torch
 
 from bayn_research.data.alpha32_sip import digest
 from bayn_research.experiments.alpha44_worker import bootstrap, paired_growth
-from bayn_research.kernels.opening_batch import replay_cuda
 from bayn_research.playground.dev_pack import DevPack
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.studies.alpha62.alpha62_fit import Calibrator, embed, fit_mask, opening_inputs, train
@@ -194,6 +193,8 @@ def sharpe(x):
 
 
 def study(review, data, binding, root):
+    from bayn_research.kernels.opening_batch import replay_cuda
+
     n, device = review.n, review.device
     dates = data.dates[WARMUP:]
     replay = OpeningReplay(dates, data.bars[WARMUP:])
@@ -232,6 +233,7 @@ def study(review, data, binding, root):
         audit = book_audit(daily, review.geo)
         if split is None:
             paths = pooled.cpu().numpy()
+            phase_turnover = turnover.reshape(len(ARMS), STAGGER, len(FEES), n)
             cpu = replay.run(
                 review.cache[fit.tobytes()][PRIMARY_INDEX],
                 FEES,
@@ -251,7 +253,7 @@ def study(review, data, binding, root):
                 "bootstrap": boot,
                 "surface": family_stats(paths),
                 "parity": parity,
-                "annualized_turnover": (turnover.reshape(len(ARMS), STAGGER, len(FEES), n).mean((1, 3)) * 252).tolist(),
+                "annualized_turnover": (phase_turnover.mean((1, 3)) * 252).tolist(),
                 "phases_with_fills": (turnover[:, FEES.index(5)] > 0)
                 .any(-1)
                 .reshape(len(ARMS), STAGGER)
@@ -260,6 +262,7 @@ def study(review, data, binding, root):
             }
             result = {
                 "dates": dates,
+                "daily_turnover": phase_turnover[:, :, FEES.index(0)].mean(1).cpu().numpy().astype("<f4"),
                 "pooled_gross": paths[:, FEES.index(0)].astype("<f4"),
                 "pooled_5bp": paths[:, FEES.index(5)].astype("<f4"),
                 "review_calibration": coeff.cpu().numpy().astype("<f4"),

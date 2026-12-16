@@ -9,8 +9,12 @@ const runUidLabel = 'agents.proompteng.ai/run-uid'
 const providerLabel = 'agents.proompteng.ai/provider'
 const runLabel = 'agents.proompteng.ai/agent-run'
 const nsLabel = 'kubernetes.io/metadata.name'
-const providers = { codex: 'codex-auto-ontology-runner', google: 'google-triage-runner' }
-const subjects = Object.values(providers).map((name) => ({ kind: 'ServiceAccount', name, namespace: 'agents' }))
+const serviceAccountName = 'codex-auto-ontology-runner'
+const agyServiceAccountName = 'agy-ultra'
+const subjects = [
+  { kind: 'ServiceAccount', name: serviceAccountName, namespace: 'agents' },
+  { kind: 'ServiceAccount', name: agyServiceAccountName, namespace: 'agents' },
+]
 const resources = {
   '': [
     'pods',
@@ -32,8 +36,8 @@ const resources = {
   'discovery.k8s.io': ['endpointslices'],
   autoscaling: ['horizontalpodautoscalers'],
   policy: ['poddisruptionbudgets'],
-  'argoproj.io': ['applications', 'applicationsets'],
-  'kargo.akuity.io': ['warehouses', 'stages', 'freights', 'promotions'],
+  'argoproj.io': ['applications', 'applicationsets', 'analysisruns'],
+  'kargo.akuity.io': ['projects', 'warehouses', 'stages', 'freights', 'promotions'],
   'agents.proompteng.ai': [
     'agentruns',
     'agents',
@@ -101,19 +105,44 @@ beforeAll(() => {
   kubeRouter = render('kube-router')
 }, 30_000)
 
-test('renders only the exact read-only cluster grants for both standard runner accounts', () => {
-  for (const [provider, serviceAccountName] of Object.entries(providers)) {
-    expect(get(agents, 'Agent', `${provider}-agent`).spec?.security?.allowedServiceAccounts).toEqual([
-      serviceAccountName,
-    ])
-    const workload = get(agents, 'AgentProvider', provider).spec?.workload
-    expect(workload).toMatchObject({ serviceAccountName, automountServiceAccountToken: true })
-    expect(get(agents, 'ServiceAccount', serviceAccountName)).toMatchObject({
-      metadata: { namespace: 'agents' },
-      automountServiceAccountToken: false,
-    })
-  }
+test('does not deploy the paid Google credential or its consumers', () => {
+  expect(JSON.stringify(agents)).not.toMatch(/google-adc-auth|google-triage-runner|GOOGLE_APPLICATION_CREDENTIALS_JSON/)
+  expect(agents.filter(({ kind }) => kind === 'AgentProvider').map(({ metadata }) => metadata.name)).not.toContain(
+    'google',
+  )
+  expect(agents.filter(({ kind }) => kind === 'NetworkPolicy').map(({ metadata }) => metadata.name)).not.toContain(
+    'agents-auto-ontology-google-egress',
+  )
+  expect(get(agents, 'AgentProvider', 'agy-ultra').spec).toMatchObject({
+    adapter: { type: 'agy-cli', agy: { adcAuth: false, model: 'gemini-pro-orchestrator-neon', effort: 'xhigh' } },
+    workload: { serviceAccountName: agyServiceAccountName, automountServiceAccountToken: true },
+  })
+})
+
+test('limits the exact read-only triage grant to the Codex and AGY Ultra runners', () => {
+  expect(get(agents, 'Agent', 'codex-agent').spec?.security?.allowedServiceAccounts).toEqual([serviceAccountName])
+  expect(get(agents, 'AgentProvider', 'codex').spec?.workload).toMatchObject({
+    serviceAccountName,
+    automountServiceAccountToken: true,
+  })
+  expect(get(agents, 'ServiceAccount', serviceAccountName)).toMatchObject({
+    metadata: { namespace: 'agents' },
+    automountServiceAccountToken: false,
+  })
+  expect(get(agents, 'Agent', 'agy-ultra').spec?.security?.allowedServiceAccounts).toEqual([agyServiceAccountName])
+  expect(get(agents, 'AgentProvider', 'agy-ultra').spec?.workload).toMatchObject({
+    serviceAccountName: agyServiceAccountName,
+    automountServiceAccountToken: true,
+  })
+  expect(get(agents, 'ServiceAccount', agyServiceAccountName)).toMatchObject({
+    metadata: { namespace: 'agents' },
+    automountServiceAccountToken: false,
+  })
   expect(get(agents, 'AgentProvider', 'codex').spec?.workload?.serviceAccountToken).toMatchObject({
+    audience: 'agents.proompteng.ai/auto-ontology-mcp',
+    mountPath: '/var/run/secrets/agents-auto-ontology-mcp',
+  })
+  expect(get(agents, 'AgentProvider', 'agy-ultra').spec?.workload?.serviceAccountToken).toMatchObject({
     audience: 'agents.proompteng.ai/auto-ontology-mcp',
     mountPath: '/var/run/secrets/agents-auto-ontology-mcp',
   })
@@ -164,6 +193,9 @@ test('renders only the exact read-only cluster grants for both standard runner a
   const readerRules = get(agents, 'ClusterRole', readerName).rules ?? []
   const forbidden = ['secrets', 'serviceaccounts/token', 'pods/exec', 'pods/attach', 'pods/portforward', 'pods/proxy']
   expect(readerRules.flatMap((rule) => rule.resources).filter((resource) => forbidden.includes(resource))).toEqual([])
+  expect(readerRules.flatMap((rule) => rule.apiGroups)).not.toContain('*')
+  expect(readerRules.flatMap((rule) => rule.apiGroups)).toContain('argoproj.io')
+  expect(readerRules.flatMap((rule) => rule.apiGroups)).toContain('kargo.akuity.io')
   for (const rule of readerRules) expect(rule.verbs).toEqual(['get', 'list', 'watch'])
   expect(rules).toEqual(
     Object.entries(resources).map(([group, resources]) => ({
@@ -176,7 +208,7 @@ test('renders only the exact read-only cluster grants for both standard runner a
 
 test('restricts runner observability reads to the query proxy and preserves Kubernetes API reachability', () => {
   const runnerSelector = {
-    matchExpressions: [{ key: providerLabel, operator: 'In', values: ['codex', 'google'] }],
+    matchExpressions: [{ key: providerLabel, operator: 'In', values: ['codex', 'agy-ultra'] }],
   }
   const proxySelector = { matchLabels: { 'app.kubernetes.io/name': name } }
   const gatewaySelector = { matchLabels: { 'app.kubernetes.io/name': 'agents-auto-ontology-mcp-gateway' } }

@@ -20,6 +20,8 @@ import numpy as np
 import torch
 
 from bayn_research.data.alpha28 import CANONICAL_DEV_CUTOFF, MAX_TENSOR_BYTES, Panel, file_sha, load_panel
+from bayn_research.experiments.discovery import discovery_paths
+from bayn_research.experiments.layout import archived_revision, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.models import alpha28_xbrl_payout_gpu as model
 from bayn_research.playground import evaluate as canonical
@@ -39,6 +41,7 @@ from bayn_research.validation.portfolio import OpeningReplay
 CODE = (
     "data/alpha28.py",
     "data/dev_cube.py",
+    "kernels/batched_spd.py",
     "kernels/opening_batch.py",
     "models/alpha28_xbrl_payout_gpu.py",
     "validation/cpcv.py",
@@ -337,7 +340,15 @@ def _canonical(panel: Panel, panel_path: Path, aim: model.Aims, selected: int, c
         )
 
 
-def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: model.Aims, selected: int, commit: str):
+def _formal_input(
+    panel: Panel,
+    checkpoint: dict,
+    turnover: np.ndarray,
+    tape: OpeningReplay,
+    aim: model.Aims,
+    selected: int,
+    commit: str,
+):
     w, mask = aim.weights[selected].numpy(), aim.reviews[selected].numpy()
     replay = tape.run(
         w,
@@ -365,7 +376,7 @@ def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: mode
         "risk_increasing_fills": len(adv),
         "reference_adv_usd": float(adv.min()),
     }
-    registry = json.loads(_git("show", f"HEAD:{COHORT_REGISTRY.relative_to(REPOSITORY)}"))
+    registry = json.loads(committed_study_bytes(archived_revision(), COHORT_REGISTRY))
     (record,) = registry["records"]
     born_at = datetime.fromisoformat(_git("show", "-s", "--format=%cI", commit)).isoformat(timespec="milliseconds")
     born_at = born_at.replace("+00:00", "Z")
@@ -399,8 +410,7 @@ def _formal_input(panel: Panel, checkpoint: dict, tape: OpeningReplay, aim: mode
             "bornAt": born_at,
         },
         "developmentDates": panel.dates.tolist(),
-        "candidateReturns": checkpoint["returns_0bp"][selected].tolist(),
-        "familyReturnMatrix": checkpoint["returns_0bp"].tolist(),
+        **discovery_paths(checkpoint["returns_0bp"], turnover, selected),
         "incumbentSleeveReturns": panel.baseline.T.tolist(),
         "incumbentPortfolioReturns": panel.baseline.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(model.TRIALS),
@@ -501,7 +511,8 @@ def score(work: Path) -> None:
         raise ValueError("GPU selection does not match the preregistered order")
     tape = OpeningReplay(panel.dates, panel.bars)
     aim = model.build_aims(panel, torch.as_tensor(panel.bars), model.signals(panel, CPU))
-    cpu = model.cpu_replay(tape, aim, model.COSTS)[0].numpy()
+    paths, traded, *_ = model.cpu_replay(tape, aim, model.COSTS)
+    cpu = paths.numpy()
     np.testing.assert_allclose(cpu[:, 0], checkpoint["returns_0bp"], atol=1e-9, rtol=1e-9)
     np.testing.assert_allclose(cpu[selected], checkpoint["selected_returns"], atol=1e-9, rtol=1e-9)
     reviews = aim.reviews[selected].numpy()
@@ -532,7 +543,9 @@ def score(work: Path) -> None:
             raise ValueError(f"CUDA and canonical CPCV selection disagree at {bp} bp")
     write_json(work / "canonical.json", receipt)
     write_json(work / "prefix-audit.json", {"pre_open": prefix_audit})
-    formal, liquidity = _formal_input(panel, checkpoint, tape, aim, selected, gpu["git_commit"])
+    formal, liquidity = _formal_input(
+        panel, checkpoint, traded[:, model.COSTS.index(0)].numpy(), tape, aim, selected, gpu["git_commit"]
+    )
     write_json(work / "formal-input.json", formal)
     write_json(work / "liquidity.json", liquidity)
     for name, include in (("control", False), ("with-alpha28", True)):

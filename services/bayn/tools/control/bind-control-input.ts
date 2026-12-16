@@ -2,7 +2,11 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Layer, Logger, Path, Schema, Stdio, Stream } from 'effect'
 
 import { sha256 } from '@/src/hash'
-import { bindControlStudyInput } from '@/src/intraday-replay/control-binding'
+import {
+  bindControlStudyInput,
+  controlStudyBindingClaims,
+  type ControlStudyBinding,
+} from '@/src/intraday-replay/control-binding'
 import { ControlStudyFailure } from '@/src/intraday-replay/control-portfolio'
 import { validateBacktestSourceReceipt } from '@/src/intraday-replay/source'
 
@@ -64,9 +68,11 @@ const runBindControlInputCommand = (args: readonly string[]) =>
       Effect.gen(function* () {
         const text = yield* fs.readFileString(file)
         if (sha256(text) !== expected) return yield* new ControlStudyFailure({ message: `Input hash differs: ${file}` })
-        return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(text)
+        return text
       })
-    const plan = yield* readPinned(planPath, planHash)
+    const plan = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
+      yield* readPinned(planPath, planHash),
+    )
     const opening = yield* readPinned(openingPath, openingHash)
     const decodeFile = (name: string) =>
       fs
@@ -85,14 +91,13 @@ const runBindControlInputCommand = (args: readonly string[]) =>
     const inputSha256 = sha256(inputText)
     yield* fs.makeDirectory(outputPath, { mode: 0o700 })
     yield* fs.writeFileString(path.join(outputPath, 'input.json'), inputText, { flag: 'wx', mode: 0o600 })
-    const binding = {
+    const binding: ControlStudyBinding = {
       schemaVersion: 'bayn.control-study-binding.v1',
       planSha256: planHash,
       openingSha256: openingHash,
       sourceReceiptSha256: receiptHash,
       inputSha256,
-      claims:
-        'Input identity and capital binding only; no timestamp authentication, replay coverage or economic qualification',
+      claims: controlStudyBindingClaims,
     }
     const temporaryReceipt = path.join(outputPath, 'binding.json.tmp')
     yield* fs.writeFileString(temporaryReceipt, `${JSON.stringify(binding, null, 2)}\n`, { flag: 'wx', mode: 0o600 })

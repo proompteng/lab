@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -322,10 +322,22 @@ describe('enabled app inventory', () => {
     expect(inventory.entries.some((candidate) => candidate.name === 'olden')).toBe(false)
     expect(inventory.entries.some((candidate) => candidate.name === 'posthog')).toBe(false)
     expect(inventory.entries.some((candidate) => candidate.name === 'sag')).toBe(false)
+    expect(inventory.entries.some((candidate) => candidate.name === 'agents-ultra')).toBe(false)
     expect(entry('flannel-cni')).toMatchObject({
       class: 'vendor-manifest',
       path: 'argocd/applications/flannel-cni',
     })
+  })
+
+  it('retires the legacy agents-ultra ApplicationSet entry and overlay while retaining agents', () => {
+    const productElements = productApplicationSet.spec?.generators?.[0]?.matrix?.generators?.[1]?.list?.elements ?? []
+    expect(productElements.some((candidate) => candidate.name === 'agents-ultra')).toBe(false)
+    expect(existsSync('argocd/applications/agents-ultra')).toBe(false)
+    expect(entry('agents')).toMatchObject({
+      path: 'argocd/applications/agents',
+    })
+    expect(existsSync('argocd/applications/agents/agy-ultra-admission.yaml')).toBe(true)
+    expect(existsSync('argocd/applications/agents/agy-ultra-agent.yaml')).toBe(true)
   })
 
   it('records preservation intent when a product app is disabled', () => {
@@ -549,14 +561,14 @@ describe('enabled app inventory', () => {
 
   it('pins the Temporal upgrade wave to immutable multi-architecture images', () => {
     expect(temporalKustomization.helmCharts?.find((chart) => chart.name === 'temporal')).toMatchObject({
-      version: '1.8.0',
+      version: '1.9.0',
     })
     expect(temporalKustomization.images).toEqual([
       {
         name: 'temporal-worker-runtime',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.2',
-        digest: 'sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670',
+        newTag: '1.32.3',
+        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
@@ -566,34 +578,34 @@ describe('enabled app inventory', () => {
       {
         name: 'mirror.gcr.io/temporalio/server',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.2',
-        digest: 'sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670',
+        newTag: '1.32.3',
+        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
       },
       {
         name: 'mirror.gcr.io/temporalio/admin-tools',
         newName: 'mirror.gcr.io/temporalio/admin-tools',
-        newTag: '1.32.2',
-        digest: 'sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754',
+        newTag: '1.32.3',
+        digest: 'sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5',
       },
       {
         name: 'mirror.gcr.io/temporalio/ui',
         newName: 'mirror.gcr.io/temporalio/ui',
-        newTag: '2.58.1',
-        digest: 'sha256:ac3c13eddb4547d830991bb5eee93a5d97140134522b7297fdb2be1fe25ef925',
+        newTag: '2.60.1',
+        digest: 'sha256:f062bec6eee6cda24a485ebeb36ae89f0927370f92b4c9df84b3c15be9fc338e',
       },
     ])
   })
 
   it('pins the Open WebUI migration wave to its immutable image', () => {
     expect(jangarKustomization.helmCharts?.find((chart) => chart.name === 'open-webui')).toMatchObject({
-      version: '18.5.0',
+      version: '19.0.0',
     })
     expect(jangarKustomization.images?.find((image) => image.name === 'ghcr.io/open-webui/open-webui')).toEqual({
       name: 'ghcr.io/open-webui/open-webui',
-      newTag: 'v0.13.5',
-      digest: 'sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22',
+      newTag: 'v0.14.0',
+      digest: 'sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10',
     })
-    expect(openWebUIValues.image?.tag).toBe('v0.13.5')
+    expect(openWebUIValues.image?.tag).toBe('v0.14.0')
   })
 
   it('decouples Open WebUI scheduling requests from streaming burst limits', () => {
@@ -637,8 +649,8 @@ describe('enabled app inventory', () => {
       .map((container) => container.image)
 
     expect(ollamaImages).toEqual([
-      'ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd',
-      'ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd',
+      'ollama/ollama:0.40.22-rocm@sha256:2bbf1db6b10a56dea5aeac1694f9bcb705d4fdca6e54f7126c589842617d5ebf',
+      'ollama/ollama:0.40.22-rocm@sha256:2bbf1db6b10a56dea5aeac1694f9bcb705d4fdca6e54f7126c589842617d5ebf',
     ])
   })
 
@@ -711,7 +723,6 @@ describe('enabled app inventory', () => {
       repoImages: [expect.stringMatching(/^registry\.ide-newton\.ts\.net\/lab\/headlamp@sha256:[0-9a-f]{64}$/)],
       nixImageAttr: 'headlamp-image',
       buildScriptPath: 'packages/scripts/src/headlamp/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/headlamp/deploy-service.ts',
     })
     expect(entry('headlamp').workflowPaths).toContain('.github/workflows/headlamp-ci.yml')
   })
@@ -742,8 +753,6 @@ describe('enabled app inventory', () => {
       'proompteng',
       'synthesis',
       'attic',
-      'symphony',
-      'symphony-jangar',
       'jangar',
       'torghut',
     ]) {
@@ -763,18 +772,15 @@ describe('enabled app inventory', () => {
     expect(entry('synthesis').nixImageAttr).toBe('synthesis-image')
     expect(entry('agents').nixImageAttr).toBe('agents-codex-runner-image')
     expect(entry('arc').nixImageAttr).toBe('arc-runner-image')
-    expect(entry('symphony').nixImageAttr).toBe('symphony-image')
-    expect(entry('symphony-jangar').nixImageAttr).toBe('symphony-image')
     expect(entry('jangar').nixImageAttr).toBe('jangar-image')
     expect(entry('torghut').nixImageAttr).toBe('torghut-image')
   })
 
-  it('tracks the live Attic image through both GitHub Actions and manual deploy paths', () => {
+  it('tracks the live Attic image through both GitHub Actions and Kargo', () => {
     expect(entry('attic')).toMatchObject({
       class: 'nix-image',
       nixImageAttr: 'atticd-image',
       buildScriptPath: 'packages/scripts/src/attic/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/attic/deploy-service.ts',
     })
     expect(entry('attic').workflowPaths).toContain('.github/workflows/attic-build-push.yaml')
   })
@@ -786,7 +792,6 @@ describe('enabled app inventory', () => {
     })
     expect(entry('arc').workflowPaths).toContain('.github/workflows/arc-runner-build-push.yml')
     expect(entry('arc').buildScriptPath).toBeUndefined()
-    expect(entry('arc').deployScriptPath).toBeUndefined()
   })
 
   it('tracks Froussard through both GitHub Actions and manual Nix image paths', () => {
@@ -794,7 +799,6 @@ describe('enabled app inventory', () => {
       class: 'nix-image',
       nixImageAttr: 'froussard-image',
       buildScriptPath: 'packages/scripts/src/froussard/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/froussard/deploy-service.ts',
     })
     expect(entry('froussard').workflowPaths).toContain('.github/workflows/froussard-ci.yml')
   })
@@ -804,20 +808,16 @@ describe('enabled app inventory', () => {
       class: 'nix-image',
       nixImageAttr: 'jangar-image',
       buildScriptPath: 'packages/scripts/src/jangar/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/jangar/deploy-service.ts',
     })
     expect(entry('jangar').workflowPaths).toContain('.github/workflows/jangar-build-push.yaml')
   })
 
-  it('tracks the Symphony Jangar derivative through the shared Symphony Nix image path', () => {
-    expect(entry('symphony-jangar')).toMatchObject({
-      class: 'nix-image',
-      nixImageAttr: 'symphony-image',
-      buildScriptPath: 'packages/scripts/src/symphony/build-image.ts',
-      deployScriptPath: 'packages/scripts/src/symphony/deploy-service.ts',
-    })
-    expect(entry('symphony-jangar').workflowPaths).toContain('.github/workflows/symphony-build-push.yaml')
-    expect(entry('symphony-jangar').deferredReason).toBeUndefined()
+  it('excludes retired Symphony applications from the enabled inventory and GitOps overlays', () => {
+    for (const name of ['symphony', 'symphony-jangar', 'symphony-torghut']) {
+      expect(inventory.entries.some((candidate) => candidate.name === name)).toBe(false)
+      expect(existsSync(`argocd/applications/${name}`)).toBe(false)
+    }
+    expect(existsSync('argocd/applications/symphony-base')).toBe(false)
   })
 
   it('excludes retired Torghut applications from the enabled inventory', () => {
@@ -836,7 +836,6 @@ describe('enabled app inventory', () => {
       expect(entry(name).class).toBe('vendor-manifest')
       expect(entry(name).repoImages.length).toBeGreaterThan(0)
       expect(entry(name).buildScriptPath).toBeUndefined()
-      expect(entry(name).deployScriptPath).toBeUndefined()
       expect(entry(name).nixImageAttr).toBeUndefined()
       expect(entry(name).deferredReason).toBeTruthy()
     }
@@ -849,7 +848,11 @@ describe('enabled app inventory', () => {
       repoImages: [
         'registry.ide-newton.ts.net/lab/buzz@sha256:16d08bf8e2772a93924de1a49746a034d3410387d6095b214ed2e798aa7d6cfb',
       ],
-      workflowPaths: ['.github/workflows/buzz-relay-build-push.yml', '.github/workflows/buzz-relay-cache.yml'],
+      workflowPaths: [
+        '.github/workflows/buzz-relay-build-push.yml',
+        '.github/workflows/buzz-relay-cache.yml',
+        'argocd/applications/kargo',
+      ],
     })
     expect(entry('buzz').deferredReason).toContain('block/buzz')
   })

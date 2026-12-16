@@ -39,6 +39,7 @@ import { finderItemFormSchema, type FinderItemFormValues } from '@/schemas/finde
 
 import { runTengriAction } from './client'
 import { ConfirmationDialog } from './confirmation-dialog'
+import styles from './finder-app.module.css'
 import {
   FINDER_WORKSPACE_PATH,
   finderCanBeginRename,
@@ -69,10 +70,10 @@ type QuickLookState = {
 }
 
 const toolbarButtonClass =
-  'grid h-8 w-8 shrink-0 place-items-center rounded-full text-white/70 transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-30'
+  'grid h-8 w-8 shrink-0 place-items-center rounded-full text-white/75 transition-[color,background-color,scale] duration-150 hover:bg-white/10 motion-safe:enabled:active:scale-95 motion-reduce:transition-none hover:text-white focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-30'
 
 const finderMenuItemClass =
-  'flex h-7 cursor-default select-none items-center gap-2 rounded-[5px] px-2 text-[13px] outline-none data-[highlighted]:bg-[#2869ba] data-[highlighted]:text-white data-[disabled]:text-white/30'
+  'flex h-7 cursor-default select-none items-center gap-2 rounded-lg px-2 text-[13px] outline-none [@media(pointer:coarse)]:h-10 data-[highlighted]:bg-[#2869ba] data-[highlighted]:text-white data-[disabled]:text-white/30'
 
 const finderLocationSchema = z.object({
   path: z
@@ -591,11 +592,11 @@ export function FinderApp({
   return (
     <div
       onKeyDown={handleFinderKeyDown}
-      className="@container/finder relative flex h-full min-h-0 bg-zinc-900 text-[13px] text-white/85"
+      className="@container/finder relative flex h-full min-h-0 text-[13px] text-white/85"
     >
       <aside
         aria-label="Finder sidebar"
-        className="w-48 shrink-0 overflow-y-auto border-r border-black/25 bg-gradient-to-b from-[#2d3034] to-[#25272b] px-2.5 pt-[60px] pb-2.5 @max-[640px]/finder:hidden"
+        className="w-48 shrink-0 overflow-y-auto tengri-rail border-r px-2.5 pt-[60px] pb-2.5 @max-[640px]/finder:hidden"
       >
         <div data-window-drag-region className="absolute top-0 left-0 h-[52px] w-48 touch-none select-none" />
         <p className="mb-1 px-2 py-1 text-[11px] font-semibold text-white/55">Favorites</p>
@@ -603,7 +604,7 @@ export function FinderApp({
           type="button"
           aria-current={path === FINDER_WORKSPACE_PATH ? 'page' : undefined}
           onClick={() => navigate(FINDER_WORKSPACE_PATH)}
-          className={`flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:outline-none ${path === FINDER_WORKSPACE_PATH ? 'bg-white/10 text-white' : 'text-white/75 hover:bg-white/[0.06]'}`}
+          className={`flex h-8 w-full items-center gap-2 rounded-[10px] px-2 text-left focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:outline-none ${path === FINDER_WORKSPACE_PATH ? 'bg-white/10 text-white' : 'text-white/75 hover:bg-white/[0.06]'}`}
         >
           <Folder aria-hidden="true" className="h-[18px] w-[18px] text-[#8ab8ea]" />
           Workspace
@@ -613,7 +614,7 @@ export function FinderApp({
       <div className="flex min-w-0 flex-1 flex-col">
         <div
           data-window-drag-region
-          className="flex min-h-[52px] shrink-0 touch-none select-none items-center gap-2 border-b border-black/20 bg-gradient-to-b from-[#2e3033] to-[#282a2d] px-2.5 @max-[640px]/finder:flex-wrap @max-[640px]/finder:pt-[52px] @max-[640px]/finder:pb-2"
+          className="flex min-h-[52px] shrink-0 touch-none select-none items-center gap-2 tengri-titlebar px-2.5 @max-[640px]/finder:flex-wrap @max-[640px]/finder:justify-between @max-[640px]/finder:gap-y-2 @max-[640px]/finder:pt-[52px] @max-[640px]/finder:pb-2"
         >
           <div className="flex shrink-0 items-center rounded-full border border-white/[0.06]">
             <button
@@ -640,7 +641,7 @@ export function FinderApp({
             aria-label="Go to folder"
             onClick={openLocation}
             title={path}
-            className="mr-auto flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left font-semibold text-white/90 outline-none hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-blue-400"
+            className="mr-auto flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left font-semibold @max-[640px]/finder:absolute @max-[640px]/finder:inset-x-[88px] @max-[640px]/finder:top-2 @max-[640px]/finder:h-9 @max-[640px]/finder:justify-center text-white/90 outline-none hover:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-blue-400"
           >
             <span className="truncate">{query.trim() ? 'Search' : folderName}</span>
             <ChevronDown aria-hidden="true" className="h-3 w-3 shrink-0 text-white/45" />
@@ -952,18 +953,16 @@ export function FinderApp({
               {error}
             </div>
           ) : null}
-          {!loading && !error && entries.length === 0 && query.trim() ? (
+          {!loading && !error && entries.length === 0 ? (
             <p className="pointer-events-none absolute inset-x-0 top-16 text-center text-[12px] text-white/60">
-              No matching files
+              {query.trim() ? 'No matching files' : 'This folder is empty'}
             </p>
           ) : null}
           {!loading && !error && view === 'list' ? (
-            <div
-              role="group"
-              aria-label="Files"
-              className="min-h-full min-w-[650px] bg-[repeating-linear-gradient(to_bottom,transparent_0px,transparent_22px,rgba(255,255,255,0.035)_22px,rgba(255,255,255,0.035)_44px)] [background-position:0_28px]"
-            >
-              <div className="sticky top-0 z-10 grid h-7 grid-cols-[minmax(220px,1fr)_170px_80px_140px] items-center border-b border-white/[0.08] bg-[#292b2d] text-[11px] font-medium text-white/65">
+            <div role="group" aria-label="Files" className={styles.list}>
+              <div
+                className={`${styles.columns} sticky top-0 z-10 h-7 border-b border-white/[0.08] bg-[#292b2d] text-[11px] font-medium text-white/70`}
+              >
                 {finderColumns.map((column) => (
                   <button
                     key={column.key}
@@ -979,7 +978,7 @@ export function FinderApp({
                             : 'ascending',
                       }))
                     }
-                    className="flex h-5 min-w-0 items-center gap-1 border-r border-white/[0.08] px-2 text-left last:border-r-0 focus-visible:outline-2 focus-visible:outline-blue-400"
+                    className="flex h-full min-w-0 items-center gap-1 border-r border-white/[0.08] px-2 text-left last:border-r-0 focus-visible:outline-2 focus-visible:outline-blue-400"
                   >
                     <span className="flex-1">{column.label}</span>
                     {sort.column === column.key ? (
@@ -1054,7 +1053,7 @@ export function FinderApp({
 
         <nav
           aria-label="Folder path"
-          className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-t border-black/25 bg-[#282a2d] px-3 text-[11px] text-white/70"
+          className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto @max-[640px]/finder:h-10 border-t border-black/25 bg-[#282a2d] px-3 text-[11px] text-white/70"
         >
           {breadcrumbs.map((crumb, index) => (
             <span key={crumb.path} className="flex shrink-0 items-center gap-1">
@@ -1082,7 +1081,7 @@ export function FinderApp({
         <div
           role="status"
           aria-label="Folder status"
-          className="flex h-6 shrink-0 items-center justify-center gap-2 border-t border-white/[0.04] bg-[#282a2d] px-3 text-[11px] text-white/60"
+          className="flex min-h-6 shrink-0 flex-wrap items-center justify-center gap-x-2 border-t border-white/[0.04] bg-[#282a2d] px-3 text-[11px] text-white/60"
         >
           <span>
             {searchTruncated
@@ -1301,13 +1300,22 @@ function FinderEntry({
       onClick={onSelect}
       onDoubleClick={onActivate}
       onKeyDown={handleKeyDown}
-      className={`grid min-h-[22px] w-full grid-cols-[minmax(220px,1fr)_170px_80px_140px] items-center rounded-[5px] text-left text-[12px] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400 focus-visible:outline-none ${selected ? (active ? 'bg-[#2869ba] text-white' : 'bg-white/15 text-white') : 'hover:bg-white/[0.04]'}`}
+      title={entry.path}
+      className={`${styles.columns} w-full rounded-[5px] text-left text-[12px] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400 focus-visible:outline-none ${selected ? (active ? 'bg-[#2869ba] text-white' : 'bg-white/15 text-white') : 'hover:bg-white/[0.04]'}`}
     >
       <span className="flex min-w-0 items-center gap-1.5 px-2">
         <FinderFileIcon entry={entry} />
         <span className="flex min-w-0 flex-col">
-          <span className="truncate">{entry.name}</span>
-          {showPath ? <span className="truncate text-[10px] text-white/55">{entry.path}</span> : null}
+          <span className="truncate" dir="auto">
+            {entry.name}
+          </span>
+          {showPath ? (
+            <span className="truncate text-[10px] text-white/70">{entry.path}</span>
+          ) : (
+            <span className={styles.details}>
+              {finderKindLabel(entry)} · {formatFinderDate(entry.modifiedAt)}
+            </span>
+          )}
         </span>
       </span>
       <span className={`truncate px-2 ${selected && active ? 'text-white/90' : 'text-white/60'}`}>

@@ -1,0 +1,421 @@
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: agents-hindsight-auth
+  annotations:
+    argocd.argoproj.io/sync-wave: "-4"
+spec:
+  length: 64
+  digits: 16
+  symbols: 0
+  allowRepeat: true
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: agents-hindsight-auth
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: agents-hindsight-auth
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      engineVersion: v2
+      data:
+        api-key: '{{ .password }}'
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: agents-hindsight-auth
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: agents-hindsight-db
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
+  primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    tolerations:
+      - key: workload.proompteng.ai/compute-local
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
+  postgresql:
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true
+    parameters:
+      max_connections: "150"
+      shared_buffers: 1GB
+      effective_cache_size: 3GB
+      work_mem: 16MB
+      wal_compression: lz4
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
+  managed:
+    roles:
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - hindsight
+          - pg_read_all_data
+          - pg_read_all_stats
+  resources:
+    requests: {cpu: "1", memory: 2Gi}
+    limits: {memory: 8Gi}
+  storage:
+    storageClass: rook-ceph-block
+    size: 50Gi
+  bootstrap:
+    initdb:
+      database: hindsight
+      owner: hindsight
+      dataChecksums: true
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS vector;
+        - CREATE EXTENSION IF NOT EXISTS pgcrypto;
+        - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+  backup:
+    volumeSnapshot:
+      className: rook-ceph-block
+      snapshotOwnerReference: backup
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: agents-memory-daily
+spec:
+  schedule: "0 15 9 * * *"
+  immediate: true
+  backupOwnerReference: self
+  cluster: {name: agents-db-next}
+  method: volumeSnapshot
+  target: prefer-standby
+  online: false
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: agents-hindsight-daily
+spec:
+  schedule: "0 45 9 * * *"
+  immediate: true
+  backupOwnerReference: self
+  cluster: {name: agents-hindsight-db}
+  method: volumeSnapshot
+  target: prefer-standby
+  online: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agents-hindsight-config
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+data:
+  HINDSIGHT_API_HOST: 0.0.0.0
+  HINDSIGHT_API_PORT: "8888"
+  HINDSIGHT_API_DATABASE_SCHEMA: public
+  HINDSIGHT_API_DATABASE_BACKEND: postgresql
+  HINDSIGHT_API_VECTOR_EXTENSION: pgvector
+  HINDSIGHT_API_DB_POOL_MIN_SIZE: "2"
+  HINDSIGHT_API_DB_POOL_MAX_SIZE: "16"
+  HINDSIGHT_API_WORKER_ENABLED: "false"
+  HINDSIGHT_API_WORKER_HTTP_PORT: "8889"
+  HINDSIGHT_API_WORKER_MAX_SLOTS: "4"
+  HINDSIGHT_API_WORKER_CONSOLIDATION_RESERVED_SLOTS: "1"
+  HINDSIGHT_API_WORKER_RETAIN_RESERVED_SLOTS: "2"
+  HINDSIGHT_API_CONSOLIDATION_LLM_PARALLELISM: "1"
+  HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT: "1"
+  HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS: "30"
+  HINDSIGHT_API_LLM_PROVIDER: openai
+  HINDSIGHT_API_LLM_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+  HINDSIGHT_API_LLM_MODEL: qwen38-flash-next-flamingo
+  HINDSIGHT_API_LLM_API_KEY: local
+  # Use the model's direct response mode for structured memory work. Keep the
+  # reflect operation inside the gateway's 240-second client deadline, while
+  # asynchronous consolidation can finish larger batches without retrying them.
+  HINDSIGHT_API_LLM_EXTRA_BODY: '{"chat_template_kwargs":{"enable_thinking":false}}'
+  HINDSIGHT_API_CONSOLIDATION_LLM_TIMEOUT: "600"
+  HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "300"
+  HINDSIGHT_API_REFLECT_WALL_TIMEOUT: "420"
+  HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: qwen3-embedding-saigak:8b
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS: "1024"
+  # Release the shared GPU between inputs so bulk retention cannot queue a large batch ahead of queries.
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE: "1"
+  HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS: "1"
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: local
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY: '{"encoding_format":"float"}'
+  HINDSIGHT_API_RERANKER_PROVIDER: rrf
+  HINDSIGHT_API_ENABLE_RERANKING: "false"
+  HINDSIGHT_API_DECISION_MODEL_PROVIDER: none
+  HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER: text
+  HINDSIGHT_API_FAIL_ON_EXTRACTION_ERRORS: "true"
+  HINDSIGHT_API_RETAIN_BATCH_ENABLED: "false"
+  HINDSIGHT_API_STORE_DOCUMENT_TEXT: "true"
+  HINDSIGHT_API_TENANT_EXTENSION: hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agents-hindsight
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+      annotations:
+        checksum/config-version: v1.3.2-4
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+      containers:
+        - name: api
+          image: ghcr.io/vectorize-io/hindsight-api:1.3.2-slim@sha256:751b0d2a75648dce4ea8911c4352c791fcf20728490bdee956c19149a1c2e862
+          command: [hindsight-api]
+          envFrom: [{configMapRef: {name: agents-hindsight-config}}]
+          env:
+            - name: HINDSIGHT_API_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: agents-hindsight-db-app, key: uri}
+            - name: HINDSIGHT_API_TENANT_API_KEY
+              valueFrom:
+                secretKeyRef: {name: agents-hindsight-auth, key: api-key}
+            # Route interactive recall query embeddings to Saigak's isolated interactive lane while
+            # background retention and workers stay on the background lane (11434).
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL
+              value: http://saigak.saigak.svc.cluster.local:11436/v1
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
+              value: "4"
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_RETRIES
+              value: "1"
+          ports: [{name: http, containerPort: 8888}]
+          startupProbe:
+            httpGet: {path: /health/ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+          livenessProbe:
+            httpGet: {path: /health/live, port: http}
+          resources:
+            requests: {cpu: "1", memory: 1Gi}
+            limits: {cpu: "4", memory: 4Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agents-hindsight-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
+      annotations:
+        checksum/config-version: v1.3.2-4
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
+      containers:
+        - name: worker
+          image: ghcr.io/vectorize-io/hindsight-api:1.3.2-slim@sha256:751b0d2a75648dce4ea8911c4352c791fcf20728490bdee956c19149a1c2e862
+          command: [hindsight-worker]
+          envFrom: [{configMapRef: {name: agents-hindsight-config}}]
+          env:
+            - name: HINDSIGHT_API_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: agents-hindsight-db-app, key: uri}
+            - name: HINDSIGHT_API_TENANT_API_KEY
+              valueFrom:
+                secretKeyRef: {name: agents-hindsight-auth, key: api-key}
+            - name: HINDSIGHT_API_WORKER_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          ports: [{name: health, containerPort: 8889}]
+          startupProbe:
+            httpGet: {path: /health/ready, port: health}
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /health/ready, port: health}
+          livenessProbe:
+            httpGet: {path: /health/live, port: health}
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "4", memory: 8Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agents-hindsight
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  selector: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  ports: [{name: http, port: 8888, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agents-hindsight
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agents-hindsight-worker
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-hindsight
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [agents, agents-memory-mcp-gateway, agents-memory-projector]
+      ports: [{protocol: TCP, port: 8888}]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: agents-hindsight-db}
+      ports: [{protocol: TCP, port: 5432}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: saigak}
+      ports: [{protocol: TCP, port: 11434}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: flamingo}
+      ports: [{protocol: TCP, port: 8000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-hindsight-api-interactive-egress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: saigak}
+      ports: [{protocol: TCP, port: 11436}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-memory-knowledge-clients
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [agents-memory-mcp-gateway, agents-memory-projector]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+      ports: [{protocol: TCP, port: 8888}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: agents-db-next}
+      ports: [{protocol: TCP, port: 5432}]

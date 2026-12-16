@@ -374,7 +374,11 @@ const listJobsEffect = (namespace: string, labelSelector?: string) =>
 
 const isNotFoundError = (error: unknown) => {
   const message = normalizeMessage(error).toLowerCase()
-  return message.includes('notfound') || message.includes('not found')
+  return (
+    message.includes('notfound') ||
+    message.includes('not found') ||
+    message.includes('could not find the requested resource')
+  )
 }
 
 const getLeaseEffect = (namespace: string, name: string) =>
@@ -566,16 +570,18 @@ export const createKubeGateway = (client: KubernetesClient = createKubernetesCli
     wrapTransport('kube lease replace failed', async () => {
       return (await client.apply(withLeaseNamespace(namespace, lease) as unknown as Record<string, unknown>)) as V1Lease
     }),
-  probeNamespacedResource: async (resource, namespace) => {
-    try {
-      await client.list(resource, namespace)
-      return 'ok'
-    } catch (error) {
-      const message = normalizeMessage(error).toLowerCase()
-      if (isForbiddenMessage(message)) return 'forbidden'
-      return 'missing'
-    }
-  },
+  probeNamespacedResource: async (resource, namespace) =>
+    wrapTransport(`kube resource probe failed for ${resource} in ${namespace}`, async () => {
+      try {
+        await client.list(resource, namespace)
+        return 'ok'
+      } catch (error) {
+        const message = normalizeMessage(error).toLowerCase()
+        if (isForbiddenMessage(message)) return 'forbidden'
+        if (isNotFoundError(error)) return 'missing'
+        throw error
+      }
+    }),
   serviceExists: async (namespace, name) =>
     wrapTransport('kube service get failed', async () => {
       const service = await client.get('service', name, namespace)

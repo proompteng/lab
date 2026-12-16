@@ -4,6 +4,7 @@ import { Data, Effect, Exit, FileSystem, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import { gunzipSync } from 'node:zlib'
 
+import { isCompositeState } from '../../../src/jev/composite-scoring'
 import { canonicalHashV1Result } from '@/src/hash'
 import { instrumentMarket, MarketKind } from '@/src/instruments'
 import { makeInitialChartStageRequest } from '@/src/jev/staged-chart-questions'
@@ -17,7 +18,7 @@ import { makeJevEvaluationReceipt, makeJevEvaluationRequest, JevOutcome } from '
 import { JevResolutionStatus, makeJevResolution } from '@/src/jev/resolution'
 import { readSequentialInferenceCostEvidence } from '@/src/jev/sequential-inference-cost-evidence'
 import { readStagedInferenceCostEvidence } from '@/src/jev/staged-inference-cost-evidence'
-import { defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '@/src/jev/protocol'
 import { jevEntryEconomics } from '@/src/jev/entry-economics'
 import type { StagedCheckpoint } from '@/src/jev/staged-checkpoint'
 import { InferenceUsageStatus } from '@/src/inference-costs'
@@ -68,16 +69,10 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
     const evaluation = saved?.status === 'READY' || saved?.status === 'NO_FUNDED_PROPOSALS' ? saved.evaluation : null
     const evaluationHash = evaluation === null ? null : yield* Effect.fromResult(canonicalHashV1Result(evaluation))
     // Original model responses retain their contracts; the dispatch probe never calls either provider.
-    const protocol = {
-      ...defaultJevProtocolDocument,
-      schemaVersion: defaultJevProtocolDocument.schemaVersion,
-      entrySignalPolicy: defaultJevProtocolDocument.entrySignalPolicy,
-      executionModel: defaultJevProtocolDocument.executionModel,
-      inputDefinition: defaultJevProtocolDocument.inputDefinition,
-      lookbackMinutes: defaultJevProtocolDocument.lookbackMinutes,
-      candidateEvidencePolicy: defaultJevProtocolDocument.candidateEvidencePolicy,
-      entryQuestionPolicyHash: defaultJevProtocolDocument.entryQuestionPolicyHash,
-    }
+    const protocol =
+      input.protocol.schemaVersion === defaultJevProtocolDocument.schemaVersion
+        ? defaultJevProtocolDocument
+        : retainedJevProtocolV46Document
     const funding = {
       ...input.funding,
       cryptoFeeTier:
@@ -107,7 +102,7 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
       makeInitialChartStageRequest({ chart, protocol: current.input.protocol, funding: current.input.funding }),
     )
     if (
-      input.protocol.schemaVersion === defaultJevProtocolDocument.schemaVersion &&
+      input.protocol.schemaVersion === protocol.schemaVersion &&
       saved !== undefined &&
       saved !== null &&
       original.handoff?.visualRequestHash !== visualSource.requestHash
@@ -171,7 +166,14 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
       Effect.provideService(JevClient, {
         evaluate: (request) =>
           Effect.sync(() => {
-            if (typeof request === 'object' && request !== null && 'assets' in request) attemptedChartBranches++
+            if (
+              typeof request === 'object' &&
+              request !== null &&
+              'assets' in request &&
+              'state' in request &&
+              !isCompositeState(request.state)
+            )
+              attemptedChartBranches++
             else attemptedJevBranches++
           }).pipe(Effect.andThen(Effect.die('OFFLINE_JEV_BRANCH_SENTINEL'))),
       }),
@@ -254,6 +256,7 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
     }
     results.push({
       originalRequestId: original.request.requestId,
+      projectedProtocol: protocol.schemaVersion,
       originalInputVersion: input.schemaVersion,
       projectedCurrentRequestId: request.requestId,
       projectedInitialChartRequestHash: visualSource.requestHash,
@@ -274,7 +277,7 @@ export const verifyEntryFeasibility = Effect.fn('Bayn.verifyEntryFeasibility')(f
     possibleChartBranches: chartBranches,
     originalFundedSourcesStillFeasible: fundedRequests,
     actualProviderCalls: 0,
-    inputProjection: `Same source, observed quotes, capital and fees. The offline dispatch probe recomputes ${defaultJevProtocolDocument.schemaVersion} entry economics and its inference-ask cap. Historical model responses and proposal evaluations retain their original contracts and are never used as current judgments.`,
+    inputProjection: `Same source, observed quotes, capital and fees. The offline dispatch probe recomputes entry economics and the inference-ask cap for v47 sources under v47 and older sources under v46 without inventing v47 context. Historical model responses and proposal evaluations retain their original contracts and are never used as current judgments.`,
     results,
   }
   yield* fs.writeFileString(outputPath, `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx' })

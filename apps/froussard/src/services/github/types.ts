@@ -193,6 +193,7 @@ export interface PullRequestBlockingCheck {
 export interface ListBlockingChecksOptions {
   repositoryFullName: string
   headSha: string
+  stopOnBlockingCheck?: boolean
   token?: string | null
   apiBaseUrl?: string
   userAgent?: string
@@ -239,6 +240,20 @@ export type ApprovalReviewReference = import('@/approvals/contracts').ApprovalSt
 export interface PrepareApprovalOptions extends ApprovalReviewOptions {
   previousReview: ApprovalReviewReference | null
 }
+export interface VerifyApprovedReviewOptions {
+  repositoryFullName: string
+  pullNumber: number
+  previousReview: ApprovalReviewReference
+  token?: string | null
+  apiBaseUrl?: string
+  userAgent?: string
+  fetchImplementation?: FetchLike | null
+}
+export type VerifyApprovedReviewResult =
+  | { ok: true; status: 'APPROVED'; headSha: string; reviewId: number; reviewUrl: string }
+  | { ok: true; status: 'NOT_READY' }
+  | { ok: true; status: 'RECHECK_REQUIRED' }
+  | Extract<ApprovalReviewResult, { ok: false }>
 export interface SubmitApprovalOptions extends ApprovalReviewOptions {
   reviewId: number
 }

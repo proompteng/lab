@@ -13,11 +13,21 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { AuditInput, jevV44Sleeve } from '@/tools/reports/live-profitability/evidence'
+import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
+
+// A different deflate implementation changes chart bytes and leaves verified trades unattributed.
+export const auditRuntimeIssue =
+  process.versions['bun'] !== undefined || process.config.variables['node_shared_zlib'] !== true
+    ? 'Run the database audit with Bayn’s pinned Nix Node and shared zlib to verify production chart receipts.'
+    : null
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
 const Entry = Session.fields.entries.value
+const TimedFill = Schema.Struct({
+  ...Session.fields.fills.value.fields,
+  availableAt: Schema.NullOr(Session.fields.fills.value.fields.at),
+})
 const Id = StrictNonEmptyStringSchema
 const nullableId = Schema.NullOr(Id)
 // Runtime decision verification owns both versions; only use a verified intraday alpha target.
@@ -44,6 +54,7 @@ const ControllerRow = Schema.Struct({
   id: nullableId,
   at: Schema.NullOr(ControllerPass.fields.at),
   observation: ControllerRef,
+  expectedSession: Session.fields.expectedSession,
   inWindow: Schema.Boolean,
 })
 const StoredOrder = Schema.Struct({
@@ -82,13 +93,26 @@ const readCut = (sql: PgClient.PgClient, date: string) =>
 const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string, endAt: Date) =>
   sql`
     WITH cycles AS (
-      SELECT cycle_id,decision_hash FROM autonomous_cycles
+      SELECT cycle_id,decision_hash,state FROM autonomous_cycles
       WHERE account_id=${account} AND execution_session_date=${date}::date
         AND execution_calendar_source='alpaca-v2-calendar'
+    ),
+    actionable_entries AS (
+      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+      FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
+      WHERE c.state<>'NO_TRADE' AND d.created_at<${endAt}
+    ),
+    fallback_entry AS (
+      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+      FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
+      WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
+        AND NOT EXISTS (SELECT 1 FROM actionable_entries)
+      ORDER BY d.cycle_id
+      LIMIT 1
     )
-    SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
-    FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
-    WHERE d.created_at<${endAt}
+    SELECT source,key,cycle_id,decision_hash,created_at FROM actionable_entries
+    UNION ALL
+    SELECT source,key,cycle_id,decision_hash,created_at FROM fallback_entry
     UNION ALL
     SELECT 'closure',d.cycle_id,d.cycle_id,d.close_decision_hash,d.created_at
     FROM cycles c JOIN autonomous_cycle_paper_closures d USING (cycle_id) WHERE d.created_at<${endAt}
@@ -117,6 +141,7 @@ const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof Decisi
   `.pipe(read(DecisionRow))
 
 const batchSize = 4
+const marketBatchSize = 16
 const controllerBatchSize = 512
 
 const readDecisions = (
@@ -128,6 +153,9 @@ const readDecisions = (
   Effect.gen(function* () {
     const entries: (typeof Entry.Type)[] = []
     const calendars: Calendar[] = []
+    const decisions = new Map<string, string>()
+    const nextOpens = new Set<string>()
+    const protocols = new Set<string>()
     const exits = new Map<string, string>()
     const entryBindings = new Map<string, string | null>()
     let unverifiedDecisions = 0
@@ -154,11 +182,15 @@ const readDecisions = (
         }
         const calendar = document.executionSession?.calendar
         if (calendar !== undefined && !isContinuousMarket(calendar)) {
-          const regular = regularEquitySessions(calendar).find((day) => day.date === date)
+          const sessions = regularEquitySessions(calendar)
+          const regular = sessions.find((day) => day.date === date)
+          const next = sessions.find((day) => day.date > date)
+          if (regular !== undefined && next !== undefined) nextOpens.add(next.openAt)
           if (regular !== undefined) calendars.push({ openAt: regular.openAt, closeAt: regular.closeAt })
         }
 
         const target = document.strategyDecision
+        if (row.source === 'entry') protocols.add(document.bindings.strategyProtocolHash)
         if (row.source !== 'entry') {
           for (const [index, leg] of document.targetPlan.intentTargets.entries()) {
             const intentId = document.orderedIntentIds[index]
@@ -176,8 +208,9 @@ const readDecisions = (
           continue
         let sleeve: typeof Entry.fields.sleeve.Type
         if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          if (target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v44') continue
-          sleeve = jevV44Sleeve
+          const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
+          if (version === undefined) continue
+          sleeve = version
         } else {
           if (
             !('phase' in target) ||
@@ -208,6 +241,7 @@ const readDecisions = (
           }
           const key = JSON.stringify([document.contentHash, leg.symbol])
           entryBindings.set(key, entryBindings.has(key) ? null : id)
+          decisions.set(id, document.createdAt)
           entries.push({
             id,
             sleeve,
@@ -224,7 +258,16 @@ const readDecisions = (
       if (pending.size !== 0)
         return yield* new AuditScopeError({ message: `Retained decisions disappeared during audit for ${date}` })
     }
-    return { entries, calendars, exits, unverifiedDecisions, entryBindings }
+    return {
+      entries,
+      calendars,
+      exits,
+      unverifiedDecisions,
+      entryBindings,
+      decisions,
+      strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
+      nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
+    }
   })
 
 const readController = (
@@ -232,9 +275,11 @@ const readController = (
   date: string,
   { startAt, endAt }: typeof CutRow.Type,
   refs: readonly (typeof ControllerRef.Type)[],
+  calendar: typeof Calendar.Type,
 ) =>
   Effect.gen(function* () {
     const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
       const expected = new Map(batch.map(({ id, version }) => [id, version]))
@@ -242,14 +287,16 @@ const readController = (
         sql`
           WITH projected AS (
             SELECT e.observation_id,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
-              CASE WHEN r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
+              CASE WHEN r.active AND r.expected_session->>'date'=${calendar === null ? date : null}
+                THEN r.expected_session END AS "expectedSession",
+              CASE WHEN e.recorded_at>=${startAt} AND r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
                 THEN r.completed_at::timestamptz END AS completed
             FROM execution_controller_observations e
-            CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb)
+            CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb,active boolean,expected_session jsonb)
             WHERE e.observation_id=ANY(${batch.map(({ id }) => id)}::bigint[])
           )
           SELECT jsonb_build_object('id',observation_id::text,'version',version) AS observation,
-            controller_key || ':' || receipt AS id,
+            controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
             coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
@@ -258,10 +305,20 @@ const readController = (
           FROM projected ORDER BY observation_id
         `.pipe(read(ControllerRow)),
       )
-      for (const { observation, id, at, inWindow, ...pass } of rows) {
+      for (const { observation, id, at, inWindow, expectedSession: schedule, ...pass } of rows) {
         if (expected.get(observation.id) !== observation.version)
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
+        if (schedule !== null) {
+          if (
+            expectedSession !== null &&
+            (expectedSession.firstObservationAt !== schedule.firstObservationAt ||
+              expectedSession.submissionCutoffAt !== schedule.submissionCutoffAt ||
+              expectedSession.submissionOpenAt !== schedule.submissionOpenAt)
+          )
+            return yield* new AuditScopeError({ message: `Conflicting controller schedules for ${date}` })
+          expectedSession = schedule
+        }
         if (id === null || at === null) continue
         // Later copies take precedence, including a copy whose completion is outside the session cut.
         passes.set(id, inWindow ? { at, ...pass } : null)
@@ -269,7 +326,10 @@ const readController = (
       if (expected.size > 0)
         return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
     }
-    return [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }]))
+    return {
+      expectedSession,
+      controller: [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }])),
+    }
   })
 
 const readSession = (
@@ -310,9 +370,12 @@ const readSession = (
     )
       return yield* new AuditScopeError({ message: `Conflicting provider regular-session bounds for ${date}` })
 
-    const fills = yield* sql`
+    const timedFills = yield* sql`
       SELECT f.fill_id AS id,f.broker_order_id AS "orderId",f.symbol,f.side,
         f.source_timestamp AS at,
+        CASE WHEN r.recorded_at IS NOT NULL AND e.observed_at IS NOT NULL
+          THEN to_char(greatest(r.recorded_at,e.observed_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        END AS "availableAt",
         f.quantity_atoms::text AS "quantityAtoms",f.price_atoms::text AS "priceAtoms",f.fee_micros::text AS "feeMicros",
         CASE WHEN r.receipt_id IS NOT NULL AND t.account_id=f.account_id AND t.symbol=f.symbol
           AND t.side=f.side AND t.quantity_atoms=f.quantity_atoms AND t.price_atoms=f.price_atoms
@@ -325,7 +388,9 @@ const readSession = (
       LEFT JOIN accounting_receipts r ON r.broker_event_id=f.event_id
       WHERE f.account_id=${account} AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
         AND f.symbol NOT LIKE '%/%'
-    `.pipe(read(Session.fields.fills.value))
+    `.pipe(read(TimedFill))
+    const available = new Map(timedFills.map((f) => [f.id, f.availableAt]))
+    const fills = timedFills.map(({ availableAt: _, ...fill }) => fill)
 
     const storedOrders = yield* sql`
       WITH history AS MATERIALIZED (
@@ -438,10 +503,19 @@ const readSession = (
 
     // Controller payloads are large. Capture their row identities with the ledger before reading the payloads in batches.
     const controllerRefs = yield* sql`
-      SELECT observation_id::text AS id,xmin::text AS version
-      FROM execution_controller_observations
-      WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
-      ORDER BY observation_id
+      WITH retained AS (
+        SELECT observation_id,xmin FROM execution_controller_observations
+        WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
+        UNION ALL
+        -- A complete outage can leave the final prediction from the preceding day as the sole schedule.
+        SELECT prior.* FROM unnest(${calendar === undefined ? controllerKeys : []}::text[]) AS owner(key)
+        CROSS JOIN LATERAL (
+          SELECT observation_id,xmin FROM execution_controller_observations
+          WHERE controller_key=owner.key AND recorded_at<${startAt}
+          ORDER BY recorded_at DESC, observation_id DESC LIMIT 1
+        ) AS prior
+      )
+      SELECT observation_id::text AS id,xmin::text AS version FROM retained ORDER BY observation_id
     `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`
@@ -477,6 +551,7 @@ const readSession = (
       entries,
       orders,
       fills,
+      available,
       controllerRefs,
       observations: observations.map(({ key }) => key),
       postedFeeDebitMicros: fees?.postedFeeDebitMicros ?? '0',
@@ -499,8 +574,8 @@ const readMarket = (
   Effect.gen(function* () {
     const bars = new Map<string, typeof Market.fields.bars.value.Type>()
     const quotes = new Map<string, typeof Market.fields.quotes.value.Type>()
-    for (let offset = 0; offset < observations.length; offset += batchSize) {
-      const batch = observations.slice(offset, offset + batchSize)
+    for (let offset = 0; offset < observations.length; offset += marketBatchSize) {
+      const batch = observations.slice(offset, offset + marketBatchSize)
       const market = yield* auditSnapshot(sql)(
         Effect.gen(function* () {
           const [observed] = yield* sql`
@@ -522,6 +597,8 @@ const readMarket = (
           const quotes = includeQuotes
             ? yield* sql`
       SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
+        (raw->>'bid_size')::double precision AS "bidShares",
+        (raw->>'ask_size')::double precision AS "askShares",
         CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
         CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
       FROM intraday_candidate_observations o
@@ -536,7 +613,10 @@ const readMarket = (
       )
       for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
       for (const row of market.quotes)
-        quotes.set(JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros]), row)
+        quotes.set(
+          JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros, row.bidShares, row.askShares]),
+          row,
+        )
     }
     return { bars: [...bars.values()], quotes: [...quotes.values()] }
   })
@@ -564,7 +644,7 @@ const readControllerKeys = (sql: PgClient.PgClient, account: string, environment
     }),
   )
 
-export const readProfitability = (
+export const readTimedProfitability = (
   sql: PgClient.PgClient,
   account: string,
   dates: readonly string[],
@@ -585,10 +665,10 @@ export const readProfitability = (
         if (initial === null) return null
         const { cut, refs } = initial
         const decisions = yield* readDecisions(sql, account, date, refs)
-        const { observations, controllerRefs, ...session } = yield* auditSnapshot(sql)(
+        const { observations, controllerRefs, available, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
-        const controller = yield* readController(sql, date, cut, controllerRefs)
+        const timing = yield* readController(sql, date, cut, controllerRefs, session.calendar)
         const marketSymbols = [
           ...new Set([
             'QQQ',
@@ -598,11 +678,27 @@ export const readProfitability = (
           ]),
         ]
         const market = yield* readMarket(sql, date, cut, observations, marketSymbols, session.orders.length > 0)
-        return { ...session, controller, market }
+        return {
+          session: { ...session, ...timing, market },
+          clocks: {
+            available,
+            decisions: decisions.decisions,
+            nextOpen: decisions.nextOpen,
+            strategyProtocol: decisions.strategyProtocol,
+          },
+        }
       }),
     )
+    const rows = sessions.filter((row) => row !== null)
     return {
-      schemaVersion: 'bayn.live-profitability-evidence.v1' as const,
-      sessions: sessions.filter((row) => row !== null),
+      input: {
+        schemaVersion: 'bayn.live-profitability-evidence.v3' as const,
+        sessions: rows.map((row) => row.session),
+      },
+      clocks: new Map(rows.map((row) => [row.session.date, row.clocks])),
     }
   })
+
+// Keep the sidecar out of the immutable v3 audit evidence and qualification hashes.
+export const readProfitability = (...args: Parameters<typeof readTimedProfitability>) =>
+  readTimedProfitability(...args).pipe(Effect.map(({ input }) => input))

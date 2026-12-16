@@ -22,6 +22,7 @@ const defaultConcurrency = {
   perAgent: 5,
   cluster: 100,
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
+  uncappedAgents: new Set<string>(),
 }
 
 const makeJobRun = (name: string, namespace = 'agents', status: Record<string, unknown> = {}) => ({
@@ -576,6 +577,7 @@ describe('agents controller startup resync', () => {
       namespace: 'agents',
       agentName: 'agent',
       idempotencyKey: 'receipt',
+      agentRunUid: 'done-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })
@@ -655,6 +657,7 @@ describe('agents controller startup resync', () => {
       namespace,
       agentName: 'agent',
       idempotencyKey: 'relist-receipt',
+      agentRunUid: 'idem-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })
@@ -715,6 +718,7 @@ describe('agents controller startup resync', () => {
       namespace,
       agentName: 'agent',
       idempotencyKey: 'startup-expired-receipt',
+      agentRunUid: 'expired-idem-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })

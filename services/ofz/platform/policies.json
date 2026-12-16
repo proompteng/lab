@@ -27,6 +27,38 @@
       ]
     },
     {
+      "kind": "agents.provider",
+      "nativeType": "agents_provider",
+      "workspaceScoped": false,
+      "adminManaged": true,
+      "relations": [
+        {
+          "name": "user",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "delegator",
+          "subjects": ["human"]
+        },
+        {
+          "name": "interactive_user",
+          "subjects": ["human"]
+        },
+        {
+          "name": "administrator",
+          "subjects": ["human"]
+        },
+        {
+          "name": "user_workspace",
+          "subjects": ["workspace"]
+        },
+        {
+          "name": "delegator_workspace",
+          "subjects": ["workspace"]
+        }
+      ]
+    },
+    {
       "kind": "agents.target",
       "nativeType": "agents_target",
       "workspaceScoped": true,
@@ -61,6 +93,29 @@
         },
         {
           "name": "canceller_workspace",
+          "subjects": ["workspace"]
+        }
+      ]
+    },
+    {
+      "kind": "atuin.history",
+      "nativeType": "atuin_history",
+      "workspaceScoped": true,
+      "relations": [
+        {
+          "name": "reader",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "contributor",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "reader_workspace",
+          "subjects": ["workspace"]
+        },
+        {
+          "name": "contributor_workspace",
           "subjects": ["workspace"]
         }
       ]
@@ -119,6 +174,32 @@
       "permission": "manage_grants"
     },
     {
+      "id": "agents.provider.use",
+      "resourceKind": "agents.provider",
+      "permission": "use",
+      "grantRelation": "user",
+      "workspaceGrantRelation": "user_workspace"
+    },
+    {
+      "id": "agents.provider.delegate",
+      "resourceKind": "agents.provider",
+      "permission": "delegate",
+      "grantRelation": "delegator",
+      "workspaceGrantRelation": "delegator_workspace"
+    },
+    {
+      "id": "agents.provider.interactive",
+      "resourceKind": "agents.provider",
+      "permission": "interactive",
+      "grantRelation": "interactive_user"
+    },
+    {
+      "id": "agents.provider.administer",
+      "resourceKind": "agents.provider",
+      "permission": "administer",
+      "grantRelation": "administrator"
+    },
+    {
       "id": "agents.runs.read",
       "permission": "read",
       "grantRelation": "reader",
@@ -145,6 +226,20 @@
       "grantRelation": "canceller",
       "workspaceGrantRelation": "canceller_workspace",
       "resourceKind": "agents.target"
+    },
+    {
+      "id": "atuin.commands.read",
+      "permission": "read",
+      "grantRelation": "reader",
+      "workspaceGrantRelation": "reader_workspace",
+      "resourceKind": "atuin.history"
+    },
+    {
+      "id": "atuin.commands.contribute",
+      "permission": "contribute",
+      "grantRelation": "contributor",
+      "workspaceGrantRelation": "contributor_workspace",
+      "resourceKind": "atuin.history"
     },
     {
       "id": "kubernetes.status.read",

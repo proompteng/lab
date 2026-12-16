@@ -41,8 +41,8 @@ const terms = {
   },
   entryBudgetMicros: '10000000000',
   decidedAtMs: at,
-  cutoffMs: at + 30 * 60000,
-  closeMs: at + 35 * 60000,
+  cutoffMs: at + 60 * 60000,
+  closeMs: at + 65 * 60000,
 }
 const step = (
   state: Result.Result.Success<ReturnType<typeof createMatchedLifecycle>>,
@@ -99,7 +99,7 @@ test('missing stop observation remains unresolved even after a flat completed ex
   const missing = Result.getOrThrow(
     stepMatchedLifecycle(entry(), terms, { kind: MatchedEvent.Poll, atMs: at + 5100, quote: undefined }),
   )
-  const deadline = at + 100 + 15 * 60000
+  const deadline = at + 100 + fixture.protocol.maximumHoldingMinutes * 60_000
   const flat = step(step(missing, MatchedEvent.Poll, deadline), MatchedEvent.ExitArrival, deadline + 100)
   expect(flat.portfolio.ledger.positions).toHaveLength(0)
   expect(finishMatchedLifecycle(flat).status).toBe('UNRESOLVED')
@@ -107,7 +107,7 @@ test('missing stop observation remains unresolved even after a flat completed ex
 })
 
 test('maximum hold and close window use the reducing exit lifecycle', () => {
-  const deadline = at + 100 + 15 * 60000
+  const deadline = at + 100 + fixture.protocol.maximumHoldingMinutes * 60_000
   const flat = step(step(entry(), MatchedEvent.Poll, deadline), MatchedEvent.ExitArrival, deadline + 100)
   expect(flat.portfolio.episodes[0]?.reason).toBe(ControlExit.MaximumHold)
   const closed = Result.getOrThrow(

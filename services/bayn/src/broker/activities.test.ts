@@ -2,9 +2,17 @@ import { createHmac } from 'node:crypto'
 
 import { describe, expect, test } from 'bun:test'
 import { Redacted, Result } from 'effect'
+import fc from 'fast-check'
+
+import { checkProperty } from '../testing/property-test-support'
+import { pendingCashFees } from './alpaca/activity-fees'
+import { normalizeFeeActivitiesResult } from './alpaca/normalizers'
 
 import {
+  brokerActivityCursorIsReady,
+  brokerActivitySessionEvidence,
   brokerActivityVersion,
+  decideBrokerActivityEvent,
   brokerActivityCompletionHash,
   brokerActivityRangeRequestHash,
   projectBrokerActivity,
@@ -238,4 +246,126 @@ describe('durable broker activities', () => {
       reason: 'UNSUPPORTED_ACTIVITY',
     })
   })
+
+  test('binds activity session evidence to every causal cursor and session field and requires completion proof for readiness', () => {
+    const base = {
+      sourceRevision: session.sourceRevision,
+      cursor: cursor(4),
+      completionHash: 'f'.repeat(64),
+      sessionId: session.sessionId,
+      requestId: session.requestId,
+    }
+    const baseHash = brokerActivitySessionEvidence(base)
+    expect(baseHash).toMatch(/^[a-f0-9]{64}$/)
+    expect(brokerActivitySessionEvidence({ ...base, sourceRevision: 'b'.repeat(40) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: cursor(5) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: null })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, cursor: 'empty' })).not.toBe(
+      brokerActivitySessionEvidence({ ...base, cursor: null }),
+    )
+    expect(brokerActivitySessionEvidence({ ...base, completionHash: 'e'.repeat(64) })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, sessionId: 'reconnected-session' })).not.toBe(baseHash)
+    expect(brokerActivitySessionEvidence({ ...base, requestId: 'reconnected-request' })).not.toBe(baseHash)
+
+    const readyCursor = {
+      cursor: cursor(4),
+      caughtUp: true,
+      replayFromId: cursor(0),
+      replayUntilId: cursor(9),
+      completionHash: 'f'.repeat(64),
+      fillFeeComplete: true,
+      sessionId: session.sessionId,
+      requestId: session.requestId,
+      sourceRevision: session.sourceRevision,
+      fresh: true,
+    }
+    expect(brokerActivityCursorIsReady(readyCursor, session.sourceRevision)).toBe(true)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, completionHash: null }, session.sourceRevision)).toBe(false)
+    expect(
+      brokerActivityCursorIsReady({ ...readyCursor, sourceRevision: 'b'.repeat(40) }, session.sourceRevision),
+    ).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, caughtUp: false }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, fillFeeComplete: false }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, sessionId: null }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, requestId: null }, session.sourceRevision)).toBe(false)
+    expect(brokerActivityCursorIsReady({ ...readyCursor, fresh: false }, session.sourceRevision)).toBe(false)
+  })
+})
+
+test('property: replayed fee and trade deliveries cannot multiply or satisfy distinct cash witnesses', () => {
+  checkProperty(
+    'cash-fee-delivery',
+    fc.property(
+      fc.array(
+        fc.record({
+          cents: fc.integer({ min: 1, max: 10 }),
+          date: fc.constantFrom(...(['2026-11-19', '2026-11-20', '2026-11-21'] as const)),
+          posted: fc.boolean(),
+        }),
+        { minLength: 1, maxLength: 12 },
+      ),
+      fc.array(fc.nat(), { minLength: 1, maxLength: 24 }),
+      (rows, retries) => {
+        const fees = rows.map(({ cents, date }, i) => ({
+          id: ref(i + 1),
+          date,
+          activity_type: 'FEE' as const,
+          net_amount: '-0.' + String(cents).padStart(2, '0'),
+        }))
+        const events = [
+          trade(1, 100, 'fill'),
+          event({ activity_type: 'DIV', event_id: cursor(2), ref_id: ref(101) }),
+          ...fees.map((fee, i) =>
+            event({
+              ...fee,
+              event_id: cursor(i + 3),
+              ref_id: fee.id,
+              status: 'executed',
+              currency: 'USD',
+              details: { system_date: fee.date },
+            }),
+          ),
+        ]
+        const seen = new Map<string, string>()
+        const counts = new Map<string, number>()
+        const state = {
+          cursor: null as string | null,
+          caughtUp: true,
+          replayFromId: null,
+          replayUntilId: null,
+          fillFeeComplete: true,
+          ...session,
+        }
+        for (const delivery of [...events, ...retries.map((i) => events[i % events.length]!)]) {
+          const previous = seen.get(delivery.sourceEventId)
+          const retained = previous === undefined ? undefined : { sourceEventHash: previous, equivalentContent: false }
+          const decision = Result.getOrThrow(decideBrokerActivityEvent(state, delivery, retained, true))
+          if (previous !== undefined) {
+            expect(decision._tag).toBe('Replay')
+            expect(
+              Result.isFailure(
+                decideBrokerActivityEvent(state, { ...delivery, contentHash: sha256('changed') }, retained, true),
+              ),
+            ).toBe(true)
+            continue
+          }
+          expect(decision._tag).toBe('Append')
+          seen.set(delivery.sourceEventId, delivery.contentHash)
+          state.cursor = delivery.sourceEventId
+          const projection = projectBrokerActivity(delivery)
+          expect(projection._tag).toBe(
+            delivery.activityType === 'FEE' ? 'Fee' : delivery.activityType === 'TRD' ? 'Fill' : 'CanonicalOnly',
+          )
+          if (projection._tag === 'Fee') counts.set(projection.feeKey, (counts.get(projection.feeKey) ?? 0) + 1)
+        }
+        const observed = Result.getOrThrow(normalizeFeeActivitiesResult(fees, accountId)).map((value) => ({
+          value,
+          evidence: { observedAt: at, status: 200, requestId: 'fees', contentHash: sha256(value.activityId) },
+        }))
+        const available = observed.filter((_, i) => rows[i]!.posted)
+        expect(pendingCashFees(counts, available.toReversed(), at)).toBe(rows.length - available.length)
+        expect(pendingCashFees(counts, observed, at)).toBe(0)
+      },
+    ),
+  )
 })

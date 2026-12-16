@@ -5,7 +5,7 @@ import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { canonicalHashV1Result } from '../hash'
 import { jevMarketForSymbol } from '../jev/markets'
 import { jevEntryQuoteExclusion } from '../jev/trading-signals'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
 import { isContinuousMarket, observationSession } from '../market-hours'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { PolicySchema } from '../risk'
@@ -125,24 +125,30 @@ const hurdleRecord = (proxy: bigint, cost: bigint, principal: bigint) => ({
   projectedEntryNotionalMicros: String(principal),
 })
 
-export const capitalAblationDefinition = {
-  schemaVersion: 'bayn.capital-ablation-definition.v1',
-  baseline: `Frozen native ${defaultJevProtocolDocument.schemaVersion} algorithm + Jev entry choices; one cash portfolio per arm and scenario.`,
-  candidate:
-    'After the same Jev decision, require native lookback price return times projected entry notional to exceed an immediate quote-based round-trip loss, allocated inference and operating expense, and the frozen margin. Momentum is an uncalibrated proxy, never expected payoff or a win probability.',
-  management: 'Common five-second mechanical stop/maximum-hold exits with persistent reducing IOC retries.',
-  costAccounting:
-    'Fees book only through the replay ledger. Spread and slippage are embedded in fill prices. Hurdle estimates are never booked. Inference and operating allocations charge every retained opportunity in both arms, including busy, rejected, late and abstaining decisions; they do not debit broker cash.',
-  risk: 'One shared position and cash balance across both markets; v5 capital weights and frozen order/exposure/cash caps. New York daily turnover, loss and peak drawdown guards; reserve entry plus expected exit turnover. Exits continue after entry guards bind.',
-  limitations: [
-    'DEVELOPMENT_SCENARIO, never held-out proof, strategy qualification or trading authority.',
-    'Retained flat-entry opportunities are endogenous: opportunities absent while the recorder strategy held inventory remain unknown. Both arms see exactly the supplied population.',
-    'Frozen Jev responses are not regenerated for counterfactual cash, inventory or account context. Mechanical exits isolate entry admission; this is not a replay of native Jev position management.',
-    'Opening cash, initially zero turnover, flat inventory, and policy limits are frozen scenario inputs, not a reconstructed live account. No pending broker orders or external cash flows are modeled.',
-    'Tariffs, crypto fee multipliers, capacity, slippage and routing are declared scenarios, never account fee-tier or executable-capacity claims. Inference timing and native evidence remain observed and are not accelerated.',
-    'Drawdown is sampled at event/poll times using fresh bids and known allocated costs; it is not a continuous or liquidation-fee-adjusted drawdown. Missing marks and unknown expenses withhold the complete metric.',
-  ],
-} as const
+export const capitalPopulationProtocol = (opportunities: readonly CapitalOpportunity[]) =>
+  opportunities[0]?.batch.observation.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    ? retainedJevProtocolV46Document
+    : defaultJevProtocolDocument
+
+export const capitalAblationDefinition = (protocol: ReturnType<typeof capitalPopulationProtocol>) =>
+  ({
+    schemaVersion: 'bayn.capital-ablation-definition.v1',
+    baseline: `Frozen native ${protocol.schemaVersion} algorithm + Jev entry choices; one cash portfolio per arm and scenario.`,
+    candidate:
+      'After the same Jev decision, require native lookback price return times projected entry notional to exceed an immediate quote-based round-trip loss, allocated inference and operating expense, and the frozen margin. Momentum is an uncalibrated proxy, never expected payoff or a win probability.',
+    management: 'Common five-second mechanical stop/maximum-hold exits with persistent reducing IOC retries.',
+    costAccounting:
+      'Fees book only through the replay ledger. Spread and slippage are embedded in fill prices. Hurdle estimates are never booked. Inference and operating allocations charge every retained opportunity in both arms, including busy, rejected, late and abstaining decisions; they do not debit broker cash.',
+    risk: 'One shared position and cash balance across both markets; v5 capital weights and frozen order/exposure/cash caps. New York daily turnover, loss and peak drawdown guards; reserve entry plus expected exit turnover. Exits continue after entry guards bind.',
+    limitations: [
+      'DEVELOPMENT_SCENARIO, never held-out proof, strategy qualification or trading authority.',
+      'Retained flat-entry opportunities are endogenous: opportunities absent while the recorder strategy held inventory remain unknown. Both arms see exactly the supplied population.',
+      'Frozen Jev responses are not regenerated for counterfactual cash, inventory or account context. Mechanical exits isolate entry admission; this is not a replay of native Jev position management.',
+      'Opening cash, initially zero turnover, flat inventory, and policy limits are frozen scenario inputs, not a reconstructed live account. No pending broker orders or external cash flows are modeled.',
+      'Tariffs, crypto fee multipliers, capacity, slippage and routing are declared scenarios, never account fee-tier or executable-capacity claims. Inference timing and native evidence remain observed and are not accelerated.',
+      'Drawdown is sampled at event/poll times using fresh bids and known allocated costs; it is not a continuous or liquidation-fee-adjusted drawdown. Missing marks and unknown expenses withhold the complete metric.',
+    ],
+  }) as const
 
 export const validateCapitalPopulation = (opportunities: readonly CapitalOpportunity[], terms: CapitalTerms) =>
   Result.gen(function* () {
@@ -154,15 +160,14 @@ export const validateCapitalPopulation = (opportunities: readonly CapitalOpportu
       !terms.policy.allowedTimeInForce.includes(TimeInForce.ImmediateOrCancel)
     )
       return yield* fail('Capital ablation requires the existing ten-bp LIMIT/IOC pricing contract')
-    const expectedProtocolHash = yield* canonicalHashV1Result(defaultJevProtocolDocument)
+    const protocol = capitalPopulationProtocol(opportunities)
+    const expectedProtocolHash = yield* canonicalHashV1Result(protocol)
     const ids = new Set<string>()
     for (const { batch, committedAtMs } of opportunities) {
       if (ids.has(batch.plan.batchId)) return yield* fail('Duplicate capital opportunity')
       ids.add(batch.plan.batchId)
       if ((yield* canonicalHashV1Result(batch.observation.protocol)) !== expectedProtocolHash)
-        return yield* fail(
-          `Capital ablation requires the current unmodified ${defaultJevProtocolDocument.schemaVersion}`,
-        )
+        return yield* fail(`Capital ablation requires one unmodified ${protocol.schemaVersion}`)
       if (batch.observation.portfolio.brokerState.account.accountId !== terms.policy.accountId)
         return yield* fail('Capital policy account differs from retained opportunities')
       if (committedAtMs !== null && committedAtMs < Date.parse(batch.decidedAt))

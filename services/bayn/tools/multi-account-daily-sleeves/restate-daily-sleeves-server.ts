@@ -1,5 +1,5 @@
 import { createServer } from 'node:http2'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -37,7 +37,6 @@ import { planMacroCanaryRebalance, submitMacroCanaryOrder } from '@/tools/macro-
 import { runRebalance as runMacroCoreRebalance } from '@/tools/macro-etf-core-runner/runner'
 import {
   baynDailySleevesName,
-  dailySleevesBootstrapProtocol,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
   type PlannedSleeveResult,
@@ -47,7 +46,10 @@ import {
   type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
-import { runScorecard } from '@/tools/reports/scorecard/runner'
+import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
+import { shadowAuditQuotes, shadowIndications, shadowQuotes } from './intraday-shadow/quotes'
+import { makeIntradayShadow } from './intraday-shadow/runtime'
+import { dailyScorecard } from './paper-results'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
   readonly message: string
@@ -161,9 +163,11 @@ export const readPaperExecution = (
   )
 
 const makeLiveDailySleevesRuntime = (accounts: {
+  readonly sourceRevision: string
   readonly macroCoreAccountId: string
   readonly macroCanaryAccountId: string
 }): DailySleevesRuntime => ({
+  sourceRevision: accounts.sourceRevision,
   runCore: async (signal): Promise<SleeveReceiptRecord> => {
     const dir = await mkdtemp(join(tmpdir(), 'bayn-macro-core-'))
     const ranAt = new Date().toISOString()
@@ -301,40 +305,11 @@ const makeLiveDailySleevesRuntime = (accounts: {
     },
   },
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
-    const dir = await mkdtemp(join(tmpdir(), 'bayn-scorecard-'))
     const ranAt = new Date().toISOString()
     try {
-      const coreDir = join(dir, 'core')
-      const canaryDir = join(dir, 'canary')
-      const v3Dir = join(dir, 'macro-v3')
-      await Promise.all([mkdir(coreDir), mkdir(canaryDir), mkdir(v3Dir)])
-      if (receipts.core !== undefined) await writeFile(join(coreDir, 'latest.json'), JSON.stringify(receipts.core))
-      if (receipts.canary !== undefined)
-        await writeFile(join(canaryDir, 'latest.json'), JSON.stringify(receipts.canary))
-      if (receipts.v3 !== undefined) await writeFile(join(v3Dir, 'latest.json'), JSON.stringify(receipts.v3))
-      const outputPath = join(dir, 'scorecard.json')
-      await runWithLayer(
-        runScorecard([
-          '--postgres',
-          '--macro-core-dir',
-          coreDir,
-          '--macro-canary-dir',
-          canaryDir,
-          '--macro-v3-dir',
-          v3Dir,
-          '--format',
-          'json',
-          '--output',
-          outputPath,
-        ]),
-        signal,
-      )
-      const scorecard = JSON.parse(await readFile(outputPath, 'utf8')) as unknown
-      return { ok: true, ranAt, scorecard }
+      return { ok: true, ranAt, ...(await runWithLayer(dailyScorecard(receipts), signal)) }
     } catch (cause) {
       return { ok: false, ranAt, error: formatError(cause) }
-    } finally {
-      await rm(dir, { recursive: true, force: true })
     }
   },
 })
@@ -344,7 +319,7 @@ const scheduleBootstrapInterval = '5 seconds'
 const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
   Schema.fromJsonString(
     Schema.Struct({
-      protocol: Schema.Literal(dailySleevesBootstrapProtocol),
+      sourceRevision: GitSourceRevisionSchema,
       scheduledFor: UtcSourceTimestampSchema,
       delayMs: NonNegativeIntegerSchema,
       alreadyArmed: Schema.Boolean,
@@ -354,6 +329,7 @@ const decodeScheduleBootstrapAcknowledgement = Schema.decodeUnknownResult(
 
 export const bootstrapSchedule = (
   ingressOrigin: string,
+  sourceRevision: string,
   request: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ) =>
   Effect.gen(function* () {
@@ -377,7 +353,11 @@ export const bootstrapSchedule = (
         Result.isSuccess(outcome) && outcome.success.ok
           ? decodeScheduleBootstrapAcknowledgement(outcome.success.text)
           : null
-      if (acknowledgement !== null && Result.isSuccess(acknowledgement)) {
+      if (
+        acknowledgement !== null &&
+        Result.isSuccess(acknowledgement) &&
+        acknowledgement.success.sourceRevision === sourceRevision
+      ) {
         yield* Effect.logInfo('BaynDailySleeves recurring schedule armed via Restate', {
           attempt,
           ...acknowledgement.success,
@@ -387,7 +367,7 @@ export const bootstrapSchedule = (
       const detail = Result.isFailure(outcome)
         ? outcome.failure.message
         : outcome.success.ok
-          ? `HTTP ${outcome.success.status}: missing compatible ${dailySleevesBootstrapProtocol} acknowledgement`
+          ? `HTTP ${outcome.success.status}: expected schedule acknowledgement from ${sourceRevision}`
           : `HTTP ${outcome.success.status}: ${outcome.success.text.slice(0, 200)}`
       if (attempt === scheduleBootstrapAttempts) {
         return yield* new DailySleevesServerError({
@@ -419,15 +399,35 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     serviceVersion: config.sourceRevision,
   })
   const runtime = makeLiveDailySleevesRuntime({
+    sourceRevision: config.sourceRevision,
     macroCoreAccountId: config.macroCoreAccountId,
     macroCanaryAccountId: config.macroCanaryAccountId,
   })
   const dailySleeves = makeBaynDailySleeves(runtime, telemetry.hooks)
+  const readBudget = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(12_000)])
+  const shadow = makeIntradayShadow(
+    {
+      revision: config.sourceRevision,
+      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
+      closes: (start, end, signal) => runWithLayer(shadowCloses(start, end), readBudget(signal)),
+      bars: (day, after, through, signal) => {
+        const read = shadowBars(day, after, through)
+        // Historical warmup can request two panels per day. Keep it below the shared read limit.
+        return runWithLayer(through === day.minutes - 1 ? read.pipe(Effect.delay(750)) : read, readBudget(signal))
+      },
+      audit: (symbols, after, through, signal) =>
+        runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
+      indications: (names, signal) => runWithLayer(shadowIndications(names), readBudget(signal)),
+      quotes: (symbols, after, through, signal, use) =>
+        runWithLayer(shadowQuotes(symbols, after, through, use), readBudget(signal)),
+    },
+    telemetry.hooks,
+  )
   yield* acquireRestateHttp2Server(
-    createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
+    createServer(restate.createEndpointHandler({ services: [dailySleeves, shadow], identityKeys: [...identityKeys] })),
     config.port,
   )
-  yield* bootstrapSchedule(config.ingressOrigin)
+  yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)
   return yield* Effect.never
 }).pipe(Effect.scoped)
 

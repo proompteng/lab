@@ -19,38 +19,6 @@ type AuditHttpSinkConfig = {
 
 type AuditSinkConfig = { type: 'none' } | { type: 'stdout' } | { type: 'http'; http: AuditHttpSinkConfig }
 
-const DEFAULT_HTTP_TIMEOUT_MS = 2000
-
-const normalizeString = (value: string | undefined) => {
-  const trimmed = value?.trim() ?? ''
-  return trimmed.length > 0 ? trimmed : null
-}
-
-const parseOptionalJsonRecord = (value: string | undefined) => {
-  const trimmed = normalizeString(value)
-  if (!trimmed) return {}
-  try {
-    const parsed = JSON.parse(trimmed) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const output: Record<string, string> = {}
-    for (const [key, raw] of Object.entries(parsed as Record<string, unknown>)) {
-      if (raw == null) continue
-      output[key] = typeof raw === 'string' ? raw : JSON.stringify(raw)
-    }
-    return output
-  } catch {
-    return {}
-  }
-}
-
-const parseOptionalInt = (value: string | undefined) => {
-  const trimmed = normalizeString(value)
-  if (!trimmed) return null
-  const parsed = Number.parseInt(trimmed, 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) return null
-  return parsed
-}
-
 let cachedConfig: AuditSinkConfig | null = null
 
 const resolveConfig = (): AuditSinkConfig => {

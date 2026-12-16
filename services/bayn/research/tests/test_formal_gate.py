@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import pytest
 
-from bayn_research.playground.dev_pack import build_pack, load_daily
+from bayn_research.playground.dev_pack import load_daily
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
 from bayn_research.playground.store import upload_receipt
@@ -31,8 +32,8 @@ def _returns(seed: int, mean: float, amplitude: float) -> list[float]:
     return rows
 
 
-@pytest.fixture
-def evidence():
+@pytest.fixture(scope="module")
+def _evidence_template():
     registry = json.loads(COHORT_REGISTRY.read_bytes())
     registered = registry["records"][0]
     cohort = registered["cohort"]
@@ -69,11 +70,18 @@ def evidence():
         },
         "developmentDates": _dates("2023-01-01", len(candidate)),
         "candidateReturns": candidate,
+        "candidateDailyTurnover": [1.0] * len(candidate),
+        "familyDailyTurnoverMatrix": [[1.0] * len(candidate), [0.6] * len(candidate)],
         "familyReturnMatrix": [candidate, _returns(888, 0, 0.009)],
         "incumbentSleeveReturns": [b0, macro],
         "incumbentPortfolioReturns": [(a + b) / 2 for a, b in zip(b0, macro, strict=True)],
         "totalTrialsEvaluated": 6,
     }, cohort
+
+
+@pytest.fixture
+def evidence(_evidence_template):
+    return copy.deepcopy(_evidence_template)
 
 
 def _write(path, payload):
@@ -115,7 +123,8 @@ def test_formal_cli_matches_exact_typescript_output_and_preserves_dev_only_witne
     assert result["dsr"]["hacDeflatedProbability"] > 0.85
     assert result["logGrowth"]["scalarOrthogonalityPassed"] is True
     assert result["logGrowth"]["netExpectedReturnAtTargetAum"] > 0
-    assert result["logGrowth"]["turnoverWeightedCosts"] is False
+    assert result["logGrowth"]["turnoverWeightedCosts"] is True
+    assert result["logGrowth"]["annualizedTurnover"] == pytest.approx(252)
     assert result["gates"]["capacityPassed"] is True
     assert result["prospectiveSelectorEValue"] is None
     assert result["prospectivePromoted"] is False
@@ -166,6 +175,112 @@ def test_file_inputs_cannot_qualify_an_unattested_candidate(tmp_path, evidence, 
         assert b"QUALIFIED_FOR_AUTHORITY_REVIEW" not in result.stdout
 
 
+@pytest.mark.parametrize("missing", ["both", "candidate", "family", "swapped"])
+def test_direct_discovery_refuses_missing_or_mismatched_turnover(tmp_path, evidence, missing):
+    request, cohort = evidence
+    request.pop("developmentDates")
+    request["registeredCohort"] = cohort
+    if missing == "swapped":
+        request["familyDailyTurnoverMatrix"].reverse()
+    if missing in ("candidate", "both"):
+        request.pop("candidateDailyTurnover")
+    if missing in ("family", "both"):
+        request.pop("familyDailyTurnoverMatrix")
+    path = _write(tmp_path / "direct.json", request)
+    result = subprocess.run(
+        ["bun", "--no-install", str(RUNNER), str(path), "--registry", str(COHORT_REGISTRY)],
+        cwd=REPOSITORY,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert b"turnover" in (result.stderr + result.stdout).lower()
+    assert b'"verdict"' not in result.stdout
+
+
+def test_evaluate_exports_zero_fee_paths_into_formal_eval(tmp_path, evidence, synthetic_pack):
+    from bayn_research.playground import demo
+    from bayn_research.validation.portfolio import OpeningReplay
+
+    payload, _ = evidence
+    data = load_daily(synthetic_pack)
+    dates, symbols, bars = (data["equity_" + key] for key in ("dates", "symbols", "bars"))
+    manifest = payload["manifest"] | {"universe": symbols.tolist()}
+    birth = _write(tmp_path / "birth.json", {"manifest": manifest, "totalTrialsEvaluated": 6})
+    request, receipt = tmp_path / "discovery.json", tmp_path / "receipt.json"
+    cmd = [
+        sys.executable,
+        "-m",
+        "bayn_research.playground.cli",
+        "evaluate",
+        "--pack",
+        str(synthetic_pack.path),
+        "--experiment-id",
+        manifest["candidateId"],
+        "--selected",
+        "reversal",
+        "--output",
+        str(receipt),
+        "--formal-input",
+        str(birth),
+        str(request),
+    ]
+    subprocess.run(cmd, cwd=tmp_path, check=True)
+    report, daily = json.loads(receipt.read_bytes()), json.loads(request.read_bytes())
+    assert report["formal_input_sha256"] == hashlib.sha256(request.read_bytes()).hexdigest()
+    assert "familyDailyTurnoverMatrix" not in report
+    assert daily["developmentDates"] == dates.tolist()
+    assert daily["incumbentSleeveReturns"] == data["baseline"].T.tolist()
+    assert daily["incumbentPortfolioReturns"] == data["baseline"].mean(axis=1).tolist()
+    assert daily["totalTrialsEvaluated"] == 6
+    replay = OpeningReplay(dates, bars)
+    for i, label in enumerate(sorted(demo.TRIALS)):
+        weights, mask = demo.TRIALS[label](dates, symbols, bars, np.ones(len(dates), dtype=bool))
+        path = replay.run(weights, (0,), annual_borrow=0.005, long_only=None, rebalance_mask=mask)
+        np.testing.assert_allclose(daily["familyReturnMatrix"][i], path.returns[0], rtol=0, atol=1e-14)
+        np.testing.assert_allclose(daily["familyDailyTurnoverMatrix"][i], path.turnover[0], rtol=0, atol=1e-14)
+    assert daily["candidateReturns"] == daily["familyReturnMatrix"][1]
+    assert daily["candidateDailyTurnover"] == daily["familyDailyTurnoverMatrix"][1]
+    assert daily["candidateDailyTurnover"][0] == 0
+    result = json.loads(formal_evaluate(request))
+    assert result["logGrowth"]["annualizedTurnover"] == pytest.approx(
+        report["cost_surface"]["0"]["annual_turnover_traded_notional"]
+    )
+    assert result["grantsLiveCapitalAuthority"] is False
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"totalTrialsEvaluated": 1}, "smaller than the family"),
+        ({"candidateReturns": []}, "requires only"),
+        ({"manifest": {"candidateId": "other"}}, "experiment ID"),
+        ({"manifest": {"universe": ["SPY"]}}, "ordered symbols"),
+        ({"manifest": {"parameters": {"packSha256": "a" * 64}}}, "pack and strategy"),
+        ({"manifest": {"parameters": {"strategySourceSha256": "c" * 64}}}, "pack and strategy"),
+    ],
+)
+def test_formal_export_refuses_mismatched_birth_before_simulation(synthetic_pack, change, match):
+    from bayn_research.playground import demo
+
+    manifest = {
+        "candidateId": "TEST",
+        "universe": load_daily(synthetic_pack)["equity_symbols"].tolist(),
+        "parameters": {},
+    } | change.get("manifest", {})
+    with pytest.raises(ValueError, match=match):
+        evaluate(
+            synthetic_pack,
+            demo.TRIALS,
+            selected="momentum",
+            experiment_id="TEST",
+            hypothesis="Synthetic export",
+            git_commit="a" * 40,
+            strategy_sha256="b" * 64,
+            formal={"totalTrialsEvaluated": 6, **change, "manifest": manifest},
+        )
+
+
 def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evidence):
     payload, _ = evidence
     path = tmp_path / "formal.json"
@@ -188,11 +303,14 @@ def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evid
     [
         (lambda p: p["developmentDates"].__setitem__(-1, "2023-12-30"), "exceeds devCutoff"),
         (lambda p: p["developmentDates"].reverse(), "unique, increasing"),
-        (lambda p: p["incumbentSleeveReturns"][1].pop(), "one return per development session"),
+        (lambda p: p["incumbentSleeveReturns"][1].pop(), "one value per development session"),
         (lambda p: p["familyReturnMatrix"].pop(0), "include the selected candidate"),
         (lambda p: p.update(totalTrialsEvaluated=1), "count cannot be smaller"),
         (lambda p: p.update(prospectiveDates=p["developmentDates"]), "independently committed source"),
-        (lambda p: p.update(candidateDailyTurnover=[0.05] * len(p["developmentDates"])), "provided together"),
+        (lambda p: p.pop("candidateDailyTurnover"), "daily turnover"),
+        (lambda p: p.pop("familyDailyTurnoverMatrix"), "daily turnover"),
+        (lambda p: (p.pop("candidateDailyTurnover"), p.pop("familyDailyTurnoverMatrix")), "daily turnover"),
+        (lambda p: p["familyDailyTurnoverMatrix"][1].pop(), "one value per development session"),
         (
             lambda p: p.update(
                 candidateDailyTurnover=[-0.01] * len(p["developmentDates"]),
@@ -243,7 +361,7 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             pass
 
     with HTTPServer(("127.0.0.1", 0), S3) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
             monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
@@ -267,8 +385,8 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             thread.join()
 
 
-def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(synthetic_pack, monkeypatch):
+    pack = synthetic_pack
     daily = load_daily(pack)
     missing = 125
     daily["equity_bars"][missing, 0] = np.nan
@@ -310,3 +428,9 @@ def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(
     assert report["verdict"] == "NO_PROMOTION"
     assert not report["eligible_to_request_sealed"]
     assert report["cost_surface"]["5"]["sharpe"] is not None
+
+
+def test_formal_gate_rejects_a_mismatched_archive_pin(monkeypatch, tmp_path):
+    monkeypatch.setenv("BAYN_RESEARCH_COHORT_REGISTRY_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="configured archive SHA-256"):
+        formal_evaluate(tmp_path / "unopened-request.json")

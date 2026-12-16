@@ -1,0 +1,429 @@
+{{- if .Values.deploymentMcpGateway.enabled -}}
+{{- $config := .Values.deploymentMcpGateway -}}
+{{- $namespace := .Values.namespaceOverride | default .Release.Namespace -}}
+{{- $name := include "agents.deploymentMcpName" . -}}
+{{- $namespaces := splitList "," (include "agents.deploymentMcpNamespaces" .) | uniq -}}
+{{- if has "*" $namespaces -}}
+{{- fail "Deployment MCP requires explicit namespaces for runner identity verification" -}}
+{{- end -}}
+{{- $labels := dict "app.kubernetes.io/name" "agents-deployment-mcp-gateway" "app.kubernetes.io/instance" .Release.Name -}}
+{{- $image := .Values.controllers.image -}}
+{{- $repository := $image.repository | default .Values.image.repository -}}
+{{- $tag := $image.tag | default .Values.image.tag -}}
+{{- $digest := $image.digest | default .Values.image.digest -}}
+{{- if and .Values.imagePolicy.requireDigest (not $digest) -}}
+{{- fail "controllers.image.digest is required for the Deployment MCP gateway when imagePolicy.requireDigest is true" -}}
+{{- end -}}
+{{- $policy := $config.policy | default dict -}}
+{{- $apps := $policy.applications | default list -}}
+{{- $mutationsEnabled := and $config.enableMutations ($policy.enableMutations | default false) -}}
+{{- $argoAppsByNs := dict -}}
+{{- $argoSyncAppsByNs := dict -}}
+{{- $kargoStagesByNs := dict -}}
+{{- $kargoRetryByNs := dict -}}
+{{- $workloadReadNs := list -}}
+{{- range $apps -}}
+{{- $argoNs := .argoNamespace | default "argocd" -}}
+{{- $targetNs := .targetNamespace -}}
+{{- if or (eq $argoNs "*") (eq $targetNs "*") -}}
+{{- fail "Deployment MCP applications must specify explicit non-wildcard namespaces" -}}
+{{- end -}}
+{{- $prevArgo := get $argoAppsByNs $argoNs | default list -}}
+{{- $_ := set $argoAppsByNs $argoNs (uniq (append $prevArgo .name)) -}}
+{{- if and $mutationsEnabled (.allowManualSync | default false) -}}
+{{- $prevSync := get $argoSyncAppsByNs $argoNs | default list -}}
+{{- $_ := set $argoSyncAppsByNs $argoNs (uniq (append $prevSync .name)) -}}
+{{- end -}}
+{{- $workloadReadNs = uniq (append $workloadReadNs $targetNs) -}}
+{{- if .kargoStage -}}
+{{- $kargoNs := .kargoStage.namespace -}}
+{{- if eq $kargoNs "*" -}}
+{{- fail "Deployment MCP kargoStage.namespace must not be wildcard" -}}
+{{- end -}}
+{{- $_ := set $kargoStagesByNs $kargoNs true -}}
+{{- if and $mutationsEnabled (.allowKargoRetry | default false) -}}
+{{- $_ := set $kargoRetryByNs $kargoNs true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $hasGithubSecret := false -}}
+{{- with $config.githubTokenSecretRef -}}
+{{- if .name -}}
+{{- $hasGithubSecret = true -}}
+{{- end -}}
+{{- end -}}
+{{- $hasArgocdSecret := false -}}
+{{- with $config.argocdTokenSecretRef -}}
+{{- if .name -}}
+{{- $hasArgocdSecret = true -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-tokenreview
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- range $runnerNs := $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-identity
+  namespace: {{ $runnerNs }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentruns", "agents", "agentproviders"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-identity
+  namespace: {{ $runnerNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-identity
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+{{- range $argoNs := sortAlpha (keys $argoAppsByNs) }}
+{{- $readApps := sortAlpha (get $argoAppsByNs $argoNs) }}
+{{- $syncApps := sortAlpha (get $argoSyncAppsByNs $argoNs | default list) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-argo
+  namespace: {{ $argoNs }}
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    resourceNames: {{ $readApps | toJson }}
+    verbs: ["get"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    verbs: ["list"]
+{{- if gt (len $syncApps) 0 }}
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    resourceNames: {{ $syncApps | toJson }}
+    verbs: ["patch"]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-argo
+  namespace: {{ $argoNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-argo
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+{{- range $kargoNs := sortAlpha (keys $kargoStagesByNs) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-kargo
+  namespace: {{ $kargoNs }}
+rules:
+  - apiGroups: ["kargo.akuity.io"]
+    resources: ["stages", "freights", "promotions"]
+    verbs: ["get", "list"]
+{{- if get $kargoRetryByNs $kargoNs }}
+  - apiGroups: ["kargo.akuity.io"]
+    resources: ["promotions"]
+    verbs: ["create"]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-kargo
+  namespace: {{ $kargoNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-kargo
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+{{- range $targetNs := sortAlpha $workloadReadNs }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-workload-read
+  namespace: {{ $targetNs }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-workload-read
+  namespace: {{ $targetNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-workload-read
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  replicas: {{ $config.replicaCount }}
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 150
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with ($image.pullSecrets | default .Values.image.pullSecrets) }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: gateway
+          image: "{{ $repository }}:{{ $tag }}{{- if $digest }}@{{ $digest }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy | default .Values.image.pullPolicy }}
+          command: ["bun", "run", "src/deployment-mcp/index.ts"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: AGENTS_MIGRATIONS
+              value: "skip"
+            - name: AGENTS_DB_POOL_MAX
+              value: "2"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agents.databaseSecretName" . }}
+                  key: {{ include "agents.databaseSecretKey" . }}
+            - name: DEPLOYMENT_MCP_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: DEPLOYMENT_MCP_NAMESPACES
+              value: {{ join "," $namespaces | quote }}
+            - name: DEPLOYMENT_MCP_ENABLE_MUTATIONS
+              value: {{ $config.enableMutations | default false | quote }}
+            - name: DEPLOYMENT_MCP_POLICY_JSON
+              value: {{ $policy | toJson | quote }}
+            {{- if .Values.mcpAdditionalRunnerBindings }}
+            - name: AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS
+              value: {{ .Values.mcpAdditionalRunnerBindings | toJson | quote }}
+            {{- end }}
+            {{- if $hasGithubSecret }}
+            - name: DEPLOYMENT_MCP_GITHUB_TOKEN_PATH
+              value: "/var/run/secrets/deployment-mcp-github/token"
+            {{- end }}
+            {{- if $config.argocdApiUrl }}
+            - name: DEPLOYMENT_MCP_ARGOCD_API_URL
+              value: {{ $config.argocdApiUrl | quote }}
+            {{- end }}
+            {{- if $hasArgocdSecret }}
+            - name: DEPLOYMENT_MCP_ARGOCD_TOKEN_PATH
+              value: "/var/run/secrets/deployment-mcp-argocd/token"
+            {{- end }}
+          resources:
+            {{- toYaml $config.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            timeoutSeconds: 8
+          {{- if or $hasGithubSecret $hasArgocdSecret }}
+          volumeMounts:
+            {{- if $hasGithubSecret }}
+            - name: github-token
+              mountPath: /var/run/secrets/deployment-mcp-github
+              readOnly: true
+            {{- end }}
+            {{- if $hasArgocdSecret }}
+            - name: argocd-token
+              mountPath: /var/run/secrets/deployment-mcp-argocd
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or $hasGithubSecret $hasArgocdSecret }}
+      volumes:
+        {{- if $hasGithubSecret }}
+        - name: github-token
+          secret:
+            secretName: {{ $config.githubTokenSecretRef.name | quote }}
+            defaultMode: 292
+            items:
+              - key: {{ $config.githubTokenSecretRef.key | quote }}
+                path: token
+        {{- end }}
+        {{- if $hasArgocdSecret }}
+        - name: argocd-token
+          secret:
+            secretName: {{ $config.argocdTokenSecretRef.name | quote }}
+            defaultMode: 292
+            items:
+              - key: {{ $config.argocdTokenSecretRef.key | quote }}
+                path: token
+        {{- end }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  policyTypes: [Ingress{{ if $config.egress }}, Egress{{ end }}]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: {{ $namespaces | toJson }}
+          podSelector:
+            matchExpressions:
+              - key: agents.proompteng.ai/run-uid
+                operator: Exists
+      ports:
+        - port: 8080
+          protocol: TCP
+  {{- with $config.egress }}
+  egress:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- range $runnerNs := $namespaces }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-runner-egress
+  namespace: {{ $runnerNs }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: agents.proompteng.ai/run-uid
+        operator: Exists
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $labels | nindent 14 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- with $config.runnerEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

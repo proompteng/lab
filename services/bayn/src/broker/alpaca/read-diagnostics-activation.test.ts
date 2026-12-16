@@ -101,6 +101,8 @@ test('broker capture recovery emits diagnostics while native deployment activati
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
           project: async () => {
             throw new Error('diagnostic activation does not project broker source events')
           },
@@ -109,7 +111,7 @@ test('broker capture recovery emits diagnostics while native deployment activati
           poll: (signal) =>
             execute(
               Effect.gen(function* () {
-                const captureBrokerObservation = yield* makeBrokerObservationCapture
+                const captureBrokerObservation = yield* makeBrokerObservationCapture()
                 const snapshot = yield* captureBrokerObservation(
                   read,
                   { generation: 1, startedAt: yield* currentUtcInstant },

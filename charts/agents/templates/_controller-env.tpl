@@ -35,12 +35,20 @@
 - name: AGENTS_MEMORY_MCP_NAMESPACES
   value: {{ include "agents.memoryMcpNamespaces" . | quote }}
 {{- end }}
+{{- if .Values.deploymentMcpGateway.enabled }}
+- name: AGENTS_DEPLOYMENT_MCP_URL
+  value: {{ printf "http://%s.%s.svc.cluster.local:8080/mcp" (include "agents.deploymentMcpName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+- name: AGENTS_DEPLOYMENT_MCP_NAMESPACES
+  value: {{ include "agents.deploymentMcpNamespaces" . | quote }}
+{{- end }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE
   value: {{ .Values.controller.concurrency.perNamespace | default 10 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_AGENT
   value: {{ .Values.controller.concurrency.perAgent | default 5 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_CLUSTER
   value: {{ .Values.controller.concurrency.cluster | default 100 | quote }}
+- name: AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS
+  value: {{ join "," .Values.controller.concurrency.uncappedAgents | quote }}
 {{- if not (hasKey $envVars "AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED") }}
 - name: AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED
   value: {{ .Values.controller.repoConcurrency.enabled | default false | quote }}
@@ -106,9 +114,23 @@
 - name: AGENTS_CONTROLLER_IMAGES_DENIED
   value: {{ .Values.controller.admissionPolicy.images.denied | toJson | quote }}
 {{- end }}
-{{- if and .Values.controller.admissionPolicy.secrets.blocked (gt (len .Values.controller.admissionPolicy.secrets.blocked) 0) }}
+{{- $blockedSecrets := list }}
+{{- range (.Values.controller.admissionPolicy.secrets.blocked | default list) }}
+{{- $blockedSecrets = append $blockedSecrets . }}
+{{- end }}
+{{- if and .Values.memoryMcpGateway.enabled .Values.memoryMcpGateway.researchWriterSecretRef .Values.memoryMcpGateway.researchWriterSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.memoryMcpGateway.researchWriterSecretRef.name }}
+{{- end }}
+{{- if and .Values.deploymentMcpGateway.enabled .Values.deploymentMcpGateway.githubTokenSecretRef .Values.deploymentMcpGateway.githubTokenSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.deploymentMcpGateway.githubTokenSecretRef.name }}
+{{- end }}
+{{- if and .Values.deploymentMcpGateway.enabled .Values.deploymentMcpGateway.argocdTokenSecretRef .Values.deploymentMcpGateway.argocdTokenSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.deploymentMcpGateway.argocdTokenSecretRef.name }}
+{{- end }}
+{{- $blockedSecrets = uniq $blockedSecrets }}
+{{- if gt (len $blockedSecrets) 0 }}
 - name: AGENTS_CONTROLLER_BLOCKED_SECRETS
-  value: {{ .Values.controller.admissionPolicy.secrets.blocked | toJson | quote }}
+  value: {{ $blockedSecrets | toJson | quote }}
 {{- end }}
 {{- $vcsProvidersEnabled := true }}
 {{- if and (hasKey .Values "controller") (hasKey .Values.controller "vcsProviders") (hasKey .Values.controller.vcsProviders "enabled") }}

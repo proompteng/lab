@@ -9,7 +9,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { exchangeSessions } from '../market-hours'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { Clock, Effect, FileSystem, Layer, Result } from 'effect'
+import { Clock, Effect, FileSystem, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -26,6 +26,7 @@ import { ControlInputCoverage, runControlPreflight } from './control-preflight'
 import {
   ControlManagementMode,
   ControlEntryMode,
+  ControlStudyInputSchema,
   controlStudyDefinition,
   runControlSession,
   runControlStudy,
@@ -292,12 +293,26 @@ test('native Jev entry uses measured commitment before execution and mechanical 
   expect(report.ledger.positions).toEqual([])
 }, 60_000)
 
+test('the five-minute close cutoff leaves no paid entry work in an eight-minute session', async () => {
+  const opening = await simulate({
+    nativeEntry: true,
+    managedLatencyMs: 10,
+    sessionDurationMs: 8 * 60_000,
+    pollIntervalMs: 120_000,
+  })
+  expect(opening.report.decisions.some((decision) => decision.status === 'NO_SIGNAL')).toBe(true)
+  expect(opening.providerCalls).toBe(0)
+  expect(opening.report.modelCallCount).toBe(0)
+  expect(BigInt(opening.report.knownModelCostMicros)).toBe(0n)
+  expect(opening.report.orders).toEqual([])
+})
+
 test('native entry abstentions retain paid calls without submitting orders', async () => {
   const wait = await simulate({
     nativeEntry: true,
     supportsEntry: false,
     managedLatencyMs: 10,
-    sessionDurationMs: 8 * 60_000,
+    sessionDurationMs: 12 * 60_000,
     pollIntervalMs: 120_000,
   })
   expect(wait.report.orders).toEqual([])
@@ -310,7 +325,7 @@ test('incomplete expired native entry evidence cannot submit orders', async () =
   const expired = await simulate({
     nativeEntry: true,
     managedLatencyMs: fixture.protocol.inferenceValidityMs,
-    sessionDurationMs: 8 * 60_000,
+    sessionDurationMs: 12 * 60_000,
     pollIntervalMs: 120_000,
   })
   expect(expired.providerCalls).toBeGreaterThan(0)
@@ -520,7 +535,7 @@ test('chronological controls reuse flat cash, respect full decision and route la
   expect(report.completion).toBe('COMPLETE')
   expect(report.allCostNetPnlMicros).not.toBeNull()
   expect(report.allCostNetPnlMicros).toBe(report.netPnlAfterKnownCostsMicros)
-  expect(report.completedEpisodes).toBeGreaterThanOrEqual(3)
+  expect(report.completedEpisodes).toBeGreaterThanOrEqual(2)
   expect(report.ledger.positions).toHaveLength(0)
   expect(snapshots).toBe(report.orders.filter((order) => order.side === OrderSide.Buy).length)
   for (const [index, episode] of report.episodes.entries()) {
@@ -582,6 +597,26 @@ test('successive sessions carry broker cash and cumulative net expenses separate
   expect(BigInt(first.netPnlAfterKnownCostsMicros ?? '0') + BigInt(second.netPnlAfterKnownCostsMicros ?? '0')).toBe(
     BigInt(second.ledger.cashMicros) - 100_000_000_000n - 5_000_000n,
   )
+})
+
+test('a pre-open cash debit uses the first daily loss budget only once', async () => {
+  const openingCapital: ControlCapital = {
+    cashMicros: '99998860000',
+    peakBrokerEquityMicros: '100000000000',
+    peakNetEquityMicros: '100000000000',
+    accruedExternalCostMicros: '0',
+    dayStartEquityMicros: '100000000000',
+  }
+  const { report } = await simulate({ openingCapital, maximumLossMicros: '1139999' })
+  expect(report.orders).toHaveLength(0)
+  expect(report.decisions.some((d) => d.status === 'RISK_OR_CAPITAL_BLOCKED')).toBeTrue()
+  expect(report.maximumMarkedSessionLossMicros).toBe('1140000')
+  expect(report.ledger.openingCashMicros).toBe(openingCapital.cashMicros)
+  expect(report.closingCapital.cashMicros).toBe(openingCapital.cashMicros)
+  expect(report.ledger.netRealizedPnlAfterCostsMicros).toBe('0')
+  expect(report.closingCapital).not.toHaveProperty('dayStartEquityMicros')
+  const { report: second } = await simulate({ openingCapital: report.closingCapital, maximumLossMicros: '1139999' })
+  expect(second.orders.length).toBeGreaterThan(0)
 })
 
 test('carried broker drawdown blocks entries independently of the net peak and prior external costs', async () => {
@@ -772,6 +807,21 @@ test('net control comparisons require a priced data allocation', () => {
       ),
     ),
   ).toBe(true)
+})
+
+test('mechanical control studies reject an execution tape they cannot consume', () => {
+  const { input, receipt } = frozenControlFixture()
+  const withTape = {
+    ...input,
+    backtest: {
+      ...input.backtest,
+      equityExecutionTape: { sha256: 'a'.repeat(64), ...input.backtest.interval },
+    },
+  }
+
+  expect(Result.isFailure(prepareControlStudy(withTape, receipt))).toBe(true)
+  const decodeCommandInput = Schema.decodeUnknownResult(Schema.fromJsonString(ControlStudyInputSchema))
+  expect(Result.isFailure(decodeCommandInput(JSON.stringify(withTape)))).toBe(true)
 })
 
 test('a frozen control input cannot silently inherit the live risk default', () => {

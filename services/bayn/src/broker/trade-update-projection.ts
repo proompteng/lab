@@ -59,6 +59,7 @@ export enum BrokerStreamReconciliationReason {
   InvalidFrame = 'INVALID_FRAME',
   UnsupportedEvent = 'UNSUPPORTED_EVENT',
   MissingIntent = 'MISSING_INTENT',
+  ProtectionBindingPending = 'PROTECTION_BINDING_PENDING',
   InvalidOrder = 'INVALID_ORDER',
   InvalidFill = 'INVALID_FILL',
   ProjectionConflict = 'PROJECTION_CONFLICT',
@@ -178,7 +179,29 @@ export const projectBrokerTradeUpdate = (
       nativeOrder.orderType !== (role === 'stop_loss' ? 'stop_limit' : 'limit')
     )
       return reconcile(notification, BrokerStreamReconciliationReason.MissingIntent)
-    if (protectionOrder === undefined)
+    const candidate = unboundOrder.success.order
+    const quantity = nativeOrder.quantityAtoms
+    const matchesProtectedTerms = (candidateBinding: IntentBinding): boolean => {
+      const terms = candidateBinding.protection
+      const expectedQuantity = candidateBinding.quantityAtoms
+      return (
+        terms !== undefined &&
+        !isStopProtection(terms) &&
+        candidateBinding.symbol === candidate.symbol &&
+        candidate.side === (isEquityShortProtection(terms) ? 'BUY' : 'SELL') &&
+        quantity !== undefined &&
+        expectedQuantity !== undefined &&
+        BigInt(quantity) > 0n &&
+        BigInt(quantity) <= BigInt(expectedQuantity) &&
+        nativeOrder.orderClass === (isBracketProtection(terms) ? 'bracket' : 'oco') &&
+        nativeOrder.limitPriceMicros ===
+          (role === 'stop_loss' ? terms.stopLimitPriceMicros : terms.profitLimitPriceMicros) &&
+        nativeOrder.stopPriceMicros === (role === 'stop_loss' ? terms.stopPriceMicros : undefined)
+      )
+    }
+    if (protectionOrder === undefined) {
+      if (!bindings.some(matchesProtectedTerms))
+        return reconcile(notification, BrokerStreamReconciliationReason.MissingIntent)
       return {
         _tag: 'ProtectionBindingRequired',
         eventId: notification.eventId,
@@ -194,34 +217,21 @@ export const projectBrokerTradeUpdate = (
           data.price === undefined &&
           data.qty === undefined,
       }
-    const inherited = bindings.filter((candidate) => candidate.intentId === protectionOrder.intentId)
+    }
+    const inherited = bindings.filter((candidateBinding) => candidateBinding.intentId === protectionOrder.intentId)
     binding = inherited.length === 1 ? inherited[0] : undefined
-    const terms = binding?.protection
-    const quantity = nativeOrder.quantityAtoms
-    const expectedQuantity = binding?.quantityAtoms
-    const candidate = unboundOrder.success.order
     if (
       binding === undefined ||
-      terms === undefined ||
-      isStopProtection(terms) ||
+      !matchesProtectedTerms(binding) ||
       protectionOrder.parentBrokerOrderId === undefined ||
       protectionOrder.brokerOrderId === protectionOrder.parentBrokerOrderId ||
       protectionOrder.accountId !== candidate.accountId ||
       protectionOrder.brokerOrderId !== candidate.brokerOrderId ||
       protectionOrder.clientOrderId !== candidate.clientOrderId ||
       protectionOrder.symbol !== candidate.symbol ||
-      binding.symbol !== candidate.symbol ||
       protectionOrder.side !== candidate.side ||
-      candidate.side !== (isEquityShortProtection(terms) ? 'BUY' : 'SELL') ||
       protectionOrder.orderType !== candidate.orderType ||
-      protectionOrder.timeInForce !== candidate.timeInForce ||
-      quantity === undefined ||
-      expectedQuantity === undefined ||
-      BigInt(quantity) > BigInt(expectedQuantity) ||
-      nativeOrder.orderClass !== (isBracketProtection(terms) ? 'bracket' : 'oco') ||
-      nativeOrder.limitPriceMicros !==
-        (role === 'stop_loss' ? terms.stopLimitPriceMicros : terms.profitLimitPriceMicros) ||
-      nativeOrder.stopPriceMicros !== (role === 'stop_loss' ? terms.stopPriceMicros : undefined)
+      protectionOrder.timeInForce !== candidate.timeInForce
     )
       return reconcile(notification, BrokerStreamReconciliationReason.InvalidOrder)
     parentBrokerOrderId = protectionOrder.parentBrokerOrderId

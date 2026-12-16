@@ -57,7 +57,26 @@ const unchanged = (known: JevExitTarget['evidence']['portfolio']['brokerState'][
   known.accountId === current.accountId &&
   known.symbol === current.symbol &&
   known.side === (current.side === BrokerOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell) &&
+  known.orderType === current.orderType.toUpperCase() &&
+  known.timeInForce === current.timeInForce.toUpperCase() &&
+  known.quantityAtoms === current.quantityAtoms &&
+  known.limitPriceMicros === current.limitPriceMicros &&
+  known.stopPriceMicros === current.stopPriceMicros &&
   known.filledQuantityAtoms === current.filledQuantityAtoms
+
+const currentOrder = (order: Order, observedAt: string, command: NativeProtectionCancelCommand) => {
+  if (order.observedAt !== observedAt) return false
+  const asOf = Date.parse(observedAt)
+  for (const at of [order.createdAt, order.updatedAt, order.filledAt, order.canceledAt]) {
+    if (at !== undefined && !(Date.parse(at) <= asOf)) return false
+  }
+  if (order.brokerOrderId !== command.brokerOrderId) return true
+  const canceled = order.canceledAt ?? order.updatedAt
+  // A partially consumed stop needs positive evidence of a post-request cancellation.
+  return canceled === undefined
+    ? order.filledQuantityAtoms === '0'
+    : Date.parse(canceled) >= Date.parse(command.requestedAt)
+}
 
 type ReleaseEvent =
   | {
@@ -164,7 +183,13 @@ export const readProtectionRelease = (
       !state.orders.some(
         (order) =>
           order.intentId !== command.intentId &&
-          ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status),
+          ![
+            OrderStatus.Filled,
+            OrderStatus.Canceled,
+            OrderStatus.Expired,
+            OrderStatus.Rejected,
+            OrderStatus.Replaced,
+          ].includes(order.status),
       ) &&
       known.some(({ brokerOrderId }) => brokerOrderId === command.brokerOrderId)
     const basisChecked = getNextSnapshot(protectionReleaseMachine, initialTransition(protectionReleaseMachine)[0], {
@@ -203,6 +228,7 @@ export const readProtectionRelease = (
         group.every(
           (order) =>
             terminalBrokerStatuses.has(order.status) &&
+            currentOrder(order, root.evidence.observedAt, command) &&
             order.replacedBy === undefined &&
             order.replaces === undefined &&
             known.some((member) => unchanged(member, order)) &&
@@ -229,6 +255,10 @@ export const readProtectionRelease = (
       }),
       unchanged:
         [account, openOrders, positions].every(({ evidence }) => evidence.observedAt >= root.evidence.observedAt) &&
+        account.value.observedAt === account.evidence.observedAt &&
+        positions.value.every(
+          (p) => p.observedAt === positions.evidence.observedAt && p.accountId === command.accountId,
+        ) &&
         account.value.id === command.accountId &&
         account.value.cashMicros === state.account.cashMicros &&
         openOrders.value.length === 0 &&

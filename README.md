@@ -15,7 +15,7 @@ The repository centers on:
 ### Apps
 
 - `apps/` mixes browser apps, desktop apps, runtime services, and a few templates/config-only directories
-- `apps/landing`: Next.js marketing site backed by the shared Convex project in `packages/backend`
+- `apps/landing`: Next.js site, Tengri desktop and workspace administration
 - `apps/app`: TanStack Start control-plane UI
 - `apps/cms`: Payload CMS for landing content
 - `apps/docs`: Fumadocs-based documentation app
@@ -27,7 +27,7 @@ The repository centers on:
 
 ### Shared packages
 
-- `packages/backend`: Convex backend, codegen, and seed flows used by frontend apps
+- `packages/backend`: Standalone Convex functions, codegen and seed tools
 - `packages/scripts`: typed Bun deploy/build/reseal automation used across services
 - `packages/temporal-bun-sdk`: Temporal SDK and examples for Bun-based workers
 - `packages/codex`: Codex client/runtime package
@@ -57,7 +57,6 @@ TigerBeetle operator code lives in the standalone `proompteng/tigresse` reposito
 - `proto/`, `schemas/`: shared contracts and schema assets
 - `docs/`: design docs, runbooks, incidents, and architecture references; start with `docs/README.md` and
   `docs/documentation-authority.md` before treating dated designs as current truth
-- `skills/`: reusable agent skills
 
 ## Quick Start
 
@@ -91,9 +90,7 @@ staged files. Pushes run the same workspace lint as CI.
 Common entry points from the repo root:
 
 ```bash
-# Landing site + shared Convex backend
-bun run dev:setup:convex
-bun run seed:models
+# Landing site
 bun run dev:landing
 
 # Control-plane UI
@@ -105,7 +102,8 @@ bun run dev:cms
 # Docs app
 bun run dev:docs
 
-# Convex backend only
+# Convex backend
+bun run dev:setup:convex
 bun run dev:convex
 ```
 
@@ -177,7 +175,6 @@ pending fail-closed removal in `docs/repository-cleanup-todo.md`; do not use the
 | `proto/`         | Protobuf definitions                                                                                     |
 | `schemas/`       | SQL and schema assets                                                                                    |
 | `scripts/`       | Repository-level helpers                                                                                 |
-| `skills/`        | Agent skill definitions                                                                                  |
 
 ## Recommended Starting Points
 

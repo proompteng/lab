@@ -135,7 +135,7 @@ describe('runner log summary', () => {
 
   it('parses agy-cli runner telemetry logs and status.json without blank fields', () => {
     const commentary = 'Inspecting repository files before editing.'
-    const finalBody = `Implemented Google run dispatch. ${'All agentctl unit checks passed. '.repeat(8)}Opened https://github.com/proompteng/lab/pull/401.`
+    const finalBody = `Implemented agy-ultra run dispatch. ${'All agentctl unit checks passed. '.repeat(8)}Opened https://github.com/proompteng/lab/pull/401.`
     const combined = `${commentary}${finalBody}`
     const usage = {
       inputTokens: 1200,
@@ -189,7 +189,7 @@ describe('runner log summary', () => {
     ].join('\n')
 
     const agyStatus = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       binary: '/usr/local/bin/agy',
       exitCode: 0,
@@ -321,7 +321,7 @@ describe('runner log summary', () => {
 
   it('handles failed agy-cli runs safely without throwing or leaking error payloads', () => {
     const failedStatus = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       exitCode: 1,
       status: 'failed',
@@ -364,7 +364,7 @@ describe('runner log summary', () => {
       },
     })
     const status = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       status: 'succeeded',
       result: {
@@ -400,7 +400,7 @@ describe('runner log summary', () => {
       }),
     ].join('\n')
     const status = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       status: 'succeeded',
       result: {
@@ -413,5 +413,35 @@ describe('runner log summary', () => {
     expect(parsed.assistantMessage).toBe(`${firstChunk}${finalChunk}`)
     expect(parsed.assistantMessageComplete).toBe(true)
     expect(parsed.prUrls).toEqual(['https://github.com/proompteng/lab/pull/515'])
+  })
+
+  it('extracts orchestrator planner, executor, and handoff metadata from agy-cli terminal status', () => {
+    const status = {
+      provider: 'agy-ultra',
+      adapter: 'agy-cli',
+      status: 'succeeded',
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      result: { text: 'Verified Orchestrator Neon.', truncated: false },
+    }
+    const parsed = parseRunLogs('', status)
+    expect(parsed).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      assistantMessage: 'Verified Orchestrator Neon.',
+      assistantMessageComplete: true,
+    })
   })
 })

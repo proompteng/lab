@@ -43,7 +43,8 @@ from bayn_research.experiments.alpha47_protocol import (
     TEST_GROUPS,
     registration,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.discovery import discovery_paths
+from bayn_research.experiments.layout import archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha42 import LEASE_MINUTES
 from bayn_research.experiments.run_alpha47 import OUTPUTS, REGISTRATION, SRC, WORKER_SOURCES
 from bayn_research.models.alpha42_features import (
@@ -81,9 +82,9 @@ def verify_source(binding):
     def git_file(path):
         return subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=ROOT)
 
-    reg = committed_study_bytes(commit, REGISTRATION, cwd=ROOT)
+    reg = committed_study_bytes(archived_revision(), REGISTRATION, cwd=ROOT)
     if hashlib.sha256(reg).hexdigest() != binding["preregistration_sha256"] or json.loads(reg) != registration():
-        raise ValueError("scored commit does not bind the locked ALPHA-47 registration")
+        raise ValueError("CUDA evidence differs from the archived ALPHA-47 registration")
     digest = hashlib.sha256()
     for path in WORKER_SOURCES:
         name = f"{SRC}/bayn_research/{path}"
@@ -252,16 +253,17 @@ def validate(pack_path, inputs, cuda):
     panel = load_panel(inputs / "panel.npz", binding["panel_sha256"])
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
         zero, pooled, coverage = verify_paths(paths, gpu, canonical, panel.dates[WARMUP:])
+        turnover = paths["daily_turnover"]
     with np.load(cuda / "checkpoint.npz", allow_pickle=False) as checkpoint:
         if set(checkpoint.files) != {"embed", "attention", "regime", "gate", "residual", "score", "log_tau"} or any(
             x.shape[0] != 2 * len(SEEDS) or not np.isfinite(x).all() for x in checkpoint.values()
         ):
             raise ValueError("missing finite checkpoint states for the ten trained policies")
-    return panel, gpu, canonical, zero, pooled, coverage
+    return panel, gpu, canonical, zero, pooled, turnover, coverage
 
 
 def evaluate(pack, inputs, cuda, registry, output):
-    panel, gpu, canonical, zero, pooled, coverage = validate(pack, inputs, cuda)
+    panel, gpu, canonical, zero, pooled, turnover, coverage = validate(pack, inputs, cuda)
     binding = gpu["binding"]
     lookup = registry / "registry.json"
     (record,) = read_json(lookup)["records"]
@@ -281,7 +283,7 @@ def evaluate(pack, inputs, cuda, registry, output):
     shy = panel.shy[WARMUP:, 3]
     carry = np.r_[0, shy[1:] / shy[:-1] - 1]
     adv, stock_count = reference_adv(panel.stocks[WARMUP - ADV_SESSIONS : WARMUP])
-    family = pooled[:, COSTS.index(0)].tolist()  # Borrow included; the CLI applies its own capacity costs.
+    family = pooled[:, COSTS.index(0)]
     recursive = {}
     for i, (label, candidate) in enumerate(zip(LABELS, MEMBERS, strict=True)):
         request = output / f"{candidate}.input.json"
@@ -316,8 +318,7 @@ def evaluate(pack, inputs, cuda, registry, output):
                     "evaluationMode": "retrospective-only",
                 },
                 "registeredCohort": cohort,
-                "candidateReturns": family[i],
-                "familyReturnMatrix": family,
+                **discovery_paths(family, turnover, i),
                 "incumbentSleeveReturns": baseline.T.tolist(),
                 "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(LABELS),

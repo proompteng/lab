@@ -62,6 +62,9 @@ describe('Bayn Restate telemetry', () => {
             const telemetry = yield* acquireRestateTelemetry({
               serviceName: 'bayn-execution-controller-test',
               serviceVersion: 'test-version',
+              namespace: 'bayn',
+              podName: 'bayn-execution-controller-test-0',
+              podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
               endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
             })
             const provider = telemetry.hooks[0]
@@ -93,6 +96,14 @@ describe('Bayn Restate telemetry', () => {
       expect(request.body.byteLength).toBeGreaterThan(0)
       expect(Buffer.from(request.body).includes(Buffer.from('bayn-execution-controller-test'))).toBe(true)
       expect(Buffer.from(request.body).includes(Buffer.from('attempt BaynExecutionController/tick'))).toBe(true)
+      for (const attribute of [
+        'k8s.pod.name',
+        'bayn-execution-controller-test-0',
+        'k8s.pod.uid',
+        '30593454-a2df-4b21-a94b-f97d0b89305b',
+      ]) {
+        expect(Buffer.from(request.body).includes(Buffer.from(attribute)), attribute).toBe(true)
+      }
       expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
       if (traceparent === undefined) throw new Error('Restate trace context was not propagated')
       const [, traceId, spanId] = traceparent.split('-')

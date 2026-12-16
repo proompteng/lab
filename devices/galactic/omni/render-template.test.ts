@@ -186,4 +186,26 @@ describe('Omni cluster template secret rendering', () => {
       expect(doc).toContain("oidc-username-prefix: 'oidc:'")
     }
   })
+
+  test('keeps every machine.files[].path entry unique within each machine patch stack', () => {
+    const clusterTemplate = readFileSync(new URL('./cluster-template.yaml', import.meta.url), 'utf8')
+    const documents = clusterTemplate.split('\n---\n')
+    const extractFilePaths = (doc: string): string[] =>
+      [...doc.matchAll(/^\s+path:\s*"?([^"\n]+)"?\s*$/gm)]
+        .map((match) => match[1]?.trim() ?? '')
+        .filter((path) => path.startsWith('/'))
+
+    const sharedPaths = documents
+      .filter((doc) => doc.startsWith('kind: Cluster\n') || doc.startsWith('kind: ControlPlane\n'))
+      .flatMap(extractFilePaths)
+    const machineDocs = documents.filter((doc) => doc.startsWith('kind: Machine\n'))
+    expect(machineDocs.length).toBeGreaterThan(0)
+
+    for (const machineDoc of machineDocs) {
+      const name = machineDoc.match(/^name:\s*(.+)$/m)?.[1]?.trim() ?? 'unknown'
+      const paths = [...sharedPaths, ...extractFilePaths(machineDoc)]
+      const duplicates = paths.filter((path, index) => paths.indexOf(path) !== index)
+      expect(duplicates, `duplicate Talos machine.files[].path on ${name}`).toEqual([])
+    }
+  })
 })

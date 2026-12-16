@@ -5,7 +5,10 @@ const metadata: CodexHistoryPage = {
   type: 'page',
   part: 'thread',
   eventSequence: 10,
-  rawJson: JSON.stringify({ thread: { id: 'thread-one', historyMode: 'paginated', turns: [] }, model: 'gpt-6.2-sol' }),
+  rawJson: JSON.stringify({
+    thread: { id: 'thread-one', historyMode: 'paginated', turns: [] },
+    model: 'gpt-6.3-astra',
+  }),
 }
 const items = (data: unknown[], cursor: string | null, sequence = 20): CodexHistoryPage => ({
   type: 'page',
@@ -45,7 +48,7 @@ test('restores more than 10 MiB across bounded pages without losing items, empty
   expect(restored.itemEventSequences).toEqual({ first: 20, second: 25 })
   const snapshot = JSON.parse(restored.rawJson)
   expect(restored.rawJson.length).toBeGreaterThan(10 * 1024 * 1024)
-  expect(snapshot.model).toBe('gpt-6.2-sol')
+  expect(snapshot.model).toBe('gpt-6.3-astra')
   expect(snapshot.thread.turns[0].items).toEqual([item('first', text).item, item('second', text).item])
   expect(snapshot.thread.turns[1]).toMatchObject({
     id: 'empty-active',
@@ -173,4 +176,20 @@ test('supports the current native legacy-history format through the same streami
     eventSequence: 10,
     itemEventSequences: {},
   })
+})
+
+test('restores a complete recent window and keeps the cursor for older items separate from stream completion', async () => {
+  const page = (cursor: unknown) => ({
+    ...items([], null),
+    rawJson: JSON.stringify({ data: [item('latest')], nextCursor: null, olderCursor: cursor }),
+  })
+  const recent = await read(response([metadata, page('earlier'), turns([turn()])]))
+  expect(recent.olderCursor).toBe('earlier')
+  expect(recent.itemEventSequences).toEqual({ latest: 20 })
+  for (const bad of ['', 7, 'x'.repeat(4097)]) {
+    const failure = await read(response([metadata, page(bad), turns([turn()])])).catch((error: unknown) => error)
+    expect(failure).toMatchObject({ message: expect.stringContaining('invalid older history cursor') })
+  }
+  const partial = await read(response([metadata, page('earlier')])).catch((error: unknown) => error)
+  expect(partial).toMatchObject({ message: expect.stringContaining('incomplete history') })
 })

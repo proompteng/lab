@@ -147,9 +147,13 @@ resume restores that owner's latest committed snapshot. Neither request schedule
 kernel, or installs tools. Empty or preparing capacity returns an explicit error.
 
 The host runner reserves 12 GiB, including 4 GiB beyond guest RAM for VMM overhead and charged disk/snapshot cache.
-An awake production guest exhausted the former 9 GiB limit with 2.1 GiB of file cache. Artifact staging has a separate
-3 GiB limit so copying the boot disk does not exhaust a 128 MiB
-container through charged file pages. The namespace quota covers all six runners, supervisors, and the controller.
+An awake production guest exhausted the former 9 GiB limit with 2.1 GiB of file cache. To prevent unbounded raw home
+block-device page cache from exhausting the 12 GiB cgroup limit during active use, the Linux runner checks
+`/sys/fs/cgroup/memory.current` once per second outside the async lifecycle and readiness paths and advises
+`POSIX_FADV_DONTNEED` on `/dev/tengri-private-home` once usage reaches 10 GiB, leaving 2 GiB of burst headroom while
+preserving writeback and dirty data. Artifact staging has a separate 3 GiB limit so copying the boot disk does not
+exhaust a 128 MiB container through charged file pages. The namespace quota covers all six runners, supervisors, and
+the controller.
 
 Sleep freezes and snapshots the guest, flushes its disks, stops and reaps the VMM, and evicts the snapshot's file pages
 before acknowledging completion. The stable slot Pod, home PVC, TAP, and small host supervisor remain. Kubernetes
@@ -320,19 +324,21 @@ the new path, size, and revision.
 
 Opening a conversation reads persisted native history with `thread/read` and `includeTurns: false`; it does not
 resume a model session or change its settings. History loading proceeds independently of the model catalog.
-Paginated conversations then load `thread/items/list` and metadata-only
-`thread/turns/list` in ascending pages. Each item carries the event cursor captured with its page; the desktop uses
-that cursor to discard covered replay while retaining updates that arrive after an earlier page. The initial read
-cursor remains the baseline for new items. The controller streams metadata, item pages, and turn pages through `ResumeCodexThread`; the BFF forwards bounded
-NDJSON records and the desktop assembles the complete snapshot. Retrieval is bounded to 90 seconds, 256 pages,
-10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the same aggregate byte budget before
-parsing each page. An explicit completion record is required, and any
-failed or interrupted page fails the restore instead of displaying incomplete history. Threads explicitly marked `legacy` retain the
-single full-history snapshot and cursor contract required by their reconstructed item identities.
+For paginated conversations, `ResumeCodexThread` requests the newest 100 items with `thread/items/list` in
+descending order. It reverses that page for display and returns the native continuation as `olderCursor`.
+**Load earlier messages** sends that cursor on the same thread and prepends the preceding page. The desktop
+keeps the current draft and live turn state. Each read also validates the items against metadata-only
+`thread/turns/list` pages, including active turns without items. Each item keeps its event cursor for replay
+reconciliation. The initial thread read remains the baseline for new items.
+
+The BFF forwards NDJSON records. Each window requires an explicit completion record and is limited to
+90 seconds, 256 pages, 10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the
+aggregate byte budget before parsing each page. A failed page leaves previously loaded messages in place.
+Threads marked `legacy` require a single snapshot because their item identities are reconstructed.
 History retains `control_codex` authorization and fresh policy checks, while reusing bounded observation audit receipts.
 
-The guest pins Codex 0.172.0 in `services/nanoagent/bootstrap-codex.sh` so ChatGPT-backed guests can use
-`gpt-6.2-sol`. Its generated item-page schema returns `{ turnId, item }` entries, not bare items. The independently generated `packages/codex` SDK is not the guest
+The guest pins Codex 0.177.3 in `services/nanoagent/bootstrap-codex.sh` so ChatGPT-backed guests can use
+`gpt-6.3-astra`. Its generated item-page schema returns `{ turnId, item }` entries, not bare items. The independently generated `packages/codex` SDK is not the guest
 protocol authority. Verify changes against the pinned binary with
 `codex app-server generate-json-schema --experimental --out <temporary-directory>`.
 
@@ -340,12 +346,16 @@ Every supported guest exposes `model/list`. Catalog failures remain ordinary req
 a valid model and reasoning selection before starting a turn and offers a catalog retry. There is no older-guest mode
 that silently drops selected settings. Existing history and active turns can still be recovered during a catalog outage.
 
-Each Chrome preview load exchanges its one-use ticket for a bounded, owner-scoped session whose ID is allocated before
-the browser receives the ticket. The desktop revokes both unused tickets and active sessions when a preview is
-superseded or closed, so reload and history use cannot exhaust the per-agent session limit. The gateway injects a
-nonce-authorized navigation bridge into uncompressed HTML responses; the desktop accepts navigation and shortcut
-events only from the exact issued preview origin and iframe. This keeps the virtual address bar, history, reload, and
-Chrome shortcuts synchronized without exposing the session token to guest applications.
+The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
+renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,
+port and window ID. A fresh window or port gets a distinct origin. The initial request admits an interaction.
+While the app is visible and focused, trusted clicks and key presses with browser user activation request another
+interaction at most once every 30 seconds. Timed renewals check current access as observations. Both paths rotate
+the cookie in a hidden frame and preserve the app document and development WebSocket.
+
+The gateway injects a nonce-authorized bridge into uncompressed app HTML. The desktop checks the exact origin,
+iframe and session ID of every message. Element selection also needs a pending user request with a matching nonce.
+The bridge sends a bounded structural selector to the editable draft. Closing the pane releases the current grant.
 
 Public HTTP traffic is split across two listeners with separate routers and Kubernetes Services. Port `8080` exposes
 only Tengri-owned control routes such as terminal WebSockets, preview-session opening, probes, and metrics. Port `8081`
@@ -469,7 +479,7 @@ admission result is cached.
 Admission and automatic sleep contend on the same resource version: an admitted control invalidates the idle decision, while a
 reserved sleep rejects new controls even through cached connections. Guest authority expires within five seconds of
 admission so delayed requests cannot outlive that activity interval. Preview and existing-terminal ticket issuance also
-perform admission even when no guest control RPC is sent. Metadata work probes and background editor/browser renewals
+perform admission even when no guest control RPC is sent. Metadata work probes and background app, editor and browser renewals
 do not perform admission. Manual sleep remains explicit.
 Retained homes have no expiry or automatic deletion deadline.
 
@@ -519,10 +529,9 @@ behavior, or the removed fixture's performance bounds.
 `IssueEditorSession(agent_id, window_id)` authorizes the owner, starts the guest workbench, and returns an ordinary
 preview launch ticket for virtual port 13337. Its DNS-safe origin derives from owner, agent, CR UID, and desktop window
 identity, so reload restores the native workspace and backups while another owner, incarnation, or window gets another
-origin. Session cookies expire after 24 hours. The one-use launch token is also the revocation generation: a delayed
-cleanup cannot revoke a replacement session on the same origin. Generic preview revocation retains its existing behavior.
-Before sign-out clears authentication, `RevokeEditorSessions` removes every pending and active Chrome and editor lease for the
-authenticated owner. A revocation failure blocks sign-out so it can be retried. The gateway also closes established
+origin. The one-use launch token identifies the lease generation so delayed cleanup cannot revoke a replacement
+session on the same origin. Before sign-out clears authentication, `RevokeEditorSessions` removes pending and
+active app, Chrome and editor previews for the authenticated owner's current sign-in session. A revocation failure blocks sign-out so it can be retried. The gateway also closes established
 preview WebSockets within one second of session revocation or expiry.
 
 The gateway injects the desktop integration script only into the workbench document. Native Markdown and extension
@@ -588,8 +597,10 @@ access. Uncertain dispatch is reconciled through its exact native operation rece
 
 Recovery preserves the accepted turn ID. Expired authority produces `authorization_required`; **Reconnect**
 hands the workflow the current authenticated session through `RecoverCodexRun`, without sending another turn.
-Execution reconciliation backs off from two seconds to one minute. An authorization wait checks once a minute;
-a fresh recovery or Stop control wakes it immediately. Stop retains authorization and reconciliation states instead
+Execution reconciliation backs off from two seconds to one minute. The run handler's 90-second inactivity timeout
+keeps it attached through the one-minute authorization wait. Reconnect or Stop can wake it early. If the timer
+wins, the worker checks the same promise for a response that arrived during replay before starting another wait.
+Stop retains authorization and reconciliation states instead
 of masking them as cancellation. Neither action releases a conversation whose effects remain unknown.
 Drain old active workflows before changing the workflow journal or snapshot contract. Keep their journals on the
 workers that started them and preserve any native terminal receipts.
@@ -664,7 +675,7 @@ The [execution plan](../../docs/tengri/durable-agent-execution-plan.md) tracks e
 Run the native correlation and interruption contract with an isolated pinned binary:
 
 ```sh
-TENGRI_CODEX_CONTRACT_BINARY=/absolute/path/to/codex-0.172.0 GOWORK=off go test -race -run TestPinnedCodexRecoversAcceptance .
+TENGRI_CODEX_CONTRACT_BINARY=/absolute/path/to/codex-0.177.3 GOWORK=off go test -race -run TestPinnedCodexRecoversAcceptance .
 ```
 
 The test creates an isolated Codex home with an unauthenticated loopback fixture provider. It does not use a user's

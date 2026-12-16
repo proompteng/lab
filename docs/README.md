@@ -7,7 +7,7 @@ Start here when deciding which documentation to trust.
 ## Authority
 
 - Documentation authority model: `documentation-authority.md`
-- Root repo operating guidance: `../README.md`, `../AGENTS.md`, `../CLAUDE.md`
+- Root repo operating guidance: `../README.md`, `../AGENTS.md`
 
 ## Current Operational Maps
 
@@ -26,6 +26,7 @@ Start here when deciding which documentation to trust.
 - Incidents: `incidents/README.md`
 - Temporal Bun SDK docs: `temporal-bun-sdk/README.md`
 - Secure action gateway: `secure-action-gateway/README.md`
+- PostgreSQL passwordless OAuth (`psql` & `pgAdmin`): `postgres-oauth.md`
 
 ## Active Architecture Proposals
 

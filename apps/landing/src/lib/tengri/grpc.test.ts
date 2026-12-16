@@ -498,6 +498,20 @@ beforeAll(async () => {
     },
     readFile(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.download) {
+        const data = Buffer.from('demo')
+        const part = call.request.download as { offset?: string; length: number }
+        const offset = Number(part.offset ?? 0)
+        const content = data.subarray(offset, offset + part.length)
+        return callback(null, {
+          path: call.request.path,
+          content,
+          revision: String(call.request.path).endsWith('damaged.bin')
+            ? 'd'.repeat(64)
+            : createHash('sha256').update(content).digest('hex'),
+          download: { offset, size: data.length, version: 'a'.repeat(64) },
+        })
+      }
       if (
         String(call.request.path).startsWith('/workspace/.tengri-attachments/') ||
         call.request.path === '/workspace/chart.png'
@@ -576,6 +590,60 @@ beforeAll(async () => {
         truncated: true,
       })
     },
+    getAppPublications(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      const build = {
+        appKey: 'a'.repeat(64),
+        name: 'Bay',
+        revision: 'b'.repeat(64),
+        files: ['index.html'],
+        sizeBytes: 148,
+      }
+      if (call.request.saved) {
+        callback(null, {
+          saved: {
+            entries: [
+              {
+                build,
+                path: '/',
+                registrationId: 'f'.repeat(64) + '-5174',
+                port: 5174,
+                modifiedAt: '2026-12-01T01:00:00Z',
+              },
+            ],
+            unavailableCount: 2,
+          },
+        })
+        return
+      }
+      callback(null, { prepared: build, published: [] })
+    },
+    publishApp(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {
+        appKey: 'a'.repeat(64),
+        name: 'Bay',
+        revision: 'b'.repeat(64),
+        fileCount: 1,
+        sizeBytes: 148,
+        version: 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1',
+        url: 'https://app-123456789012345678901234.example',
+        publishedAt: '2026-12-13T03:00:00Z',
+      })
+    },
+    unpublishApp(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {})
+    },
+    findPreviewApps(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {
+        ports: [5173],
+        snapshot: 'a'.repeat(64),
+        path: '/menu',
+        registrationId: 'b'.repeat(64) + '-5173',
+      })
+    },
     issuePreviewSession(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
       callback(null, {
@@ -603,6 +671,10 @@ beforeAll(async () => {
     resumeCodexThread(call: ServerStream) {
       receivedRequest = call.request
       const threadId = String(call.request.threadId)
+      if (threadId === 'oversized-window') {
+        call.emit('error', serviceError(grpc.status.RESOURCE_EXHAUSTED, 'Conversation history exceeded its byte limit'))
+        return
+      }
       if (threadId === 'missing-conversation') {
         call.emit('error', serviceError(grpc.status.NOT_FOUND, 'Codex conversation could not be found'))
         return
@@ -634,23 +706,25 @@ beforeAll(async () => {
       call.write({
         part: 'CODEX_HISTORY_PART_ITEMS',
         rawJson: JSON.stringify({
-          data: generated
-            ? [
-                {
-                  turnId: 'turn-1',
-                  item: {
-                    id: 'exec-cat',
-                    type: 'imageGeneration',
-                    status: 'completed',
-                    savedPath: '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png',
-                    result:
-                      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+          olderCursor: generated && !call.request.cursor ? 'image-window' : null,
+          data:
+            generated && call.request.cursor === 'image-window'
+              ? [
+                  {
+                    turnId: 'turn-1',
+                    item: {
+                      id: 'exec-cat',
+                      type: 'imageGeneration',
+                      status: 'completed',
+                      savedPath: '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png',
+                      result:
+                        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+                    },
                   },
-                },
-              ]
-            : paged
-              ? [{ turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'Recovered' } }]
-              : [],
+                ]
+              : paged
+                ? [{ turnId: 'turn-1', item: { id: 'message-1', type: 'agentMessage', text: 'Recovered' } }]
+                : [],
           nextCursor: null,
         }),
         eventSequence: threadId === 'outdated-item-cursor' ? '41' : '52',
@@ -838,7 +912,7 @@ describe('Tengri gRPC BFF transport', () => {
   test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
     const { createCodexThread, sendCodexTurn } = client
     const options = {
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
     } satisfies import('./codex-models').TengriCodexOptions
     await createCodexThread(identity, 'agent-test', options)
@@ -1325,6 +1399,25 @@ describe('Tengri gRPC BFF transport', () => {
     }
   })
 
+  test('bounds browser downloads by path and verifies every chunk against the signed requested slice', async () => {
+    const path = '/workspace/Downloads/clip.mp4'
+    const read = (file: string, offset = 0, version?: string) =>
+      client.readDownload(identity, 'agent-test', file, { offset, length: 2, version }, new AbortController().signal)
+    const start = await read(path)
+    expect(Buffer.from(start.content).toString()).toBe('de')
+    expect(start.size).toBe(4)
+    expect(start.version).toBe('a'.repeat(64))
+    expect(Buffer.from((await read(path, 2, start.version)).content).toString()).toBe('mo')
+    expect(receivedRequest).toMatchObject({
+      agentId: 'agent-test',
+      path,
+      download: { length: 2, version: start.version },
+    })
+    await expectFailure(read(path, 2, '9'.repeat(64)), { status: 409 })
+    await expectFailure(read('/workspace/Downloads/damaged.bin'), { status: 409 })
+    await expectFailure(read('/workspace/Downloads/../private.txt'), { status: 400 })
+  })
+
   test('serves only verified retained image attachments through the signed file contract', async () => {
     const { readCodexAttachment, readWorkspaceImage } = client
     const prefix = '/workspace/.tengri-attachments/11111111-1111-4111-8111-111111111111'
@@ -1461,15 +1554,87 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('keeps the preview fragment separate from the guest proxy path', async () => {
-    const session = await client.issuePreviewSession(identity, 'agent-test', 4321, '/app?mode=dev', '#editor')
+  test('sends only the approved build revision and exact publication version to the controller', async () => {
+    const signal = new AbortController().signal
+    const agentId = 'agent-test'
+    const preview = { registrationId: 'thread-1', port: 5173 }
+    const apps = await client.getAppPublications(identity, { action: 'get-app-publications', agentId, preview }, signal)
+    expect(receivedRequest).toEqual({ agentId, ...preview, saved: null })
+    expect(apps.prepared?.files).toEqual(['index.html'])
+    expect(apps.published).toEqual([])
+    const publish = { agentId, ...preview, revision: 'b'.repeat(64), expectedVersion: '' }
+    const current = await client.publishApp(identity, { action: 'publish-app', ...publish }, signal)
+    expect(receivedRequest).toEqual(publish)
+    expect(current.url).toEqual('https://app-123456789012345678901234.example')
+    const remove = { agentId, appKey: current.appKey, expectedVersion: current.version }
+    await client.unpublishApp(identity, { action: 'unpublish-app', ...remove }, signal)
+    expect(receivedRequest).toEqual(remove)
+  })
 
-    expect(receivedRequest).toEqual({
+  test('reads a saved build page without selecting a chat or preview', async () => {
+    const agentId = 'agent-test'
+    const saved = { cursor: 'b'.repeat(64) + '-5173' }
+    const apps = await client.getAppPublications(
+      identity,
+      { action: 'get-app-publications', agentId, saved },
+      new AbortController().signal,
+    )
+    expect(receivedRequest).toEqual({ agentId, saved, registrationId: '', port: 0 })
+    expect(apps.saved).toEqual({
+      entries: [
+        {
+          build: {
+            appKey: 'a'.repeat(64),
+            name: 'Bay',
+            revision: 'b'.repeat(64),
+            files: ['index.html'],
+            sizeBytes: 148,
+          },
+          port: 5174,
+          registrationId: 'f'.repeat(64) + '-5174',
+          path: '/',
+          snapshot: '',
+          modifiedAt: '2026-12-01T01:00:00Z',
+        },
+      ],
+      nextCursor: '',
+      unavailableCount: 2,
+    })
+    expect(apps.prepared).toBeNull()
+    expect(apps.published).toEqual([])
+  })
+
+  test('looks up registered local previews without issuing a session', async () => {
+    const request = { agentId: 'agent-test', registrationId: 'thread-1', includeDevServers: false }
+    const apps = await client.findPreviewApps(
+      identity,
+      { action: 'find-preview-apps', ...request },
+      new AbortController().signal,
+    )
+    expect(receivedRequest).toEqual(request)
+    expect(apps).toEqual({
+      ports: [5173],
+      snapshot: 'a'.repeat(64),
+      path: '/menu',
+      registrationId: 'b'.repeat(64) + '-5173',
+    })
+  })
+  test('keeps the preview fragment separate from the guest proxy path', async () => {
+    const request = {
       agentId: 'agent-test',
       port: 4321,
       path: '/app?mode=dev',
       fragment: '#editor',
-    })
+      windowId: 'app-preview-window',
+      renewal: true,
+    }
+    const session = await client.issuePreviewSession(
+      identity,
+      { action: 'preview-session', ...request },
+      new AbortController().signal,
+    )
+
+    expect(receivedRequest).toEqual(request)
     expect(session).toEqual({
       id: 'preview12345678901234567',
       launchUrl: 'https://tengri.example/v1/preview/open#ticket.signature',
@@ -1641,7 +1806,7 @@ describe('Tengri gRPC BFF transport', () => {
 
   test('preserves the atomic event cursor returned with a resumed thread snapshot', async () => {
     const thread = await restoredThread('thread-test')
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '' })
     expect(thread).toEqual({
       id: 'thread-test',
       rawJson: '{"thread":{"id":"thread-test","historyMode":"paginated","turns":[]}}',
@@ -1650,13 +1815,21 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('serves generated image bytes through the authorized native history read', async () => {
+  test('reports oversized history windows as permanent failures', async () => {
+    await expectFailure(client.resumeCodexThread(identity, 'agent-test', 'oversized-window'), {
+      message: 'This conversation page is too large to load.',
+      status: 502,
+      code: 'conversation_history_invalid',
+    })
+  })
+
+  test('finds generated image bytes in an older authorized history window', async () => {
     const { readCodexGeneratedImage } = client
     const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
     const image = await readCodexGeneratedImage(identity, 'agent-test', path, new AbortController().signal)
     expect(image.mediaType).toBe('image/png')
     expect(image.content.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: 'image-window' })
     await expectFailure(
       readCodexGeneratedImage(identity, 'agent-test', path.replace('exec-cat', 'other'), new AbortController().signal),
       { status: 404 },

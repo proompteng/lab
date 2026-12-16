@@ -1,3 +1,4 @@
+import { parseAgyOrchestratorStatus, type AgyOrchestratorStatus } from '../../agy-model'
 import { parseRunnerTelemetry, type RunnerTelemetry } from '../../runner-telemetry'
 import { asRecord, asString, readNested } from '../primitives'
 import type { KubernetesClient } from '../kube-types'
@@ -24,6 +25,8 @@ export type RunnerTerminalStatus = {
   turnId?: string
   model?: string
   effort?: string
+  orchestrator?: AgyOrchestratorStatus
+  finishedReason?: string
   cwd?: string | null
   artifacts?: {
     statusPath?: string
@@ -31,6 +34,7 @@ export type RunnerTerminalStatus = {
     outputArtifacts?: Record<string, unknown>[]
   }
   error?: string
+  reconciliationReason?: string
   result?: AgentRunnerResultPreview
   telemetry?: RunnerTelemetry
 }
@@ -92,6 +96,7 @@ export const parseRunnerTerminalStatus = (value: unknown): RunnerTerminalStatus 
           truncated: rawResult.truncated === true || resultText.length > AGENT_RUNNER_RESULT_PREVIEW_CHARS,
         }
       : undefined
+  const orchestrator = record.orchestrator === undefined ? undefined : parseAgyOrchestratorStatus(record.orchestrator)
   return {
     status: status as RunnerTerminalPhase,
     ...(telemetry ? { telemetry } : {}),
@@ -106,10 +111,15 @@ export const parseRunnerTerminalStatus = (value: unknown): RunnerTerminalStatus 
     ...(asString(record.turnId) ? { turnId: asString(record.turnId) as string } : {}),
     ...(asString(record.model) ? { model: asString(record.model) as string } : {}),
     ...(asString(record.effort) ? { effort: asString(record.effort) as string } : {}),
+    ...(orchestrator ? { orchestrator } : {}),
+    ...(asString(record.finishedReason) ? { finishedReason: asString(record.finishedReason) as string } : {}),
     ...(normalizeNullableString(record.cwd) !== undefined ? { cwd: normalizeNullableString(record.cwd) } : {}),
     ...(artifacts ? { artifacts } : {}),
     ...(result ? { result } : {}),
     ...(asString(record.error) ? { error: truncate(asString(record.error) as string) } : {}),
+    ...(asString(record.reconciliationReason)
+      ? { reconciliationReason: truncate(asString(record.reconciliationReason) as string, 128) }
+      : {}),
   }
 }
 
@@ -153,6 +163,8 @@ const listJobPods = async (kube: Pick<KubernetesClient, 'list'>, namespace: stri
   return []
 }
 
+class RunnerLogUnavailable extends Error {}
+
 const collectPodRunnerStatuses = async (
   pod: Record<string, unknown>,
   kube: Pick<KubernetesClient, 'logs'>,
@@ -185,13 +197,17 @@ const collectPodRunnerStatuses = async (
       const podName = asString(readNested(pod, ['metadata', 'name']))
       const containerName = asString(container.name)
       if (!podName || !containerName) throw new Error('runner status reference has no Pod/container identity')
-      const logs = await kube.logs({
-        pod: podName,
-        namespace,
-        container: containerName,
-        tailLines: 100,
-        limitBytes: RUNNER_STATUS_LOG_BYTES,
-      })
+      const logs = await kube
+        .logs({
+          pod: podName,
+          namespace,
+          container: containerName,
+          tailLines: 100,
+          limitBytes: RUNNER_STATUS_LOG_BYTES,
+        })
+        .catch((cause: unknown) => {
+          throw new RunnerLogUnavailable('runner status log read failed', { cause })
+        })
       let resolved: RunnerTerminalStatus | null = null
       for (const line of logs.trimEnd().split('\n').reverse()) {
         let value: unknown
@@ -207,7 +223,7 @@ const collectPodRunnerStatuses = async (
         resolved = parseRunnerTerminalStatus(status)
         if (resolved) break
       }
-      if (!resolved) throw new Error('runner status log reference could not be resolved')
+      if (!resolved) throw new RunnerLogUnavailable('runner status log reference could not be resolved')
       statuses.push(resolved)
     }
   }
@@ -218,7 +234,7 @@ export const observeJobRunner = async (
   kube: Pick<KubernetesClient, 'list' | 'logs'>,
   namespace: string,
   jobName: string,
-  preferredStatuses: RunnerTerminalPhase[] = [],
+  jobCondition: 'Complete' | 'Failed',
 ) => {
   const pods = await listJobPods(kube, namespace, jobName)
   const candidates: RunnerTerminalStatus[] = []
@@ -231,9 +247,21 @@ export const observeJobRunner = async (
       : readNested(runner, ['state', 'terminated', 'reason']) === 'OOMKilled'
         ? { reason: 'OOMKilled', message: 'AgentRun runner exceeded its memory budget' }
         : null
+  // A terminal Job failure and its latest Pod identify an eviction or OOM
+  // independently of runner logs. Never attribute a previous attempt's output to it.
+  if (jobCondition === 'Failed' && pod && podFailure) {
+    try {
+      const [status] = await collectPodRunnerStatuses(pod, kube, namespace)
+      return { status: status ?? null, podFailure }
+    } catch (error) {
+      if (!(error instanceof RunnerLogUnavailable)) throw error
+      return { status: null, podFailure: { ...podFailure, message: `${podFailure.message.trim()} (${error.message})` } }
+    }
+  }
   for (const pod of pods) {
     candidates.push(...(await collectPodRunnerStatuses(pod, kube, namespace)))
   }
+  const preferredStatuses = jobCondition === 'Complete' ? ['succeeded', 'failed', 'cancelled'] : ['failed', 'cancelled']
   for (const preferred of preferredStatuses) {
     const match = candidates.find((candidate) => candidate.status === preferred)
     if (match) return { status: match, podFailure }
@@ -275,9 +303,12 @@ export const runnerStatusForAgentRunStatus = (status: RunnerTerminalStatus): Rec
   ...(status.turnId ? { turnId: status.turnId } : {}),
   ...(status.model ? { model: status.model } : {}),
   ...(status.effort ? { effort: status.effort } : {}),
+  ...(status.orchestrator ? { orchestrator: status.orchestrator } : {}),
+  ...(status.finishedReason ? { finishedReason: status.finishedReason } : {}),
   ...(status.cwd !== undefined ? { cwd: status.cwd } : {}),
   ...(status.artifacts ? { artifacts: status.artifacts } : {}),
   ...(status.error ? { error: status.error } : {}),
+  ...(status.reconciliationReason ? { reconciliationReason: status.reconciliationReason } : {}),
   ...(status.result ? { result: status.result } : {}),
 })
 

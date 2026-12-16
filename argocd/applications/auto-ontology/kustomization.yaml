@@ -3,16 +3,20 @@ kind: Kustomization
 namespace: auto-ontology
 resources:
   - sealedsecret.yaml
+  - audit-reader-passwords-sealedsecret.yaml
   - mcp.yaml
   - oauth-discovery.yaml
   - tailscale-ingress.yaml
 configMapGenerator:
   - name: auto-ontology-sql-routing
     files:
-      - sql-routing.patch
+      - model-error-propagation.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
-      - glitchtip-postgres.py
+      - connection-factory.py
+  - name: jangar-ontology-ca
+    files:
+      - ca.crt=jangar-db-ca.crt
   - name: auto-ontology-oauth-discovery
     files:
       - haproxy.cfg=oauth-discovery.cfg
@@ -20,7 +24,7 @@ helmCharts:
   - name: auto-ontology
     releaseName: auto-ontology
     namespace: auto-ontology
-    version: 1.3.0
+    version: 1.4.0
     repo: https://helm.ngc.nvidia.com/nvidia
     valuesFile: values.yaml
 patches:

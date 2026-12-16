@@ -2,13 +2,15 @@ import { DecisionConstruction } from '../decision-construction'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { afterAll, afterEach, beforeAll, beforeEach, describe } from 'bun:test'
-import { PgClient } from '@effect/sql-pg'
+import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { migrationLoader } from './migrations'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 import { CycleStore } from '../cycle/store/model'
 import { CycleStoreLive } from '../cycle/store/postgres'
-import { OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
+import { equityShortAccountingSchemaVersion } from '../accounting/schema'
+import { OrderSide, OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
@@ -20,8 +22,8 @@ import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { ExecutionCycleClosureStoreLive } from './execution-cycle-closure-postgres'
 import { nativeJevFixture as fixtureForAccount } from '../jev/native.test-support'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
-import { jevBehaviorHash, defaultJevProtocolDocument } from '../jev/protocol'
-import { makeRuntimeProvenanceResult } from '../contracts'
+import { jevBehaviorHash, defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../contracts'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import {
   prepareClonedPostgres,
@@ -41,9 +43,27 @@ const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_j
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 export const replayAccountId = `replay-${'e'.repeat(64)}`
 export const premiums = Object.fromEntries(equityMarketProfile.candidateSymbols.map((symbol) => [symbol, 0.02]))
-export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observedAt?: string) =>
-  fixtureForAccount(purpose, observedAt, replayAccountId, defaultJevProtocolDocument, 'a'.repeat(64), premiums)
+export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observedAt?: string, shortFavored = false) =>
+  fixtureForAccount(
+    purpose,
+    observedAt,
+    replayAccountId,
+    defaultJevProtocolDocument,
+    'a'.repeat(64),
+    premiums,
+    undefined,
+    true,
+    true,
+    shortFavored,
+  )
 export const fixture = nativeJevFixture()
+
+const strategyFor = (protocol: JevProtocol) => ({
+  name: 'jev' as const,
+  behaviorHash: jevBehaviorHash,
+  parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+  parameterSchemaVersion: protocol.schemaVersion,
+})
 
 // Persist and recover retained v1 cycles with their original identity even after active composition changes.
 export const retainedRuntime = {
@@ -51,12 +71,7 @@ export const retainedRuntime = {
   provenance: Result.getOrThrow(
     makeRuntimeProvenanceResult({
       ...fixtureRuntime.provenance,
-      strategy: {
-        name: 'jev',
-        behaviorHash: jevBehaviorHash,
-        parameterHash: Result.getOrThrow(canonicalHashV1Result(fixture.protocol)),
-        parameterSchemaVersion: fixture.protocol.schemaVersion,
-      },
+      strategy: strategyFor(fixture.protocol),
     }),
   ),
 }
@@ -185,31 +200,37 @@ export const seedManagedPosition = (
         ),
       },
     }
+    const target = options.entryDocument?.targetPlan.intentTargets[0]
+    const risk = options.entryDocument?.deltaRisk[0]
+    const side = target?.side ?? OrderSide.Buy
+    const short = side === OrderSide.Sell
+    const sign = short ? -1n : 1n
+    if (options.completeNativeEntry && (!target || !risk)) throw new Error('Expected a funded entry')
+    if (short && !options.completeNativeEntry) throw new Error('Short fixture requires a complete fill')
     if (options.entryDocument !== undefined) {
       const entryId = options.entryDocument.orderedIntentIds[0]
       if (entryId === undefined) throw new Error('Expected an entry intent')
       const clientId = clientOrderIdForIntentId(entryId)
-      const fullQuantity = options.completeNativeEntry
-        ? options.entryDocument.targetPlan.intentTargets[0]?.quantityAtoms
-        : undefined
-      const originalQuantity = portfolio.entryFills.reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
+      const fullQuantity = options.completeNativeEntry ? target?.quantityAtoms : undefined
+      const fillMicros = short ? 102_000_000n : 100_000_000n
+      const markMicros = short ? 100_200_000n : 102_000_000n
       const state = {
         ...portfolio.brokerState,
-        positions: portfolio.brokerState.positions.map((position) =>
-          fullQuantity === undefined
-            ? position
-            : {
-                ...position,
-                quantityAtoms: fullQuantity,
-                costBasisMicros: String((BigInt(position.costBasisMicros) * BigInt(fullQuantity)) / originalQuantity),
-                marketValueMicros: String(
-                  (BigInt(position.marketValueMicros) * BigInt(fullQuantity)) / originalQuantity,
-                ),
-                unrealizedPnlMicros: String(
-                  (BigInt(position.unrealizedPnlMicros) * BigInt(fullQuantity)) / originalQuantity,
-                ),
-              },
-        ),
+        positions: portfolio.brokerState.positions.map((position) => {
+          if (fullQuantity === undefined) return position
+          const quantity = BigInt(fullQuantity) * sign
+          const cost = (quantity * fillMicros) / 1_000_000_000n
+          const value = (quantity * markMicros) / 1_000_000_000n
+          return {
+            ...position,
+            quantityAtoms: String(quantity),
+            averageEntryPriceMicros: String(fillMicros),
+            marketPriceMicros: String(markMicros),
+            costBasisMicros: String(cost),
+            marketValueMicros: String(value),
+            unrealizedPnlMicros: String(value - cost),
+          }
+        }),
         orders: portfolio.brokerState.orders.map((order) => ({
           ...order,
           intentId: entryId,
@@ -219,6 +240,8 @@ export const seedManagedPosition = (
             : {
                 quantityAtoms: fullQuantity,
                 filledQuantityAtoms: fullQuantity,
+                side,
+                limitPriceMicros: risk?.limitPriceMicros ?? order.limitPriceMicros,
                 status: OrderStatus.Filled,
                 timeInForce: TimeInForce.Day,
               }),
@@ -240,7 +263,11 @@ export const seedManagedPosition = (
             clientOrderId: clientId,
             ...(fullQuantity === undefined
               ? {}
-              : { quantityAtoms: index === 0 ? String(BigInt(fullQuantity) - 2_000_000_000n) : '2000000000' }),
+              : {
+                  side,
+                  priceAtoms: String(fillMicros * 1000n),
+                  quantityAtoms: index === 0 ? String(BigInt(fullQuantity) - 2_000_000_000n) : '2000000000',
+                }),
           })),
           brokerState: {
             ...state,
@@ -292,14 +319,13 @@ export const seedManagedPosition = (
       ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
     for (const intentId of portfolio.entryIntentIds) {
       const levels = portfolio.exitPolicy.plans[options.symbol ?? 'AAPL']?.levels
-      const boundTarget =
-        options.nativeProtection === undefined ? undefined : options.entryDocument?.targetPlan.intentTargets[0]
-      const boundRisk = options.nativeProtection === undefined ? undefined : options.entryDocument?.deltaRisk[0]
+      const boundTarget = options.nativeProtection === undefined ? undefined : target
+      const boundRisk = options.nativeProtection === undefined ? undefined : risk
       const protection =
         options.nativeProtection === undefined || levels === undefined
           ? null
           : {
-              _tag: 'Bracket',
+              _tag: short ? 'EquityShortBracket' : 'Bracket',
               stopPriceMicros:
                 options.nativeProtection === 'tampered'
                   ? (BigInt(levels.stopPriceMicros) + 1n).toString()
@@ -307,11 +333,17 @@ export const seedManagedPosition = (
               stopLimitPriceMicros: levels.stopLimitPriceMicros,
               profitLimitPriceMicros: levels.profitLimitPriceMicros,
             }
+      const quantity =
+        boundTarget?.quantityAtoms ??
+        (protection === null ? '10000000000' : portfolio.brokerState.positions[0]?.quantityAtoms)
+      if (quantity === undefined) throw new Error('Missing protected fixture quantity')
+      const limit = boundRisk?.limitPriceMicros ?? '100000000'
+      const notional = boundRisk?.notionalLimitMicros ?? String((BigInt(quantity) * BigInt(limit)) / 1_000_000_000n)
       yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
         time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at, cycle_id,
         strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
-        VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, 'BUY', 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
-        ${boundTarget?.quantityAtoms ?? '10000000000'}, ${boundRisk?.notionalLimitMicros ?? '1000000000'}, ${boundRisk?.limitPriceMicros ?? '100000000'}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
+        VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, ${side}, 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
+        ${quantity}, ${notional}, ${limit}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
         ${document.bindings.strategyDecisionHash}, ${boundRisk === undefined ? '3'.repeat(64) : document.bindings.policyHash}, ${nativeInput.authorityGenerationHash}, ${protection === null ? null : sql.json(protection)})`
     }
     if (options.settleEntry)
@@ -349,9 +381,9 @@ export const seedManagedPosition = (
           yield* sql`INSERT INTO accounting_transactions (transaction_id, schema_version, broker_event_id, intent_id, account_id,
         symbol, side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
         quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at)
-        VALUES (${eventId}, 'bayn.accounting-transaction.v2', ${eventId}, ${fill.intentId ?? null}, ${r.accountId},
+        VALUES (${eventId}, ${short ? equityShortAccountingSchemaVersion : 'bayn.accounting-transaction.v2'}, ${eventId}, ${fill.intentId ?? null}, ${r.accountId},
         ${fill.symbol}, ${fill.side}, ${fill.quantityAtoms}, ${fill.priceAtoms}, ${notional}, '0', ${notional}, '0',
-        ${fill.quantityAtoms}, ${notional}, ${'-' + notional}, ${eventId}, ${eventId}, ${fill.occurredAt})`
+        ${String(sign * BigInt(fill.quantityAtoms))}, ${String(sign * BigInt(notional))}, ${String(-sign * BigInt(notional))}, ${eventId}, ${eventId}, ${fill.occurredAt})`
           if (!options.omitReceipt || index !== 0)
             yield* sql`INSERT INTO accounting_receipts (receipt_id, schema_version, intent_id, broker_event_id,
           tigerbeetle_cluster_id, tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros,
@@ -367,12 +399,23 @@ export const seedManagedPosition = (
   })
 
 export type NativeJevPostgres = {
+  readonly url: string
   readonly runtime: ReturnType<typeof makeRuntime>
   readonly restartRuntime: () => Promise<void>
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
-export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostgres) => void) => {
+export const migrationsThrough = (last: number) =>
+  PgMigrator.run({
+    loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= last))),
+    table: 'schema_migrations',
+  })
+
+export const describeNativeJevPostgres = (
+  defineTests: (postgres: NativeJevPostgres) => void,
+  paper = false,
+  historical?: { readonly throughMigration: number; readonly protocol: JevProtocol },
+) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
     let database: PostgresTestDatabase
@@ -384,14 +427,45 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              yield* postgresMigrations
+              if (historical === undefined) yield* postgresMigrations
+              else yield* migrationsThrough(historical.throughMigration)
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
+              const initial = new Date(
+                Date.parse(fixture.observation.payload.observedAt) - (paper ? 1 : 0),
+              ).toISOString()
+              const previous = paper ? '7'.repeat(64) : nativeInput.authorityGenerationHash
               yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
-            VALUES (${nativeInput.authorityGenerationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${fixture.observation.payload.observedAt})`
+            VALUES (${previous}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${initial})`
               const r = fixture.portfolio.brokerState.reconciliation
               yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash, status, discrepancies, reconciled_at)
             VALUES (${r.reconciliationId}, ${r.schemaVersion}, ${r.accountId}, ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
+              if (paper) {
+                const generation = nativeInput.authorityGenerationHash
+                const at = fixture.observation.payload.observedAt
+                const strategy = strategyFor(historical?.protocol ?? fixture.protocol)
+                const protocolHash = Result.getOrThrow(makeStrategyProtocolHashResult(strategy))
+                yield* sql`INSERT INTO authority_generations (
+                  generation_hash, schema_version, activation_schema_version, previous_generation_hash,
+                  maximum, authority_version, activation_source_revision, activation_image_repository,
+                  activation_image_digest, strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+                  strategy_parameter_schema_version, strategy_protocol_hash, account_id,
+                  broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+                  risk_policy_hash, proof_plan_hash, reconciliation_id, reconciliation_content_hash,
+                  research_plan_hash, activated_at
+                ) VALUES (
+                  ${generation}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
+                  ${previous}, 'PAPER', 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
+                  ${'sha256:' + '4'.repeat(64)}, 'jev', ${strategy.behaviorHash}, ${strategy.parameterHash},
+                  ${strategy.parameterSchemaVersion}, ${protocolHash}, ${replayAccountId},
+                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${'9'.repeat(64)},
+                  ${'9'.repeat(64)}, ${r.reconciliationId}, ${r.contentHash}, ${'a'.repeat(64)}, ${at}
+                )`
+                yield* sql`INSERT INTO authority_state(schema_version,generation_hash,maximum,effective,kill_state,reason,version,updated_at)
+                  VALUES ('bayn.paper-authority.v1',${previous},'OBSERVE','OBSERVE','CLEAR',NULL,1,${initial})`
+                yield* sql`UPDATE authority_state SET generation_hash=${generation},maximum='PAPER',effective='PAPER',
+                  version=2,updated_at=${at} WHERE singleton`
+              }
             }),
           )
         } finally {
@@ -412,6 +486,9 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
     })
     afterAll(async () => template?.dispose())
     defineTests({
+      get url() {
+        return database.url
+      },
       get runtime() {
         return runtime
       },

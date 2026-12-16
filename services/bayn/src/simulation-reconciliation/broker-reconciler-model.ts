@@ -1,7 +1,8 @@
 import { Cause, Data, Result, pipe } from 'effect'
 
+import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
-import type { Observed, Order as BrokerOrder, OrderStatus } from '../broker/alpaca/model'
+import type { Observed, Order as BrokerOrder, OrderStatus, ReadEvidence } from '../broker/alpaca/model'
 import type { NativeProtection } from '../execution/contracts'
 import {
   renderBrokerObservationError,
@@ -17,6 +18,7 @@ import type { BrokerSnapshot, ReconciliationReport } from '../db/reconciliation'
 import type { WriterFenceError } from '../execution/writer-fence'
 import type { CanonicalHashFailure } from '../hash'
 import type { ReconciledBrokerState, ReconciliationRiskContext } from './broker-model'
+import type { SessionStoppedSide } from '../jev/session-stop-cooldown'
 
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
 
@@ -31,11 +33,21 @@ export type OrderEventInput = Extract<BrokerEventInput, { readonly _tag: 'Order'
 
 /** The original nested broker read and the immutable intent terms verified during normalization. */
 export interface ReconciledProtectionGroup {
+  readonly ratchetedStopLineage?: RatchetedStopLineage
+  readonly verifiedRatchet?: VerifiedRatchetedProtectionGroup
+  readonly be30?:
+    | { readonly _tag: 'Reserved' }
+    | {
+        readonly _tag: 'Verified'
+        readonly stopPriceMicros: string
+        readonly stopLimitPriceMicros: string
+      }
   readonly intentId: string
   readonly symbol: string
   readonly quantityAtoms: string
   readonly protection: NativeProtection
   readonly parent: Observed<BrokerOrder>
+  readonly childEvidence?: Readonly<Record<string, ReadEvidence>>
 }
 
 export interface NormalizedBrokerSnapshot {
@@ -61,6 +73,8 @@ export interface ReconciliationPassResult {
   readonly riskContext: ReconciliationRiskContext
   /** Absent in retained/synthetic passes: active orders remain unavailable for another submission. */
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
+  /** Protective stop-out `(symbol, side)` pairs observed earlier in the current ET trading session. */
+  readonly sessionStoppedSides?: readonly SessionStoppedSide[]
 }
 
 export type PaginationFailureReason =
@@ -78,6 +92,7 @@ export type PaginationFailureReason =
 export type SnapshotFailureReason =
   | 'HistoryChanged'
   | 'FillActivitiesPending'
+  | 'FillOrderMissing'
   | 'AccountBaselineMissing'
   | 'TradingDayChanged'
 /** First rejected member only. Diagnostic facts never authorize a snapshot. */

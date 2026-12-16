@@ -1,12 +1,15 @@
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { nativeReplayPolicyIdentity, nativeReplayStrategyIdentity } from './native-policy'
+import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-assessment/strategy-binding'
 import { alphaTradeReplayFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
 import { PreparedReplayAlphaObservationSchema, ReplayAlphaObservationSchema } from './alpha-report'
 import { IntradayAlphaPhase, intradayAlphaEquityMarketProfile } from '../strategy/intraday-alpha/policy'
 import { decodeExecutionDecisionDocument } from '../shadow-decision-contract'
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from '../strategy'
+import { BrokerEnvironment } from '../broker/identity'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from './inference-timing'
 import { replayTestInstruments } from '../testing/replay-instruments'
@@ -14,7 +17,6 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { gzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, FileSystem, Layer, Redacted, Result, Schema, Stream } from 'effect'
@@ -40,7 +42,16 @@ import {
   momentumTradeReplayFixture,
 } from '../testing/retained-replay-fixture'
 import { config } from '../testing/runtime-fixtures'
-import { BacktestBuildEvidenceSchema, BacktestIssue, prepareBacktest, runBacktest, type BacktestPass } from './backtest'
+import {
+  BacktestBuildEvidenceSchema,
+  BacktestIssue,
+  backtestBrokerEvidenceConfig,
+  prepareBacktest,
+  reproduceRegisteredJevBacktest,
+  runBacktest,
+  type BacktestPass,
+} from './backtest'
+import { restoreReplayBrokerCheckpoint } from './broker-checkpoint'
 import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
@@ -63,6 +74,11 @@ import { readEquityExecutionTape, EquityExecutionTapeReferenceSchema } from './e
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 
 const durableTest = baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined ? test.skip : test
+let cachedAlphaFixture: ReturnType<typeof alphaTradeReplayFixture> | undefined
+let cachedPreparedAlphaFixture: ReturnType<typeof preparedReplayAlphaBaselineFixture> | undefined
+let cachedMomentumFixture: ReturnType<typeof momentumTradeReplayFixture> | undefined
+let cachedRetainedFixture: ReturnType<typeof retainedReplayFixture> | undefined
+const compiledReplayCommandCache = new Map<string, Uint8Array>()
 
 durableTest(
   'measured cleanup consumes closing arrivals before valuing residual inventory',
@@ -244,6 +260,8 @@ durableTest(
 
 durableTest.each([
   'opening',
+  'retained-opening-risk',
+  'regular-equity-window',
   'UTC-midnight',
   'unknown-data-cost',
   'retained-responses',
@@ -264,10 +282,17 @@ durableTest.each([
       !/^127\.0\.0\.1:\d+$/.test(baynTestTigerBeetleAddress)
     )
       throw new Error('Backtest acceptance requires isolated local test databases')
-    const alphaFixture = boundary.startsWith('alpha-') ? alphaTradeReplayFixture() : null
-    const preparedFixture = boundary === 'alpha-prepared-trading' ? preparedReplayAlphaBaselineFixture() : null
+    const alphaFixture = boundary.startsWith('alpha-') ? (cachedAlphaFixture ??= alphaTradeReplayFixture()) : null
+    const preparedFixture =
+      boundary === 'alpha-prepared-trading'
+        ? (cachedPreparedAlphaFixture ??= preparedReplayAlphaBaselineFixture())
+        : null
     const trading = alphaFixture !== null || boundary === 'momentum-trading' || boundary === 'momentum-trading-sip'
-    const retained = alphaFixture ?? (trading ? momentumTradeReplayFixture() : retainedReplayFixture())
+    const retained =
+      alphaFixture ??
+      (trading
+        ? (cachedMomentumFixture ??= momentumTradeReplayFixture())
+        : (cachedRetainedFixture ??= retainedReplayFixture()))
     const market = alphaFixture === null ? equityMarketProfile : intradayAlphaEquityMarketProfile
     const openMs = Date.parse(
       trading
@@ -301,6 +326,8 @@ durableTest.each([
           )
         : undefined
     const tapeReference = tapeFixture?.reference
+    const tradingIssues = tapeReference === undefined ? [BacktestIssue.MissingEquityStopEvidence] : []
+    const tradingCompletion = tradingIssues.length === 0 ? 'COMPLETE' : 'INCOMPLETE'
     const tape =
       tapeFixture === undefined
         ? undefined
@@ -319,6 +346,7 @@ durableTest.each([
     const { verification: _verification, ...rootBuild } = config.build
     const policy = boundary.startsWith('momentum-') ? JevResearchPolicy.Momentum : JevResearchPolicy.Candidate
     const protocol = Result.getOrThrow(loadSharedJevProtocol())
+    const regularEquity = boundary === 'regular-equity-window'
     const identity =
       alphaFixture === null
         ? Result.getOrThrow(nativeReplayPolicyIdentity(policy, protocol))
@@ -341,7 +369,16 @@ durableTest.each([
       prepareBacktest(
         {
           ...(alphaFixture === null
-            ? { schemaVersion: 'bayn.backtest.v11' }
+            ? regularEquity
+              ? {
+                  schemaVersion: 'bayn.backtest.v13',
+                  alphaBaselinePreparations: [],
+                  regularSessionReporting: true,
+                  strategyBinding: Result.getOrThrow(
+                    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+                  ),
+                }
+              : { schemaVersion: 'bayn.backtest.v11' }
             : {
                 ...(preparedFixture === null
                   ? { schemaVersion: 'bayn.backtest.v12', alphaBaselineSources: alphaFixture.alphaBaselineSources }
@@ -450,13 +487,33 @@ durableTest.each([
           prefix: '.backtest-cli-test-',
         })
         const path = `${directory}/arrivals.ndjson.gz`
-        yield* fs.writeFile(path, gzipSync(retained.body))
+        yield* fs.writeFile(path, retained.gzipped)
         const sql = yield* PgClient.PgClient
         yield* sql`DROP SCHEMA public CASCADE`
         yield* sql`CREATE SCHEMA public`
         const passes: BacktestPass[] = []
+        const openingRisk =
+          boundary === 'retained-opening-risk'
+            ? {
+                riskPolicyHash: Result.getOrThrow(
+                  canonicalHashV1Result({
+                    ...Result.getOrThrow(
+                      makeExecutionRiskPolicy(
+                        prepared.identity.accountId,
+                        prepared.protocol.universe,
+                        BrokerEnvironment.Sandbox,
+                      ),
+                    ),
+                    schemaVersion: 'bayn.execution-risk-policy.v5',
+                    maxGrossExposureMicros: '100000000000',
+                  }),
+                ),
+                peakEquityMicros: '107000000000',
+                firstSession: { date: '2026-09-04', dayStartEquityMicros: '100001140000' },
+              }
+            : undefined
         const report = yield* runBacktest(
-          prepared,
+          { ...prepared, openingRisk },
           path,
           databases,
           (pass) =>
@@ -537,7 +594,8 @@ durableTest.each([
           )
         }
         expect(Date.parse(passes[0]?.observedAt ?? '')).toBeGreaterThanOrEqual(openMs)
-        if (alphaFixture === null) expect(Date.parse(passes.at(-1)?.observedAt ?? '')).toBeGreaterThanOrEqual(closeMs)
+        if (alphaFixture === null && !regularEquity)
+          expect(Date.parse(passes.at(-1)?.observedAt ?? '')).toBeGreaterThanOrEqual(closeMs)
         else {
           expect(passes.length).toBeGreaterThan(0)
           expect(
@@ -560,6 +618,18 @@ durableTest.each([
         expect(Date.parse(report.initialization.completedAt)).toBeLessThan(openMs)
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
+        if (openingRisk !== undefined) {
+          expect(report.sessions[0]?.reconciliation.riskContext.dayStartEquityMicros).toBe(
+            openingRisk.firstSession.dayStartEquityMicros,
+          )
+          expect(report.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
+          expect(report.maximumObservedDrawdownMicros).toBe('7000000000')
+          expect(report.netEquityChangeMicros).toBe('0')
+          expect(report.sessions[0]?.reconciliation.riskContext.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
+          expect(
+            yield* sql`SELECT DISTINCT risk_policy_hash FROM authority_generations WHERE account_id=${prepared.identity.accountId} AND maximum='PAPER'`,
+          ).toEqual([{ risk_policy_hash: openingRisk.riskPolicyHash }])
+        }
         expect(report.brokerState.ledger.positions).toEqual([])
         if (report.schemaVersion === 'bayn.backtest-report.v13')
           throw new Error('Expected a restorable checkpoint from original replay evidence')
@@ -573,6 +643,38 @@ durableTest.each([
         expect(report.sessions[0]?.schedule.firstPollAtMs).toBe(openMs)
         expect(report.sessions.at(-1)?.schedule.lastPollAtMs).toBe(closeMs)
         expect(report.sessions).toHaveLength(boundary !== 'UTC-midnight' ? 1 : 2)
+        if (regularEquity) {
+          expect(report).toMatchObject({
+            schemaVersion: 'bayn.backtest-report.v11',
+            replayReplicate: prepared.input.replicate,
+            sessionDates: ['2026-09-04'],
+          })
+          expect(report.brokerCheckpoint.state.sessionCloses.map(({ sessionDate }) => sessionDate).join(',')).toBe(
+            report.sessionDates.join(','),
+          )
+          if (report.comparisonInput.schemaVersion !== 'bayn.backtest.v13' || report.replayReplicate === undefined)
+            throw new Error('Missing the native sizing input')
+          const reproduced = Result.getOrThrow(
+            reproduceRegisteredJevBacktest(
+              {
+                ...report.comparisonInput,
+                replicate: report.replayReplicate,
+                jevInstructionsHash: report.jevInstructions.contentHash,
+              },
+              prepared.sourceReceipt,
+              protocol,
+            ),
+          )
+          expect(reproduced.runId).toBe(report.runId)
+          expect(
+            Result.getOrThrow(
+              restoreReplayBrokerCheckpoint(
+                report.brokerCheckpoint,
+                Result.getOrThrow(backtestBrokerEvidenceConfig(reproduced)),
+              ),
+            ).checkpointHash,
+          ).toBe(report.brokerCheckpoint.checkpointHash)
+        }
         expect(report.schedule.failedPassCount).toBe(0)
         expect(report.brokerState.createdAt).toBe(new Date(openMs - 60_000).toISOString())
         if (boundary === 'UTC-midnight') {
@@ -609,9 +711,9 @@ durableTest.each([
           expect(report.issues).toContain(BacktestIssue.UnresolvedDataCost)
         }
         if (trading) {
-          expect(report.completion, JSON.stringify({ issues: report.issues, sessions: report.sessions })).toBe(
-            'COMPLETE',
-          )
+          expect(report.completion).toBe(tradingCompletion)
+          expect(report.issues).toEqual(tradingIssues)
+          expect(report.sessions[0]).toMatchObject({ completion: tradingCompletion, issues: tradingIssues })
           expect(report.sessions.every((session) => session.schedule.unavailableDecisionPassCount === 0)).toBe(true)
           expect(report.brokerState.fills.some((fill) => fill.side === BrokerOrderSide.Buy)).toBe(true)
           expect(report.brokerState.fills.some((fill) => fill.side === BrokerOrderSide.Sell)).toBe(true)
@@ -675,11 +777,12 @@ durableTest.each([
             ).toBeGreaterThanOrEqual(8)
           }
           const executionProfit = report.reconciledExecutionPnlAfterCostsMicros
-          const netProfit = report.reconciledNetPnlAfterCostsMicros
-          if (executionProfit === null || netProfit === null)
-            throw new Error('Completed trade lacks reconciled economics')
+          if (executionProfit === null) throw new Error('Missing modeled execution P&L')
           expect(BigInt(executionProfit)).toBeGreaterThan(0n)
-          expect(netProfit).toBe((BigInt(executionProfit) - 1_000_000_000n).toString())
+          const netProfit = (BigInt(executionProfit) - 1_000_000_000n).toString()
+          expect(report.equityChangeAfterKnownCostsMicros).toBe(netProfit)
+          expect(report.reconciledNetPnlAfterCostsMicros).toBe(tape === undefined ? null : netProfit)
+          expect(report.sessions[0]?.netEquityChangeMicros).toBe(tape === undefined ? null : netProfit)
           if (alphaFixture === null) expect(BigInt(netProfit)).toBeLessThan(0n)
         }
         if (boundary === 'retained-responses' || !prepared.requiresInference) {
@@ -700,7 +803,13 @@ durableTest.each([
                 canonicalHashV1Result(Result.getOrThrow(loadActiveStrategyProtocol())),
               ),
             }
-            yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : activeBuild)
+            const bundleKey = alphaFixture === null ? 'default' : 'active'
+            const cachedBundle = compiledReplayCommandCache.get(bundleKey)
+            if (cachedBundle !== undefined) yield* fs.writeFile(commandPath, cachedBundle)
+            else {
+              yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : activeBuild)
+              compiledReplayCommandCache.set(bundleKey, yield* fs.readFile(commandPath))
+            }
           }
           const receipt = JSON.stringify(prepared.sourceReceipt.value)
           yield* fs.writeFileString(
@@ -757,10 +866,12 @@ durableTest.each([
                     ),
                     profitability: Schema.Literal('UNPROVEN'),
                     completion: Schema.Literals(['COMPLETE', 'INCOMPLETE']),
+                    issues: Schema.Array(Schema.Enum(BacktestIssue)),
                     build: BacktestBuildEvidenceSchema,
                     executableSha256: Schema.String,
                     reconciledExecutionPnlAfterCostsMicros: Schema.String,
                     reconciledNetPnlAfterCostsMicros: Schema.NullOr(Schema.String),
+                    equityChangeAfterKnownCostsMicros: Schema.String,
                     comparisonInput: Schema.Struct({
                       equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
                     }),
@@ -804,7 +915,8 @@ durableTest.each([
           }
           if (trading) {
             expect(cliReport.executableSha256).toBe(sha256(yield* fs.readFile(commandPath)))
-            expect(cliReport.completion).toBe('COMPLETE')
+            expect(cliReport.completion).toBe(tradingCompletion)
+            expect(cliReport.issues).toEqual(tradingIssues)
             expect(cliReport.brokerCheckpoint.state.ledger.positions).toEqual([])
             expect(cliReport.brokerCheckpoint.state.fills.some((fill) => fill.side === BrokerOrderSide.Buy)).toBe(true)
             expect(cliReport.brokerCheckpoint.state.fills.some((fill) => fill.side === BrokerOrderSide.Sell)).toBe(true)
@@ -813,11 +925,10 @@ durableTest.each([
                 new Set(cliReport.brokerCheckpoint.state.ledger.fills.map((fill) => fill.quoteSource.topic)),
               ).toEqual(new Set(['bayn.research.alpaca-sip.quotes.v1']))
             expect(BigInt(cliReport.reconciledExecutionPnlAfterCostsMicros)).toBeGreaterThan(0n)
-            expect(cliReport.reconciledNetPnlAfterCostsMicros).toBe(
-              (BigInt(cliReport.reconciledExecutionPnlAfterCostsMicros) - 1_000_000_000n).toString(),
-            )
-            if (cliReport.reconciledNetPnlAfterCostsMicros === null) throw new Error('CLI lacks reconciled economics')
-            if (alphaFixture === null) expect(BigInt(cliReport.reconciledNetPnlAfterCostsMicros)).toBeLessThan(0n)
+            const netProfit = (BigInt(cliReport.reconciledExecutionPnlAfterCostsMicros) - 1_000_000_000n).toString()
+            expect(cliReport.equityChangeAfterKnownCostsMicros).toBe(netProfit)
+            expect(cliReport.reconciledNetPnlAfterCostsMicros).toBe(tape === undefined ? null : netProfit)
+            if (alphaFixture === null) expect(BigInt(netProfit)).toBeLessThan(0n)
           }
         }
       }).pipe(Effect.scoped, Effect.provide(stores), Effect.provide(NodeServices.layer)),

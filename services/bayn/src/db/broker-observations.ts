@@ -1,16 +1,21 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, Metric, Option, Result, Schema } from 'effect'
+import { Effect, Layer, Metric, Result, Schema } from 'effect'
 
 import {
   BrokerObservations,
   ObservedBrokerSnapshotSchema,
   ObservedBrokerStateSchema,
+  isValidObservedBrokerSnapshot,
+  isValidObservedBrokerState,
+  freezeMaterialization,
+  freezeVerifiedBrokerObservation,
   observedBrokerState,
   validateObservedBrokerState,
   decodeObservedBrokerSnapshot,
   observationUnavailable,
   requireSettledCashFees,
   validateObservedBrokerSnapshot,
+  type BrokerObservationCut,
   type BrokerObservationTicket,
   type ObservedBrokerSnapshot,
 } from '../broker/alpaca/observed-snapshot'
@@ -20,13 +25,16 @@ import { protectionReleaseReadCount, type ProtectionReadAllowance } from '../bro
 import { IntentState, OrderSchema } from '../execution/contracts'
 import type { NativeProtectionCancelCommand } from '../execution/intents/domain'
 import { currentUtcInstant } from '../time'
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
 import { ValkeyCache, maximumValkeyValueLength } from '../valkey-cache'
 import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerNotificationSchema, type BrokerNotification } from '../broker/notifications'
 import { acquireExecutionWriterFence } from '../execution/writer-fence'
+import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { brokerActivitySourceContentIsConsistent } from './broker-activity-conflicts'
+import { brokerReconciliationVersionMatches } from './reconciliation'
+import { unreconciledCashFeeCount } from './fee-posting'
 import {
   BrokerSourceProjectionReceiptSchema,
   type BrokerSourceProjectionReceipt,
@@ -39,10 +47,12 @@ import {
   brokerActivityPrefixEvidence,
   brokerActivityProjectionContract,
   brokerActivityRangeRequestHash,
+  brokerActivitySessionEvidence,
   decideBrokerActivityCatchup,
   decideBrokerActivityEvent,
   decideBrokerActivityHeartbeat,
   type AccountActivityCut,
+  type AccountActivityReadState,
   type BrokerActivityCatchupResult,
   type BrokerActivityCatchupComplete,
   type BrokerActivityCursorState,
@@ -50,9 +60,11 @@ import {
   type BrokerActivityHeartbeat,
   type BrokerActivityHeartbeatReceipt,
   type BrokerActivityProjection,
+  type BrokerActivityReadyCursorState,
   type BrokerActivityRecordResult,
   type BrokerActivityReceipt,
   type BrokerActivityPersistenceResult,
+  type RetainedFeeWitnesses,
 } from '../broker/activities'
 
 const materializationBytes = Metric.histogram('bayn_broker_materialization_bytes', {
@@ -60,26 +72,63 @@ const materializationBytes = Metric.histogram('bayn_broker_materialization_bytes
 })
 
 const StateMaterialization = Schema.Struct({ snapshotHash: Sha256Schema, state: ObservedBrokerStateSchema })
+const stateHashPattern = /^[a-f0-9]{64}$/
+
+const isValidStateMaterialization = (value: unknown): value is typeof StateMaterialization.Type => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  let keys = 0
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) keys++
+  }
+  if (keys !== 2 || !Object.hasOwn(value, 'snapshotHash') || !Object.hasOwn(value, 'state')) return false
+  const snapshotHash: unknown = Reflect.get(value, 'snapshotHash')
+  const state: unknown = Reflect.get(value, 'state')
+  return typeof snapshotHash === 'string' && stateHashPattern.test(snapshotHash) && isValidObservedBrokerState(state)
+}
+
+const activityCursorFields = {
+  cursor: Schema.NullOr(Schema.String),
+  sourceRevision: Schema.String,
+  caughtUp: Schema.Boolean,
+  replayFromId: Schema.NullOr(Schema.String),
+  replayUntilId: Schema.NullOr(Schema.String),
+  completionHash: Schema.NullOr(Schema.String),
+  fillFeeComplete: Schema.Boolean,
+  fresh: Schema.Boolean,
+  sessionId: Schema.NullOr(Schema.String),
+  requestId: Schema.NullOr(Schema.String),
+}
 
 const ActivityCursorRows = Schema.Array(
   Schema.Struct({
-    cursor: Schema.NullOr(Schema.String),
-    sourceRevision: Schema.String,
-    caughtUp: Schema.Boolean,
-    replayFromId: Schema.NullOr(Schema.String),
-    replayUntilId: Schema.NullOr(Schema.String),
+    ...activityCursorFields,
     bootstrapEventCount: Schema.NullOr(Schema.BigInt),
     bootstrapPrefixHash: Schema.NullOr(Schema.String),
     rangeRequestHash: Schema.NullOr(Schema.String),
-    completionHash: Schema.NullOr(Schema.String),
-    fillFeeComplete: Schema.Boolean,
-    fresh: Schema.Boolean,
-    sessionId: Schema.NullOr(Schema.String),
-    requestId: Schema.NullOr(Schema.String),
+  }),
+).check(Schema.isMaxLength(1))
+
+const ActivityRenewalRows = Schema.Array(
+  Schema.Struct({
+    replayFromId: activityCursorFields.replayFromId,
+    replayUntilId: activityCursorFields.replayUntilId,
+    completionHash: Schema.String,
   }),
 ).check(Schema.isMaxLength(1))
 
 const ActivityOwnerRows = Schema.Array(Schema.Struct({ sourceRevision: Schema.String })).check(Schema.isMaxLength(1))
+
+const ActivityCursorOwnerRow = Schema.Tuple([
+  Schema.Struct({
+    activeSourceRevision: Schema.NullOr(Schema.String),
+    cursor: Schema.NullOr(Schema.String),
+    caughtUp: Schema.Boolean,
+    replayFromId: Schema.NullOr(Schema.String),
+    replayUntilId: Schema.NullOr(Schema.String),
+    completionHash: Schema.NullOr(Schema.String),
+    fillFeeComplete: Schema.Boolean,
+  }),
+])
 
 const ActivityPrefixRows = Schema.Array(Schema.Struct({ sourceEventId: Schema.String, sourceEventHash: Schema.String }))
 
@@ -106,6 +155,13 @@ const ActivityFillRows = Schema.Array(
 
 const ActivityFeeRows = Schema.Array(Schema.Struct({ sourceEventId: Schema.String, key: Schema.String }))
 
+const ActivityHeartbeatCoverageRows = Schema.Array(
+  Schema.Struct({
+    available: Schema.Boolean,
+    ...activityCursorFields,
+  }),
+).check(Schema.isMaxLength(1))
+
 const activityProjectionReceipt = (
   outcome: 'FILL' | 'FEE' | 'BUST' | 'CANONICAL_ONLY' | 'DUPLICATE' | 'RECONCILE_REQUIRED',
 ): BrokerActivityReceipt['projection'] => {
@@ -125,12 +181,12 @@ const activityProjectionReceipt = (
   }
 }
 
-const maximumRetainedSnapshotBytes = maximumValkeyValueLength
-
-const freezeMaterialization = (value: unknown): void => {
-  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return
-  for (const child of Object.values(value)) freezeMaterialization(child)
-  Object.freeze(value)
+const parseJsonSafely = (raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
+  try {
+    return { ok: true, value: JSON.parse(raw) }
+  } catch {
+    return { ok: false }
+  }
 }
 
 export enum BrokerObservationClaimStatus {
@@ -186,17 +242,27 @@ export const makeBrokerObservationStore = (
         snapshot_hash: Schema.String,
         state_hash: Schema.String,
         observedAt: UtcInstantSchema,
+        postedCashFeeCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
       }),
     ),
     strictParseOptions,
   )
-  const decodePendingProjectionRows = Schema.decodeUnknownEffect(
+  const decodeLatestProjection = Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
+        status: Schema.Literals([
+          'foreign-revision',
+          'unpublished',
+          'incomplete',
+          'invalid-clock',
+          'expired',
+          'invalidated',
+          'available',
+        ]),
         generation: Schema.Int,
-        snapshot_hash: Schema.String,
-        state_hash: Schema.String,
-        observedAt: UtcInstantSchema,
+        snapshot_hash: Schema.NullOr(Schema.String),
+        state_hash: Schema.NullOr(Schema.String),
+        observedAt: Schema.NullOr(UtcInstantSchema),
         newerMutation: Schema.Boolean,
         newerBrokerEvent: Schema.Boolean,
         newerNotification: Schema.Boolean,
@@ -217,42 +283,86 @@ export const makeBrokerObservationStore = (
       canonicalHashV1Result({ accountId, sourceRevision, hash }),
       (keyHash) => `bayn:broker:${kind}:${keyHash}`,
     )
-  const makePayloadReader = <A>(kind: 'snapshot' | 'state', schema: Schema.Codec<A, unknown>) => {
-    let retained: { readonly hash: string; readonly encoded: string; readonly value: A } | undefined
-    return (hash: string) =>
+  let materializationEpoch = 0
+  const makePayloadReader = <A>(
+    kind: 'snapshot' | 'state',
+    schema: Schema.Codec<A, unknown>,
+    fastValidate: (value: unknown) => value is A,
+    freeze: (value: A) => void = freezeMaterialization,
+  ) => {
+    const decode = Schema.decodeUnknownResult(Schema.fromJsonString(schema), strictParseOptions)
+    // One slot per payload reader, scoped to this store's expected account and source revision.
+    let retained:
+      | { readonly hash: string; readonly version: symbol; readonly bytes: number; readonly value: A }
+      | undefined
+    const clear = () => {
+      retained = undefined
+    }
+    const read = (hash: string, epoch: number) =>
       Effect.gen(function* () {
         const key = yield* Effect.fromResult(payloadKey(kind, hash))
-        const encoded = yield* cache.get(key)
-        if (Option.isNone(encoded))
+        const previous = epoch === materializationEpoch && retained?.hash === hash ? retained : undefined
+        let payload = yield* cache.getVersioned(key, previous?.version)
+        if (payload._tag === 'Unchanged' && epoch !== materializationEpoch) {
+          // The local invalidation raced the presence check. Reverify the bytes without refilling the slot.
+          payload = yield* cache.getVersioned(key)
+        }
+        const canRetain = epoch === materializationEpoch
+        if (payload._tag === 'Missing') {
+          if (canRetain) clear()
           return yield* observationUnavailable('Required Valkey broker materialization is absent')
-        const bytes = Buffer.byteLength(encoded.value)
-        const previous = retained
-        const reused = previous !== undefined && previous.hash === hash && previous.encoded === encoded.value
-        const value = reused
-          ? structuredClone(previous.value)
-          : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema), strictParseOptions)(encoded.value)
-        if (!reused) {
-          if ((yield* Effect.fromResult(canonicalHashV1Result(value))) !== hash)
-            return yield* observationUnavailable('Valkey broker materialization content hash changed')
-          // Retain only one private, verified snapshot. Every read still fetches current bytes; neither
-          // PostgreSQL admission nor account/chronology/age checks can be satisfied by this pure reuse.
-          if (kind === 'snapshot' && bytes <= maximumRetainedSnapshotBytes) {
-            const owned = structuredClone(value)
-            freezeMaterialization(owned)
-            retained = { hash, encoded: encoded.value, value: owned }
-          } else retained = undefined
+        }
+        const reused = payload._tag === 'Unchanged'
+        let bytes: number
+        let value: A
+        if (payload._tag === 'Unchanged') {
+          if (previous === undefined || !canRetain)
+            return yield* observationUnavailable('Valkey reported unchanged materialization without a retained version')
+          bytes = previous.bytes
+          value = previous.value
+        } else {
+          if (canRetain) clear()
+          const encoded = payload.value
+          bytes = Buffer.byteLength(encoded)
+          const parsed = parseJsonSafely(encoded)
+          if (parsed.ok && fastValidate(parsed.value)) {
+            value = parsed.value
+          } else {
+            const decoded = decode(encoded)
+            if (Result.isFailure(decoded)) return yield* decoded.failure
+            value = decoded.success
+          }
+          // When publish() stored canonical JSON, sha256(encoded) equals the PostgreSQL-fenced
+          // canonical hash directly. Non-canonical JSON falls through to full canonical hashing.
+          if (sha256(encoded) !== hash) {
+            const contentHash = canonicalHashV1Result(value)
+            if (Result.isFailure(contentHash)) return yield* Effect.fail(contentHash.failure)
+            if (contentHash.success !== hash)
+              return yield* observationUnavailable('Valkey broker materialization content hash changed')
+          }
+          if (canRetain && bytes <= maximumValkeyValueLength) {
+            freeze(value)
+            retained = { hash, version: payload.version, bytes, value }
+          }
         }
         yield* Metric.update(materializationBytes.pipe(Metric.withAttributes({ namespace: 'bayn', kind })), bytes)
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.payload_kind': kind,
           'bayn.broker.payload_bytes': bytes,
+          'bayn.broker.payload_transferred_bytes': reused ? 0 : bytes,
           'bayn.broker.payload_decode_reused': reused,
         })
         return value
       }).pipe(withObservedStage('bayn.broker.observation.materialization', { dependency: 'valkey', operation: kind }))
+    return { read, clear }
   }
-  const readSnapshotPayload = makePayloadReader('snapshot', ObservedBrokerSnapshotSchema)
-  const readStatePayload = makePayloadReader('state', StateMaterialization)
+  const snapshotPayload = makePayloadReader(
+    'snapshot',
+    ObservedBrokerSnapshotSchema,
+    isValidObservedBrokerSnapshot,
+    freezeVerifiedBrokerObservation,
+  )
+  const statePayload = makePayloadReader('state', StateMaterialization, isValidStateMaterialization)
 
   const activate = (nextPollNotBeforeMs: number) =>
     run(
@@ -276,7 +386,17 @@ export const makeBrokerObservationStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          // A read that started before invalidation cannot repopulate either slot.
+          materializationEpoch++
+          snapshotPayload.clear()
+          statePayload.clear()
+        }),
+      ),
+    ),
   )
   const notificationCovered = (eventId: string) =>
     sql`SELECT EXISTS (
@@ -314,39 +434,63 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
-  const cursorRows = sql`SELECT last_source_event_id AS cursor, source_revision AS "sourceRevision",
+  const activityCursorColumns = () => sql`last_source_event_id AS cursor, source_revision AS "sourceRevision",
       (coverage_status = 'COMPLETE') AS "caughtUp",
       replay_from_id AS "replayFromId",
-      replay_until_id AS "replayUntilId", bootstrap_event_count AS "bootstrapEventCount",
-      bootstrap_prefix_hash AS "bootstrapPrefixHash", range_request_hash AS "rangeRequestHash",
+      replay_until_id AS "replayUntilId",
       completion_hash AS "completionHash",
       fill_fee_complete AS "fillFeeComplete",
       heartbeat_at IS NOT NULL AND heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond') AS fresh,
-      session_id AS "sessionId", request_id AS "requestId"
-    FROM broker_activity_cursors WHERE account_id = ${accountId}`.pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorRows, strictParseOptions)),
+      session_id AS "sessionId", request_id AS "requestId"`
+  const cursorRows = Effect.suspend(() =>
+    sql`SELECT ${activityCursorColumns()},
+        bootstrap_event_count AS "bootstrapEventCount",
+        bootstrap_prefix_hash AS "bootstrapPrefixHash", range_request_hash AS "rangeRequestHash"
+      FROM broker_activity_cursors WHERE account_id = ${accountId}`.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorRows, strictParseOptions)),
+    ),
   )
-  const activityOwnerRows = sql`SELECT source_revision AS "sourceRevision"
-    FROM broker_observations WHERE account_id = ${accountId}`.pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(ActivityOwnerRows, strictParseOptions)),
-  )
-  const retiredActivityRevision = (rows: readonly { readonly sourceRevision: string }[]) => {
-    const activeSourceRevision = rows[0]?.sourceRevision ?? null
-    return activeSourceRevision === null || activeSourceRevision === sourceRevision
+  const retiredActivityRevision = (activeSourceRevision: string | null) =>
+    activeSourceRevision === null || activeSourceRevision === sourceRevision
       ? undefined
       : ({ _tag: 'RetiredRevision', activeSourceRevision } as const)
-  }
-  const readActivityCursor: Effect.Effect<BrokerActivityCursorState, BrokerReadError> = run(
-    cursorRows.pipe(
-      Effect.map((rows) => ({
-        cursor: rows[0]?.cursor ?? null,
-        caughtUp: rows[0]?.caughtUp ?? false,
-        replayFromId: rows[0]?.replayFromId ?? null,
-        replayUntilId: rows[0]?.replayUntilId ?? null,
-        completionHash: rows[0]?.completionHash ?? null,
-        fillFeeComplete: rows[0]?.fillFeeComplete ?? true,
-        sourceRevision,
-      })),
+  const activeOwnerRevision = sql`SELECT source_revision AS "sourceRevision"
+    FROM broker_observations WHERE account_id = ${accountId}`.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(ActivityOwnerRows, strictParseOptions)),
+    Effect.map((rows) => retiredActivityRevision(rows[0]?.sourceRevision ?? null)),
+  )
+  const readActivityCursor: Effect.Effect<
+    BrokerActivityPersistenceResult<BrokerActivityCursorState>,
+    BrokerReadError
+  > = run(
+    sql`SELECT
+        owner.source_revision AS "activeSourceRevision",
+        cursor.last_source_event_id AS cursor,
+        COALESCE(cursor.coverage_status = 'COMPLETE', false) AS "caughtUp",
+        cursor.replay_from_id AS "replayFromId",
+        cursor.replay_until_id AS "replayUntilId",
+        cursor.completion_hash AS "completionHash",
+        COALESCE(cursor.fill_fee_complete, true) AS "fillFeeComplete"
+      FROM (SELECT ${accountId}::text AS account_id) AS target
+      LEFT JOIN broker_observations AS owner USING (account_id)
+      LEFT JOIN broker_activity_cursors AS cursor USING (account_id)`.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorOwnerRow, strictParseOptions)),
+      Effect.map(([row]) => {
+        const retired = retiredActivityRevision(row.activeSourceRevision)
+        if (retired !== undefined) return retired
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            cursor: row.cursor,
+            caughtUp: row.caughtUp,
+            replayFromId: row.replayFromId,
+            replayUntilId: row.replayUntilId,
+            completionHash: row.completionHash,
+            fillFeeComplete: row.fillFeeComplete,
+            sourceRevision,
+          },
+        } satisfies BrokerActivityPersistenceResult<BrokerActivityCursorState>
+      }),
     ),
   )
   const retainedActivityProjection = (event: BrokerActivityEvent) =>
@@ -383,7 +527,7 @@ export const makeBrokerObservationStore = (
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           yield* sql`INSERT INTO broker_activity_cursors(account_id,source_revision)
             VALUES (${accountId},${sourceRevision}) ON CONFLICT (account_id) DO NOTHING`
@@ -636,7 +780,7 @@ export const makeBrokerObservationStore = (
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           yield* sql`INSERT INTO broker_activity_cursors(account_id,source_revision)
             VALUES (${accountId},${sourceRevision}) ON CONFLICT (account_id) DO NOTHING`
@@ -731,12 +875,12 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
-  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+  const recordFencedHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
     run(
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           const locked = yield* sql`SELECT last_source_event_id AS cursor, source_revision AS "sourceRevision",
               (coverage_status = 'COMPLETE') AS "caughtUp",
@@ -811,17 +955,72 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
+  // Only extend an already healthy cursor. Lock it with its active owner so a
+  // handover, new fill or changed session cannot turn a renewal into activation.
+  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+    run(
+      Effect.gen(function* () {
+        const [renewed] = yield* sql`
+        WITH renewal AS MATERIALIZED (
+          SELECT c.account_id FROM broker_activity_cursors c
+          JOIN broker_observations owner USING (account_id)
+          WHERE c.account_id = ${accountId} AND owner.source_revision = ${sourceRevision}
+            AND c.source_revision = owner.source_revision
+            AND c.coverage_status = 'COMPLETE' AND c.completion_hash IS NOT NULL AND c.fill_fee_complete
+            AND c.last_source_event_id IS NOT DISTINCT FROM ${heartbeat.cursor}
+            AND c.session_id = ${heartbeat.session.sessionId} AND c.request_id = ${heartbeat.session.requestId}
+            AND c.heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond')
+          FOR UPDATE OF c SKIP LOCKED FOR SHARE OF owner SKIP LOCKED
+        )
+        UPDATE broker_activity_cursors c
+        SET heartbeat_at = GREATEST(c.heartbeat_at,${heartbeat.receivedAt}::timestamptz), updated_at = clock_timestamp()
+        FROM renewal WHERE c.account_id = renewal.account_id
+        RETURNING c.replay_from_id AS "replayFromId", c.replay_until_id AS "replayUntilId",
+          c.completion_hash AS "completionHash"
+      `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityRenewalRows, strictParseOptions)))
+        if (renewed === undefined) return yield* recordFencedHeartbeat(heartbeat)
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            ...renewed,
+            cursor: heartbeat.cursor,
+            sourceRevision,
+            caughtUp: true,
+            fillFeeComplete: true,
+            activated: false,
+          },
+        } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+      }),
+    )
   let activityView: AccountActivityCut | undefined
-  const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = run(
+  const activeActivityFees = sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
+    FROM broker_activity_event_projections AS projection
+    WHERE projection.account_id = ${accountId} AND projection.outcome = 'FEE'
+      AND NOT EXISTS (
+        SELECT 1 FROM broker_activity_event_projections AS reversal
+        WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
+          AND reversal.outcome IN ('FILL','FEE','BUST')
+      )
+    ORDER BY projection.source_event_id COLLATE "C"`.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(ActivityFeeRows, strictParseOptions)),
+  )
+  const summarizeActivityFees = (
+    fees: readonly { readonly sourceEventId: string; readonly key: string }[],
+  ): RetainedFeeWitnesses => {
+    const feeVersion = sha256(fees.map(({ sourceEventId, key }) => `${sourceEventId}\n${key}`).join('\n\n'))
+    const feeCounts = new Map<string, number>()
+    for (const { key } of fees) feeCounts.set(key, (feeCounts.get(key) ?? 0) + 1)
+    return { feeVersion, feeCounts }
+  }
+  const readReadyAccountActivity = (cursor: BrokerActivityReadyCursorState) =>
     Effect.gen(function* () {
-      const cursor = (yield* cursorRows)[0]
-      if (cursor === undefined || !brokerActivityCursorIsReady(cursor, sourceRevision))
-        return yield* observationUnavailable('Durable Activity SSE fill and fee projection is not ready and complete')
       const version = sha256(`${cursor.cursor ?? 'empty'}\n${cursor.sourceRevision}`)
+      const sessionEvidence = brokerActivitySessionEvidence(cursor)
       // At a verified cursor the projections are immutable. Liveness still comes from the fresh cursor read.
       if (activityView?.version === version)
         return {
           ...activityView,
+          sessionEvidence,
           evidence: { ...activityView.evidence, requestId: cursor.requestId, observedAt: yield* currentUtcInstant },
         }
       const fills = yield* sql`SELECT projection.fill, event.request_id AS "requestId",
@@ -838,17 +1037,7 @@ export const makeBrokerObservationStore = (
         ORDER BY projection.source_event_id COLLATE "C"`.pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(ActivityFillRows, strictParseOptions)),
       )
-      const fees = yield* sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
-        FROM broker_activity_event_projections AS projection
-        WHERE projection.account_id = ${accountId} AND projection.outcome = 'FEE'
-          AND NOT EXISTS (
-            SELECT 1 FROM broker_activity_event_projections AS reversal
-            WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
-              AND reversal.outcome IN ('FILL','FEE','BUST')
-          )
-        ORDER BY projection.source_event_id COLLATE "C"`.pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(ActivityFeeRows, strictParseOptions)),
-      )
+      const fees = yield* activeActivityFees
       const confirmedCursor = (yield* cursorRows)[0]
       if (
         confirmedCursor === undefined ||
@@ -857,9 +1046,8 @@ export const makeBrokerObservationStore = (
       )
         return yield* observationUnavailable('Durable Activity SSE prefix changed while materializing its projection')
       const observedAt = yield* currentUtcInstant
-      const feeVersion = sha256(fees.map(({ sourceEventId, key }) => `${sourceEventId}\n${key}`).join('\n\n'))
-      const feeCounts = new Map<string, number>()
-      for (const { key } of fees) feeCounts.set(key, (feeCounts.get(key) ?? 0) + 1)
+      const { feeVersion, feeCounts } = summarizeActivityFees(fees)
+      const confirmedSessionEvidence = brokerActivitySessionEvidence(confirmedCursor)
       activityView = {
         version,
         feeVersion,
@@ -875,7 +1063,38 @@ export const makeBrokerObservationStore = (
           observedAt,
         },
       }
-      return activityView
+      return confirmedSessionEvidence === sessionEvidence
+        ? { ...activityView, sessionEvidence: confirmedSessionEvidence }
+        : activityView
+    })
+  const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = run(
+    Effect.gen(function* () {
+      const cursor = (yield* cursorRows)[0]
+      if (cursor === undefined || !brokerActivityCursorIsReady(cursor, sourceRevision))
+        return yield* observationUnavailable('Durable Activity SSE fill and fee projection is not ready and complete')
+      return yield* readReadyAccountActivity(cursor)
+    }),
+  )
+  const readRetainedFeeWitnesses: Effect.Effect<RetainedFeeWitnesses, BrokerReadError> = run(
+    activeActivityFees.pipe(Effect.map(summarizeActivityFees)),
+  )
+  const activityHandoffPending = run(
+    cursorRows.pipe(
+      Effect.map(
+        ([cursor]) =>
+          cursor !== undefined &&
+          cursor.caughtUp &&
+          cursor.fillFeeComplete &&
+          !brokerActivityCursorIsReady(cursor, sourceRevision),
+      ),
+    ),
+  )
+  const readAccountActivityState: Effect.Effect<AccountActivityReadState, BrokerReadError> = run(
+    Effect.gen(function* () {
+      const cursor = (yield* cursorRows)[0]
+      if (cursor !== undefined && brokerActivityCursorIsReady(cursor, sourceRevision))
+        return { _tag: 'Ready', cut: yield* readReadyAccountActivity(cursor) } as const
+      return { _tag: 'RetainedFeesOnly', witnesses: summarizeActivityFees(yield* activeActivityFees) } as const
     }),
   )
   const isSessionBoundaryCovered = (sessionId: string) =>
@@ -918,8 +1137,8 @@ export const makeBrokerObservationStore = (
     )
   const readProtectionOrder = (brokerOrderId: string, clientOrderId: string) =>
     run(
-      // Canonical nested protection normalization is the only first writer of this association. Stream updates
-      // can reuse that exact identity, never create one. This proves identity, while the independent session
+      // Verified nested submit/lookup responses and canonical reconciliation establish this association. Stream
+      // updates can reuse that exact identity, never create one. This proves identity, while the independent session
       // financial fence and complete-history reconciliation continue to govern readiness and money.
       sql`SELECT jsonb_strip_nulls(jsonb_build_object(
         'schemaVersion', child.schema_version, 'accountId', child.account_id,
@@ -1042,6 +1261,7 @@ export const makeBrokerObservationStore = (
         WHERE projection.account_id = ${accountId} AND event.source_revision = ${sourceRevision}
           AND event.session_id = ${sessionId} AND projection.outcome = 'RECONCILE_REQUIRED'
           AND NOT (projection.reason = 'SESSION_BOUNDARY' AND event.event_kind = 'SessionReady')
+          AND NOT (projection.reason = 'PROTECTION_BINDING_PENDING' AND event.event_kind = 'TradeUpdate')
       ) AS unresolved`.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ unresolved: Schema.Boolean })]), strictParseOptions),
@@ -1168,12 +1388,12 @@ export const makeBrokerObservationStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const snapshotHash = yield* Effect.fromResult(canonicalHashV1Result(value))
+        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
+          canonicalJsonWithHashV1Result(value),
+        )
         const state = { snapshotHash, state: observedBrokerState(value) }
-        const stateHash = yield* Effect.fromResult(canonicalHashV1Result(state))
+        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
         const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
-        const snapshotJson = JSON.stringify(value)
-        const stateJson = JSON.stringify(state)
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
           'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
@@ -1217,7 +1437,7 @@ export const makeBrokerObservationStore = (
         AND EXISTS (SELECT 1 FROM published)
       RETURNING account_id
     `
-        return rows.length === 1
+        return rows.length === 1 ? snapshotHash : undefined
       }),
     )
   const failed = (ticket: BrokerObservationTicket, nextPollNotBeforeMs: number) =>
@@ -1280,14 +1500,9 @@ export const makeBrokerObservationStore = (
         Effect.asVoid,
       ),
     )
-  const readProjection = (intentId: string | null) =>
-    run(
-      Effect.gen(function* () {
-        const rows = yield* sql`
-      SELECT generation, snapshot_hash, state_hash,
-        to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
-      FROM broker_observations
-      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
+  const availableProjection = (
+    intentId: string | null,
+  ) => sql`account_id = ${accountId} AND source_revision = ${sourceRevision} AND available
         AND NOT EXISTS (
           SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
           WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
@@ -1315,62 +1530,68 @@ export const makeBrokerObservationStore = (
           WHERE reserved.intent_id = ${intentId} AND reserved.account_id = ${accountId} AND reserved.state = 'IO_STARTED'
             AND EXISTS (SELECT 1 FROM mutation_events WHERE intent_id = reserved.intent_id
               AND event_type = 'SUBMIT_STARTED')
-        ))
+        ))`
+
+  const readProjection = (intentId: string | null, mode: 'history' | 'state') =>
+    run(
+      Effect.gen(function* () {
+        const rows = yield* sql`
+      SELECT generation, snapshot_hash, state_hash,
+        ${mode === 'state' ? unreconciledCashFeeCount(sql, accountId) : sql`0`} AS "postedCashFeeCount",
+        to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
+      FROM broker_observations
+      WHERE ${availableProjection(intentId)}
     `.pipe(Effect.flatMap(decodeProjectionRows))
         const row = rows[0]
         if (row === undefined) {
           const now = yield* currentUtcInstant
-          // Account timestamp maxima preserve the strict EXISTS comparisons while
-          // using the existing ordered indexes for these additional diagnostics.
-          const awaiting = yield* sql`
-        SELECT generation, snapshot_hash, state_hash,
-          to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt",
-          EXISTS (SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-            WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at) AS "newerMutation",
-          COALESCE((SELECT max(observed_at) FROM broker_events WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
-          COALESCE((SELECT max(recorded_at) FROM broker_source_events WHERE account_id = ${accountId}) > notification_fence_at, false) AS "newerNotification"
-        FROM broker_observations
-        WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
-          AND observed_at > ${now}::timestamptz - ${maximumAgeMs} * interval '1 millisecond'
-          AND completed_at <= ${now}::timestamptz AND completed_at >= poll_started_at
-          AND (
-            EXISTS (SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-              WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at)
-            OR EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId} AND observed_at > completed_at)
-            OR EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId} AND recorded_at > notification_fence_at)
-          )
-      `.pipe(Effect.flatMap(decodePendingProjectionRows))
-          if (awaiting.length === 0) {
-            // Diagnose only an already rejected read. A rollout changes the
-            // account's observation owner before all predecessor APIs retire.
-            // This later read cannot admit a cut or relax the revision fence.
-            const ownership = yield* sql`
-          SELECT EXISTS (
-            SELECT 1 FROM broker_observations
-            WHERE account_id = ${accountId} AND source_revision <> ${sourceRevision}
-          ) AS "foreignRevision"
-        `.pipe(
-              Effect.flatMap(
-                Schema.decodeUnknownEffect(
-                  Schema.Tuple([Schema.Struct({ foreignRevision: Schema.Boolean })]),
-                  strictParseOptions,
-                ),
-              ),
+          // This second snapshot can explain a rejection or prove a pending cut. It can never admit one.
+          // The ordered probe lets the time index rule out older mutations without scanning their entire history.
+          const [pending] = yield* sql`
+            WITH latest AS (
+              SELECT generation, snapshot_hash, state_hash, observed_at, poll_started_at, completed_at,
+                notification_fence_at, available,
+                CASE
+                  WHEN source_revision <> ${sourceRevision} THEN 'foreign-revision'
+                  WHEN poll_started_at IS NULL THEN 'unpublished'
+                  WHEN completed_at IS NULL OR observed_at IS NULL THEN 'incomplete'
+                  WHEN completed_at > ${now}::timestamptz OR completed_at < poll_started_at THEN 'invalid-clock'
+                  WHEN observed_at <= ${now}::timestamptz - ${maximumAgeMs} * interval '1 millisecond' THEN 'expired'
+                END AS rejected
+              FROM broker_observations WHERE account_id = ${accountId}
             )
+            SELECT coalesce(rejected, CASE WHEN available THEN 'available' ELSE 'invalidated' END) AS status, generation,
+              CASE WHEN rejected IS NULL THEN snapshot_hash END AS snapshot_hash,
+              CASE WHEN rejected IS NULL THEN state_hash END AS state_hash,
+              CASE WHEN rejected IS NULL THEN to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS "observedAt",
+              rejected IS NULL AND COALESCE((
+                SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
+                ORDER BY mutation.occurred_at DESC LIMIT 1
+              ), false) AS "newerMutation",
+              rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
+                WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
+              rejected IS NULL AND COALESCE((SELECT max(recorded_at) FROM broker_source_events
+                WHERE account_id = ${accountId}) > notification_fence_at, false) AS "newerNotification"
+            FROM latest
+          `.pipe(Effect.flatMap(decodeLatestProjection))
+          if (
+            pending === undefined ||
+            !(pending.newerMutation || pending.newerBrokerEvent || pending.newerNotification)
+          ) {
             return yield* new BrokerReadError({
               operation: 'preflight',
               kind: BrokerReadErrorKind.Timeout,
               retryable: true,
               observationFailure: 'NO_ADMISSIBLE_CUT',
-              message: ownership[0].foreignRevision
-                ? 'Broker observation source revision differs from this runtime'
-                : 'Broker observation is unavailable or invalidated by a mutation',
+              message:
+                pending?.status === 'foreign-revision'
+                  ? 'Broker observation source revision differs from this runtime'
+                  : `Broker observation rejected (latest projection: ${pending?.status ?? 'absent'})`,
             })
           }
-          const pending = awaiting[0]
-          if (pending === undefined) return yield* observationUnavailable('Broker observation metadata is absent')
-          // These are the selected pending cut's fences, from that query's own
-          // snapshot, not the cause of the earlier admission query's rejection.
+          if (pending.snapshot_hash === null || pending.state_hash === null || pending.observedAt === null)
+            return yield* observationUnavailable('Broker observation metadata is absent')
           yield* Effect.annotateCurrentSpan({
             'bayn.broker.observation.pending.newer_mutation': pending.newerMutation,
             'bayn.broker.observation.pending.newer_broker_event': pending.newerBrokerEvent,
@@ -1381,6 +1602,7 @@ export const makeBrokerObservationStore = (
             snapshot_hash: pending.snapshot_hash,
             state_hash: pending.state_hash,
             observedAt: pending.observedAt,
+            postedCashFeeCount: 0,
             pending: true,
           }
         }
@@ -1392,6 +1614,127 @@ export const makeBrokerObservationStore = (
           return yield* observationUnavailable('Broker observation rejected: stale-observation')
         return { ...row, pending: false }
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
+    )
+  const freshAvailableProjection = (snapshotHash: string, now: string) => sql`
+    ${availableProjection(null)}
+    AND snapshot_hash = ${snapshotHash}
+    AND observed_at <= ${now}::timestamptz
+    AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'`
+  const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(cut.snapshotHash, now)}
+              AND generation = ${cut.generation}
+              AND notification_fence_at IS NOT NULL
+              AND financial_reconciliation_fence_at = notification_fence_at
+              AND ${brokerReconciliationVersionMatches(sql, accountId, version, null)}
+          ) AS reusable
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ reusable: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.reusable
+      }),
+    )
+  const isActivityHeartbeatCovered = (snapshotHash: string, activityEvidence: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT
+            EXISTS (
+              SELECT 1 FROM broker_observations
+              WHERE ${freshAvailableProjection(snapshotHash, now)}
+            ) AS available,
+            ${activityCursorColumns()}
+          FROM broker_activity_cursors
+          WHERE account_id = ${accountId}
+        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityHeartbeatCoverageRows, strictParseOptions)))
+        return (
+          row !== undefined &&
+          row.available &&
+          brokerActivityCursorIsReady(row, sourceRevision) &&
+          brokerActivitySessionEvidence(row) === activityEvidence
+        )
+      }),
+    )
+  const isActivityEventCovered = (snapshotHash: string, eventId: string, activityEvidence: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT
+            EXISTS (
+              SELECT 1 FROM broker_observations
+              WHERE ${freshAvailableProjection(snapshotHash, now)}
+                AND notification_fence_at IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM broker_activity_events AS event
+                  JOIN broker_activity_event_projections AS projection
+                    USING (account_id, source_event_id)
+                  WHERE event.account_id = ${accountId}
+                    AND event.transport_event_id = ${eventId}
+                    AND broker_activity_cursors.last_source_event_id IS NOT NULL
+                    AND event.source_event_id COLLATE "C" <= broker_activity_cursors.last_source_event_id COLLATE "C"
+                    AND broker_observations.notification_fence_at >= event.recorded_at
+                    AND projection.outcome IN ('FILL', 'FEE', 'BUST', 'DUPLICATE')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_events AS newer
+                      WHERE newer.account_id = ${accountId}
+                        AND newer.source_event_id COLLATE "C" > broker_activity_cursors.last_source_event_id COLLATE "C"
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_source_conflicts AS conflict
+                      WHERE conflict.account_id = ${accountId}
+                        AND conflict.transport_event_id = ${eventId}
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_coverage_receipts AS coverage
+                      WHERE coverage.account_id = ${accountId}
+                        AND coverage.transport_event_id = ${eventId}
+                        AND coverage.status = 'POISONED'
+                    )
+                )
+            ) AS available,
+            ${activityCursorColumns()}
+          FROM broker_activity_cursors
+          WHERE account_id = ${accountId}
+        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityHeartbeatCoverageRows, strictParseOptions)))
+        return (
+          row !== undefined &&
+          row.available &&
+          brokerActivityCursorIsReady(row, sourceRevision) &&
+          brokerActivitySessionEvidence(row) === activityEvidence
+        )
+      }),
+    )
+  const isSourceNotificationCovered = (snapshotHash: string, eventId: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(snapshotHash, now)}
+              AND notification_fence_at IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM broker_source_events AS event
+                WHERE event.account_id = ${accountId}
+                  AND event.event_id = ${eventId}
+                  AND broker_observations.notification_fence_at >= event.recorded_at
+              )
+          ) AS covered
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ covered: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.covered
+      }),
     )
   const requireSettled = (pending: boolean) =>
     pending
@@ -1406,8 +1749,9 @@ export const makeBrokerObservationStore = (
       : Effect.void
   const readObservation = run(
     Effect.gen(function* () {
-      const row = yield* readProjection(null)
-      const value = yield* readSnapshotPayload(row.snapshot_hash)
+      const epoch = materializationEpoch
+      const row = yield* readProjection(null, 'history')
+      const value = yield* snapshotPayload.read(row.snapshot_hash, epoch)
       const validated = yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
       yield* requireSettled(row.pending)
       yield* requireSettledCashFees(validated)
@@ -1418,6 +1762,7 @@ export const makeBrokerObservationStore = (
   const readForReconciliation = readObservation.pipe(
     Effect.map(({ row, observation }) => ({
       observation,
+      cut: { generation: row.generation, snapshotHash: row.snapshot_hash },
       // The generation and materialization identity bind completion to the exact cut that reconciliation read.
       // A concurrent source event rotates the generation in its insertion transaction, so this update then becomes
       // a conservative no-op and the replacement capture must reconcile before its session can use the fast lane.
@@ -1433,8 +1778,9 @@ export const makeBrokerObservationStore = (
   const readState = (intentId: string | null) =>
     run(
       Effect.gen(function* () {
-        const row = yield* readProjection(intentId)
-        const value = yield* readStatePayload(row.state_hash)
+        const epoch = materializationEpoch
+        const row = yield* readProjection(intentId, 'state')
+        const value = yield* statePayload.read(row.state_hash, epoch)
         if (value.snapshotHash !== row.snapshot_hash)
           return yield* observationUnavailable('Broker state does not belong to the fenced snapshot')
         const validated = yield* validateObservedBrokerState(
@@ -1444,8 +1790,17 @@ export const makeBrokerObservationStore = (
           maximumAgeMs,
         )
         yield* requireSettled(row.pending)
-        if (intentId !== null) yield* requireSettledCashFees(validated)
-        return validated
+        // Keep the hashed capture unchanged. Only readiness and submission wait for posted debits:
+        // full reconciliation must still read each new cash observation to detect drift or settlement.
+        const state =
+          row.postedCashFeeCount === 0
+            ? validated
+            : {
+                ...validated,
+                pendingCashFeeCount: validated.pendingCashFeeCount + row.postedCashFeeCount,
+              }
+        if (intentId !== null) yield* requireSettledCashFees(state)
+        return state
       }),
     )
   return {
@@ -1463,7 +1818,13 @@ export const makeBrokerObservationStore = (
     recordActivityCatchup,
     recordActivityHeartbeat,
     readAccountActivity,
+    readRetainedFeeWitnesses,
+    readAccountActivityState,
+    activityHandoffPending,
+    isActivityEventCovered,
+    isActivityHeartbeatCovered,
     isNotificationCovered,
+    isSourceNotificationCovered,
     isSessionBoundaryCovered,
     readNotification,
     readProtectionOrder,
@@ -1473,6 +1834,7 @@ export const makeBrokerObservationStore = (
     hasSessionProjectionGap,
     read,
     readForReconciliation,
+    isReconciliationCurrent,
     readState: readState(null),
     readForSubmit: readState,
   }

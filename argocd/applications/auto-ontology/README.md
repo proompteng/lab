@@ -6,7 +6,7 @@ Sync the reviewed revision of Saigak first. Verify the Radeon serves the embeddi
 
 The model settings in the SealedSecret template point to Flamingo, Saigak, and Nemotron Rerank. `DEFAULT_MODELS_API_KEY` supplies the nonempty string the client library requires for these unauthenticated cluster services.
 
-The ingestion worker gives Flamingo up to 180 seconds per HTTP request. In 1.3.0 the NVIDIA SDK otherwise passes an explicit 60-second timeout, overriding the worker setting and dropping column-description batches after retries. The init container passes the worker setting to the SDK constructor. Remove it when the upstream client forwards that setting. After an incremental compile, check the actual number of undescribed attributes on each catalogued source:
+The ingestion worker gives Flamingo up to 180 seconds per HTTP request. In 1.4.0 the NVIDIA SDK otherwise passes an explicit 60-second timeout, overriding the worker setting and dropping column-description batches after retries. The init container passes the worker setting to the SDK constructor. Remove it when the upstream client forwards that setting. After an incremental compile, check the actual number of undescribed attributes on each catalogued source:
 
 ```sh
 kubectl -n auto-ontology exec deploy/ingestion -c ingestion -- python -c 'from auto_ontology.semantic.attribute_descriptions import fetch_attributes_to_describe as pending; print({db: len(pending(db)) for db in ("agents", "bayn")})'
@@ -14,7 +14,7 @@ kubectl -n auto-ontology exec deploy/ingestion -c ingestion -- python -c 'from a
 
 ## Verify questions across the Agents and Bayn databases
 
-The UI and MCP send questions without a database selector. Version 1.3.0 can retrieve candidate tables from both databases and then fail to execute SQL that reads from just one. The backend applies the PostgreSQL routing changes from [NVIDIA's upstream fix](https://github.com/NVIDIA/auto-ontology/commit/a12fec75226a54ffc91752cca9538f1f01f760eb) to its pinned image at startup. The tables referenced by the SQL must resolve to one connector. Remove the patch and its init containers when upgrading to a release containing the fix.
+The UI and MCP send questions without a database selector. Version 1.4.0 includes [NVIDIA's upstream PostgreSQL routing fix](https://github.com/NVIDIA/auto-ontology/commit/a12fec75226a54ffc91752cca9538f1f01f760eb), so the tables referenced by the SQL resolve to one connector without the retired `sql-routing.patch` overlay.
 
 From each approved read-only source, obtain the reference count for the same closed period:
 
@@ -35,12 +35,29 @@ Flamingo serves `qwen38-flash-next-flamingo` with vLLM `--reasoning-parser qwen3
 
 The backend startup init containers also apply `non-reasoning-thinking.patch` onto `/app/auto_ontology/utils/llm_invoke.py` and mount the patched directory read-only at `/app/auto_ontology/utils`. It injects `"chat_template_kwargs": {"enable_thinking": false}` into `/chat/completions` POST payloads only for `get_non_reasoning_llm_client()` while leaving `get_llm_client()` untouched. Set `AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING=false` to bypass this without removing the patch, or remove the patch once a dedicated non-reasoning model or upstream support is configured.
 
-## GlitchTip standby TLS
+## Fail-closed ReAct model errors
 
-The backend and ingestion init containers patch the pinned PostgreSQL connection factory for the
-`glitchtip-pg-ro.glitchtip.svc.cluster.local` endpoint. The factory sets `verify-full` and uses the GlitchTip public CA
-at `/etc/glitchtip-ca/ca.crt`. A missing CA prevents that connection from opening. Remove the patch when the
-upstream connection configuration can set the SSL mode and root CA. See the [GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md).
+In pinned Auto Ontology 1.4.0, when Flamingo is unreachable or fails a chat completion (`ECONNREFUSED`, HTTP 5xx, timeout), `react/loop.py` ends the episode with `reason="model_error"`, and `pipeline.route_react()` routes that failure to `unconstructable_sql_response`. That masks an upstream LLM outage as a successful SSE `result` frame with empty SQL (`sql=""`, `rows=[]`) and misleading "couldn't write a query" text, causing MCP clients and gateway telemetry to record `outcome: "success"`.
+
+The backend init container applies `model-error-propagation.patch` to `/app/auto_ontology/retrieval/text_to_sql/pipeline.py` so `route_react()` raises `UpstreamModelError` whenever `path_state["react_end_reason"] == "model_error"` on a non-answer decision. `stream_agent_response()` then emits an SSE `error` event (sanitized by the MCP gateway into `upstream_chat_error` with `isError: true` and `outcome: "error"`), while genuine non-answer refusals (`budget_exhausted`, `no_submission`) remain unchanged. Validate the patches locally with `python3 -m unittest discover -s argocd/applications/auto-ontology -p 'test_*.py' -v`. Remove the patch when upgrading to an upstream release that surfaces `model_error` as a stream error.
+
+## PostgreSQL standby TLS
+
+The backend and ingestion init containers patch the pinned PostgreSQL connection factory to use `verify-full`
+for `glitchtip-pg-ro.glitchtip.svc.cluster.local` and `jangar-db-ro.jangar.svc.cluster.local`, each with its own
+public CA. When CNPG rotates the Jangar CA, replace `jangar-db-ca.crt` with the public `ca.crt` from `jangar-db-ca`
+in the `jangar` namespace. Kustomize rolls both workloads when that ConfigMap changes. Remove the patch when the
+upstream connection configuration supports SSL mode and root CA. See the
+[GlitchTip onboarding procedure](../../../docs/glitchtip/ontology/README.md) and
+[Jangar onboarding procedure](../../../docs/jangar/ontology/README.md).
+
+## Jangar and Torghut reader credentials
+
+The catalog connection for each reader uses `mounted-audit-reader` in its password field. The connector resolves that
+marker only for the two exact database endpoints and reads the corresponding key from the mounted
+`audit-reader-passwords` Secret. Auto Ontology's catalog stores the marker. The backend and ingestion workers mount
+the passwords read-only, while database workloads get their own Secret. Torghut's ClickHouse Secret carries only the
+SHA-256 digest. Reseal the matching server and client keys together when rotating a reader.
 
 ## PostgreSQL commit durability
 

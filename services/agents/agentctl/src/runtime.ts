@@ -754,18 +754,19 @@ const outputResource = (resource: Record<string, unknown>, output: string) => {
 }
 
 const outputList = (resource: Record<string, unknown>, output: string) => {
+  // Bun's console.log can drop the tail of a large list when stdout is a pipe.
   if (output === 'json') {
-    console.log(JSON.stringify(resource, null, 2))
+    process.stdout.write(JSON.stringify(resource, null, 2) + '\n')
     return
   }
   if (output === 'yaml') {
-    console.log(YAML.stringify(resource))
+    process.stdout.write(YAML.stringify(resource) + '\n')
     return
   }
   if (output === 'yaml-stream') {
     const items = Array.isArray(resource.items) ? (resource.items as Record<string, unknown>[]) : []
     const docs = items.map((item) => YAML.stringify(item).trim()).filter(Boolean)
-    console.log(docs.map((doc) => `---\n${doc}`).join('\n'))
+    process.stdout.write(docs.map((doc) => `---\n${doc}`).join('\n') + '\n')
     return
   }
   if (output === 'text') {

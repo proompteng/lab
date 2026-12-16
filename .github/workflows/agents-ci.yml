@@ -122,7 +122,7 @@ jobs:
           elif [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = 0000000000000000000000000000000000000000 ]; then
             git ls-files > "${changed_files}"
           else
-            git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > "${changed_files}"
+            git -c core.quotePath=false diff --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" > "${changed_files}"
           fi
 
           echo 'Changed files considered by Agents CI:'
@@ -242,7 +242,7 @@ jobs:
             packages/scripts/src/agents/__tests__/sync-auto-ontology-bundle.test.ts \
             packages/scripts/src/agents/__tests__/collect-smoke-diagnostics.test.ts \
             packages/scripts/src/agents/__tests__/curate-ontology-deltas.test.ts \
-            packages/scripts/src/agents/__tests__/deploy-service.test.ts \
+            packages/scripts/src/agents/__tests__/update-values.test.ts \
             packages/scripts/src/agents/__tests__/workspace-cache.test.ts \
             packages/scripts/src/shared/__tests__/docker.test.ts
 

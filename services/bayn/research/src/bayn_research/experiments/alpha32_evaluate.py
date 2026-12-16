@@ -18,6 +18,7 @@ from bayn_research.data.alpha32_sip import digest, load_tape
 from bayn_research.experiments import alpha32_protocol as protocol
 from bayn_research.experiments.alpha32_colab import source_sha256
 from bayn_research.experiments.alpha32_native import run
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.kernels.alpha32_liquidity import features, tensor_inputs
 from bayn_research.playground.dev_pack import load_daily, open_pack
 
@@ -56,7 +57,9 @@ def register(work: Path) -> None:
     save(work / "registration.json", call(DISCOVERY, "--register-cohort", path, work / "registry.json"))
 
 
-def formal(work: Path, results: Path, stage: dict, source_sha: str, daily: dict, paths: np.ndarray) -> dict:
+def formal(
+    work: Path, results: Path, stage: dict, source_sha: str, daily: dict, gross: np.ndarray, turnover: np.ndarray
+) -> dict:
     tape = load_tape(work / "equity.npz")
     each_adv = [
         np.median(day[day > 0][: protocol.HISTORY]) for day in tape.dv.T if len(day[day > 0]) >= protocol.HISTORY
@@ -69,7 +72,7 @@ def formal(work: Path, results: Path, stage: dict, source_sha: str, daily: dict,
     output.mkdir(mode=0o700)
     receipts = {}
     born = now()
-    for (name, trial), series in zip(protocol.TRIALS.items(), paths, strict=True):
+    for i, (name, trial) in enumerate(protocol.TRIALS.items()):
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
             "candidateId": name,
@@ -86,8 +89,8 @@ def formal(work: Path, results: Path, stage: dict, source_sha: str, daily: dict,
                 "strategySourceSha256": source_sha,
                 "canonicalPackSha256": stage["pack"],
             },
-            # Capacity is an extra stress; the paths already pay the native five-bp fee.
-            "oneWaySlippageBps": 0.5,
+            # Charge the 5 bp base fee and 0.5 bp stress once on actual trades.
+            "oneWaySlippageBps": 5.5,
             "impactCoeffBps": 10,
             "targetAumUsd": 100_000,
             "referenceAdvUsd": float(min(each_adv)),
@@ -102,8 +105,7 @@ def formal(work: Path, results: Path, stage: dict, source_sha: str, daily: dict,
             {
                 "manifest": manifest,
                 "registeredCohort": cohort,
-                "candidateReturns": series.tolist(),
-                "familyReturnMatrix": paths.tolist(),
+                **discovery_paths(gross, turnover, i),
                 "incumbentSleeveReturns": base.T.tolist(),
                 "incumbentPortfolioReturns": base.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(protocol.TRIALS),
@@ -264,6 +266,9 @@ def evaluate(work: Path, *, cpu_diagnostic: bool = False) -> None:
         if checkpoint["names"].tolist() != list(protocol.TRIALS) or not np.array_equal(checkpoint["dates"], dates):
             raise ValueError("native paths differ from the formal roster or calendar")
         paths = checkpoint["net5"]
+        gross, turnover = checkpoint["gross"], checkpoint["daily_turnover"]
+        if gross.shape != paths.shape:
+            raise ValueError("Zero-fee trials must align with the native five-bp paths")
     if paths.shape != (len(protocol.TRIALS), len(dates)) or not np.isfinite(paths).all() or (paths <= -1).any():
         raise ValueError("invalid native five-bp paths")
     # The CLI imports only the strategy file. No checkpoint or native features are passed to it.
@@ -297,7 +302,7 @@ def evaluate(work: Path, *, cpu_diagnostic: bool = False) -> None:
         check=True,
         env={**os.environ, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1"},
     )
-    recursive = formal(work, results, stage, source_sha, daily, paths)
+    recursive = formal(work, results, stage, source_sha, daily, gross, turnover)
     shadow_replay = shadow(results, dates, daily["baseline"], selected, paths[list(protocol.TRIALS).index(selected)])
     save(results / "recursive.json", recursive)
     save(results / "shadow.json", shadow_replay)

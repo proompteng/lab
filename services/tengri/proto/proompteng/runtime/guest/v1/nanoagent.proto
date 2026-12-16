@@ -12,7 +12,7 @@ service NanoagentService {
   rpc OpenBrowser(Empty) returns (Browser);
   rpc StatFile(Path) returns (FileEntry);
   rpc ListFiles(Path) returns (FileList);
-  rpc ReadFile(Path) returns (FileContent);
+  rpc ReadFile(FileRead) returns (FileContent);
   rpc WriteFile(FileWrite) returns (FileWriteResult);
   rpc CreateDirectory(Path) returns (FileEntry);
   rpc MoveFile(FileMove) returns (FileEntry);
@@ -65,6 +65,7 @@ message FileContent {
   bytes content = 1;
   string content_type = 2;
   string revision = 3;
+  DownloadInfo download = 4;
 }
 message FileWrite {
   string path = 1;
@@ -205,9 +206,24 @@ message CodexEvent {
 // Operation details preserve revision conflicts and bounded-resource failures
 // without leaking filesystem or credential details.
 message OperationFailure {
-  reserved 1;
-  reserved "http_status";
   string current_revision = 2;
   bool resource_too_large = 3;
   bool codex_operation_rejected = 4;
+}
+
+// Bounded reads for files under /workspace/Downloads. The first range
+// returns an opaque version used to pin subsequent reads to the same file.
+message DownloadRange {
+  uint64 offset = 1;
+  uint32 length = 2;
+  string version = 3;
+}
+message DownloadInfo {
+  uint64 offset = 1;
+  uint64 size = 2;
+  string version = 3;
+}
+message FileRead {
+  string path = 1;
+  DownloadRange download = 2;
 }

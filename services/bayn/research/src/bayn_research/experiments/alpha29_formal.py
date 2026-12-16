@@ -26,7 +26,8 @@ from bayn_research.experiments.alpha29_statarb import (
     Study,
     check_calendar,
 )
-from bayn_research.experiments.layout import committed_study_bytes
+from bayn_research.experiments.discovery import opening_paths
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha29 import SOURCES, equity_panel
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -34,7 +35,7 @@ from bayn_research.playground.evaluate import BORROW, COSTS, EMBARGO, PURGE
 from bayn_research.validation.cpcv import ANNUAL_SESSIONS
 from bayn_research.validation.portfolio import OpeningReplay, performance
 
-REGISTRY = ROOT / "experiments" / "studies" / "alpha29" / "cohort.json"
+REGISTRY = EXPERIMENTS_DIR / "studies" / "alpha29" / "cohort.json"
 INCUMBENTS = ("B0", "Macro V3")
 SCALE = 1_000_000
 
@@ -227,7 +228,7 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
     torch.set_num_threads(CPU_THREADS)
     study = Study(bars, device="cpu")
     tape = OpeningReplay(dates, bars)
-    family, summary = {}, {}
+    family, summary = [], {}
     eligible = np.zeros(len(SYMBOLS), dtype=bool)
     targeted = eligible.copy()
     selected = None
@@ -238,7 +239,7 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
         path = tape.run(
             weights, COSTS, annual_borrow=BORROW, long_only=None, rebalance_mask=events, defer_unquoted=True
         )
-        family[trial.label] = path.returns[0].tolist()
+        family.append(path)
         if trial == PRIMARY:
             selected = path.returns[COSTS.index(5)]
             for bp, realized in zip(COSTS, path.returns, strict=True):
@@ -269,15 +270,14 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
         if hashlib.sha256(committed_source).hexdigest() != digest:
             raise ValueError(f"strategy source changed after canonical evaluation: {rel}")
     strategy_sha = hashlib.sha256(canonical_json_dumps(strategy_binding).encode()).hexdigest()
-    committed = committed_study_bytes(canonical["git_commit"], REGISTRY, cwd=ROOT)
+    committed = committed_study_bytes(archived_revision(), REGISTRY, cwd=ROOT)
     if committed != REGISTRY.read_bytes():
-        raise ValueError("formal replay must use the same committed registry as the canonical evaluation")
+        raise ValueError("formal replay requires the pinned ALPHA-29 cohort registration")
     record = json.loads(committed)["records"][0]
     discovery = {
         "manifest": _manifest(pack.sha256, strategy_sha, record),
         "registeredCohort": record["cohort"],
-        "candidateReturns": family[PRIMARY.label],
-        "familyReturnMatrix": list(family.values()),
+        **opening_paths(family, COSTS, GRID.index(PRIMARY)),
         "incumbentSleeveReturns": baseline.T.tolist(),
         "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(GRID),

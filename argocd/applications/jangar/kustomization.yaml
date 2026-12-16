@@ -17,9 +17,12 @@ resources:
   - ingressroute-openwebui-k8s-private.yaml
   - postgres-upgrade-final-backup.yaml
   - postgres-cluster.yaml
+  - jangar-audit-ro-db-sealedsecret.yaml
   - auto-ontology-db-networkpolicy.yaml
   - postgres-scheduled-backup.yaml
   - openwebui-redis.yaml
+  - openwebui-secret-key-sealedsecret.yaml
+  - openwebui-agents-shell-oauth-sealedsecret.yaml
   - redis-upgrade-backup.yaml
   - pvc-rwo.yaml
   - vscode-tailscale-service.yaml
@@ -33,15 +36,15 @@ resources:
   - limitrange-defaults.yaml
 helmCharts:
   - name: open-webui
-    repo: https://helm.openwebui.com
-    version: 18.5.0
+    repo: oci://ghcr.io/open-webui/helm-charts
+    version: 19.0.0
     releaseName: jangar-openwebui
     namespace: jangar
     valuesFile: openwebui-values.yaml
 images:
   - name: ghcr.io/open-webui/open-webui
-    newTag: v0.13.5
-    digest: sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22
+    newTag: v0.14.0
+    digest: sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10
   - name: registry.ide-newton.ts.net/lab/jangar
     newTag: sha-c9e7e812e662f56fe32d69eefe03db1230d04155
     digest: sha256:37a1de689f56a3614b4051063c1d14c797dc1c4552c73d7711dd25ebda517bfa

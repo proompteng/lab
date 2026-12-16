@@ -38,6 +38,18 @@ spec:
       automountServiceAccountToken: false
       containers:
         - env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: SENTRY_DSN
               valueFrom:
                 configMapKeyRef:
@@ -67,10 +79,6 @@ spec:
               value: 100.100.244.181
             - name: PLATFORM_OIDC_CLIENT_SECRET_FILE
               value: /var/run/tengri/oidc/client-secret
-            - name: NEXT_PUBLIC_CONVEX_URL
-              value: https://convex.proompteng.ai
-            - name: LANDING_CMS_URL
-              value: https://cms.proompteng.ai
             - name: TENGRI_GRPC_ENDPOINT
               value: tengri-grpc.tengri.svc.cluster.local:50051
             - name: SPIFFE_ENDPOINT_SOCKET

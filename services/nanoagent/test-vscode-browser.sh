@@ -103,7 +103,7 @@ if [[ -n "${TENGRI_BROWSER_TEST_IMAGE:-}" ]]; then
     fixture_network="$created_network"
     fixture_container_options+=(--network "$fixture_network")
   fi
-  docker create --name "$fixture_container" --hostname tengri-browser-acceptance --user 1000:1000 --security-opt seccomp=unconfined --shm-size=256m \
+  docker create --name "$fixture_container" --hostname tengri-browser-acceptance --add-host=side-browser.test:127.0.0.1 --user 1000:1000 --security-opt seccomp=unconfined --shm-size=256m \
     "${fixture_container_options[@]}" \
     --publish 127.0.0.1:8080:8080 \
     --mount "type=volume,source=$fixture_volume,target=/home/nanoagent" \
@@ -188,4 +188,5 @@ for port in (8080, 18082, 18083, 3143, 3443):
             time.sleep(.2)
 PY
 cd "$repository"
+export PLAYWRIGHT_HTML_OUTPUT_DIR="${PLAYWRIGHT_HTML_OUTPUT_DIR:-$repository/apps/landing/playwright-report}/${fixture_test_filter#@}"
 bun run --cwd apps/landing test:e2e --grep "$fixture_test_filter" --output "$fixture_root/browser-results"

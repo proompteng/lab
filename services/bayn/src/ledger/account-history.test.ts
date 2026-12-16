@@ -118,6 +118,43 @@ const verify = (dependencies: JournalDependencies) =>
   }).pipe(Effect.provide(JournalLive(config, dependencies)))
 
 describe('cumulative account history', () => {
+  test('reads both exact sets concurrently with one extra slot and no trailing requests', async () => {
+    const plan = { ...fixture.plan, transfers: fixture.plan.transfers.slice(0, 1) }
+    const [transfer] = fixture.transfers
+    assert(transfer !== undefined)
+    const accounts = fixture.accounts.map((account) => ({
+      ...account,
+      debits_posted: account.id === transfer.debit_account_id ? transfer.amount : 0n,
+      credits_posted: account.id === transfer.credit_account_id ? transfer.amount : 0n,
+    }))
+    const requests: string[] = []
+    const started = Promise.withResolvers<void>()
+    const start = (kind: string) => {
+      requests.push(kind)
+      if (requests.length === 2) started.resolve()
+      return started.promise
+    }
+    const target = reader({
+      queryAccounts: async (filter) => {
+        await start('accounts')
+        expect(filter.limit).toBe(accounts.length + 1)
+        return queryPage(accounts, filter)
+      },
+      queryTransfers: async (filter) => {
+        await start('transfers')
+        expect(filter.limit).toBe(plan.transfers.length + 1)
+        return queryPage([transfer], filter)
+      },
+    })
+    const exact = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* (yield* Journal).verifyAccount(accountId, [plan])
+      }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+    )
+    expect(exact).toBe(true)
+    expect(requests.sort()).toEqual(['accounts', 'transfers'])
+  })
+
   test.skipIf(process.env['BAYN_TEST_TIGERBEETLE_ADDRESS'] === undefined)(
     'reconciles cumulative history through the pinned TigerBeetle server',
     async () => {
@@ -188,6 +225,20 @@ describe('cumulative account history', () => {
       queryTransfers: async (filter) => queryPage(fixture.transfers, { ...filter, limit: Math.min(500, filter.limit) }),
     })
     expect(await Effect.runPromise(verify(target.dependencies))).toBe(true)
+  })
+
+  test('probes beyond an apparently exact count after a short prefix', async () => {
+    const last = fixture.transfers.at(-1)
+    assert(last !== undefined)
+    const extra = { ...last, id: last.id + 1n, timestamp: last.timestamp + 1n }
+    const target = reader({
+      queryTransfers: async (filter) =>
+        queryPage([...fixture.transfers, extra], {
+          ...filter,
+          limit: Math.min(fixture.transfers.length / 2, filter.limit),
+        }),
+    })
+    expect(await Effect.runPromise(verify(target.dependencies))).toBe(false)
   })
 
   test.each(['missing', 'duplicate', 'changed', 'extra'] as const)(

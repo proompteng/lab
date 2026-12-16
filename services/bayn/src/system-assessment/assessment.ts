@@ -64,6 +64,7 @@ export const SystemAssessmentInputSchema = Schema.Struct({
   asOf: UtcInstantSchema,
   registrationReceiptHash: Sha256Schema,
   sourceCutHash: Sha256Schema,
+  incumbentExecutionSourceHash: Schema.optionalKey(Sha256Schema),
   calendarEvidence: Schema.NullOr(SnapshotCalendarSchema),
   entryTimingSources: EntryTimingSourcesSchema,
   latencyStressSources: LatencyStressSourcesSchema,
@@ -132,6 +133,7 @@ export const evaluateSystemAssessment = (
     }
     requireSource(data.registrationReceiptHash)
     requireSource(data.sourceCutHash)
+    if (data.incumbentExecutionSourceHash !== undefined) requireSource(data.incumbentExecutionSourceHash)
     if (data.registrationReceiptHash !== registrationHash) violations.push('REGISTRATION_RECEIPT_MISMATCH')
     requireSource(registration.obligations.decisionScheduleHash)
     requireSource(registration.obligations.reconciliationScheduleHash)
@@ -306,7 +308,7 @@ export const evaluateSystemAssessment = (
       Result.Result.Success<NumericalEvaluation>,
       Result.Result.Failure<NumericalEvaluation>
     > = version === JevAcceptanceVersion.Current
-      ? evaluateEconomicQualification(registration, evaluated)
+      ? evaluateEconomicQualification(registration, evaluated, data.incumbentExecutionSourceHash !== undefined)
       : evaluateRetainedJevAcceptance(
           {
             schemaVersion: 'bayn.jev-acceptance-input.v1',

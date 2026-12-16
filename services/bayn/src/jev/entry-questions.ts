@@ -1,9 +1,11 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
+import { CompositeGateEvidence, hasJointConfirmation, readCompositeRank } from './composite-scoring'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, usesRetainedObstructionNoul } from './protocol-features'
 import { SymbolSchema } from '../schemas'
 import { instrumentMarket, MarketKind } from '../instruments'
 import type { NativeChartEvidence } from './chart-evidence'
-import type { ChartAssessmentsMaterial } from './/chart-assessments'
+import type { ChartAssessmentsMaterial } from './chart-assessments'
 import {
   JevContractError,
   jevModel,
@@ -13,7 +15,7 @@ import {
   type JevResponse,
 } from './contract'
 import { EntrySetup, type EntryProposal } from './entry-proposals'
-import { jevInstructions } from './instructions'
+import { retainedBoxEntryInstructions as jevInstructions } from './retained-entry-instructions'
 import { entryJudgmentThresholds } from './judgment-policy'
 import { WebullEntryContextSchema, webullEntryContextPolicy } from './webull-entry-context'
 import {
@@ -34,7 +36,7 @@ const questionNames = (setup: EntrySetup, market: MarketKind, includeEquityObstr
     : ({ market, ...common, obstruction: `${prefix}_target_obstructed` } as const)
 }
 
-export const entryJudgmentDefinitions = (setup: EntrySetup) => ({
+const entryJudgmentDefinitions = (setup: EntrySetup) => ({
   setup: {
     question:
       setup === EntrySetup.SupportRecovery
@@ -304,16 +306,25 @@ export const makeEntryJudgmentRequest = (input: {
 export const evaluateSupportedEntryProposals = (input: {
   readonly proposals: readonly NativeEntryProposal[]
   readonly response: JevResponse
+  readonly verifiedRequest?: JevRequest
   readonly protocol?: Pick<JevProtocolMaterial, 'schemaVersion'>
 }) =>
   Result.gen(function* () {
-    const includeEquityObstruction =
-      input.protocol?.schemaVersion === 'bayn.jev.protocol.v42' ||
-      input.protocol?.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol?.schemaVersion === 'bayn.jev.protocol.v44'
+    // Box handoff verification reproduces this state from source bars; it is not a provider answer.
+    const composite =
+      input.protocol !== undefined && hasCompositeEntryProtocol(input.protocol)
+        ? yield* Schema.decodeUnknownResult(CompositeGateEvidence)(input.verifiedRequest?.state).pipe(
+            Result.mapError(
+              (cause) => new JevContractError({ message: 'Missing verified composite proposal evidence', cause }),
+            ),
+          )
+        : undefined
+    const verifyStop = input.protocol !== undefined && hasVerifiedStopProtocol(input.protocol)
+    const includeEquityObstruction = input.protocol !== undefined && usesRetainedObstructionNoul(input.protocol)
     const supported: {
       readonly proposal: NativeEntryProposal
       readonly structuralSupport: number
+      readonly compositeRank?: bigint
       readonly modeledGainMicros: bigint
       readonly modeledLossMicros: bigint
     }[] = []
@@ -333,7 +344,10 @@ export const evaluateSupportedEntryProposals = (input: {
           new JevContractError({ message: 'Entry proposal is missing a required typed judgment' }),
         )
       const { affirmativeAtLeast, negativeAtMost } = entryJudgmentThresholds
-      if (setup.noul < affirmativeAtLeast || stop.noul < affirmativeAtLeast) {
+      const stopConfirmed = verifyStop
+        ? hasJointConfirmation(setup.noul, stop.noul, affirmativeAtLeast)
+        : stop.noul >= affirmativeAtLeast
+      if (setup.noul < affirmativeAtLeast || !stopConfirmed) {
         rejections.push({
           proposalId: proposal.proposalId,
           reason:
@@ -346,7 +360,25 @@ export const evaluateSupportedEntryProposals = (input: {
         continue
       }
       let structuralSupport = Math.min(setup.noul, stop.noul)
-      if ('obstruction' in names) {
+      let compositeRank: bigint | undefined
+      if (composite !== undefined) {
+        const facts = composite.proposals[proposal.source.setup]
+        if (facts === undefined)
+          return yield* Result.fail(new JevContractError({ message: 'Missing verified proposal structure' }))
+        if (verifyStop && (!facts.stopBeyondStructure || facts.stopTouchedSinceStructure)) {
+          rejections.push({ proposalId: proposal.proposalId, reason: 'INVALIDATION_UNSUPPORTED' })
+          continue
+        }
+        const obstruction = facts.deterministicTargetObstruction
+        if (obstruction !== 'ABSENT') {
+          rejections.push({
+            proposalId: proposal.proposalId,
+            reason: obstruction === 'PRESENT' ? 'OBJECTIVE_OBSTRUCTED' : 'JUDGMENT_UNCERTAIN',
+          })
+          continue
+        }
+        compositeRank = yield* readCompositeRank(proposal, input.response)
+      } else if ('obstruction' in names) {
         const obstruction = input.response.answers[names.obstruction]
         if (obstruction?.type !== 'noul')
           return yield* Result.fail(
@@ -368,6 +400,7 @@ export const evaluateSupportedEntryProposals = (input: {
       supported.push({
         proposal,
         structuralSupport,
+        ...(compositeRank === undefined ? {} : { compositeRank }),
         modeledGainMicros: nativeModeledGainMicros(proposal),
         modeledLossMicros: nativeModeledLossMicros(proposal),
       })

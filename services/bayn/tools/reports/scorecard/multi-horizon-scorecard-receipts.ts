@@ -11,7 +11,7 @@ import {
   SymbolSchema,
   UtcSourceTimestampSchema as At,
 } from '@/src/schemas'
-import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { AuditEntrySleeve } from '@/tools/reports/live-profitability/evidence'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
 import { Account, Bar, Orders, Positions, Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
@@ -41,6 +41,7 @@ export enum AuditVerdict {
 }
 
 export enum AuditAlert {
+  NoSessionPasses = 'NO_SESSION_CONTROLLER_PASSES',
   NoCut = 'NO_ADMISSIBLE_CUT',
   CloseData = 'CLOSE_MARKET_DATA_UNAVAILABLE',
   CloseExpired = 'CLOSE_WINDOW_EXPIRED',
@@ -53,7 +54,7 @@ export enum AuditAlert {
   Working = 'WORKING_ORDERS_AT_CUT',
 }
 
-const sleeve = Schema.Union([Schema.Enum(IntradayAlphaPhase), Schema.Literal('UNATTRIBUTED')])
+const sleeve = Schema.Union([AuditEntrySleeve, Schema.Literal('UNATTRIBUTED')])
 const distribution = { samples: Count, meanBps: bps, medianBps: bps }
 const Distribution = Schema.Struct(distribution)
 const metrics = {
@@ -94,7 +95,7 @@ const Position = Schema.Struct({
 })
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Enum(IntradayAlphaPhase),
+  sleeve: AuditEntrySleeve,
   symbol: SymbolSchema,
   side: Schema.Enum(OrderSide),
   quantityAtoms: UnsignedMicros,
@@ -152,6 +153,25 @@ const AuditSession = Schema.Struct({
   calendar: Schema.NullOr(Schema.Struct(calendar)),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
+  extraCostSensitivity: Schema.Struct({
+    breakEvenBpsPerSide: bps,
+    netAfterOneBpPerSideMicros: money,
+  }),
+  sipFillSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    overdrawnQuoteSides: Count,
+    outsideRecordedLimitFills: Count,
+    excessNotionalMicros: Schema.NullOr(UnsignedMicros),
+    touchSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
+  decisionPriceSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    referenceSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
   bySleeve: Schema.Array(Schema.Struct({ sleeve, ...metrics })),
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...metrics })),
   slippageGate: Schema.Struct({
@@ -179,6 +199,15 @@ const AuditSession = Schema.Struct({
   alerts: Schema.Array(Schema.Enum(AuditAlert)),
   controller: Schema.Struct({
     passes: Count,
+    window: Schema.NullOr(
+      Schema.Struct({
+        source: Schema.Literals(['REGULAR_SESSION', 'CONTROLLER_SCHEDULE']),
+        startAt: At,
+        endAt: At,
+        passes: Count,
+        longestGapMs: Schema.NullOr(Count),
+      }),
+    ),
     noAdmissibleCut: Count,
     closeMarketDataUnavailable: Count,
     closeWindowExpired: Count,
@@ -209,7 +238,7 @@ const AuditSession = Schema.Struct({
   protectiveStops: Schema.Array(Stop),
 })
 export const AuditReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v1'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v4'),
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type

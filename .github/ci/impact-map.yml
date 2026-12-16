@@ -19,7 +19,6 @@ targets:
       - services/ofz/**
       - proto/proompteng/authz/**
       - apps/landing/**
-      - packages/backend/**
       - packages/design/**
       - services/nanoagent/**
       - services/tengri/**
@@ -341,15 +340,6 @@ targets:
       - docs/runbooks/rook-ceph-client-ops-performance.md
       - docs/nix-enabled-app-build-performance-rollout-plan.md
 
-  symphony:
-    kind: delegated
-    workflow: symphony-ci
-    paths:
-      - patches/effect@4.1.4.patch
-      - services/symphony/**
-      - packages/scripts/src/symphony/**
-      - argocd/applications/symphony/**
-
   synthesis:
     kind: delegated
     workflow: synthesis-ci
@@ -368,7 +358,11 @@ targets:
   torghut:
     kind: delegated
     workflow: torghut-ci
+    exclude:
+      - packages/scripts/src/torghut/__tests__/**
+      - packages/scripts/src/torghut/**/*.test.ts
     paths:
+      - .github/workflows/torghut-ci.yml
       - services/torghut/**
       - packages/scripts/src/torghut/**
       - packages/scripts/src/shared/cli.ts

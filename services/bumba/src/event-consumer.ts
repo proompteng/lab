@@ -7,6 +7,7 @@ import { SQL } from 'bun'
 import { Effect } from 'effect'
 
 import { runCommandIsolated } from './command-runner'
+import { coverGithubEventFromPublishedSnapshot } from './atlas/event-coverage'
 import { shouldSkipAtlasPath } from './atlas/file-eligibility'
 import { LEGACY_RECONCILE_PENDING_ERROR } from './atlas/ingestion-status'
 import { buildAtlasReconciliationWorkflowId } from './atlas/reconciliation'
@@ -88,6 +89,7 @@ type ProcessEventResult = {
 }
 
 type ProcessEventDependencies = {
+  coverPublishedEvent?: typeof coverGithubEventFromPublishedSnapshot
   getCounts?: typeof getIngestionCounts
   getWorkflowIds?: typeof listIngestionWorkflowIds
   markProcessed?: typeof markEventProcessed
@@ -114,11 +116,12 @@ type EventConsumerTickDependencies = {
   processPendingEvent?: typeof processEvent
 }
 
-type GithubEventConsumer = {
+export type ConsumerState = 'disabled' | 'stopped' | 'running'
+
+export type GithubEventConsumer = {
   start: () => Promise<void>
   stop: () => Promise<void>
-  tick: () => Promise<void>
-  isRunning: () => boolean
+  state: () => ConsumerState
 }
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
@@ -942,6 +945,7 @@ const processEvent = async (
   const markStaleFailed = dependencies.markStaleFailed ?? markStaleIngestionsFailed
   const startWorkflow = dependencies.startWorkflow ?? startEventWorkflow
   const startMergeNoteWorkflow = dependencies.startMainMergeNoteWorkflow ?? startMainMergeNoteWorkflow
+  const coverPublishedEvent = dependencies.coverPublishedEvent ?? coverGithubEventFromPublishedSnapshot
 
   if (event.event_type !== 'push') {
     await markProcessed(db, event.delivery_id)
@@ -988,7 +992,39 @@ const processEvent = async (
     }
   }
 
+  const ref = resolvePayloadDefaultBranch(payload, config.defaultRef)
   let ingestionCounts = await getCounts(db, event.id)
+  if (ingestionCounts.total === 0) {
+    const coveredCommit = await coverPublishedEvent(db, {
+      eventId: event.id,
+      repository: event.repository,
+      repoRoot: config.repoRoot,
+      ref,
+      commit,
+    })
+    if (coveredCommit) {
+      await startMergeNoteWorkflow(client, config, {
+        eventId: event.id,
+        deliveryId: event.delivery_id,
+        repoRoot: config.repoRoot,
+        ref,
+        commit,
+      })
+      await markProcessed(db, event.delivery_id)
+      console.info('[bumba][event-consumer] event covered by published snapshot', {
+        deliveryId: event.delivery_id,
+        repository: event.repository,
+        indexedCommit: coveredCommit,
+      })
+      return {
+        processed: true,
+        waitingOnIngestion: false,
+        dispatchStarted: 0,
+        dispatchAlreadyStarted: 0,
+        dispatchFailed: 0,
+      }
+    }
+  }
   if (ingestionCounts.nonterminal > 0) {
     const oldestNonterminalStartedAt = ingestionCounts.oldestNonterminalStartedAt
     const isStaleBlocked =
@@ -1010,7 +1046,6 @@ const processEvent = async (
     }
   }
 
-  const ref = resolvePayloadDefaultBranch(payload, config.defaultRef)
   const ingestionWorkflowIds = await getWorkflowIds(db, event.id)
   const workflowId = buildAtlasReconciliationWorkflowId(event.repository)
   let started = 0
@@ -1298,10 +1333,7 @@ export const createGithubEventConsumer = (
         console.info('[bumba][event-consumer] stopped')
       }
     },
-    tick: async () => {
-      await queueTick()
-    },
-    isRunning: () => started,
+    state: () => (!config.enabled ? 'disabled' : started ? 'running' : 'stopped'),
   }
 }
 

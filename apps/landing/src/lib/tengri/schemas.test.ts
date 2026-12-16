@@ -53,8 +53,9 @@ describe('Tengri BFF action schema', () => {
         text: 'Read the workspace',
       },
     ]) {
-      accepts({ ...action, model: 'gpt-6.2-sol', reasoningEffort: 'high' })
-      rejects({ ...action, model: 'gpt-6.2-sol\n' })
+      accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+      accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'persistent' })
+      rejects({ ...action, model: 'gpt-6.3-astra\n' })
       rejects({ ...action, reasoningEffort: 'unbounded' })
     }
   })
@@ -62,7 +63,7 @@ describe('Tengri BFF action schema', () => {
   test('history reads accept only the conversation identity', () => {
     const action = { action: 'resume-thread', agentId: 'agent-test', threadId: 'thread-test' }
     accepts(action)
-    rejects({ ...action, model: 'gpt-6.2-sol' })
+    rejects({ ...action, model: 'gpt-6.3-astra' })
     rejects({ ...action, reasoningEffort: 'high' })
   })
 
@@ -86,12 +87,54 @@ describe('Tengri BFF action schema', () => {
       renewal: false,
     }
     accepts(editor)
+    const find = {
+      action: 'find-preview-apps',
+      agentId: 'agent-test',
+      registrationId: 'thread-123',
+      includeDevServers: false,
+    }
+    const preview = { registrationId: find.registrationId, port: 5173 }
+    const agentId = find.agentId
+    const revision = 'e'.repeat(64)
+    const version = 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1'
+    accepts({ action: 'get-app-publications', agentId })
+    accepts({ action: 'get-app-publications', agentId, preview })
+    const library = { action: 'get-app-publications', agentId, saved: { cursor: '' } }
+    accepts(library)
+    accepts({ ...library, saved: { cursor: revision + '-5173' } })
+    rejects({ ...library, preview })
+    for (const cursor of ['../workspace', revision + '-8080', revision + '-05174', revision + '-99999'])
+      rejects({ ...library, saved: { cursor } })
+    rejects({ action: 'get-app-publications', agentId, preview: { port: 5173 } })
+    const publish = { action: 'publish-app', agentId, ...preview, revision, expectedVersion: '' }
+    accepts(publish)
+    accepts({ ...publish, expectedVersion: version })
+    for (const invalid of [
+      { registrationId: '../../private' },
+      { port: 8080 },
+      { revision: 'missing' },
+      { host: 'other' },
+      { content: 'private' },
+      { expectedVersion: 'stale' },
+    ])
+      rejects({ ...publish, ...invalid })
+    const unpublish = { action: 'unpublish-app', agentId, appKey: revision, expectedVersion: version }
+    accepts(unpublish)
+    rejects({ ...unpublish, expectedVersion: '' })
+    rejects({ ...unpublish, appKey: 'bogus' })
+    accepts(find)
+    accepts({ ...find, registrationId: 'a'.repeat(64) + '-5173' })
+    rejects({ ...find, registrationId: '../secret' })
+    rejects({ ...find, port: 8000 })
+    rejects({ ...find, includeDevServers: 'true' })
     for (const windowId of ['short', '../arbitrary-window-path', 'a'.repeat(129)]) {
       rejects({ ...editor, windowId })
     }
-    for (const port of [13337, 13338, 13339]) {
+    for (const port of [8080, 8443, 13337, 13338, 13339]) {
       rejects({
         action: 'preview-session',
+        windowId: 'app-preview-window',
+        renewal: false,
         agentId: 'agent-test',
         port,
         path: '/',
@@ -138,12 +181,29 @@ describe('Tengri BFF action schema', () => {
     }
     rejects({ ...approval, decision: 'always-approve' })
 
-    const preview = { action: 'preview-session', agentId: 'agent-123', port: 4321, path: '/', fragment: '' }
+    const preview = {
+      action: 'preview-session',
+      agentId: 'agent-123',
+      port: 4321,
+      path: '/',
+      fragment: '',
+      windowId: 'app-preview-window',
+      renewal: false,
+    }
+    accepts({ ...preview, renewal: true })
+    rejects({ ...preview, windowId: '../bad' })
     const exact = 'é'.repeat(2047) + 'x'
     accepts({ ...preview, path: '/app?mode=dev', fragment: '#editor' })
-    rejects({ action: 'preview-session', agentId: preview.agentId, port: 22 })
-    rejects({ ...preview, port: 8080, fragment: undefined })
-    for (const path of ['https://example.test/app', '/app#ticket', '/app\u0000private', `/${exact}é`]) {
+    for (const port of [22, 8080, 8443, 13337, 13338, 13339, 65536]) rejects({ ...preview, port })
+    rejects({ ...preview, renewal: undefined })
+    for (const path of [
+      'https://example.test/app',
+      '//example.test',
+      '/../_tengri/bootstrap',
+      '/app#ticket',
+      '/app\u0000private',
+      `/${exact}é`,
+    ]) {
       rejects({ ...preview, path })
     }
     for (const fragment of ['editor', '#editor\nprivate', `#${'é'.repeat(2048)}`]) {

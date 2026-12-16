@@ -28,7 +28,7 @@ export type InterceptorKind =
   | 'workflow.unpause'
   | 'workflow.signalWithStart'
   | 'workflow.awaitUpdate'
-  | 'workflow.describe'
+  | 'namespace.describe'
   | 'workflow.resetStickyTaskQueue'
   | 'worker.list'
   | 'worker.describe'

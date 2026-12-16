@@ -4,10 +4,24 @@ import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
+import { resolveDurableWriterFenceFromEnv, type SteeringRecoveryState } from './session-recovery'
+
 const exec = promisify(execFile)
 
 const POLL_MS = 2_500
 const HTTP_TIMEOUT_MS = 2_000
+const TOOLS_HTTP_TIMEOUT_MS = 15_000
+const TOOLS_MAX_ATTEMPTS = 3
+const TOOLS_RETRY_DELAY_MS = 150
+const RUNNER_TOOLS_EXECUTE_PATH = '/internal/agent-run-tools/operations/execute'
+const STEERING_WORKSPACE_UID_HEADER = 'x-agent-run-workspace-uid'
+const STEERING_ATTEMPT_GENERATION_HEADER = 'x-agent-run-attempt-generation'
+const STEERING_ACK_EFFECT_POLICY = Object.freeze({
+  mode: 'idempotent_write',
+  retryPolicy: 'reconcile_only',
+  requiresWorkspaceFence: false,
+  requiresBodyForResume: true,
+})
 const ACTION_TIMEOUT_MS = 8_000
 const CLOSE_FLUSH_TIMEOUT_MS = 2_500
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -95,8 +109,12 @@ export type AnypiSteerableSession = {
 }
 
 export class AnypiSteeringRequestError extends Error {
-  constructor(readonly status: number) {
-    super(`Steering API returned HTTP ${status}`)
+  constructor(
+    readonly status: number,
+    readonly code?: string,
+    cause?: unknown,
+  ) {
+    super(`Steering API returned HTTP ${status}`, cause !== undefined ? { cause } : undefined)
   }
 }
 
@@ -188,11 +206,42 @@ export const buildSteeringFollowUpPrompt = (directives: readonly SteeringDirecti
     `Keep the existing worktree at ${worktree}. Inspect the current repository state before making further changes, apply the supervisor instructions above, run the relevant checks, and leave the final changes in the worktree.`,
   ].join('\n\n')
 
+const isRetryableToolHttpFailure = (status: number, json: Record<string, unknown> | null): boolean => {
+  if (status === 409 && json?.outcome === 'in_flight') return true
+  if (status !== 502 && status !== 503) return false
+  if (!json) return true
+  if (json.outcome === 'failed') return false
+  if (json.error === 'result_body_corrupted') return false
+  return true
+}
+
+const isValidVerifiedResultRef = (value: unknown): boolean =>
+  isRecord(value) &&
+  typeof value.refId === 'string' &&
+  value.refId.length > 0 &&
+  typeof value.sha256 === 'string' &&
+  /^[a-f0-9]{64}$/.test(value.sha256) &&
+  typeof value.bytes === 'number' &&
+  Number.isSafeInteger(value.bytes) &&
+  value.bytes >= 0 &&
+  typeof value.contentType === 'string' &&
+  value.contentType.length > 0 &&
+  value.verifiedReadback === true
+
+const extractToolErrorCode = (json: Record<string, unknown> | null): string | undefined => {
+  if (!json) return undefined
+  if (typeof json.error === 'string') return json.error
+  if (isRecord(json.error) && typeof json.error.code === 'string') return json.error.code
+  return undefined
+}
+
 export const createAnypiSteeringTransport = (
   env: NodeJS.ProcessEnv = process.env,
   options: {
     fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
     timeoutMs?: number
+    maxAttempts?: number
+    retryDelayMs?: number
   } = {},
 ): SteeringTransport | undefined => {
   const base = env.AGENTS_STEERING_RUNNER_URL?.trim()
@@ -202,19 +251,34 @@ export const createAnypiSteeringTransport = (
   const uid = env.AGENT_RUN_UID?.trim()
   if (!base || !tokenPath || !name || !namespace || !uid) return undefined
 
-  const fetchImpl = options.fetchImpl ?? fetch
+  const rawWorkspaceUid =
+    env.AGENTS_DURABLE_WORKSPACE_UID?.trim() || env.AGENT_RUN_WORKSPACE_UID?.trim() || env.AGENTS_WORKSPACE_UID?.trim()
+  const durableFence = rawWorkspaceUid ? resolveDurableWriterFenceFromEnv(env) : undefined
+  const rawAttemptGeneration =
+    durableFence !== undefined
+      ? String(durableFence.attemptGeneration)
+      : env.AGENTS_DURABLE_ATTEMPT_GENERATION?.trim() ||
+        env.AGENT_RUN_ATTEMPT_GENERATION?.trim() ||
+        env.AGENTS_ATTEMPT_GENERATION?.trim()
+
+  const getFetch = () => options.fetchImpl ?? fetch
   const timeoutMs = options.timeoutMs ?? HTTP_TIMEOUT_MS
+  const toolsTimeoutMs = options.timeoutMs ?? TOOLS_HTTP_TIMEOUT_MS
+  const maxAttempts = Math.max(1, options.maxAttempts ?? TOOLS_MAX_ATTEMPTS)
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? TOOLS_RETRY_DELAY_MS)
 
   const request = async (path: string, signal: AbortSignal, body?: SteeringAck): Promise<unknown> => {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     // Read the kubelet-rotated projected SA token fresh on every request; never log it or allow redirects.
     const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
-    const response = await fetchImpl(new URL(path, base), {
+    const response = await getFetch()(new URL(path, base), {
       method: body ? 'POST' : 'GET',
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         'x-agent-run-uid': uid,
+        ...(durableFence ? { [STEERING_WORKSPACE_UID_HEADER]: durableFence.workspaceUid } : {}),
+        ...(rawAttemptGeneration ? { [STEERING_ATTEMPT_GENERATION_HEADER]: rawAttemptGeneration } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: deadline,
@@ -222,6 +286,74 @@ export const createAnypiSteeringTransport = (
     })
     if (!response.ok) throw new AnypiSteeringRequestError(response.status)
     return response.json()
+  }
+
+  const executeDurableAck = async (id: string, ack: SteeringAck, signal: AbortSignal): Promise<SteeringDirective> => {
+    const payload = {
+      operationId: `steering-ack:${id}:${ack.status}`,
+      logicalStepId: `steering-ack:${id}`,
+      operation: 'steering.ack',
+      input: {
+        directiveId: id,
+        status: ack.status,
+        ...(ack.note !== undefined ? { note: ack.note } : {}),
+      },
+      expectedEffectPolicy: STEERING_ACK_EFFECT_POLICY,
+      workspaceUid: durableFence!.workspaceUid,
+      attemptGeneration: durableFence!.attemptGeneration,
+    }
+    const serialized = JSON.stringify(payload)
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      signal.throwIfAborted()
+      try {
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(toolsTimeoutMs)])
+        // Read the kubelet-rotated projected SA token fresh on every request; never log it or allow redirects.
+        const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
+        const response = await getFetch()(new URL(RUNNER_TOOLS_EXECUTE_PATH, base), {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: serialized,
+          signal: deadline,
+          redirect: 'error',
+        })
+        const text = await response.text()
+        let parsed: Record<string, unknown> | null = null
+        if (text.length > 0) {
+          try {
+            const candidate = JSON.parse(text) as unknown
+            parsed = isRecord(candidate) ? candidate : null
+          } catch (error) {
+            if (response.ok) {
+              throw new Error('AgentRun tools gateway returned a truncated response body', { cause: error })
+            }
+          }
+        }
+
+        if (response.status === 200 && parsed?.outcome === 'succeeded') {
+          if (!isValidVerifiedResultRef(parsed.resultRef) || !isRecord(parsed.result)) {
+            throw new AnypiSteeringRequestError(502, 'result_body_corrupted')
+          }
+          return parseDirective(parsed.result.directive)
+        }
+        if (attempt < maxAttempts && isRetryableToolHttpFailure(response.status, parsed)) {
+          if (retryDelayMs > 0) await sleep(retryDelayMs * attempt, undefined, { signal })
+          continue
+        }
+        throw new AnypiSteeringRequestError(response.status, extractToolErrorCode(parsed))
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (error instanceof AnypiSteeringRequestError) throw error
+        if (attempt >= maxAttempts) {
+          throw new AnypiSteeringRequestError(503, 'gateway_unavailable', error)
+        }
+        if (retryDelayMs > 0) await sleep(retryDelayMs * attempt, undefined, { signal })
+      }
+    }
+    throw new AnypiSteeringRequestError(503, 'gateway_unavailable')
   }
 
   return {
@@ -233,6 +365,9 @@ export const createAnypiSteeringTransport = (
       return result.directives.map(parseDirective)
     },
     ack: async (id, ack, signal) => {
+      if (durableFence) {
+        return executeDurableAck(id, ack, signal)
+      }
       const result = await request(steeringPath(name, namespace, `steering/${encodeURIComponent(id)}/ack`), signal, ack)
       if (!isRecord(result)) throw new Error('Invalid steering ack response')
       return parseDirective(result.directive)
@@ -584,30 +719,70 @@ export const createAnypiSteering = ({
   telemetry,
   signal: externalSignal,
   pollIntervalMs = POLL_MS,
+  initialRecoveryState,
 }: {
   transport: SteeringTransport
   telemetry?: Pick<AnypiTelemetry, 'steeringEvent' | 'setPaused' | 'recordError'>
   signal?: AbortSignal
   pollIntervalMs?: number
+  initialRecoveryState?: SteeringRecoveryState
 }) => {
   const controller = new AbortController()
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
   const pending: SteeringDirective[] = []
+  const starting = new Map<string, SteeringDirective>()
   const acks = new Map<string, SteeringAck>()
+  const appliedIds = new Set<string>()
   let active: ActiveSteeringHandler | undefined
   let requestedPause = false
   let paused = false
   let lastGate = 0
   let after = 0
+  let inFlightDelivery: SteeringDirective | undefined
   let inFlight: Promise<void> | undefined
   let ackFlushInFlight: Promise<void> | undefined
   let reportedFailure = false
   let sealed = false
   let timer: ReturnType<typeof setInterval> | undefined
 
+  const recordAppliedId = (id: string) => {
+    appliedIds.delete(id)
+    appliedIds.add(id)
+    while (appliedIds.size > 128) {
+      const oldest = appliedIds.values().next().value
+      if (oldest === undefined) break
+      appliedIds.delete(oldest)
+    }
+  }
+
+  const hydrateRecoveryState = (state: SteeringRecoveryState) => {
+    after = Math.max(after, state.checkpointAfterSeq)
+    lastGate = Math.max(lastGate, state.gateSeq)
+    if (state.paused) requestedPause = true
+    for (const id of state.appliedDirectiveIds) recordAppliedId(id)
+  }
+
+  if (initialRecoveryState) hydrateRecoveryState(initialRecoveryState)
+
+  const exportRecoveryState = (): SteeringRecoveryState => {
+    const unconfirmed = new Map<string, number>()
+    if (inFlightDelivery) unconfirmed.set(inFlightDelivery.id, inFlightDelivery.seq)
+    for (const directive of pending) unconfirmed.set(directive.id, directive.seq)
+    for (const directive of starting.values()) unconfirmed.set(directive.id, directive.seq)
+    return {
+      checkpointAfterSeq: after,
+      gateSeq: lastGate,
+      paused: requestedPause || paused,
+      unconfirmedDeliveredIds: [...unconfirmed.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id),
+      appliedDirectiveIds: [...appliedIds],
+    }
+  }
+
   const settle = (directives: readonly SteeringDirective[], status: 'applied' | 'rejected', note?: string) => {
     for (const directive of directives) {
+      starting.delete(directive.id)
       acks.set(directive.id, { status, ...(note ? { note } : {}) })
+      if (status === 'applied') recordAppliedId(directive.id)
       telemetry?.steeringEvent(directive, status)
     }
   }
@@ -655,32 +830,38 @@ export const createAnypiSteering = ({
         }
         continue
       }
-      const received = await transport.ack(directive.id, { status: 'delivered' }, signal)
-      if (received.status !== 'delivered') continue
-      after = received.seq
-      telemetry?.steeringEvent(received, 'delivered')
-      if (sealed || signal.aborted) {
-        settle([received], 'rejected', 'Runner finished before applying the directive')
-        await flushAcks()
-        return
-      }
+      if (appliedIds.has(directive.id)) continue
+      inFlightDelivery = directive
       try {
-        if (received.mode === 'pause' || received.mode === 'resume') {
-          setPause(received)
-          settle([received], 'applied', received.mode === 'pause' ? 'Hold at the next turn boundary' : undefined)
-        } else if (
-          active &&
-          (received.mode === 'interrupt' || pending.length === 0) &&
-          (await active(received, actionSignal)) === 'applied'
-        ) {
-          settle([received], 'applied')
-        } else {
-          pending.push(received)
+        const received = await transport.ack(directive.id, { status: 'delivered' }, signal)
+        if (received.status !== 'delivered') continue
+        after = received.seq
+        telemetry?.steeringEvent(received, 'delivered')
+        if (sealed || signal.aborted) {
+          settle([received], 'rejected', 'Runner finished before applying the directive')
+          await flushAcks()
+          return
         }
-      } catch {
-        settle([received], 'rejected', 'Provider did not confirm steering')
+        try {
+          if (received.mode === 'pause' || received.mode === 'resume') {
+            setPause(received)
+            settle([received], 'applied', received.mode === 'pause' ? 'Hold at the next turn boundary' : undefined)
+          } else if (
+            active &&
+            (received.mode === 'interrupt' || pending.length === 0) &&
+            (await active(received, actionSignal)) === 'applied'
+          ) {
+            settle([received], 'applied')
+          } else {
+            pending.push(received)
+          }
+        } catch {
+          settle([received], 'rejected', 'Provider did not confirm steering')
+        }
+        await flushAcks()
+      } finally {
+        inFlightDelivery = undefined
       }
-      await flushAcks()
     }
   }
 
@@ -758,6 +939,8 @@ export const createAnypiSteering = ({
     start,
     poll,
     seal,
+    hydrateRecoveryState,
+    exportRecoveryState,
     setActive: (handler: ActiveSteeringHandler | undefined) => {
       active = handler
     },
@@ -774,7 +957,9 @@ export const createAnypiSteering = ({
         await poll()
       }
       signal.throwIfAborted()
-      return pending.splice(0)
+      const taken = pending.splice(0)
+      for (const directive of taken) starting.set(directive.id, directive)
+      return taken
     },
     settle: (directives: readonly SteeringDirective[], status: 'applied' | 'rejected', note?: string) => {
       settle(directives, status, note)

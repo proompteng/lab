@@ -1,5 +1,4 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { resolveTorghutEndpointsConfig } from '~/server/torghut-config'
 import { getTorghutMarketContextHealth } from '~/server/torghut-market-context'
 import { normalizeTorghutSymbol } from '~/server/torghut-symbols'
 
@@ -23,7 +22,7 @@ const jsonResponse = (payload: unknown, status = 200) => {
 }
 
 const resolveDefaultHealthSymbol = () =>
-  normalizeTorghutSymbol(resolveTorghutEndpointsConfig(process.env).marketContextHealthDefaultSymbol)
+  normalizeTorghutSymbol(process.env.JANGAR_MARKET_CONTEXT_HEALTH_DEFAULT_SYMBOL?.trim() || 'AAPL')
 
 export const getMarketContextHealthHandler = async (request: Request) => {
   const url = new URL(request.url)

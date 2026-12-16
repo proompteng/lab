@@ -19,7 +19,6 @@ from bayn_research.playground.colab_runner import (
     ColabFailure,
     Payload,
     _colab_status,
-    payload_for,
     run_payload,
     run_workload,
 )
@@ -104,9 +103,11 @@ def test_admission_rejects_real_dates_not_just_the_claimed_max(tmp_path, key, mo
         exec(encoded.launcher(), {})
 
 
-def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path / "cache", synthetic=True)
-    payload = payload_for(pack)
+def test_chunk_retry_cannot_duplicate_bytes_and_launcher_stays_small(
+    tmp_path, monkeypatch, synthetic_pack, synthetic_payload
+):
+    pack = synthetic_pack
+    payload = synthetic_payload
     with zipfile.ZipFile(io.BytesIO(payload.packed)) as archive:
         assert archive.read("daily.npz") == (pack.path / "daily.npz").read_bytes()
     remote = tmp_path / "remote"
@@ -136,8 +137,8 @@ def test_colab_failure_status_never_includes_raw_response(output, status):
 
 
 @pytest.mark.parametrize("fail", ["", "execution", "create_unconfirmed"])
-def test_colab_retries_same_request_and_always_deletes_owned_runtime(tmp_path, fail):
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+def test_colab_retries_same_request_and_always_deletes_owned_runtime(synthetic_payload, fail):
+    payload = synthetic_payload
     calls, executions, creates, delays = [], [], [], []
     runtime = None
 
@@ -270,8 +271,8 @@ def test_next_open_fee_and_weekend_borrow_have_exact_accounting():
     assert path.gross_contributions[1].tolist() == pytest.approx([0.05, 0.0])
 
 
-def test_evaluate_refits_purged_masks_runs_stresses_and_binds_preregistration(tmp_path):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_evaluate_refits_purged_masks_runs_stresses_and_binds_preregistration(synthetic_pack):
+    pack = synthetic_pack
     seen = []
 
     def selected(dates, symbols, bars, train_mask):
@@ -309,8 +310,8 @@ def test_evaluate_refits_purged_masks_runs_stresses_and_binds_preregistration(tm
         evaluate(pack, trials, expected=(-weights, mask), **inputs)
 
 
-def test_future_dependent_builder_and_unranked_pbo_cannot_pass(tmp_path):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_future_dependent_builder_and_unranked_pbo_cannot_pass(synthetic_pack):
+    pack = synthetic_pack
 
     def leaky(dates, symbols, bars, train_mask):
         weights, mask = demo.TRIALS["momentum"](dates, symbols, bars, train_mask)
@@ -389,6 +390,7 @@ def test_store_verifies_content_id_and_does_not_overwrite_evidence(tmp_path, mon
         "verdict": "NO_PROMOTION",
         "experiment_id": "TEST",
         "memory_note": "facts",
+        "dev_gates": {"costs": False, "causality": True},
         "date": "2026-11-29",
         "git_commit": "a" * 40,
         "compute_target": "local-cpu",
@@ -419,7 +421,13 @@ def test_store_verifies_content_id_and_does_not_overwrite_evidence(tmp_path, mon
         assert connection.isolation_level.name == "REPEATABLE_READ"
         assert artifact_s3_uri == uri
         assert record.artifact_sha256 == key
-        assert record.holdout_cost_surface == {"sealed_holdout": {"status": "untouched"}, "5bp_dev": {"sharpe": 0.25}}
+        assert record.holdout_cost_surface == {}
+        assert json.loads(record.notes) == {
+            "evidence_scope": "development",
+            "dev_metrics": {"5bp.sharpe": 0.25},
+            "failure_modes": ["costs"],
+            "summary": "facts",
+        }
         writes.append(record)
 
     monkeypatch.setattr("bayn_research.playground.store.psycopg.connect", lambda *_a, **_kw: Connection())

@@ -39,7 +39,6 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     timezoneId: 'UTC',
     trace: 'retain-on-failure',
-    video: 'on-first-retry',
     viewport: { width: 1440, height: 900 },
   },
   webServer:
@@ -63,7 +62,6 @@ export default defineConfig({
             TENGRI_SPIFFE_ID: 'spiffe://proompteng.ai/ns/tengri/sa/tengri',
             TENGRI_BFF_SECRET_DIR: fixtureDirectory,
           },
-          reuseExistingServer: !process.env.CI,
           timeout: 120_000,
           url: baseURL,
         },

@@ -582,6 +582,32 @@ data:
             annotations:
               summary: Jangar SSE error rate elevated
               description: SSE error responses exceed 0.05/sec for 10 minutes across Jangar streams.
+      - name: agents-memory-knowledge.rules
+        rules:
+          - alert: AgentsMemoryProjectorUnavailable
+            expr: |
+              (sum(up{job="agents",service="agents-memory-projector"}) < 1 or absent(up{job="agents",service="agents-memory-projector"}))
+              and on() (max(kube_deployment_spec_replicas{namespace="agents",deployment="agents-memory-projector"}) > 0)
+            for: 5m
+            labels:
+              severity: critical
+              team: platform
+              service: agents-memory-projector
+            annotations:
+              summary: Durable memory projection is unavailable
+              description: Both memory projectors are unavailable or their metrics have disappeared for five minutes.
+              runbook_url: docs/agents/memory-knowledge.md
+          - alert: AgentsMemoryProjectionStalled
+            expr: max(agents_memory_knowledge_pending) > 0 and max(changes(agents_memory_knowledge_current[10m])) == 0
+            for: 5m
+            labels:
+              severity: warning
+              team: platform
+              service: agents-memory-projector
+            annotations:
+              summary: Memory projection has pending revisions without progress
+              description: Pending canonical revisions have not advanced for at least ten minutes; inspect projector status and Hindsight operations.
+              runbook_url: docs/agents/memory-knowledge.md
       - name: agents-log-collection.rules
         rules:
           - alert: AgentsAlloyDeploymentUnavailable
@@ -1596,82 +1622,6 @@ data:
               summary: Torghut PostgreSQL WAL buffers are saturating
               description: PostgreSQL has exhausted WAL buffers during every evaluation for 15 minutes.
               runbook_url: docs/torghut/storage-write-pressure-remediation-design.md
-      - name: symphony-fleet.rules
-        rules:
-          - alert: SymphonyNoLeader
-            expr: |
-              max by (instance) (
-                symphony_leader_state{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) != 1
-            for: 5m
-            labels:
-              severity: critical
-            annotations:
-              summary: Symphony instance has no active leader
-              description: |
-                One Symphony instance has not reported an active leader for 5 minutes.
-                Dispatch and reconciliation for that lane are likely stalled.
-          - alert: SymphonyPollStalled
-            expr: |
-              time() - max by (instance) (
-                symphony_last_successful_poll_timestamp_seconds{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) > 300
-            for: 5m
-            labels:
-              severity: warning
-            annotations:
-              summary: Symphony polling is stalled
-              description: |
-                A Symphony instance has not completed a successful poll tick for more than 5 minutes.
-          - alert: SymphonyRetryBacklogStuck
-            expr: |
-              max by (instance) (
-                symphony_retry_queue_size{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) > 0
-            for: 15m
-            labels:
-              severity: warning
-            annotations:
-              summary: Symphony retry backlog is stuck
-              description: |
-                A Symphony instance has had retry work queued continuously for 15 minutes.
-          - alert: SymphonyWorkerFailuresHigh
-            expr: |
-              sum by (instance) (
-                increase(
-                  symphony_worker_outcomes_total{
-                    instance=~"symphony|symphony-jangar|symphony-torghut",
-                    outcome=~"failed|stalled"
-                  }[15m]
-                )
-              ) >= 3
-            for: 15m
-            labels:
-              severity: warning
-            annotations:
-              summary: Symphony worker failures are elevated
-              description: |
-                A Symphony instance has recorded at least 3 failed or stalled worker outcomes in the last 15 minutes.
-          - alert: SymphonyTargetHealthBlocked
-            expr: |
-              max by (instance) (
-                symphony_target_health_ready{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) == 0
-            for: 10m
-            labels:
-              severity: warning
-            annotations:
-              summary: Symphony dispatch is blocked by target health
-              description: |
-                A Symphony instance has reported target health not ready for dispatch for 10 minutes.
       - name: torghut-ws.rules
         rules:
           - alert: TorghutWSForwarderDown
@@ -3176,73 +3126,6 @@ data:
                 LLM errors exceed 10% of trading review requests for 10 minutes. Consider forcing LLM shadow-only
                 to keep control-plane metrics stable while investigating.
               runbook_url: docs/runbooks/torghut-quant-control-plane.md
-      - name: torghut-quant-jangar.rules
-        rules:
-          - alert: JangarQuantControlPlaneStreamErrors
-            expr: |
-              sum(rate(jangar_sse_errors_total{stream="torghut-quant"}[10m])) > 0.05
-            for: 10m
-            labels:
-              severity: warning
-            annotations:
-              summary: Jangar control-plane SSE errors elevated
-              description: |
-                Control-plane SSE errors exceed 0.05/sec for 10 minutes. Quant dashboards may show stale data
-                or disconnects even if the pipeline is healthy.
-              runbook_url: docs/runbooks/torghut-quant-control-plane.md
-          - alert: JangarTorghutQuantFramesMissingDuringMarketHours
-            expr: |
-              (
-                sum(increase(jangar_torghut_quant_frames_total{window="1d"}[2m])) == 0
-              )
-              and on()
-              (
-                (day_of_week(vector(time())) >= 1)
-                * (day_of_week(vector(time())) <= 5)
-                * (hour(vector(time())) >= 14)
-                * (hour(vector(time())) < 21)
-              )
-            for: 5m
-            labels:
-              severity: critical
-            annotations:
-              summary: Jangar torghut quant control-plane frames missing (market hours)
-              description: |
-                No new quant metric frames were computed for 5 minutes during market hours (UTC schedule).
-                Dashboards will show stale data; investigate Jangar Torghut DB connectivity and runtime health.
-              runbook_url: docs/runbooks/torghut-quant-control-plane.md
-          - alert: JangarTorghutQuantComputeErrors
-            expr: |
-              sum(increase(jangar_torghut_quant_compute_errors_total[10m])) > 0
-            for: 10m
-            labels:
-              severity: warning
-            annotations:
-              summary: Jangar torghut quant compute errors detected
-              description: |
-                The quant control-plane compute loop is encountering errors. This may stall updates or drop windows.
-              runbook_url: docs/runbooks/torghut-quant-control-plane.md
-          - alert: JangarTorghutQuantStaleFramesDuringMarketHours
-            expr: |
-              (
-                sum(increase(jangar_torghut_quant_stale_frames_total{window="1d"}[5m])) > 0
-              )
-              and on()
-              (
-                (day_of_week(vector(time())) >= 1)
-                * (day_of_week(vector(time())) <= 5)
-                * (hour(vector(time())) >= 14)
-                * (hour(vector(time())) < 21)
-              )
-            for: 10m
-            labels:
-              severity: warning
-            annotations:
-              summary: Jangar torghut quant frames are stale (market hours)
-              description: |
-                Quant frames are being computed but are stale according to the configured max staleness threshold.
-                This typically indicates upstream Torghut decisions/executions are not updating.
-              runbook_url: docs/runbooks/torghut-quant-control-plane.md
       - name: torghut-market-context.rules
         rules:
           - alert: JangarTorghutMarketContextIngestUnauthorized
@@ -3690,6 +3573,24 @@ data:
             annotations:
               summary: Bayn broker egress proxy is below its replica target
               description: Bayn has lost broker-proxy redundancy for two minutes while the Deployment still expects multiple replicas.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynBrokerEgressTunnelFailures
+            expr: |
+              sum by (namespace, service) (
+                max by (namespace, service, pod) (
+                  sum without (failure_class) (
+                    increase(bayn_egress_proxy_connect_failures_total{namespace="bayn",service="bayn-egress-proxy",container="squid"}[5m])
+                  )
+                )
+              ) >= 5
+            for: 1m
+            labels:
+              severity: critical
+              team: trading
+              notify: email
+            annotations:
+              summary: Bayn Alpaca egress tunnels repeatedly fail
+              description: Squid logged an estimated five or more Alpaca CONNECT 503 responses per five minutes for one minute. TCP-ready replicas may still fail upstream requests. Check proxy error codes, DNS, and upstream connectivity before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           # Count updated workers only, never the retained ReplicaSet pool.
           # Missing/stale or inconsistent generations are UNKNOWN, not zero.

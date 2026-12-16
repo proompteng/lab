@@ -10,8 +10,14 @@ import { ControlStudyFailure } from './control-portfolio'
 
 type Plan = typeof ControlStudyPlanSchema.Type
 type Opening = typeof ControlStudyOpeningSchema.Type
-type ControlOpeningRuntime = Pick<Opening, 'broker' | 'requestHash' | 'build'> & {
+export type ControlOpeningRuntime = Pick<Opening, 'broker' | 'requestHash' | 'build'> & {
   readonly policy: Opening['inputs']['policy']
+}
+
+export interface ControlOpeningPreflightResult {
+  readonly brokerIdentityHash: string
+  readonly requestHash: string
+  readonly authorityGenerationHash: string
 }
 
 export const verifyControlOpeningRuntime = (plan: Plan, runtime: ControlOpeningRuntime) =>
@@ -29,29 +35,62 @@ export const verifyControlOpeningRuntime = (plan: Plan, runtime: ControlOpeningR
       )
   })
 
+/** Shared read-only check verifying the frozen plan against deployed runtime identity and currently bound authority. */
+export const verifyControlStudyOpeningPreflight = <E, R>(
+  plan: Plan,
+  runtime: ControlOpeningRuntime,
+  dependencies: {
+    readonly readBoundGeneration: Effect.Effect<string, E, R>
+  },
+) =>
+  Effect.gen(function* () {
+    yield* Effect.fromResult(verifyControlOpeningRuntime(plan, runtime))
+    const boundGenerationHash = yield* dependencies.readBoundGeneration
+    if (boundGenerationHash !== plan.candidate.authorityGenerationHash)
+      return yield* new ControlStudyFailure({
+        message: `Current authority differs from the frozen candidate (bound: ${boundGenerationHash}, frozen: ${plan.candidate.authorityGenerationHash})`,
+      })
+    return {
+      brokerIdentityHash: runtime.broker.identityHash,
+      requestHash: runtime.requestHash,
+      authorityGenerationHash: boundGenerationHash,
+    } satisfies ControlOpeningPreflightResult
+  })
+
 /** Normal reconciliation may retain accounting and restrict authority; it has no broker mutation capability. */
-export const captureControlStudyOpening = <E1, R1, E2, R2>(
+export const captureControlStudyOpening = <E1, R1, E2, R2, E3>(
   plan: Plan,
   runtime: ControlOpeningRuntime,
   dependencies: {
     readonly readBoundGeneration: Effect.Effect<string, E1, R1>
     readonly reconcile: Effect.Effect<ReconciliationPassResult, E2, R2>
+    readonly readPostedCashFees: (accountId: string, observedAt: string) => Effect.Effect<string | null, E3>
     readonly now: Effect.Effect<string>
   },
 ) =>
   Effect.gen(function* () {
-    yield* Effect.fromResult(verifyControlOpeningRuntime(plan, runtime))
-    const generationHash = yield* dependencies.readBoundGeneration
-    if (generationHash !== plan.candidate.authorityGenerationHash)
-      return yield* new ControlStudyFailure({ message: 'Current authority differs from the frozen candidate' })
+    yield* verifyControlStudyOpeningPreflight(plan, runtime, {
+      readBoundGeneration: dependencies.readBoundGeneration,
+    })
     const pass = yield* dependencies.reconcile
     const { riskContext, brokerState, report } = pass
-    if (
-      brokerState.account.accountId !== runtime.broker.accountId ||
-      riskContext.authority?.generationHash !== plan.candidate.authorityGenerationHash
-    )
+    if (brokerState.account.accountId !== runtime.broker.accountId)
       return yield* new ControlStudyFailure({ message: 'Reconciliation changed the candidate account or authority' })
-    // Preserve the pass verbatim, including used budgets and restrictions. Binding decides whether it is admissible.
+    if (riskContext.authority?.generationHash !== plan.candidate.authorityGenerationHash)
+      return yield* new ControlStudyFailure({
+        message: `Reconciliation changed the candidate account or authority (reconciled: ${riskContext.authority?.generationHash ?? 'missing'}, frozen: ${plan.candidate.authorityGenerationHash})`,
+      })
+    // Only a reconciled, flat, zero-turnover opening can inherit a prior fee.
+    // Preserve the observations verbatim. An unconfirmed debit still fails binding.
+    const { account } = brokerState
+    const debit = BigInt(riskContext.dayStartEquityMicros) - BigInt(account.equityMicros)
+    const postedCashFeesMicros =
+      debit > 0n &&
+      report.metrics.accountingExact &&
+      account.cashMicros === account.equityMicros &&
+      riskContext.dailyTradedNotionalMicros === '0'
+        ? yield* dependencies.readPostedCashFees(account.accountId, account.observedAt)
+        : null
     return yield* Schema.decodeUnknownEffect(
       ControlStudyOpeningSchema,
       strictParseOptions,
@@ -61,6 +100,7 @@ export const captureControlStudyOpening = <E1, R1, E2, R2>(
       requestHash: runtime.requestHash,
       build: runtime.build,
       dailyTradedNotionalMicros: riskContext.dailyTradedNotionalMicros,
+      ...(postedCashFeesMicros === null ? {} : { postedCashFeesMicros }),
       inputs: {
         schemaVersion: 'bayn.account-protection-inputs.v1',
         observedAt: yield* dependencies.now,

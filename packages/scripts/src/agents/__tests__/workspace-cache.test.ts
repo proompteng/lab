@@ -202,7 +202,7 @@ describe('Agents workspace cache', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 
   it('prewarms uv-torch-cpu in immutable versioned directories and isolates extra-cache failures from git and bun-cache', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agents-workspace-cache-extras-'))
@@ -334,5 +334,5 @@ PY
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 })

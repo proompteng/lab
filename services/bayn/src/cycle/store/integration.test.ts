@@ -1,3 +1,5 @@
+import { blockedTargetPlanReasons } from '../../target-planner/index'
+import { cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
 import { unusedEntryExpiresAt } from '../entry-admission'
 import { withProviderSessions } from '../../testing/market-calendar-fixture'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
@@ -47,7 +49,8 @@ import { makeCycleQueries } from './queries'
 import { DecisionEvidenceMismatch } from './model'
 import { makeAuthorityPostgres } from '../../db/execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from '../../db/execution-store/observe-authority'
-import { databaseUtcInstant } from '../../db/clock'
+import { databaseUtcInstant, postgresWallClock } from '../../db/clock'
+import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 import { decideJevEntry } from '../../jev/decision'
 import { nativeJevDecisionEvidence, nativeJevFixture, nativeJevBatchResult } from '../../jev/native.test-support'
 import { decideEntryAblation } from '../../jev/entry-ablation'
@@ -582,6 +585,48 @@ describePostgres('PostgreSQL intraday cycle store', () => {
     expect(Option.isNone(result.after)).toBeTrue()
   })
 
+  test.each([...blockedTargetPlanReasons, 'UNKNOWN_PLAN_REASON'] as const)(
+    'the lifecycle trigger enforces the recovery reason for %s',
+    async (reason) => {
+      const expected = reason === 'UNKNOWN_PLAN_REASON' ? undefined : cycleTerminalReasonForBlockedTargetPlan(reason)
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* CycleStore
+          const sql = yield* PgClient.PgClient
+          const id = (yield* store.acquire(draft(), acquiredAt)).cycle.identity.cycleId
+          yield* store.activate(id, activatedAt)
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              // Exercise the installed trigger on an already-bound cycle without creating broker orders.
+              yield* sql`CREATE TEMP TABLE bound_cycle ON COMMIT DROP AS SELECT * FROM autonomous_cycles WHERE cycle_id=${id}`
+              yield* sql`UPDATE bound_cycle SET snapshot_id=repeat('a',64),decision_hash=repeat('b',64)`
+              yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP AS
+            SELECT cycle_id,decision_hash,jsonb_build_object(
+              'schemaVersion','bayn.paper-cycle-decision.v2','mode','PAPER',
+              'targetPlan',jsonb_build_object('status','BLOCKED','reason',${reason}::text)
+            ) AS document FROM bound_cycle`
+              yield* sql`CREATE TRIGGER verify_lifecycle BEFORE UPDATE ON bound_cycle
+            FOR EACH ROW EXECUTE FUNCTION enforce_autonomous_cycle_lifecycle()`
+              const block = (
+                terminal: CycleTerminalReason,
+              ) => sql`UPDATE bound_cycle SET state='BLOCKED',terminal_reason=${terminal},
+            state_version=state_version+1,updated_at=submission_cutoff_at,terminal_at=submission_cutoff_at
+            RETURNING state,terminal_reason`
+              const wrong =
+                expected === CycleTerminalReason.Risk ? CycleTerminalReason.DataInvalid : CycleTerminalReason.Risk
+              const rejected = yield* sql.withTransaction(block(wrong)).pipe(Effect.result)
+              if (Result.isSuccess(rejected) || rejected.failure.reason._tag !== 'ConstraintError')
+                throw new Error(`Expected a lifecycle constraint for ${reason}`)
+              expect(String(rejected.failure.reason.cause)).toContain('autonomous cycle blocked reason does not match')
+              if (expected !== undefined)
+                expect(yield* block(expected)).toEqual([{ state: CycleState.Blocked, terminal_reason: expected }])
+            }),
+          )
+        }),
+      )
+    },
+  )
+
   test('unfinished recovery avoids historical decision payload reads', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -906,8 +951,29 @@ describePostgres('PostgreSQL intraday cycle store', () => {
               ${equityMicros}, 0, 0, ${equityMicros}, ${reconciledAt}
             )
         `
-        const queries = makeCycleQueries(sql)
+        let liveEvidenceStatement: Statement<Record<string, unknown>> | undefined
+        const monitoredLiveSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const result = Reflect.apply(target, receiver, argumentsList)
+            if (
+              typeof result === 'object' &&
+              result !== null &&
+              'compile' in result &&
+              typeof result.compile === 'function'
+            ) {
+              const statement = result as Statement<Record<string, unknown>>
+              if (statement.compile()[0].includes('AS mismatch')) liveEvidenceStatement = statement
+            }
+            return result
+          },
+        })
+        const queries = makeCycleQueries(monitoredLiveSql)
         const missingStreamReference = yield* queries.decisionEvidenceMismatch(document)
+        if (liveEvidenceStatement === undefined) throw new Error('Expected live decision evidence SQL statement')
+        const [liveEvidenceQuery] = liveEvidenceStatement.compile()
+        expect(liveEvidenceQuery).toContain('SELECT max(valuation.equity_micros)::text')
+        expect(liveEvidenceQuery).not.toContain('simulated_execution_clocks')
+        expect(liveEvidenceQuery).not.toContain('greatest(')
         yield* sql`
           INSERT INTO streaming_snapshot_references (
             snapshot_id, schema_version, content_hash, observed_at, manifest
@@ -1017,6 +1083,40 @@ describePostgres('PostgreSQL intraday cycle store', () => {
             riskContext: { ...riskContext, dayStartEquityMicros: (BigInt(equityMicros) + 1n).toString() },
           },
         })
+        const forgedPeak = yield* queries.decisionEvidenceMismatch({
+          ...document,
+          bindings: {
+            ...document.bindings,
+            riskContext: { ...riskContext, peakEquityMicros: (BigInt(equityMicros) + 1n).toString() },
+          },
+        })
+        const forgedPeakDocument = {
+          ...document,
+          bindings: {
+            ...document.bindings,
+            riskContext: {
+              ...riskContext,
+              authority: storedAuthority,
+              peakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+            },
+          },
+        }
+        const nonReplayOverride = yield* makeCycleQueries(sql, {
+          clock: {
+            accountId,
+            sourceManifestHash: 'a'.repeat(64),
+            now: sql`execution_account_now(${accountId})`,
+          } as unknown as SimulatedExecutionClock,
+          openingPeakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+        }).decisionEvidenceMismatch(forgedPeakDocument)
+        const wallClockOverride = yield* makeCycleQueries(sql, {
+          clock: postgresWallClock(sql) as unknown as SimulatedExecutionClock,
+          openingPeakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+        }).decisionEvidenceMismatch(forgedPeakDocument)
+        const explicitWallClockForgedPeak = yield* makeCycleQueries(
+          sql,
+          postgresWallClock(sql),
+        ).decisionEvidenceMismatch(forgedPeakDocument)
         const forgedReconciliationCutoff = yield* queries.decisionEvidenceMismatch({
           ...document,
           deltaRisk: [{ facts: { state: { reconciliation: { reconciledAt: forgedReconciledAt } } } }],
@@ -1044,6 +1144,10 @@ describePostgres('PostgreSQL intraday cycle store', () => {
           unverifiedStreamReference,
           forgedAuthority,
           forgedEquity,
+          forgedPeak,
+          nonReplayOverride,
+          wallClockOverride,
+          explicitWallClockForgedPeak,
           forgedPolicyHash,
           forgedReconciliationCutoff,
           nonemptyPlanMissingRiskFacts,
@@ -1065,6 +1169,10 @@ describePostgres('PostgreSQL intraday cycle store', () => {
       unverifiedStreamReference: DecisionEvidenceMismatch.DecisionMarketData,
       forgedAuthority: DecisionEvidenceMismatch.RiskContext,
       forgedEquity: DecisionEvidenceMismatch.RiskContext,
+      forgedPeak: DecisionEvidenceMismatch.RiskContext,
+      nonReplayOverride: DecisionEvidenceMismatch.RiskContext,
+      wallClockOverride: DecisionEvidenceMismatch.RiskContext,
+      explicitWallClockForgedPeak: DecisionEvidenceMismatch.RiskContext,
       forgedPolicyHash: DecisionEvidenceMismatch.RiskContext,
       forgedReconciliationCutoff: DecisionEvidenceMismatch.RiskContext,
       nonemptyPlanMissingRiskFacts: DecisionEvidenceMismatch.RiskContext,

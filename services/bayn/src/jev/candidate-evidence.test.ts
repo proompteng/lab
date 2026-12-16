@@ -22,7 +22,7 @@ test('a fresh equity candidate does not require an unused SPY feature', () => {
   const cut = { ...fixture.cut, projection: { ...fixture.cut.projection, features } }
   const snapshot = constructStreamingSnapshot(cut, query)
   expect(snapshot).toMatchObject({ _tag: 'Success' })
-  expect(Result.getOrThrow(snapshot).manifest.symbols).toEqual(['AAPL'])
+  expect(Result.getOrThrow(snapshot).manifest.symbols).toEqual(['AAPL', 'SPY'])
   const observation = Result.getOrThrow(jevObservationForSnapshot(Result.getOrThrow(snapshot))).payload
   const request = Result.getOrThrow(makeJevTradingSignalRequest(observation, 'AAPL'))
   const reference = Result.getOrThrow(jevObservationForSnapshot(fixture.snapshot)).payload
@@ -42,7 +42,7 @@ test('a fresh equity candidate does not require an unused SPY feature', () => {
   const independent = Result.getOrThrow(
     constructStreamingSnapshot(cut, {
       ...query,
-      symbols: ['AAPL', 'AMZN'],
+      symbols: ['AAPL', 'AMZN', 'SPY'],
       candidateSymbols: ['AAPL', 'AMZN'],
     }),
   )

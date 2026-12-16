@@ -28,6 +28,8 @@ from bayn_research.experiments.alpha43_protocol import (
     TRIALS,
     encoder_precision,
 )
+from bayn_research.experiments.discovery import discovery_paths
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha39 import (
     REPO,
     ROOT,
@@ -41,8 +43,8 @@ from bayn_research.experiments.run_alpha39 import (
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay
 
-REGISTRY = ROOT / "experiments/studies/alpha43/cohort.json"
-PREREGISTRATION = ROOT / "experiments/studies/alpha43/preregistration.md"
+REGISTRY = EXPERIMENTS_DIR / "studies/alpha43/cohort.json"
+PREREGISTRATION = EXPERIMENTS_DIR / "studies/alpha43/preregistration.md"
 
 
 def stage(work: Path) -> dict:
@@ -50,7 +52,7 @@ def stage(work: Path) -> dict:
     load(work / "study.zip", paths["study.zip"], work / "alpha43.npz", paths["alpha43.npz"])
     commit = _git("rev-parse", "HEAD").decode().strip()
     for path in (PREREGISTRATION, REGISTRY):
-        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
+        if committed_study_bytes(archived_revision(), path) != path.read_bytes():
             raise ValueError(f"commit the ALPHA-43 {path.name} before scoring")
     source = ROOT.relative_to(REPO) / "src"
     if _git("status", "--porcelain", "--", str(source)):
@@ -162,7 +164,11 @@ def formal(work: Path) -> dict:
         record_order_units=True,
     )
     np.testing.assert_allclose(replay.returns, arrays["primary_costs"], rtol=1e-9, atol=2e-12)
-    np.testing.assert_allclose(replay.returns[0], arrays["family_0bp"][ids.index(PRIMARY.name)], rtol=1e-9, atol=2e-12)
+    primary = ids.index(PRIMARY.name)
+    np.testing.assert_allclose(replay.returns[COSTS.index(0)], arrays["family_0bp"][primary], rtol=1e-9, atol=2e-12)
+    np.testing.assert_allclose(
+        replay.turnover[COSTS.index(0)], arrays["daily_turnover"][primary], rtol=1e-9, atol=2e-12
+    )
     units = replay.order_units[COSTS.index(5)]
     shares = units.cumsum(axis=0)
     prev = np.vstack((np.zeros_like(shares[:1]), shares[:-1]))
@@ -202,8 +208,7 @@ def formal(work: Path) -> dict:
             "bornAt": born.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
         "registeredCohort": registered["cohort"],
-        "candidateReturns": arrays["family_0bp"][ids.index(PRIMARY.name)].tolist(),
-        "familyReturnMatrix": arrays["family_0bp"].tolist(),
+        **discovery_paths(arrays["family_0bp"], arrays["daily_turnover"], primary),
         "incumbentSleeveReturns": baseline.T.tolist(),
         "incumbentPortfolioReturns": baseline.mean(1).tolist(),
         "totalTrialsEvaluated": len(ids),

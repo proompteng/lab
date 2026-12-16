@@ -1,3 +1,5 @@
+import type { Order as BrokerOrder, ReadResult } from '../../broker/alpaca/model'
+import type { Be30Command } from '../be30'
 import { intentIdentitySchemaVersion } from '../contracts'
 import { executionIntentSchemaVersion, intentPlanSchemaVersion, referenceIntentSchemaVersion } from '../contracts'
 import { Context, Data, Effect, Option, Result, Schema } from 'effect'
@@ -336,7 +338,11 @@ export type NativeProtectionCancelReceipt = typeof NativeProtectionCancelReceipt
 export type ProtectionCancelAdmission =
   | { readonly _tag: 'New'; readonly command: NativeProtectionCancelCommand }
   | { readonly _tag: 'Accepted'; readonly receipt: NativeProtectionCancelReceipt }
-  | { readonly _tag: 'PendingUnknown'; readonly command: NativeProtectionCancelCommand }
+  | {
+      readonly _tag: 'PendingUnknown'
+      readonly command: NativeProtectionCancelCommand
+      readonly verifyWorkingOrder?: { readonly parentBrokerOrderId: string | null }
+    }
   | { readonly _tag: 'NotEligible' }
 
 export type ProtectionCancelAcceptance =
@@ -367,12 +373,17 @@ export interface IntentStoreService {
   ) => Effect.Effect<IntentReceipt, IntentStoreError | WriterFenceError>
   readonly read: (intentId: string) => Effect.Effect<Option.Option<StoredIntent>, IntentStoreError>
   readonly protectionForCycle: (cycleId: string) => Effect.Effect<readonly StoredIntent[], IntentStoreError>
+  readonly transmitBe30?: <A, E>(
+    command: Be30Command,
+    transmit: Effect.Effect<A, E>,
+  ) => Effect.Effect<A | undefined, E | IntentStoreError | WriterFenceError>
   readonly beginProtectionCancel: (
     intentId: string,
     brokerOrderId: string,
     observedAt: string,
     exitTarget: JevExitTarget | undefined,
     reanchor?: boolean,
+    retry?: { readonly requestedAt: string; readonly read: ReadResult<BrokerOrder> },
   ) => Effect.Effect<ProtectionCancelAdmission, IntentStoreError | WriterFenceError>
   readonly recordProtectionCancelAccepted: (
     command: NativeProtectionCancelCommand,

@@ -41,6 +41,18 @@ const PLATFORM_MIGRATIONS: &[(i32, &str)] = &[
         8,
         include_str!("../migrations/0009_provider_connections.sql"),
     ),
+    (
+        9,
+        include_str!("../migrations/0010_execution_result_recovery.sql"),
+    ),
+    (
+        10,
+        include_str!("../migrations/0011_agent_provider_authz.sql"),
+    ),
+    (
+        11,
+        include_str!("../migrations/0012_archive_gap_cursor.sql"),
+    ),
 ];
 
 fn known_platform_migrations(rows: &[tokio_postgres::Row]) -> bool {
@@ -303,6 +315,10 @@ impl Database {
             (
                 8,
                 include_str!("../../tengri/migrations/0008_platform_sign_in.sql"),
+            ),
+            (
+                9,
+                include_str!("../../tengri/migrations/0009_published_apps.sql"),
             ),
         ];
         let mut client = self

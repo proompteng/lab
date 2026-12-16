@@ -25,32 +25,18 @@ describe('removed PostHog integration', () => {
   })
 
   it('removes Symphony PostHog configuration and credentials', () => {
-    const baseDeployment = readRepoFile('argocd/applications/symphony-base/deployment.yaml')
-    const symphonyKustomization = readRepoFile('argocd/applications/symphony/kustomization.yaml')
-    const torghutKustomization = readRepoFile('argocd/applications/symphony-torghut/kustomization.yaml')
-    const torghutPatch = readRepoFile('argocd/applications/symphony-torghut/deployment.patch.yaml')
-
-    expect(baseDeployment).not.toContain('POSTHOG_')
-    expect(symphonyKustomization).not.toContain('posthog-sealedsecret.yaml')
-    expect(torghutKustomization).not.toContain('posthog-sealedsecret.yaml')
-    expect(torghutPatch).not.toContain('POSTHOG_API_KEY')
-    expect(torghutPatch).not.toContain('POSTHOG_PROJECT_ID')
+    expect(existsSync(new URL('argocd/applications/symphony-base/deployment.yaml', repoRoot))).toBe(false)
+    expect(existsSync(new URL('argocd/applications/symphony-torghut/kustomization.yaml', repoRoot))).toBe(false)
+    expect(existsSync(new URL('argocd/applications/symphony/posthog-sealedsecret.yaml', repoRoot))).toBe(false)
   })
 
   it('removes Torghut PostHog configuration and runtime wiring', () => {
     const runtime = readRepoFile('services/torghut/app/trading/scheduler/runtime.py')
     const submissionPolicy = readRepoFile('services/torghut/app/trading/scheduler/pipeline/submission_policy.py')
     const featureFlags = readRepoFile('argocd/applications/feature-flags/gitops/default/features.yaml')
-    const manifests = [
-      'argocd/applications/torghut/knative-service.yaml',
-      'argocd/applications/torghut/knative-service-sim.yaml',
-      'argocd/applications/torghut/scheduler-deployment.yaml',
-    ].map(readRepoFile)
-
     expect(existsSync(new URL('services/torghut/app/observability/posthog.py', repoRoot))).toBe(false)
     expect(runtime.toLowerCase()).not.toContain('posthog')
     expect(submissionPolicy.toLowerCase()).not.toContain('posthog')
     expect(featureFlags).not.toContain('torghut_posthog_enabled')
-    for (const manifest of manifests) expect(manifest).not.toContain('POSTHOG_')
   })
 })

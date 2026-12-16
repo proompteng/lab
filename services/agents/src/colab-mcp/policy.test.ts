@@ -1,7 +1,10 @@
+import { setImmediate } from 'node:timers/promises'
+
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
 
-import { ColabError } from './errors'
+import { COLAB_QUOTA_WAIT_TIMEOUT_MS } from './config'
+import { ColabError, ColabThrottleError } from './errors'
 import {
   createColabRuntimePolicy,
   isOwnedRuntimeName,
@@ -735,6 +738,154 @@ describe('createColabRuntimePolicy security isolation', () => {
     const ok = await call('create_runtime', { runtime: { accelerator: 'L4' }, runtimeId: 'rt3' }, context(), runA)
     expect(ok.isError).toBeUndefined()
     expect(ok.structuredContent).toEqual({ name: `runtimes/${prefixA}rt3` })
+  })
+
+  it('rotates verified callers rather than letting one upload take every slot', async () => {
+    const dispatched: string[] = []
+    const { upstream } = mockUpstream((_, args) => {
+      dispatched.push(String(args.code))
+      return { content: [] }
+    })
+    let clock = 0
+    const call = createColabRuntimePolicy(upstream, 10, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 2,
+        sleep: async (ms) => {
+          clock += ms
+        },
+      },
+    })
+    const run = (caller: string, code: string) =>
+      call('execute_code', { session: `runtimes/${ownerPrefix(caller)}gpu/sessions/upload`, code }, context(), caller)
+    await Promise.all([run(runA, 'a1'), run(runA, 'a2'), run(runA, 'a3'), run(runB, 'b1'), run(runB, 'b2')])
+    expect(dispatched).toEqual(['a1', 'b1', 'a2', 'b2', 'a3'])
+    expect(clock).toBe(124_000)
+  })
+
+  it('shares seven starts per window across ten uploading AgentRuns without starving late callers', async () => {
+    let clock = 0
+    const starts: { code: unknown; time: number }[] = []
+    const { upstream } = mockUpstream((_, args) => {
+      starts.push({ code: args.code, time: clock })
+      return { content: [] }
+    })
+    const call = createColabRuntimePolicy(upstream, 10, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 7,
+        sleep: async (ms) => {
+          await setImmediate()
+          clock += ms
+        },
+      },
+    })
+    const runs = Array.from({ length: 10 }, (_, i) => `agents/run/${i}`)
+    const chunks = [0, 1, 2]
+    await Promise.all(
+      runs.flatMap((run) =>
+        chunks.map((n) => {
+          const session = `runtimes/${ownerPrefix(run)}gpu/sessions/data`
+          return call('execute_code', { session, code: `${run}:${n}` }, context(), run)
+        }),
+      ),
+    )
+    expect(starts.map(({ code }) => code)).toEqual(chunks.flatMap((n) => runs.map((run) => `${run}:${n}`)))
+    expect(starts.map(({ time }) => time)).toEqual(starts.map((_, i) => Math.floor(i / 7) * 62_000))
+    expect(clock).toBeLessThan(COLAB_QUOTA_WAIT_TIMEOUT_MS)
+  })
+
+  it('shares a throttle across callers, rechecks quota and OAuth on retry, and cancels queued uploads', async () => {
+    const blocked = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    let clock = 0
+    const starts: number[] = []
+    const { upstream, getToken } = mockUpstream(() => {
+      starts.push(clock)
+      if (starts.length === 1) throw new ColabThrottleError('RATE_LIMITED', 20)
+      return { content: [] }
+    })
+    const call = createColabRuntimePolicy(upstream, 10, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 2,
+        sleep: async (ms) => {
+          blocked.resolve()
+          await resume.promise
+          await setImmediate()
+          clock += ms
+        },
+      },
+    })
+    const run = (caller: string, ctx = context()) =>
+      call('execute_code', { runtime: `runtimes/${ownerPrefix(caller)}gpu`, code: '1' }, ctx, caller)
+    const first = run(runA)
+    await blocked.promise
+    const cancelled = new AbortController()
+    const pending = run(runA, { signal: cancelled.signal })
+    cancelled.abort()
+    await expect(pending).rejects.toThrow()
+    const second = run(runB)
+    const third = run(runA)
+    expect(getToken).toHaveBeenCalledTimes(1)
+    resume.resolve()
+    await Promise.all([first, second, third])
+    expect(starts).toEqual([0, 20_000, 62_000, 82_000])
+    expect(getToken).toHaveBeenCalledTimes(4)
+  })
+
+  it('bounds transport throttles across all retries and lets cancellation interrupt the shared pause', async () => {
+    let clock = 0
+    const { upstream, callTool } = mockUpstream(() => {
+      throw new ColabThrottleError('RATE_LIMITED', 62)
+    })
+    const args = { session: `runtimes/${prefixA}gpu/sessions/s1`, code: '1' }
+    const call = createColabRuntimePolicy(upstream, 10, {
+      now: () => clock,
+      rateLimits: {
+        executeCodePerMinute: 7,
+        sleep: async (ms) => {
+          clock += ms
+        },
+      },
+    })
+    await expect(call('execute_code', args, context(), runA)).rejects.toMatchObject({ retryAfterSeconds: 62 })
+    expect(clock).toBe(124_000)
+    expect(callTool).toHaveBeenCalledTimes(3)
+
+    const controller = new AbortController()
+    const waiting = createColabRuntimePolicy(upstream, 10, { rateLimits: { waitTimeoutMs: 120_000 } })
+    const result = waiting('execute_code', args, { signal: controller.signal }, runA)
+    await setImmediate()
+    controller.abort()
+    await expect(result).rejects.toThrow()
+    expect(callTool).toHaveBeenCalledTimes(4)
+  })
+
+  it('admits a ten-run wave without increasing the shared create quota or exhausting its wait budget', async () => {
+    let clock = 0
+    const starts: number[] = []
+    const { upstream } = mockUpstream((name, args) => {
+      if (name === 'list_runtimes') return { content: [], structuredContent: { runtimes: [] } }
+      starts.push(clock)
+      return { content: [], structuredContent: { name: `runtimes/${String(args.runtimeId)}` } }
+    })
+    const call = createColabRuntimePolicy(upstream, 10, {
+      now: () => clock,
+      rateLimits: {
+        createRuntimePerMinute: 2,
+        sleep: async (ms) => {
+          clock += ms
+        },
+      },
+    })
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        call('create_runtime', { runtime: {}, runtimeId: 'gpu' }, context(), `agents/run/${i}`),
+      ),
+    )
+    expect(starts).toEqual([0, 0, 62000, 62000, 124000, 124000, 186000, 186000, 248000, 248000])
+    expect(clock).toBeLessThan(COLAB_QUOTA_WAIT_TIMEOUT_MS)
   })
 
   it('paces create_runtime and execute_code inside sliding windows and releases reservations if aborted while queued', async () => {

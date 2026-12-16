@@ -70,30 +70,22 @@ bwrap "${sandbox[@]}" -- bash -euc '
       exit 1
     fi
   done
-  exec "$lean_prefix/bin/lake" -q build bayn-model "$@"
+  exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"
 ' bash "$lean_prefix" "${targets[@]}"
-bwrap "${sandbox[@]}" -- "$lean_prefix/bin/lake" env lean --run Export.lean "$scope_file" "${modules[@]}" > "$export_file"
+echo 'Exporting the complete model with bayn-export'
+bwrap "${sandbox[@]}" -- "$lean_prefix/bin/lake" env "$project_dir/.lake/build/bin/bayn-export" "$scope_file" "${modules[@]}" > "$export_file"
 
-if [[ $# -eq 0 ]]; then
-  "$lean_prefix/bin/lake" check --from-export "$export_file" --paranoid
-  exit 0
+# Conformance consumes the built executable and completed scope, not the checker results.
+if [[ $# -gt 0 ]]; then
+  "$@" >"$conformance_log" 2>&1 &
+  conformance_pid=$!
 fi
 
-# Both bayn-model and bayn-proof-scope.json are read-only once Export.lean completes;
-# run conformance tests alongside the six sequential kernel passes and fail if either fails.
-"$@" >"$conformance_log" 2>&1 &
-conformance_pid=$!
-
-set +e
-"$lean_prefix/bin/lake" check --from-export "$export_file" --paranoid
-check_status=$?
-wait "$conformance_pid"
-conformance_status=$?
-conformance_pid=''
-set -e
-
-cat "$conformance_log"
-if [[ $check_status -ne 0 ]]; then
-  exit "$check_status"
+status=0
+bash check-kernels.sh "$export_file" || status=$?
+if [[ -n "$conformance_pid" ]]; then
+  wait "$conformance_pid" || status=$?
+  conformance_pid=''
+  cat "$conformance_log"
 fi
-exit "$conformance_status"
+exit "$status"

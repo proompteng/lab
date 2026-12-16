@@ -1,6 +1,7 @@
 import { generateKeyPair, SignJWT } from 'jose'
 import { describe, expect, it, vi } from 'vitest'
-import { createRelayMcpHandler, RELAY_AUDIENCE, RELAY_ID, verifyRelayToken } from './server'
+import { createRelayMcpHandler } from './server'
+import { RELAY_AUDIENCE, RELAY_ID, verifyRelayToken } from './transport'
 import { invocationSchema, targetSchema } from './contract'
 
 const target = targetSchema.parse({

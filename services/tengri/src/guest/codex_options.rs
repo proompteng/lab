@@ -17,9 +17,8 @@ impl CodexOptions {
         }
         let reasoning_effort = match reasoning_effort.as_str() {
             "" => None,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
-                Some(reasoning_effort)
-            }
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            | "persistent" => Some(reasoning_effort),
             _ => return Err("invalid Codex reasoning effort"),
         };
         Ok(Self {
@@ -41,9 +40,18 @@ mod tests {
 
     #[test]
     fn explicit_model_does_not_override_the_owners_reasoning() {
-        let options = CodexOptions::parse("gpt-6.2-sol".into(), String::new()).unwrap();
-        assert_eq!(options.model.as_deref(), Some("gpt-6.2-sol"));
+        let options = CodexOptions::parse("gpt-6.3-astra".into(), String::new()).unwrap();
+        assert_eq!(options.model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(options.thread_config(), None);
+    }
+
+    #[test]
+    fn persistent_effort_is_forwarded_to_the_guest_thread() {
+        let options = CodexOptions::parse("gpt-6.3-astra".into(), "persistent".into()).unwrap();
+        assert_eq!(
+            options.thread_config(),
+            Some(json!({"model_reasoning_effort": "persistent"}))
+        );
     }
 
     #[test]
@@ -55,9 +63,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_model_and_effort_values() {
-        for model in ["gpt-6.2-sol\n", "gpt 6.2 sol", &"m".repeat(161)] {
+        for model in ["gpt-6.3-astra\n", "gpt 6.3 astra", &"m".repeat(161)] {
             assert!(CodexOptions::parse(model.into(), "high".into()).is_err());
         }
-        assert!(CodexOptions::parse("gpt-6.2-sol".into(), "unknown".into()).is_err());
+        assert!(CodexOptions::parse("gpt-6.3-astra".into(), "unknown".into()).is_err());
     }
 }

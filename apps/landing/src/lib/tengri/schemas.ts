@@ -1,3 +1,4 @@
+import { appPreviewPath, appPreviewPort } from './app-preview'
 import { codexInputResponseSchema } from './codex-input'
 import { z } from 'zod'
 import { codexModelIdSchema, codexReasoningEffortSchema } from './codex-models'
@@ -78,22 +79,16 @@ const terminalCreationId = z
   .min(16)
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/)
-const previewPort = z
-  .number()
-  .int()
-  .min(1024)
-  .max(65535)
-  .refine((value) => ![8080, 13337, 13338, 13339].includes(value), 'This port is reserved for Nanoagent')
+const previewPort = z.number().int().min(1024).max(65535).refine(appPreviewPort, 'This port is reserved for Nanoagent')
+const buildDigest = z.string().regex(/^[a-f0-9]{64}$/)
+const previewWindowId = z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/)
 const previewSessionId = z.string().regex(/^[a-z0-9]{24}$/)
 const previewPath = z
   .string()
   .startsWith('/')
   .max(4096)
   .refine((value) => Buffer.byteLength(value, 'utf8') <= 4096, 'Preview path exceeds 4096 bytes')
-  .refine(
-    (value) => !value.includes('\u0000') && !value.includes('\r') && !value.includes('\n') && !value.includes('#'),
-    'Invalid preview path',
-  )
+  .refine(appPreviewPath, 'Invalid preview path')
 const previewFragment = z
   .string()
   .max(4096)
@@ -179,7 +174,12 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   }),
   z.strictObject({ action: z.literal('set-thread-archived'), agentId, threadId: codexId, archived: z.boolean() }),
   z.strictObject({ action: z.literal('create-thread'), agentId, ...codexOptions }),
-  z.strictObject({ action: z.literal('resume-thread'), agentId, threadId: codexId }),
+  z.strictObject({
+    action: z.literal('resume-thread'),
+    agentId,
+    threadId: codexId,
+    cursor: z.string().min(1).max(4096).optional(),
+  }),
   z
     .strictObject({
       action: z.literal('send-turn'),
@@ -231,8 +231,48 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
       'deny',
     ]),
   }),
+  z
+    .strictObject({
+      action: z.literal('get-app-publications'),
+      agentId,
+      preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
+      saved: z
+        .strictObject({
+          cursor: z.union([
+            z.literal(''),
+            z
+              .string()
+              .regex(/^[0-9a-f]{64}-[1-9][0-9]{3,4}$/)
+              .refine((id) => appPreviewPort(Number(id.slice(65)))),
+          ]),
+        })
+        .optional(),
+    })
+    .refine(({ preview, saved }) => !(preview && saved), 'Choose a preview or a page of saved apps.'),
+  z.strictObject({
+    action: z.literal('publish-app'),
+    agentId,
+    registrationId: codexId,
+    port: previewPort,
+    revision: buildDigest,
+    expectedVersion: z.union([z.literal(''), z.uuid()]),
+  }),
+  z.strictObject({
+    action: z.literal('unpublish-app'),
+    agentId,
+    appKey: buildDigest,
+    expectedVersion: z.uuid(),
+  }),
+  z.strictObject({
+    action: z.literal('find-preview-apps'),
+    agentId,
+    registrationId: codexId.optional(),
+    includeDevServers: z.boolean(),
+  }),
   z.strictObject({
     action: z.literal('preview-session'),
+    windowId: previewWindowId,
+    renewal: z.boolean(),
     agentId,
     port: previewPort,
     path: previewPath,
@@ -241,14 +281,14 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('editor-session'),
     agentId,
-    windowId: z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/),
+    windowId: previewWindowId,
     renewal: z.boolean(),
   }),
   z.strictObject({ action: z.literal('revoke-editor-sessions') }),
   z.strictObject({
     action: z.literal('browser-session'),
     agentId,
-    windowId: z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/),
+    windowId: previewWindowId,
     renewal: z.boolean(),
   }),
   z.strictObject({

@@ -42,6 +42,67 @@ export const withWriterFence = <A, E, R>(
 ): Effect.Effect<A, E | WriterFenceError, R | WriterFence> =>
   Effect.flatMap(WriterFence, (fence) => fence.transaction(effect))
 
+/** Retry only after complete rollback, before any work or finalization could have run. */
+export const retryWriterAcquisition = <A, E, R, F>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+  options: {
+    readonly stage: string
+    readonly acquisitionDelaysMs?: readonly number[]
+    readonly mapFenceError: (error: WriterFenceError, contended: boolean) => F
+    readonly finalize?: (prepared: A) => Effect.Effect<A, E, R> | undefined
+  },
+) => {
+  const delays = options.acquisitionDelaysMs ?? [50]
+  const attempt = (index: number): Effect.Effect<A, E | F, R> =>
+    Effect.suspend(() => {
+      let entered = false
+      const guarded = Effect.suspend(() => {
+        entered = true
+        return work
+      })
+      return fence.transaction(guarded, options.finalize).pipe(
+        Effect.catchCause((cause) => {
+          const [reason] = cause.reasons
+          const contended =
+            !entered &&
+            cause.reasons.length === 1 &&
+            reason !== undefined &&
+            Cause.isFailReason(reason) &&
+            reason.error instanceof WriterFenceError &&
+            reason.error.failure === 'busy' &&
+            reason.error.operation === 'transaction'
+          const delay = delays[index]
+          if (contended && delay !== undefined)
+            return Effect.sleep(delay).pipe(
+              withObservedStage(options.stage, { dependency: 'postgresql' }),
+              Effect.andThen(attempt(index + 1)),
+            )
+          return Effect.failCause(
+            Cause.map(cause, (error: E | WriterFenceError): E | F =>
+              error instanceof WriterFenceError ? options.mapFenceError(error, contended) : error,
+            ),
+          )
+        }),
+      )
+    })
+  return attempt(0)
+}
+
+// Retry the database boundary only. A cancellation request and a broker read
+// must never be repeated when persisting their receipts loses the lease.
+export const protectionWrite = <A, E, R>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+  phase: 'Prepare' | 'PersistReceipt' = 'Prepare',
+) =>
+  retryWriterAcquisition(fence, work, {
+    stage: 'bayn.execution.protection-contention-backoff',
+    // A broker acknowledgement is already in hand. Allow up to two seconds of backoff for its durable write.
+    ...(phase === 'PersistReceipt' ? { acquisitionDelaysMs: [50, 100, 200, 400, 800, 450] } : {}),
+    mapFenceError: (error) => error,
+  })
+
 const unavailable = (operation: 'acquire' | 'check' | 'transaction', cause: unknown) =>
   new WriterFenceError({
     failure: 'unavailable',
@@ -61,7 +122,7 @@ const decodeFailure = (operation: 'acquire' | 'check' | 'transaction', cause: un
 const acquire = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   const transactionPermit = yield* Semaphore.make(1)
-  let activeConnection: Connection | undefined
+  let ownedTransaction: readonly [Connection, number] | undefined
   const acquireTransactionLease = (connection: Connection, operation: 'check' | 'transaction') =>
     Effect.gen(function* () {
       const rows = yield* connection
@@ -125,11 +186,11 @@ const acquire = Effect.gen(function* () {
                   withObservedStage('bayn.postgres.connection-acquire', { dependency: 'postgresql' }),
                 ),
               )
-              activeConnection = connection
+              const transaction = [connection, 0] as const
               const transactionSemaphore = Semaphore.makeUnsafe(1)
               const inTransaction = <B, E3, R3>(work: Effect.Effect<B, E3, R3>) =>
                 work.pipe(
-                  Effect.provideService(sql.transactionService, [connection, 0]),
+                  Effect.provideService(sql.transactionService, transaction),
                   Effect.provideService(sql.transactionSemaphoreService, transactionSemaphore),
                 )
               let exit: Exit.Exit<A, E | WriterFenceError> = yield* Effect.exit(
@@ -139,8 +200,10 @@ const acquire = Effect.gen(function* () {
                     withObservedStage('bayn.postgres.begin', { dependency: 'postgresql' }),
                     Effect.andThen(acquireTransactionLease(connection, operation)),
                     Effect.andThen(checkHeld(connection, operation)),
-                    Effect.andThen(effect),
-                    inTransaction,
+                    Effect.andThen(() => {
+                      ownedTransaction = transaction
+                      return inTransaction(effect)
+                    }),
                   ),
                 ),
               )
@@ -182,6 +245,7 @@ const acquire = Effect.gen(function* () {
                   }
                 }
               }
+              ownedTransaction = undefined
               // BEGIN can succeed before its acknowledgment is lost. Roll back interrupted startup too.
               const finalized = yield* Effect.exit(
                 connection.executeUnprepared(commit ? 'COMMIT' : 'ROLLBACK', [], undefined).pipe(
@@ -201,7 +265,7 @@ const acquire = Effect.gen(function* () {
           ).pipe(
             Effect.ensuring(
               Effect.sync(() => {
-                activeConnection = undefined
+                ownedTransaction = undefined
               }),
             ),
           ),
@@ -218,18 +282,22 @@ const acquire = Effect.gen(function* () {
       Effect.flatMap(
         Option.match({
           onNone: () => runTransaction('transaction', effect, finalize),
-          onSome: ([transactionConnection]) =>
-            finalize !== undefined
-              ? Effect.fail(
-                  new WriterFenceError({
-                    failure: 'unavailable',
-                    operation: 'transaction',
-                    message: 'Prepared finalization requires an independently owned writer transaction',
-                  }),
-                )
-              : transactionConnection === activeConnection
-                ? checkHeld(transactionConnection, 'transaction').pipe(Effect.andThen(effect))
-                : runTransaction('transaction', effect),
+          onSome: (current) => {
+            if (finalize !== undefined)
+              return Effect.fail(
+                new WriterFenceError({
+                  failure: 'unavailable',
+                  operation: 'transaction',
+                  message: 'Prepared finalization requires an independently owned writer transaction',
+                }),
+              )
+            // A transaction lock survives all nested work. Only the exact scope installed after
+            // checkHeld can reuse that proof; a pooled connection alone is not a transaction.
+            if (current === ownedTransaction) return effect
+            return current[0] === ownedTransaction?.[0]
+              ? checkHeld(current[0], 'transaction').pipe(Effect.andThen(effect))
+              : runTransaction('transaction', effect)
+          },
         }),
       ),
     )

@@ -16,7 +16,14 @@ interface WorkflowJob {
     readonly 'fail-fast'?: boolean
     readonly matrix?: { readonly group?: readonly string[]; readonly shard?: readonly number[] }
   }
-  readonly steps: readonly { readonly name?: string; readonly run?: string; readonly env?: Record<string, string> }[]
+  readonly steps: readonly {
+    readonly name?: string
+    readonly uses?: string
+    readonly with?: Record<string, unknown>
+    readonly 'working-directory'?: string
+    readonly run?: string
+    readonly env?: Record<string, string>
+  }[]
 }
 const workflow = YAML.parse(
   readFileSync(join(import.meta.dir, '../../../../.github/workflows/bayn-ci.yml'), 'utf8'),
@@ -236,12 +243,9 @@ test('native replay cases run in isolated required groups without extending thei
   expect(ledger?.strategy?.matrix?.group).toEqual([
     'runtime',
     'backtest',
-    'latency-jev',
-    'latency-ablation',
-    'latency-momentum',
+    'latency-non-trading',
     'latency-momentum-trading',
     'frozen-control',
-    'restart',
     'inference',
   ])
   expect(ledger?.strategy?.['fail-fast']).toBe(false)
@@ -249,6 +253,30 @@ test('native replay cases run in isolated required groups without extending thei
   expect(
     ledger?.steps.find((step) => step.name === 'Verify replay accounting with PostgreSQL and TigerBeetle')?.run,
   ).toBe('bun run --cwd services/bayn test:ledger ${{ matrix.group }}')
+  const startStores = ledger?.steps.find((step) => step.name === 'Start isolated stores for durable replay acceptance')
+  expect(startStores?.run).toContain("postgres_image='postgres:18-alpine'")
+  expect(startStores?.run).toContain(
+    "replay_tb_image='ghcr.io/tigerbeetle/tigerbeetle:0.17.9@sha256:48f623f9c1e9b6cc44d77ca93634595ae99cce3246ded418763eb1a62eee45e9'",
+  )
+  expect(startStores?.run).toContain('--network host')
+  expect(startStores?.run).toContain('--tmpfs /var/lib/postgresql:rw,size=1g')
+  expect(startStores?.run).toContain('-c listen_addresses=127.0.0.1')
+  expect(startStores?.run).toContain('--addresses="127.0.0.1:${port}"')
+  const stopStores = ledger?.steps.find((step) => step.name === 'Stop isolated replay stores')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-tb')
+  expect(stopStores?.run).toContain('${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second')
+  expect(stopStores?.run).toContain('/dev/shm/${BAYN_LEDGER_CONTAINER_PREFIX}-')
+  const ledgerScript = readFileSync(join(import.meta.dir, '../../../../services/bayn/tools/ci/test-ledger.ts'), 'utf8')
+  for (const file of [
+    'src/intraday-replay/latency-cli-jev.integration.test.ts',
+    'src/intraday-replay/latency-cli-ablation.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum-trading.integration.test.ts',
+    'src/intraday-replay/restart.integration.test.ts',
+  ])
+    expect(ledgerScript).toContain(file)
   expect(required.needs).toContain('ledger-integration')
   expect(gate.env?.LEDGER_RESULT).toBe('${{ needs.ledger-integration.result }}')
 })
@@ -441,4 +469,26 @@ test('shared image helper changes can skip ledger shards while requiring full ru
   expect(gate.env?.LEDGER_RELEVANT).toBe('${{ needs.changes.outputs.ledger }}')
   expect((await run({ LEDGER_RELEVANT: 'false', LEDGER_RESULT: 'skipped' })).exit).toBe(0)
   expect((await run({ ...noChecks, LEDGER_RELEVANT: 'true', LEDGER_RESULT: 'success' })).exit).toBe(1)
+})
+
+test('archive-integration isolates its Dorvud Flink Gradle cache from broker-feed validation', () => {
+  const archive = workflow.jobs['archive-integration']
+  const javaSteps = archive?.steps.filter((step) => step.uses?.startsWith('actions/setup-java@')) ?? []
+  expect(javaSteps).toHaveLength(1)
+  const javaStep = javaSteps[0]
+  expect(javaStep?.uses).toBe('actions/setup-java@v5')
+  expect(javaStep?.with?.cache).toBe('gradle')
+
+  const rawDependencyPath = javaStep?.with?.['cache-dependency-path']
+  const dependencyPaths =
+    typeof rawDependencyPath === 'string' ? rawDependencyPath.trim().split('\n').filter(Boolean) : []
+  expect(dependencyPaths).toContain('services/dorvud/technical-analysis-flink/build.gradle.kts')
+  expect(dependencyPaths).toContain('services/dorvud/gradle/wrapper/gradle-wrapper.properties')
+  expect(dependencyPaths.every((path) => path.startsWith('services/dorvud/') && !path.includes('*'))).toBe(true)
+  expect(dependencyPaths.some((path) => path.includes('websockets'))).toBe(false)
+  expect(archive?.steps.some((step) => step.uses?.startsWith('actions/cache@'))).toBe(false)
+
+  const buildStep = archive?.steps.find((step) => step.name === 'Build the production Dorvud feature jar')
+  expect(buildStep?.['working-directory']).toBe('services/dorvud')
+  expect(buildStep?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
 })

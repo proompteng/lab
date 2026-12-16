@@ -1,12 +1,13 @@
 'use client'
 
-import { FileSearch, Folder, Monitor, Play, Search } from 'lucide-react'
+import { FileSearch, Folder, Play, Search, X } from 'lucide-react'
 import { motion, useIsPresent } from 'motion/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { TengriFileEntry, TengriFileSearchResult } from '@/lib/tengri/types'
 import { APP_TITLES, type TengriApp } from '@/lib/tengri/window-manager'
 import { runTengriAction } from './client'
+import { DesktopAppIcon } from './desktop-app-icon'
 import { DOCK_APPS } from './desktop-apps'
 import { FINDER_WORKSPACE_PATH } from './finder-model'
 import { useModalFocus } from './modal-focus'
@@ -52,7 +53,7 @@ export function Spotlight({
   const recentKey = `tengri:spotlight:${agentId}:recents`
 
   useEffect(() => {
-    inputRef.current?.focus()
+    inputRef.current?.focus({ preventScroll: true })
   }, [])
 
   useEffect(() => {
@@ -170,7 +171,8 @@ export function Spotlight({
       animate={{ opacity: 1 }}
       aria-hidden={!present}
       inert={!present}
-      className="fixed inset-0 z-[4000] bg-black/10 pt-[14vh]"
+      transition={{ duration: reducedMotion ? 0 : 0.14 }}
+      className="fixed inset-x-0 top-[var(--tengri-viewport-offset,0px)] z-[4000] flex h-[var(--tengri-viewport-height,100dvh)] flex-col bg-black/10 pt-3 pb-3 sm:pt-[min(14vh,130px)]"
       exit={{ opacity: 0 }}
       initial={reducedMotion ? false : { opacity: 0 }}
       style={{ pointerEvents: present ? 'auto' : 'none' }}
@@ -183,15 +185,16 @@ export function Spotlight({
         aria-label="Spotlight"
         aria-modal={present || undefined}
         data-tengri-modal={present || undefined}
-        className="font-geist mx-auto w-[min(680px,calc(100vw-32px))] overflow-hidden rounded-2xl border border-white/20 bg-zinc-800/90 shadow-[0_35px_120px_rgba(0,0,0,0.55)] backdrop-blur-3xl"
-        exit={reducedMotion ? undefined : { opacity: 0, scale: 0.97, y: -12 }}
-        initial={reducedMotion ? false : { opacity: 0, scale: 0.96, y: -18 }}
+        className="font-geist mx-auto flex min-h-0 w-[min(680px,calc(100vw-24px))] flex-col overflow-hidden rounded-[24px] border border-white/15 bg-[#29292e]/85 shadow-[0_25px_90px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.12)] backdrop-blur-3xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
+        transition={{ duration: reducedMotion ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+        exit={reducedMotion ? undefined : { opacity: 0, scale: 0.985, y: -4 }}
+        initial={reducedMotion ? false : { opacity: 0, scale: 0.98, y: -6 }}
         onKeyDown={modalFocus.onKeyDown}
         role="dialog"
         tabIndex={-1}
       >
-        <label className="flex h-16 items-center gap-3 border-b border-white/10 px-5">
-          <Search aria-hidden="true" className="h-6 w-6 text-white/45" />
+        <div className="flex h-14 shrink-0 items-center gap-2 border-b border-white/[0.08] px-3 sm:h-16 sm:gap-3 sm:px-5">
+          <Search aria-hidden="true" className="size-5 shrink-0 text-white/70 sm:size-6" />
           <input
             ref={inputRef}
             aria-activedescendant={results[selection] ? `spotlight-result-${selection}` : undefined}
@@ -199,7 +202,7 @@ export function Spotlight({
             aria-controls="spotlight-results"
             aria-expanded="true"
             aria-label="Spotlight search"
-            className="min-w-0 flex-1 bg-transparent text-xl font-light text-white/90 outline-none placeholder:text-white/30"
+            className="min-w-0 flex-1 bg-transparent text-base text-white/95 outline-none placeholder:text-white/65 sm:text-xl"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
@@ -220,8 +223,18 @@ export function Spotlight({
             role="combobox"
             value={query}
           />
-          <kbd className="rounded-md border border-white/12 bg-white/6 px-2 py-1 text-[10px] text-white/38">esc</kbd>
-        </label>
+          <kbd className="hidden rounded-md border border-white/12 bg-white/6 px-2 py-1 text-[11px] text-white/70 sm:block [@media(pointer:coarse)]:hidden">
+            esc
+          </kbd>
+          <button
+            type="button"
+            aria-label="Close Spotlight"
+            onClick={onClose}
+            className="grid size-10 shrink-0 place-items-center rounded-full text-white/70 outline-none hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-blue-400 sm:hidden [@media(pointer:coarse)]:grid"
+          >
+            <X className="size-4" aria-hidden />
+          </button>
+        </div>
         {searchError ? (
           <p className="border-b border-red-300/10 bg-red-500/8 px-5 py-2 text-xs text-red-200" role="alert">
             {searchError}
@@ -235,19 +248,19 @@ export function Spotlight({
         <div
           ref={resultsRef}
           aria-label="Search results"
-          className="max-h-[430px] overflow-auto p-2"
+          className="min-h-0 max-h-[430px] overflow-y-auto overscroll-contain p-2"
           id="spotlight-results"
           role="listbox"
         >
           {searching && !results.length ? (
-            <p className="px-4 py-8 text-center text-sm text-white/38" role="status">
+            <p className="px-4 py-8 text-center text-sm text-white/70" role="status">
               Searching…
             </p>
           ) : results.length ? (
             results.map((result, index) => (
               <button
                 aria-selected={index === selection}
-                className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left outline-none ${index === selection ? 'bg-[#2574e8] text-white' : 'text-white/76'}`}
+                className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left outline-none ${index === selection ? 'bg-[#165fc8] text-white' : 'text-white/90'}`}
                 id={`spotlight-result-${index}`}
                 key={result.id}
                 onClick={() => activate(result)}
@@ -255,9 +268,11 @@ export function Spotlight({
                 role="option"
                 type="button"
               >
-                <span className="grid h-9 w-9 place-items-center rounded-lg bg-white/10">
+                <span
+                  className={`grid size-9 shrink-0 place-items-center rounded-[10px] ${result.kind === 'app' ? '' : 'bg-white/10'}`}
+                >
                   {result.kind === 'app' ? (
-                    <Monitor aria-hidden="true" className="h-4 w-4" />
+                    <DesktopAppIcon app={result.app} className="size-9" />
                   ) : result.kind === 'file' && result.directory ? (
                     <Folder aria-hidden="true" className="h-4 w-4" />
                   ) : result.kind === 'file' ? (
@@ -268,12 +283,14 @@ export function Spotlight({
                 </span>
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-medium">{result.label}</span>
-                  <span className="block truncate text-[11px] text-white/45">{result.detail}</span>
+                  <span className={`block truncate text-xs ${index === selection ? 'text-white/95' : 'text-white/65'}`}>
+                    {result.detail}
+                  </span>
                 </span>
               </button>
             ))
           ) : (
-            <p className="px-4 py-8 text-center text-sm text-white/38">No matches</p>
+            <p className="px-4 py-8 text-center text-sm text-white/70">No matches</p>
           )}
         </div>
       </motion.section>

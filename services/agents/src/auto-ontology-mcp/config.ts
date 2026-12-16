@@ -48,6 +48,7 @@ export const resolveAutoOntologyGatewayConfig = (env: NodeJS.ProcessEnv = proces
   return {
     port: config.AUTO_ONTOLOGY_MCP_PORT,
     namespace: config.AUTO_ONTOLOGY_MCP_NAMESPACE,
+    additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,
     audience: config.AUTO_ONTOLOGY_MCP_TOKEN_AUDIENCE,
     expectedServiceAccount: config.AUTO_ONTOLOGY_MCP_RUNNER_SERVICE_ACCOUNT,
     maxRequestBytes: config.AUTO_ONTOLOGY_MCP_MAX_REQUEST_BYTES,

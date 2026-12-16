@@ -69,9 +69,9 @@ const main = async () => {
     await rm(CLOUD_VERSION_FILE, { force: true })
   }
 
-  await normalizeTrailingWhitespace(TEMPORAL_PROTO_DIR, new Set(['.proto']))
+  await normalizeFiles(TEMPORAL_PROTO_DIR, '.proto', stripReservations)
   await generateTypeScript()
-  await normalizeTrailingWhitespace(GENERATED_PROTO_DIR, new Set(['.ts']), true)
+  await normalizeFiles(GENERATED_PROTO_DIR, '.ts', (text) => text.replace(/\n+$/, '\n'))
 
   console.log('[temporal-bun-sdk] Temporal protos regenerated successfully.')
 }
@@ -195,29 +195,35 @@ const findTemporalCloudDir = async (extractDir: string) => {
   return undefined
 }
 
-const normalizeTrailingWhitespace = async (
-  root: string,
-  extensions: ReadonlySet<string>,
-  trimTrailingBlankLines = false,
-) => {
+const stripReservations = (text: string) => {
+  const lines: string[] = []
+  for (const line of text.split('\n')) {
+    if (/^\s*reserved\s/.test(line)) {
+      while (lines.at(-1)?.trimStart().startsWith('//')) lines.pop()
+      if (lines.at(-1) === '') lines.pop()
+      continue
+    }
+    lines.push(line)
+  }
+  return lines.join('\n')
+}
+
+const normalizeFiles = async (root: string, extension: string, normalize: (content: string) => string) => {
   const entries = await readdir(root, { withFileTypes: true })
   await Promise.all(
     entries.map(async (entry) => {
       const entryPath = path.join(root, entry.name)
       if (entry.isDirectory()) {
-        await normalizeTrailingWhitespace(entryPath, extensions, trimTrailingBlankLines)
+        await normalizeFiles(entryPath, extension, normalize)
         return
       }
 
-      if (!entry.isFile() || !extensions.has(path.extname(entry.name))) {
+      if (!entry.isFile() || path.extname(entry.name) !== extension) {
         return
       }
 
       const content = await readFile(entryPath, 'utf8')
-      const withoutTrailingWhitespace = content.replace(/[ \t]+$/gm, '')
-      const normalized = trimTrailingBlankLines
-        ? withoutTrailingWhitespace.replace(/\n+$/, '\n')
-        : withoutTrailingWhitespace
+      const normalized = normalize(content.replace(/[ \t]+$/gm, ''))
       if (normalized !== content) {
         await writeFile(entryPath, normalized, 'utf8')
       }

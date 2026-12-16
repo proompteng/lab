@@ -24,8 +24,11 @@ explicit target configuration; the research service's scoped database identity i
 `bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
 `daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
 execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
-(without any CronJobs or RBD PVC), and self-schedules weekdays at 20:20
+and self-schedules weekdays at 20:20
 `America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
+
+The former CronJobs' two receipt claims remain in the Bayn application for historical evidence. Both claims retain
+`Prune=false,Delete=false` and their original storage specs. The Restate worker reads and writes its own durable state.
 
 Each daily run executes four durable steps in order:
 1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
@@ -52,11 +55,51 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
-schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
-are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
-existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
-recovery behavior, not an exact source revision or trading authority.
+Read an intraday result with `POST /BaynDailySleeves/daily/intradayResult` and `{"session":"YYYY-MM-DD"}`.
+`latestScorecard.intraday` shows fills, net P&L, unallocated fees, sleeve totals and reconciliation evidence.
+`sip` compares each fill to the last consolidated quote strictly before it, at most two seconds old. Positive
+slippage is adverse. Check coverage, excess size and limit violations. This comparison has no qualification weight.
+
+The evening result is provisional. At 05:20 New York time, `refreshScorecard` reads the same session again
+to include posted fees. Opening equity plus the day's net must match `overnightCash.cashMicros` on a fresh,
+flat broker reconciliation. A missing or mismatched balance keeps the earlier result and allows one retry
+at 06:50. Check `scorecardRefresh.error` and `completedAt` in daily status. This read cannot submit orders.
+`alerts` retains execution failures and `extraCostSensitivity` shows the effect of one extra basis point per side.
+Later fees still require reconciliation.
+
+Startup waits for `ensureScheduled` to return a valid schedule and the worker's own source revision.
+An older deployment can answer HTTP 200 during registration. The worker retries within its startup budget until
+the revision matches. The handler requests recovery of both opening schedules and arms the intraday shadows.
+Read each object's status to verify its next run.
+
+### Intraday shadow results
+
+The same worker hosts `BaynIntradayShadow/iex` on its own schedule. It measures sector catch-up (`W92-06`),
+core catch-up (`W81-01`) and opening gaps with a conditional QQQ hedge (`W9-1`). The object uses the existing W10
+admission order and a separate unit of starting capital for each strategy. It reads market data only and never
+submits orders. The primary paper strategy runs independently.
+
+Use the two read-only handlers on Restate ingress.
+
+- POST `/BaynIntradayShadow/iex/status` with `{}` for the exchange session, next wake in Unix milliseconds, pending
+  decision, latest recorded day and any scheduler fault. Preparation starts 15 minutes before the regular open.
+- POST `/BaynIntradayShadow/iex/results` with `{"session":"YYYY-MM-DD"}` for that New York trading date.
+  A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
+  input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
+  check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
+  Turnover and modeled fees include every priced entry and exit leg, including open tickets; realized P&L
+  includes completed tickets only, and net and stress P&L remain unavailable while any ticket is open.
+
+The first check runs five seconds after the first regular minute closes. The worker records each opening minute
+through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
+IEX ask for a buy or bid for a sale strictly after the decision, within ten seconds and before the close.
+A paired hedge requires both quotes. Displayed prices do not guarantee fills or depth. Scores use basis points
+of starting capital. Net subtracts one basis point per side from simulated P&L, with five and ten basis point
+round-trip stress cases. Open positions leave net unset.
+
+Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
+same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
+quotes remain visible. This comparison never changes forward tickets.
 
 Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
 positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
@@ -154,9 +197,11 @@ the feed's `DORVUD_SOURCE_REVISION` from the selected image. Use the
 Rollout order and acceptance:
 
 1. Verify successful immutable publication of all three images, matching source/run annotations, the selected Freight,
-   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. The feed
-   starts with the execution endpoint after the execution activation hook succeeds. Unavailable Restate keeps the
-   stream unproven.
+   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. Bayn uses full
+   syncs so retries still wait for the wave -1 controller to register with Restate after its manifest matches Git.
+   With `ApplyOutOfSyncOnly`, a retry can skip that health check and pin the Job's activation to the old controller.
+   After registration, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
+   binding broker ownership, the feed can still deliver to the new revision. Feed readiness does not prove activation.
 2. After the streaming endpoint registers, retire any obsolete broker polling invocations using the procedure below.
    A removed handler can hold the account object lock and block activation even though the replacement pod is healthy.
 3. Observe the feed's verified ready state and `dorvud_broker_feed_publications_total` increasing. Correlate an accepted
@@ -207,6 +252,12 @@ The single broker-feed process owns both trade updates and Activity SSE. Bayn mi
 source, projection and cursor records. Verify the promoted Bayn worker and broker-feed images name the same source
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
+
+During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
+timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
+transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
+`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
+reconciliation. An expired wait does not authorize use of the previous revision's feed.
 
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the
@@ -357,6 +408,50 @@ separate 32Gi NVMe claims. Required host anti-affinity, synchronous `ANY 1`, TLS
 The [November 9 migration record](../../../docs/bayn/unified-nvme-migration.md) documents the bulk archive copy
 into this database. Live Kafka projection now runs in memory and application startup owns financial schema migrations.
 
+### Dedicated experiment ledger writer
+
+`postgres-cluster.yaml` declares the CNPG-managed `bayn_research_writer` login role (`ensure: present`, `login: true`,
+`inherit: false`, `superuser: false`, `createdb: false`, `createrole: false`, `replication: false`, `bypassrls: false`,
+`connectionLimit: 6`, no `inRoles` memberships) bound to the namespace-scoped `bayn/bayn-research-writer-db` basic-auth
+Secret. The six-connection cap covers two `agents-memory-mcp-gateway` replicas (`max: 2` each) plus one rolling-update
+surge pod without risking `bayn-db` connection exhaustion.
+
+Secret and staged rollout boundaries:
+
+- **Namespace-scoped CNPG Secret (`bayn/bayn-research-writer-db`):** `bayn-research-writer-db-sealedsecret.yaml`
+  (wired in `kustomization.yaml`) seals only `username` (`bayn_research_writer`) and `password` as a
+  `kubernetes.io/basic-auth` Secret in namespace `bayn` with template label `cnpg.io/reload: "true"` and annotations
+  `argocd.argoproj.io/sync-wave: "-6"` and `argocd.proompteng.ai/wait-for-sealed-secret: "true"` (matching
+  `bayn-audit-ro-db-sealedsecret.yaml`) so the Secret exists before `bayn-db` reconciles in wave `-5`. No Bayn
+  workload pod mounts `bayn-research-writer-db`.
+- **Role-first rollout gate (before grant migration):** Argo CD's CNPG Cluster health check
+  (`argocd/applications/argocd/overlays/argocd-cm.yaml`) marks `bayn-db` `Healthy` whenever
+  `status.phase == "Cluster in healthy state"`, without waiting for asynchronous `status.managedRolesStatus`
+  reconciliation. Wave `-6` deterministically precedes wave `-5` via `wait-for-sealed-secret: "true"`, whereas wave `-5`
+  to wave `-1` (`bayn-execution-controller`) would race CNPG role creation if the role and grant migration shipped in
+  the same rollout. Land and verify this role layer first:
+  1. `SealedSecret/bayn-research-writer-db` reports `Synced=True` and Secret `bayn/bayn-research-writer-db` exists with
+     label `cnpg.io/reload=true`.
+  2. `Cluster/bayn-db` `.status.managedRolesStatus` reports `bayn_research_writer` reconciled.
+  3. Live `pg_roles` verification confirms `bayn_research_writer` exists with `rolcanlogin=true`, `rolconnlimit=6`, all
+     elevated flags `false`, no role memberships, and zero table/function privileges prior to the dependent grant
+     migration PR.
+- **Database grants (Layer 2 migration `0238`):** Narrow forward
+  [migration 0238](../../../services/bayn/migrations/0238_research_writer_grants.ts) runs once during `PgMigrator.run`
+  as the ordinary `bayn_app` owner after Layer 1's role is verified live (zero recurring startup scan on Bayn trading
+  boot, and no manual SQL reapplication or trader restarts). It hardens `public.upsert_research_experiment(...)` as
+  `SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp` with `PUBLIC` execute revoked, then grants
+  `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+  `EXECUTE` on `public.upsert_research_experiment(...)`. On disposable or non-CNPG databases where
+  `bayn_research_writer` is absent, `0238` emits a diagnostic notice and returns without blocking Bayn startup.
+- **Gateway worker handoff (separate package):** After both the CNPG role layer and the dependent grant migration are
+  verified on `bayn-db`, enable the separate gateway-side package: an `agents`-namespace Secret supplying
+  `BAYN_RESEARCH_WRITER_DATABASE_URL` for `bayn_research_writer` targeting `bayn-db-rw.bayn.svc.cluster.local:5432/bayn`
+  with `sslmode=verify-full`, the trusted `bayn-db-ca` root certificate (`BAYN_RESEARCH_WRITER_SSLROOTCERT` or
+  `sslrootcert`), paired gateway egress and `bayn-db` primary (`cnpg.io/instanceRole: primary`) TCP 5432 ingress
+  NetworkPolicies scoped exclusively to `agents/agents-memory-mcp-gateway`, and `memoryMcpGateway.researchWriterSecretRef`
+  (never AgentRun pods, `bayn_app`, or `bayn_audit_ro`).
+
 ## Isolated Jev instruction research
 
 The dedicated `bayn-research` image includes `bayn-gepa` for bounded native Jev question optimization. Use the
@@ -414,6 +509,17 @@ complete original coverage; do not manufacture descriptions or later outcomes to
 Kargo writes activation Job and pod version labels as `sha-<12-character revision>`. The prefix keeps numeric and
 exponent-looking commit prefixes as YAML strings, as Kubernetes requires for label values. The activation Job name,
 full source revision, immutable image digest and authored research lineage retain their existing contracts.
+
+Isolated Jev research replay Jobs running in namespace `bayn` with pod label `app.kubernetes.io/name=bayn-jev-replay`
+use the dedicated `bayn-egress-proxy` listener `jev-replay` on TCP port `3131`
+(`http://bayn-egress-proxy.bayn.svc.cluster.local:3131`). Its Squid ACL permits only `CONNECT api.typesafe.ai:443`
+after denying non-`CONNECT` requests, non-`443` ports, private/reserved IPv4/IPv6 destinations, broker domains, and all
+other hosts, with explicit exclusion from the `3128` trading allowlist. Paired NetworkPolicies (`bayn-jev-replay` in
+`research-networkpolicy.yaml` and `bayn-egress-proxy` in `networkpolicy.yaml`) deny all ingress to replay pods, limit
+replay egress to `kube-dns` (`53/UDP`, `53/TCP`) and `bayn-egress-proxy:3131`, and permit inbound `:3131` on the proxy
+only from same-namespace `app.kubernetes.io/name=bayn-jev-replay` pods. Bayn GitOps owns this listener and policy
+boundary; the Bayn owner separately maintains the private verified replay Job renderer and approves network permission
+changes.
 
 ## Research storage foundation
 
@@ -651,7 +757,7 @@ be `Synced` and `Healthy`, and verify the Restate request-identity foundation de
 `argocd/applications/restate/README.md`. The bootstrap `SealedSecret` uses sync wave `-2` and the repository's
 current-generation health gate; its name remains `bayn-execution-bootstrap` to preserve the existing credential
 identity and ciphertext. Both callers read it through `BAYN_EXECUTION_ACTIVATION_TOKEN`. The `RestateDeployment`
-follows in wave `-1`, activation runs in wave `0`, and the
+follows in wave `-1`, activation and the broker feed run in wave `0`, and the
 read-only status deployment follows in wave `1`. A missing Secret, unregistered worker, native-binding mismatch, or
 activation-verification failure blocks the sync before the public status rollout.
 
@@ -729,10 +835,22 @@ build lineage. It has no calendar expiry and does not need a daily rotation. Eve
 separate durable cycle with its own entry cutoff, forced-flatten window, risk budget, reconciliation gate, and terminal
 state. Rotate the mandate only when one of its bound identities changes.
 
+Derive `riskPolicyHash` from the approved policy for the exact sandbox account and strategy universe.
+The image's `executionRiskPolicyHash` uses the synthetic account `build-contract` for reproducible builds.
+Copying it into a mandate fails strict account binding with `build-contract-risk-policy`. The held OBSERVE
+validator reports `Rejected` while allowing broker read-only reconciliation; this status is not capital approval.
+Keep existing restrictions in place and verify the exact request with strict capital validation before proposing any rotation.
+
+For the Jev v46 repair, [migration 0244](../../../services/bayn/migrations/0244_paper_fee_recovery.ts) binds the
+approved successor to the version 2006 sandbox cash hold. The controller must obtain fresh broker evidence and
+verify both fee postings before normal rearm. Verify the transition through clear OBSERVE to PAPER in generation
+history. A new restriction requires separate investigation.
+
 Rotate the sealed request and its identity annotation together. Kargo derives the build lineage and activation
 generation from the reviewed Secret and the promoted build. Argo replaces the Secret in wave `-2`, rolls the controller in wave `-1`, and runs the idempotent activation hook in
-wave `0`. The broker feed and read-only status service roll in wave `1`. The activation hook binds the broker observation
-owner before the feed can persist Activity events and pass readiness. The hook itself cannot reach the broker.
+wave `0` alongside the broker feed. The read-only status service rolls in wave `1`. If the previous revision still owns
+broker observations, Bayn rejects Activity writes. The feed must reconnect and prove a matching heartbeat before
+it can pass readiness. The hook itself cannot reach the broker.
 
 The SealedSecret's `proompteng.ai/bayn.mandate-identity` annotation records the request hash, strategy identity, authored
 build, and ciphertext hash without exposing the broker account. The manifest check compares it with the compiled

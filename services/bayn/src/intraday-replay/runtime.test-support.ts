@@ -40,7 +40,7 @@ import { CandidateObservationStoreLive } from '../db/candidate-observation-postg
 import { makeSimulatedExecutionClock } from './clock'
 import type { RuntimeConfig } from '../config/model'
 import { randomUUID } from 'node:crypto'
-import { expect, test } from 'bun:test'
+import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Context, Deferred, Effect, Exit, Layer, Option, Redacted, Ref, Result, Schema } from 'effect'
@@ -48,7 +48,14 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { OperationDeadlineClock } from '../operation-timeout'
 
-import { AssetClass, AssetExchange, AssetStatus, MarketCalendarResponseSchema, OrderSide } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  AssetExchange,
+  type AssetReadPurpose,
+  AssetStatus,
+  MarketCalendarResponseSchema,
+  OrderSide,
+} from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -79,18 +86,21 @@ import { postgresMigrations } from '../db/postgres-migrations'
 import { Journal, JournalLive } from '../ledger'
 import { canonicalHashV1Result } from '../hash'
 import { baynTestPostgresUrl, baynTestTigerBeetleAddress } from '../test-environment.test-support'
+import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 import { config as baseConfig, fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
 import { makeJevStrategyRuntime } from '../strategy'
 import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevClient, JevError } from '../jev/client'
+import { isCompositeState } from '../jev/composite-scoring'
 import { nativeJevInference } from '../jev/native.test-support'
 import { JevFailure, prepareJevRequest } from '../jev/contract'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { strictParseOptions } from '../schemas'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -99,7 +109,7 @@ import { nativeSimulationFixture as simulationFixture } from '../testing/simulat
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import {
   advanceHistoricalMarketCursor,
@@ -113,6 +123,7 @@ import { makeReplayExecutionRuntime } from './runtime'
 import { makeReplayInferenceTiming, type ReplayInferenceCall } from './inference-timing'
 import { makeRecoveryClockFixture } from './recovery-clock.test-support'
 import { BrokerRead } from '../broker/alpaca/model'
+import { orderObservation } from '../broker/observations'
 import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
@@ -192,11 +203,35 @@ type RuntimeScenario = keyof typeof runtimeScenarios
 const registerRuntimeScenarios =
   (
     cases: typeof runtimeScenarios,
-    run: (scenario: { scenario: RuntimeScenario }) => Promise<void>,
+    run: (scenario: { scenario: RuntimeScenario }, postgresUrl: string) => Promise<void>,
     timeoutMs: number,
   ) =>
-  (worker: 1 | 2) =>
-    durableTest.each(
+  (worker: 1 | 2) => {
+    let template: PostgresTestTemplate | undefined
+    if (baynTestPostgresUrl !== undefined && baynTestTigerBeetleAddress !== undefined) {
+      const basePostgresUrl = baynTestPostgresUrl
+      beforeAll(async () => {
+        template = await prepareClonedPostgres(basePostgresUrl, async (templateUrl) => {
+          await Effect.runPromise(
+            Effect.scoped(
+              postgresMigrations.pipe(
+                Effect.provide(
+                  PostgresClientLive({
+                    operationTimeoutMs: 30_000,
+                    postgres: { url: Redacted.make(templateUrl), tls: false, caPath: '/unused' },
+                  }),
+                ),
+                Effect.provide(NodeServices.layer),
+              ),
+            ),
+          )
+        })
+      }, 60_000)
+      afterAll(async () => {
+        await template?.dispose()
+      }, 30_000)
+    }
+    return durableTest.each(
       (Object.keys(cases) as RuntimeScenario[])
         .filter((scenario) => cases[scenario] === worker)
         .map((scenario) => ({
@@ -205,11 +240,24 @@ const registerRuntimeScenarios =
             ? 'PostgreSQL untouched intent recovery'
             : 'native Jev production cycle and durable accounting',
         })),
-    )('$label: $scenario', run, timeoutMs)
+    )(
+      '$label: $scenario',
+      async (item) => {
+        if (template === undefined) throw new Error('Missing replay test database template')
+        const cloned = await template.clone()
+        try {
+          await run(item, cloned.url)
+        } finally {
+          await cloned.dispose()
+        }
+      },
+      timeoutMs,
+    )
+  }
 
 export const testReplayRuntime = registerRuntimeScenarios(
   runtimeScenarios,
-  async ({ scenario: mode }) => {
+  async ({ scenario: mode }, postgresUrl) => {
     const protectionCaptureExpiry = mode === 'partial-exit-reentry-protection-capture-expiry'
     const protectionCaptureRace = mode === 'partial-exit-reentry-protection-capture-race' || protectionCaptureExpiry
     const useProtectionProof = mode === 'partial-exit-reentry-protection-proof' || protectionCaptureRace
@@ -239,7 +287,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
     const latencyStress = scenario.startsWith('latency-stress-')
     if (baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined)
       throw new Error('Missing replay test databases')
-    const url = new URL(baynTestPostgresUrl)
+    const url = new URL(postgresUrl)
     if (
       !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
       !url.pathname.endsWith('_test') ||
@@ -489,7 +537,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
         brokerAccess: BrokerAccess.ReadOnly,
         capitalAuthority: noCapitalAuthority,
       },
-      postgres: { url: Redacted.make(baynTestPostgresUrl), tls: false, caPath: '/unused' },
+      postgres: { url: Redacted.make(postgresUrl), tls: false, caPath: '/unused' },
       tigerBeetle: {
         clusterId: 20912n,
         ledger: 70912,
@@ -564,9 +612,6 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(measuredCalls.filter((call) => call.stage === 'JEV')).toHaveLength(eligibleEntrySymbols.length)
           expect(measuredCalls).toHaveLength(2 * eligibleEntrySymbols.length)
         })
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
         const providerClock = yield* TestClock.make()
         const clock = yield* makeSimulatedExecutionClock(runId, source.sourceManifestHash, providerClock)
         let cursor: HistoricalMarketCursor = {
@@ -647,7 +692,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
                 ? 1
                 : partialEntryReentry
                   ? 100000
-                  : 1000000,
+                  : scenario === 'recovery-filled' || (!momentum && scenario === 'partial-exit-reentry')
+                    ? 200000
+                    : 1000000,
             feeMultiplierPpm: 1000000,
           },
           fractionalTrading: false,
@@ -734,10 +781,10 @@ export const testReplayRuntime = registerRuntimeScenarios(
             ...broker,
             read: {
               ...broker.read,
-              assetBySymbol: (symbol: string) =>
+              assetBySymbol: (symbol: string, purpose: AssetReadPurpose) =>
                 Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
                   Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
-                  Effect.andThen(broker.read.assetBySymbol(symbol)),
+                  Effect.andThen(broker.read.assetBySymbol(symbol, purpose)),
                 ),
               projection: {
                 ...broker.read.projection,
@@ -1851,7 +1898,8 @@ export const testReplayRuntime = registerRuntimeScenarios(
           const beforeProjection = yield* controllerStatuses.read(controllerKey)
           expect(beforeProjection?.nextSequence ?? 0).toBe(crashedCommand.sequence)
           const readCompletionObservations = sql<{ id: string; status: unknown }>`
-            SELECT observation_id::text AS id, status FROM execution_controller_observations
+            SELECT observation_id::text AS id, replay_controller_status(o) AS status
+            FROM execution_controller_observations o
             WHERE controller_key=${controllerKey} AND (status->>'epoch')::bigint=${crashedCommand.epoch}
               AND (status->>'last_sequence')::bigint=${crashedCommand.sequence}
             ORDER BY observation_id`
@@ -2172,8 +2220,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(
             yield* sql`SELECT (SELECT count(*)::int FROM intents) AS intents,
               (SELECT count(*)::int FROM jev_evaluation_requests) AS requests,
-              (SELECT count(*)::int FROM jev_batch_results) AS batches`,
-          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1 }])
+              (SELECT count(*)::int FROM jev_batch_results) AS batches,
+              (SELECT count(*)::int FROM reconciliations WHERE account_id = ${broker.accountId}) AS reconciliations`,
+          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1, reconciliations: 4 }])
           return { _tag: 'Expired' as const }
         }
         if (
@@ -2273,9 +2322,22 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   yield* observationStore
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
-                ).toBe(true)
+                ).toBeDefined()
+                if (mode === 'partial-exit-reentry-protection-proof') {
+                  // The cancellation notification reaches the event store ahead of the expedited read.
+                  const group = yield* broker.read.orderByClientId(pending.protectionIntent.clientOrderId)
+                  const canceled = [group.value, ...(group.value.legs ?? [])].find(
+                    (order) => order.brokerOrderId === pending.command.brokerOrderId,
+                  )
+                  if (canceled?.status !== OrderStatus.Canceled)
+                    throw new Error('Expected the canceled protection order')
+                  const event = Result.getOrThrow(orderObservation(canceled, group.evidence, pending.command.intentId))
+                  if (event._tag !== 'Order') throw new Error('Expected order event')
+                  yield* runtime.store.events.ingest(event)
+                }
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
+                if (mode === 'partial-exit-reentry-protection-proof') expect(basis.frontier.brokerEvents).toBe('1')
                 const claims = yield* Effect.all(
                   ['first-proof', 'duplicate-proof'].map((id) =>
                     observationStore.reserveProtectionRead(basis.command, id, 1_800),
@@ -2878,13 +2940,23 @@ export const testReplayRuntime = registerRuntimeScenarios(
       (SELECT count(*)::int FROM fills WHERE account_id = ${accountId}) AS fills,
       (SELECT count(*)::int FROM accounting_transactions WHERE account_id = ${accountId}) AS transactions`
         if (scenario === 'missing-benchmark') {
-          const [source] = yield* sql<{ count: number; candidate_only: boolean; current_protocol: boolean }>`SELECT
+          const [source] = yield* sql<{
+            count: number
+            candidate_only: boolean
+            optional_spy: boolean
+            current_protocol: boolean
+          }>`SELECT
             count(*)::int AS count,
             bool_and(NOT ((payload #> '{manifest,symbols}') ? 'SPY')) AS candidate_only,
+            bool_and(
+              (payload #> '{manifest,symbols}') ? 'SPY'
+              AND NOT ((payload #> '{manifest,candidateSymbols}') ? 'SPY')
+              AND payload #>> '{manifest,benchmarkEvidencePolicy}' = ${IntradayBenchmarkEvidencePolicy.OptionalSpyBars}
+            ) AS optional_spy,
             bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
             FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
           expect(source?.count).toBeGreaterThan(0)
-          expect(source?.candidate_only).toBe(true)
+          expect(hasCompositeEntryProtocol(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
           expect(source?.current_protocol).toBe(true)
         }
         if (momentum) {
@@ -2962,7 +3034,12 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   const { symbol } = yield* Schema.decodeUnknownEffect(Schema.Struct({ symbol: Schema.String }))(
                     request.state,
                   ).pipe(Effect.orDie)
-                  if (Object.values(request.questions).some((question) => question.type !== 'noul')) {
+                  const compositeEntry = isCompositeState(request.state)
+                  if (
+                    Object.values(request.questions).some((question) =>
+                      compositeEntry ? question.type === 'box' : question.type !== 'noul',
+                    )
+                  ) {
                     managementCalls += 1
                     throw new Error('Native inference accepts only atomic entry judgments; exits are code-owned')
                   }

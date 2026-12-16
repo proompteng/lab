@@ -1,12 +1,13 @@
+import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Option, Result, Schema } from 'effect'
+import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
 
 import { IntentStore, NativeProtectionCancelCommandSchema } from '../execution/intents/domain'
-import { IntentState, OrderSide, OrderType } from '../execution/contracts'
+import { IntentState, isOcoProtection, OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { VerifiedProtectionReleaseSchema, type ProtectionReleaseBasis } from '../execution/protection-release'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { ProtectionCloseBasisSchema, protectionCloseReducesPosition } from '../execution/protection-close-basis'
-import { withWriterFence } from '../execution/writer-fence'
+import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
@@ -51,6 +52,54 @@ const FrontierRows = Schema.Array(
     notifications: StrictNonEmptyStringSchema,
   }),
 )
+
+type ReleaseFrontier = typeof FrontierRows.value.Type
+
+const frontierReasons = [
+  ['authorityGenerationHash', 'frontier-authority-generation'],
+  ['authorityVersion', 'frontier-authority-version'],
+  ['cycleVersion', 'frontier-cycle-version'],
+  ['reconciliationId', 'frontier-reconciliation'],
+  ['observationGeneration', 'frontier-observation-generation'],
+  ['brokerEvents', 'frontier-broker-events'],
+  ['mutations', 'frontier-mutations'],
+  ['protectionCommands', 'frontier-protection-commands'],
+  ['latestCommand', 'frontier-latest-command'],
+  ['notifications', 'frontier-notifications'],
+] as const
+
+const readbackRejectionReason = (
+  age: number,
+  maximumObservationAgeMs: number,
+  basis: RetainedReleaseBasis,
+  verified: typeof VerifiedProtectionReleaseSchema.Type,
+) => {
+  if (!Number.isFinite(age)) return 'invalid-age'
+  if (age < 0) return 'clock-skew'
+  if (age >= maximumObservationAgeMs) return 'stale-readback'
+  if (!canonicalJsonEqualV1(basis.command, verified.command)) return 'command-mismatch'
+  if (basis.acceptedAt !== verified.acceptedAt) return 'accepted-at-mismatch'
+  return undefined
+}
+
+const firstFrontierMismatchReason = (expected: ReleaseFrontier, current: ReleaseFrontier) => {
+  for (const [field, reason] of frontierReasons) {
+    const equal =
+      field === 'latestCommand'
+        ? canonicalJsonEqualV1(expected.latestCommand, current.latestCommand)
+        : expected[field] === current[field]
+    if (!equal) return reason
+  }
+  return 'frontier-canonical'
+}
+
+const annotateProtectionReleaseRecord = (outcome: 'recorded' | 'replayed' | 'rejected', reason?: string) =>
+  Effect.suspend(() =>
+    Effect.annotateCurrentSpan({
+      'bayn.protection_release.record.outcome': outcome,
+      ...(reason === undefined ? {} : { 'bayn.protection_release.record.reason': reason }),
+    }),
+  ).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void)))
 
 const ProtectionReleaseEvidence = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.protection-release-proof.v1'),
@@ -122,6 +171,56 @@ const readReleaseFrontier = (
     Effect.map(([row]) => row),
   )
 
+// The feed can project our own accepted cancellation before the four-read proof starts.
+// Keep the event in the frontier count. A second event, including a second copy of this
+// one, still invalidates the proof at record, admission and submission.
+const projectedCancelMatches = (
+  sql: PgClient.PgClient,
+  latch: typeof LatchRows.value.Type,
+  intent: ProtectionReleaseBasis['protectionIntent'],
+  requireSource: boolean,
+) =>
+  Effect.gen(function* () {
+    const { command, trigger } = latch
+    const state = trigger.evidence.portfolio.brokerState
+    const prior = state.orders.find((o) => o.brokerOrderId === command.brokerOrderId)
+    if (
+      prior === undefined ||
+      prior.intentId !== command.intentId ||
+      prior.accountId !== command.accountId ||
+      (prior.parentBrokerOrderId === undefined &&
+        (!isOcoProtection(intent.protection) || prior.clientOrderId !== intent.clientOrderId)) ||
+      prior.quantityAtoms === undefined ||
+      (prior.status !== OrderStatus.New && prior.status !== OrderStatus.PartiallyFilled)
+    )
+      return false
+    const now = yield* currentUtcInstant
+    const [observed] = yield* sql`
+      SELECT 1 FROM broker_events e JOIN orders o USING (account_id,event_id)
+      WHERE e.account_id=${command.accountId} AND e.broker='ALPACA' AND e.event_kind='ORDER'
+        AND e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
+        AND e.occurred_at >= ${command.requestedAt}::timestamptz
+        AND o.broker_updated_at::timestamptz >= ${command.requestedAt}::timestamptz
+        AND e.observed_at BETWEEN e.occurred_at AND ${now}::timestamptz
+        AND (NOT ${requireSource}::boolean OR EXISTS (
+          SELECT 1 FROM broker_source_events s JOIN broker_source_event_projections p USING (account_id,event_id)
+          WHERE s.account_id=e.account_id AND s.event_kind='TradeUpdate'
+            AND s.recorded_at>=${state.reconciliation.reconciledAt}::timestamptz
+            AND p.source_revision=s.source_revision AND p.outcome='PROJECTED'
+            AND p.order_event_id=e.event_id AND p.fill_event_id IS NULL
+        ))
+        AND o.status='CANCELED' AND o.intent_id=${command.intentId}
+        AND o.broker_order_id=${command.brokerOrderId} AND o.client_order_id=${prior.clientOrderId}
+        AND o.parent_broker_order_id IS NOT DISTINCT FROM ${prior.parentBrokerOrderId ?? null}
+        AND o.symbol=${prior.symbol}
+        AND o.side=${prior.side} AND o.order_type=${prior.orderType} AND o.time_in_force=${prior.timeInForce}
+        AND o.quantity_atoms=${prior.quantityAtoms}::numeric AND o.filled_quantity_atoms=${prior.filledQuantityAtoms}::numeric
+        AND o.limit_price_micros IS NOT DISTINCT FROM ${prior.limitPriceMicros ?? null}::numeric
+        AND o.stop_price_micros IS NOT DISTINCT FROM ${prior.stopPriceMicros ?? null}::numeric
+    `
+    return observed !== undefined
+  })
+
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
 export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =>
   Effect.gen(function* () {
@@ -157,12 +256,21 @@ export const readProtectionReleaseBasis = (accountId: string, cycleId: string) =
       frontier === undefined ||
       frontier.authorityGenerationHash !== stored.value.intent.authorityGenerationHash ||
       frontier.reconciliationId !== reconciliation.reconciliationId ||
-      frontier.brokerEvents !== '0' ||
       frontier.mutations !== '0' ||
       frontier.protectionCommands !== '1' ||
       !canonicalJsonEqualV1(frontier.latestCommand, latch.command)
     )
       return undefined
+    // A notification already present when the first snapshot is taken is not
+    // fenced by subsequent generation equality. It must prove this exact cancel.
+    if (frontier.brokerEvents !== '0' || frontier.notifications !== '0') {
+      if (
+        frontier.brokerEvents !== '1' ||
+        (frontier.notifications !== '0' && frontier.notifications !== '1') ||
+        !(yield* projectedCancelMatches(sql, latch, stored.value.intent, frontier.notifications === '1'))
+      )
+        return undefined
+    }
     const postedFills = yield* sql`
       SELECT f.broker_order_id AS "orderId",
              sum(abs(t.quantity_delta_atoms))::text AS "filledQuantityAtoms",
@@ -203,6 +311,9 @@ export const readProtectionReleaseReference = (accountId: string, cycleId: strin
     return reference
   })
 
+const withProtectionWriter = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(WriterFence, (fence) => protectionWrite(fence, work))
+
 /** Store readback evidence. The later order admission still needs to check its current frontier under the writer fence. */
 export const recordProtectionReleaseProof = (
   basis: RetainedReleaseBasis,
@@ -210,22 +321,26 @@ export const recordProtectionReleaseProof = (
   maximumObservationAgeMs: number,
   claimId: string,
 ) =>
-  withWriterFence(
+  withProtectionWriter(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
-      const { command, acceptedAt, trigger, frontier } = basis
+      const { command, trigger, frontier } = basis
       const age = (yield* Clock.currentTimeMillis) - Date.parse(verified.root.evidence.observedAt)
-      if (
-        !Number.isFinite(age) ||
-        age < 0 ||
-        age >= maximumObservationAgeMs ||
-        !canonicalJsonEqualV1(command, verified.command) ||
-        acceptedAt !== verified.acceptedAt
-      )
+      const rejection = readbackRejectionReason(age, maximumObservationAgeMs, basis, verified)
+      if (rejection !== undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', rejection)
         return undefined
+      }
       const reconciliation = trigger.evidence.portfolio.brokerState.reconciliation
       const current = yield* readReleaseFrontier(sql, command.accountId, trigger.cycleId, reconciliation.reconciledAt)
-      if (current === undefined || !canonicalJsonEqualV1(frontier, current)) return undefined
+      if (current === undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', 'frontier-unavailable')
+        return undefined
+      }
+      if (!canonicalJsonEqualV1(frontier, current)) {
+        yield* annotateProtectionReleaseRecord('rejected', firstFrontierMismatchReason(frontier, current))
+        return undefined
+      }
       const evidence = {
         schemaVersion: 'bayn.protection-release-proof.v1',
         cycleId: trigger.cycleId,
@@ -246,9 +361,20 @@ export const recordProtectionReleaseProof = (
         ON CONFLICT DO NOTHING
         RETURNING proof_id
       `
-      if (inserted !== undefined) return proofId
+      if (inserted !== undefined) {
+        yield* annotateProtectionReleaseRecord('recorded')
+        return proofId
+      }
       const existing = yield* readProtectionReleaseReference(command.accountId, trigger.cycleId, claimId)
-      return existing?.proofId === proofId ? proofId : undefined
+      if (existing?.proofId === proofId) {
+        yield* annotateProtectionReleaseRecord('replayed')
+        return proofId
+      }
+      yield* annotateProtectionReleaseRecord(
+        'rejected',
+        existing === undefined ? 'claim-unavailable' : 'claim-conflict',
+      )
+      return undefined
     }),
   )
 
@@ -393,6 +519,7 @@ export const readCurrentProtectionClose = (
   reference: ProtectionReleaseReference,
   accountId: string,
   maximumObservationAgeMs: number,
+  replayOpening?: ReplayOpeningEquity,
 ) =>
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
@@ -414,6 +541,7 @@ export const readCurrentProtectionClose = (
         accountId,
         evidence.baselineReconciledAt,
         0,
+        replayOpening,
       )
       if (
         riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||

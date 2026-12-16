@@ -20,6 +20,30 @@ test('partial exclusion retains successful candidates and source bytes through c
   expect(Result.getOrThrow(constructStreamingSnapshot({ ...partial, projection: compact }, query))).toEqual(snapshot)
 })
 
+test('a feature received after the cut cannot shadow the selected feature', () => {
+  const { cut, query, snapshot } = streamingFixture()
+  const features = new Map(cut.projection.features)
+  const history = features.get('AAPL') ?? []
+  const selected = history[0]
+  if (selected === undefined) throw new Error('Expected a retained feature')
+  features.set('AAPL', [
+    {
+      ...selected,
+      availableAtMs: Date.parse(query.observedAt) + 1,
+      value: {
+        ...selected.value,
+        get material(): never {
+          throw new Error('The future receipt is not observable')
+        },
+      },
+    },
+    ...history,
+  ])
+  expect(
+    Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: { ...cut.projection, features } }, query)),
+  ).toStrictEqual(snapshot)
+})
+
 test('input readiness bounds counts, rejects premature windows and strips arbitrary fields', () => {
   const valid = {
     reason: InputReadinessReason.AllCandidatesExcluded,

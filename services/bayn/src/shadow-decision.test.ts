@@ -1,3 +1,5 @@
+import { equityRiskParityMode } from './jev/v47-equity-policy'
+import { usesTimedAlphaFilter } from './jev/protocol-features'
 import {
   cycleStoreFixture,
   noProtection,
@@ -101,6 +103,7 @@ import {
 import {
   decodeExecutionDecisionDocument,
   executionDecisionPlannerInput,
+  executionRiskState,
   decodeObserveShadowDecisionDocument,
   makeExecutionDecisionDocument,
   reconstructBoundIntradaySnapshot,
@@ -152,6 +155,7 @@ const brokerState = (
   selectedAccountId = accountId,
   heldSymbol?: string,
   brokerObservedAt = '2026-08-18T16:00:00.000Z',
+  reconciledAt = brokerObservedAt,
 ) => {
   const account: AccountSnapshot = {
     schemaVersion: 'bayn.paper-account-snapshot.v2',
@@ -199,7 +203,7 @@ const brokerState = (
     observedHash: stateHash,
     status: ReconciliationStatus.Exact,
     discrepancies: [],
-    reconciledAt: brokerObservedAt,
+    reconciledAt,
   }
   const reconciliationId = Result.getOrThrow(
     canonicalHashV1Result({
@@ -448,6 +452,10 @@ const makeFixture = (
                 targetWeights: jevPlanningTargetWeights(compiledDecision),
                 capitalMicros: broker.account.equityMicros,
                 precision: jevProtocol.executionModel.precision,
+                ...(usesTimedAlphaFilter(jevProtocol) &&
+                (pricingStopOffsetMicros === undefined || pricingStopOffsetMicros > 0)
+                  ? { sizingMode: equityRiskParityMode(jevProtocol) }
+                  : {}),
               }),
             )
           : {},
@@ -551,7 +559,7 @@ const executionSession = (input: ObserveShadowDecisionInput) => {
       cycle: input.cycle,
       executionSessionDate: sessionDate,
       planningBrokerState: {
-        observedAt: brokerObservedAt,
+        observedAt: input.plannerInput.brokerState.reconciliation.reconciledAt,
         contentHash: input.plannerInput.brokerState.reconciliation.observedHash,
       },
       calendar,
@@ -722,13 +730,15 @@ describe('intraday shadow decision', () => {
                   return Effect.succeed([{ cycle_id: input.cycle.identity.cycleId }])
                 if (missing) return Effect.succeed([])
                 const currentDigest = sha256(JSON.stringify(stored))
-                const matches = parameters[1] === currentDigest
+                const matches = parameters.at(-1) === currentDigest
                 matchedReads.push(matches)
                 return Effect.succeed([
                   {
                     document: matches ? null : JSON.parse(JSON.stringify(stored)),
                     matches_retained_document: matches,
                     document_digest: currentDigest,
+                    decision_hash: persisted.contentHash,
+                    tuple_version: '1:1:(0,1):1:0',
                     execution_completion_evidence_matches: completion,
                     execution_generation_is_superseded: superseded,
                   },
@@ -783,6 +793,72 @@ describe('intraday shadow decision', () => {
           }),
         ).pipe(Effect.provide(Reactivity.layer)),
       )
+    },
+  )
+
+  test.each([{}, { AAPL: 0.02 }])(
+    'a new reconciliation of the same Jev observation preserves the exact planner and risk inputs: %j',
+    async (premiums) => {
+      const input = fixture(premiums)
+      const { reconciliation } = brokerState(accountId, undefined, brokerObservedAt, '2026-08-18T16:00:00.001Z')
+      const plannerInput = {
+        ...input.plannerInput,
+        brokerState: { ...input.plannerInput.brokerState, reconciliation },
+      }
+      const session = executionSession({ ...input, plannerInput })
+      const document = await Effect.runPromise(
+        buildExecutionDecision({
+          ...executionFixtureInput(input),
+          plannerInput,
+          executionSession: session,
+          targetPlan: value(planTargets(plannerInput)),
+          riskInputs: input.riskInputs.map((risk) => ({
+            ...risk,
+            state: { ...risk.state, reconciliation, executionSession: session },
+          })),
+        }),
+      )
+      expect(Object.hasOwn(document.plannerInput ?? {}, 'brokerState')).toBe(false)
+      expect(document.plannerInput?.refreshedReconciliation).toEqual(reconciliation)
+      const decoded = value(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))
+      expect(executionDecisionPlannerInput(decoded)).toEqual(plannerInput)
+      const { contentHash: _hash, ...material } = document
+      if (document.orderedIntentIds.length > 0) {
+        const risk = decoded.deltaRisk[0]
+        if (risk?.facts === undefined) throw new Error('Missing execution risk facts')
+        expect(risk.facts.state.orders).toBe('PLANNER')
+        const state = { ...risk.facts.state, orders: plannerInput.brokerState.orders }
+        const expanded = value(
+          makeExecutionDecisionDocument({ ...material, deltaRisk: [{ ...risk, facts: { ...risk.facts, state } }] }),
+        )
+        expect(expanded.deltaRisk[0]?.evaluation).toEqual(risk.evaluation)
+        expect(expanded.orderedIntentIds).toEqual(document.orderedIntentIds)
+        expect(expanded.contentHash).not.toBe(document.contentHash)
+        const inconsistent = { ...risk.facts.state, ordersObservedAt: '2026-08-18T16:00:00.002Z' }
+        expect(
+          Result.isFailure(
+            makeExecutionDecisionDocument({
+              ...material,
+              deltaRisk: [{ ...risk, facts: { ...risk.facts, state: inconsistent } }],
+            }),
+          ),
+        ).toBe(true)
+      }
+      const full = value(makeExecutionDecisionDocument({ ...material, plannerInput }))
+      expect(document.targetPlan).toEqual(full.targetPlan)
+      expect(document.deltaRisk).toEqual(full.deltaRisk)
+      expect(value(reproduceRecordedStreamingDecision(decoded)).snapshots).toEqual(
+        value(reproduceRecordedStreamingDecision(full)).snapshots,
+      )
+      const { brokerState: state, ...facts } = plannerInput
+      for (const invalid of [
+        facts,
+        { ...facts, refreshedReconciliation: input.plannerInput.brokerState.reconciliation },
+        { ...facts, refreshedReconciliation: { ...reconciliation, contentHash: hash('f') } },
+        { ...document.plannerInput, brokerState: state },
+      ]) {
+        expect(Result.isFailure(makeExecutionDecisionDocument({ ...material, plannerInput: invalid }))).toBe(true)
+      }
     },
   )
 
@@ -869,8 +945,8 @@ describe('intraday shadow decision', () => {
     if (Result.isFailure(result)) expect(result.failure.failure).toBe('contract')
   })
 
-  test('durable Jev entry accepts a verified quote one price tick above its stop', async () => {
-    const input = fixture({ AAPL: 0.02 }, false, accountId, 10000)
+  test('durable Jev entry accepts a verified quote above its v46 effective stop floor', async () => {
+    const input = fixture({ AAPL: 0.02 }, false, accountId, 200_000)
     expect(input.targetPlan.intentTargets.length).toBeGreaterThan(0)
     const document = await Effect.runPromise(buildExecutionDecision(executionFixtureInput(input)))
     expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
@@ -980,7 +1056,7 @@ describe('intraday shadow decision', () => {
               expect(query).toContain("sha256(convert_to(document::text, 'UTF8'))")
               expect(query).toContain('paper_cycle_completion_evidence_matches')
               expect(query).toContain('paper_cycle_generation_is_superseded')
-              const supplied = parameters[1]
+              const supplied = parameters.at(-1)
               suppliedDocuments.push(supplied)
               const digest = sha256(JSON.stringify(stored))
               const matches = supplied === digest
@@ -995,6 +1071,8 @@ describe('intraday shadow decision', () => {
                         document: matches ? null : stored,
                         matches_retained_document: matches,
                         document_digest: digest,
+                        decision_hash: persisted.contentHash,
+                        tuple_version: '1:1:(0,1):1:0',
                         execution_completion_evidence_matches: completion,
                         execution_generation_is_superseded: superseded,
                       },
@@ -1094,13 +1172,15 @@ describe('intraday shadow decision', () => {
                   const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
                   const [query, parameters] = statement.compile()
                   if (query === 'clock_timestamp()') return statement
-                  const supplied = parameters[1]
+                  const supplied = parameters.at(-1)
                   hasRetainedBody.push(supplied !== null)
                   return Effect.succeed([
                     {
                       document: supplied === null ? document : null,
                       matches_retained_document: supplied !== null,
                       document_digest: digest,
+                      decision_hash: document.contentHash,
+                      tuple_version: '1:1:(0,1):1:0',
                       execution_completion_evidence_matches: false,
                       execution_generation_is_superseded: false,
                     },
@@ -1146,10 +1226,13 @@ describe('intraday shadow decision', () => {
               if (mode === 'failure') return Effect.fail(failure)
               if (mode === 'defect') return Effect.die(defect)
               if (mode === 'wait') return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+              const supplied = parameters.at(-1)
               const row = {
-                document: parameters[1] === null ? document : null,
-                matches_retained_document: parameters[1] !== null,
+                document: supplied === null ? document : null,
+                matches_retained_document: supplied !== null,
                 document_digest: sha256(JSON.stringify(document)),
+                decision_hash: document.contentHash,
+                tuple_version: '1:1:(0,1):1:0',
                 execution_completion_evidence_matches: false,
                 execution_generation_is_superseded: false,
               }
@@ -1435,10 +1518,12 @@ describe('intraday shadow decision', () => {
           expect(boundReads.at(-1)?.[0]?.['document']).toBeNull()
           expect(boundReads.at(-1)?.[0]?.['matches_retained_document']).toBe(true)
           const projectedRows: ReadonlyArray<Record<string, unknown>>[] = []
+          const readStatements: Statement<Record<string, unknown>>[] = []
           const observedSql = new Proxy(sql, {
             apply(target, receiver, args) {
               const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
               if (statement.compile()[0] === 'clock_timestamp()') return statement
+              if (statement.compile()[0].includes('WITH decision_read')) readStatements.push(statement)
               return statement.pipe(Effect.tap((rows) => Effect.sync(() => projectedRows.push(rows))))
             },
           })
@@ -1452,6 +1537,13 @@ describe('intraday shadow decision', () => {
           expect(projectedRows[0]?.[0]?.['matches_retained_document']).toBe(false)
           expect(projectedRows[1]?.[0]?.['document']).toBeNull()
           expect(projectedRows[1]?.[0]?.['matches_retained_document']).toBe(true)
+          const warmStatement = readStatements[1]
+          expect(warmStatement).toBeDefined()
+          if (warmStatement !== undefined) {
+            const [warmQuery, warmParams] = warmStatement.compile()
+            expect(warmParams[1]).toBe(true)
+            expect(warmQuery).toContain('pg_relation_filenode')
+          }
           expect(yield* queries.selectDecisionDocuments(hash('0'))).toEqual([])
           yield* sql.withTransaction(
             Effect.gen(function* () {
@@ -2165,7 +2257,9 @@ describe('intraday shadow decision', () => {
         authorityGenerationHash,
       ),
     )
-    const forgedState = rewrite(risk.facts.state)
+    const state = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+    if (state === undefined) throw new Error('Missing risk orders')
+    const forgedState = rewrite(state)
     const forgedEvaluation = value(
       evaluate({
         intent,
@@ -2213,8 +2307,10 @@ describe('intraday shadow decision', () => {
         authorityGenerationHash,
       ),
     )
+    const state = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+    if (state === undefined) throw new Error('Missing risk orders')
     const forgedState = {
-      ...risk.facts.state,
+      ...state,
       expectedExecutionPriceMicros: forgedLimitPriceMicros,
     }
     const forgedEvaluation = value(

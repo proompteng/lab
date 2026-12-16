@@ -123,6 +123,7 @@ export type TengriCodexThread = {
   rawJson: string
   eventSequence: number
   itemEventSequences?: Record<string, number>
+  olderCursor?: string
 }
 
 export type TengriCodexTurn = {
@@ -155,6 +156,36 @@ export type TengriCodexEvent = {
   text: string
   approvalId: string
   rawJson: string
+}
+
+export type PreparedApp = {
+  appKey: string
+  name: string
+  revision: string
+  files: string[]
+  sizeBytes: number
+}
+
+export type AppPublication = Omit<PreparedApp, 'files'> & {
+  url: string
+  version: string
+  fileCount: number
+  publishedAt: string
+}
+
+export type SavedApp = {
+  build: PreparedApp
+  registrationId: string
+  port: number
+  path: string
+  snapshot: string
+  modifiedAt: string
+}
+
+export type AppPublications = {
+  prepared: PreparedApp | null
+  published: AppPublication[]
+  saved?: { entries: SavedApp[]; nextCursor: string; unavailableCount: number }
 }
 
 export type TengriPreviewSession = {
@@ -192,7 +223,7 @@ export type TengriAction =
   | { action: 'list-threads'; agentId: string; archived: boolean; cursor?: string }
   | { action: 'set-thread-archived'; agentId: string; threadId: string; archived: boolean }
   | ({ action: 'create-thread'; agentId: string } & TengriCodexOptions)
-  | { action: 'resume-thread'; agentId: string; threadId: string }
+  | { action: 'resume-thread'; agentId: string; threadId: string; cursor?: string }
   | ({
       action: 'send-turn'
       agentId: string
@@ -233,7 +264,28 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'preview-session'; agentId: string; port: number; path: string; fragment: string }
+  | {
+      action: 'get-app-publications'
+      agentId: string
+      preview?: { registrationId: string; port: number }
+      saved?: { cursor: string }
+    }
+  | {
+      action: 'publish-app'
+      agentId: string
+      registrationId: string
+      port: number
+      revision: string
+      expectedVersion: string
+    }
+  | { action: 'unpublish-app'; agentId: string; appKey: string; expectedVersion: string }
+  | { action: 'find-preview-apps'; agentId: string; registrationId?: string; includeDevServers: boolean }
+  | ({
+      action: 'preview-session'
+      agentId: string
+      windowId: string
+      renewal: boolean
+    } & import('./app-preview').AppPreviewTarget)
   | { action: 'editor-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'browser-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'revoke-editor-sessions' }

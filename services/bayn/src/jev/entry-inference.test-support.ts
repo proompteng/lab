@@ -1,3 +1,11 @@
+import { isCompositeState } from './composite-scoring'
+import { equityMacroContext } from './v47-equity-policy'
+import {
+  hasBoxChartProtocol,
+  hasRiskSymmetryProtocol,
+  hasCompositeEntryProtocol,
+  usesTimedAlphaFilter,
+} from './protocol-features'
 import { nativeChartInference as retainedChartInference } from './retained-chart.test-support'
 import type { ChartStageCodecs, ChartCheckpointCodecs } from './staged-checkpoint'
 import { Clock, Effect, Layer, Result, Schema } from 'effect'
@@ -19,7 +27,7 @@ import {
   type StagedCheckpoint,
   type StagedTerminalReceipt,
 } from './staged-checkpoint'
-import { decodeJevResponse, prepareJevRequest } from './contract'
+import { decodeJevResponse, prepareJevRequest, type JevRequest, type JevResponse } from './contract'
 import { JevClient } from './client'
 import { utcInstantFromEpochMillis } from '../time'
 import { EntryInferenceJournal, deriveEntryDispositionForChart, type EntryInferenceCompletion } from './entry-inference'
@@ -28,23 +36,31 @@ import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { EntryAblationSelection, prepareEntryInferenceInput } from './entry-inference-input'
 import { jevEntryPriceAllowances } from './entry-economics'
-import { defaultJevProtocolDocument, JevProtocolSchema } from './protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document, JevProtocolSchema } from './protocol'
 
 export const entryEvaluationRequestFixture = (
   observedAt = '2026-10-25T07:00:32.000Z',
   symbol = 'AAPL',
   selectionPolicy?: EntryAblationSelection,
-  protocol: typeof JevProtocolSchema.Type = defaultJevProtocolDocument,
+  protocol: typeof JevProtocolSchema.Type = symbol.includes('/')
+    ? retainedJevProtocolV46Document
+    : defaultJevProtocolDocument,
 ) => {
   const windowEndAt = new Date(Math.floor(Date.parse(observedAt) / 60_000) * 60_000).toISOString()
   const bars = [
+    ...(hasCompositeEntryProtocol(protocol)
+      ? [{ minuteBeforeWindowEnd: 5, open: 100, high: 101, low: 99, close: 100, volume: 100 }]
+      : []),
     { minuteBeforeWindowEnd: 4, open: 100, high: 103, low: 97, close: 101, volume: 100 },
     { minuteBeforeWindowEnd: 3, open: 101, high: 102, low: 99, close: 100, volume: 100 },
     {
       minuteBeforeWindowEnd: 2,
       open: 103,
       high:
-        protocol.schemaVersion === 'bayn.jev.protocol.v43' || protocol.schemaVersion === 'bayn.jev.protocol.v44'
+        protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+        usesTimedAlphaFilter(protocol)
           ? 115
           : protocol.schemaVersion === 'bayn.jev.protocol.v42'
             ? 113
@@ -65,21 +81,18 @@ export const entryEvaluationRequestFixture = (
         schemaVersion: protocol.inputDefinition,
         webullContext: null,
         entryEconomics: {
-          maximumEntryQuoteDriftBps:
-            protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v44'
-              ? allowances.quoteDriftBps
-              : 0,
-          maximumEntryLimitSlippageBps:
-            protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v44'
-              ? allowances.limitSlippageBps
-              : 0,
+          maximumEntryQuoteDriftBps: hasRiskSymmetryProtocol(protocol) ? allowances.quoteDriftBps : 0,
+          maximumEntryLimitSlippageBps: hasRiskSymmetryProtocol(protocol) ? allowances.limitSlippageBps : 0,
         },
         task: { decisionPurpose: 'ENTRY' },
-        candidate: { symbol, bars1m: bars },
+        ...(hasCompositeEntryProtocol(protocol)
+          ? { macro: Result.getOrThrow(equityMacroContext([], observedAt)) }
+          : {}),
+        candidate: {
+          symbol,
+          bars1m: bars,
+          ...(hasCompositeEntryProtocol(protocol) ? { priceWindow: { expectedBarCount: bars.length } } : {}),
+        },
         session: { completedBarWindowEndsAt: windowEndAt },
       },
       chartSource: { symbol, windowEndAt, bars },
@@ -105,11 +118,7 @@ export const entryEvaluationRequestFixture = (
 export const chartInferenceFixture = (input: EntryInferenceMaterial, at: string) => {
   const chart = Result.getOrThrow(makeNativeChartEvidence(input.chartSource))
   const prepared = Result.getOrThrow(
-    (input.protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+    (hasBoxChartProtocol(input.protocol)
       ? makeInitialChartStageRequest
       : retainedJevChartStages.makeInitialChartStageRequest)({
       chart,
@@ -117,27 +126,67 @@ export const chartInferenceFixture = (input: EntryInferenceMaterial, at: string)
       funding: input.funding,
     }),
   )
-  return nativeChartInference(prepared.request, at)
+  return nativeChartInference(prepared.request, at, { chart, protocol: input.protocol, funding: input.funding })
 }
 
-export const nativeChartInference = (raw: unknown, at: string) => {
+export const nativeChartInference = (raw: unknown, at: string, fixture?: ChartDecisionSource) => {
   const prepared = Result.getOrThrow(prepareJevRequest(raw))
   if (Object.values(prepared.request.questions).some((question) => question.type === 'box')) {
-    const state = Schema.decodeUnknownSync(
-      Schema.Struct({
-        source: Schema.Struct({
-          ...ChartSourceSchema.fields,
-          bidUsd: Schema.Number,
+    const evidence = prepared.request.state
+    if (fixture === undefined && typeof evidence === 'object' && evidence !== null && 'bidGuide' in evidence) {
+      const answers = Object.fromEntries(
+        ['support', 'resistance', 'base'].flatMap((name) => [
+          [`${name}_present`, { type: 'noul', noul: 0.9 }],
+          [
+            `${name}_region`,
+            {
+              type: 'box',
+              box: {
+                left: 0,
+                right: name === 'base' ? 0.95 : 1,
+                top: name === 'support' ? 0.64 : 0,
+                bottom: name === 'resistance' ? 0.05 : 0.67,
+              },
+              confidence: 1,
+            },
+          ],
+        ]),
+      )
+      const response = Result.getOrThrow(
+        decodeJevResponse(prepared.request, {
+          model: prepared.request.model,
+          answers,
+          usage: { input_tokens: 100, output_tokens: 0 },
         }),
-      }),
-    )(prepared.request.state)
-    const chart = Result.getOrThrow(
-      makeNativeChartEvidence({
-        symbol: state.source.symbol,
-        windowEndAt: state.source.windowEndAt,
-        bars: state.source.bars,
-      }),
-    )
+      )
+      return {
+        requestHash: prepared.requestHash,
+        responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+        startedAt: at,
+        completedAt: at,
+        response,
+      }
+    }
+    const state =
+      fixture === undefined
+        ? Schema.decodeUnknownSync(
+            Schema.Struct({
+              source: Schema.Struct({
+                ...ChartSourceSchema.fields,
+                bidUsd: Schema.Number,
+              }),
+            }),
+          )(prepared.request.state)
+        : { source: { ...fixture.chart, bidUsd: Number(fixture.funding.bidMicros) / 1_000_000 } }
+    const chart =
+      fixture?.chart ??
+      Result.getOrThrow(
+        makeNativeChartEvidence({
+          symbol: state.source.symbol,
+          windowEndAt: state.source.windowEndAt,
+          bars: state.source.bars,
+        }),
+      )
     const projected = candleProjection(chart.bars)
     const candidates = makeChartSourceCandidates({
       chart,
@@ -247,16 +296,11 @@ export const nativeChartInference = (raw: unknown, at: string) => {
 }
 
 export const chartAssessmentsFixture = (source: ChartDecisionSource, at = source.chart.windowEndAt) => {
-  const stages =
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v44'
-      ? { makeInitialChartStageRequest, stagedChartAssessments }
-      : retainedJevChartStages
+  const stages = hasBoxChartProtocol(source.protocol)
+    ? { makeInitialChartStageRequest, stagedChartAssessments }
+    : retainedJevChartStages
   const initial = Result.getOrThrow(stages.makeInitialChartStageRequest(source))
-  const chart = nativeChartInference(initial.request, at)
+  const chart = nativeChartInference(initial.request, at, source)
   const next =
     'makeSelectedBaseStartStageRequest' in stages
       ? Result.getOrThrow(stages.makeSelectedBaseStartStageRequest(source, stageResponseIdentity(chart)))
@@ -281,7 +325,7 @@ export const entryProviderFixture = (
   chart: JevClient['Service'] = chartProviderFixture,
 ): JevClient['Service'] => ({
   evaluate: (raw, budgetMs) =>
-    typeof raw === 'object' && raw !== null && 'assets' in raw
+    typeof raw === 'object' && raw !== null && 'assets' in raw && 'state' in raw && !isCompositeState(raw.state)
       ? chart.evaluate(raw, budgetMs)
       : entry.evaluate(raw, budgetMs),
 })
@@ -329,6 +373,67 @@ export const entryInferenceFixtureLayer = Layer.sync(EntryInferenceJournal, () =
   return journal
 })
 
+export const fixtureEntryAnswers = (
+  request: Pick<JevRequest, 'questions' | 'state'>,
+  probability: (name: string) => number,
+) => {
+  const answers: Record<string, JevResponse['answers'][string]> = {}
+  for (const [name, question] of Object.entries(request.questions)) {
+    if (question.type === 'score') {
+      const { symbol } = Schema.decodeUnknownSync(Schema.Struct({ symbol: Schema.String }))(request.state)
+      // The two-candidate fixture gives AAPL the stronger chart, independent of capital or loss.
+      const score = symbol === 'AAPL' ? 4 : 3
+      answers[name] = {
+        type: 'score',
+        score,
+        confidence: 1,
+        probabilities: Object.fromEntries(question.criteria.map((_, index) => [index, Number(index === score)])),
+        legend: Object.fromEntries(question.criteria.map((text, index) => [index, text])),
+      }
+    } else if (question.type === 'choice') {
+      answers[name] = {
+        type: 'choice',
+        choice: 'clean_trend_continuation',
+        confidence: 1,
+        probabilities: { clean_trend_continuation: 1, range_breakout: 0, choppy_range: 0, exhaustion_reversal: 0 },
+      }
+    } else if (question.type === 'noul') answers[name] = { type: 'noul', noul: probability(name) }
+    else throw new Error('Unexpected entry fixture question')
+  }
+  return answers
+}
+
+export const fixtureShortAnswers = (request: JevRequest, selected = true) =>
+  fixtureEntryAnswers(request, (name) =>
+    selected &&
+    (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
+    !name.endsWith('_target_obstructed')
+      ? 0.9
+      : 0.1,
+  )
+
+export const shortEntryInferenceFixture = (raw: unknown) =>
+  Effect.gen(function* () {
+    const prepared = yield* Effect.fromResult(prepareJevRequest(raw))
+    const state = prepared.request.state
+    const selected = typeof state === 'object' && state !== null && 'symbol' in state && state['symbol'] === 'AAPL'
+    const response = yield* Effect.fromResult(
+      decodeJevResponse(prepared.request, {
+        model: prepared.request.model,
+        answers: fixtureShortAnswers(prepared.request, selected),
+        usage: { input_tokens: 200, output_tokens: 0 },
+      }),
+    )
+    const completedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+    return {
+      requestHash: prepared.requestHash,
+      responseHash: yield* Effect.fromResult(canonicalHashV1Result(response)),
+      startedAt: completedAt,
+      completedAt,
+      response,
+    }
+  }).pipe(Effect.orDie)
+
 export const entryCompletionFixture = (
   request: Pick<JevEvaluationRequest, 'requestId' | 'requestHash' | 'observedAt' | 'expiresAt'> & {
     readonly request: EntryInferenceMaterial
@@ -342,22 +447,11 @@ export const entryCompletionFixture = (
   const base = checkpoint.terminals.find((row) => row.stage === 'BASE_START')
   const skip = checkpoint.skips[0]
   const baseStart = base?.outcome ?? (skip === undefined ? null : { status: 'NOT_REQUESTED' as const, skip })
-  if (
-    baseStart === null &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v40' &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44'
-  )
+  if (baseStart === null && !hasBoxChartProtocol(request.request.protocol))
     throw new Error('Expected fixture base outcome')
   const nativeChart = Result.getOrThrow(makeNativeChartEvidence(request.request.chartSource))
   const assessments = Result.getOrThrow(
-    (request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+    (hasBoxChartProtocol(request.request.protocol)
       ? stagedChartAssessments
       : retainedJevChartStages.stagedChartAssessments)(
       { chart: nativeChart, protocol: request.request.protocol, funding: request.request.funding },
@@ -394,11 +488,8 @@ export const entryCompletionFixture = (
   const response = Result.getOrThrow(
     decodeJevResponse(prepared.request, {
       model: prepared.request.model,
-      answers: Object.fromEntries(
-        Object.keys(prepared.request.questions).map((name) => [
-          name,
-          { type: 'noul', noul: name.endsWith('_target_obstructed') ? 1 - support : support },
-        ]),
+      answers: fixtureEntryAnswers(prepared.request, (name) =>
+        name.endsWith('_target_obstructed') ? 1 - support : support,
       ),
       usage: { input_tokens: 200, output_tokens: 0 },
     }),
@@ -424,11 +515,7 @@ export const stagedCheckpointFixture = (
     readonly request: EntryInferenceMaterial
   },
   at = request.observedAt,
-  stages: ChartCheckpointCodecs = request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40' ||
-  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+  stages: ChartCheckpointCodecs = hasBoxChartProtocol(request.request.protocol)
     ? { makeInitialChartStageRequest }
     : retainedJevChartStages,
 ): Omit<StagedCheckpoint, 'terminals'> & {
@@ -461,7 +548,11 @@ export const stagedCheckpointFixture = (
     }),
   )
   const infer = initial.request.model === 'gpt-6-luna' ? retainedChartInference : nativeChartInference
-  const visual = infer(initial.request, at)
+  const visual = infer(initial.request, at, {
+    chart,
+    protocol: request.request.protocol,
+    funding: request.request.funding,
+  })
   const terminal = Result.getOrThrow(
     makeStagedTerminalReceipt({
       schemaVersion: 'bayn.staged-terminal-receipt.v1',

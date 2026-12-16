@@ -2,7 +2,19 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +29,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
+import { runnerErrorMessage } from '../runner-redact'
+import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
 import {
@@ -28,10 +42,14 @@ import {
   CodexRunnerWorkspaceError,
   DEFAULT_CODEX_BINARY_PATH,
   describeRunnerError,
+  GIT_CHECKOUT_TIMEOUT_MS,
+  GIT_COMMAND_TIMEOUT_MS,
+  prepareRunnerWorkspace,
   readRunnerWorkspaceTmpfsBytes,
   resolveCodexBinaryPath,
   runCodexAppServerAdapter,
   type CodexAppServerRunnerClient,
+  type CommandRunner,
   type RunCodexAppServerAdapterOptions,
 } from './codex-app-server'
 
@@ -51,6 +69,7 @@ const makeStream = async function* (): AsyncGenerator<StreamDelta, Turn | null, 
 
 const makeTurn = (status: Turn['status'], error: Turn['error'] = null): Turn => ({
   id: `turn-${status}`,
+  clientTurnId: null,
   rootTurnId: null,
   items: [],
   itemsView: 'full',
@@ -83,8 +102,10 @@ const NORMALIZED_PROMPT = 'run the normalized Codex adapter contract'
 const runnerEnvKeys = [
   'AGENT_RUN_NAME',
   'AGENT_RUN_UID', // Unit tests must not write telemetry to the enclosing AgentRun's object.
+  'AGENTS_DURABLE_WORKSPACE',
   'AGENTS_FAKE_CODEX_APP_SERVER_ARTIFACT',
   'AGENTS_RUNNER_DISK_SCRATCH', // Do not scan the enclosing AgentRun's scratch volumes.
+  'AGENTS_SWARM_WORKSPACE',
   'CODEX_AUTH',
   'CODEX_SYSTEM_PROMPT_PATH',
   'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
@@ -289,6 +310,59 @@ describe('codex app-server runner adapter', () => {
     expect(log).toContain('"phase":"git_checkout","outcome":"failed"')
   })
 
+  it('preserves an explicit runner-log key when runner-result also declares a key', async () => {
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('codex-explicit-log-key-')
+    await writeFile(
+      runPath,
+      JSON.stringify({ implementation: { text: 'task' }, parameters: { repository: 'proompteng/lab', base: 'main' } }),
+    )
+    const uploadArtifacts = vi.fn(async (artifacts: Array<{ name: string; path?: string; key?: string }>) =>
+      artifacts.map((artifact) => ({
+        ...artifact,
+        url: `s3://agents-artifacts/${artifact.key}`,
+      })),
+    )
+    await expect(
+      runCodexAppServerAdapter(
+        {
+          provider: 'codex',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+          providerSpec: {
+            outputArtifacts: [
+              {
+                name: 'runner-result',
+                path: join(dir, 'result.json'),
+                key: 'agentruns/agents/run-1/uid-1/result.json',
+              },
+              {
+                name: 'runner-log',
+                path: logPath,
+                key: 'agentruns/agents/run-1/uid-1/custom.log',
+              },
+            ],
+          },
+        },
+        { prompt: 'task', cwd: join(dir, 'workspace') },
+        {
+          createClient: vi.fn(),
+          runCommand: async () => {
+            throw new Error('checkout unavailable')
+          },
+          uploadArtifacts,
+        },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(uploadArtifacts).toHaveBeenCalledOnce()
+    expect(uploadArtifacts.mock.calls[0]?.[0]).toEqual([
+      {
+        name: 'runner-log',
+        path: logPath,
+        key: 'agentruns/agents/run-1/uid-1/custom.log',
+      },
+    ])
+  })
+
   it('keeps long artifact references and Unicode previews within the termination byte limit', async () => {
     const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-status-budget-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
@@ -339,7 +413,7 @@ describe('codex app-server runner adapter', () => {
       })),
       logs: vi.fn(async () => `${logs}later diagnostic\n`),
     }
-    const { status: retained } = await observeJobRunner(kube, 'agents', 'job')
+    const { status: retained } = await observeJobRunner(kube, 'agents', 'job', 'Complete')
     expect(retained).toMatchObject({
       status: 'succeeded',
       telemetry: { state: 'finished', trajectory: { commandTotal: 0, commandFailed: 0, inferredTurns: 0 } },
@@ -350,6 +424,67 @@ describe('codex app-server runner adapter', () => {
     expect(kube.logs).toHaveBeenCalledWith(
       expect.objectContaining({ pod: 'pod', namespace: 'agents', container: 'agent-runner', limitBytes: 1_048_576 }),
     )
+  })
+
+  it('uses the latest effort at each boundary without adding an empty prompt or an extra turn', async () => {
+    const { runPath, statusPath } = await makeRunFiles()
+    await writeFile(runPath, '{}')
+    const queue: AgentRunSteeringDirective[] = []
+    const enqueue = (input: SteeringInput) => {
+      queue.push({
+        ...input,
+        id: crypto.randomUUID(),
+        seq: queue.length + 1,
+        createdAt: new Date().toISOString(),
+        sender: 'supervisor',
+        status: 'queued',
+      })
+    }
+    enqueue({ mode: 'steer', effort: 'low' })
+    enqueue({ mode: 'interrupt', effort: 'max' })
+    const updateThreadSettings = vi
+      .fn<NonNullable<CodexAppServerRunnerClient['updateThreadSettings']>>()
+      .mockResolvedValue('applied')
+    const turns: Array<{ prompt: string; options?: CodexAppServerTurnOptions }> = []
+    const exitCode = await runCodexAppServerAdapter(
+      { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+      { prompt: NORMALIZED_PROMPT, effort: 'persistent' },
+      {
+        steeringTransport: {
+          list: async (after) => queue.filter((directive) => directive.seq > after),
+          ack: async (id, ack) => Object.assign(queue.find((entry) => entry.id === id)!, ack),
+        },
+        createClient: () => ({
+          updateThreadSettings,
+          runTurnStream: async (prompt, options) => {
+            turns.push({ prompt, options })
+            if (turns.length === 1) {
+              enqueue({ mode: 'steer', message: 'Check this.', effort: 'medium' })
+              enqueue({ mode: 'steer', effort: 'xhigh' })
+            } else if (turns.length === 2) {
+              enqueue({ mode: 'steer', effort: 'persistent' })
+            }
+            return { threadId: 'thread', turnId: `turn-${turns.length}`, stream: makeStream() }
+          },
+        }),
+      },
+    )
+    expect(exitCode).toBe(0)
+    expect(turns).toMatchObject([
+      { prompt: NORMALIZED_PROMPT, options: { effort: 'max' } },
+      { prompt: '[SUPERVISOR STEERING #3]: Check this.', options: { threadId: 'thread', effort: 'xhigh' } },
+    ])
+    expect(updateThreadSettings.mock.calls).toEqual([
+      ['thread', { effort: 'xhigh' }],
+      ['thread', { effort: 'persistent' }],
+    ])
+    expect(queue.map(({ status }) => status)).toEqual(['applied', 'applied', 'applied', 'applied', 'applied'])
+    expect(JSON.parse(await readFile(statusPath, 'utf8'))).toMatchObject({
+      threadId: 'thread',
+      turnId: 'turn-2',
+      effort: 'persistent',
+      telemetry: { effort: 'persistent' },
+    })
   })
 
   it('does not turn a transient steering poll failure into an execution error', async () => {
@@ -558,6 +693,23 @@ describe('codex app-server runner adapter', () => {
       runTurnStream: async (prompt, options) => {
         prompts.push(prompt)
         createdClients.at(-1)?.onNotification?.({
+          method: 'item/completed',
+          params: {
+            threadId: 'thread-1',
+            turnId: 'turn-1',
+            item: {
+              id: 'colab-1',
+              type: 'mcpToolCall',
+              server: 'colab',
+              tool: 'execute_code',
+              arguments: { code: 'private-code' },
+              status: 'failed',
+              durationMs: 15,
+              error: { message: 'RATE_LIMITED Authorization: Bearer private-token' },
+            },
+          },
+        })
+        createdClients.at(-1)?.onNotification?.({
           method: 'item/agentMessage/delta',
           params: { threadId: 'thread-1', turnId: 'turn-1', delta: 'done' },
         })
@@ -596,7 +748,7 @@ describe('codex app-server runner adapter', () => {
         },
       },
       {
-        model: 'gpt-6.2-sol',
+        model: 'gpt-6.3-astra',
         effort: 'high',
         sandbox: 'danger-full-access',
         approval: 'never',
@@ -621,7 +773,7 @@ describe('codex app-server runner adapter', () => {
     expect(prompts).toEqual(['implement the feature'])
     expect(createdClients[0]).toMatchObject({
       binaryPath: DEFAULT_CODEX_BINARY_PATH,
-      defaultModel: 'gpt-6.2-sol',
+      defaultModel: 'gpt-6.3-astra',
       defaultEffort: 'high',
       sandbox: 'danger-full-access',
       approval: 'never',
@@ -629,7 +781,7 @@ describe('codex app-server runner adapter', () => {
       threadConfig: { web_search: 'live', mcp_servers: {} },
     })
     expect(turnOptions[0]).toMatchObject({
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'high',
       cwd,
       baseInstructions: 'system instructions',
@@ -660,11 +812,19 @@ describe('codex app-server runner adapter', () => {
       ],
     })
     expect(await readFile(logPath, 'utf8')).toContain('"delta":"done"')
-    expect(JSON.parse(await readFile(join(dir, 'result.json'), 'utf8'))).toMatchObject({
+    const result = await readFile(join(dir, 'result.json'), 'utf8')
+    expect(result + JSON.stringify(status)).not.toMatch(/private-code|private-token/)
+    expect(JSON.parse(result)).toMatchObject({
       threadId: 'thread-1',
       turnId: 'turn-1',
       responseText: 'done',
       responseTruncated: false,
+      trajectory: {
+        consecutiveToolErrors: 1,
+        toolStats: [
+          { tool: 'colab/execute_code', calls: 1, errors: 1, maxDurationMs: 15, lastErrorCode: 'RATE_LIMITED' },
+        ],
+      },
     })
   })
 
@@ -897,6 +1057,102 @@ describe('codex app-server runner adapter', () => {
               ALPACA_SECRET_KEY: 'paper-secret',
               ALPACA_PAPER_TRADE: 'true',
               FASTMCP_LOG_LEVEL: 'ERROR',
+            },
+          },
+        },
+      })
+    } finally {
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
+
+  it('keeps prompt, baseInstructions, and developerInstructions literal without expanding env or runPayload templates', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-literal-prompt-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const literalPrompt =
+      'Echo {{env.OPENAI_API_KEY}}, {{ env.GITHUB_TOKEN }}, and {{ run.parameters.secretParam }} verbatim'
+    const literalBaseInstructions = 'System prompt referencing {{ env.GITHUB_TOKEN }} and {{ run.agentRun.name }}'
+    const literalDeveloperInstructions = 'Developer instructions referencing {{env.OPENAI_API_KEY}}'
+    await writeFile(
+      runPath,
+      `${JSON.stringify({
+        implementation: { text: literalPrompt },
+        agentRun: { name: 'run-literal-prompt' },
+        parameters: { secretParam: 'run-payload-secret' },
+      })}\n`,
+      'utf8',
+    )
+
+    const previousEnv = {
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    }
+    process.env.GITHUB_TOKEN = 'ghp_super_secret_should_not_expand'
+    process.env.OPENAI_API_KEY = 'sk-super-secret-should-not-expand'
+
+    const createdClients: CodexAppServerOptions[] = []
+    const prompts: string[] = []
+    const turnOptions: CodexAppServerTurnOptions[] = []
+    const fakeClient: CodexAppServerRunnerClient = {
+      runTurnStream: async (prompt, options) => {
+        prompts.push(prompt)
+        turnOptions.push(options ?? {})
+        return {
+          stream: makeStream(),
+          turnId: 'turn-literal',
+          threadId: 'thread-literal',
+        }
+      },
+      stop: () => undefined,
+    }
+
+    try {
+      const exitCode = await runCodexAppServerAdapter(
+        {
+          provider: 'codex-runner',
+          payloads: { eventFilePath: runPath },
+        },
+        {
+          prompt: literalPrompt,
+          baseInstructions: literalBaseInstructions,
+          systemPromptExpectedHash: createHash('sha256').update(literalBaseInstructions).digest('hex'),
+          developerInstructions: literalDeveloperInstructions,
+          threadConfig: {
+            mcp_servers: {
+              trusted: {
+                env: {
+                  GITHUB_TOKEN: '{{ env.GITHUB_TOKEN }}',
+                },
+              },
+            },
+          },
+        },
+        {
+          createClient: (options) => {
+            createdClients.push(options)
+            return fakeClient
+          },
+        },
+      )
+
+      expect(exitCode).toBe(0)
+      expect(prompts).toEqual([literalPrompt])
+      expect(prompts[0]).not.toContain('ghp_super_secret_should_not_expand')
+      expect(prompts[0]).not.toContain('sk-super-secret-should-not-expand')
+      expect(prompts[0]).not.toContain('run-payload-secret')
+      expect(turnOptions[0]).toMatchObject({
+        baseInstructions: literalBaseInstructions,
+        developerInstructions: literalDeveloperInstructions,
+      })
+      expect(createdClients[0].threadConfig).toMatchObject({
+        mcp_servers: {
+          trusted: {
+            env: {
+              GITHUB_TOKEN: 'ghp_super_secret_should_not_expand',
             },
           },
         },
@@ -1919,5 +2175,732 @@ describe('codex app-server runner adapter', () => {
     expect(status).not.toHaveProperty('threadId')
     expect(status).not.toHaveProperty('turnId')
     expect(String(status.error)).toContain('SIGINT')
+  })
+
+  describe('durable workspace checkout (AGENTS_DURABLE_WORKSPACE)', () => {
+    const setupLocalGitFixture = async () => {
+      const { dir, runPath, statusPath, logPath } = await makeRunFiles('agents-durable-git-')
+      const upstream = join(dir, 'upstream')
+      const cwd = join(dir, 'lab')
+      const cacheRoot = join(dir, 'shared')
+      const baseEnv = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
+      const git = (args: string[], path = dir, extraEnv?: Record<string, string>) =>
+        spawnSync('git', ['-c', `url.file://${upstream}.insteadOf=https://github.com/proompteng/lab.git`, ...args], {
+          cwd: path,
+          env: { ...baseEnv, ...extraEnv },
+          encoding: 'utf8',
+        })
+      const ok = (args: string[], path = dir) => {
+        const result = git(args, path)
+        expect(result.status, result.stderr).toBe(0)
+        return result.stdout.trim()
+      }
+      const commitFile = async (repoPath: string, file: string, content: string, message: string) => {
+        await writeFile(join(repoPath, file), content)
+        ok(['add', file], repoPath)
+        ok(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', message], repoPath)
+        return ok(['rev-parse', 'HEAD'], repoPath)
+      }
+
+      ok(['init', '-b', 'main', upstream])
+      ok(['config', 'uploadpack.allowFilter', 'true'], upstream)
+      const initialSha = await commitFile(upstream, 'tip.txt', 'v1', 'initial commit')
+
+      const commands: string[][] = []
+      const runner: CommandRunner = async (command, args, options) => {
+        expect(command).toBe('git')
+        commands.push(args)
+        const result = git(args, options?.cwd, options?.env)
+        return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr }
+      }
+      const phases: [string, string | undefined][] = []
+      const reportPhase = (phase: string, _started: number, outcome?: string) => {
+        phases.push([phase, outcome])
+      }
+
+      return {
+        dir,
+        runPath,
+        statusPath,
+        logPath,
+        upstream,
+        cwd,
+        cacheRoot,
+        initialSha,
+        git,
+        ok,
+        commitFile,
+        commands,
+        runner,
+        phases,
+        reportPhase,
+      }
+    }
+
+    it('retains unpushed commits, branch switches, staged, unstaged, and untracked edits on resume without checkout -B reset', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { upstream, cwd, cacheRoot, ok, commitFile, commands, runner, phases, reportPhase } =
+        await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      expect(phases).toEqual([
+        ['git_checkout', 'origin'],
+        ['bun_bootstrap', 'skipped'],
+      ])
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/durable')
+      expect(JSON.parse(await readFile(join(cwd, '.git/.agents-durable-checkout.json'), 'utf8'))).toEqual({
+        version: 1,
+        repository: 'proompteng/lab',
+      })
+
+      // Simulate agent work in the per-UID PVC: switch branch, commit locally, stage, edit, create untracked file.
+      ok(['switch', '-c', 'codex/agent-progress+1'], cwd)
+      const localSha = await commitFile(cwd, 'local.txt', 'unpushed commit\n', 'unpushed local commit')
+      await writeFile(join(cwd, 'tip.txt'), 'unstaged modification\n')
+      await writeFile(join(cwd, 'staged.txt'), 'staged content\n')
+      ok(['add', 'staged.txt'], cwd)
+      await writeFile(join(cwd, 'untracked.txt'), 'untracked content\n')
+
+      // Upstream advances on both main and headBranch while the pod is replaced.
+      await commitFile(upstream, 'tip.txt', 'upstream main v2', 'advance main')
+      ok(['checkout', '-B', 'codex/durable'], upstream)
+      await commitFile(upstream, 'tip.txt', 'upstream head v3', 'advance head')
+
+      // Replacement pod starts on the same PVC (including trailing-slash path normalization).
+      process.env.AGENTS_DURABLE_WORKSPACE = `${cwd}/`
+      commands.length = 0
+      phases.length = 0
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      expect(phases).toEqual([
+        ['git_checkout', 'existing'],
+        ['bun_bootstrap', 'skipped'],
+      ])
+      expect(
+        commands.some((args) => args.includes('fetch') || args.includes('checkout') || args.includes('reset')),
+      ).toBe(false)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/agent-progress+1')
+      expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(localSha)
+      expect(await readFile(join(cwd, 'tip.txt'), 'utf8')).toBe('unstaged modification\n')
+      expect(await readFile(join(cwd, 'staged.txt'), 'utf8')).toBe('staged content\n')
+      expect(ok(['diff', '--cached', '--name-only'], cwd)).toBe('staged.txt')
+      expect(await readFile(join(cwd, 'untracked.txt'), 'utf8')).toBe('untracked content\n')
+    })
+
+    it('preserves detached HEAD and local edits on read-only durable workspaces', async () => {
+      const { upstream, cwd, cacheRoot, initialSha, ok, commitFile, commands, runner, phases, reportPhase } =
+        await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      const payload = { vcs: { repository: 'proompteng/lab', writeEnabled: false } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('')
+      expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(initialSha)
+
+      await writeFile(join(cwd, 'tip.txt'), 'local detached edit\n')
+      await writeFile(join(cwd, 'notes.txt'), 'untracked note\n')
+      await commitFile(upstream, 'tip.txt', 'upstream v2', 'advance main')
+
+      commands.length = 0
+      phases.length = 0
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      expect(phases[0]).toEqual(['git_checkout', 'existing'])
+      expect(commands.some((args) => args.includes('checkout') || args.includes('fetch'))).toBe(false)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('')
+      expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(initialSha)
+      expect(await readFile(join(cwd, 'tip.txt'), 'utf8')).toBe('local detached edit\n')
+      expect(await readFile(join(cwd, 'notes.txt'), 'utf8')).toBe('untracked note\n')
+    })
+
+    it('supports fresh shared-mirror clone on attempt 1 and durable resume after mirror removal', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { upstream, cwd, cacheRoot, ok, commitFile, runner, phases, reportPhase } = await setupLocalGitFixture()
+      const mirror = join(cacheRoot, 'git/proompteng/lab.git')
+      await mkdir(join(cacheRoot, 'git/proompteng'), { recursive: true })
+      ok(['clone', '--mirror', upstream, `${mirror}.0`])
+      await writeFile(join(`${mirror}.0`, '.refreshed'), '')
+      await symlink('lab.git.0', mirror)
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/mirror', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(phases[0]).toEqual(['git_checkout', 'shared-mirror'])
+      expect(existsSync(join(cwd, '.git/objects/info/alternates'))).toBe(false)
+
+      await rm(`${mirror}.0`, { recursive: true, force: true })
+      const localSha = await commitFile(cwd, 'after-mirror.txt', 'saved\n', 'local commit after mirror gone')
+      phases.length = 0
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(phases[0]).toEqual(['git_checkout', 'existing'])
+      expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(localSha)
+    })
+
+    it('keeps ordinary and existing swarm checkout semantics unchanged when durable mode is inactive', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, upstream, cwd, cacheRoot, ok, commitFile, runner, reportPhase } = await setupLocalGitFixture()
+      ok(['clone', 'https://github.com/proompteng/lab.git', cwd])
+      await commitFile(cwd, 'local.txt', 'local only\n', 'local commit')
+      const upstreamSha = await commitFile(upstream, 'tip.txt', 'upstream v2', 'advance main')
+
+      // Mismatched AGENTS_DURABLE_WORKSPACE does not enable durable mode; ordinary checkout resets via checkout -B.
+      process.env.AGENTS_DURABLE_WORKSPACE = join(dir, 'other-workspace')
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'main', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(ok(['rev-parse', 'HEAD'], cwd)).toBe(upstreamSha)
+
+      // Existing AGENTS_SWARM_WORKSPACE keeps its original checkout-head behavior without needing a durable marker.
+      const swarmCwd = join(dir, 'swarm-lab')
+      ok(['clone', 'https://github.com/proompteng/lab.git', swarmCwd])
+      const swarmSha = await commitFile(swarmCwd, 'swarm.txt', 'unlanded\n', 'unlanded swarm commit')
+      await commitFile(upstream, 'tip.txt', 'upstream v3', 'advance main again')
+      process.env.AGENTS_SWARM_WORKSPACE = swarmCwd
+      process.env.AGENTS_DURABLE_WORKSPACE = swarmCwd
+      await prepareRunnerWorkspace({ cwd: swarmCwd }, payload, runner, cacheRoot, reportPhase)
+      expect(ok(['rev-parse', 'HEAD'], swarmCwd)).toBe(swarmSha)
+      expect(existsSync(join(swarmCwd, '.git/.agents-durable-checkout.json'))).toBe(false)
+    })
+
+    it.each([
+      'partial-no-checkout',
+      'partial-mid-checkout',
+      'unmarked-existing-repo',
+      'wrong-repository-marker',
+      'corrupt-marker-json',
+      'foreign-origin-remote',
+      'missing-origin-remote',
+      'gitfile-worktree',
+      'non-empty-non-git',
+    ] as const)('fails closed for ambiguous, partial, or foreign checkout: %s', async (scenario) => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cwd, cacheRoot, ok, runner, reportPhase } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+
+      if (scenario === 'partial-no-checkout') {
+        ok(['clone', '--no-checkout', 'https://github.com/proompteng/lab.git', cwd])
+      } else if (scenario === 'partial-mid-checkout') {
+        ok(['clone', 'https://github.com/proompteng/lab.git', cwd])
+        await writeFile(join(cwd, '.git/index.lock'), '')
+        await writeFile(join(cwd, 'wip.txt'), 'preserve me')
+      } else if (scenario === 'unmarked-existing-repo') {
+        ok(['clone', 'https://github.com/proompteng/lab.git', cwd])
+      } else if (scenario === 'gitfile-worktree') {
+        const external = join(dir, 'external-repo')
+        ok(['clone', 'https://github.com/proompteng/lab.git', external])
+        await mkdir(cwd, { recursive: true })
+        await writeFile(join(cwd, '.git'), `gitdir: ${join(external, '.git')}\n`)
+      } else if (scenario === 'non-empty-non-git') {
+        await mkdir(cwd, { recursive: true })
+        await writeFile(join(cwd, 'existing.txt'), 'keep')
+      } else {
+        await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+        if (scenario === 'wrong-repository-marker') {
+          await writeFile(
+            join(cwd, '.git/.agents-durable-checkout.json'),
+            `${JSON.stringify({ version: 1, repository: 'other/repo' })}\n`,
+          )
+        } else if (scenario === 'corrupt-marker-json') {
+          await writeFile(join(cwd, '.git/.agents-durable-checkout.json'), '{corrupt')
+        } else if (scenario === 'foreign-origin-remote') {
+          ok(['remote', 'set-url', 'origin', 'https://github.com/other/repo.git'], cwd)
+        } else if (scenario === 'missing-origin-remote') {
+          ok(['remote', 'remove', 'origin'], cwd)
+        }
+      }
+
+      await expect(prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)).rejects.toThrow()
+      if (scenario === 'partial-no-checkout') expect(existsSync(join(cwd, '.git'))).toBe(true)
+      if (scenario === 'partial-mid-checkout') expect(await readFile(join(cwd, 'wip.txt'), 'utf8')).toBe('preserve me')
+    })
+
+    it.each([
+      'symlinked-cwd-vcs',
+      'symlinked-cwd-non-vcs',
+      'symlinked-git-dir',
+      'dangling-git-symlink',
+      'symlinked-git-config',
+      'symlinked-git-head',
+      'symlinked-head-ref',
+      'symlinked-marker',
+      'objects-alternates',
+      'commondir-redirect',
+      'core-worktree-escape',
+    ] as const)('fails closed against symlink and git-metadata escape hazard: %s', async (hazard) => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cwd, cacheRoot, ok, runner, reportPhase } = await setupLocalGitFixture()
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+
+      if (hazard === 'symlinked-cwd-vcs' || hazard === 'symlinked-cwd-non-vcs') {
+        const target = join(dir, 'real-target')
+        await mkdir(target, { recursive: true })
+        await symlink(target, cwd)
+        process.env.AGENTS_DURABLE_WORKSPACE = cwd
+        await expect(
+          prepareRunnerWorkspace(
+            { cwd },
+            hazard === 'symlinked-cwd-vcs' ? payload : {},
+            runner,
+            cacheRoot,
+            reportPhase,
+          ),
+        ).rejects.toThrow(/symlink/i)
+        return
+      }
+
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      if (hazard === 'symlinked-git-dir') {
+        const externalGit = join(dir, 'external-git')
+        await mkdir(externalGit, { recursive: true })
+        await rm(join(cwd, '.git'), { recursive: true, force: true })
+        await symlink(externalGit, join(cwd, '.git'))
+      } else if (hazard === 'dangling-git-symlink') {
+        await rm(join(cwd, '.git'), { recursive: true, force: true })
+        await symlink(join(dir, 'missing-git'), join(cwd, '.git'))
+      } else if (hazard === 'symlinked-git-config') {
+        const externalCfg = join(dir, 'external-config')
+        await writeFile(externalCfg, await readFile(join(cwd, '.git/config'), 'utf8'))
+        await rm(join(cwd, '.git/config'))
+        await symlink(externalCfg, join(cwd, '.git/config'))
+      } else if (hazard === 'symlinked-git-head') {
+        const externalHead = join(dir, 'external-head')
+        await writeFile(externalHead, 'ref: refs/heads/codex/durable\n')
+        await rm(join(cwd, '.git/HEAD'))
+        await symlink(externalHead, join(cwd, '.git/HEAD'))
+      } else if (hazard === 'symlinked-head-ref') {
+        const externalRef = join(dir, 'external-ref')
+        await writeFile(externalRef, ok(['rev-parse', 'HEAD'], cwd) + '\n')
+        await rm(join(cwd, '.git/refs/heads/codex/durable'))
+        await symlink(externalRef, join(cwd, '.git/refs/heads/codex/durable'))
+      } else if (hazard === 'symlinked-marker') {
+        const externalMarker = join(dir, 'external-marker.json')
+        await writeFile(externalMarker, `${JSON.stringify({ version: 1, repository: 'proompteng/lab' })}\n`)
+        await rm(join(cwd, '.git/.agents-durable-checkout.json'))
+        await symlink(externalMarker, join(cwd, '.git/.agents-durable-checkout.json'))
+      } else if (hazard === 'objects-alternates') {
+        await mkdir(join(cwd, '.git/objects/info'), { recursive: true })
+        await writeFile(join(cwd, '.git/objects/info/alternates'), `${dir}\n`)
+      } else if (hazard === 'commondir-redirect') {
+        await writeFile(join(cwd, '.git/commondir'), '../..\n')
+      } else if (hazard === 'core-worktree-escape') {
+        const outside = join(dir, 'outside-worktree')
+        await mkdir(outside, { recursive: true })
+        ok(['config', 'core.worktree', outside], cwd)
+      }
+
+      await expect(prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)).rejects.toThrow()
+    })
+
+    it('skips shared ox-tools and bun bootstrap when node_modules or bun.lock is symlinked in durable mode', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cwd, cacheRoot, runner, phases, reportPhase } = await setupLocalGitFixture()
+      const oxSlot = join(cacheRoot, 'ox-tools.0')
+      await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+      await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n// shared-oxfmt\n')
+      await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+      await symlink('ox-tools.0', join(cacheRoot, 'ox-tools'))
+
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      const outsideBin = join(dir, 'outside-node-modules')
+      await mkdir(outsideBin, { recursive: true })
+      await symlink(outsideBin, join(cwd, 'node_modules'))
+      await writeFile(join(cwd, 'bun.lock'), '{"packages":{"oxfmt":["oxfmt@0.48.0"],"oxlint":["oxlint@1.63.0"]}}\n')
+
+      phases.length = 0
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(phases).toEqual([
+        ['git_checkout', 'existing'],
+        ['bun_bootstrap', 'skipped'],
+      ])
+      expect(existsSync(join(outsideBin, '.bin'))).toBe(false)
+      expect(existsSync(join(outsideBin, '.agents-ox-tools'))).toBe(false)
+    })
+
+    it('rejects embedded URL credentials in durable mode without running git or leaking secrets', async () => {
+      const { runPath, statusPath, cwd } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      const createClient = vi.fn()
+      const runCommand = vi.fn()
+      await writeFile(
+        runPath,
+        JSON.stringify({
+          vcs: {
+            repository: 'proompteng/lab',
+            cloneBaseUrl: 'https://x-access-token:ghp_durable_secret_123@github.com',
+            writeEnabled: true,
+          },
+        }),
+      )
+
+      await expect(
+        runCodexAppServerAdapter(
+          { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+          { cwd, prompt: NORMALIZED_PROMPT },
+          { createClient, runCommand },
+        ),
+      ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+      expect(createClient).not.toHaveBeenCalled()
+      expect(runCommand).not.toHaveBeenCalled()
+      const statusRaw = await readFile(statusPath, 'utf8')
+      expect(statusRaw).toContain('forbids embedded URL credentials')
+      expect(statusRaw).not.toContain('ghp_durable_secret_123')
+    })
+
+    it.each([
+      ['remote.origin.pushurl', 'https://evil.example/proompteng/lab.git'],
+      ['url.https://evil.example/.insteadOf', 'https://github.com/'],
+      ['credential.helper', '!sh -c "exit 1"'],
+      ['http.extraHeader', 'Authorization: Bearer leaked'],
+      ['core.askPass', '/bin/echo'],
+      ['include.path', '/tmp/external-gitconfig'],
+    ] as const)('rejects disallowed local git config key %s on durable resume', async (key, value) => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { cwd, cacheRoot, ok, runner, reportPhase } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      ok(['config', '--local', key, value], cwd)
+      await expect(prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)).rejects.toThrow(
+        /disallowed git remote or credential config/i,
+      )
+    })
+
+    it('never executes restored Git hooks or core.fsmonitor during durable workspace preparation', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cwd, cacheRoot, ok, runner, reportPhase } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/durable', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+
+      const canary = join(dir, 'hook-ran')
+      const hookDir = join(cwd, '.git/custom-hooks')
+      await mkdir(hookDir, { recursive: true })
+      const hookScript = `#!/bin/sh\necho ran > ${JSON.stringify(canary)}\nexit 1\n`
+      await writeFile(join(hookDir, 'post-checkout'), hookScript)
+      await chmod(join(hookDir, 'post-checkout'), 0o700)
+      const fsmon = join(dir, 'fsmonitor.sh')
+      await writeFile(fsmon, hookScript)
+      await chmod(fsmon, 0o700)
+      ok(['config', '--local', 'core.hooksPath', hookDir], cwd)
+      ok(['config', '--local', 'core.fsmonitor', fsmon], cwd)
+
+      await prepareRunnerWorkspace({ cwd }, payload, runner, cacheRoot, reportPhase)
+      expect(existsSync(canary)).toBe(false)
+    })
+
+    it('falls back to origin with extended checkout timeout when shared mirror clone throws TimeoutError', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { upstream, cwd, cacheRoot, ok, runner, phases, reportPhase } = await setupLocalGitFixture()
+      const mirror = join(cacheRoot, 'git/proompteng/lab.git')
+      await mkdir(join(cacheRoot, 'git/proompteng'), { recursive: true })
+      ok(['clone', '--mirror', upstream, `${mirror}.0`])
+      await writeFile(join(`${mirror}.0`, '.refreshed'), '')
+      await symlink('lab.git.0', mirror)
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      const timeouts: { subcommand: string; timeoutMs?: number }[] = []
+      let mirrorFailedOnce = false
+      const flakyMirrorRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git') {
+          const sub = args.find(
+            (arg, idx) => !arg.startsWith('-') && args[idx - 1] !== '-c' && args[idx - 1] !== '--git-dir',
+          )
+          if (sub) timeouts.push({ subcommand: sub, timeoutMs: options?.timeoutMs })
+          if (sub === 'clone' && args.includes('--reference') && !mirrorFailedOnce) {
+            mirrorFailedOnce = true
+            await mkdir(join(cwd, '.git'), { recursive: true })
+            throw new DOMException(`command timed out after ${options?.timeoutMs ?? 0}ms`, 'TimeoutError')
+          }
+        }
+        return runner(command, args, options)
+      }
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/mirror-timeout', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, flakyMirrorRunner, cacheRoot, reportPhase)
+
+      expect(mirrorFailedOnce).toBe(true)
+      expect(phases[0]).toEqual(['git_checkout', 'origin'])
+      expect(
+        timeouts.filter((t) => t.subcommand === 'clone').every((t) => t.timeoutMs === GIT_CHECKOUT_TIMEOUT_MS),
+      ).toBe(true)
+      expect(
+        timeouts.filter((t) => t.subcommand === 'checkout').every((t) => t.timeoutMs === GIT_CHECKOUT_TIMEOUT_MS),
+      ).toBe(true)
+      expect(
+        timeouts.filter((t) => t.subcommand === 'rev-parse').every((t) => t.timeoutMs === GIT_COMMAND_TIMEOUT_MS),
+      ).toBe(true)
+      expect(existsSync(join(cwd, '.git/.agents-durable-checkout.json'))).toBe(true)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/mirror-timeout')
+    })
+
+    it('cleans partial fresh checkout and retries once on transient git checkout timeout (pwqlp regression)', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { cwd, cacheRoot, ok, runner, phases, reportPhase } = await setupLocalGitFixture()
+      process.env.AGENTS_DURABLE_WORKSPACE = cwd
+
+      let checkoutTimedOutOnce = false
+      const flakyCheckoutRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('checkout') && !checkoutTimedOutOnce) {
+          checkoutTimedOutOnce = true
+          await writeFile(join(cwd, 'partial-file.txt'), 'half written')
+          throw new DOMException(`command timed out after ${options?.timeoutMs ?? 0}ms`, 'TimeoutError')
+        }
+        return runner(command, args, options)
+      }
+
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/pwqlp-recovery', writeEnabled: true } }
+      await prepareRunnerWorkspace({ cwd }, payload, flakyCheckoutRunner, cacheRoot, reportPhase)
+
+      expect(checkoutTimedOutOnce).toBe(true)
+      expect(phases[0]).toEqual(['git_checkout', 'origin'])
+      expect(existsSync(join(cwd, 'partial-file.txt'))).toBe(false)
+      expect(existsSync(join(cwd, '.git/.agents-durable-checkout.json'))).toBe(true)
+      expect(ok(['branch', '--show-current'], cwd)).toBe('codex/pwqlp-recovery')
+    })
+
+    it('cleans fresh partial directory on persistent timeout and never retries auth or abort errors', async () => {
+      process.env.GIT_ASKPASS = process.execPath
+      const { dir, cacheRoot, runner, reportPhase } = await setupLocalGitFixture()
+
+      // 1. Persistent timeout cleans up fresh partial checkout so a later attempt starts clean, and formats non-empty error.
+      const timeoutCwd = join(dir, 'fresh-timeout')
+      process.env.AGENTS_DURABLE_WORKSPACE = timeoutCwd
+      let cloneAttempts = 0
+      const alwaysTimeoutRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          cloneAttempts += 1
+          await mkdir(join(timeoutCwd, '.git'), { recursive: true })
+          throw new DOMException('command timed out after 180000ms', 'TimeoutError')
+        }
+        return runner(command, args, options)
+      }
+      const payload = { vcs: { repository: 'proompteng/lab', headBranch: 'codex/timeout', writeEnabled: true } }
+      const timeoutErr = await prepareRunnerWorkspace(
+        { cwd: timeoutCwd },
+        payload,
+        alwaysTimeoutRunner,
+        cacheRoot,
+        reportPhase,
+      ).catch((error: unknown) => error)
+      expect(timeoutErr).toBeInstanceOf(DOMException)
+      expect(cloneAttempts).toBe(2)
+      expect(existsSync(join(timeoutCwd, '.git'))).toBe(false)
+      expect(runnerErrorMessage(timeoutErr)).toContain('command timed out after 180000ms')
+      expect(describeRunnerError(timeoutErr)).toContain('command timed out after 180000ms')
+
+      // 2. Auth error (403) does not retry and produces a non-empty error message via runnerErrorMessage.
+      const authCwd = join(dir, 'fresh-auth')
+      process.env.AGENTS_DURABLE_WORKSPACE = authCwd
+      let authAttempts = 0
+      const authFailRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          authAttempts += 1
+          return { exitCode: 128, stdout: '', stderr: 'remote: Repository not found (403)' }
+        }
+        return runner(command, args, options)
+      }
+      const authErr = await prepareRunnerWorkspace(
+        { cwd: authCwd },
+        payload,
+        authFailRunner,
+        cacheRoot,
+        reportPhase,
+      ).catch((error: unknown) => error)
+      expect(authErr).toBeInstanceOf(CodexRunnerWorkspaceError)
+      expect(authAttempts).toBe(1)
+      expect(runnerErrorMessage(authErr)).toContain('Repository not found (403)')
+      expect(describeRunnerError(authErr)).toContain('CodexRunnerWorkspaceError')
+
+      // 3. Cancellation (AbortError) does not retry.
+      const abortCwd = join(dir, 'fresh-abort')
+      process.env.AGENTS_DURABLE_WORKSPACE = abortCwd
+      let abortAttempts = 0
+      const abortRunner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('clone')) {
+          abortAttempts += 1
+          throw new DOMException('The operation was aborted', 'AbortError')
+        }
+        return runner(command, args, options)
+      }
+      await expect(
+        prepareRunnerWorkspace({ cwd: abortCwd }, payload, abortRunner, cacheRoot, reportPhase),
+      ).rejects.toThrow('The operation was aborted')
+      expect(abortAttempts).toBe(1)
+    })
+
+    it('saves idle (not terminal cancelled) on clean live steering interrupt and fails closed on unresolved tool calls', async () => {
+      const { createInMemorySessionCheckpointStore } = await import('./session-recovery')
+      const { DurableSessionRecoveryError } = await import('./session-recovery')
+
+      // 1. Clean model-boundary steering interrupt saves 'idle' so follow-up turn commits without 409 TerminalStateConflict.
+      const { runPath: r1, statusPath: s1 } = await makeRunFiles()
+      await writeFile(r1, JSON.stringify({ implementation: { text: 'Initial task' } }))
+      const store1 = createInMemorySessionCheckpointStore()
+      const fence1 = { agentRunUid: 'codex-steer-int-uid', workspaceUid: 'ws-codex-int', attemptGeneration: 1 }
+      const savedStatuses: string[] = []
+      const instrumentedStore1 = {
+        ...store1,
+        save: async (cp: Parameters<typeof store1.save>[0], opts?: Parameters<typeof store1.save>[1]) => {
+          savedStatuses.push(cp.status)
+          return store1.save(cp, opts)
+        },
+      }
+      const queue1: AgentRunSteeringDirective[] = []
+      let turnCall = 0
+      const exitCode = await runCodexAppServerAdapter(
+        { provider: 'codex-runner', payloads: { eventFilePath: r1 }, artifacts: { statusPath: s1 } },
+        { prompt: 'Initial task' },
+        {
+          recovery: {
+            checkpointStore: instrumentedStore1,
+            fence: fence1,
+          },
+          steeringTransport: {
+            list: async (after) => queue1.filter((d) => d.seq > after),
+            ack: async (id, ack) => Object.assign(queue1.find((d) => d.id === id)!, ack),
+          },
+          createClient: () => ({
+            interruptTurn: async () => undefined,
+            getTurnItems: async () => [],
+            inspectThreadState: async () => ({
+              available: true,
+              threadId: 'thr-int-1',
+              sessionExists: true,
+              status: { type: 'idle' },
+              waitingOnApproval: false,
+              waitingOnUserInput: false,
+              latestTurn: {
+                id: 'turn-1',
+                clientTurnId: null,
+                status: 'interrupted',
+                itemsView: 'full',
+                hasAssistantResponse: false,
+                toolCalls: [],
+              },
+              unresolvedToolCallIds: [],
+              observedClientUserMessageIds: [],
+            }),
+            runTurnStream: async () => {
+              turnCall += 1
+              if (turnCall === 1) {
+                queue1.push({
+                  id: crypto.randomUUID(),
+                  seq: 1,
+                  mode: 'interrupt',
+                  message: 'Switch to B',
+                  sender: 'ops',
+                  createdAt: new Date().toISOString(),
+                  status: 'queued',
+                })
+                return {
+                  threadId: 'thr-int-1',
+                  turnId: 'turn-1',
+                  stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                    yield { type: 'message', delta: 'pausing' }
+                    return { ...makeTurn('interrupted'), id: 'turn-1' }
+                  })(),
+                }
+              }
+              return {
+                threadId: 'thr-int-1',
+                turnId: 'turn-2',
+                stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                  yield { type: 'message', delta: 'completed B' }
+                  return { ...makeTurn('completed'), id: 'turn-2' }
+                })(),
+              }
+            },
+          }),
+        },
+      )
+      expect(exitCode).toBe(0)
+      expect(savedStatuses).not.toContain('cancelled')
+      expect(savedStatuses).toContain('idle')
+      expect((await store1.load(fence1))?.checkpoint.status).toBe('completed')
+
+      // 2. Interrupted turn with unfinished side-effecting tool persists 'needs_reconciliation' and does not run Turn 2.
+      const { runPath: r2, statusPath: s2 } = await makeRunFiles()
+      await writeFile(r2, JSON.stringify({ implementation: { text: 'Mutating task' } }))
+      const store2 = createInMemorySessionCheckpointStore()
+      const fence2 = { agentRunUid: 'codex-unres-uid', workspaceUid: 'ws-codex-unres', attemptGeneration: 1 }
+      let turn2Runs = 0
+      const err = await runCodexAppServerAdapter(
+        { provider: 'codex-runner', payloads: { eventFilePath: r2 }, artifacts: { statusPath: s2 } },
+        { prompt: 'Mutating task' },
+        {
+          recovery: { checkpointStore: store2, fence: fence2 },
+          steeringTransport: {
+            list: async () => [
+              {
+                id: crypto.randomUUID(),
+                seq: 1,
+                mode: 'steer',
+                message: 'blind follow up must not run',
+                sender: 'ops',
+                createdAt: new Date().toISOString(),
+                status: 'queued',
+              },
+            ],
+            ack: vi.fn(),
+          },
+          createClient: () => ({
+            runTurnStream: async () => {
+              turn2Runs += 1
+              return {
+                threadId: 'thr-unres-1',
+                turnId: 'turn-unres-1',
+                stream: (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+                  yield {
+                    type: 'tool',
+                    toolKind: 'command',
+                    id: 'cmd-1',
+                    status: 'started',
+                    title: 'gh pr merge 1',
+                  }
+                  return {
+                    ...makeTurn('interrupted'),
+                    id: 'turn-unres-1',
+                    items: [
+                      {
+                        type: 'commandExecution' as const,
+                        id: 'cmd-1',
+                        pluginId: null,
+                        scriptPath: null,
+                        command: 'gh pr merge 1',
+                        cwd: '/workspace/lab',
+                        processId: null,
+                        source: 'agent' as const,
+                        status: 'inProgress' as const,
+                        commandActions: [],
+                        aggregatedOutput: null,
+                        exitCode: null,
+                        durationMs: null,
+                      },
+                    ],
+                  }
+                })(),
+              }
+            },
+          }),
+        },
+      ).catch((error: unknown) => error)
+
+      expect(turn2Runs).toBe(1)
+      expect(err).toBeInstanceOf(DurableSessionRecoveryError)
+      expect((err as InstanceType<typeof DurableSessionRecoveryError>).code).toBe('unresolved_tool_calls')
+      expect((await store2.load(fence2))?.checkpoint).toMatchObject({
+        status: 'needs_reconciliation',
+        refusalReason: 'unresolved_tool_calls',
+      })
+    })
   })
 })

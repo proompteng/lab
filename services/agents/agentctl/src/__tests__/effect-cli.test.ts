@@ -135,9 +135,22 @@ describe('Effect CLI entry point', () => {
   })
 
   it('discovers fleet run commands and rejects invalid batch concurrency before reading the spec', async () => {
+    const runHelp = await run(['run', '--help'])
+    expect(runHelp.exitCode).toBe(0)
+    expect(runHelp.stdout).not.toMatch(/^\s+google\b/m)
     const help = await run(['help', 'run'])
     expect(help.stdout).toContain('run summary <name> [--json]')
     expect(help.stdout).toContain('run batch --spec')
+    expect(help.stdout).toContain('run submit --agent agy-ultra --runtime job')
+    expect(help.stdout).not.toContain('run google')
+    const examples = await run(['examples'])
+    expect(examples.exitCode).toBe(0)
+    expect(examples.stdout).toContain('run submit --agent agy-ultra --runtime job')
+    expect(examples.stdout).not.toContain('run google')
+    const runExamples = await run(['examples', 'run'])
+    expect(runExamples.exitCode).toBe(0)
+    expect(runExamples.stdout).toContain('run submit --agent agy-ultra --runtime job')
+    expect(runExamples.stdout).not.toContain('run google')
     const result = await run(['run', 'batch', '--spec', '/missing/file', '--concurrency', '0'])
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain('--concurrency must be a positive integer')
@@ -403,6 +416,18 @@ describe('Kubernetes fleet operations', () => {
       stdout: '',
       stderr: 'Could not read runner logs for AgentRun running (Forbidden); see agentctl describe run running.\n',
     })
+  })
+
+  it('writes the complete running list to a pipe', async () => {
+    const items = Array.from({ length: 32 }, (_, i) => {
+      const run = fixtureRun('large-' + String(i).padStart(2, '0'), 'Running', running.metadata.creationTimestamp)
+      return { ...run, metadata: { ...run.metadata, annotations: { label: 'x'.repeat(32_768) } } }
+    })
+    const client = await fixture('large-list', { [`get ${agentRuns}`]: { items: [queued, ...items] } })
+    const result = await client.run(['list', 'run', '--phase', 'Running', '-o', 'json'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout.length).toBeGreaterThan(1_048_576)
+    expect(JSON.parse(result.stdout)).toEqual({ items })
   })
 
   it('shares workload joins, sorting, filters, and raw JSON across run lists', async () => {
@@ -958,43 +983,66 @@ describe('AgentRun prompt and verification boundary', () => {
     expect(await client.requests()).toHaveLength(count + 2)
   })
 
-  it('dispatches agentctl run google with google-agent defaults, secret deduplication, omitted serviceAccount, and --verify', async () => {
-    const googlePodSpec = {
+  it('rejects removed run google and submits credentialless agy-ultra job runs without injecting legacy secrets', async () => {
+    const ultraAccount = 'agy-ultra'
+    const ultraPodSpec = {
       nodeName: 'node-arm',
+      serviceAccountName: ultraAccount,
       containers: [
         {
           name: 'agent-runner',
-          volumeMounts: [{ name: 'spec', mountPath: '/workspace/run.json', subPath: 'run.json' }],
+          env: [{ name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH', value: `${mountPath}/token` }],
+          volumeMounts: [
+            { name: 'mcp', mountPath, readOnly: true },
+            { name: 'spec', mountPath: '/workspace/run.json', subPath: 'run.json' },
+          ],
         },
       ],
-      volumes: [{ name: 'spec', configMap: { name: 'verification-spec-step-1-attempt-1' } }],
+      volumes: [
+        { name: 'mcp', projected: { sources: [{ serviceAccountToken: { audience, path: 'token' } }] } },
+        { name: 'spec', configMap: { name: 'verification-spec-step-1-attempt-1' } },
+      ],
     }
-    const googleData = {
+    const ultraData = {
       ...data,
-      'get agents.agents.proompteng.ai/google-agent': { spec: { providerRef: { name: 'google' } } },
-      'get agentproviders.agents.proompteng.ai/google': {
-        spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'agy-cli' } },
+      'get agents.agents.proompteng.ai/agy-ultra': { spec: { providerRef: { name: 'agy-ultra' } } },
+      'get agentproviders.agents.proompteng.ai/agy-ultra': {
+        spec: {
+          binary: '/bin/bash',
+          workload: { serviceAccountName: ultraAccount, serviceAccountToken: { audience, mountPath } },
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false } },
+        },
       },
       [`get ${agentRuns}/verification`]: {
         ...verificationRun,
-        spec: { ...verificationRun.spec, agentRef: { name: 'google-agent' } },
+        spec: { ...verificationRun.spec, agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
       },
       'get pods': {
         items: [
           {
             ...data['get pods'].items[0],
-            spec: googlePodSpec,
+            spec: ultraPodSpec,
           },
         ],
       },
     }
-    const client = await fixture('google-run', googleData)
-    const file = resolve(directory, 'google-task.md')
+    const client = await fixture('ultra-run', ultraData)
+
+    const removed = await client.run(['run', 'google', '--inline-prompt', promptText])
+    expect(removed.exitCode).toBe(2)
+    expect(removed.stderr).toContain('USAGE')
+    expect(await client.requests()).toEqual([])
+
+    const file = resolve(directory, 'ultra-task.md')
     await writeFile(file, `${promptText}\n`)
 
     const result = await client.run([
       'run',
-      'google',
+      'submit',
+      '--agent',
+      'agy-ultra',
+      '--runtime',
+      'job',
       '--prompt-file',
       file,
       '--repo',
@@ -1002,15 +1050,11 @@ describe('AgentRun prompt and verification boundary', () => {
       '--base',
       'main',
       '--head',
-      'codex/google-dispatch',
-      '--secret',
-      'agents-artifacts',
-      '--secret',
-      'google-adc-auth',
+      'codex/ultra-dispatch',
       '--param',
       'custom=value',
       '--idempotency-key',
-      'google-key-1',
+      'ultra-key-1',
       '--ttl',
       '3600',
       '--cpu',
@@ -1023,81 +1067,108 @@ describe('AgentRun prompt and verification boundary', () => {
     ])
     expect(result.exitCode, result.stderr).toBe(0)
     expect(result.stderr).toContain(
-      'Verified AgentRun verification: verification-spec-step-1-attempt-1 run.json.prompt.',
+      `Verified AgentRun verification: verification-spec-step-1-attempt-1 run.json.prompt, inherited SA ${ultraAccount}, and projected MCP token mount.`,
     )
     const body = JSON.parse(result.stdout)
+    expect(body.metadata.generateName).toBe('agy-ultra-')
     expect(body.spec).toEqual({
-      agentRef: { name: 'google-agent' },
+      agentRef: { name: 'agy-ultra' },
       implementation: { inline: { text: `${promptText}\n` } },
-      parameters: { custom: 'value', repository: 'proompteng/lab', base: 'main', head: 'codex/google-dispatch' },
-      runtime: { type: 'workflow' },
-      workflow: { steps: [{ name: 'implement' }] },
+      parameters: { custom: 'value', repository: 'proompteng/lab', base: 'main', head: 'codex/ultra-dispatch' },
+      runtime: { type: 'job' },
       ttlSecondsAfterFinished: 3600,
-      idempotencyKey: 'google-key-1',
-      secrets: ['google-adc-auth', 'github-token', 'agents-artifacts'],
+      idempotencyKey: 'ultra-key-1',
       workload: { resources: { requests: { cpu: '2', memory: '4Gi' } } },
     })
+    expect(body.spec.secrets).toBeUndefined()
     expect(body.spec.runtime.config).toBeUndefined()
 
-    const readOnly = await client.run([
+    const noVcs = await client.run([
       'run',
-      'google',
+      'submit',
+      '--agent',
+      'agy-ultra',
+      '--runtime',
+      'job',
+      '--inline-prompt',
+      promptText,
+      '--vcs-mode',
+      'none',
+      '-o',
+      'json',
+    ])
+    expect(noVcs.exitCode, noVcs.stderr).toBe(0)
+    const noVcsBody = JSON.parse(noVcs.stdout)
+    expect(noVcsBody.metadata.generateName).toBe('agy-ultra-')
+    expect(noVcsBody.spec.agentRef).toEqual({ name: 'agy-ultra' })
+    expect(noVcsBody.spec.runtime).toEqual({ type: 'job' })
+    expect(noVcsBody.spec.secrets).toBeUndefined()
+    expect(noVcsBody.spec.vcsPolicy).toEqual({ mode: 'none' })
+
+    const explicitSecret = await client.run([
+      'run',
+      'submit',
+      '--agent',
+      'codex-agent',
+      '--runtime',
+      'job',
       '--inline-prompt',
       promptText,
       '--repo',
       'proompteng/lab',
-      '--vcs-mode',
-      'read-only',
+      '--secret',
+      'agents-artifacts',
+      '--secret',
+      'agents-artifacts',
       '-o',
       'json',
     ])
-    expect(readOnly.exitCode, readOnly.stderr).toBe(0)
-    expect(JSON.parse(readOnly.stdout).spec.secrets).toEqual(['google-adc-auth'])
-    expect(JSON.parse(readOnly.stdout).spec.vcsPolicy).toEqual({ mode: 'read-only' })
+    expect(explicitSecret.exitCode, explicitSecret.stderr).toBe(0)
+    expect(JSON.parse(explicitSecret.stdout).spec.secrets).toEqual(['agents-artifacts'])
   })
 
-  it('summarizes google-agent runs with agy-cli logs/status.json and filters run list by --agent', async () => {
-    const googleRun = {
-      ...fixtureRun('google-run', 'Succeeded', '2026-07-04T00:00:00Z'),
+  it('summarizes agy-ultra runs with agy-cli logs/status.json and filters run list by --agent', async () => {
+    const ultraRun = {
+      ...fixtureRun('agy-ultra-run', 'Succeeded', '2026-07-04T00:00:00Z'),
       spec: {
-        agentRef: { name: 'google-agent' },
-        runtime: { type: 'workflow' },
-        parameters: { base: 'main', head: 'google/parity' },
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        parameters: { base: 'main', head: 'codex/ultra-parity' },
       },
       status: {
         phase: 'Succeeded',
         startedAt: '2026-07-04T00:00:00Z',
         finishedAt: '2026-07-04T00:00:08.500Z',
-        vcs: { baseBranch: 'main', headBranch: 'google/parity' },
+        vcs: { baseBranch: 'main', headBranch: 'codex/ultra-parity' },
       },
     }
-    const googleJob = fixtureJob('google-run', 'job', { conditions: [{ type: 'Complete', status: 'True' }] })
+    const ultraJob = fixtureJob('agy-ultra-run', 'job', { conditions: [{ type: 'Complete', status: 'True' }] })
     const agyStatus = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       exitCode: 0,
       status: 'succeeded',
       startedAt: '2026-07-04T00:00:00Z',
       finishedAt: '2026-07-04T00:00:08.500Z',
       model: 'gemini-4-neon',
-      effort: 'high',
+      effort: 'xhigh',
       result: { text: 'Shipped PR https://github.com/proompteng/lab/pull/777.', truncated: false },
       telemetry: {
         version: 1,
         state: 'finished',
         model: 'gemini-4-neon',
-        effort: 'high',
+        effort: 'xhigh',
         usage: { inputTokens: 900, cachedInputTokens: 300, outputTokens: 110, reasoningOutputTokens: 20 },
       },
     }
-    const googlePod = {
+    const ultraPod = {
       metadata: {
-        name: 'google-run-pod',
-        uid: 'google-run-pod-uid',
+        name: 'agy-ultra-run-pod',
+        uid: 'agy-ultra-run-pod-uid',
         labels: {
-          'batch.kubernetes.io/job-name': googleJob.metadata.name,
-          [runLabel]: 'google-run',
-          [runUid]: 'google-run-uid',
+          'batch.kubernetes.io/job-name': ultraJob.metadata.name,
+          [runLabel]: 'agy-ultra-run',
+          [runUid]: 'agy-ultra-run-uid',
         },
       },
       spec: {
@@ -1111,15 +1182,15 @@ describe('AgentRun prompt and verification boundary', () => {
     }
     const client = await fixture('dual-fleet', {
       ...baseFixture,
-      [`get ${agentRuns}`]: { items: [stale, queued, running, googleRun] },
-      [`get ${agentRuns}/google-run`]: googleRun,
-      'get jobs.batch': { items: [done, active, googleJob] },
-      'get pods': { items: [livePod, googlePod] },
-      'logs pod/google-run-pod': [
+      [`get ${agentRuns}`]: { items: [stale, queued, running, ultraRun] },
+      [`get ${agentRuns}/agy-ultra-run`]: ultraRun,
+      'get jobs.batch': { items: [done, active, ultraJob] },
+      'get pods': { items: [livePod, ultraPod] },
+      'logs pod/agy-ultra-run-pod': [
         JSON.stringify({
           event: 'init',
           conversation_id: 'conv-777',
-          init: { model: 'gemini-4-neon', effort: 'high' },
+          init: { model: 'gemini-4-neon', effort: 'xhigh' },
         }),
         JSON.stringify({
           event: 'result',
@@ -1140,33 +1211,33 @@ describe('AgentRun prompt and verification boundary', () => {
       ].join('\n'),
     })
 
-    const listed = await client.run(['run', 'list', '--agent', 'google-agent', '-o', 'json'])
+    const listed = await client.run(['run', 'list', '--agent', 'agy-ultra', '-o', 'json'])
     expect(listed.exitCode, listed.stderr).toBe(0)
-    expect(JSON.parse(listed.stdout)).toEqual({ items: [googleRun] })
+    expect(JSON.parse(listed.stdout)).toEqual({ items: [ultraRun] })
 
-    const summaryJson = await client.run(['run', 'summary', 'google-run', '--json'])
+    const summaryJson = await client.run(['run', 'summary', 'agy-ultra-run', '--json'])
     expect(summaryJson.exitCode, summaryJson.stderr).toBe(0)
     expect(JSON.parse(summaryJson.stdout)).toMatchObject({
-      name: 'google-run',
-      agent: 'google-agent',
+      name: 'agy-ultra-run',
+      agent: 'agy-ultra',
       phase: 'Succeeded',
       node: 'node-amd',
       durationMs: 8500,
       model: 'gemini-4-neon',
-      effort: 'high',
+      effort: 'xhigh',
       usage: { input: 900, cached: 300, output: 110, reasoning: 20 },
       base: 'main',
-      head: 'google/parity',
+      head: 'codex/ultra-parity',
       prUrls: ['https://github.com/proompteng/lab/pull/777'],
       logStatus: 'available',
       assistantMessage: 'Shipped PR https://github.com/proompteng/lab/pull/777.',
       assistantMessageComplete: true,
     })
 
-    const summaryText = await client.run(['run', 'summary', 'google-run'])
+    const summaryText = await client.run(['run', 'summary', 'agy-ultra-run'])
     expect(summaryText.exitCode, summaryText.stderr).toBe(0)
-    expect(summaryText.stdout).toContain('Agent:    google-agent')
-    expect(summaryText.stdout).toContain('Model:    gemini-4-neon (effort: high)')
+    expect(summaryText.stdout).toContain('Agent:    agy-ultra')
+    expect(summaryText.stdout).toContain('Model:    gemini-4-neon (effort: xhigh)')
     expect(summaryText.stdout).toContain('Duration: 8.5s')
     expect(summaryText.stdout).toContain('PRs:      https://github.com/proompteng/lab/pull/777')
   })

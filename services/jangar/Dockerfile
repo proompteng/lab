@@ -8,7 +8,6 @@
 # - `json/` contains the pruned `package.json` + workspace package.jsons + `bun.lock`
 # - `full/` contains the full pruned source tree
 # - `tsconfig.base.json` is copied into the context root by the build script
-# - `skills/` is present at the context root for Codex CLI skills
 ARG BUN_VERSION=1.4.2
 ARG BUN_BASE_IMAGE=mirror.gcr.io/oven/bun
 ARG OPENVSCODE_VERSION=1.106.3
@@ -23,7 +22,7 @@ ARG GO_VERSION=1.25.5
 ARG TEMURIN25_JDK_TAG=jdk-25.0.1+8
 ARG TEMURIN25_JDK_VERSION=25.0.1_8
 ARG GRADLE_VERSION=9.2.1
-ARG CODEX_VERSION=0.172.0
+ARG CODEX_VERSION=0.177.3
 ARG UV_VERSION=0.11.14
 ARG ALPACA_MCP_SERVER_VERSION=2.0.1
 ARG JANGAR_BUILD_CI=false

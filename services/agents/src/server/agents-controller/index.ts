@@ -1,5 +1,18 @@
+import { createHash } from 'node:crypto'
+
 import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-bun-sdk'
 
+import { createPostgresDeploymentReceiptStore } from '../../deployment-mcp/receipts'
+import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
+import { getDb } from '../db'
+import {
+  createManagedWorkflowControlClient,
+  isManagedExecutionEnabled,
+  launchManagedAgentRun,
+  type ManagedInterruptReasonCode,
+} from '../durable-agent-run/managed'
+import { DURABLE_NEEDS_RECONCILIATION_PHASE } from '../durable-agent-run/reconcile-recovery'
+import { createWorkflowDurableExecutionHooks } from '../durable-agent-run/workflow-hooks'
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
 import { createKubeGateway, type KubeGateway } from '../kube-gateway'
 import { startResourceWatch } from '../kube-watch'
@@ -1197,12 +1210,17 @@ const resyncAgentRunsForNamespace = async (
         const stepPhase = asString(readNested(step, ['phase']))
         return stepPhase === 'Pending' || stepPhase === 'Retrying'
       })
+    const isManagedActive =
+      readNested(run, ['status', 'runtimeRef', 'managed']) === true &&
+      (readNested(run, ['status', 'phase']) === 'Running' ||
+        readNested(run, ['status', 'phase']) === DURABLE_NEEDS_RECONCILIATION_PHASE)
     if (reasons.length > 0) {
       candidateRuns.push({ name, reasons })
     } else if (
       changedNonTerminalRuns.has(name) ||
       (readNested(run, ['metadata', 'deletionTimestamp']) && hasRuntimeFinalizer) ||
       hasPendingWorkflowStep ||
+      isManagedActive ||
       isQueuedRun(run)
     ) {
       // Relists may advance runListVersion past watch events for updated non-terminal runs,
@@ -1401,6 +1419,32 @@ const { submitCustomRun, submitTemporalRun, reconcileTemporalRun } = createTempo
     ),
 })
 
+const isWorkflowDurableExecutionConfigured = () => Boolean(getDb() && process.env.AGENTS_RESTATE_INGRESS_URL?.trim())
+
+const isSwarmDurableExecutionConfigured = () =>
+  Boolean(
+    isSwarmPrimitiveEnabled() &&
+    process.env.AGENTS_SWARM_RUNNER_URL?.trim() &&
+    process.env.AGENTS_RESTATE_INGRESS_URL?.trim(),
+  )
+
+const isManagedDurableExecutionConfigured = () =>
+  Boolean(isManagedExecutionEnabled(process.env) && getDb() && process.env.AGENTS_RESTATE_INGRESS_URL?.trim())
+
+const deterministicUuid = (seed: string): string => {
+  const bytes = createHash('sha256').update(seed).digest().subarray(0, 16)
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+const mapControllerManagedCancelReason = (reasonCode: string): ManagedInterruptReasonCode => {
+  if (reasonCode === 'spec_immutable_violation') return 'policy_revoked'
+  if (reasonCode === 'run_deleting') return 'workspace_draining'
+  return 'operator_cancelled'
+}
+
 const { reconcileWorkflowRun } = createWorkflowReconciler({
   resolveRunnerServiceAccount,
   resolveJobImage,
@@ -1415,6 +1459,11 @@ const { reconcileWorkflowRun } = createWorkflowReconciler({
   verifyJobConfigMaps,
   isJobComplete,
   isJobFailed,
+  resolveDurableExecution: (kube) => {
+    const db = getDb()
+    if (!db || !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) return undefined
+    return createWorkflowDurableExecutionHooks({ kube, db })
+  },
 })
 
 const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconciler({
@@ -1445,6 +1494,65 @@ const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconcile
   isJobFailed,
   recordAgentQueueDepth,
   recordAgentRateLimitRejection,
+  workflowDurableEnabled: isWorkflowDurableExecutionConfigured,
+  swarmDurableEnabled: isSwarmDurableExecutionConfigured,
+  managedDurableEnabled: isManagedDurableExecutionConfigured,
+  submitManagedRun: async (input) => {
+    const db = getDb()
+    if (!db) {
+      throw new Error('Managed durable execution requires a configured PostgreSQL database')
+    }
+    return launchManagedAgentRun({
+      kube: input.kube,
+      db,
+      agentRun: input.agentRun,
+      provider: input.provider,
+      implementation: input.implementation,
+      namespace: input.namespace,
+      parameters: input.parameters,
+      runtimeConfig: input.runtimeConfig,
+      systemPrompt: input.systemPrompt,
+      specHash: input.specHash,
+    })
+  },
+  observeManagedRun: async ({ agentRun, runtimeRef }) => {
+    if (!process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) return null
+    const uid = asString(readNested(agentRun, ['metadata', 'uid'])) ?? asString(runtimeRef.uid)
+    if (!uid) return null
+    return createManagedWorkflowControlClient().getStatus(uid)
+  },
+  cancelManagedRun: async ({ agentRun, runtimeRef, reasonCode }) => {
+    if (!process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) return
+    const uid = asString(readNested(agentRun, ['metadata', 'uid'])) ?? asString(runtimeRef.uid)
+    if (!uid) return
+    const commandId = deterministicUuid(`managed-cancel:${uid}:${reasonCode}`)
+    const authorizationReceiptId = deterministicUuid(`managed-cancel-auth:${uid}:${reasonCode}`)
+    await createManagedWorkflowControlClient().interrupt(uid, {
+      commandId,
+      mode: 'cancel',
+      actorRef: 'controller:agents-controller',
+      authorizationReceiptId,
+      reasonCode: mapControllerManagedCancelReason(reasonCode),
+      requestedAt: nowIso(),
+    })
+  },
+  checkDeliveryReceiptVerification: async (agentRunUid) => {
+    const db = getDb()
+    if (!db) return { verified: false, reason: 'ReceiptStoreUnavailable' }
+    const store = createPostgresDeploymentReceiptStore(db)
+    const receipts = await store.listByAgentRun(agentRunUid, 20)
+    const verifiedReceipt = receipts.find(
+      (receipt) =>
+        (receipt.state === 'succeeded' || receipt.state === 'already_satisfied') &&
+        receipt.lifecycleStages.reconciliation.status === 'verified' &&
+        receipt.lifecycleStages.rollout.status === 'verified' &&
+        receipt.lifecycleStages.runtimeAcceptance.status === 'verified',
+    )
+    if (verifiedReceipt) {
+      return { verified: true, receiptId: verifiedReceipt.id }
+    }
+    return { verified: false, reason: 'DeliveryNotVerified' }
+  },
 })
 
 const reconcileAgentRunWithMetrics = async (
@@ -1855,7 +1963,7 @@ const startAgentsControllerInternal = async () => {
     logAgentsControllerInfo('startup_namespace_scope', { namespaces })
     const kube = createKubernetesClient()
     const concurrency = parseConcurrency()
-    const state = createControllerState()
+    const state = createControllerState(concurrency.uncappedAgents)
     const namespaceSeedResults = new Map<string, { agentRunResourceVersion: string | null }>()
     for (const namespace of namespaces) {
       namespaceSeedResults.set(namespace, await seedNamespaceState(kube, namespace, state))

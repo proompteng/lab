@@ -12,10 +12,10 @@ import {
 } from '../inference-expense'
 import { decodeJevEvaluationRequest } from './evidence'
 import {
-  entryEvaluationRequestFixture,
-  entryCompletionFixture,
-  makeFundedEvaluationReceipt,
-} from './funded-entry.test-support'
+  fundedEntryCompletionFixture as entryCompletionFixture,
+  fundedEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from './retained-sequential-entry.test-support'
 import {
   readSequentialInferenceCostEvidence,
   retainedFundedQuestionPolicyHash,
@@ -99,10 +99,11 @@ test('funded v25 history keeps two-stage identities and checkpoint quotes after 
   }
   const quotes = Result.getOrThrow(makeInferenceExpenseQuotes(source, inferenceExpenseRateCard))
   expect(quotes).toHaveLength(2)
-  expect(quotes.map((quote) => ('stage' in quote.line ? quote.line.stage : null)).sort()).toEqual([
-    InferenceStage.Chart,
-    InferenceStage.Jev,
-  ])
+  expect(
+    quotes
+      .map((quote) => ('stage' in quote.line ? quote.line.stage : null))
+      .sort((left, right) => String(left).localeCompare(String(right))),
+  ).toEqual([InferenceStage.Chart, InferenceStage.Jev])
   expect(quotes.find((quote) => 'stage' in quote.line && quote.line.stage === 'CHART')?.schemaVersion).toBe(
     'bayn.inference-expense-quote.v3',
   )

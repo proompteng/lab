@@ -9,6 +9,7 @@ import { runTengriAction } from './client'
 import { ConfirmationDialog } from './confirmation-dialog'
 import { safePreviewLaunchUrl, safePreviewSessionOrigin } from './preview-session'
 import { useDesktopPreview } from './use-desktop-preview'
+import type { BrowserNavigation } from './workspace-tools-model'
 
 function revokeChatGPTConnection(
   agentId: string,
@@ -31,15 +32,20 @@ export function ChromeApp({
   desktopId,
   windowId,
   onFocus,
+  navigation,
   previewGatewayOrigin,
 }: {
   agentId: string
+  navigation?: BrowserNavigation
   desktopId: string
   windowId: string
   onFocus: () => void
   previewGatewayOrigin: string
 }) {
   const [ready, setReady] = useState(false)
+  const sentNavigation = useRef('')
+  const [acknowledged, setAcknowledged] = useState('')
+  const [failedNavigation, setFailedNavigation] = useState('')
   const [error, setError] = useState('')
   const [connectionState, setConnectionState] = useState<'closed' | 'confirm' | 'creating'>('closed')
   const [chatGPTError, setChatGPTError] = useState('')
@@ -115,6 +121,24 @@ export function ChromeApp({
     windowId: `${desktopId}-${windowId}`,
   })
   const { session, connectionGeneration } = preview
+  useEffect(() => {
+    const iframe = frame.current
+    const viewport = iframe?.parentElement
+    if (!iframe || !viewport) return
+    // The 2x guest's window manager cannot shrink Chrome below 1000px.
+    // Resize the framebuffer and scale its iframe together so the whole
+    // page stays reachable with the same pointer coordinates at any zoom.
+    const resize = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      if (!width || !height) return
+      const scale = Math.min(0.5, width / 1000, height / 460)
+      iframe.style.width = Math.round(width / scale) + 'px'
+      iframe.style.height = Math.round(height / scale) + 'px'
+      iframe.style.scale = String(scale)
+    })
+    resize.observe(viewport)
+    return () => resize.disconnect()
+  }, [session, connectionGeneration])
   const connectionError = preview.error || error
   useEffect(() => {
     setReady(false)
@@ -138,6 +162,9 @@ export function ChromeApp({
       if (message.type === 'ready') {
         setReady(true)
         setError('')
+      } else if (message.type === 'url-submitted' && 'id' in message && message.id === sentNavigation.current) {
+        setAcknowledged(sentNavigation.current)
+        setFailedNavigation('')
       } else if (message.type === 'focus') focus.current()
       else if (message.type === 'connect-chatgpt') {
         if (!connectionRequest.current) {
@@ -153,13 +180,27 @@ export function ChromeApp({
   }, [session])
 
   useEffect(() => {
+    if (!session || !ready || !navigation || acknowledged === navigation.id || !frame.current?.contentWindow) return
+    // A reconnect must never repeat user input with an uncertain outcome.
+    if (sentNavigation.current !== navigation.id) {
+      sentNavigation.current = navigation.id
+      frame.current.contentWindow.postMessage(
+        { channel: 'tengri-browser-v1', type: 'open-url', sessionId: session.id, ...navigation },
+        session.previewOrigin,
+      )
+    }
+    const timer = window.setTimeout(() => setFailedNavigation(navigation.id), 5000)
+    return () => window.clearTimeout(timer)
+  }, [session, ready, navigation, acknowledged])
+
+  useEffect(() => {
     if (!session || ready) return
     const timeout = window.setTimeout(() => setError('Chrome is not responding. Retry to reconnect.'), 30_000)
     return () => window.clearTimeout(timeout)
   }, [ready, session])
 
   return (
-    <div className="relative h-full w-full bg-[#202124]">
+    <div className="relative h-full w-full overflow-hidden bg-[#202124]">
       <ConfirmationDialog
         busy={connectionState === 'creating'}
         confirmLabel="Download connection"
@@ -187,6 +228,16 @@ export function ChromeApp({
         />
       ) : null}
       {preview.renewalFrame}
+      {navigation && failedNavigation === navigation.id && (
+        <div className="absolute inset-x-3 top-3 z-10 flex items-center gap-3 rounded-xl bg-zinc-900/95 p-3 text-sm shadow-lg">
+          <p role="alert" className="flex-1">
+            Chrome didn’t confirm the address. Check the current tab.
+          </p>
+          <button type="button" className="rounded-lg bg-white/10 px-3 py-2" onClick={() => setFailedNavigation('')}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {!ready || connectionError ? (
         <div
           className={

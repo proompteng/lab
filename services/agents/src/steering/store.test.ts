@@ -34,6 +34,38 @@ const setup = () => {
 }
 
 describe('durable AgentRun steering queue', () => {
+  it('validates the same effort and message combinations on input and stored directives', () => {
+    const metadata = {
+      id: crypto.randomUUID(),
+      seq: 1,
+      sender: 'operator',
+      status: 'queued',
+      createdAt: new Date().toISOString(),
+    }
+    for (const mode of ['steer', 'interrupt']) {
+      for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+        for (const input of [
+          { mode, effort },
+          { mode, effort, message: 'Continue' },
+        ]) {
+          expect(steeringInputSchema.parse(input)).toEqual(input)
+          expect(agentRunSteeringDirectiveSchema.parse({ ...metadata, ...input })).toMatchObject(input)
+        }
+      }
+    }
+    for (const input of [
+      { mode: 'steer', message: ' ' },
+      { mode: 'interrupt' },
+      { mode: 'steer', message: 'Continue', effort: 'minimal' },
+      { mode: 'interrupt', effort: null },
+      { mode: 'pause', effort: 'max' },
+      { mode: 'resume', effort: 'persistent', message: 'Continue' },
+    ]) {
+      expect(steeringInputSchema.safeParse(input).success).toBe(false)
+      expect(agentRunSteeringDirectiveSchema.safeParse({ ...metadata, ...input }).success).toBe(false)
+    }
+  })
+
   it('validates and normalizes strict directives with a decoded UTF-8 limit', () => {
     expect(steeringInputSchema.parse({ mode: 'steer', message: '  Use this approach  ' })).toEqual({
       mode: 'steer',

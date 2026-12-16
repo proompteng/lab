@@ -1,6 +1,9 @@
 import { Schema } from 'effect'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
-import type { RetainedConditionalChartAssessmentsMaterial } from './retained-conditional-chart-questions'
+import type {
+  RetainedConditionalChartAssessmentsMaterial,
+  RetainedFundedChartAssessments,
+} from './retained-chart-questions'
 
 export const Presence = Schema.Union([
   Schema.Struct({
@@ -32,4 +35,4 @@ export type ChartAssessments = typeof ChartAssessmentsSchema.Type
 export type ChartAssessmentsMaterial =
   | ChartAssessments
   | RetainedConditionalChartAssessmentsMaterial
-  | import('./retained-funded-chart-questions').ChartAssessments
+  | RetainedFundedChartAssessments

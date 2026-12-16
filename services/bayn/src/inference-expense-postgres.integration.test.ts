@@ -530,19 +530,16 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
           )
           .pipe(Effect.forkChild({ startImmediately: true }))
         yield* Deferred.await(written)
-        const freezer = yield* store.freeze([quote]).pipe(Effect.forkChild({ startImmediately: true }))
-        yield* Effect.gen(function* () {
-          while (true) {
-            const blocked = yield* sql`SELECT 1 FROM pg_stat_activity
-              WHERE datname=current_database() AND wait_event_type='Lock'
-                AND query LIKE '%DELETE FROM inference_expense_source_pending%'
-                AND pid<>pg_backend_pid()`
-            if (blocked.length > 0) break
-            yield* Effect.sleep('5 millis')
-          }
-        }).pipe(Effect.timeout('5 seconds'), Effect.ensuring(Deferred.succeed(release, undefined)))
+        // The late receipt owns the pending row until release. Cleanup must return before it commits.
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL lock_timeout = '500ms'`
+              yield* store.freeze([quote])
+            }),
+          )
+          .pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
         yield* Fiber.join(writer)
-        yield* Fiber.join(freezer)
         expect(
           yield* sql`SELECT 1 FROM inference_expense_source_pending WHERE request_id=${source.requestId}`,
         ).toHaveLength(1)
@@ -553,6 +550,49 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
         yield* store.freeze([Result.getOrThrow(makeInferenceExpenseQuote(late, expenseRateFixture))])
         expect(yield* store.newSources).toEqual([])
         expect(yield* store.session(source.sessionDate)).toHaveLength(2)
+      }),
+    )
+  })
+
+  test('a terminal writer can enqueue its second request while retirement skips its first', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const first = expenseSourceFixture()
+        const second = expenseSourceFixture({ key: 'b' })
+        const quotes = [yield* persistSource(first), yield* persistSource(second)]
+        const store = makeInferenceExpenseStore(sql, first.accountId, '1970-01-01')
+        const write = (id: string) =>
+          sql`INSERT INTO jev_staged_terminal_receipts VALUES (${id}, 'CHART', ${'a'.repeat(64)}, '{}')`
+        const locked = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const writer = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* write(first.requestId)
+              yield* Deferred.succeed(locked, undefined)
+              yield* Deferred.await(release)
+              yield* write(second.requestId)
+            }),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(locked).pipe(Effect.timeout('5 seconds'))
+        const pending = sql`SELECT request_id FROM inference_expense_source_pending`
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL lock_timeout = '500ms'`
+              yield* store.freeze(quotes)
+              expect(yield* pending).toEqual([{ request_id: first.requestId }])
+            }),
+          )
+          .pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        yield* Fiber.join(writer)
+        expect(yield* pending).toHaveLength(2)
+        expect(yield* sql`SELECT request_id FROM jev_staged_terminal_receipts`).toHaveLength(2)
+        expect(yield* store.newSources).toEqual([])
+        expect(yield* pending).toEqual([])
+        expect(yield* store.session(first.sessionDate)).toHaveLength(2)
       }),
     )
   })

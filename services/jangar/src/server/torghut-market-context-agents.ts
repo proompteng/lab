@@ -328,8 +328,6 @@ const resolveSettings = () => {
   return {
     newsMaxFreshnessSeconds: config.newsMaxFreshnessSeconds,
     batchRequireOpenSession: config.batchRequireOpenSession,
-    batchTradingStatusUrl: config.batchTradingStatusUrl,
-    batchTradingStatusTimeoutMs: config.batchTradingStatusTimeoutMs,
     providerChain: config.providerChain,
     providerFailureThreshold: config.providerFailureThreshold,
     providerCooldownSeconds: config.providerCooldownSeconds,
@@ -1453,54 +1451,6 @@ const coerceBatchIngestItems = (input: IngestPayload): IngestBatchItem[] | null 
   })
 }
 
-const parseMarketOpenValue = (value: unknown): boolean | null => {
-  if (typeof value === 'boolean') return value
-  if (typeof value === 'number') {
-    if (value === 1) return true
-    if (value === 0) return false
-    return null
-  }
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase()
-    if (['true', '1', 'yes', 'on', 'open'].includes(normalized)) return true
-    if (['false', '0', 'no', 'off', 'closed'].includes(normalized)) return false
-  }
-  return null
-}
-
-const resolveMarketSessionOpenFromPayload = (value: unknown): boolean | null => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const row = value as Record<string, unknown>
-  const direct = parseMarketOpenValue(row.market_session_open)
-  if (direct !== null) return direct
-  const continuity =
-    row.signal_continuity && typeof row.signal_continuity === 'object' && !Array.isArray(row.signal_continuity)
-      ? (row.signal_continuity as Record<string, unknown>)
-      : null
-  if (!continuity) return null
-  return parseMarketOpenValue(continuity.market_session_open)
-}
-
-const resolveTradingSessionOpen = async (settings: ReturnType<typeof resolveSettings>): Promise<boolean | null> => {
-  if (!settings.batchTradingStatusUrl.trim()) return null
-
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), settings.batchTradingStatusTimeoutMs)
-  try {
-    const response = await fetch(settings.batchTradingStatusUrl, {
-      headers: { accept: 'application/json' },
-      signal: controller.signal,
-    })
-    if (!response.ok) return null
-    const payload = (await response.json().catch(() => null)) as unknown
-    return resolveMarketSessionOpenFromPayload(payload)
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timeout)
-  }
-}
-
 export const ingestMarketContextProviderResult = async (input: IngestPayload) => {
   const db = await resolveDbWithMigrations()
   if (!db) throw new Error('DATABASE_URL is not configured')
@@ -1537,66 +1487,52 @@ export const ingestMarketContextProviderResult = async (input: IngestPayload) =>
   })
   if (batchItems) {
     if (settings.batchRequireOpenSession) {
-      const marketOpen = await resolveTradingSessionOpen(settings)
-      if (marketOpen !== true) {
-        const skipped = marketOpen === false ? 'market_closed' : 'market_session_unavailable'
-        await executeDbTransaction(db, async (trx) => {
-          await upsertRunLifecycleFromIngest({
-            trx,
-            requestId,
-            symbol: '*',
-            domain,
-            runName,
-            provider,
-            lifecycleStatus: 'cancelled',
-            metadata: {
-              ...metadata,
-              batch: {
-                processedSymbols: 0,
-                updatedSymbols: 0,
-                failedSymbols: 0,
-              },
-              skipped,
-            },
-            runError: null,
-            now,
-          })
-
-          await upsertFinalizeEventFromIngest({
-            trx,
-            requestId,
-            now,
-            payload: {
-              runStatus: 'cancelled',
-              batch: {
-                processedSymbols: 0,
-                updatedSymbols: 0,
-                failedSymbols: 0,
-              },
-              skipped,
-              metadata,
-            },
-          })
+      const skipped = 'market_session_unavailable'
+      const batch = { processedSymbols: 0, updatedSymbols: 0, failedSymbols: 0 }
+      await executeDbTransaction(db, async (trx) => {
+        await upsertRunLifecycleFromIngest({
+          trx,
+          requestId,
+          symbol: '*',
+          domain,
+          runName,
+          provider,
+          lifecycleStatus: 'cancelled',
+          metadata: {
+            ...metadata,
+            batch,
+            skipped,
+          },
+          runError: null,
+          now,
         })
 
-        recordTorghutMarketContextBatchRun({ domain, outcome: `skipped_${skipped}` })
-        recordTorghutMarketContextBatchRunDurationMs(Date.now() - batchStartMs, { domain })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'processed' })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'updated' })
-        recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'failed' })
-
-        return {
-          ok: true,
-          domain,
-          runStatus,
+        await upsertFinalizeEventFromIngest({
+          trx,
           requestId,
-          batch: {
-            processedSymbols: 0,
-            updatedSymbols: 0,
-            failedSymbols: 0,
+          now,
+          payload: {
+            runStatus: 'cancelled',
+            batch,
+            skipped,
+            metadata,
           },
-          skipped,
-        }
+        })
+      })
+
+      recordTorghutMarketContextBatchRun({ domain, outcome: `skipped_${skipped}` })
+      recordTorghutMarketContextBatchRunDurationMs(Date.now() - batchStartMs, { domain })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'processed' })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'updated' })
+      recordTorghutMarketContextBatchRunSymbols(0, { domain, category: 'failed' })
+
+      return {
+        ok: true,
+        domain,
+        runStatus,
+        requestId,
+        batch,
+        skipped,
       }
     }
 

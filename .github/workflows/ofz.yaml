@@ -27,7 +27,6 @@ on:
       - 'nix/images/proompteng.nix'
       - 'nix/packages.nix'
       - 'nix/tengri-schema-hash.py'
-      - 'packages/backend/**'
       - 'packages/design/**'
       - 'packages/scripts/src/tengri/**'
       - '!packages/scripts/src/tengri/__tests__/**'
@@ -85,7 +84,7 @@ jobs:
           workflow: .github/workflows/ofz.yaml
           dependency-aware-push: 'true'
           workspaces: |
-            ofz: ['', 'apps/landing', 'packages/backend', 'packages/design']
+            ofz: ['', 'apps/landing', 'packages/design']
 
   validate:
     needs: changes
@@ -108,6 +107,8 @@ jobs:
             services/tengri -> target
       - name: Install native build tools
         run: |
+          set -euo pipefail
+          { sudo grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends build-essential protobuf-compiler python3
       - uses: ./.github/actions/setup-nix-toolchain
@@ -169,7 +170,7 @@ jobs:
       - name: Install identity fixture dependencies
         run: |
           set -euo pipefail
-          bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/backend --filter @proompteng/design
+          bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/design
           node .github/scripts/install-tengri-chromium.mjs
           keycloak_fixture_bin="$(bash services/ofz/tests/keycloak-runtime.sh "$RUNNER_TEMP/ofz-keycloak")"
           echo "KEYCLOAK_FIXTURE_BIN=${keycloak_fixture_bin}" >> "$GITHUB_ENV"

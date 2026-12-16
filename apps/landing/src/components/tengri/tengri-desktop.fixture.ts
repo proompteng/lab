@@ -8,38 +8,11 @@ import { codexThreadTitle, type TengriCodexThreadSummary } from '@/lib/tengri/co
 import { codexModelFixtures } from './codex-models.fixture'
 import { codexEvent } from './codex.fixture'
 
-export const user = {
-  id: '424242',
-  name: 'Ada Lovelace',
-  email: 'ada@example.test',
-  image: null,
-}
+import { readyAgent, user } from './desktop.fixture'
+export { readyAgent, user }
 
 export const desktopOrigin =
   process.env.TENGRI_PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${process.env.TENGRI_PLAYWRIGHT_PORT ?? '3000'}`
-
-export const readyAgent = {
-  id: 'microvm-ada',
-  displayName: 'Tengri',
-  phase: 'ready',
-  architecture: 'amd64',
-  cpuMillis: 4_000,
-  memoryMib: 8_192,
-  workspaceGib: 32,
-  uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-  runtimeEpoch: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-  policyVersion: '1',
-  power: { idleTimeoutMinutes: 60 },
-  nodeName: 'ryzen',
-  message: '',
-  createdAt: '2026-08-26T12:00:00.000Z',
-  readyAt: '2026-08-26T12:00:08.000Z',
-  lastActivityAt: '2026-08-26T12:30:00.000Z',
-  idleDeadline: '2026-08-26T13:30:00.000Z',
-  conditions: [
-    { type: 'Ready', status: 'True', reason: 'GuestReady', message: '', lastTransitionAt: '2026-08-26T12:00:08.000Z' },
-  ],
-}
 
 const workspaceEntries = [
   fileEntry('/workspace/README.md', 418, '2026-08-26T12:02:00.000Z'),
@@ -62,6 +35,7 @@ export type ThreadStore = { threads: Array<TengriCodexThreadSummary & { archived
 const runEventHandlers = new WeakMap<Page, (event: Record<string, unknown>) => void>()
 
 export type MockOptions = {
+  previewGatewayOrigin?: string
   savedThread?: string
   threadStore?: ThreadStore
   durableRun?: TengriCodexRun
@@ -91,6 +65,7 @@ export type MockOptions = {
   resumeThreadErrors?: Array<{ status: number; error: string; code?: string }>
   resumeThreadTruncatedOnce?: boolean
   resumeThreadRawJson?: string
+  earlierHistory?: { cursor: string; rawJson: string }
   resumeThreadRawJsonById?: Record<string, string>
   searchDelays?: Record<string, number>
   searchTruncated?: boolean
@@ -266,7 +241,7 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         json: {
           authConfigured: true,
           controlPlaneConfigured: true,
-          previewGatewayOrigin: 'https://tengri.proompteng.ai',
+          previewGatewayOrigin: options.previewGatewayOrigin ?? 'https://tengri.proompteng.ai',
           authenticated,
           user: authenticated ? { ...user, id: options.userId ?? user.id } : null,
           agents: authenticated && agent ? [agent] : [],
@@ -302,6 +277,16 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
       case 'create-agent':
         agent = { ...readyAgent, displayName: String(action.displayName) }
         result = agent
+        break
+      case 'get-app-publications':
+        result = {
+          prepared: null,
+          published: [],
+          saved: action.saved ? { entries: [], nextCursor: '', unavailableCount: 0 } : undefined,
+        }
+        break
+      case 'find-preview-apps':
+        result = { ports: [], snapshot: '' }
         break
       case 'stat-file': {
         const path = String(action.path)
@@ -514,8 +499,8 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
           contentType: 'application/x-ndjson; charset=utf-8',
           body:
             options.resumeThreadTruncatedOnce && resumeThreadRequests === 1
-              ? recoveryRecords(String(action.threadId), options).replace('{"type":"complete"}\n', '')
-              : recoveryRecords(String(action.threadId), options),
+              ? recoveryRecords(String(action.threadId), options, action.cursor).replace('{"type":"complete"}\n', '')
+              : recoveryRecords(String(action.threadId), options, action.cursor),
         })
         return
       case 'active-codex-runs': {
@@ -706,7 +691,11 @@ export function emitCodexEvents(page: Page, events: Partial<TengriCodexEvent>[])
   }, events.map(codexEvent))
 }
 
-function recoveryRecords(threadId: string, options: MockOptions) {
+function recoveryRecords(threadId: string, options: MockOptions, cursor?: unknown) {
+  const earlier = options.earlierHistory
+  if (earlier && cursor === earlier.cursor) {
+    return recoveryRecords(threadId, { ...options, earlierHistory: undefined, resumeThreadRawJson: earlier.rawJson })
+  }
   const result = JSON.parse(
     options.resumeThreadRawJsonById?.[threadId] ?? options.resumeThreadRawJson ?? '{"thread":{"turns":[]}}',
   ) as Record<string, unknown>
@@ -746,6 +735,7 @@ function recoveryRecords(threadId: string, options: MockOptions) {
       eventSequence: page.sequence,
       rawJson: JSON.stringify({
         data: page.data,
+        olderCursor: index === pages.length - 1 ? earlier?.cursor : undefined,
         nextCursor: index === pages.length - 1 ? null : `items-${index + 1}`,
       }),
     })

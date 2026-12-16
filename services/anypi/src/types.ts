@@ -128,6 +128,7 @@ export type AnypiStatus = {
   promptHash: string
   tools: string[]
   requiredTools: string[]
+  sessionId?: string
   sessionFile?: string
   sessionFiles?: string[]
   commit?: string
@@ -141,4 +142,5 @@ export type AnypiStatus = {
   promptChars: number
   telemetry?: AnypiTelemetrySnapshot
   error?: string
+  reconciliationReason?: string
 }

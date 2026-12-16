@@ -50,6 +50,32 @@
       "identities": ["spiffe://proompteng.ai/ns/opencode/sa/opencode"],
       "roles": ["relay.client", "platform.client"],
       "display_name": "OpenCode"
+    },
+    {
+      "id": "agents-provider-admission",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission"],
+      "roles": ["agents.admission"],
+      "display_name": "Agents provider admission"
+    },
+    {
+      "id": "agents-controllers",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-sa"],
+      "roles": ["agents.controller"],
+      "display_name": "Agents controllers"
+    },
+    {
+      "id": "agents-swarm",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-swarm"],
+      "roles": ["agents.swarm"],
+      "display_name": "Agents swarm coordination"
+    }
+  ],
+  "initial_principal_bindings": [
+    {
+      "issuer_namespace": "kubernetes",
+      "principal": "oidc:greg",
+      "github_id": "12027037",
+      "reason": "Seed verified owner personal OIDC principal from existing platform administrator"
     }
   ],
   "workspaces": [
@@ -58,9 +84,25 @@
       "name": "Proompteng",
       "resources": [
         {
+          "kind": "agents.provider",
+          "id": "agents/agy-ultra",
+          "name": "AGY Ultra personal provider",
+          "initial_owner_grants": [
+            {
+              "github_id": "12027037",
+              "relations": ["user", "delegator", "interactive_user", "administrator"]
+            }
+          ]
+        },
+        {
           "kind": "agents.target",
           "id": "agents/lab",
           "name": "Lab agents"
+        },
+        {
+          "kind": "atuin.history",
+          "id": "atuin/lab",
+          "name": "Shared command history"
         },
         {
           "kind": "kubernetes.namespace",

@@ -1,3 +1,5 @@
+import type { DownloadPart } from './artifact-transfer'
+import { isDownloadPath } from './artifact-path'
 import { PlatformRequestError } from '@/lib/platform/http'
 import 'server-only'
 
@@ -19,6 +21,7 @@ import { z } from 'zod'
 import type {
   AgentArchitecture,
   AgentPhase,
+  TengriAction,
   TengriAgent,
   TengriCodexAccount,
   TengriCodexEvent,
@@ -32,6 +35,8 @@ import type {
   TengriFileEvent,
   TengriFileEventKind,
   TengriFileSearchResult,
+  AppPublication,
+  AppPublications,
   TengriPreviewSession,
   TengriTerminalSession,
   TengriTerminalTicket,
@@ -55,7 +60,7 @@ import { tengriPowerSettingsSchema, type TengriPowerSettings } from './schemas'
 import { codexHistoryResponse } from './codex-history-stream'
 import { codexRunSchema, type TengriCodexRun } from './codex-run'
 import { parseCodexThreadPage } from './codex-threads'
-import { readCodexHistory, type CodexHistoryPage } from './codex-history'
+import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
 import { generatedImageContent } from './generated-image-content'
 import { TENGRI_UNARY_TIMEOUT_MS } from './limits'
 
@@ -428,25 +433,36 @@ export async function readCodexGeneratedImage(
 ) {
   const image = parseCodexGeneratedImagePath(path)
   if (!image) throw new TengriUnavailableError('Invalid generated image path', 400)
-  const response = await resumeCodexThread(identity, agentId, image.threadId, signal)
-  const history = await readCodexHistory(
-    response,
-    image.threadId,
-    signal,
-    (record) =>
-      new TengriUnavailableError(
-        'Generated image history is unavailable',
-        record.status === 401 || record.status === 403 ? record.status : 502,
-      ),
-  )
-  let result: ReturnType<typeof generatedImageContent>
-  try {
-    result = generatedImageContent(history.rawJson, image.path)
-  } catch {
-    throw new TengriUnavailableError('Invalid generated image', 415)
-  }
-  if (!result) throw new TengriUnavailableError('Generated image could not be found', 404)
-  return result
+  const seen = new Set<string>()
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+  let cursor: string | undefined
+  do {
+    deadline.throwIfAborted()
+    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor)
+    const history = await readCodexHistory(
+      response,
+      image.threadId,
+      deadline,
+      (record) =>
+        new TengriUnavailableError(
+          'Generated image history is unavailable',
+          record.status === 401 || record.status === 403 ? record.status : 502,
+        ),
+    )
+    try {
+      const result = generatedImageContent(history.rawJson, image.path)
+      if (result) return result
+    } catch {
+      throw new TengriUnavailableError('Invalid generated image', 415)
+    }
+    cursor = history.olderCursor
+    if (cursor) {
+      if (seen.has(cursor) || seen.size + 1 >= MAX_HISTORY_PAGES)
+        throw new TengriUnavailableError('Generated image history is unavailable', 502)
+      seen.add(cursor)
+    }
+  } while (cursor)
+  throw new TengriUnavailableError('Generated image could not be found', 404)
 }
 
 async function readFileBytes(identity: PlatformIdentity, agentId: string, filePath: string) {
@@ -466,6 +482,46 @@ async function readFileBytes(identity: PlatformIdentity, agentId: string, filePa
     contentType: stringValue(response.contentType, 'application/octet-stream'),
     revision,
   }
+}
+
+export async function readDownload(
+  identity: PlatformIdentity,
+  agentId: string,
+  filePath: string,
+  part: DownloadPart,
+  signal: AbortSignal,
+) {
+  if (!isDownloadPath(filePath)) throw new TengriUnavailableError('Choose a file in Downloads.', 400)
+  const response = await unary<{
+    path?: string
+    content?: Uint8Array
+    revision?: string
+    download?: { offset?: number; size?: number; version?: string }
+  }>(
+    'readFile',
+    { agentId, path: filePath, download: canonicalizeProto3Request({ ...part }) },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  const content = response.content ?? new Uint8Array()
+  const info = response.download
+  if (!info) throw new TengriUnavailableError('Resume the workspace with the latest guest to download files.', 409)
+  const size = Number(info.size ?? 0)
+  const version = info.version ?? ''
+  if (
+    response.path !== filePath ||
+    Number(info.offset ?? 0) !== part.offset ||
+    !Number.isSafeInteger(size) ||
+    size < part.offset ||
+    !/^[0-9a-f]{64}$/.test(version) ||
+    (part.version && part.version !== version) ||
+    content.length !== Math.min(part.length, size - part.offset) ||
+    response.revision !== createHash('sha256').update(content).digest('hex')
+  ) {
+    throw new TengriUnavailableError('The download could not be verified. Try again.', 409)
+  }
+  return { content, version, size }
 }
 
 export async function writeFile(
@@ -703,10 +759,11 @@ export async function resumeCodexThread(
   agentId: string,
   threadId: string,
   signal: AbortSignal = new AbortController().signal,
+  cursor?: string,
 ) {
   const source = await stream(
     'resumeCodexThread',
-    { agentId, threadId },
+    { agentId, threadId, cursor },
     identity,
     NO_PRESERVED_SCALAR_DEFAULTS,
     TENGRI_UNARY_TIMEOUT_MS,
@@ -919,14 +976,75 @@ export async function resolveCodexApproval(
   await unary('resolveCodexApproval', { agentId, approvalId, runId, operationId, decision: wireDecision }, identity)
 }
 
+export async function getAppPublications(
+  identity: PlatformIdentity,
+  { agentId, preview, saved }: Extract<TengriAction, { action: 'get-app-publications' }>,
+  signal: AbortSignal,
+): Promise<AppPublications> {
+  const result = await unary<AppPublications>(
+    'getAppPublications',
+    { agentId, ...preview, saved },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return { prepared: result.prepared ?? null, published: result.published ?? [], saved: result.saved ?? undefined }
+}
+
+export async function publishApp(
+  identity: PlatformIdentity,
+  { agentId, registrationId, port, revision, expectedVersion }: Extract<TengriAction, { action: 'publish-app' }>,
+  signal: AbortSignal,
+) {
+  return unary<AppPublication>(
+    'publishApp',
+    { agentId, registrationId, port, revision, expectedVersion },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+}
+
+export async function unpublishApp(
+  identity: PlatformIdentity,
+  { agentId, appKey, expectedVersion }: Extract<TengriAction, { action: 'unpublish-app' }>,
+  signal: AbortSignal,
+) {
+  await unary('unpublishApp', { agentId, appKey, expectedVersion }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+}
+
+export async function findPreviewApps(
+  identity: PlatformIdentity,
+  { agentId, registrationId, includeDevServers }: Extract<TengriAction, { action: 'find-preview-apps' }>,
+  signal: AbortSignal,
+) {
+  const result = await unary<{ ports: number[]; snapshot: string; path: string; registrationId: string }>(
+    'findPreviewApps',
+    { agentId, registrationId, includeDevServers },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return {
+    ports: result.ports ?? [],
+    snapshot: result.snapshot ?? '',
+    path: result.path || '/',
+    registrationId: result.registrationId || '',
+  }
+}
+
 export async function issuePreviewSession(
   identity: PlatformIdentity,
-  agentId: string,
-  port: number,
-  path: string,
-  fragment: string,
+  { agentId, port, path, fragment, windowId, renewal }: Extract<TengriAction, { action: 'preview-session' }>,
+  signal: AbortSignal,
 ): Promise<TengriPreviewSession> {
-  const response = await unary<RawRecord>('issuePreviewSession', { agentId, port, path, fragment }, identity)
+  const response = await unary<RawRecord>(
+    'issuePreviewSession',
+    { agentId, port, path, fragment, windowId, renewal },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
   return {
     id: stringValue(response.id),
     launchUrl: stringValue(response.launchUrl),
@@ -1308,6 +1426,13 @@ function mapGrpcError(error: grpc.ServiceError, methodName: string) {
       }
       return new TengriUnavailableError('Tengri request cannot be completed in the current state', 412)
     case grpc.status.RESOURCE_EXHAUSTED:
+      if (methodName === 'resumeCodexThread' && error.details === 'Conversation history exceeded its byte limit') {
+        return new TengriUnavailableError(
+          'This conversation page is too large to load.',
+          502,
+          'conversation_history_invalid',
+        )
+      }
       if (methodName === 'createAgent') {
         return new TengriUnavailableError(
           'All six workspace slots are occupied. Existing workspaces are retained until their owners delete them. Try again when a slot becomes available.',

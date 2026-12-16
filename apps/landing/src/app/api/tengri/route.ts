@@ -8,6 +8,10 @@ import {
   createTerminal,
   deleteAgent,
   deleteFile,
+  findPreviewApps,
+  getAppPublications,
+  publishApp,
+  unpublishApp,
   getCodexAccount,
   getCodexLogin,
   getCodexRun,
@@ -213,7 +217,7 @@ async function runAction(request: Request) {
         result = null
         break
       case 'resume-thread':
-        return await resumeCodexThread(identity, action.agentId, action.threadId, request.signal)
+        return await resumeCodexThread(identity, action.agentId, action.threadId, request.signal, action.cursor)
       case 'send-turn':
         result = await sendCodexTurn(
           identity,
@@ -266,8 +270,21 @@ async function runAction(request: Request) {
         )
         result = null
         break
+      case 'get-app-publications':
+        result = await getAppPublications(identity, action, request.signal)
+        break
+      case 'publish-app':
+        result = await publishApp(identity, action, request.signal)
+        break
+      case 'unpublish-app':
+        await unpublishApp(identity, action, request.signal)
+        result = null
+        break
+      case 'find-preview-apps':
+        result = await findPreviewApps(identity, action, request.signal)
+        break
       case 'preview-session':
-        result = await issuePreviewSession(identity, action.agentId, action.port, action.path, action.fragment)
+        result = await issuePreviewSession(identity, action, request.signal)
         break
       case 'editor-session':
         result = await issueEditorSession(identity, action.agentId, action.windowId, action.renewal, request.signal)

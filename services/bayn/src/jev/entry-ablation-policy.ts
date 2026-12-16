@@ -1,5 +1,7 @@
 import { Result, Schema } from 'effect'
 
+import { compositeChartQuestionPolicy } from './chart-questions'
+import { hasBoxChartProtocol, hasCompositeEntryProtocol } from './protocol-features'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { strictParseOptions } from '../schemas'
@@ -8,24 +10,29 @@ import { stagedChartQuestionPolicy as retainedJevChartPolicy } from './retained-
 import { JevContractError } from './contract'
 import { EntryAblationSelection } from './entry-inference-input'
 import { JevProtocolSchema, usesJevOnlyInference, type JevProtocolMaterial } from './protocol'
-import { stagedChartQuestionPolicy as observedChartPolicy } from './retained-observed-staged-chart-questions'
-import { stagedChartQuestionPolicy as filteredChartPolicy } from './retained-filtered-staged-chart-questions'
-import { stagedChartQuestionPolicy as candidateChartPolicy } from './retained-candidate-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages,
+  retainedObservedChartStages,
+} from './retained-chart-questions'
 
-export const entryAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(stagedChartQuestionPolicy))
+const observedChartPolicy = retainedObservedChartStages.stagedChartQuestionPolicy
+const filteredChartPolicy = retainedFilteredChartStages.stagedChartQuestionPolicy
+const candidateChartPolicy = retainedCandidateChartStages.stagedChartQuestionPolicy
+
+const boxAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(stagedChartQuestionPolicy))
+const compositeAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(compositeChartQuestionPolicy))
 export const retainedJevAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(retainedJevChartPolicy))
 export const entryAblationBehaviorHash = sha256('bayn.chart-entry-ablation.behavior.v1')
 
 export const historicalAblationQuestionPolicyHash = (protocol: JevProtocolMaterial) =>
   canonicalHashV1Result(
     usesJevOnlyInference(protocol)
-      ? protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v40'
-        ? stagedChartQuestionPolicy
-        : retainedJevChartPolicy
+      ? hasCompositeEntryProtocol(protocol)
+        ? compositeChartQuestionPolicy
+        : hasBoxChartProtocol(protocol)
+          ? stagedChartQuestionPolicy
+          : retainedJevChartPolicy
       : protocol.schemaVersion === 'bayn.jev.protocol.v36' || protocol.schemaVersion === 'bayn.jev.protocol.v35'
         ? observedChartPolicy
         : protocol.schemaVersion === 'bayn.jev.protocol.v33' || protocol.schemaVersion === 'bayn.jev.protocol.v34'
@@ -37,9 +44,17 @@ export const EntryAblationPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.entry-ablation-policy.v1'),
   sharedProtocol: JevProtocolSchema,
   selectionPolicy: Schema.Enum(EntryAblationSelection),
-  questionPolicyHash: Schema.Literal(entryAblationQuestionPolicyHash),
+  questionPolicyHash: Schema.Literals([boxAblationQuestionPolicyHash, compositeAblationQuestionPolicyHash]),
   jevStage: Schema.Literal('OMITTED_BY_POLICY'),
-})
+}).check(
+  Schema.makeFilter(
+    (policy) =>
+      policy.questionPolicyHash ===
+      (hasCompositeEntryProtocol(policy.sharedProtocol)
+        ? compositeAblationQuestionPolicyHash
+        : boxAblationQuestionPolicyHash),
+  ),
+)
 export type EntryAblationPolicy = typeof EntryAblationPolicySchema.Type
 
 /** Freeze the changed selection and provider lifecycle alongside the complete shared trading protocol. */
