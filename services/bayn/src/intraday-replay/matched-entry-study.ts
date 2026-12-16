@@ -1,3 +1,4 @@
+import { hasPostStopCooldownProtocol } from '../jev/protocol-features'
 import { momentumExitDefinition } from '../strategy/repeated-momentum/policy'
 import { cryptoTakerFeeSchedule } from '../strategy/execution-model/fees'
 import { jevMarketForFeed } from '../jev/markets'
@@ -1320,12 +1321,7 @@ const evaluateMatchedEntryStudy = (raw: unknown, registered: unknown, sourceInpu
           }),
         ),
       )
-      const expectedHoldMinutes =
-        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v47'
-          ? 45
-          : 15
+      const expectedHoldMinutes = hasPostStopCooldownProtocol(protocol) ? 45 : 15
       if (
         protocol.maximumHoldingMinutes !== expectedHoldMinutes ||
         momentumExitDefinition.protectiveStopBps !== 50 ||

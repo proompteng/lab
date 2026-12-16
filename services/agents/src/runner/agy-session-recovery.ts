@@ -1,5 +1,6 @@
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
 
 import {
   AGY_CLI_RECOVERY_CAPABILITIES,
@@ -17,6 +18,8 @@ import { asNumber, asString, isRecord } from './spec'
 
 export const AGY_STATE_ARCHIVE_FORMAT = 'agents.proompteng.ai/agy-session-state/v1' as const
 const MAX_AGY_STATE_ARCHIVE_BYTES = 16 * 1024 * 1024
+const MAX_AGY_STATE_RAW_BYTES = 64 * 1024 * 1024
+const MAX_AGY_STATE_INFLATED_JSON_BYTES = 96 * 1024 * 1024
 const SQLITE_HEADER_PREFIX = 'SQLite format 3\0'
 const SAFE_AGY_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const FORBIDDEN_STATE_FILE_RE = /(?:antigravity-oauth-token|oauth|token|secret|credential|auth|\.key$|\.pem$)/i
@@ -115,6 +118,11 @@ const isInProgressStatus = (status: string | null): boolean =>
 
 const isApprovalWaitStatus = (status: string | null): boolean =>
   status === 'WAITING_FOR_APPROVAL' || status === 'WAITING_FOR_USER_INPUT' || status === 'AWAITING_APPROVAL'
+
+const AGY_BACKGROUND_TASK_STARTED_RE = /Tool is running as a background task with task id:\s*([^\s"'<>]+)/
+const AGY_BACKGROUND_TASK_FINISHED_RE =
+  /Task id "([^"]+)" finished with result:(?:\r?\nCommand exited with code (\d+)\.)?/
+const AGY_BACKGROUND_TASK_TERMINATED_RE = /Task id "([^"]+)" (?:was killed|was cancelled|was canceled|terminated)/i
 
 export const inspectAgyNativeSession = async ({
   homeDir,
@@ -236,6 +244,8 @@ export const inspectAgyNativeSession = async ({
   >()
   const approvalWaitingSteps = new Set<string>()
   const userInputWaitingSteps = new Set<string>()
+  const backgroundTaskSteps = new Map<string, string>()
+  const currentPlannerBackgroundTaskIds = new Set<string>()
   let pendingToolCallsSinceLastPlanner = 0
   let completedToolStepsSinceLastPlanner = 0
   let lastType: string | null = null
@@ -302,6 +312,7 @@ export const inspectAgyNativeSession = async ({
       lastPlannerHadToolCalls = toolCalls.length > 0
       pendingToolCallsSinceLastPlanner = toolCalls.length
       completedToolStepsSinceLastPlanner = 0
+      currentPlannerBackgroundTaskIds.clear()
       if (isInProgressStatus(entryStatus)) {
         stepStates.set(stepId, { status: 'in_progress', toolName: 'planner', kind: 'dynamicToolCall' })
       } else {
@@ -316,6 +327,47 @@ export const inspectAgyNativeSession = async ({
       lastPlannerHadToolCalls = false
       pendingToolCallsSinceLastPlanner = 0
       completedToolStepsSinceLastPlanner = 0
+      currentPlannerBackgroundTaskIds.clear()
+      continue
+    }
+
+    if (entryType === 'SYSTEM_MESSAGE') {
+      const content = asString(parsed.content)
+      if (content) {
+        const finished = AGY_BACKGROUND_TASK_FINISHED_RE.exec(content)
+        if (finished?.[1]) {
+          const bgStepId = backgroundTaskSteps.get(finished[1])
+          if (bgStepId) {
+            const existing = stepStates.get(bgStepId)
+            const exitCode = finished[2] !== undefined ? Number(finished[2]) : 0
+            if (existing) {
+              stepStates.set(bgStepId, {
+                ...existing,
+                status: Number.isSafeInteger(exitCode) && exitCode !== 0 ? 'failed' : 'completed',
+              })
+            }
+            backgroundTaskSteps.delete(finished[1])
+            if (currentPlannerBackgroundTaskIds.delete(finished[1])) {
+              completedToolStepsSinceLastPlanner += 1
+            }
+          }
+        } else {
+          const terminated = AGY_BACKGROUND_TASK_TERMINATED_RE.exec(content)
+          if (terminated?.[1]) {
+            const bgStepId = backgroundTaskSteps.get(terminated[1])
+            if (bgStepId) {
+              const existing = stepStates.get(bgStepId)
+              if (existing) {
+                stepStates.set(bgStepId, { ...existing, status: 'failed' })
+              }
+              backgroundTaskSteps.delete(terminated[1])
+              if (currentPlannerBackgroundTaskIds.delete(terminated[1])) {
+                completedToolStepsSinceLastPlanner += 1
+              }
+            }
+          }
+        }
+      }
       continue
     }
 
@@ -324,6 +376,12 @@ export const inspectAgyNativeSession = async ({
       const kind = mapAgyTranscriptToolKind(toolName)
       if (isInProgressStatus(entryStatus)) {
         stepStates.set(stepId, { status: 'in_progress', toolName, kind })
+        const content = asString(parsed.content)
+        const bgMatch = content ? AGY_BACKGROUND_TASK_STARTED_RE.exec(content) : null
+        if (bgMatch?.[1]) {
+          backgroundTaskSteps.set(bgMatch[1], stepId)
+          currentPlannerBackgroundTaskIds.add(bgMatch[1])
+        }
       } else if (entryStatus === 'FAILED' || entryStatus === 'ERROR') {
         stepStates.set(stepId, { status: 'failed', toolName, kind })
         completedToolStepsSinceLastPlanner += 1
@@ -366,7 +424,7 @@ export const inspectAgyNativeSession = async ({
         ? 'failed'
         : lastStatus === 'CANCELED' || lastStatus === 'INTERRUPTED'
           ? 'interrupted'
-          : lastType === 'PLANNER_RESPONSE' || lastStatus === 'DONE'
+          : lastType === 'PLANNER_RESPONSE' && !lastPlannerHadToolCalls && lastStatus === 'DONE'
             ? 'completed'
             : 'unknown'
 
@@ -421,10 +479,10 @@ export const exportAgyNativeSessionState = async ({
     }
     const content = await readFile(fullPath, { signal })
     totalRawBytes += content.byteLength
-    if (totalRawBytes > MAX_AGY_STATE_ARCHIVE_BYTES) {
+    if (totalRawBytes > MAX_AGY_STATE_RAW_BYTES) {
       throw new DurableSessionRecoveryError(
         'unsafe_checkpoint_payload',
-        `AGY native state exceeds maximum checkpoint size of ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
+        `AGY native state exceeds maximum raw checkpoint size of ${MAX_AGY_STATE_RAW_BYTES} bytes`,
       )
     }
     files.push({
@@ -442,12 +500,19 @@ export const exportAgyNativeSessionState = async ({
     conversationId,
     files,
   }
-  const encoded = new TextEncoder().encode(JSON.stringify(envelope))
-  if (encoded.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
-    throw new DurableSessionRecoveryError(
-      'unsafe_checkpoint_payload',
-      `Encoded AGY native state exceeds ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
-    )
+  const encodedJson = new TextEncoder().encode(JSON.stringify(envelope))
+  let body: Uint8Array = encodedJson
+  let contentType = 'application/json'
+  if (encodedJson.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
+    const compressed = gzipSync(encodedJson)
+    if (compressed.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
+      throw new DurableSessionRecoveryError(
+        'unsafe_checkpoint_payload',
+        `Compressed AGY native state exceeds ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
+      )
+    }
+    body = compressed
+    contentType = 'application/gzip'
   }
   return checkpointStore.putStateBlob(
     {
@@ -455,8 +520,8 @@ export const exportAgyNativeSessionState = async ({
       provider: 'agy-cli',
       conversationId,
       operationId,
-      body: encoded,
-      contentType: 'application/json',
+      body,
+      contentType,
     },
     signal,
   )
@@ -486,10 +551,25 @@ export const restoreAgyNativeSessionState = async ({
   }
   const rawBody = await checkpointStore.getStateBlob({ fence, ref: stateRef }, signal)
   const verifiedBody = verifyArtifactBodyIntegrity(rawBody, stateRef, 'state')
+  const isGzip =
+    (verifiedBody.byteLength >= 2 && verifiedBody[0] === 0x1f && verifiedBody[1] === 0x8b) ||
+    stateRef.contentType === 'application/gzip'
+  let decodedBytes = verifiedBody
+  if (isGzip) {
+    try {
+      decodedBytes = gunzipSync(verifiedBody, { maxOutputLength: MAX_AGY_STATE_INFLATED_JSON_BYTES })
+    } catch (error) {
+      throw new DurableSessionRecoveryError(
+        'native_state_corrupted',
+        'AGY native state gzip archive could not be decompressed safely',
+        { cause: error },
+      )
+    }
+  }
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(new TextDecoder().decode(verifiedBody))
+    parsed = JSON.parse(new TextDecoder().decode(decodedBytes))
   } catch (error) {
     throw new DurableSessionRecoveryError('native_state_corrupted', 'AGY native state archive is not valid JSON', {
       cause: error,
@@ -549,6 +629,119 @@ export const restoreAgyNativeSessionState = async ({
   }
 
   return { restoredFiles }
+}
+
+export type AgyObservedOrchestratorModels = {
+  readonly observedPlanner?: string
+  readonly observedExecutor?: string
+  readonly handoffObserved: boolean
+}
+
+const EXECUTION_HANDOFF_MARKER = 'Plan mode is off: this turn runs on the execution model'
+
+export const readAgyObservedOrchestratorModels = async ({
+  homeDir,
+  conversationId,
+  signal,
+}: {
+  readonly homeDir: string
+  readonly conversationId: string
+  readonly signal?: AbortSignal
+}): Promise<AgyObservedOrchestratorModels | null> => {
+  signal?.throwIfAborted()
+  if (!isSafeAgyConversationFileId(conversationId)) return null
+
+  const cliHome = resolveAgyCliHome(homeDir)
+  const transcriptPath = assertSafeRelativePath(
+    cliHome,
+    conversationId,
+    `brain/${conversationId}/.system_generated/logs/transcript.jsonl`,
+  )
+  const stat = await lstatOrNull(transcriptPath)
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null
+
+  let rawTranscript: string
+  try {
+    rawTranscript = await readFile(transcriptPath, { encoding: 'utf8', signal })
+  } catch {
+    return null
+  }
+
+  let observedPlanner: string | undefined
+  let observedExecutor: string | undefined
+  let handoffObserved = false
+  let inExecutionPhase = false
+  let sawPlanExitInConversation = false
+
+  for (const rawLine of rawTranscript.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const entryType = asString(parsed.type)
+    if (entryType === 'USER_INPUT') {
+      inExecutionPhase = false
+      continue
+    }
+    if (entryType === 'SYSTEM_MESSAGE') {
+      const content = asString(parsed.content) ?? ''
+      if (content.includes(EXECUTION_HANDOFF_MARKER)) {
+        inExecutionPhase = true
+        sawPlanExitInConversation = true
+      }
+      continue
+    }
+    if (entryType !== 'PLANNER_RESPONSE') continue
+
+    const model = asString(parsed.model)?.trim() || undefined
+    const toolCalls = Array.isArray(parsed.tool_calls) ? parsed.tool_calls.filter(isRecord) : []
+    const toolNames = toolCalls.map((call) => asString(call.name)).filter((name): name is string => Boolean(name))
+    const exitedPlanMode = toolNames.includes('exit_plan_mode')
+    const enteredPlanMode = toolNames.includes('enter_plan_mode')
+
+    if (!inExecutionPhase) {
+      if (
+        sawPlanExitInConversation &&
+        !exitedPlanMode &&
+        !enteredPlanMode &&
+        model &&
+        observedPlanner &&
+        model !== observedPlanner
+      ) {
+        observedExecutor ??= model
+        handoffObserved = true
+        inExecutionPhase = true
+        continue
+      }
+      if (model && (exitedPlanMode || !observedPlanner)) {
+        observedPlanner = model
+      }
+      if (exitedPlanMode) {
+        inExecutionPhase = true
+        sawPlanExitInConversation = true
+      }
+    } else {
+      if (model) {
+        observedExecutor ??= model
+        handoffObserved = true
+      }
+      if (enteredPlanMode) {
+        inExecutionPhase = false
+      }
+    }
+  }
+
+  if (!observedPlanner && !observedExecutor) return null
+  return {
+    ...(observedPlanner ? { observedPlanner } : {}),
+    ...(observedExecutor ? { observedExecutor } : {}),
+    handoffObserved,
+  }
 }
 
 export const resolveAgyRecoveryCapabilities = (options?: AgySessionRecoveryOptions) => ({

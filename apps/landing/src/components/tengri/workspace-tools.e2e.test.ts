@@ -291,10 +291,12 @@ test('sends an explicit URL once through the connected Chrome viewer', async ({ 
   const rail = (await tools.boundingBox())!
   expect(rail.x + rail.width).toBeLessThanOrEqual((await viewer.boundingBox())!.x)
   await page.setViewportSize({ width: 365, height: 780 })
-  await expect.poll(() => viewer.evaluate((el) => el.clientWidth)).toBe(1000)
-  const phone = (await viewer.boundingBox())!
-  expect(phone.width).toBeCloseTo((await pane.boundingBox())!.width, -1)
-  expect(phone.y + phone.height).toBeLessThanOrEqual((await tools.boundingBox())!.y)
+  await expect(async () => {
+    expect(await viewer.evaluate((el) => el.clientWidth)).toBe(1000)
+    const phone = (await viewer.boundingBox())!
+    expect(phone.width).toBeCloseTo((await pane.boundingBox())!.width, -1)
+    expect(phone.y + phone.height).toBeLessThanOrEqual((await tools.boundingBox())!.y)
+  }).toPass({ timeout: 10_000 })
   await expect(files).toBeInViewport({ ratio: 1 })
   await expect(exactButton(tools, 'Close Browser tab')).toBeInViewport({ ratio: 1 })
   expect(sessions).toBe(1)

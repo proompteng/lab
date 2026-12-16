@@ -1,8 +1,9 @@
+import { entryScreen } from './book'
 import { Clock, Config, Data, Effect, Redacted, Result, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import { redactedHeaders } from '@/src/broker/alpaca/model'
-import { v48EquityMarketProfile } from '@/src/jev/markets'
+import { currentEquityMarketProfile, v48EquityMarketProfile } from '@/src/jev/markets'
 import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, isUtcInstant } from '@/src/schemas'
 import { utcInstantFromEpochMillisResult } from '@/src/time'
@@ -215,11 +216,88 @@ const readCredentials = Effect.gen(function* () {
   return { keyValue, secretValue }
 })
 
+const makeQuoteReader = <A>(decode: (input: unknown) => Result.Result<A, unknown>) =>
+  Effect.gen(function* () {
+    const { keyValue, secretValue } = yield* readCredentials
+    const http = yield* HttpClient.HttpClient
+    return (url: URL) =>
+      Effect.gen(function* () {
+        const request = HttpClientRequest.get(url).pipe(
+          HttpClientRequest.acceptJson,
+          HttpClientRequest.setHeader('APCA-API-KEY-ID', keyValue),
+          HttpClientRequest.setHeader('APCA-API-SECRET-KEY', secretValue),
+        )
+        const rawJson = yield* Effect.gen(function* () {
+          const response = yield* http
+            .execute(request)
+            .pipe(Effect.mapError(() => fail('transport', 'Alpaca quotes HTTP transport failed')))
+          if (response.status >= 300 && response.status <= 399) {
+            return yield* fail('status', 'Alpaca quotes redirect responses are forbidden', response.status)
+          }
+          if (response.status !== 200) {
+            return yield* fail('status', `Alpaca quotes request returned HTTP ${response.status}`, response.status)
+          }
+          return yield* response.json.pipe(
+            Effect.mapError(() => fail('decode', 'Alpaca quotes response was not valid JSON')),
+          )
+        }).pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+          Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
+        )
+        const decoded = decode(rawJson)
+        if (Result.isFailure(decoded)) {
+          return yield* fail('decode', 'Alpaca quotes response violated the expected wire schema')
+        }
+
+        return decoded.success
+      })
+  })
+
+const decodeLatest = Schema.decodeUnknownResult(
+  Schema.Struct({
+    quotes: Schema.Record(Schema.String, Schema.NullOr(WireQuoteSchema)),
+    next_page_token: Schema.optionalKey(Schema.Null),
+  }),
+)
+
+// Historical windows can be empty for several seconds after publication. Freeze the
+// snapshot we can actually read before the decision. Reject future exchange clocks.
+export const shadowIndications = Effect.fn('intraday-shadow.indications')(function* (
+  names: readonly string[],
+): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
+  const symbols = yield* Effect.fromResult(validateSymbols(names))
+  if (symbols.length === 0) return Object.freeze({})
+  const url = new URL(alpacaQuotesEndpoint + '/latest')
+  url.searchParams.set('symbols', symbols.join(','))
+  url.searchParams.set('feed', 'iex')
+  const read = yield* makeQuoteReader(decodeLatest)
+  const latest = yield* read(url)
+  const received = yield* Clock.currentTimeMillis
+  const quotes = latest.quotes
+  if (Object.keys(quotes).some((s) => !symbols.includes(s)))
+    return yield* fail('response', 'Unexpected symbol in latest IEX snapshot')
+  const after = millisecondsAsNanos(received - entryScreen.maxAgeMs),
+    through = millisecondsAsNanos(received)
+  return Object.freeze(
+    Object.fromEntries(
+      symbols.map((symbol) => {
+        const q = quotes[symbol]
+        return [symbol, q == null ? null : toEligibleShadowQuote('iex', q, intradayInstantNanos(q.t), after, through)]
+      }),
+    ),
+  )
+})
+
+// Only the exact pre-recorded timestamp may confirm a snapshot. Other updates
+// cannot fill an empty screen or retrospectively choose a better price.
+export type QuoteRead = 'forward' | Readonly<Record<string, string>>
+
 const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
   feed: Feed,
   symbols: readonly string[],
   afterMs: number,
   throughMs: number,
+  use: QuoteRead = 'forward',
 ): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
   const window = yield* Effect.fromResult(validateWindow(afterMs, throughMs))
   const uniqueSymbols = yield* Effect.fromResult(validateSymbols(symbols))
@@ -227,50 +305,28 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
     return Object.freeze({})
   }
 
-  const { keyValue, secretValue } = yield* readCredentials
-  const http = yield* HttpClient.HttpClient
+  const readPage = yield* makeQuoteReader(decodeWireQuotesPage)
   const symbolsCsv = uniqueSymbols.join(',')
   const requestedSet: ReadonlySet<string> = new Set(uniqueSymbols)
   const selected = new Map<string, ShadowQuote | null>(uniqueSymbols.map((symbol) => [symbol, null]))
   const remaining = new Set<string>(uniqueSymbols)
+  const candidateNanosBySymbol = new Map<string, bigint>()
   const lastNanosBySymbol = new Map<string, bigint>()
   const seenPageTokens = new Set<string>()
 
   let pageToken: string | null = null
   for (let pageIndex = 0; pageIndex < maxShadowQuotePages; pageIndex++) {
     const url = buildQuotesUrl(feed, symbolsCsv, window.start, window.end, pageToken)
-    const request = HttpClientRequest.get(url).pipe(
-      HttpClientRequest.acceptJson,
-      HttpClientRequest.setHeader('APCA-API-KEY-ID', keyValue),
-      HttpClientRequest.setHeader('APCA-API-SECRET-KEY', secretValue),
-    )
-    const rawJson = yield* Effect.gen(function* () {
-      const response = yield* http
-        .execute(request)
-        .pipe(Effect.mapError(() => fail('transport', 'Alpaca quotes HTTP transport failed')))
-      if (response.status >= 300 && response.status <= 399) {
-        return yield* fail('status', 'Alpaca quotes redirect responses are forbidden', response.status)
-      }
-      if (response.status !== 200) {
-        return yield* fail('status', `Alpaca quotes request returned HTTP ${response.status}`, response.status)
-      }
-      return yield* response.json.pipe(
-        Effect.mapError(() => fail('decode', 'Alpaca quotes response was not valid JSON')),
-      )
-    }).pipe(
-      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
-      Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
-    )
-    const decoded = decodeWireQuotesPage(rawJson)
-    if (Result.isFailure(decoded)) {
-      return yield* fail('decode', 'Alpaca quotes response violated the expected wire schema')
-    }
-
+    const page = yield* readPage(url)
     let pageRowCount = 0
-    for (const [symbol, wireQuotes] of Object.entries(decoded.success.quotes)) {
+    for (const [symbol, wireQuotes] of Object.entries(page.quotes)) {
       if (!requestedSet.has(symbol)) {
         return yield* fail('response', 'Alpaca quotes response contained an unrequested symbol')
       }
+      const pin = use === 'forward' ? undefined : use[symbol]
+      if (use !== 'forward' && !Schema.is(UtcSourceTimestampSchema)(pin))
+        return yield* fail('invalid-input', 'Indication requires a recorded quote instant')
+      const at = pin === undefined ? undefined : intradayInstantNanos(pin)
       let lastNanos = lastNanosBySymbol.get(symbol)
       for (const wireQuote of wireQuotes) {
         pageRowCount += 1
@@ -278,12 +334,34 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
         if (lastNanos !== undefined && quoteNanos < lastNanos) {
           return yield* fail('response', 'Alpaca quotes response timestamps were not sorted ascending')
         }
+        const tied = lastNanos === quoteNanos
         lastNanos = quoteNanos
         if (!remaining.has(symbol)) continue
+        if (use === 'forward') {
+          // A forward mark settles only after seeing a strictly later timestamp or a tie.
+          // Without a venue sequence, any equal-ns sibling voids the candidate with no fallback.
+          const candidateNanos = candidateNanosBySymbol.get(symbol)
+          if (candidateNanos !== undefined) {
+            if (quoteNanos === candidateNanos) {
+              selected.set(symbol, null)
+            }
+            candidateNanosBySymbol.delete(symbol)
+            remaining.delete(symbol)
+            continue
+          }
+        }
         const eligible = toEligibleShadowQuote(feed, wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
-        if (eligible !== null) {
-          selected.set(symbol, eligible)
-          remaining.delete(symbol)
+        if (at !== undefined) {
+          // An equal-nanosecond sibling makes the frozen price ambiguous, including across pages.
+          if (quoteNanos === at) selected.set(symbol, tied ? null : eligible)
+        } else if (eligible !== null) {
+          if (tied) {
+            selected.set(symbol, null)
+            remaining.delete(symbol)
+          } else {
+            selected.set(symbol, eligible)
+            candidateNanosBySymbol.set(symbol, quoteNanos)
+          }
         }
       }
       if (lastNanos !== undefined) {
@@ -293,7 +371,7 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
 
     if (remaining.size === 0) break
 
-    const nextPageToken = decoded.success.next_page_token ?? null
+    const nextPageToken = page.next_page_token ?? null
     if (nextPageToken === null) break
     if (pageRowCount === 0) {
       return yield* fail('pagination', 'Alpaca quotes pagination returned an empty continuation')
@@ -312,8 +390,12 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
 })
 
 // Only IEX can price a forward fill.
-export const shadowQuotes = (symbols: readonly string[], afterMs: number, throughMs: number) =>
-  readQuotes('iex', symbols, afterMs, throughMs)
+export const shadowQuotes = (
+  symbols: readonly string[],
+  afterMs: number,
+  throughMs: number,
+  use: QuoteRead = 'forward',
+) => readQuotes('iex', symbols, afterMs, throughMs, use)
 
 // Historical comparisons use the same times with a separate feed, after the embargo.
 // A busy symbol can span thousands of SIP updates within ten seconds. Read its first page independently.
@@ -329,4 +411,89 @@ export const shadowAuditQuotes = Effect.fn('intraday-shadow.audit')(function* (
     concurrency: 2,
   })
   return Object.fromEntries(books.flatMap((book) => Object.entries(book)))
+})
+
+type FillWindow = { symbol: string; first: number; last: number; instants: bigint[] }
+const paperSymbols: ReadonlySet<string> = new Set(currentEquityMarketProfile.universe)
+const priceMicros = (price: number) => {
+  const n = Math.round(price * 1_000_000)
+  return Number.isSafeInteger(n) && n > 0 && n / 1_000_000 === price ? String(n) : null
+}
+
+// Keep only the last update strictly before each fill, including conflicting timestamps
+// and withdrawals. Skipping a non-firm update would resurrect the previous quote.
+const priorTouches = (
+  symbol: string,
+  instants: readonly bigint[],
+  quotes: readonly WireQuote[],
+  afterNanos: bigint,
+  throughNanos: bigint,
+) => {
+  const selected = new Set<WireQuote>()
+  const times = quotes.map((q) => intradayInstantNanos(q.t))
+  if (times.some((n, i) => n <= afterNanos || n > throughNanos || (i > 0 && n < times[i - 1]!)))
+    return Result.fail(fail('response', 'Invalid paper fill quote ordering or range'))
+  let next = 0,
+    first = 0
+  for (const instant of instants) {
+    while (next < times.length && times[next]! < instant) {
+      if (next === 0 || times[next] !== times[next - 1]) first = next
+      next++
+    }
+    for (let i = first; i < next; i++) selected.add(quotes[i]!)
+  }
+  return Result.succeed(
+    [...selected].map((q) => {
+      const meta = { symbol, feed: 'sip' as const, at: q.t }
+      const bidMicros = priceMicros(q.bp)
+      const askMicros = priceMicros(q.ap)
+      return bidMicros !== null &&
+        askMicros !== null &&
+        toEligibleShadowQuote('sip', q, intradayInstantNanos(q.t), afterNanos, throughNanos) !== null
+        ? { ...meta, bidMicros, askMicros, bidShares: q.bs, askShares: q.as }
+        : { ...meta, bidMicros: null, askMicros: null, bidShares: 0, askShares: 0 }
+    }),
+  )
+}
+
+export const paperFillQuotes = Effect.fn('daily-sleeves.paperFillQuotes')(function* (
+  fills: readonly { readonly symbol: string; readonly at: string }[],
+) {
+  if (fills.length === 0) return []
+  const cutoff = (yield* Clock.currentTimeMillis) - 16 * 60_000
+  const windows: FillWindow[] = []
+  for (const { symbol, at } of fills.toSorted(
+    (a, b) => a.symbol.localeCompare(b.symbol) || Date.parse(a.at) - Date.parse(b.at),
+  )) {
+    const ms = Date.parse(at)
+    if (!paperSymbols.has(symbol) || !Schema.is(UtcSourceTimestampSchema)(at) || ms + 1 > cutoff)
+      return yield* fail('invalid-input', 'Unexpected or recent PAPER fill')
+    const last = windows.at(-1)
+    if (last === undefined || last.symbol !== symbol || ms - last.first > 5_000) {
+      windows.push({ symbol, first: ms, last: ms, instants: [intradayInstantNanos(at)] })
+    } else {
+      last.last = ms
+      last.instants.push(intradayInstantNanos(at))
+    }
+  }
+  if (windows.length > 96) return yield* fail('invalid-input', 'Too many paper fill windows')
+  const readPage = yield* makeQuoteReader(decodeWireQuotesPage)
+  const result = []
+  for (const [index, { symbol, first, last, instants }] of windows.entries()) {
+    if (index > 0) yield* Effect.sleep('500 millis')
+    // Include the two-second freshness boundary and the last sub-millisecond fill.
+    const window = yield* Effect.fromResult(validateWindow(first - 2001, last + 1))
+    const url = buildQuotesUrl('sip', symbol, window.start, window.end, null)
+    url.searchParams.set('limit', String(shadowQuotePageLimit))
+    const page = yield* readPage(url)
+    if (page.next_page_token != null) return yield* fail('pagination', 'Incomplete SIP fill window')
+    const rows = page.quotes[symbol] ?? []
+    if (Object.keys(page.quotes).some((k) => k !== symbol) || rows.length > shadowQuotePageLimit)
+      return yield* fail('response', 'Unexpected SIP fill book')
+    instants.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    result.push(
+      ...(yield* Effect.fromResult(priorTouches(symbol, instants, rows, window.afterNanos, window.throughNanos))),
+    )
+  }
+  return result
 })

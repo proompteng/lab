@@ -59,4 +59,32 @@ describe('agents controller immutable-spec module', () => {
 
     expect(hashAgentRunImmutableSpec(runA)).not.toBe(hashAgentRunImmutableSpec(runB))
   })
+
+  it('binds the deployment-scope annotation into specHash when present', () => {
+    const base = {
+      metadata: {
+        annotations: {
+          'agents.proompteng.ai/deployment-scope': '{"version":1,"approvedBy":"oidc:greg"}',
+        },
+      },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+      },
+    }
+    const tampered = {
+      ...base,
+      metadata: {
+        annotations: {
+          'agents.proompteng.ai/deployment-scope': '{"version":1,"approvedBy":"oidc:mallory"}',
+        },
+      },
+    }
+    const withoutScope = {
+      spec: base.spec,
+    }
+
+    expect(hashAgentRunImmutableSpec(base)).not.toBe(hashAgentRunImmutableSpec(tampered))
+    expect(hashAgentRunImmutableSpec(base)).not.toBe(hashAgentRunImmutableSpec(withoutScope))
+  })
 })

@@ -639,7 +639,7 @@ describe('Kargo direct-push GitOps contract', () => {
   })
 
   it('uses the current Kargo patch and persists Argo resource health for Stage checks', () => {
-    expect(kargoHelmElement?.version).toBe('1.12.8')
+    expect(kargoHelmElement?.version).toBe('1.12.9')
     expect(kargoHelmValues.global.systemResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global.sharedResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global).not.toHaveProperty('clusterSecretsNamespace')
@@ -781,7 +781,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const freightGitRepo = 'freightGitRepo' in contract ? contract.freightGitRepo : gitRepo
       const warehouse = warehouseMap.get(stageName)
       const sourceFromImage = contract.creationCriteria === 'image-revision'
-      expect(warehouse).toBeDefined()
+      expect(warehouse?.kind).toBe('Warehouse')
       expect(warehouse?.metadata?.namespace).toBe(projectForStage(stageName))
       expect(warehouse?.spec?.interval).toBe('1m0s')
       expect(warehouse?.spec?.freightCreationPolicy).toBe('Automatic')

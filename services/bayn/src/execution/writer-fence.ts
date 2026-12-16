@@ -42,6 +42,67 @@ export const withWriterFence = <A, E, R>(
 ): Effect.Effect<A, E | WriterFenceError, R | WriterFence> =>
   Effect.flatMap(WriterFence, (fence) => fence.transaction(effect))
 
+/** Retry only after complete rollback, before any work or finalization could have run. */
+export const retryWriterAcquisition = <A, E, R, F>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+  options: {
+    readonly stage: string
+    readonly acquisitionDelaysMs?: readonly number[]
+    readonly mapFenceError: (error: WriterFenceError, contended: boolean) => F
+    readonly finalize?: (prepared: A) => Effect.Effect<A, E, R> | undefined
+  },
+) => {
+  const delays = options.acquisitionDelaysMs ?? [50]
+  const attempt = (index: number): Effect.Effect<A, E | F, R> =>
+    Effect.suspend(() => {
+      let entered = false
+      const guarded = Effect.suspend(() => {
+        entered = true
+        return work
+      })
+      return fence.transaction(guarded, options.finalize).pipe(
+        Effect.catchCause((cause) => {
+          const [reason] = cause.reasons
+          const contended =
+            !entered &&
+            cause.reasons.length === 1 &&
+            reason !== undefined &&
+            Cause.isFailReason(reason) &&
+            reason.error instanceof WriterFenceError &&
+            reason.error.failure === 'busy' &&
+            reason.error.operation === 'transaction'
+          const delay = delays[index]
+          if (contended && delay !== undefined)
+            return Effect.sleep(delay).pipe(
+              withObservedStage(options.stage, { dependency: 'postgresql' }),
+              Effect.andThen(attempt(index + 1)),
+            )
+          return Effect.failCause(
+            Cause.map(cause, (error: E | WriterFenceError): E | F =>
+              error instanceof WriterFenceError ? options.mapFenceError(error, contended) : error,
+            ),
+          )
+        }),
+      )
+    })
+  return attempt(0)
+}
+
+// Retry the database boundary only. A cancellation request and a broker read
+// must never be repeated when persisting their receipts loses the lease.
+export const protectionWrite = <A, E, R>(
+  fence: WriterFenceService,
+  work: Effect.Effect<A, E, R>,
+  phase: 'Prepare' | 'PersistReceipt' = 'Prepare',
+) =>
+  retryWriterAcquisition(fence, work, {
+    stage: 'bayn.execution.protection-contention-backoff',
+    // A broker acknowledgement is already in hand. Allow up to two seconds of backoff for its durable write.
+    ...(phase === 'PersistReceipt' ? { acquisitionDelaysMs: [50, 100, 200, 400, 800, 450] } : {}),
+    mapFenceError: (error) => error,
+  })
+
 const unavailable = (operation: 'acquire' | 'check' | 'transaction', cause: unknown) =>
   new WriterFenceError({
     failure: 'unavailable',

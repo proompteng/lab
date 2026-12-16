@@ -464,9 +464,17 @@ const completeOpenOrders = (
     return { ...read, value: [...observed.values()] }
   })
 
-export const makeBrokerObservationCapture = Effect.gen(function* () {
+// These cursors only schedule requests. Every page must still follow its freshly validated predecessor.
+export const makeBrokerPageHints = () => ({
+  orders: [] as readonly string[],
+  readFeePages: makeFeePageReader(),
+})
+
+export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
+  pages: ReturnType<typeof makeBrokerPageHints> = makeBrokerPageHints(),
+) {
   const permit = yield* Semaphore.make(1)
-  const readFeePages = makeFeePageReader()
+  const { readFeePages } = pages
   let previous:
     | {
         readonly history: BrokerHistory
@@ -478,7 +486,6 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
-  let lastOrderPageCursors: readonly string[] = []
   return (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
@@ -587,23 +594,19 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
                 currentUtcInstant,
                 previous?.history,
                 paperActivities,
-                lastOrderPageCursors,
+                pages.orders,
                 previous?.historyHash,
                 readFeePages(fresh),
+                Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
               ),
               configuration: fresh.accountConfiguration,
-              openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
-            { concurrency: 3 },
+            { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, ...capture } = value.capture
+          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
           capturedOrderPageCursors = orderPageCursors
           capturedHistoryHash = historyHash
-          const openOrders = yield* completeOpenOrders(
-            value.openOrders,
-            capture.snapshot.history.orders,
-            fresh.orderById,
-          )
+          const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
             ...capture,
@@ -625,7 +628,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
           Effect.onExit((exit) =>
             Effect.sync(() => {
               if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
-                lastOrderPageCursors = capturedOrderPageCursors
+                pages.orders = capturedOrderPageCursors
               }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               previous =

@@ -299,12 +299,42 @@ const detectInfrastructureLossSignal = (
   return null
 }
 
+export const mapRunnerReconciliationReason = (code: string): DurableNeedsReconciliationReason => {
+  switch (code) {
+    case 'stale_writer_fence':
+    case 'fence_agent_run_mismatch':
+    case 'fence_workspace_mismatch':
+    case 'checkpoint_conflict':
+      return 'AttemptFenceConflict'
+    case 'missing_state_body':
+    case 'state_digest_mismatch':
+    case 'missing_result_body':
+    case 'result_digest_mismatch':
+    case 'missing_native_session':
+    case 'native_state_corrupted':
+    case 'native_state_unavailable':
+      return 'CheckpointBodyMissing'
+    case 'input_digest_conflict':
+    case 'provider_mismatch':
+    case 'unsafe_checkpoint_payload':
+      return 'CheckpointInputConflict'
+    default:
+      return 'InterruptedTurnNeedsReconciliation'
+  }
+}
+
 export type DurableAttemptFailureClassification =
   | {
       kind: 'infrastructure_loss'
       reason: string
       message: string
       podNames: string[]
+    }
+  | {
+      kind: 'needs_reconciliation'
+      reason: DurableNeedsReconciliationReason
+      message: string
+      runnerStatus: RunnerTerminalStatus
     }
   | {
       kind: 'terminal_failure'
@@ -410,6 +440,16 @@ export const classifyDurableAttemptFailure = async (
       conditionType: 'Cancelled',
       reason: outcome.reason,
       message: outcome.message ?? 'agent runner cancelled',
+      runnerStatus,
+    }
+  }
+
+  if (runnerStatus?.status === 'failed' && runnerStatus.reconciliationReason) {
+    return {
+      kind: 'needs_reconciliation',
+      reason: mapRunnerReconciliationReason(runnerStatus.reconciliationReason),
+      message:
+        runnerStatus.error ?? `AgentRun runner refused automatic continuation (${runnerStatus.reconciliationReason})`,
       runnerStatus,
     }
   }
