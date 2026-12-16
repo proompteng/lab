@@ -151,9 +151,10 @@ const tailwind = (today: IntradayTape, b: number) => {
   return support >= 2
 }
 
-const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
-  const { bars, first } = stock
-  if (bars[4]!.close <= first.open) return null
+// The last breakout check bounds the benchmark VWAP prefix, even when the signal was rejected.
+export const openingBreakout = (today: IntradayTape, bars: Series, through: number) => {
+  let checkedThrough = -1
+  if (bars[4]!.close <= bars[0]!.open) return { b: null, checkedThrough }
   const high = Math.max(...bars.slice(0, 5).map((bar) => bar!.high))
   for (let b = 5; b <= Math.min(through, 29); b++) {
     const bar = bars[b],
@@ -163,12 +164,18 @@ const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
       bar.close > high &&
       bar.close > sessionVwap(bars, b) &&
       bar.vwap > prior.vwap &&
-      pressure(bar) + pressure(prior) > 0 &&
-      tailwind(today, b)
-    )
-      return { b, rvol: stock.orbRvol, hedge: false }
+      pressure(bar) + pressure(prior) > 0
+    ) {
+      checkedThrough = b
+      if (tailwind(today, b)) return { b, checkedThrough }
+    }
   }
-  return null
+  return { b: null, checkedThrough }
+}
+
+const findBreakout = (today: IntradayTape, stock: Stock, through: number) => {
+  const { b } = openingBreakout(today, stock.bars, through)
+  return b === null ? null : { b, rvol: stock.orbRvol, hedge: false }
 }
 
 const findGap = (today: IntradayTape, stock: Stock, through: number) => {

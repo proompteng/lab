@@ -1475,29 +1475,45 @@ test('keeps an unavailable default visible until the user selects an available m
   await expect(tengri.getByRole('alert')).toHaveCount(0)
 })
 
-test('persists Finder changes', async ({ page }) => {
-  await visitDesktop(page)
+test('validates and persists Finder changes', async ({ page }) => {
+  const mock = await visitDesktop(page)
 
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Finder' }).click()
   const finder = desktopWindow(page, 'Finder')
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'New Folder', exact: true }).click()
-  await expect(finder.getByLabel('New folder name')).toBeFocused()
-  await finder.getByLabel('New folder name').fill('sandbox')
-  await finder.getByLabel('New folder name').press('Enter')
+  const name = finder.getByLabel('New folder name')
+  await expect(name).toBeFocused()
+  await name.fill('🐉'.repeat(64))
+  await name.press('Enter')
+  await expect(name).toHaveAccessibleDescription('Use a name no longer than 255 UTF-8 bytes')
+  expect(mock.calls('create-directory')).toHaveLength(0)
+
+  await name.fill('sandbox')
+  await name.press('Enter')
   const sandbox = finder.getByRole('button', { name: /sandbox/ })
   await sandbox.click()
+  expect(mock.calls('create-directory')).toMatchObject([{ path: '/workspace/sandbox' }])
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
   await finder.getByLabel('Rename item').fill('workspace-notes')
   await finder.getByLabel('Rename item').press('Enter')
+  await expectTengriCall(mock, 'move-file', {
+    sourcePath: '/workspace/sandbox',
+    destinationPath: '/workspace/workspace-notes',
+  })
   const renamed = finder.getByRole('button', { name: /workspace-notes/ })
   await expect(renamed).toBeVisible()
   await finder.getByRole('button', { name: 'Search files' }).click()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('workspace-notes')
+  const search = finder.getByRole('textbox', { name: 'Search files' })
+  await search.fill('workspace-notes')
+  await expectTengriCall(mock, 'search-files', { path: '/workspace', query: 'workspace-notes' })
+  await expect(finder.locator('[data-file-entry]')).toHaveCount(1)
   await expect(renamed).toBeVisible()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('')
+  await search.fill('')
+  const readme = exactButton(finder, 'README.md')
+  await expect(readme).toBeVisible()
 
   await renamed.click()
   await finder.getByRole('button', { name: 'Finder actions' }).click()
@@ -1505,7 +1521,9 @@ test('persists Finder changes', async ({ page }) => {
   const deleteDialog = page.getByRole('alertdialog', { name: 'Delete this item?' })
   await expect(deleteDialog).toContainText('workspace-notes')
   await exactButton(deleteDialog, 'Delete').click()
-  await expect(finder.getByRole('button', { name: /workspace-notes/ })).toHaveCount(0)
+  await expectTengriCall(mock, 'delete-file', { path: '/workspace/workspace-notes' })
+  await expect(readme).toBeVisible()
+  await expect(renamed).toHaveCount(0)
 })
 
 test('keeps the application menu and status controls separate on narrow viewports', async ({ page }) => {
@@ -3513,9 +3531,7 @@ test('resizes across all visible corners while keeping window controls clickable
   await expect(frame).toHaveCount(0)
 })
 
-test('magnifies the Dock without relayout and minimizes with native transform animation', async ({
-  page,
-}, testInfo) => {
+const openAnimatedDock = async (page: Page) => {
   await mockTengri(page)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/')
@@ -3531,6 +3547,11 @@ test('magnifies the Dock without relayout and minimizes with native transform an
         ),
     )
     .toBe(true)
+  return dock
+}
+
+test('magnifies the Dock without relayout under 4x CPU throttling', async ({ page }, testInfo) => {
+  const dock = await openAnimatedDock(page)
   const client = await page.context().newCDPSession(page)
   await client.send('Performance.enable')
   await client.send('Emulation.setCPUThrottlingRate', { rate: 4 })
@@ -3546,8 +3567,8 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   }
   await page.mouse.move(40, 60)
   const after = await metrics()
-  // Throttle only the measured sweeps, then check the normal window animation.
   await client.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+  await client.detach()
   const delta = Object.fromEntries(
     ['LayoutCount', 'LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration'].map((key) => {
       const start = before.get(key)
@@ -3561,8 +3582,12 @@ test('magnifies the Dock without relayout and minimizes with native transform an
     contentType: 'application/json',
   })
   expect(delta.LayoutCount).toBeLessThan(10)
+})
 
+test('minimizes with native transform animation and restores the original window bounds', async ({ page }) => {
+  const dock = await openAnimatedDock(page)
   const tengri = page.getByRole('region', { name: 'Tengri window', includeHidden: true })
+  await expect(tengri).toBeVisible()
   const wrapper = tengri.locator('..')
   const normalBounds = await tengri.boundingBox()
   const nativeTransforms = await wrapper.evaluateHandle((element) => {
@@ -3589,7 +3614,6 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   await expect.poll(() => tengri.boundingBox()).toEqual(normalBounds)
   await expect(tengri.getByRole('textbox', { name: 'Message your agent' })).toBeEnabled()
   await nativeTransforms.dispose()
-  await client.detach()
 })
 
 test('tracks the pointer during dragging without repeated desktop layout reads or release snapback', async ({

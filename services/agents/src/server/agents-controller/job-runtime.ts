@@ -1643,7 +1643,10 @@ export const submitJobRun = async (
       swarmUid: swarm?.key.uid,
       memberName: swarm?.config.member,
       runNonce: swarm ? runNonce : undefined,
-      attempt: swarm?.attempt,
+      attempt:
+        swarm?.attempt ??
+        options.durableAttempt?.attemptGeneration ??
+        options.durableWorkflowStep?.fence.attemptGeneration,
       agentRef: agentName ?? asString(readNested(agentRun, ['spec', 'agentRef', 'name'])) ?? '',
       providerResourceId: providerAuth.resourceId,
       providerAccount: providerAuth.account,

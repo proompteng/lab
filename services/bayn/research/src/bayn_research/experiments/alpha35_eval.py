@@ -430,6 +430,7 @@ def evaluate_cuda(panel: Panel, filing: np.ndarray) -> tuple[dict, dict[str, np.
         "dates": panel.dates,
         "symbols": np.asarray(panel.symbols),
         "base_returns": cost_path.cpu().numpy(),
+        "daily_turnover": turnover.reshape_as(cost_path)[..., COSTS.index(0)].T.contiguous().cpu().numpy(),
         "shy_carry_returns": carry.cpu().numpy(),
         "review": mask.cpu().numpy(),
         "review_targets": weights[:, :-1][compared_mask].cpu().numpy(),

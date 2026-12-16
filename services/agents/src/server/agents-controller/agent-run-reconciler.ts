@@ -2171,8 +2171,42 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             )
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            if (isWorkspaceClaimBindingPendingError(error)) {
+            if (
+              isWorkspaceClaimBindingPendingError(error) ||
+              (error instanceof ProviderAuthorizationError && error.status === 503)
+            ) {
               return Date.now() + 5_000
+            }
+            if (error instanceof ProviderAuthorizationError) {
+              let deniedConditions = upsertCondition(conditions, {
+                type: 'ProviderAuthorization',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+              deniedConditions = upsertCondition(deniedConditions, {
+                type: 'Recovering',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+              deniedConditions = upsertCondition(deniedConditions, {
+                type: 'Failed',
+                status: 'True',
+                reason: error.reason,
+                message,
+              })
+              await setStatus(kube, agentRun, {
+                observedGeneration,
+                runtimeRef: { ...runtimeRef, recovery: null },
+                phase: 'Failed',
+                startedAt: status.startedAt,
+                finishedAt: nowIso(),
+                conditions: deniedConditions,
+                vcs: asRecord(status.vcs) ?? undefined,
+                ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+              })
+              return
             }
             const reason = /workspace pvc/i.test(message) ? 'WorkspaceBindingBroken' : 'CheckpointInputConflict'
             await commitDurableNeedsReconciliation(reason, message)

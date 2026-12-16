@@ -14,7 +14,7 @@ import {
   type CrossAssetBenchmarkBar,
 } from './cross-asset-alpha-signal'
 import { timedCooldownIntradayAlphaFilterPolicy } from './intraday-alpha-filter'
-import { isJevProtocolV47 } from './protocol-features'
+import { hasCompositeEntryProtocol } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
@@ -129,7 +129,7 @@ export const equityRiskParityMode = (
   protocol: { readonly schemaVersion: string },
   macro?: MacroContext['long'],
 ): EntrySizingMode =>
-  isJevProtocolV47(protocol)
+  hasCompositeEntryProtocol(protocol)
     ? {
         mode: 'risk-parity',
         policy: v47RiskParityPolicy,
@@ -143,7 +143,7 @@ export const fundedRiskParityQuantity = (
   baseQuantityAtoms: bigint,
   quantityIncrementAtoms: bigint,
 ) =>
-  isJevProtocolV47(protocol) && sizingMode.positionMultiplierBps !== undefined
+  hasCompositeEntryProtocol(protocol) && sizingMode.positionMultiplierBps !== undefined
     ? applyCrossAssetPositionMultiplier({
         baseQuantityAtoms,
         quantityIncrementAtoms,

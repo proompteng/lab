@@ -2392,7 +2392,7 @@ describe('execution coordinator', () => {
       await Effect.runPromise(
         harness.provideRecovery(
           Effect.gen(function* () {
-            const captureBrokerObservation = yield* makeBrokerObservationCapture
+            const captureBrokerObservation = yield* makeBrokerObservationCapture()
             let available = true
             let snapshot = yield* captureBrokerObservation(
               fresh,

@@ -18,7 +18,7 @@ from bayn_research.data.alpha34_equities import STOCKS
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import register
-from bayn_research.experiments.alpha44_formal import formal_replays, read_json
+from bayn_research.experiments.alpha44_formal import formal_replays, pooled_daily_turnover, read_json
 from bayn_research.experiments.alpha44_formal import publish as publish_artifacts
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha49_formal import verify_audit
@@ -224,6 +224,7 @@ def evaluate(pack, inputs, cuda, registry, output):
             raise ValueError("unexpected ALPHA-50 expert width in the ALPHA-55 checkpoint")
     dates = panel.dates[WARMUP:]
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         turnover, active = verify_phase_totals(paths, dates)
         cpcv = verify_fold_evidence(paths, dates, gpu, canonical, audit=partial(audit, review_sessions=len(dates)))
         zero_fee, pooled, phase_zero, metrics, vol, distinct = compact_paths(paths, len(dates))
@@ -243,6 +244,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA55,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=policy_parameters(),

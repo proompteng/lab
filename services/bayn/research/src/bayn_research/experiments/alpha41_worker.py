@@ -329,6 +329,7 @@ def run(directory: Path) -> None:
         symbols=panel["symbols"],
         arms=LABELS,
         returns=returns.cpu().numpy(),
+        daily_turnover=traded[..., COSTS.index(0)].T.cpu().numpy(),
         carry=carry_returns[:, 0, 0].cpu().numpy(),
         active=traded[:, :, COSTS.index(5)].cpu().numpy() > 0,
         primary_weights=full[primary][full_masks[primary]].cpu().numpy(),

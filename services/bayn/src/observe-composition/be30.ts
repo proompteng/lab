@@ -15,7 +15,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPurpose } from '../jev/portfolio'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
@@ -47,7 +47,7 @@ export const advanceBe30 = (input: {
     if (
       input.openSymbolStopOrderCount !== 1 ||
       group.be30 !== undefined ||
-      !isJevProtocolV47(protocol) ||
+      !hasCompositeEntryProtocol(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       portfolio.exitRequestedAt !== null ||
       isStopProtection(protection) ||
@@ -102,6 +102,10 @@ export const advanceBe30 = (input: {
         IntradaySnapshotPurpose.ProtectionExcursion,
       ),
     )
+    const asOf = intradayInstantNanos(observedAt)
+    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
+    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
+    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
       rangeStartAt: utcInstantFromEpochMillis(start),
@@ -147,11 +151,7 @@ export const advanceBe30 = (input: {
         hold.evidence.source,
       ),
     )
-    const asOf = intradayInstantNanos(observedAt)
-    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
-    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
-    if (!fresh(intradayInstantNanos(quote.eventAt)) || !fresh(intradayInstantNanos(group.parent.evidence.observedAt)))
-      return
+    if (!fresh(intradayInstantNanos(quote.eventAt))) return
     const quantity = BigInt(group.quantityAtoms)
     const validUntil = utcInstantFromEpochMillis(
       Math.min(

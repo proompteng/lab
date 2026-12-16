@@ -28,7 +28,6 @@ import {
   ControlStudyBindingSchema,
   ControlStudyOpeningSchema,
   ControlStudyPlanSchema,
-  bindControlStudyOpeningRisk,
   prepareBoundControlStudy,
 } from './control-binding'
 import { ControlStudyFailure } from './control-portfolio'
@@ -261,28 +260,15 @@ export const bindMatchedJevReplayInputs = (
         'Matched replay materialization requires a verified original-capture source receipt and source manifest',
       )
 
-    const { study: controlStudy } = yield* prepareBoundControlStudy(
+    const { study: controlStudy, retainedOpeningRisk } = yield* prepareBoundControlStudy(
       plan,
       opening,
       boundInput.backtest.source,
       sourceReceipt,
+      pins.openingSha256,
     )
     if (!canonicalJsonEqualV1(boundInput, controlStudy.input))
       return yield* fail('Bound control:bind input differs from the pinned plan, physical opening and original source')
-
-    const { retainedOpeningRisk } = yield* bindControlStudyOpeningRisk(
-      opening,
-      plan.candidate,
-      plan.controlTemplate.backtest.build,
-      pins.openingSha256,
-      boundInput.backtest.interval.startAt,
-    )
-
-    if (
-      boundInput.backtest.retainedOpeningRisk !== undefined &&
-      !canonicalJsonEqualV1(boundInput.backtest.retainedOpeningRisk, retainedOpeningRisk)
-    )
-      return yield* fail('Bound control input retainedOpeningRisk differs from the pinned physical opening')
 
     const strategyBinding = yield* validateResearchStrategyBinding(spec.strategyBinding)
     if (

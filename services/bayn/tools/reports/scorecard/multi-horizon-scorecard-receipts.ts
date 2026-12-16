@@ -11,7 +11,7 @@ import {
   SymbolSchema,
   UtcSourceTimestampSchema as At,
 } from '@/src/schemas'
-import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { AuditEntrySleeve } from '@/tools/reports/live-profitability/evidence'
 import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
 import { Account, Bar, Orders, Positions, Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
@@ -54,7 +54,7 @@ export enum AuditAlert {
   Working = 'WORKING_ORDERS_AT_CUT',
 }
 
-const sleeve = Schema.Union([Schema.Enum(IntradayAlphaPhase), Schema.Literal('UNATTRIBUTED')])
+const sleeve = Schema.Union([AuditEntrySleeve, Schema.Literal('UNATTRIBUTED')])
 const distribution = { samples: Count, meanBps: bps, medianBps: bps }
 const Distribution = Schema.Struct(distribution)
 const metrics = {
@@ -95,7 +95,7 @@ const Position = Schema.Struct({
 })
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Enum(IntradayAlphaPhase),
+  sleeve: AuditEntrySleeve,
   symbol: SymbolSchema,
   side: Schema.Enum(OrderSide),
   quantityAtoms: UnsignedMicros,

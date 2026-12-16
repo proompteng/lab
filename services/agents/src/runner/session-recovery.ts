@@ -594,6 +594,7 @@ export const evaluateSessionRecovery = ({
   nativeState,
   resultBodyVerified = false,
   canReadAuthoritativeTurnResult = false,
+  inProcessPendingDirectiveIds = [],
 }: {
   readonly capabilities: ProviderRecoveryCapabilities
   readonly fence: DurableWriterFence
@@ -603,6 +604,7 @@ export const evaluateSessionRecovery = ({
   readonly nativeState: NativeSessionInspection | null
   readonly resultBodyVerified?: boolean
   readonly canReadAuthoritativeTurnResult?: boolean
+  readonly inProcessPendingDirectiveIds?: readonly string[]
 }): SessionRecoveryDecision => {
   validateWriterFence(fence)
   if (!operation.operationId.trim() || !SHA256_HEX_RE.test(operation.inputDigest)) {
@@ -681,10 +683,15 @@ export const evaluateSessionRecovery = ({
   }
 
   // 3. Protect unconfirmed steering deliveries across replacement.
-  if (checkpoint.steering.unconfirmedDeliveredIds.length > 0) {
+  const inProcessPendingIds = new Set(inProcessPendingDirectiveIds)
+  const unresolvedUnconfirmedDeliveries =
+    checkpoint.fence.attemptGeneration === fence.attemptGeneration
+      ? checkpoint.steering.unconfirmedDeliveredIds.filter((id) => !inProcessPendingIds.has(id))
+      : checkpoint.steering.unconfirmedDeliveredIds
+  if (unresolvedUnconfirmedDeliveries.length > 0) {
     return refuse(
       'unconfirmed_steering_delivery',
-      `Checkpoint retains ${checkpoint.steering.unconfirmedDeliveredIds.length} unconfirmed steering delivery(ies) from a previous attempt`,
+      `Checkpoint retains ${unresolvedUnconfirmedDeliveries.length} unconfirmed steering delivery(ies) from a previous attempt`,
     )
   }
 

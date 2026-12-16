@@ -1,3 +1,4 @@
+import { hasCompositeEntryProtocol } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -170,9 +171,11 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
     if (portfolio.purpose !== JevPurpose.Manage) return yield* invalid('Exit requires an accounted held position')
     if (
       portfolio.be30Command !== undefined &&
-      (protocol.schemaVersion !== 'bayn.jev.protocol.v47' || portfolio.be30Command.cycleId !== evidence.cycleId)
+      (protocol.schemaVersion === undefined ||
+        !hasCompositeEntryProtocol({ schemaVersion: protocol.schemaVersion }) ||
+        portfolio.be30Command.cycleId !== evidence.cycleId)
     )
-      return yield* invalid('BE30 protection requires the bound v47 cycle')
+      return yield* invalid('BE30 protection requires the bound composite cycle')
     if (portfolio.managedSymbol !== undefined && portfolio.managedSymbol !== evidence.symbol)
       return yield* invalid('Position evidence must manage the exact bound ETF leg')
     const state = portfolio.brokerState

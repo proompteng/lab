@@ -196,8 +196,11 @@ export const runRidgeTraining = (raw: unknown, arrivalsPath: string, receipt: Ba
           }
           let capital: ControlCapital = {
             cashMicros: prepared.input.openingCashMicros,
-            peakBrokerEquityMicros: prepared.input.openingCashMicros,
-            peakNetEquityMicros: prepared.input.openingCashMicros,
+            ...(prepared.openingRisk?.firstSession === undefined
+              ? {}
+              : { dayStartEquityMicros: prepared.openingRisk.firstSession.dayStartEquityMicros }),
+            peakBrokerEquityMicros: prepared.openingRisk?.peakEquityMicros ?? prepared.input.openingCashMicros,
+            peakNetEquityMicros: prepared.openingRisk?.peakEquityMicros ?? prepared.input.openingCashMicros,
             accruedExternalCostMicros: '0',
           }
           for (const [index, session] of prepared.brokerSessions.entries()) {

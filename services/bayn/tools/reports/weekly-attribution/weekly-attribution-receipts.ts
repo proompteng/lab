@@ -257,6 +257,16 @@ const EquityKTrancheSessionSummary = Schema.Struct({
   longCount: EquityKTrancheShadowReceiptSchema.fields.longCount,
   shortCount: EquityKTrancheShadowReceiptSchema.fields.shortCount,
   targetCount: Count,
+  wholeShares: Schema.NullOr(
+    Schema.Struct({
+      longCount: Count,
+      shortCount: Count,
+      droppedCount: Count,
+      fractionalShortCount: Count,
+      grossNotionalMicros: UnsignedMicros,
+      netNotionalMicros: Micros,
+    }),
+  ),
   audit: EquityKTrancheShadowReceiptSchema.fields.audit,
 })
 const EquityKTrancheScorecardSummary = Schema.Struct({
