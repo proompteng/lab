@@ -11,6 +11,7 @@ import {
   maxShadowQuoteWindowMs,
   shadowQuotePageLimit,
   shadowQuotes,
+  shadowIndications,
   shadowAuditQuotes,
   paperFillQuotes,
   type ShadowQuote,
@@ -132,6 +133,74 @@ const makeMockHttp = (steps: readonly ScriptedStep[]) => {
   return { client, recorded }
 }
 
+const latestAt = (mock: ReturnType<typeof makeMockHttp>, names: readonly string[]) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(throughMs)
+      return yield* shadowIndications(names).pipe(Effect.provideService(Clock.Clock, clock))
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+
+test('the live screen reads one IEX snapshot and cannot replace stale, missing, withdrawn or future prices', async () => {
+  const t = new Date(throughMs - 15).toISOString()
+  const mock = makeMockHttp([
+    {
+      body: {
+        quotes: {
+          AMD: wireQuote(t),
+          NVDA: wireQuote(new Date(throughMs - 1001).toISOString()),
+          MU: wireQuote(t, { bs: 0 }),
+          QQQ: wireQuote('2026-12-10T14:35:10.000000001Z'),
+          AVGO: wireQuote(t, { bx: 'Q' }),
+          META: wireQuote(t, { c: ['H', 'C'] }),
+        },
+      },
+    },
+  ])
+  const q = await latestAt(mock, ['AMD', 'NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA', 'AMD'])
+  expect(q['AMD']?.at).toBe(t)
+  for (const name of ['NVDA', 'MU', 'QQQ', 'AVGO', 'META', 'TSLA']) expect(q[name]).toBeNull()
+  expect(mock.recorded).toHaveLength(1)
+  const [call] = mock.recorded
+  expect(call?.url.origin + call!.url.pathname).toBe('https://data.alpaca.markets/v2/stocks/quotes/latest')
+  expect(call?.url.searchParams.get('feed')).toBe('iex')
+  expect(call?.url.searchParams.get('symbols')?.split(',').sort()).toEqual(Object.keys(q).sort())
+  expect(call?.url.searchParams.has('start')).toBe(false)
+  expect(call?.method).toBe('GET')
+  expect(call?.redirect).toBe('error')
+})
+
+test.each([
+  { quotes: { AMD: [wireQuote(new Date(throughMs).toISOString())] } },
+  { quotes: { MU: wireQuote(new Date(throughMs).toISOString()) } },
+  { quotes: {}, next_page_token: 'partial' },
+])('refuses a misrouted or partial snapshot %#', async (body) => {
+  const mock = makeMockHttp([{ body }])
+  await expect(latestAt(mock, ['AMD'])).rejects.toThrow()
+  expect(mock.recorded).toHaveLength(1)
+})
+
+test('a later quote cannot supply or change a frozen indication when the archive catches up', async () => {
+  const t = '2026-12-10T14:35:09.800Z'
+  const one = wireQuote(t)
+  const other = wireQuote('2026-12-10T14:35:09.900Z')
+  const mock = makeMockHttp([{ body: { quotes: { AMD: [one, other], QQQ: [other], MU: [one, one] } } }])
+  const confirmed = await Effect.runPromise(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: t, QQQ: t, MU: t }).pipe(
+      Effect.provideService(HttpClient.HttpClient, mock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+    ),
+  )
+  expect(confirmed['AMD']?.at).toBe(t)
+  expect(confirmed['QQQ']).toBeNull()
+  expect(confirmed['MU']).toBeNull()
+})
+
 test('the indication uses the last update across pages, including a withdrawal; a forward mark uses the first', async () => {
   const first = wireQuote('2026-12-10T14:35:00.200Z')
   const next = wireQuote('2026-12-10T14:35:00.700Z', { ap: 121 })
@@ -142,7 +211,7 @@ test('the indication uses the last update across pages, including a withdrawal; 
   ]
   const mock = makeMockHttp(steps)
   const latest = await Effect.runPromise(
-    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, 'indication').pipe(
+    shadowQuotes(['AMD', 'QQQ', 'MU'], afterMs, throughMs, { AMD: next.t, QQQ: invalid.t, MU: next.t }).pipe(
       Effect.provideService(HttpClient.HttpClient, mock.client),
       Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
     ),
@@ -455,13 +524,19 @@ describe('shadowQuotes IEX reader', () => {
     })
   })
 
-  test('stops paginating early once every requested symbol has its first eligible quote', async () => {
+  test('stops paginating early once every requested symbol is resolved past its first eligible timestamp', async () => {
     const mock = makeMockHttp([
       {
         body: {
           quotes: {
-            AMD: [wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.0, ap: 130.1 })],
-            NVDA: [wireQuote('2026-12-10T14:35:01.100Z', { bp: 140.0, ap: 140.1 })],
+            AMD: [
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.0, ap: 130.1 }),
+              wireQuote('2026-12-10T14:35:01.001Z', { bp: 130.2, ap: 130.3 }),
+            ],
+            NVDA: [
+              wireQuote('2026-12-10T14:35:01.100Z', { bp: 140.0, ap: 140.1 }),
+              wireQuote('2026-12-10T14:35:01.101Z', { bp: 140.2, ap: 140.3 }),
+            ],
           },
           next_page_token: 'unneeded-page-2',
         },
@@ -476,31 +551,55 @@ describe('shadowQuotes IEX reader', () => {
   })
 
   test('succeeds on the final allowed page when all remaining symbols resolve or pagination ends', async () => {
-    const steps: ScriptedStep[] = Array.from({ length: maxShadowQuotePages - 1 }, (_, i) => ({
-      body: {
-        quotes: {
-          AMD: [wireQuote(`2026-12-10T14:35:00.${String(i + 1).padStart(3, '0')}Z`, { bp: 130 + i, ap: 130.1 + i })],
+    const prefixSteps = (): ScriptedStep[] =>
+      Array.from({ length: maxShadowQuotePages - 1 }, (_, i) => ({
+        body: {
+          quotes: {
+            AMD: [wireQuote(`2026-12-10T14:35:00.${String(i + 1).padStart(3, '0')}Z`, { bp: 130 + i, ap: 130.1 + i })],
+          },
+          next_page_token: `tok-${i + 1}`,
         },
-        next_page_token: `tok-${i + 1}`,
-      },
-    }))
-    steps.push({
-      body: {
-        quotes: {
-          NVDA: [wireQuote('2026-12-10T14:35:09.500Z', { bp: 140.5, ap: 140.6 })],
-        },
-        next_page_token: 'extra-not-needed',
-      },
-    })
-    const mock = makeMockHttp(steps)
-    const result = await runQuotes(['AMD', 'NVDA'], afterMs, throughMs, mock.client)
+      }))
 
-    expect(mock.recorded).toHaveLength(maxShadowQuotePages)
-    expect(result['AMD']?.bid).toBe(130)
-    expect(result['NVDA']?.bid).toBe(140.5)
+    const resolvedMock = makeMockHttp([
+      ...prefixSteps(),
+      {
+        body: {
+          quotes: {
+            NVDA: [
+              wireQuote('2026-12-10T14:35:09.500Z', { bp: 140.5, ap: 140.6 }),
+              wireQuote('2026-12-10T14:35:09.501Z', { bp: 140.7, ap: 140.8 }),
+            ],
+          },
+          next_page_token: 'extra-not-needed',
+        },
+      },
+    ])
+    const resolved = await runQuotes(['AMD', 'NVDA'], afterMs, throughMs, resolvedMock.client)
+
+    expect(resolvedMock.recorded).toHaveLength(maxShadowQuotePages)
+    expect(resolved['AMD']?.bid).toBe(130)
+    expect(resolved['NVDA']?.bid).toBe(140.5)
+
+    const endedMock = makeMockHttp([
+      ...prefixSteps(),
+      {
+        body: {
+          quotes: {
+            NVDA: [wireQuote('2026-12-10T14:35:09.500Z', { bp: 140.5, ap: 140.6 })],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+    const ended = await runQuotes(['AMD', 'NVDA'], afterMs, throughMs, endedMock.client)
+
+    expect(endedMock.recorded).toHaveLength(maxShadowQuotePages)
+    expect(ended['AMD']?.bid).toBe(130)
+    expect(ended['NVDA']?.bid).toBe(140.5)
   })
 
-  test('fails distinctly when pagination exceeds maxShadowQuotePages with unresolved symbols', async () => {
+  test('fails distinctly when pagination exceeds maxShadowQuotePages with unresolved or unconfirmed symbols', async () => {
     const steps: ScriptedStep[] = Array.from({ length: maxShadowQuotePages }, (_, i) => ({
       body: {
         quotes: {
@@ -516,6 +615,23 @@ describe('shadowQuotes IEX reader', () => {
     const { error, rendered } = expectShadowQuoteError(exit)
     expect(error.reason).toBe('pagination')
     expect(rendered).not.toContain('tok-')
+
+    const unconfirmedSteps = steps.slice(0, -1)
+    unconfirmedSteps.push({
+      body: {
+        quotes: {
+          NVDA: [wireQuote('2026-12-10T14:35:09.500Z', { bp: 140.5, ap: 140.6 })],
+        },
+        next_page_token: 'tok-unconfirmed-tie-check',
+      },
+    })
+    const unconfirmedMock = makeMockHttp(unconfirmedSteps)
+    const unconfirmedExit = await runQuotesExit(['AMD', 'NVDA'], afterMs, throughMs, unconfirmedMock.client)
+
+    expect(unconfirmedMock.recorded).toHaveLength(maxShadowQuotePages)
+    const unconfirmedFailure = expectShadowQuoteError(unconfirmedExit)
+    expect(unconfirmedFailure.error.reason).toBe('pagination')
+    expect(unconfirmedFailure.rendered).not.toContain('tok-')
   })
 
   test('handles dense opening-window IEX timestamps with nanosecond precision', async () => {
@@ -585,7 +701,7 @@ describe('shadowQuotes IEX reader', () => {
     expect(expectShadowQuoteError(protoExit).error.reason).toBe('response')
   })
 
-  test('fails closed on decreasing timestamps within or across pages while allowing equal timestamps', async () => {
+  test('fails closed on decreasing timestamps within or across pages while marking equal-ns forward ties null', async () => {
     const equalMock = makeMockHttp([
       {
         body: {
@@ -600,7 +716,7 @@ describe('shadowQuotes IEX reader', () => {
       },
     ])
     const equalResult = await runQuotes(['NVDA'], afterMs, throughMs, equalMock.client)
-    expect(equalResult['NVDA']?.bid).toBe(140.1)
+    expect(equalResult['NVDA']).toBeNull()
 
     const samePageMock = makeMockHttp([
       {
@@ -634,6 +750,242 @@ describe('shadowQuotes IEX reader', () => {
     ])
     const crossPageExit = await runQuotesExit(['AMD', 'NVDA'], afterMs, throughMs, crossPageMock.client)
     expect(expectShadowQuoteError(crossPageExit).error.reason).toBe('response')
+  })
+
+  test('fails closed per symbol on same-page forward ties without falling back to later untied quotes', async () => {
+    const mock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            // Two conflicting eligible quotes at the first eligible ns, followed by a clean later quote -> null.
+            AMD: [
+              wireQuote('2026-12-10T14:35:01.000000100Z', { bp: 130.1, ap: 130.2 }),
+              wireQuote('2026-12-10T14:35:01.000000100Z', { bp: 130.5, ap: 130.6 }),
+              wireQuote('2026-12-10T14:35:02.000000000Z', { bp: 131.0, ap: 131.1 }),
+            ],
+            // Equal-ns different RFC3339 fractional formatting with different size -> null, no fallback.
+            META: [
+              wireQuote('2026-12-10T14:35:01.2Z', { bp: 600.0, bs: 2, ap: 600.1, as: 4 }),
+              wireQuote('2026-12-10T14:35:01.200000000Z', { bp: 600.0, bs: 9, ap: 600.1, as: 4 }),
+              wireQuote('2026-12-10T14:35:03.000Z', { bp: 601.0, ap: 601.1 }),
+            ],
+            // Eligible followed by withdrawal at exact same ns -> null, no fallback.
+            MU: [
+              wireQuote('2026-12-10T14:35:01.300Z', { bp: 99.1, ap: 99.2 }),
+              wireQuote('2026-12-10T14:35:01.300Z', { bp: 0, bs: 0, ap: 0, as: 0 }),
+              wireQuote('2026-12-10T14:35:02.300Z', { bp: 99.5, ap: 99.6 }),
+            ],
+            // Non-executable update followed by eligible quote at exact same ns -> null, no fallback.
+            NFLX: [
+              wireQuote('2026-12-10T14:35:01.400Z', { bp: 900.0, ap: 900.1, c: ['N'] }),
+              wireQuote('2026-12-10T14:35:01.400Z', { bp: 900.0, ap: 900.1, c: ['R'] }),
+              wireQuote('2026-12-10T14:35:02.400Z', { bp: 901.0, ap: 901.1 }),
+            ],
+            // Earlier tied ineligible-only quotes do not block a strictly later untied eligible quote.
+            NVDA: [
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 141.0, ap: 140.9 }),
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 0, bs: 0, ap: 0, as: 0 }),
+              wireQuote('2026-12-10T14:35:01.500Z', { bp: 140.5, ap: 140.6 }),
+            ],
+            // Untied first eligible quote stays valid even when a strictly later timestamp ties.
+            PLTR: [
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 70.1, ap: 70.2 }),
+              wireQuote('2026-12-10T14:35:02.000Z', { bp: 70.5, ap: 70.6 }),
+              wireQuote('2026-12-10T14:35:02.000Z', { bp: 70.8, ap: 70.9 }),
+            ],
+            // Tie at exact inclusive throughMs boundary fails closed; missing symbol stays null.
+            QQQ: [
+              wireQuote('2026-12-10T14:35:10.000Z', { bp: 520.0, ap: 520.1 }),
+              wireQuote('2026-12-10T14:35:10.000000000Z', { bp: 520.2, ap: 520.3 }),
+            ],
+            // Exact throughMs untied quote confirmed by out-of-window later timestamp stays valid.
+            SPY: [
+              wireQuote('2026-12-10T14:35:10.000Z', { bp: 590.0, ap: 590.1 }),
+              wireQuote('2026-12-10T14:35:10.000000001Z', { bp: 590.5, ap: 590.6 }),
+            ],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+
+    const result = await runQuotes(
+      ['AMD', 'META', 'MU', 'NFLX', 'NVDA', 'PLTR', 'QQQ', 'SPY', 'TSLA'],
+      afterMs,
+      throughMs,
+      mock.client,
+    )
+
+    expect(mock.recorded).toHaveLength(1)
+    expect(result).toEqual({
+      AMD: null,
+      META: null,
+      MU: null,
+      NFLX: null,
+      NVDA: { at: '2026-12-10T14:35:01.500Z', bid: 140.5, ask: 140.6, bidSize: 3, askSize: 7 },
+      PLTR: { at: '2026-12-10T14:35:01.000Z', bid: 70.1, ask: 70.2, bidSize: 3, askSize: 7 },
+      QQQ: null,
+      SPY: { at: '2026-12-10T14:35:10.000Z', bid: 590.0, ask: 590.1, bidSize: 3, askSize: 7 },
+      TSLA: null,
+    })
+  })
+
+  test('detects cross-page forward ties, confirms untied candidates on later pages, and isolates batch symbols', async () => {
+    const resolvedEarlyMock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            // Candidate ends page 1; conflicting tie starts page 2 -> must fetch page 2 and return null.
+            AMD: [wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.1, ap: 130.2 })],
+            // Confirmed untied on page 1 by strictly later row.
+            META: [
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 600.1, ap: 600.2 }),
+              wireQuote('2026-12-10T14:35:01.000000001Z', { bp: 600.3, ap: 600.4 }),
+            ],
+            // Candidate ends page 1; withdrawal at same ns starts page 2 -> null, no fallback.
+            MU: [wireQuote('2026-12-10T14:35:01.100Z', { bp: 99.1, ap: 99.2 })],
+            // Ineligible ends page 1; eligible at exact same ns starts page 2 -> null, no fallback.
+            NFLX: [wireQuote('2026-12-10T14:35:01.200Z', { bp: 900.0, ap: 900.1, c: ['L'] })],
+            // Candidate ends page 1; strictly later row starts page 2 -> confirmed untied.
+            NVDA: [wireQuote('2026-12-10T14:35:01.300Z', { bp: 140.5, ap: 140.6 })],
+          },
+          next_page_token: 'page-2',
+        },
+      },
+      {
+        body: {
+          quotes: {
+            AMD: [
+              wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.9, ap: 131.0 }),
+              wireQuote('2026-12-10T14:35:02.000Z', { bp: 131.5, ap: 131.6 }),
+            ],
+            MU: [
+              wireQuote('2026-12-10T14:35:01.100Z', { bp: 0, bs: 0, ap: 0, as: 0 }),
+              wireQuote('2026-12-10T14:35:02.100Z', { bp: 99.8, ap: 99.9 }),
+            ],
+            NFLX: [
+              wireQuote('2026-12-10T14:35:01.200Z', { bp: 900.0, ap: 900.1 }),
+              wireQuote('2026-12-10T14:35:02.200Z', { bp: 901.0, ap: 901.1 }),
+            ],
+            NVDA: [wireQuote('2026-12-10T14:35:01.300000001Z', { bp: 140.9, ap: 141.0 })],
+          },
+          next_page_token: 'unneeded-page-3',
+        },
+      },
+    ])
+
+    const resolvedEarly = await runQuotes(
+      ['AMD', 'META', 'MU', 'NFLX', 'NVDA'],
+      afterMs,
+      throughMs,
+      resolvedEarlyMock.client,
+    )
+
+    expect(resolvedEarlyMock.recorded).toHaveLength(2)
+    expect(resolvedEarly).toEqual({
+      AMD: null,
+      META: { at: '2026-12-10T14:35:01.000Z', bid: 600.1, ask: 600.2, bidSize: 3, askSize: 7 },
+      MU: null,
+      NFLX: null,
+      NVDA: { at: '2026-12-10T14:35:01.300Z', bid: 140.5, ask: 140.6, bidSize: 3, askSize: 7 },
+    })
+
+    // Non-adjacent cross-page tie plus true missing symbol across full pagination.
+    const acrossGapMock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            AMD: [wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.1, ap: 130.2 })],
+            NVDA: [wireQuote('2026-12-10T14:35:01.500Z', { bp: 140.1, ap: 140.2 })],
+          },
+          next_page_token: 'p2',
+        },
+      },
+      {
+        body: {
+          quotes: {
+            NVDA: [wireQuote('2026-12-10T14:35:02.000Z', { bp: 140.8, ap: 140.9 })],
+          },
+          next_page_token: 'p3',
+        },
+      },
+      {
+        body: {
+          quotes: {
+            AMD: [wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.7, ap: 130.8 })],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+
+    const acrossGap = await runQuotes(['AMD', 'NVDA', 'TSLA'], afterMs, throughMs, acrossGapMock.client)
+
+    expect(acrossGapMock.recorded).toHaveLength(3)
+    expect(acrossGap).toEqual({
+      AMD: null,
+      NVDA: { at: '2026-12-10T14:35:01.500Z', bid: 140.1, ask: 140.2, bidSize: 3, askSize: 7 },
+      TSLA: null,
+    })
+
+    // Strict transport/status/ordering errors while confirming a candidate on page 2 still fail closed.
+    const page2ErrorMock = makeMockHttp([
+      {
+        body: {
+          quotes: { AMD: [wireQuote('2026-12-10T14:35:01.000Z', { bp: 130.1, ap: 130.2 })] },
+          next_page_token: 'p2',
+        },
+      },
+      { status: 503 },
+    ])
+    const page2ErrorExit = await runQuotesExit(['AMD'], afterMs, throughMs, page2ErrorMock.client)
+    expect(page2ErrorMock.recorded).toHaveLength(2)
+    expect(expectShadowQuoteError(page2ErrorExit).error.reason).toBe('status')
+  })
+
+  test('preserves latest indication rules across same-page and cross-page ties and later untied updates', async () => {
+    const t1 = '2026-12-10T14:35:01.000Z'
+    const t2 = '2026-12-10T14:35:02.000Z'
+    const mock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            // Cross-page tie at latest timestamp -> null.
+            AMD: [wireQuote(t1, { bp: 130.1, ap: 130.2 })],
+            // Earlier tie recovered by strictly later untied update -> latest quote wins.
+            NVDA: [wireQuote(t1, { bp: 140.1, ap: 140.2 }), wireQuote(t1, { bp: 140.3, ap: 140.4 })],
+            // Untied quote followed by withdrawal -> null.
+            QQQ: [wireQuote(t1, { bp: 520.0, ap: 520.1 })],
+          },
+          next_page_token: 'p2',
+        },
+      },
+      {
+        body: {
+          quotes: {
+            AMD: [wireQuote(t1, { bp: 130.5, ap: 130.6 })],
+            NVDA: [wireQuote(t2, { bp: 141.0, ap: 141.1 })],
+            QQQ: [wireQuote(t2, { bp: 0, bs: 0, ap: 0, as: 0 })],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+
+    const latest = await Effect.runPromise(
+      shadowQuotes(['AMD', 'NVDA', 'QQQ', 'TSLA'], afterMs, throughMs, { AMD: t1, NVDA: t2, QQQ: t2, TSLA: t2 }).pipe(
+        Effect.provideService(HttpClient.HttpClient, mock.client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      ),
+    )
+
+    expect(mock.recorded).toHaveLength(2)
+    expect(latest).toEqual({
+      AMD: null,
+      NVDA: { at: t2, bid: 141.0, ask: 141.1, bidSize: 3, askSize: 7 },
+      QQQ: null,
+      TSLA: null,
+    })
   })
 
   test.each([
@@ -899,6 +1251,197 @@ test('consolidated marks wait for the embargo and keep non-IEX quotes out of for
   expect(result.value['AMD']?.at).toBe(t)
   expect(await runQuotes(['AMD'], afterMs, throughMs, client)).toEqual({ AMD: null })
   expect(recorded.map((r) => r.url.searchParams.get('feed'))).toEqual(['sip', 'iex'])
+})
+
+test('consolidated SIP forward audit fails closed per symbol on same-page and cross-page ties with bounded pagination', async () => {
+  const released = throughMs + 16 * 60_000
+  const t1 = '2026-12-10T14:35:00.000000031Z'
+  const t2 = '2026-12-10T14:35:00.000000099Z'
+  const t3 = '2026-12-10T14:35:01.000000000Z'
+
+  const routes = new Map<string, ScriptedStep>([
+    // Same-page SIP tie across venues followed by a clean later quote -> null, no fallback.
+    [
+      'AMD:',
+      {
+        body: {
+          quotes: {
+            AMD: [
+              wireQuote(t1, { bp: 130.1, ap: 130.2, bx: 'Q', ax: 'P' }),
+              wireQuote(t1, { bp: 130.4, ap: 130.5, bx: 'N', ax: 'Z' }),
+              wireQuote(t2, { bp: 130.8, ap: 130.9, bx: 'Q', ax: 'P' }),
+            ],
+          },
+          next_page_token: 'amd-unneeded',
+        },
+      },
+    ],
+    // Cross-page SIP tie: candidate at end of page 1, conflicting quote at start of page 2 -> null, stops before page 3.
+    [
+      'META:',
+      {
+        body: {
+          quotes: { META: [wireQuote(t1, { bp: 600.1, ap: 600.2, bx: 'Q', ax: 'P' })] },
+          next_page_token: 'meta-2',
+        },
+      },
+    ],
+    [
+      'META:meta-2',
+      {
+        body: {
+          quotes: {
+            META: [
+              wireQuote(t1, { bp: 600.5, ap: 600.6, bx: 'N', ax: 'P' }),
+              wireQuote(t3, { bp: 601.0, ap: 601.1, bx: 'Q', ax: 'P' }),
+            ],
+          },
+          next_page_token: 'meta-unneeded',
+        },
+      },
+    ],
+    // Cross-page SIP confirmation: candidate at end of page 1, later timestamp at start of page 2 -> keeps t1, stops before page 3.
+    [
+      'MU:',
+      {
+        body: {
+          quotes: { MU: [wireQuote(t1, { bp: 99.1, ap: 99.2, bx: 'Q', ax: 'P' })] },
+          next_page_token: 'mu-2',
+        },
+      },
+    ],
+    [
+      'MU:mu-2',
+      {
+        body: {
+          quotes: { MU: [wireQuote(t2, { bp: 99.4, ap: 99.5, bx: 'N', ax: 'Z' })] },
+          next_page_token: 'mu-unneeded',
+        },
+      },
+    ],
+    // Ineligible + eligible tie at same ns followed by later untied quote -> null, no fallback.
+    [
+      'NFLX:',
+      {
+        body: {
+          quotes: {
+            NFLX: [
+              wireQuote(t1, { bp: 900.0, ap: 900.1, bx: 'Q', ax: 'P', c: ['N'] }),
+              wireQuote(t1, { bp: 900.0, ap: 900.1, bx: 'Q', ax: 'P', c: ['R'] }),
+              wireQuote(t2, { bp: 901.0, ap: 901.1, bx: 'Q', ax: 'P' }),
+            ],
+          },
+          next_page_token: null,
+        },
+      },
+    ],
+    // Earlier tied ineligible-only SIP rows followed by an untied eligible row -> accepts t2 and stops on page 1.
+    [
+      'NVDA:',
+      {
+        body: {
+          quotes: {
+            NVDA: [
+              wireQuote(t1, { bp: 141.0, ap: 140.9, bx: 'Q', ax: 'P' }),
+              wireQuote(t1, { bp: 0, bs: 0, ap: 0, as: 0, bx: 'N', ax: 'P' }),
+              wireQuote(t2, { bp: 140.5, ap: 140.6, bx: 'Q', ax: 'P' }),
+              wireQuote(t3, { bp: 140.7, ap: 140.8, bx: 'N', ax: 'P' }),
+            ],
+          },
+          next_page_token: 'nvda-unneeded',
+        },
+      },
+    ],
+    // Missing SIP quote -> null.
+    ['TSLA:', { body: { quotes: { TSLA: [] }, next_page_token: null } }],
+  ])
+
+  const requestedKeys: string[] = []
+  const routedClient = HttpClient.make((request, url) =>
+    Effect.gen(function* () {
+      expect(url.searchParams.get('feed')).toBe('sip')
+      expect(url.searchParams.get('limit')).toBe('250')
+      const key = `${url.searchParams.get('symbols') ?? ''}:${url.searchParams.get('page_token') ?? ''}`
+      requestedKeys.push(key)
+      const step = routes.get(key)
+      if (step === undefined) {
+        return yield* new HttpClientError.HttpClientError({
+          reason: new HttpClientError.TransportError({
+            request,
+            description: `unexpected SIP request ${key}`,
+          }),
+        })
+      }
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(JSON.stringify(step.body), {
+          status: step.status ?? 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+    }),
+  )
+
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(released)
+      return yield* shadowAuditQuotes(['TSLA', 'NVDA', 'NFLX', 'MU', 'META', 'AMD'], afterMs, throughMs).pipe(
+        Effect.provideService(Clock.Clock, clock),
+      )
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, routedClient),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+
+  if (Exit.isFailure(exit)) throw new Error(Cause.pretty(exit.cause))
+  expect(exit.value).toEqual({
+    AMD: null,
+    META: null,
+    MU: { at: t1, bid: 99.1, ask: 99.2, bidSize: 3, askSize: 7 },
+    NFLX: null,
+    NVDA: { at: t2, bid: 140.5, ask: 140.6, bidSize: 3, askSize: 7 },
+    TSLA: null,
+  })
+  expect(requestedKeys.sort()).toEqual(['AMD:', 'META:', 'META:meta-2', 'MU:', 'MU:mu-2', 'NFLX:', 'NVDA:', 'TSLA:'])
+
+  // Bounded SIP pagination fails closed if a candidate cannot be confirmed within maxShadowQuotePages.
+  const boundedSteps: ScriptedStep[] = [
+    ...Array.from({ length: maxShadowQuotePages - 1 }, (_, i) => ({
+      body: {
+        quotes: {
+          AMD: [wireQuote(`2026-12-10T14:35:00.${String(i + 1).padStart(3, '0')}Z`, { bs: 0, bx: 'Q', ax: 'P' })],
+        },
+        next_page_token: `sip-tok-${i + 1}`,
+      },
+    })),
+    {
+      body: {
+        quotes: {
+          AMD: [wireQuote('2026-12-10T14:35:09.500Z', { bp: 130.5, ap: 130.6, bx: 'Q', ax: 'P' })],
+        },
+        next_page_token: 'sip-tok-overflow',
+      },
+    },
+  ]
+  const boundedMock = makeMockHttp(boundedSteps)
+  const boundedExit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      yield* clock.setTime(released)
+      return yield* shadowAuditQuotes(['AMD'], afterMs, throughMs).pipe(Effect.provideService(Clock.Clock, clock))
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, boundedMock.client),
+      Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+      Effect.scoped,
+    ),
+  )
+  expect(boundedMock.recorded).toHaveLength(maxShadowQuotePages)
+  const boundedFailure = expectShadowQuoteError(boundedExit)
+  expect(boundedFailure.error.reason).toBe('pagination')
+  expect(boundedFailure.rendered).not.toContain('sip-tok-')
 })
 
 const readTouches = async (

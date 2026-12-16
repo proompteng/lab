@@ -70,7 +70,7 @@ describeRestate('intraday shadow close', () => {
       now: day.openMs - 10_000,
       revision,
     })
-    const requests: [number, number][] = []
+    const requests: [string, number, number][] = []
     const unexpected = async (): Promise<never> => {
       throw new Error('Unexpected market access')
     }
@@ -84,11 +84,15 @@ describeRestate('intraday shadow close', () => {
       ],
       bars: unexpected,
       closes: unexpected,
+      indications: unexpected,
       quotes: unexpected,
-      audit: async (_names, at, end) => {
-        requests.push([at, end])
-        if (requests.length === 2) throw new ShadowQuoteError({ reason: 'transport', message: 'transient read' })
-        return quotes(at)
+      audit: async (names, at, end) => {
+        expect(names).toHaveLength(1)
+        const name = names[0]!
+        requests.push([name, at, end])
+        if (requests.length === 4)
+          throw new ShadowQuoteError({ reason: 'status', status: 429, message: 'rate limited hedge' })
+        return { [name]: quotes(at)[name]! }
       },
     }
     const handlers = shadowHandlers(market)
@@ -101,6 +105,7 @@ describeRestate('intraday shadow close', () => {
           seed: async (ctx: restate.ObjectContext) => {
             ctx.set('window', { day, previous: [] })
             ctx.set('next', scheduled)
+            ctx.set('warm', { key: resultKey(day.session), hash: journal.historyHash, previousClose: {} })
             ctx.set(resultKey(day.session), journal)
             ctx.set(trialKey(day.session), { plan, close: null, failure: null })
           },
@@ -126,7 +131,13 @@ describeRestate('intraday shadow close', () => {
           expect(yield* json(route + '/status', {})).toMatchObject({
             challenge: { plan: { session: '2026-11-30', sessions: 1, blocked: null, weights: {} }, close: null },
           })
-          expect(requests).toEqual([entry, exit, exit].map((at) => [at, at! + quoteWindowMs]))
+          expect(requests).toEqual([
+            ['AMD', entry, entry! + quoteWindowMs],
+            ['QQQ', entry, entry! + quoteWindowMs],
+            ['AMD', exit, exit! + quoteWindowMs],
+            ['QQQ', exit, exit! + quoteWindowMs],
+            ['QQQ', exit, exit! + quoteWindowMs],
+          ])
         }),
       ),
     )

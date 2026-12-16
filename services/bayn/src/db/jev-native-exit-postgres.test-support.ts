@@ -6,15 +6,18 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { makeReplayInferenceBudget } from '../intraday-replay/inference-timing'
 import { expect } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
+import { Cause, Clock, Duration, Effect, Exit, Layer, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import { makeReplayInferenceTiming } from '../intraday-replay/inference-timing'
 import { makeSimulatedExecutionClock } from '../intraday-replay/clock'
 import { utcInstantFromEpochMillis } from '../time'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
-import { sourceTimestamp } from '../broker/observations'
+import { sourceTimestamp, orderObservation } from '../broker/observations'
+import * as Alpaca from '../broker/alpaca/model'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { checkResidualClose } from '../observe-composition/stop-residual.test-support'
 import { CryptoFeeTier } from '../broker/crypto-fees'
 import { CycleStore } from '../cycle/store/model'
 import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
@@ -73,9 +76,12 @@ export const nativeExitPersistence = async (
 ) => {
   const providerClock = await Effect.runPromise(Clock.clockWith(Effect.succeed))
   const short = entrySide === OrderSide.Sell
-  const lateFill = scenario === 'protection-partial-stop-late-fill'
-  const retryFence = lateFill || scenario === 'protection-partial-stop'
-  const partialStop = retryFence || scenario === 'protection-partial-stop-lost-receipt'
+  const partialTarget = scenario.startsWith('protection-partial-target')
+  const partialExit = partialTarget || scenario.startsWith('protection-partial-stop')
+  const partialStop = partialExit && !partialTarget
+  const lateFill = partialExit && scenario.endsWith('-late-fill')
+  const exhausted = partialExit && scenario.endsWith('-lease-exhausted')
+  const retryFence = partialExit && !exhausted && !scenario.endsWith('-lost-receipt')
   const fixture = short ? nativeJevFixture(undefined, undefined, true) : longFixture
   const source = fixture.portfolio.brokerState
   const material = { ...source, account: { ...source.account, cryptoFeeTier: CryptoFeeTier.Four } }
@@ -230,7 +236,7 @@ export const nativeExitPersistence = async (
         entryDocument: document,
         observedAt: new Date(Date.parse(document.createdAt) + 3 * 60_000 + 2000).toISOString(),
         ...(scenario.startsWith('protection-') ? { nativeProtection: 'strategy' as const, settleEntry: true } : {}),
-        ...(partialStop || scenario === 'protection-native-tp-keeps-coverage' || scenario === 'protection-be30'
+        ...(partialExit || scenario === 'protection-native-tp-keeps-coverage' || scenario === 'protection-be30'
           ? { completeNativeEntry: true }
           : {}),
       })
@@ -372,7 +378,7 @@ export const nativeExitPersistence = async (
         const keepNative = scenario === 'protection-native-tp-keeps-coverage'
         const exitSide = short ? OrderSide.Buy : OrderSide.Sell
         const sign = short ? -1n : 1n
-        const nativePair = keepNative || partialStop
+        const nativePair = keepNative || partialExit
         const sql = yield* PgClient.PgClient
         const fence = yield* WriterFence
         const entryId = document.orderedIntentIds[0]
@@ -380,7 +386,10 @@ export const nativeExitPersistence = async (
         if (entryId === undefined || levels === undefined)
           throw new Error('Expected an approved entry with native protection')
         const cancelAt = managed.observation.payload.observedAt
-        const cancelProviderUpdatedAt = Result.getOrThrow(sourceTimestamp(cancelAt))
+        const cancelProviderUpdatedAt = Result.getOrThrow(sourceTimestamp(cancelAt)).replace(
+          /000000Z$/,
+          partialExit && !exhausted ? '999999Z' : '000000Z',
+        )
         yield* sql`UPDATE simulated_execution_clocks SET observed_at=${cancelAt} WHERE account_id=${replayAccountId}`
         const brokerOrderId = partialStop ? 'partial-stop' : 'partial-tp-native-child'
         const eventId = '7'.repeat(64)
@@ -392,7 +401,7 @@ export const nativeExitPersistence = async (
         const parentProviderUpdatedAt = Result.getOrThrow(sourceTimestamp(entryFill.occurredAt))
         const partialPriceAtoms = partialStop
           ? String(BigInt(levels.stopLimitPriceMicros) * 1000n)
-          : keepNative
+          : nativePair
             ? String(BigInt(levels.profitLimitPriceMicros) * 1000n)
             : entryFill.priceAtoms
         const partialBasis = ((2_000_000_000n * BigInt(entryFill.priceAtoms)) / 1_000_000_000_000n).toString()
@@ -428,6 +437,37 @@ export const nativeExitPersistence = async (
         const originalQuantity = nativePair ? parent.quantityAtoms : '5000000000'
         if (originalQuantity === undefined) throw new Error('Expected native parent quantity')
         const remainingQuantity = String(BigInt(originalQuantity) - 2_000_000_000n)
+        const workingChild = (updatedAt: string, observedAt: string): Alpaca.ReadResult<Alpaca.Order> => ({
+          evidence: { status: 200, observedAt, requestId: 'child-by-id', contentHash: '5'.repeat(64) },
+          value: {
+            accountId: replayAccountId,
+            brokerOrderId,
+            clientOrderId: 'partial-tp-native-child',
+            symbol: 'AAPL',
+            assetId: 'aapl',
+            assetClass: Alpaca.AssetClass.UsEquity,
+            orderClass: Alpaca.OrderClass.Simple,
+            orderType: partialStop ? Alpaca.OrderType.StopLimit : Alpaca.OrderType.Limit,
+            timeInForce: Alpaca.TimeInForce.Day,
+            createdAt: cancelAt,
+            side: short ? Alpaca.OrderSide.Buy : Alpaca.OrderSide.Sell,
+            quantityAtoms: originalQuantity,
+            filledQuantityAtoms: '2000000000',
+            status: Alpaca.OrderStatus.PartiallyFilled,
+            extendedHours: false,
+            limitPriceMicros: partialStop ? levels.stopLimitPriceMicros : levels.profitLimitPriceMicros,
+            ...(partialStop ? { stopPriceMicros: levels.stopPriceMicros } : {}),
+            updatedAt,
+            observedAt,
+          },
+        })
+        const childContentHash = (updatedAt: string, observedAt: string) => {
+          const { value, evidence } = workingChild(updatedAt, observedAt)
+          return Result.getOrThrow(
+            orderObservation({ ...value, parentBrokerOrderId: parent.brokerOrderId }, evidence, entryId),
+          ).contentHash
+        }
+        let acknowledgedAt = cancelAt
         yield* sql.withTransaction(
           Effect.gen(function* () {
             if (nativePair) {
@@ -444,7 +484,7 @@ export const nativeExitPersistence = async (
             }
             yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
           source_event_id,source_sequence,occurred_at,observed_at) VALUES (${eventId},'bayn.paper-broker-event.v1',
-          ${eventId},'ORDER','ALPACA',${replayAccountId},${`order:${brokerOrderId}:${cancelProviderUpdatedAt}`},100,${cancelAt},${cancelAt})`
+          ${partialExit ? childContentHash(cancelProviderUpdatedAt, cancelAt) : eventId},'ORDER','ALPACA',${replayAccountId},${`order:${brokerOrderId}:${cancelProviderUpdatedAt}`},100,${cancelAt},${cancelAt})`
             yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
           symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,parent_broker_order_id,
           broker_updated_at)
@@ -480,21 +520,23 @@ export const nativeExitPersistence = async (
           limitPriceMicros: levels.stopLimitPriceMicros,
           stopPriceMicros: levels.stopPriceMicros,
         }
-        const canceledTarget = {
-          ...parent,
-          brokerOrderId: 'target',
-          clientOrderId: 'target',
-          parentBrokerOrderId: parent.brokerOrderId,
-          intentId: entryId,
-          side: exitSide,
-          orderType: OrderType.Limit,
-          timeInForce: TimeInForce.Day,
-          status: OrderStatus.Canceled,
-          quantityAtoms: originalQuantity,
-          filledQuantityAtoms: '0',
-          limitPriceMicros: levels.profitLimitPriceMicros,
-          observedAt: cancelAt,
-        }
+        const canceledSibling = partialTarget
+          ? { ...remainingStop, quantityAtoms: originalQuantity, status: OrderStatus.Canceled }
+          : {
+              ...parent,
+              brokerOrderId: 'target',
+              clientOrderId: 'target',
+              parentBrokerOrderId: parent.brokerOrderId,
+              intentId: entryId,
+              side: exitSide,
+              orderType: OrderType.Limit,
+              timeInForce: TimeInForce.Day,
+              status: OrderStatus.Canceled,
+              quantityAtoms: originalQuantity,
+              filledQuantityAtoms: '0',
+              limitPriceMicros: levels.profitLimitPriceMicros,
+              observedAt: cancelAt,
+            }
         const residualPositions = (disposal: bigint, observedAt: string) =>
           closeFacts.brokerState.positions.map((position) => {
             const remaining = sign * (BigInt(originalQuantity) - disposal)
@@ -520,7 +562,7 @@ export const nativeExitPersistence = async (
           orders: [
             ...closeFacts.brokerState.orders,
             child,
-            ...(keepNative ? [remainingStop] : partialStop ? [canceledTarget] : []),
+            ...(keepNative ? [remainingStop] : partialExit ? [canceledSibling] : []),
           ],
         }
         const pendingHash = Result.getOrThrow(reconciledStateHash(pendingMaterial))
@@ -553,7 +595,10 @@ export const nativeExitPersistence = async (
           transaction: (effect, finalize) =>
             Effect.suspend(() => {
               fenceCalls += 1
-              if (retryFence && (fenceCalls === 1 || fenceCalls === 3))
+              if (
+                (retryFence && (fenceCalls === 1 || (fenceCalls >= 3 && fenceCalls <= 8))) ||
+                (exhausted && fenceCalls >= 2)
+              )
                 return Effect.fail(
                   new WriterFenceError({ failure: 'busy', operation: 'transaction', message: 'competing heartbeat' }),
                 )
@@ -589,11 +634,11 @@ export const nativeExitPersistence = async (
           }),
         )
         const mutations = yield* MutationStore
-        const makeProgram = (store: typeof cancelStore, writer: WriterFenceService) =>
+        const makeProgram = (store: typeof cancelStore, writer: WriterFenceService, read: BrokerReadShape = broker) =>
           Result.getOrThrow(
             makeExecutionProgram(authority, {
               brokerStateCache: makeBrokerStateCache(replayAccountId, nativeInput.authorityGenerationHash),
-              brokerRead: broker,
+              brokerRead: read,
               brokerMutation: {
                 submit: () => Effect.die('Protection cancellation cannot submit an order'),
                 cancel: (orderId) =>
@@ -609,7 +654,7 @@ export const nativeExitPersistence = async (
                         requestId: 'partial-tp-cancel',
                         status: 204,
                         contentHash: Result.getOrThrow(canonicalHashV1Result(null)),
-                        observedAt: cancelAt,
+                        observedAt: acknowledgedAt,
                       },
                     }
                   }),
@@ -629,25 +674,26 @@ export const nativeExitPersistence = async (
           )
         const advance = (program: ReturnType<typeof makeProgram>, facts: ReconciliationPassResult, closeDue = false) =>
           advancePositionProtection({
-            input: keepNative
-              ? {
-                  ...closeRequest.input,
-                  intradayMarketData: {
-                    ...marketData,
-                    loadSnapshot: (query) =>
-                      Effect.succeed(
-                        streamingFixtureFromRaw(
-                          makeIntradayMomentumTestSnapshot(
-                            fixture.protocol,
-                            { ...query, archiveWatermarks: [] },
-                            { AAPL: 0.002 },
-                          ),
-                          query,
-                        ).snapshot,
-                      ),
-                  },
-                }
-              : closeRequest.input,
+            input:
+              keepNative || partialTarget
+                ? {
+                    ...closeRequest.input,
+                    intradayMarketData: {
+                      ...marketData,
+                      loadSnapshot: (query) =>
+                        Effect.succeed(
+                          streamingFixtureFromRaw(
+                            makeIntradayMomentumTestSnapshot(
+                              fixture.protocol,
+                              { ...query, archiveWatermarks: [] },
+                              { AAPL: 0.002 },
+                            ),
+                            query,
+                          ).snapshot,
+                        ),
+                    },
+                  }
+                : closeRequest.input,
             cycle,
             document,
             protocol: fixture.protocol,
@@ -666,17 +712,33 @@ export const nativeExitPersistence = async (
           const reconciliation = { ...next.reconciliation, expectedHash: hash, observedHash: hash }
           return { ...facts, brokerState: { ...next, reconciliation }, report: { ...facts.report, reconciliation } }
         }
-        if (partialStop) {
+        if (partialExit) {
           const stale = new Date(Date.parse(cancelAt) - closeRequest.policy.maxBrokerStateAgeMs).toISOString()
           const pending = pendingFacts.brokerState
           const other = {
-            ...canceledTarget,
+            ...canceledSibling,
             brokerOrderId: 'other-exit',
             clientOrderId: 'other-exit',
             intentId: 'c'.repeat(64),
             status: OrderStatus.New,
           }
           for (const change of [
+            ...(partialTarget
+              ? [
+                  { orders: pending.orders.filter((order) => order !== canceledSibling) },
+                  { orders: [...pending.orders, { ...canceledSibling, brokerOrderId: 'duplicate-stop' }] },
+                  {
+                    orders: pending.orders.map((order) =>
+                      order === canceledSibling ? { ...order, parentBrokerOrderId: 'foreign' } : order,
+                    ),
+                  },
+                  {
+                    orders: pending.orders.map((order) =>
+                      order === canceledSibling ? { ...order, observedAt: stale } : order,
+                    ),
+                  },
+                ]
+              : []),
             { positionsObservedAt: stale, positions: pending.positions.map((v) => ({ ...v, observedAt: stale })) },
             { ordersObservedAt: new Date(Date.parse(cancelAt) + 1).toISOString() },
             {
@@ -685,6 +747,8 @@ export const nativeExitPersistence = async (
               ),
             },
             { positions: pending.positions.map((p) => ({ ...p, observedAt: stale })) },
+            { positions: [], ordersObservedAt: stale },
+            { positions: [], orders: [...pending.orders, other] },
             { orders: [...pending.orders, other] },
             {
               orders: pending.orders.map((o) =>
@@ -692,17 +756,46 @@ export const nativeExitPersistence = async (
               ),
             },
           ]) {
-            const held = yield* advance(makeProgram(yield* IntentStore, fence), changedFacts(pendingFacts, change))
-            expect(held).toMatchObject({
-              _tag: 'Step',
-              step: { _tag: 'Wait', waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
-            })
+            for (const closeDue of [false, true]) {
+              const held = yield* advance(
+                makeProgram(yield* IntentStore, fence),
+                changedFacts(pendingFacts, change),
+                closeDue,
+              )
+              expect(held).toMatchObject({
+                _tag: 'Step',
+                step: { _tag: 'Wait', waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+              })
+            }
           }
           expect(fenceCalls).toBe(0)
+          const cancels: string[] = []
+          const verifyCancel = {
+            ...makeProgram(yield* IntentStore, fence),
+            cancelProtectionOrder: (_intent: string, id: string) =>
+              Effect.sync(() => {
+                cancels.push(id)
+                return { _tag: 'NotEligible' } as const
+              }),
+          }
+          for (const positions of [
+            [],
+            pending.positions.map((p) => ({ ...p, quantityAtoms: String(-BigInt(p.quantityAtoms)) })),
+          ]) {
+            for (const closeDue of [false, true]) {
+              const decision = yield* advance(verifyCancel, changedFacts(pendingFacts, { positions }), closeDue)
+              expect(decision).toMatchObject({
+                _tag: 'Step',
+                step: { _tag: 'Wait', waitReason: 'PROTECTION_CANCEL_PENDING' },
+              })
+            }
+          }
+          expect(cancels).toEqual(Array(4).fill(brokerOrderId))
           expect(brokerCalls).toBe(0)
         }
         const work = advance(makeProgram(cancelStore, cancelFence), pendingFacts)
         const clock = yield* Clock.clockWith(Effect.succeed)
+        const backoff: number[] = []
         const first = yield* work.pipe(
           Effect.provideService(Clock.Clock, {
             currentTimeMillis: clock.currentTimeMillis,
@@ -711,7 +804,11 @@ export const nativeExitPersistence = async (
             currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
             monotonicTimeNanos: clock.monotonicTimeNanos,
             monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-            sleep: (duration) => providerClock.sleep(duration),
+            sleep: (duration) => {
+              if (!partialExit) return providerClock.sleep(duration)
+              backoff.push(Duration.toMillis(duration))
+              return Effect.void
+            },
           }),
         )
         if (keepNative) {
@@ -736,7 +833,8 @@ export const nativeExitPersistence = async (
           ])
           return
         }
-        expect(fenceCalls).toBe(retryFence ? 4 : 2)
+        if (retryFence || exhausted) expect(backoff).toEqual([...(retryFence ? [50] : []), 50, 100, 200, 400, 800, 450])
+        expect(fenceCalls).toBe(retryFence ? 9 : exhausted ? 8 : 2)
         expect(first._tag).toBe(
           retryFence || scenario === 'protection-committed-ack-loss' ? 'PostMutationReconciliation' : 'Step',
         )
@@ -785,7 +883,7 @@ export const nativeExitPersistence = async (
                   expect(
                     yield* recoveredSql`SELECT count(*)::integer AS count FROM autonomous_cycle_paper_closures`,
                   ).toEqual([{ count: 0 }])
-                  if (partialStop) {
+                  if (partialExit) {
                     const admit = (at: string) =>
                       recoveredStore.beginProtectionCancel(entryId, brokerOrderId, at, undefined)
                     const check = (elapsed: number, number: number, providerStale = false) =>
@@ -802,7 +900,7 @@ export const nativeExitPersistence = async (
                             Effect.gen(function* () {
                               yield* recoveredSql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
                           source_event_id,source_sequence,occurred_at,observed_at) VALUES (${id},'bayn.paper-broker-event.v1',
-                          ${id},'ORDER','ALPACA',${replayAccountId},${'order:' + brokerOrderId + ':' + updated},${101 + number},${updated},${now})`
+                          ${childContentHash(updated, now)},'ORDER','ALPACA',${replayAccountId},${'order:' + brokerOrderId + ':' + updated},${101 + number},${updated},${now})`
                               yield* recoveredSql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
                           symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,parent_broker_order_id,broker_updated_at)
                           SELECT ${id},account_id,schema_version,broker_order_id,client_order_id,intent_id,
@@ -813,11 +911,93 @@ export const nativeExitPersistence = async (
                         return (yield* admit(now))._tag
                       })
                     const blocked = accepted ? 'Accepted' : 'PendingUnknown'
+                    expect(yield* check(4999, 0)).toBe(blocked)
                     expect(yield* check(5000, 0)).toBe(blocked)
-                    expect(yield* check(5000, 1, true)).toBe(blocked)
-                    expect(yield* check(5000, 2)).toBe(accepted ? 'Accepted' : 'New')
+                    if (!exhausted) {
+                      expect(yield* check(5000, 1, true)).toBe(blocked)
+                      expect(yield* check(5000, 2)).toBe(blocked)
+                    }
                     if (!accepted) {
-                      expect(yield* check(10000, 3)).toBe('PendingUnknown')
+                      const now = utcInstantFromEpochMillis(Date.parse(cancelAt) + 5_000)
+                      const updatedAt = exhausted ? cancelProviderUpdatedAt : Result.getOrThrow(sourceTimestamp(now))
+                      const working = workingChild(updatedAt, now)
+                      const writer = yield* WriterFence
+                      let reads = 0
+                      const probe = (response: ReturnType<BrokerReadShape['orderById']>) => {
+                        const read = {
+                          ...broker,
+                          orderById: (id: string) => {
+                            expect(id).toBe(brokerOrderId)
+                            reads++
+                            return response
+                          },
+                        }
+                        const store = exhausted
+                          ? {
+                              ...recoveredStore,
+                              recordProtectionCancelAccepted: (
+                                command: Parameters<typeof recoveredStore.recordProtectionCancelAccepted>[0],
+                              ) => Effect.succeed({ _tag: 'PendingUnknown', command } as const),
+                            }
+                          : recoveredStore
+                        return makeProgram(store, writer, read).cancelProtectionOrder(entryId, brokerOrderId, undefined)
+                      }
+                      for (const change of [
+                        { status: Alpaca.OrderStatus.PendingCancel },
+                        { status: Alpaca.OrderStatus.PendingReplace },
+                        { status: Alpaca.OrderStatus.Canceled },
+                        { status: Alpaca.OrderStatus.Filled },
+                        { parentBrokerOrderId: 'wrong-parent' },
+                        { brokerOrderId: 'wrong-id' },
+                        { clientOrderId: 'wrong-client' },
+                        { accountId: 'wrong-account' },
+                        { filledQuantityAtoms: '3000000000' },
+                        { limitPriceMicros: '1' },
+                        { updatedAt: utcInstantFromEpochMillis(Date.parse(cancelAt) - 1) },
+                      ]) {
+                        expect(
+                          (yield* probe(Effect.succeed({ ...working, value: { ...working.value, ...change } })))._tag,
+                        ).toBe('PendingUnknown')
+                      }
+                      for (const at of [cancelAt, utcInstantFromEpochMillis(Date.parse(now) + 1)]) {
+                        expect((yield* probe(Effect.succeed(workingChild(updatedAt, at))))._tag).toBe('PendingUnknown')
+                      }
+                      expect(
+                        (yield* probe(
+                          Effect.fail(
+                            new BrokerReadError({
+                              operation: 'order-by-id',
+                              kind: BrokerReadErrorKind.Timeout,
+                              retryable: true,
+                              message: 'lost read',
+                            }),
+                          ),
+                        ))._tag,
+                      ).toBe('PendingUnknown')
+                      expect(brokerCalls).toBe(1)
+                      expect(reads).toBe(14)
+                      // The fresh proof can expire while waiting for the writer, or another worker can get there first.
+                      const late = utcInstantFromEpochMillis(Date.parse(now) + 5000)
+                      const expired = yield* probe(
+                        recoveredSql`UPDATE simulated_execution_clocks SET observed_at=${late} WHERE account_id=${replayAccountId}`.pipe(
+                          Effect.orDie,
+                          Effect.as(working),
+                        ),
+                      )
+                      expect(expired._tag).toBe('PendingUnknown')
+                      expect(brokerCalls).toBe(1)
+                      yield* TestClock.setTime(Date.parse(late))
+                      acknowledgedAt = late
+                      const expected = exhausted ? 'PendingUnknown' : 'Accepted'
+                      const live = workingChild(updatedAt, late)
+                      const competing = probe(Effect.succeed(live))
+                      const raced = yield* probe(competing.pipe(Effect.orDie, Effect.as(live)))
+                      expect(raced._tag).toBe(expected)
+                      expect(brokerCalls).toBe(2)
+                      expect(yield* check(15000, 3)).toBe(expected)
+                      expect((yield* probe(unused))._tag).toBe(expected)
+                      expect(reads).toBe(17)
+                      expect(brokerCalls).toBe(2)
                       expect(
                         yield* recoveredSql`SELECT count(*)::integer AS n FROM native_protection_cancel_commands`,
                       ).toEqual([{ n: 2 }])
@@ -846,7 +1026,7 @@ export const nativeExitPersistence = async (
                         filledQuantityAtoms: String(disposed),
                         observedAt: publishedAt,
                       },
-                      ...(partialStop ? [{ ...canceledTarget, observedAt: publishedAt }] : []),
+                      ...(partialExit ? [{ ...canceledSibling, observedAt: publishedAt }] : []),
                     ],
                     positionsObservedAt: publishedAt,
                     ordersObservedAt: publishedAt,
@@ -896,7 +1076,7 @@ export const nativeExitPersistence = async (
                   expect(
                     yield* recoveredSql`SELECT count(*)::integer AS count FROM autonomous_cycle_paper_closures`,
                   ).toEqual([{ count: 0 }])
-                  if (partialStop) {
+                  if (partialExit) {
                     const material = publishedFacts.brokerState
                     for (const patch of [
                       {
@@ -911,7 +1091,7 @@ export const nativeExitPersistence = async (
                         orders: [
                           ...material.orders,
                           {
-                            ...canceledTarget,
+                            ...canceledSibling,
                             intentId: 'b'.repeat(64),
                             brokerOrderId: 'prior-close',
                             status: OrderStatus.PartiallyFilled,
@@ -944,7 +1124,7 @@ export const nativeExitPersistence = async (
                   const ready = yield* advance(makeProgram(recoveredStore, recoveredFence), publishedFacts)
                   if (ready._tag !== 'Ready' || ready.exitTarget === undefined)
                     throw new Error('Expected exact publication to release residual exit')
-                  if (partialStop)
+                  if (partialExit)
                     expect(ready.exitTarget).toMatchObject({
                       reason: 'PROTECTION_RELEASED',
                       evidence: {
@@ -986,6 +1166,22 @@ export const nativeExitPersistence = async (
                   expect(
                     yield* recoveredSql`SELECT count(*)::integer AS count FROM autonomous_cycle_paper_closures`,
                   ).toEqual([{ count: 1 }])
+                  if (partialExit)
+                    yield* checkResidualClose(
+                      {
+                        input: closeRequest.input,
+                        cycle,
+                        document,
+                        protocol: fixture.protocol,
+                        policy: closeRequest.policy,
+                        reconciliation: publishedFacts,
+                        capability: { _tag: 'Mutation', executionProgram: makeProgram(recoveredStore, recoveredFence) },
+                        closeDue: true,
+                        closeExpiresAt: cycle.window.executionCloseAt,
+                      },
+                      closure,
+                      (n) => residualPositions(disposed + n, closure.expiresAt),
+                    )
                   expect(brokerCalls).toBe(1)
                 }).pipe(Effect.provideService(BrokerRead, broker), Effect.provide(TestClock.layer())),
               ),

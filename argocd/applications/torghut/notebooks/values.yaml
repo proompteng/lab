@@ -3,7 +3,7 @@ fullnameOverride: torghut-notebooks
 hub:
   image:
     name: quay.io/jupyterhub/k8s-hub
-    tag: '4.4.5'
+    tag: '4.5.0'
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -36,7 +36,7 @@ hub:
         - '3333333333333333333333333333333333333333333333333333333333333333'
   extraEnv:
     TORGHUT_NOTEBOOK_IMAGE:
-      value: registry.ide-newton.ts.net/lab/torghut-notebook@sha256:2cbd916e5309a673dee09ee4cdef7c9e3d6a16e0491168c6c6889309074d2492
+      value: registry.ide-newton.ts.net/lab/torghut-notebook@sha256:2371395d9b56a0efdb8b83f93afd055ffb37e2f3b0f9d1309ca821905de3a734
     TORGHUT_HUB_COOKIE_SECRET:
       valueFrom:
         secretKeyRef:

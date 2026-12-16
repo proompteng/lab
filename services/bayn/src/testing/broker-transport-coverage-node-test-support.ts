@@ -22,15 +22,16 @@ for (const intercepted of [true, false]) {
   for (const mode of ['before-start', 'after-start', 'valid', 'rejected', 'retry-after-start'] as const) {
     const retry = mode === 'retry-after-start'
     const currentConnection = retry ? { ...connection, operationTimeoutMs: 30_000, retryAttempts: 1 } : connection
-    let calls = 0,
-      aborted = 0,
-      destroyed = 0
+    let aborted = 0
+    const pools: Undici.Dispatcher[] = []
+    const disposed = new Set<Undici.Dispatcher>()
+    const calls: number[] = []
     let signal: AbortSignal | undefined
     const spans: Tracer.Span[] = []
     const logs: Readonly<Record<string, unknown>>[] = []
     class Fixture extends Undici.Dispatcher {
       override dispatch(options: Undici.Dispatcher.DispatchOptions, handler: Undici.Dispatcher.DispatchHandler) {
-        calls++
+        calls.push(pools.indexOf(this))
         assert.equal(options.method, 'GET')
         assert.equal(options.origin, alpacaSandboxBaseUrl)
         assert.equal(
@@ -58,7 +59,7 @@ for (const intercepted of [true, false]) {
           },
         }
         if (mode !== 'before-start') handler.onRequestStart?.(controller, null)
-        if (mode === 'valid' || mode === 'rejected' || (retry && calls === 2)) {
+        if (mode === 'valid' || mode === 'rejected' || (retry && calls.length >= 2)) {
           handler.onResponseStart?.(controller, 200, mode !== 'rejected' ? { 'x-request-id': 'fixture' } : {}, 'OK')
           handler.onResponseData?.(controller, Buffer.from(retry ? '{"fractional_trading":true}' : '[]'))
           handler.onResponseEnd?.(controller, {})
@@ -66,8 +67,6 @@ for (const intercepted of [true, false]) {
         return true
       }
     }
-    const dispatcher = new Fixture()
-    if (!intercepted) Object.defineProperty(dispatcher, 'compose', { value: undefined })
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         const underlying = yield* Tracer.Tracer
@@ -76,13 +75,23 @@ for (const intercepted of [true, false]) {
           const read = retry
             ? broker.accountConfiguration.pipe(Effect.asVoid)
             : broker.marketCalendar({ start: '2026-11-11', end: '2026-11-11' }).pipe(Effect.asVoid)
-          return yield* read.pipe(Effect.exit)
+          const result = yield* read.pipe(Effect.exit)
+          // A fresh logical read starts back on the primary, even when the Effect is reused.
+          if (retry) yield* read
+          return result
         }).pipe(
           Effect.provide(
             alpacaHttpLayer(currentConnection, {
-              create: () => dispatcher,
-              destroy: async () => {
-                destroyed++
+              create: (url) => {
+                assert.equal(url.origin, connection.proxyUrl)
+                const dispatcher = new Fixture()
+                if (!intercepted) Object.defineProperty(dispatcher, 'compose', { value: undefined })
+                pools.push(dispatcher)
+                return dispatcher
+              },
+              destroy: async (dispatcher) => {
+                assert.ok(pools.includes(dispatcher) && !disposed.has(dispatcher))
+                disposed.add(dispatcher)
               },
             }),
           ),
@@ -107,8 +116,9 @@ for (const intercepted of [true, false]) {
     )
     assert.equal(attributes['broker.transport.interceptor_available'], intercepted)
     assert.equal(attributes['broker.transport.interceptor_installed'], intercepted)
-    assert.equal(calls, retry ? 2 : 1)
-    assert.equal(destroyed, 1)
+    assert.deepEqual(calls, retry ? [0, 1, 0] : [0])
+    assert.equal(pools.length, retry ? 2 : 1)
+    assert.equal(disposed.size, pools.length)
     assert.equal(Exit.isSuccess(result), mode === 'valid' || retry)
     if (mode === 'before-start' || mode === 'after-start') assert.equal(signal?.aborted, true)
     if (mode === 'after-start' || retry) assert.equal(aborted, 1)

@@ -65,6 +65,8 @@ export const makeInferenceExpenseStore = (
       'terminals',COALESCE((SELECT jsonb_agg(payload ORDER BY stage COLLATE "C") FROM jev_staged_terminal_receipts WHERE request_id=request.request_id),'[]'::jsonb),
       'skips',COALESCE((SELECT jsonb_agg(payload ORDER BY stage COLLATE "C") FROM jev_staged_skip_receipts WHERE request_id=request.request_id),'[]'::jsonb)
     )) ELSE '{}'::jsonb END`)
+  // Freeze the covered revisions before locking. Never wait on a Jev receipt writer or
+  // delete a newer revision that became visible while acquiring the cleanup lock.
   const retireCoveredSources = (requestIds?: readonly string[]) =>
     sql`
     WITH covered AS MATERIALIZED (
@@ -75,9 +77,13 @@ export const makeInferenceExpenseStore = (
       WHERE cycle.account_id = ${accountId} AND cycle.execution_session_date >= ${coverageFrom}::date
         AND ${requestIds === undefined ? sql.literal('TRUE') : sql`pending.request_id = ANY(${requestIds}::text[])`}
         AND NOT inference_expense_source_needs_quotes(pending.request_id)
+    ), unlocked AS MATERIALIZED (
+      SELECT covered.request_id, covered.revision
+      FROM covered JOIN inference_expense_source_pending AS current_source USING (request_id, revision)
+      FOR UPDATE OF current_source SKIP LOCKED
     )
-    DELETE FROM inference_expense_source_pending AS pending USING covered
-    WHERE pending.request_id = covered.request_id AND pending.revision = covered.revision
+    DELETE FROM inference_expense_source_pending AS pending USING unlocked
+    WHERE pending.request_id = unlocked.request_id AND pending.revision = unlocked.revision
   `.pipe(Effect.asVoid)
   const newSources = Effect.andThen(
     retireCoveredSources(),

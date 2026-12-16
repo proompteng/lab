@@ -291,6 +291,33 @@ describe('durable broker observations', () => {
     )
   })
 
+  test('rejects identical incomplete order cuts and recovers when the missing fill order arrives', async () => {
+    const checkedAt = '2026-12-10T16:30:00.000Z'
+    const history = observedBrokerSnapshotFixture(accountId, checkedAt, '2026-12-10T15:30:00.28267Z').snapshot.history
+    const orders = history.orders.rows.map((row) => row.value)
+    const fills = history.fills.map((row) => row.value)
+    expect(fills.length).toBeGreaterThan(0)
+    const stale = fixture({ orders: [], fills })
+    const fresh = fixture({ orders, fills })
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const rejected = yield* capture(stale.read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(rejected)).toBe(true)
+        if (Result.isFailure(rejected)) {
+          expect(brokerPollFailureAnnotations(rejected.failure)).toEqual({
+            'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+            'broker.snapshot_failure_reason': 'FillOrderMissing',
+          })
+        }
+        const recovered = yield* capture(fresh.read, { generation: 2, startedAt: checkedAt }, 15_000)
+        expect(recovered.snapshot.history.fills.map((f) => f.value)).toEqual(fills)
+        expect(recovered.snapshot.history.orders.rows.map((o) => o.value)).toEqual(orders)
+      }),
+    )
+  })
+
   test('requires a new poll cut after history changes instead of retrying the original ticket', async () => {
     const source = fixture()
     let scans = 0
@@ -1544,6 +1571,290 @@ describe('complete open broker order capture', () => {
       }),
     )
   })
+
+  const pollNow = (
+    capture: Effect.Success<ReturnType<typeof makeBrokerObservationCapture>>,
+    read: BrokerReadShape,
+    generation: number,
+    timeoutMs = 15_000,
+  ) => Effect.flatMap(currentUtcInstant, (startedAt) => capture(read, { generation, startedAt }, timeoutMs))
+
+  const drive = <A, E>(ms: number, effect: Effect.Effect<A, E>) =>
+    Effect.flatMap(Effect.forkChild(effect, { startImmediately: true }), (fiber) =>
+      TestClock.adjust(ms).pipe(Effect.andThen(Fiber.join(fiber))),
+    )
+
+  test('brackets openOrders after initial multi-page history and on warm reuse without calling it in generic reconciliation', async () => {
+    const f = protectionFixture()
+    const cancelAt = '2026-11-13T18:00:02.000Z'
+    const cancelAtMs = Date.parse(cancelAt)
+    const profitCanceled: Order = {
+      ...f.profit,
+      status: OrderStatus.Canceled,
+      canceledAt: cancelAt,
+      updatedAt: cancelAt,
+    }
+    const baseMs = Date.parse(f.parent.submittedAt ?? at)
+    const fillers: readonly Order[] = Array.from({ length: 500 }, (_, i) => ({
+      ...f.pending,
+      brokerOrderId: `filler-${i}`,
+      clientOrderId: `filler-c-${i}`,
+      status: OrderStatus.Canceled,
+      submittedAt: new Date(baseMs - (i + 1) * 1_000).toISOString(),
+    }))
+    const events: string[] = []
+    let allCalls = 0
+    let openCalls = 0
+    let midInFlight = 0
+    let maxMidInFlight = 0
+    const trackMid = <A, E>(name: string, delayMs: number, effect: Effect.Effect<A, E>) =>
+      Effect.gen(function* () {
+        events.push(`start:${name}`)
+        maxMidInFlight = Math.max(maxMidInFlight, ++midInFlight)
+        yield* Effect.sleep(delayMs)
+        const result = yield* effect
+        midInFlight -= 1
+        events.push(`end:${name}`)
+        return result
+      })
+    const withRows = (result: ReadResult<readonly Order[]>, value: readonly Order[]): ReadResult<readonly Order[]> => ({
+      value,
+      evidence: { ...result.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(value)) },
+    })
+    const read: BrokerReadShape = {
+      ...f.source.read,
+      account: trackMid('account', 100, f.source.read.account),
+      positions: trackMid('positions', 150, f.source.read.positions),
+      orders: (query) => {
+        if (query?.status === OrderCollection.Open) {
+          openCalls += 1
+          return trackMid(
+            'openOrders',
+            400,
+            Effect.gen(function* () {
+              const rows =
+                (yield* Clock.currentTimeMillis) >= cancelAtMs
+                  ? [f.standalone(f.stop)]
+                  : [f.standalone(f.profit), f.standalone(f.stop)]
+              return withRows(yield* f.source.read.orders(query), rows)
+            }),
+          )
+        }
+        return Effect.gen(function* () {
+          const call = ++allCalls
+          events.push(`start:all-${call}`)
+          yield* Effect.sleep(call === 1 ? 3_000 : call === 2 ? 2_000 : 500)
+          const parent: Order = {
+            ...f.parent,
+            legs: [(yield* Clock.currentTimeMillis) >= cancelAtMs ? profitCanceled : f.profit, f.stop],
+          }
+          const eligible = [parent, ...fillers].filter(
+            (o) => query?.until === undefined || (o.submittedAt ?? '') < query.until,
+          )
+          const result = withRows(
+            yield* f.source.read.orders(query),
+            eligible.slice(0, eligible[0] === parent ? 498 : 500),
+          )
+          events.push(`end:all-${call}`)
+          return result
+        })
+      },
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const capture = yield* makeBrokerObservationCapture()
+        const cold = yield* drive(10_000, pollNow(capture, read, 1, 30_000))
+        expect(Date.parse(cold.completedAt) - Date.parse(at)).toBe(5_900)
+        expect([openCalls, allCalls, maxMidInFlight]).toEqual([1, 4, 3])
+        expect(events.indexOf('end:all-2')).toBeLessThan(events.indexOf('start:openOrders'))
+        expect(events.indexOf('end:openOrders')).toBeLessThan(events.indexOf('start:all-3'))
+        expect(cold.openOrders.value.map((o) => [o.brokerOrderId, o.parentBrokerOrderId])).toEqual([
+          [f.stop.brokerOrderId, f.parent.brokerOrderId],
+        ])
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(cold))).toBe(true)
+        expect(
+          Result.isSuccess(
+            yield* validateObservedBrokerSnapshot(cold, accountId, yield* currentUtcInstant, config.maxAgeMs).pipe(
+              Effect.result,
+            ),
+          ),
+        ).toBe(true)
+
+        events.length = 0
+        maxMidInFlight = 0
+        const warmStart = yield* Clock.currentTimeMillis
+        const warm = yield* drive(2_000, pollNow(capture, read, 2, 30_000))
+        expect(Date.parse(warm.completedAt) - warmStart).toBe(900)
+        expect([openCalls, allCalls, maxMidInFlight]).toEqual([2, 6, 3])
+        expect(events.indexOf('end:openOrders')).toBeLessThan(events.indexOf('start:all-5'))
+        expect(warm.openOrders.value.map((o) => o.brokerOrderId)).toEqual([f.stop.brokerOrderId])
+
+        expect(
+          (yield* drive(5_000, readStableBrokerSnapshot(read, currentUtcInstant))).history.orders.rows,
+        ).toHaveLength(501)
+        expect(openCalls).toBe(2)
+      }),
+    )
+  })
+
+  test('fails closed when a protection child cancels mid-bracket on cold or warm cuts or disagrees with canceled history', async () => {
+    const cancelAt = '2026-11-13T18:00:02.000Z'
+    const makeScenario = (onCall: (kind: 'all' | 'open', allCalls: number) => void) => {
+      const f = protectionFixture()
+      const profitCanceled: Order = {
+        ...f.profit,
+        status: OrderStatus.Canceled,
+        canceledAt: cancelAt,
+        updatedAt: cancelAt,
+      }
+      let profit = f.profit
+      const allCount = () => f.source.calls.filter((c) => c.includes('"status":"all"')).length
+      const read: BrokerReadShape = {
+        ...f.read,
+        orders: (q) =>
+          Effect.suspend(() => {
+            const isOpen = q?.status === OrderCollection.Open
+            const rows: readonly Order[] = [{ ...f.parent, legs: [profit, f.stop] }, f.pending]
+            const effect = isOpen ? f.read.orders(q) : f.read.orders(q).pipe(Effect.map((r) => ({ ...r, value: rows })))
+            return Effect.tap(effect, () => Effect.sync(() => onCall(isOpen ? 'open' : 'all', allCount())))
+          }),
+      }
+      return {
+        f,
+        read,
+        allCount,
+        cancel: (updateOpen = true) => {
+          profit = profitCanceled
+          if (updateOpen) f.setOpen([f.standalone(f.stop), f.pending])
+        },
+      }
+    }
+    const expectHistoryChanged = (failure: BrokerReadError) => {
+      expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+      expect(brokerPollFailureAnnotations(failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        for (const trigger of ['all', 'open'] as const) {
+          const s = makeScenario((kind, calls) => {
+            if ((trigger === 'all' && kind === 'all' && calls === 1) || (trigger === 'open' && kind === 'open'))
+              s.cancel()
+          })
+          expectHistoryChanged(yield* pollNow(yield* makeBrokerObservationCapture(), s.read, 1).pipe(Effect.flip))
+        }
+
+        let cancelOnOpen = false
+        const warm = makeScenario((kind) => {
+          if (kind === 'open' && cancelOnOpen) warm.cancel()
+        })
+        const warmCapture = yield* makeBrokerObservationCapture()
+        yield* pollNow(warmCapture, warm.read, 1)
+        expect(warm.allCount()).toBe(2)
+        cancelOnOpen = true
+        yield* TestClock.adjust(1_000)
+        expectHistoryChanged(yield* pollNow(warmCapture, warm.read, 2).pipe(Effect.flip))
+        expect(warm.allCount()).toBe(3)
+        cancelOnOpen = false
+        yield* TestClock.adjust(1_000)
+        const rebuilt = yield* pollNow(warmCapture, warm.read, 3)
+        expect(warm.allCount()).toBe(5)
+        expect(rebuilt.openOrders.value.map((o) => o.brokerOrderId)).toEqual([
+          warm.f.stop.brokerOrderId,
+          warm.f.pending.brokerOrderId,
+        ])
+
+        const stale = makeScenario(() => undefined)
+        stale.cancel(false)
+        const staleFailure = yield* pollNow(yield* makeBrokerObservationCapture(), stale.read, 1).pipe(Effect.flip)
+        expect(staleFailure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+        expect(staleFailure.message).toBe('Open protection child differs from the complete broker history')
+      }),
+    )
+  })
+
+  test('skips openOrders on before-history failure and cancels mid-bracket openOrders at deadline or sibling error', async () => {
+    const err = (kind: BrokerReadErrorKind, message: string) =>
+      new BrokerReadError({ operation: 'orders', kind, retryable: true, message })
+    const beforeError = err(BrokerReadErrorKind.Transport, 'before history failed')
+    const openError = err(BrokerReadErrorKind.RateLimited, 'open orders rate limited')
+    const allCount = (s: ReturnType<typeof fixture>) => s.calls.filter((c) => c.includes('"status":"all"')).length
+    const makeBlocker = () => {
+      let interrupted = 0
+      return {
+        interrupted: () => interrupted,
+        effect: Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted += 1
+            }),
+          ),
+        ),
+      }
+    }
+    await run(
+      Effect.gen(function* () {
+        const s1 = fixture()
+        let openCalls = 0
+        const beforeRead: BrokerReadShape = {
+          ...s1.read,
+          orders: (q) => {
+            if (q?.status === OrderCollection.Open) {
+              openCalls += 1
+              return s1.read.orders(q)
+            }
+            return Effect.fail(beforeError)
+          },
+        }
+        expect(yield* pollNow(yield* makeBrokerObservationCapture(), beforeRead, 1).pipe(Effect.flip)).toBe(beforeError)
+        expect(openCalls).toBe(0)
+
+        const s2 = fixture()
+        const openStarted = yield* Deferred.make<void>()
+        const openBlocker = makeBlocker()
+        let hangOpen = false
+        const timeoutRead: BrokerReadShape = {
+          ...s2.read,
+          orders: (q) =>
+            q?.status === OrderCollection.Open && hangOpen
+              ? Deferred.succeed(openStarted, undefined).pipe(Effect.andThen(openBlocker.effect))
+              : s2.read.orders(q),
+        }
+        const timeoutCapture = yield* makeBrokerObservationCapture()
+        yield* pollNow(timeoutCapture, timeoutRead, 1)
+        hangOpen = true
+        yield* TestClock.adjust(1_000)
+        const pending = yield* pollNow(timeoutCapture, timeoutRead, 2, 1_000).pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(openStarted)
+        yield* TestClock.adjust(1_000)
+        expect((yield* Fiber.join(pending)).pollFailureReason).toBe(BrokerPollFailureReason.PollDeadline)
+        expect([openBlocker.interrupted(), allCount(s2)]).toEqual([1, 2])
+        hangOpen = false
+        yield* TestClock.adjust(1_000)
+        yield* pollNow(timeoutCapture, timeoutRead, 3)
+        expect(allCount(s2)).toBe(4)
+
+        const s3 = fixture()
+        const accountBlocker = makeBlocker()
+        s3.blockAccount(accountBlocker.effect)
+        const siblingRead: BrokerReadShape = {
+          ...s3.read,
+          orders: (q) =>
+            q?.status === OrderCollection.Open
+              ? Effect.sleep(50).pipe(Effect.andThen(Effect.fail(openError)))
+              : s3.read.orders(q),
+        }
+        expect(
+          yield* drive(100, pollNow(yield* makeBrokerObservationCapture(), siblingRead, 1).pipe(Effect.flip)),
+        ).toBe(openError)
+        expect([accountBlocker.interrupted(), allCount(s3)]).toEqual([1, 1])
+      }),
+    )
+  })
 })
 
 describe('complete history reuse between broker captures', () => {
@@ -2737,6 +3048,152 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
       fills: [baseFill],
     }
   }
+
+  // Alpaca's nested history can contain just the successor, while the open filter hides it when held.
+  const nestedOnly = (status: OrderStatus, prior: (value: Order, pass: number) => Order) => {
+    const f = buildBracketOrders('nested-replacement', status)
+    const source = fixture({ orders: [f.parent], fills: f.fills })
+    const open = status === OrderStatus.Held ? [f.standaloneProfit] : [f.standaloneProfit, f.standaloneReplacementStop]
+    const requested: string[] = []
+    let pass = 0
+    const read: BrokerReadShape = {
+      ...source.read,
+      orders: (query) =>
+        source.read.orders(query).pipe(
+          Effect.map((page) =>
+            query?.status !== OrderCollection.Open
+              ? page
+              : {
+                  value: open,
+                  evidence: { ...page.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(open)) },
+                },
+          ),
+        ),
+      orderById: (id) =>
+        Effect.gen(function* () {
+          requested.push(id)
+          const observedAt = yield* currentUtcInstant
+          const order =
+            id === f.standalonePriorStop.brokerOrderId
+              ? prior(f.standalonePriorStop, ++pass)
+              : f.standaloneReplacementStop
+          const value = { ...order, observedAt }
+          return {
+            value,
+            evidence: {
+              requestId: 'direct-' + requested.length,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+            },
+          }
+        }),
+    }
+    return { f, read, requested }
+  }
+
+  test('reads an omitted predecessor on both sides of the account cut, then verifies the held successor', async () => {
+    const { f, read, requested } = nestedOnly(OrderStatus.Held, (prior) => prior)
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const snapshot = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+        const priorId = f.standalonePriorStop.brokerOrderId
+        expect(requested).toEqual([priorId, priorId, f.standaloneReplacementStop.brokerOrderId])
+        expect(snapshot.snapshot.history.orders.rows).toHaveLength(2)
+        expect(snapshot.snapshot.history.orders.rows[1]).toMatchObject({
+          value: { ...f.standalonePriorStop, observedAt: checkedAt },
+          evidence: { requestId: 'direct-2' },
+        })
+        expect(snapshot.recentOrders.value).toEqual([f.parent])
+        expect(snapshot.openOrders.value).toEqual([f.profit, { ...f.replacementStopNested, observedAt: checkedAt }])
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+      }),
+    )
+  })
+
+  test('reconciles the terminal successor fill without reopening the canceled profit or the replaced stop', async () => {
+    const { f, read, requested } = nestedOnly(OrderStatus.Filled, (prior) => prior)
+    const stop: Order = {
+      ...f.replacementStopNested,
+      filledQuantityAtoms: '1000000000',
+      filledAt: checkedAt,
+      filledAveragePriceMicros: '200050000',
+      updatedAt: checkedAt,
+    }
+    const profit = { ...f.profit, status: OrderStatus.Canceled, canceledAt: checkedAt, updatedAt: checkedAt }
+    const source = fixture({
+      orders: [{ ...f.parent, legs: [profit, stop] }],
+      fills: [
+        ...f.fills,
+        {
+          ...f.fills[0]!,
+          activityId: 'ratchet-stop-fill',
+          brokerOrderId: stop.brokerOrderId,
+          priceAtoms: '200050000000',
+          side: OrderSide.Sell,
+          transactionTime: checkedAt,
+        },
+      ],
+    })
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const snapshot = yield* capture(
+          { ...source.read, orderById: read.orderById },
+          { generation: 1, startedAt: checkedAt },
+          15_000,
+        )
+        expect(requested).toEqual([f.standalonePriorStop.brokerOrderId, f.standalonePriorStop.brokerOrderId])
+        expect(snapshot.openOrders.value).toEqual([])
+        expect(snapshot.snapshot.history.fills.map(({ value }) => value.brokerOrderId)).toEqual([
+          f.parent.brokerOrderId,
+          stop.brokerOrderId,
+        ])
+        expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+      }),
+    )
+  })
+
+  test('rejects a wrong, unrelated, filled or changing direct predecessor', async () => {
+    for (const tamper of [
+      { brokerOrderId: 'other' },
+      { replacedBy: 'other' },
+      { accountId: 'other' },
+      { status: OrderStatus.New },
+      { parentBrokerOrderId: 'other' },
+      { filledQuantityAtoms: '1' },
+      { symbol: 'OTHER' },
+      { orderType: OrderType.Limit },
+      { legs: [] },
+    ]) {
+      const { read, requested } = nestedOnly(OrderStatus.New, (prior) => ({ ...prior, ...tamper }))
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkedAt))
+          const capture = yield* makeBrokerObservationCapture()
+          const result = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+          expect(Result.isFailure(result)).toBe(true)
+          expect(requested.length).toBeGreaterThan(0)
+        }),
+      )
+    }
+    const { read } = nestedOnly(OrderStatus.New, (prior, pass) =>
+      pass === 1 ? prior : { ...prior, limitPriceMicros: '197810000' },
+    )
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture()
+        const result = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+        expect(Result.isFailure(result)).toBe(true)
+        if (Result.isFailure(result))
+          expect(brokerPollFailureAnnotations(result.failure)['broker.snapshot_failure_reason']).toBe('HistoryChanged')
+      }),
+    )
+  })
 
   test.each(['nested-replacement', 'nested-prior'] as const)(
     'reconciles an active ratcheted bracket stop without blackout (%s)',

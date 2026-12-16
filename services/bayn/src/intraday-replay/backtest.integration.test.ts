@@ -509,6 +509,7 @@ durableTest.each([
                   }),
                 ),
                 peakEquityMicros: '107000000000',
+                firstSession: { date: '2026-09-04', dayStartEquityMicros: '100001140000' },
               }
             : undefined
         const report = yield* runBacktest(
@@ -618,6 +619,9 @@ durableTest.each([
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
         if (openingRisk !== undefined) {
+          expect(report.sessions[0]?.reconciliation.riskContext.dayStartEquityMicros).toBe(
+            openingRisk.firstSession.dayStartEquityMicros,
+          )
           expect(report.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
           expect(report.maximumObservedDrawdownMicros).toBe('7000000000')
           expect(report.netEquityChangeMicros).toBe('0')

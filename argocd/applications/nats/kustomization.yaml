@@ -35,11 +35,12 @@ patches:
 images:
   - name: nats
     newName: mirror.gcr.io/library/nats
-    newTag: 2.15.3-alpine
+    newTag: 2.15.4-alpine
+    digest: sha256:272332ed05267f3d45e2a2e0b2de55096c1909f12d47ff463fac10a180ca8e60
   - name: natsio/nats-server-config-reloader
     newName: mirror.gcr.io/natsio/nats-server-config-reloader
-    newTag: 0.24.0
-    digest: sha256:d758a82a9c20337e46c2f7356a413faa52cf4d6b02497c3ad81f72f1ba106464
+    newTag: 0.25.0
+    digest: sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c
   - name: natsio/nats-box
     newName: mirror.gcr.io/natsio/nats-box
     newTag: 0.20.2

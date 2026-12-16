@@ -15,9 +15,68 @@ import {
   replayFreshAnchorControlSchemaVersion,
 } from '../target-planner/fresh-anchor-control'
 
+const bindFixture = (
+  plan: unknown,
+  opening: unknown,
+  exported: unknown,
+  source: unknown,
+  receipt: Parameters<typeof bindControlStudyInput>[4],
+) => bindControlStudyInput(plan, JSON.stringify(opening), exported, source, receipt)
+
+test('a prior-session cash debit carries into risk without subtracting it again from opening cash', () => {
+  const { plan, opening, exported, source, receipt } = controlBindingFixture()
+  const dayStartEquityMicros = String(BigInt(opening.inputs.dayStartEquityMicros) + 1_140_000n)
+  const posted = { ...opening, inputs: { ...opening.inputs, dayStartEquityMicros }, postedCashFeesMicros: '1140000' }
+  const input = Result.getOrThrow(bindFixture(plan, posted, exported, source, receipt))
+  const cash = opening.inputs.portfolio.brokerState.account.cashMicros
+  expect(input.backtest.openingCashMicros).toBe(cash)
+  expect(input.backtest.retainedOpeningRisk).toMatchObject({
+    dayStartEquityMicros,
+    postedCashFeesMicros: '1140000',
+    peakEquityMicros: opening.inputs.peakEquityMicros,
+    evidenceSha256: sha256(JSON.stringify(posted)),
+    dailyTradedNotionalMicros: '0',
+  })
+  const prepared = Result.getOrThrow(prepareControlStudy(input, receipt))
+  expect(prepared.prepared.openingRisk?.firstSession).toEqual({
+    date: opening.inputs.tradingDate,
+    dayStartEquityMicros,
+  })
+  for (const postedCashFeesMicros of ['0', '-1140000', '1139999', '1140001', undefined]) {
+    expect(
+      Result.isFailure(bindFixture(plan, { ...posted, postedCashFeesMicros }, exported, source, receipt)),
+    ).toBeTrue()
+  }
+  expect(
+    Result.isFailure(
+      bindFixture(
+        {
+          ...plan,
+          controlTemplate: {
+            ...plan.controlTemplate,
+            backtest: { ...plan.controlTemplate.backtest, retainedOpeningRisk: input.backtest.retainedOpeningRisk },
+          },
+        },
+        posted,
+        exported,
+        source,
+        receipt,
+      ),
+    ),
+  ).toBeTrue()
+  expect(
+    Result.isFailure(
+      prepareControlStudy(
+        { ...input, backtest: { ...input.backtest, openingCashMicros: dayStartEquityMicros } },
+        receipt,
+      ),
+    ),
+  ).toBeTrue()
+})
+
 test('binding inherits native cash and the used drawdown without pricing unknown costs at zero', () => {
   const { plan, opening, exported, source, receipt } = controlBindingFixture()
-  const input = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  const input = Result.getOrThrow(bindFixture(plan, opening, exported, source, receipt))
   expect(input.backtest.openingCashMicros).toBe(opening.inputs.portfolio.brokerState.account.cashMicros)
   expect(input.openingPeakEquityMicros).toBe(opening.inputs.peakEquityMicros)
   expect(input.riskEnvironment).toBe(BrokerEnvironment.Sandbox)
@@ -28,7 +87,7 @@ test('binding inherits native cash and the used drawdown without pricing unknown
 test('direct paired control replay inherits and enforces retained opening risk', () => {
   const { plan, opening, exported, source, receipt } = controlBindingFixture()
   const { riskPolicy: _boundPolicy, ...bound } = Result.getOrThrow(
-    bindControlStudyInput(plan, opening, exported, source, receipt),
+    bindFixture(plan, opening, exported, source, receipt),
   )
   const currentPolicy = plan.candidate.riskPolicy
   const policy = {
@@ -84,7 +143,7 @@ test.each(['retained-v4', 'retained-v5', 'current'] as const)(
               maxDailyTradedNotionalMicros: '1000000000000',
             }
     const bound = Result.getOrThrow(
-      bindControlStudyInput(
+      bindFixture(
         { ...plan, candidate: { ...plan.candidate, riskPolicy: policy } },
         { ...opening, inputs: { ...opening.inputs, policy } },
         exported,
@@ -102,7 +161,7 @@ test.each(['retained-v4', 'retained-v5', 'current'] as const)(
     expect(Result.isFailure(prepareControlStudy({ ...bound, riskPolicy: changedPolicy }, receipt))).toBe(true)
     expect(
       Result.isFailure(
-        bindControlStudyInput(
+        bindFixture(
           { ...plan, controlTemplate: { ...plan.controlTemplate, riskPolicy: changedPolicy } },
           opening,
           exported,
@@ -133,7 +192,7 @@ test.each([
       },
     }
     expect(Schema.is(ControlStudyOpeningSchema)(current)).toBeTrue()
-    const result = bindControlStudyInput(plan, current, exported, source, receipt)
+    const result = bindFixture(plan, current, exported, source, receipt)
     expect(Result.isSuccess(result)).toBe(admissible)
     if (Result.isFailure(result)) expect(String(result.failure.cause)).toContain('used daily turnover')
   },
@@ -175,13 +234,13 @@ test.each([
   const original = controlBindingFixture()
   // Fault injection deliberately crosses the external JSON boundary.
   const x = JSON.parse(JSON.stringify(original))
-  expect(Result.isSuccess(bindControlStudyInput(x.plan, x.opening, x.exported, x.source, original.receipt))).toBeTrue()
+  expect(Result.isSuccess(bindFixture(x.plan, x.opening, x.exported, x.source, original.receipt))).toBeTrue()
   let parent = x
   for (const key of path.slice(0, -1)) parent = parent[key]
   const key = path.at(-1)
   if (key === undefined) throw new Error('Fault path is missing')
   parent[key] = value
-  expect(Result.isFailure(bindControlStudyInput(x.plan, x.opening, x.exported, x.source, original.receipt))).toBeTrue()
+  expect(Result.isFailure(bindFixture(x.plan, x.opening, x.exported, x.source, original.receipt))).toBeTrue()
 })
 
 const rehashOpeningState = (opening: ReturnType<typeof controlBindingFixture>['opening']) => {
@@ -198,7 +257,7 @@ test.each(['restricted account', 'restricted buying power'] as const)('exact nat
   else account.buyingPowerMicros = '1'
   rehashOpeningState(x.opening)
   expect(Schema.is(ControlStudyOpeningSchema)(x.opening)).toBeTrue()
-  const result = bindControlStudyInput(x.plan, x.opening, x.exported, x.source, x.receipt)
+  const result = bindFixture(x.plan, x.opening, x.exported, x.source, x.receipt)
   if (Result.isSuccess(result)) throw new Error('Restricted native capital must not bind')
   expect(String(result.failure.cause)).toContain(
     kind === 'restricted account' ? 'exact native accounting' : 'buying power',
@@ -223,7 +282,7 @@ test('the first regular open uses the native strict broker-state age boundary', 
     inputs.portfolio.brokerState.reconciliation.reconciledAt = at
     rehashOpeningState(x.opening)
     expect(Schema.is(ControlStudyOpeningSchema)(x.opening)).toBeTrue()
-    const result = bindControlStudyInput(x.plan, x.opening, x.exported, x.source, x.receipt)
+    const result = bindFixture(x.plan, x.opening, x.exported, x.source, x.receipt)
     expect(Result.isFailure(result)).toBe(expired)
     if (Result.isFailure(result)) expect(String(result.failure.cause)).toContain('fresh at the first session boundary')
   }
@@ -236,10 +295,10 @@ test('mechanical control studies reject replay entrySizingControl', () => {
     timeZone: 'America/New_York',
     sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
   } as const
-  const bound = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  const bound = Result.getOrThrow(bindFixture(plan, opening, exported, source, receipt))
   expect(
     Result.isFailure(
-      bindControlStudyInput(
+      bindFixture(
         {
           ...plan,
           controlTemplate: {
@@ -268,10 +327,10 @@ test('mechanical control studies reject replay freshAnchorControl', () => {
     effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
     sessions: ['2026-09-04'],
   } as const
-  const bound = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  const bound = Result.getOrThrow(bindFixture(plan, opening, exported, source, receipt))
   expect(
     Result.isFailure(
-      bindControlStudyInput(
+      bindFixture(
         {
           ...plan,
           controlTemplate: {

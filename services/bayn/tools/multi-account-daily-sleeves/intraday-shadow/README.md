@@ -15,10 +15,39 @@ Zero trades requires complete inputs or a valid exclusion. The shared input hash
 and decision clocks. Per-member hashes bind retained and excluded slots. The after-close SIP
 audit reprices the same quantities. IEX and SIP marks both model fills and costs.
 
-Protocol v2 starts a new track. Before warmup, a release can bind the new revision only when the
+Raw coverage counts every missing bar. A decision gap counts only a missing input to that
+decision. W9 needs every opening print, then the watch list and QQQ. W81 and W92 need
+each group's leaders. Missing followers still block the group unless its leaders rule out
+an entry or older reservations preclude another slot. For a previous attempt, both the
+reference fill and the recorded shadow exit must precede the gap. An incomplete five-minute
+opening rank can add its own stock to the possible stream reservations. A missing first
+print keeps the entire stock list in scope. Capacity uncertainty blocks affected decisions.
+Existing evidence remains as recorded.
+
+Protocol v3 uses the latest IEX snapshot before the decision. Reject future or invalid
+quotes and require both legs to be at most one second old at the decision. After recording
+the forward marks, confirm each frozen timestamp in the historical tape. A tie, missing
+quote or changed price or size makes that indication unavailable. Later data cannot
+supply a missing leg or change a skip to an entry.
+
+Protocol v3 starts a new track. Before warmup, a release can bind the new revision only when the
 entire plan reproduces with the same history, members and weights. The original stays archived.
 Warmup locks the revision. A late plan, an interrupted series or mixed revisions cannot qualify.
 No shadow allocation grants execution authority.
+
+During the session, `results.admissionReview` shows which control admissions each spread
+filter would keep or skip. The decision hash binds the original indication before any
+forward mark. After the delayed SIP audit, each complete pair shows both returns and
+their difference at five basis points of round-trip stress. A missing leg, a stale
+indication, an interrupted clock or a dependency gap during the position leaves the
+comparison empty. A separate gap outside that position can still invalidate the whole
+day. These conditional comparisons never enter allocation or qualification.
+
+If an exit quote is absent, the position stays open and the next cut must try again. A stale
+or invalid quote, failed read or skipped retry disqualifies the affected trade. The delayed SIP
+audit reads each leg separately and retries transient errors up to two times. A missing or
+incompatible frozen history stops that session. Check `status.fault` during the session and
+`status.lastMissedWarmup` after rollover for a session with no usable journal.
 
 ## Jev re-entry comparison
 
@@ -42,6 +71,33 @@ and `rolling` for paired totals, including improvement without the best day. Mon
 Selection uses the full control history even after a simulated exclusion. This measures the contribution
 of existing slots. Replacement trades, changed fills, margin, inference and operating costs require
 separate evaluation. This comparison cannot qualify capital or send orders.
+
+## Quote imbalance
+
+The overnight refresh separately tests a long-only signal on the ten approved Jev equities.
+Read `pressure` from daily status or `POST /BaynDailySleeves/daily/pressureResult` with
+`{"session":"YYYY-MM-DD"}`. This shadow has no order path. Its sample is conditional on
+Jev collecting an observation, including decisions that funded nothing. Compare `captured`
+with `slots` to see gaps. Missing windows generate no signal. A malformed universe blocks the day.
+
+Starting at the regular open, use the first retained snapshot between one and four minutes
+into each ten-minute interval. Require a prior IEX event at most two seconds old, already
+ingested, with a positive spread within the entry cap. Choose the largest absolute difference
+between bid and ask size divided by their sum. Break ties by ticker. Separate bid-heavy and
+ask-heavy signals. Both buy one share after two seconds and exit five minutes later.
+
+Only the overnight audit uses consolidated quotes. Cross the latest prior ask and bid within
+two seconds. Conflicting, stale, withdrawn or unavailable marks invalidate that group's total.
+`depthCovered` counts pairs showing enough shares on both sides for a hypothetical $10,000
+clip sized at the original IEX ask. It gives no credit for additional shares. Dollar results
+are in micros. The one and five basis point charges per side are cost scenarios. Actual fills,
+impact and incremental portfolio returns remain unknown.
+
+After broker cash settles, use at most twenty consecutive sessions. A group needs five active
+days and positive five-basis-point stressed P&L after removing its best day. Freeze the strongest
+qualifying group for the next exchange open, otherwise hold cash. The first day and a restart
+after a missed open receive no paired credit. Rolling totals count only previously frozen choices.
+The two shadows are independent. Do not add their returns or infer a capital allocation.
 
 ## Replay evidence
 

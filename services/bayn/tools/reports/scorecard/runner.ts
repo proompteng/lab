@@ -170,7 +170,29 @@ export const isTransientConnectionCause = (value: unknown, depth = 0): boolean =
 const standbyStartupRetryTimes = 4
 const standbyStartupRetrySchedule = Schedule.spaced('2 seconds')
 
-const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string) =>
+// Freeze the first captured observation per window before reading prices or outcomes.
+// A failed research read must not affect settlement or qualification.
+const readQuoteCuts = (sql: PgClient.PgClient, account: string, date: string) =>
+  sql`
+  WITH times AS (
+    SELECT o.cycle_id, o.content_hash, o.observed_at,
+      floor(extract(epoch FROM (o.observed_at - c.execution_open_at)) / 600)::int AS slot
+    FROM autonomous_cycles c JOIN intraday_candidate_observations o USING(cycle_id)
+    WHERE c.account_id=${account} AND c.execution_session_date=${date}::date AND c.strategy_name='jev'
+      AND o.observed_at>=c.execution_open_at AND o.observed_at<c.execution_close_at
+      AND mod(extract(epoch FROM (o.observed_at - c.execution_open_at)),600) >= 60
+      AND mod(extract(epoch FROM (o.observed_at - c.execution_open_at)),600) < 240
+  ), cuts AS MATERIALIZED (
+    SELECT DISTINCT ON (slot) slot, cycle_id, content_hash, observed_at
+    FROM times ORDER BY slot,observed_at,content_hash COLLATE "C"
+  )
+  SELECT slot, to_char(t.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+    o.content_hash AS hash, o.payload #> '{rows,quotes}' AS quotes
+  FROM cuts t JOIN intraday_candidate_observations o USING (cycle_id,content_hash)
+  ORDER BY slot
+  `.pipe(Effect.match({ onFailure: () => null, onSuccess: (rows): unknown => rows }))
+
+const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: string, includeCuts: boolean) =>
   Effect.gen(function* () {
     const username = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_SCORECARD_POSTGRES_USERNAME')
     const password = yield* Config.Redacted('BAYN_SCORECARD_POSTGRES_PASSWORD')
@@ -183,7 +205,8 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const validated = yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input)
       const executionQuality = yield* readExecutionQuality(sql, date, account)
       const overnightCash = yield* readOvernightCash(sql, date, account)
-      return { input: validated, executionQuality, overnightCash, clocks: clocks.get(date) }
+      const cuts = includeCuts && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
+      return { input: validated, executionQuality, overnightCash, clocks: clocks.get(date), ...cuts }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -213,7 +236,7 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
     ),
   )
 
-export const readPaperDay = (session?: string) =>
+export const readPaperDay = (session?: string, includeCuts = false) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
@@ -221,7 +244,7 @@ export const readPaperDay = (session?: string) =>
     )
     if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const audit = yield* readStandbyAudit(fs, intradayAccountId, date)
+    const audit = yield* readStandbyAudit(fs, intradayAccountId, date, includeCuts)
     return { ...audit, daily: { intradayAccountId, date } }
   })
 

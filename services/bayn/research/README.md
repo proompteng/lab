@@ -170,6 +170,94 @@ evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner d
 Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
 The runner checks every page length and the full digest before writing the requested file.
 
+### Replay a frozen five-minute stock panel
+
+This offline command scores already funded proposals. It can flag a prior selection for omission.
+Every rejected proposal stays rejected. It has no broker adapter.
+
+```bash
+uv run --directory services/bayn/research python -m bayn_research.intraday.lagged_study \
+  "$PANEL_JSON" --sha256 "$PANEL_SHA256" > "$WORK/forecasts.json"
+```
+
+Use a local panel prepared before joining realized outcomes. All clocks are integer UTC nanoseconds,
+prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.
+See `tests/test_intraday_lagged_study.py` for a complete input example.
+
+- Supply `universe` and chronological `sessions`, including empty sessions. Keep SPY and QQQ out
+  of the equity roster. Each session has `open`, `close`, `fee_bp` from charges posted before open,
+  `labels_at` for the latest label availability, `training` and `decisions`.
+- Compute each `Signal` with `lagged.measure` on the symbol's session tape. Both event and ingest time
+  must precede the cut. Exclude prints ingested more than five seconds after the event. This allows
+  for the historical two-second polling cadence and filters late backfills. The archive lacks venue
+  IDs. Distinct trades can share time, price and size, and repeats inside the limit can still count
+  twice. Rebuild panels from raw tapes after a filter change. Signed prints use strictly earlier
+  quotes. Treat polled symbols as samples. Check feed, selection, receipt and eligibility against
+  the original decision. Carry missing evidence as a gap.
+- Each decision has `cycle`, `cut`, `as_of`, `created`, `candidates` (funded `Candidate` records),
+  `signals` by symbol and `gaps` by symbol. The rank requires every same-side alternative to be scored.
+- Build training pairs of `Example` and forward five-minute midpoint return using `lagged_replay.label`.
+  Use `lagged.cross_section` for the seven raw features and their equity ranks. Context is the lagged
+  return and risk for SPY followed by QQQ. The fit requires six earlier sessions and omits the prior session.
+- Freeze forecasts before scoring against actual closed trades. Use `lagged_replay.mark` separately
+  to check crossing at request and fill and available exit depth. An exit gap leaves shares unpriced.
+  These marks omit protective exits, order queuing and capacity freed by an omitted trade.
+
+### Compare a lagged turnover warning
+
+Use `bayn_research.intraday.turnover.turnover_signal` to test an omitted trade offline. Pass the frozen equity
+`universe`, a `lagged.Tape` for each equity and for QQQ and SPY, plus `open_ns`, `close_ns`
+and the original observation time `as_of_ns`. Use exchange and ingestion times from the same
+session and feed. Provider OHLC bars lack the receipt clock. Retain empty streams explicitly.
+
+At minute 50 and every 15 minutes thereafter, rank on 30 minutes of traded dollars, compare
+the following 15-minute returns of the highest and lowest three names, then wait five minutes.
+The last grid point must leave 15 minutes for the outcome. `through_ns` is the exclusive end of
+the measurement. Any print received at or after `available_ns`, or delayed over five seconds,
+is excluded. The high-risk label uses SPY's five-minute RMS return above 10 bp during ranking.
+
+Require complete context and 80% equity coverage. Missing follow-through in a ranked name
+raises `Gap` without reranking. Record gaps separately and keep the control slot unchanged.
+On a valid window, `signal.adverse(side)` flags a differential of at least 10 bp against an
+existing long (+1) or short (−1). Freeze flags before joining fills and fees. The comparison
+cannot authorize an entry, free capital for a replacement or alter protection.
+
+### Compare filters against the same Jev fills
+
+Use `bayn_research.intraday.paired.compare` offline, once per reconciled session.
+Freeze each filter's decisions before joining outcomes. The function accepts data only.
+It cannot run a strategy, create a trade or change a protection.
+
+1. Build a `Slot` for every original selection using its `Candidate`, observation time in UTC
+   nanoseconds and verified decision SHA-256. Keep pre-selection rejected alternatives
+   (`selected=False`) out of `paired.compare` and in the ranking study. No filter may substitute one.
+2. Map each slot to either an `Approval` or a `RiskRejection`. Use `Approval` with the final share
+   count, limit in microdollars and time-ordered verified `Fill` records (empty tuple only for a
+   confirmed nonfill). Use `RiskRejection` only for an original selection with verified terminal
+   `BLOCKED_RISK` evidence bound to the same cycle and decision digest, with integer zero intents
+   and zero orders. Withhold the session for an unresolved order or nonterminal cycle.
+   Supply charges and signed net in microdollars from the same settled ledger.
+3. For each named filter, map those same slots to `Vote` records. Set availability to the later
+   of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
+   after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
+   never extends a signal. Leave unavailable evidence out of the map.
+
+Read `risk_rejected` separately from `kept`, `omitted` and `gaps`. Votes on a verified rejection
+are optional and have no economic effect. Missing, late or stale votes on approved slots leave
+`shadow` unavailable. A foreign slot, a malformed map or an invalid vote withholds that filter’s
+full score and bounds. Compare `paired_delta_micros` only on common timely cycles. Retain all
+posted costs even if every selection was rejected. `Book.stressed(5)` deducts five additional
+basis points on each retained fill. Freed cash, different orders, queue position and replacement
+fills are outside this comparison.
+
+Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
+It returns the worst and best net in fractional microdollars across all keep-or-omit choices for
+missing, stale or late votes. Timely votes are fixed. The calculation preserves posted fees and
+applies the extra cost in basis points on both legs before finding the range. An invalid vote or
+foreign slot returns `None`. If the upper endpoint is below the daily goal, even hindsight on those
+gaps cannot reach it with these fills. A narrow range can still hide missing evidence. Only
+`shadow` reports a complete comparison.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,

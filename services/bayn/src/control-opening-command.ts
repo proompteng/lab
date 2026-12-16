@@ -11,6 +11,7 @@ import {
   readBoundCapitalActivationGeneration,
   validateResearchCapitalRiskPolicy,
 } from './composition/capital-activation'
+import { postedOpeningCashFees } from './db/fee-posting'
 import { makeAuthorityPostgres } from './db/execution-store/authority-shared'
 import { AuthorityGenerationStore, type AuthorityGenerationStoreShape } from './db/execution-store/contract'
 import { ExecutionStoreLive } from './db/execution-store'
@@ -148,7 +149,9 @@ export const runControlOpeningCommand = (args: readonly string[]) =>
     )
     const capture = Effect.gen(function* () {
       const authority = yield* AuthorityGenerationStore
+      const sql = yield* PgClient.PgClient
       return yield* captureControlStudyOpening(frozen, runtime, {
+        readPostedCashFees: (account, observedAt) => postedOpeningCashFees(sql, account, observedAt),
         readBoundGeneration: readBoundGeneration(authority),
         reconcile: runOnce,
         now: currentUtcInstant,

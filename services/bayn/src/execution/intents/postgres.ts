@@ -1,3 +1,5 @@
+import { OrderStatus as BrokerOrderStatus } from '../../broker/alpaca/model'
+import { orderObservation } from '../../broker/observations'
 import { checkBe30Command } from './be30-postgres'
 import { PgClient, PgTypes } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
@@ -755,29 +757,45 @@ const makeStore = Effect.gen(function* () {
           }),
         )
       }),
-    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false) =>
+    beginProtectionCancel: (intentId, brokerOrderId, observedAt, exitTarget, reanchor = false, retry) =>
       runProtectionCancel(
         protectionWrite(
           fence,
           Effect.gen(function* () {
             const portfolio = exitTarget?.evidence.portfolio
-            const rows = yield* sql`
+            // Only raw partially_filled is affirmative. pending_cancel normalizes to the same inventory state.
+            const read = retry?.read
+            const decoded =
+              read?.value.status === BrokerOrderStatus.PartiallyFilled && read.evidence.status === 200
+                ? orderObservation(read.value, read.evidence, intentId)
+                : undefined
+            const working =
+              decoded !== undefined && Result.isSuccess(decoded) && decoded.success._tag === 'Order'
+                ? decoded.success
+                : undefined
+            const rows = yield* sql<{ readonly parent_broker_order_id: string | null; readonly inserted: boolean }>`
         WITH locked_intent AS MATERIALIZED (
           SELECT intent_id, account_id FROM intents WHERE intent_id = ${intentId} FOR UPDATE
         ), admission_clock AS MATERIALIZED (
           -- The account clock includes measured replay work. Lock acquisition precedes this sample.
           SELECT intent_id, execution_account_commit_now(account_id) AS admitted_at FROM locked_intent
-        )
-        INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
-        SELECT i.intent_id, i.account_id, latest.broker_order_id, date_trunc('milliseconds', clock.admitted_at),
-          ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
+        ), eligible AS MATERIALIZED (
+        SELECT i.intent_id, i.account_id, latest.broker_order_id, latest.parent_broker_order_id, latest.content_hash,
+          latest.observed_at, clock.admitted_at,
+          CASE WHEN latest.filled_quantity_atoms > 0 THEN prior.requested_at END AS verify_after
         FROM intents i JOIN admission_clock clock USING (intent_id) JOIN LATERAL (
-          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id, o.order_type,
-            o.filled_quantity_atoms, o.broker_updated_at, e.observed_at
+          SELECT o.broker_order_id, o.side, o.status, o.parent_broker_order_id,
+            o.filled_quantity_atoms, e.occurred_at, e.observed_at, e.content_hash
           FROM orders o JOIN broker_events e USING (event_id)
           WHERE o.intent_id = i.intent_id AND o.broker_order_id = ${brokerOrderId}
           ORDER BY e.source_sequence DESC LIMIT 1
         ) latest ON true
+        JOIN LATERAL (
+          SELECT count(*) AS attempts, max(c.requested_at) AS requested_at, count(r.requested_at) AS receipts
+          FROM native_protection_cancel_commands c
+          LEFT JOIN native_protection_cancel_receipts r USING (intent_id, account_id, broker_order_id, requested_at)
+          WHERE c.broker_order_id = latest.broker_order_id
+        ) prior ON true
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
@@ -801,22 +819,27 @@ const makeStore = Effect.gen(function* () {
                 AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
-          -- A partial stop still owns the residual. One retry is possible only after
-          -- an unacknowledged request and a newer provider update confirming it works.
-          AND (latest.order_type <> 'STOP_LIMIT' OR latest.filled_quantity_atoms = 0 OR (
-            latest.status = 'PARTIALLY_FILLED' AND latest.broker_updated_at::timestamptz <= latest.observed_at
-            AND NOT EXISTS (
-              SELECT 1 FROM native_protection_cancel_commands c
-              LEFT JOIN native_protection_cancel_receipts r USING (intent_id, account_id, broker_order_id, requested_at)
-              WHERE c.intent_id = i.intent_id AND c.broker_order_id = latest.broker_order_id
-              GROUP BY c.intent_id
-              HAVING count(*) >= 2 OR count(r.requested_at) > 0
-                OR max(c.requested_at) >= latest.broker_updated_at::timestamptz
-            )
-          ))
-          AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.broker_order_id = latest.broker_order_id
-            AND (c.requested_at > clock.admitted_at - interval '5 seconds' OR c.requested_at > latest.observed_at))
-        RETURNING broker_order_id
+          AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')
+          AND CASE WHEN latest.filled_quantity_atoms > 0 THEN
+            -- Both event clocks are truncated to milliseconds. The source digest retains the full provider timestamp.
+            latest.status = 'PARTIALLY_FILLED' AND latest.occurred_at <= latest.observed_at
+              AND prior.attempts < 2 AND prior.receipts = 0
+            ELSE prior.requested_at IS NULL OR prior.requested_at <= latest.observed_at END
+        ), recorded AS (
+          INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+          SELECT intent_id, account_id, broker_order_id, date_trunc('milliseconds', admitted_at),
+            ${exitTarget === undefined ? null : JSON.stringify(exitTarget)}::jsonb, ${reanchor}
+          FROM eligible
+          WHERE (verify_after IS NULL AND ${retry === undefined})
+             OR (verify_after = ${retry?.requestedAt ?? null}::timestamptz
+               AND content_hash = ${working?.contentHash ?? null}
+               AND ${working?.observedAt ?? null}::timestamptz >= greatest(verify_after + interval '5 seconds', observed_at, ${observedAt}::timestamptz)
+               AND admitted_at >= ${working?.observedAt ?? null}::timestamptz
+               AND admitted_at < ${working?.observedAt ?? null}::timestamptz + interval '5 seconds')
+          RETURNING broker_order_id
+        )
+        SELECT eligible.parent_broker_order_id, recorded.broker_order_id IS NOT NULL AS inserted
+        FROM eligible LEFT JOIN recorded USING (broker_order_id)
       `
             if (rows.length > 1)
               return yield* storeError(
@@ -829,9 +852,15 @@ const makeStore = Effect.gen(function* () {
               onNone: () => ({ _tag: 'NotEligible' }) as const,
               onSome: (current) =>
                 current.receipt === undefined
-                  ? rows.length === 1
+                  ? rows[0]?.inserted === true
                     ? ({ _tag: 'New', command: current.command } as const)
-                    : ({ _tag: 'PendingUnknown', command: current.command } as const)
+                    : ({
+                        _tag: 'PendingUnknown',
+                        command: current.command,
+                        ...(retry === undefined && rows[0] !== undefined
+                          ? { verifyWorkingOrder: { parentBrokerOrderId: rows[0].parent_broker_order_id } }
+                          : {}),
+                      } as const)
                   : ({ _tag: 'Accepted', receipt: current.receipt } as const),
             }) satisfies ProtectionCancelAdmission
           }),
@@ -897,6 +926,7 @@ const makeStore = Effect.gen(function* () {
                     )
                   return state.value.receipt
                 }),
+                'PersistReceipt',
               ),
             ).pipe(Effect.map((persisted) => ({ _tag: 'Accepted', receipt: persisted }) as const))
           return write.pipe(
