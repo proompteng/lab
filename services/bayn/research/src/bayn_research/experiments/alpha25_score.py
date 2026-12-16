@@ -14,6 +14,7 @@ import numpy as np
 
 from bayn_research.experiments.alpha25_data import HEDGE, STOCKS, load_payload
 from bayn_research.experiments.alpha25_gpu import EMBARGO, PURGE
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.models.intraday_deep_loggrowth import EXCLUSIONS, HOLD, MAX_VARIANCE_SHARE, REFIT, TRIAL_GRID, WINDOW
 from bayn_research.playground.dev_pack import load_daily, open_pack, sha256_file
 
@@ -101,7 +102,7 @@ def score(pack_path: Path, data_path: Path, results: Path, registration: Path) -
     with np.load(results / "folds.npz", allow_pickle=False) as paths:
         if list(paths["names"]) != list(TRIAL_GRID) or not np.array_equal(paths["dates"], data["dates"]):
             raise ValueError("recursive-discovery paths do not bind the registered roster and calendar")
-        returns = paths["net5"]
+        returns, traded = paths["gross"], paths["daily_turnover"]
     if returns.shape != (len(TRIAL_GRID), len(data["dates"])) or not np.isfinite(returns).all():
         raise ValueError("invalid development return paths")
 
@@ -127,7 +128,7 @@ def score(pack_path: Path, data_path: Path, results: Path, registration: Path) -
     ):
         source.update(bytes.fromhex(sha256_file(package / name)))
     born = now()
-    for (name, (track, architecture, subset)), series in zip(TRIAL_GRID.items(), returns, strict=True):
+    for i, (name, (track, architecture, subset)) in enumerate(TRIAL_GRID.items()):
         universe = [s for s in roster if s not in EXCLUSIONS[subset] and (track == "B" or s != HEDGE)]
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
@@ -147,8 +148,8 @@ def score(pack_path: Path, data_path: Path, results: Path, registration: Path) -
                 "strategySourceSha256": source.hexdigest(),
                 "packSha256": pack.sha256,
             },
-            # Input already pays the historical 5 bp traded-notional fee. This is a separate capacity stress.
-            "oneWaySlippageBps": 0.5,
+            # Charge the 5 bp base fee and 0.5 bp stress once on actual trades.
+            "oneWaySlippageBps": 5.5,
             "impactCoeffBps": 10,
             "targetAumUsd": 100_000,
             "referenceAdvUsd": min(adv[s] for s in universe),
@@ -162,8 +163,7 @@ def score(pack_path: Path, data_path: Path, results: Path, registration: Path) -
             {
                 "manifest": manifest,
                 "registeredCohort": registered,
-                "candidateReturns": series.tolist(),
-                "familyReturnMatrix": returns.tolist(),
+                **discovery_paths(returns, traded, i),
                 "incumbentSleeveReturns": base.T.tolist(),
                 "incumbentPortfolioReturns": base.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(TRIAL_GRID),

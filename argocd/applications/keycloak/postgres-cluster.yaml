@@ -22,12 +22,6 @@ spec:
     volumeSnapshot:
       className: rook-ceph-block
       snapshotOwnerReference: backup
-  inheritedMetadata:
-    annotations:
-      reflector.v1.k8s.emberstack.com/reflection-allowed: "true"
-      reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces: pgadmin
-      reflector.v1.k8s.emberstack.com/reflection-auto-enabled: "true"
-      reflector.v1.k8s.emberstack.com/reflection-auto-namespaces: pgadmin
   monitoring:
     enablePodMonitor: true
   enablePDB: true
@@ -65,6 +59,18 @@ spec:
       max_slot_wal_keep_size: 4096MB
       password_encryption: scram-sha-256
       ssl_min_protocol_version: TLSv1.3
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
   plugins:
     - name: barman-cloud.cloudnative-pg.io
       enabled: true
@@ -72,3 +78,20 @@ spec:
       parameters:
         barmanObjectName: keycloak-db
         serverName: keycloak-db
+  managed:
+    roles:
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - keycloak
+          - pg_read_all_data
+          - pg_read_all_stats

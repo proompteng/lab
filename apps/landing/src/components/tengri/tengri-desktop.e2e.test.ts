@@ -916,37 +916,43 @@ async function selectOption(page: Page, picker: Locator, label: string) {
   await expect(page.getByRole('listbox')).toHaveCount(0)
 }
 
+async function chooseEffort(page: Page, trigger: Locator, name: 'Low' | 'Medium' | 'High' | 'Persistent') {
+  await trigger.click()
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  if (name === 'Persistent') {
+    await exactButton(page, 'Persistent').click()
+  } else {
+    await slider.press('Home')
+    if (name !== 'Low') await slider.press('ArrowRight')
+    if (name === 'High') await slider.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', name)
+  }
+  await expect(trigger).toHaveText(name)
+  await page.keyboard.press('Escape')
+  await expect(slider).toHaveCount(0)
+}
 test('opens composer menus above the picker and supports keyboard selection on desktop and mobile', async ({
   page,
 }) => {
   await visitDesktop(page)
   const model = page.getByRole('combobox', { name: 'Model', exact: true })
   await expect(model).toBeEnabled()
-  const triggerStyle = (control: Locator) =>
-    control.evaluate((element) => {
-      const style = getComputedStyle(element)
-      return {
-        background: style.backgroundColor,
-        radius: style.borderRadius,
-        height: style.height,
-        padding: style.padding,
-        fontSize: style.fontSize,
-        fontWeight: style.fontWeight,
-        lineHeight: style.lineHeight,
-        gap: style.columnGap,
-        color: style.color,
-        opacity: style.opacity,
-        iconColor: getComputedStyle(element.querySelector('svg')!).color,
-      }
-    })
-  const modelStyle = await triggerStyle(model)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Approvals', exact: true }))).toEqual(modelStyle)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Reasoning effort', exact: true }))).toEqual(modelStyle)
+  const effortButton = page.getByRole('button', { name: /^Reasoning effort,/ })
+  const approvals = page.getByRole('combobox', { name: 'Approvals', exact: true })
+  for (const control of [model, effortButton, approvals]) {
+    await expect(control).toHaveCSS('cursor', 'default')
+    await expect(control).toHaveCSS('height', '32px')
+    await expect(control).toHaveCSS('opacity', '1')
+  }
+  const modelRect = (await model.boundingBox())!
+  const effortRect = (await effortButton.boundingBox())!
+  expect(modelRect.x + modelRect.width).toBeCloseTo(effortRect.x, 0)
+  expect(modelRect.y).toBeCloseTo(effortRect.y, 0)
   await model.focus()
   await model.press('ArrowUp')
   const menu = page.getByRole('listbox')
   await expect(menu).toBeVisible()
-  await expect(page.getByRole('option', { name: 'GPT-6.3-Astra', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('option', { name: 'GPT-6.3 Astra', exact: true })).toHaveAttribute(
     'aria-selected',
     'true',
   )
@@ -960,23 +966,28 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await expect(menu).toHaveCount(0)
   await expect(model).toBeFocused()
   await model.press('ArrowDown')
-  await expect(menu).toBeVisible()
-  await page.keyboard.press('End')
-  await expect(page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })).toBeFocused()
+  // The popup mounts before it moves keyboard focus to the selected option.
+  const selected = menu.getByRole('option', { selected: true })
+  await expect(selected).toBeFocused()
+  await expect(selected).toHaveAttribute('data-highlighted', '')
+  await selected.press('End')
+  await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
   await expect(menu).toHaveCount(0)
-  const reasoning = page.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  const reasoning = page.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(reasoning).toHaveText('Low')
   await page.setViewportSize({ width: 390, height: 680 })
   await reasoning.click()
-  await expect(menu).toBeVisible()
-  const mobileBounds = (await menu.boundingBox())!
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  const mobileBounds = (await page.getByRole('dialog').filter({ has: slider }).boundingBox())!
   expect(mobileBounds.x).toBeGreaterThanOrEqual(0)
   expect(mobileBounds.x + mobileBounds.width).toBeLessThanOrEqual(390)
-
-  await page.getByRole('option', { name: 'Medium', exact: true }).click()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Medium')
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await page.keyboard.press('Escape')
+  await expect(reasoning).toHaveText('Medium')
   await expect(reasoning).toBeFocused()
 })
 
@@ -991,7 +1002,7 @@ test('keeps composer menus clickable after repeated desktop window switches', as
   const tengri = desktopWindow(page, 'Tengri')
   expect(Number(await tengri.locator('..').evaluate((element) => getComputedStyle(element).zIndex))).toBeGreaterThan(50)
   await model.click()
-  const option = page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })
+  const option = page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })
   await expect(option).toBeVisible()
   expect(
     await option.evaluate((element) => {
@@ -1000,17 +1011,17 @@ test('keeps composer menus clickable after repeated desktop window switches', as
     }),
   ).toBe(true)
   await option.click()
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
 })
 
 test('selects and persists Codex models and reasoning for subsequent turns', async ({ page }) => {
   const mock = await visitDesktop(page, { preserveDraftStorageOnReload: true, paginateCodexModels: true })
   const tengri = desktopWindow(page, 'Tengri')
   const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
-  const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+  const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
   await expect(model).toBeEnabled()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('High')
+  await expect(reasoning).toHaveText('High')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
@@ -1032,7 +1043,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   for (const picker of [approvals, model, reasoning]) {
     await expect(picker).toHaveCSS('opacity', '1')
     await expect(picker).toHaveCSS('color', approvalColor)
-    await expect(picker.locator('svg')).toHaveCSS('color', approvalColor)
+    if (picker !== reasoning) await expect(picker.locator('svg').first()).toHaveCSS('color', approvalColor)
   }
 
   await emitCodexEvent(page, {
@@ -1041,27 +1052,31 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     rawJson: '{"params":{"turn":{"id":"turn-1","status":"completed"}}}',
   })
   await expect(model).toBeEnabled()
-  await selectOption(page, reasoning, 'Persistent')
+  await chooseEffort(page, reasoning, 'Persistent')
   await page.reload()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Persistent')
+  await expect(reasoning).toHaveText('Persistent')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
     .toEqual({ action: 'resume-thread', agentId: 'microvm-ada', threadId: 'thread-1' })
-  await selectOption(page, model, 'GPT-5.6 Luna')
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  await selectOption(page, model, 'GPT-6.2 Sol')
+  await expect(reasoning).toHaveText('Low')
   await reasoning.click()
-  await expect(page.getByRole('listbox')).toBeVisible()
-  await expect(page.getByRole('option', { name: 'High', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('option', { name: 'Persistent', exact: true })).toHaveCount(0)
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  await expect(slider).toHaveAttribute('max', '1')
+  await expect(exactButton(page, 'Persistent')).toHaveCount(0)
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await slider.press('Home')
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('listbox')).toHaveCount(0)
+  await expect(slider).toHaveCount(0)
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Use the selected model')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
     .poll(() => mock.calls('send-turn').at(-1))
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'low',
       text: 'Use the selected model',
     })
@@ -1075,6 +1090,10 @@ for (const savedThread of [false, true]) {
     test(`blocks new turns in ${savedThread ? 'saved' : 'new'} conversations after a ${catalogFailure.name}`, async ({
       page,
     }) => {
+      // Exercise the manual control without racing the automatic backoff.
+      // Automatic recovery is covered separately below.
+      await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+      await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
       const options: MockOptions = {
         codexModelsError: { ...catalogFailure, error: 'Codex model catalog unavailable' },
       }
@@ -1096,8 +1115,9 @@ for (const savedThread of [false, true]) {
       expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
       options.codexModelsError = undefined
       await tengri.getByRole('button', { name: 'Retry models' }).click()
+      await page.clock.resume()
       await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeEnabled()
-      await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'High')
+      await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'High')
       await tengri.getByRole('button', { name: 'Send message' }).click()
       await expect
         .poll(() => mock.calls('send-turn').at(-1))
@@ -1408,7 +1428,7 @@ for (const unavailable of ['model', 'effort']) {
       localStorage.setItem(
         'tengri-codex-options:microvm-ada',
         JSON.stringify({
-          model: unavailable === 'model' ? 'removed-model' : 'gpt-5.6-luna',
+          model: unavailable === 'model' ? 'removed-model' : 'gpt-6.2-sol',
           reasoningEffort: 'high',
         }),
       )
@@ -1427,16 +1447,16 @@ for (const unavailable of ['model', 'effort']) {
     await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
     const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
     await expect(model).toBeEnabled()
-    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3-Astra')
-    const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
+    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3 Astra')
+    const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
     await expect(reasoning).toBeEnabled()
-    await selectOption(page, reasoning, 'Low')
+    await chooseEffort(page, reasoning, 'Low')
     expect(mock.calls('create-thread')).toHaveLength(0)
     await tengri.getByRole('button', { name: 'Send message' }).click()
     await expect
       .poll(() => mock.calls('send-turn')[0])
       .toMatchObject({
-        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-5.6-luna',
+        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-6.2-sol',
         reasoningEffort: 'low',
       })
   })
@@ -1450,34 +1470,50 @@ test('keeps an unavailable default visible until the user selects an available m
   await expect(model.locator('[data-slot="select-value"]')).toHaveText('gpt-6.3-astra (unavailable)')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
-  await selectOption(page, model, 'GPT-5.6 Luna')
+  await selectOption(page, model, 'GPT-6.2 Sol')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeEnabled()
   await expect(tengri.getByRole('alert')).toHaveCount(0)
 })
 
-test('persists Finder changes', async ({ page }) => {
-  await visitDesktop(page)
+test('validates and persists Finder changes', async ({ page }) => {
+  const mock = await visitDesktop(page)
 
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Finder' }).click()
   const finder = desktopWindow(page, 'Finder')
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'New Folder', exact: true }).click()
-  await expect(finder.getByLabel('New folder name')).toBeFocused()
-  await finder.getByLabel('New folder name').fill('sandbox')
-  await finder.getByLabel('New folder name').press('Enter')
+  const name = finder.getByLabel('New folder name')
+  await expect(name).toBeFocused()
+  await name.fill('🐉'.repeat(64))
+  await name.press('Enter')
+  await expect(name).toHaveAccessibleDescription('Use a name no longer than 255 UTF-8 bytes')
+  expect(mock.calls('create-directory')).toHaveLength(0)
+
+  await name.fill('sandbox')
+  await name.press('Enter')
   const sandbox = finder.getByRole('button', { name: /sandbox/ })
   await sandbox.click()
+  expect(mock.calls('create-directory')).toMatchObject([{ path: '/workspace/sandbox' }])
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
   await finder.getByLabel('Rename item').fill('workspace-notes')
   await finder.getByLabel('Rename item').press('Enter')
+  await expectTengriCall(mock, 'move-file', {
+    sourcePath: '/workspace/sandbox',
+    destinationPath: '/workspace/workspace-notes',
+  })
   const renamed = finder.getByRole('button', { name: /workspace-notes/ })
   await expect(renamed).toBeVisible()
   await finder.getByRole('button', { name: 'Search files' }).click()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('workspace-notes')
+  const search = finder.getByRole('textbox', { name: 'Search files' })
+  await search.fill('workspace-notes')
+  await expectTengriCall(mock, 'search-files', { path: '/workspace', query: 'workspace-notes' })
+  await expect(finder.locator('[data-file-entry]')).toHaveCount(1)
   await expect(renamed).toBeVisible()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('')
+  await search.fill('')
+  const readme = exactButton(finder, 'README.md')
+  await expect(readme).toBeVisible()
 
   await renamed.click()
   await finder.getByRole('button', { name: 'Finder actions' }).click()
@@ -1485,7 +1521,9 @@ test('persists Finder changes', async ({ page }) => {
   const deleteDialog = page.getByRole('alertdialog', { name: 'Delete this item?' })
   await expect(deleteDialog).toContainText('workspace-notes')
   await exactButton(deleteDialog, 'Delete').click()
-  await expect(finder.getByRole('button', { name: /workspace-notes/ })).toHaveCount(0)
+  await expectTengriCall(mock, 'delete-file', { path: '/workspace/workspace-notes' })
+  await expect(readme).toBeVisible()
+  await expect(renamed).toHaveCount(0)
 })
 
 test('keeps the application menu and status controls separate on narrow viewports', async ({ page }) => {
@@ -1496,13 +1534,10 @@ test('keeps the application menu and status controls separate on narrow viewport
   const desktopStatus = page.getByLabel('Desktop status')
   const tengriMenu = applicationMenu.getByRole('menuitem', { name: 'Tengri menu' })
   await expect(tengriMenu).toBeVisible()
-  await expect
-    .poll(() =>
-      tengriMenu
-        .locator('img')
-        .evaluate((image) => image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0),
-    )
-    .toBe(true)
+  const mark = tengriMenu.locator('svg')
+  await expect(mark).toBeVisible()
+  await expect(mark).toHaveCSS('width', '20px')
+  expect(await mark.evaluate((node) => (node as SVGSVGElement).getBBox().width)).toBeGreaterThan(18)
   await expect(applicationMenu.getByRole('menuitem', { name: 'Tengri', exact: true })).toBeVisible()
   await expect(applicationMenu.getByRole('menuitem', { name: 'File', exact: true, includeHidden: true })).toBeHidden()
   await expect(applicationMenu.getByRole('menuitem', { name: 'Help', exact: true, includeHidden: true })).toBeHidden()
@@ -2262,7 +2297,7 @@ for (const width of [320, 390, 1440]) {
     } finally {
       mock.releaseHeldCodexModels()
     }
-    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
     expect(await bounds()).toEqual(before)
   })
 }
@@ -2556,7 +2591,9 @@ test('keeps sending, steering, and stopping in the composer', async ({ page }) =
   const buttons = composer.getByRole('button')
   const action = composer.getByRole('button', { name: /^(Send message|Steer turn|Stop response)$/ })
   await expect(exactButton(composer, 'Attach images')).toBeEnabled()
-  await expect(buttons).toHaveCount(2)
+  await expect(composer.getByRole('button', { name: /^Context window,/ })).toHaveCount(1)
+  await expect(composer.getByRole('button', { name: /^Reasoning effort,/ })).toHaveCount(1)
+  await expect(buttons).toHaveCount(4)
   await expect(action).toHaveCount(1)
   await expect(action).toHaveAccessibleName('Send message')
   await expect(action).toBeDisabled()
@@ -3101,6 +3138,33 @@ test('does not duplicate snapshot-covered Codex messages when event replay races
   await expect(page.getByText('The turn failed', { exact: true })).toHaveCount(1)
 })
 
+test('opens recent history before requesting older items from the same turn and preserves the draft', async ({
+  page,
+}) => {
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-long',
+    resumeThreadRawJson: codexHistory([completedTurn('turn-long', [agentMessage('last', 'Latest reply')])]),
+    earlierHistory: {
+      cursor: 'earlier-window',
+      rawJson: codexHistory([completedTurn('turn-long', [agentMessage('first', 'Earlier reply')])]),
+    },
+  })
+  const input = page.getByRole('textbox', { name: 'Message your agent' })
+  await expect(input).toBeEnabled()
+  await expect(page.getByText('Latest reply', { exact: true })).toBeVisible()
+  await expect(page.getByText('Earlier reply', { exact: true })).toHaveCount(0)
+  expect(mock.getResumeThreadResponseCount()).toBe(1)
+  await input.fill('Keep my unsent draft')
+  const earlier = page.getByRole('button', { name: 'Load earlier messages' })
+  await earlier.click()
+  await expectTengriCall(mock, 'resume-thread', { threadId: 'thread-long', cursor: 'earlier-window' })
+  await expect(page.getByRole('article', { name: 'Codex response' })).toHaveText([/Earlier reply/, /Latest reply/])
+  await expect(earlier).toHaveCount(0)
+  await expect(input).toHaveValue('Keep my unsent draft')
+  await expect(input).toBeEnabled()
+  expect(mock.getResumeThreadResponseCount()).toBe(2)
+})
+
 test('keeps capped history items from returning through delayed replay', async ({ page }) => {
   const items = Array.from({ length: 501 }, (_, index) => agentMessage(`answer-${index}`, `Restored answer ${index}`))
   const mock = await visitDesktop(page, {
@@ -3467,9 +3531,7 @@ test('resizes across all visible corners while keeping window controls clickable
   await expect(frame).toHaveCount(0)
 })
 
-test('magnifies the Dock without relayout and minimizes with native transform animation', async ({
-  page,
-}, testInfo) => {
+const openAnimatedDock = async (page: Page) => {
   await mockTengri(page)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/')
@@ -3485,6 +3547,11 @@ test('magnifies the Dock without relayout and minimizes with native transform an
         ),
     )
     .toBe(true)
+  return dock
+}
+
+test('magnifies the Dock without relayout under 4x CPU throttling', async ({ page }, testInfo) => {
+  const dock = await openAnimatedDock(page)
   const client = await page.context().newCDPSession(page)
   await client.send('Performance.enable')
   await client.send('Emulation.setCPUThrottlingRate', { rate: 4 })
@@ -3500,6 +3567,8 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   }
   await page.mouse.move(40, 60)
   const after = await metrics()
+  await client.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+  await client.detach()
   const delta = Object.fromEntries(
     ['LayoutCount', 'LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration'].map((key) => {
       const start = before.get(key)
@@ -3513,8 +3582,12 @@ test('magnifies the Dock without relayout and minimizes with native transform an
     contentType: 'application/json',
   })
   expect(delta.LayoutCount).toBeLessThan(10)
+})
 
+test('minimizes with native transform animation and restores the original window bounds', async ({ page }) => {
+  const dock = await openAnimatedDock(page)
   const tengri = page.getByRole('region', { name: 'Tengri window', includeHidden: true })
+  await expect(tengri).toBeVisible()
   const wrapper = tengri.locator('..')
   const normalBounds = await tengri.boundingBox()
   const nativeTransforms = await wrapper.evaluateHandle((element) => {
@@ -3541,7 +3614,6 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   await expect.poll(() => tengri.boundingBox()).toEqual(normalBounds)
   await expect(tengri.getByRole('textbox', { name: 'Message your agent' })).toBeEnabled()
   await nativeTransforms.dispose()
-  await client.detach()
 })
 
 test('tracks the pointer during dragging without repeated desktop layout reads or release snapback', async ({
@@ -3921,6 +3993,8 @@ test('shows native-feeling unauthenticated and create-agent states', async ({ pa
   await visitDesktop(page, { authenticated: false })
   const signIn = page.getByRole('dialog', { name: 'Sign in to Tengri' })
   await expect(signIn).toBeVisible()
+  await expect(page.getByText('Private workspace', { exact: true })).toHaveCount(0)
+  await expect(page.locator('[data-tengri-gate] header svg')).toHaveCount(1)
   const signInControls = signIn.getByRole('group', { name: 'Window controls' }).getByRole('button')
   await expect(signInControls).toHaveCount(3)
   for (const button of await signInControls.all()) await expect(button).toBeDisabled()
@@ -4908,18 +4982,18 @@ test('prepares suggested prompts and grows multiline drafts without sending them
   await expect.poll(async () => (await prompt.boundingBox())!.height).toBeGreaterThan(initialHeight)
   expect((await prompt.boundingBox())!.height).toBeLessThanOrEqual(160)
   expect(mock.calls('send-turn')).toHaveLength(0)
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-5.6 Luna')
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-6.2 Sol')
+  await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await page.setViewportSize({ width: 390, height: 680 })
   await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeInViewport()
-  await expect(tengri.getByRole('combobox', { name: 'Reasoning effort' })).toBeInViewport()
+  await expect(tengri.getByRole('button', { name: /^Reasoning effort,/ })).toBeInViewport()
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeInViewport()
   expect(await tengri.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await prompt.press('Enter')
   await expect
     .poll(() => mock.calls('send-turn')[0])
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'medium',
       text: Array.from({ length: 12 }, (_, index) => `Draft line ${index + 1}`).join('\n'),
     })
@@ -5037,14 +5111,24 @@ test('coalesces Mermaid streaming updates before rendering the latest source', a
       }
     }).observe(document.body, { childList: true })
   })
+  // Keep each delta on a separate frame, but inside the 150 ms debounce
+  // even when a loaded CI runner takes longer than that between commands.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const event = codexEvent({ itemId: 'burst', method: 'item/agentMessage/delta' })
   await emitCodexEvent(page, { ...event, sequence: 1, text: '```mermaid\nflowchart LR\nA[Start]\n' })
   for (let sequence = 2; sequence <= 9; sequence++) {
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    await page.clock.runFor(16)
     await emitCodexEvent(page, { ...event, sequence, text: `A --> N${sequence}[Update ${sequence}]\n` })
   }
   await emitCodexEvent(page, { ...event, sequence: 10, text: 'A --> Z[Latest burst]\n```' })
+  // Flush the last event through the stream's animation frame before
+  // unfreezing the diagram timer. The total simulated burst takes 144 ms.
+  await page.clock.runFor(16)
   const response = page.getByRole('article', { name: 'Codex response' }).last()
+  await expect(response).toContainText('Latest burst')
+  await page.clock.runFor(150)
+  await page.clock.resume()
   await expect(response.getByRole('img', { name: 'Mermaid diagram', exact: true })).toContainText('Latest burst')
   expect(
     await page.evaluate(() => (window as typeof window & { mermaidRenders?: string[] }).mermaidRenders),
@@ -5695,8 +5779,17 @@ test('stops idle chat polling while retaining minute-level connection checks', a
   expect(mock.calls('active-codex-runs')).toHaveLength(1)
   // ReadyDesktop independently checks all conversations once per minute before
   // renewing platform connections, including when chat windows are closed.
+  // A request in the fixture log can still be in flight. The next interval
+  // deliberately skips its check while the preceding request is pending.
+  const checked = page.waitForEvent('requestfinished', {
+    predicate: (request) =>
+      request.url().endsWith('/api/tengri') &&
+      request.method() === 'POST' &&
+      request.postDataJSON()?.action === 'active-codex-runs',
+  })
   await page.clock.runFor(31_000)
-  await expect.poll(() => mock.calls('active-codex-runs').length).toBe(2)
+  await checked
+  expect(mock.calls('active-codex-runs')).toHaveLength(2)
   await page.clock.runFor(60_000)
   await expect.poll(() => mock.calls('active-codex-runs').length).toBe(3)
 })
@@ -6993,7 +7086,7 @@ test('retains pasted images and text after a failed send and supports retry', as
   await expect(prompt).toHaveValue('Inspect this screenshot')
   await expect(page.getByRole('list', { name: 'Image attachments' }).getByRole('img')).toHaveCount(1)
   const original = mock.calls('send-turn')[0]
-  await selectOption(page, page.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await chooseEffort(page, page.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await exactButton(page, 'Send message').click()
   await expect.poll(() => mock.calls('send-turn').length).toBe(2)
   const retry = mock.calls('send-turn')[1]

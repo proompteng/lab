@@ -599,6 +599,26 @@ test('successive sessions carry broker cash and cumulative net expenses separate
   )
 })
 
+test('a pre-open cash debit uses the first daily loss budget only once', async () => {
+  const openingCapital: ControlCapital = {
+    cashMicros: '99998860000',
+    peakBrokerEquityMicros: '100000000000',
+    peakNetEquityMicros: '100000000000',
+    accruedExternalCostMicros: '0',
+    dayStartEquityMicros: '100000000000',
+  }
+  const { report } = await simulate({ openingCapital, maximumLossMicros: '1139999' })
+  expect(report.orders).toHaveLength(0)
+  expect(report.decisions.some((d) => d.status === 'RISK_OR_CAPITAL_BLOCKED')).toBeTrue()
+  expect(report.maximumMarkedSessionLossMicros).toBe('1140000')
+  expect(report.ledger.openingCashMicros).toBe(openingCapital.cashMicros)
+  expect(report.closingCapital.cashMicros).toBe(openingCapital.cashMicros)
+  expect(report.ledger.netRealizedPnlAfterCostsMicros).toBe('0')
+  expect(report.closingCapital).not.toHaveProperty('dayStartEquityMicros')
+  const { report: second } = await simulate({ openingCapital: report.closingCapital, maximumLossMicros: '1139999' })
+  expect(second.orders.length).toBeGreaterThan(0)
+})
+
 test('carried broker drawdown blocks entries independently of the net peak and prior external costs', async () => {
   const openingCapital: ControlCapital = {
     cashMicros: '99998000000',

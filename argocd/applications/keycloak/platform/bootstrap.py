@@ -133,37 +133,42 @@ def build_protocol_mappers() -> list[dict]:
     ]
 
 
-def build_client_doc(spec: dict, secret: str) -> dict:
-    if len(secret) < 32:
+def build_client_doc(spec: dict, secret: str | None) -> dict:
+    public_client = bool(spec.get("publicClient", False))
+    if not public_client and (not secret or len(secret) < 32):
         raise RuntimeError(f"OIDC client secret for {spec['clientId']} is too short")
     pkce_required = bool(spec.get("pkceRequired", False))
+    device_auth_enabled = bool(spec.get("deviceAuthEnabled", False))
+    standard_flow_enabled = bool(spec.get("standardFlowEnabled", not device_auth_enabled))
     attributes = {
         "pkce.code.challenge.required": "true" if pkce_required else "false",
         "pkce.code.challenge.method": "S256" if pkce_required else "",
         "use.refresh.tokens": "true",
-        "oauth2.device.authorization.grant.enabled": "false",
+        "oauth2.device.authorization.grant.enabled": "true" if device_auth_enabled else "false",
     }
     post_logout_uris = spec.get("postLogoutRedirectUris")
     if post_logout_uris:
         attributes["post.logout.redirect.uris"] = "##".join(post_logout_uris)
-    return {
+    doc = {
         "clientId": spec["clientId"],
         "name": spec["name"],
         "description": spec.get("description", ""),
         "enabled": True,
         "protocol": "openid-connect",
-        "publicClient": False,
-        "standardFlowEnabled": True,
+        "publicClient": public_client,
+        "standardFlowEnabled": standard_flow_enabled,
         "directAccessGrantsEnabled": False,
         "implicitFlowEnabled": False,
         "serviceAccountsEnabled": False,
         "fullScopeAllowed": True,
         "consentRequired": False,
-        "secret": secret,
-        "redirectUris": spec["redirectUris"],
-        "webOrigins": spec["webOrigins"],
+        "redirectUris": spec.get("redirectUris", []),
+        "webOrigins": spec.get("webOrigins", []),
         "attributes": attributes,
     }
+    if not public_client:
+        doc["secret"] = secret
+    return doc
 
 
 def reconcile_browser_flow(request, realm_path: str, token: str) -> None:
@@ -480,7 +485,11 @@ def reconcile_master_admin_broker(
         "linkOnly": False,
         "hideOnLogin": False,
         "firstBrokerLoginFlowAlias": MASTER_BROKER_FLOW_ALIAS,
-        "postBrokerLoginFlowAlias": "",
+        "postBrokerLoginFlowAlias": (
+            existing_idp.get("postBrokerLoginFlowAlias", "")
+            if existing_idp is not None
+            else ""
+        ),
         "config": {
             "issuer": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}",
             "authorizationUrl": f"{PUBLIC_BASE_URL}/realms/{REALM_NAME}/protocol/openid-connect/auth",
@@ -933,7 +942,8 @@ def bootstrap() -> None:
     # Reconcile all OIDC clients, secrets, and groups/roles protocol mappers.
     desired_mappers = build_protocol_mappers()
     for client_spec in config["clients"]:
-        secret = required_env(client_spec["secretEnv"])
+        public_client = bool(client_spec.get("publicClient", False))
+        secret = None if public_client else required_env(client_spec["secretEnv"])
         client_doc = build_client_doc(client_spec, secret)
         query = urllib.parse.urlencode({"clientId": client_spec["clientId"]})
         found = request("GET", realm_path + "/clients?" + query, token)
@@ -942,6 +952,8 @@ def bootstrap() -> None:
             client_url = realm_path + f"/clients/{urllib.parse.quote(resource_id, safe='')}"
             existing_client = request("GET", client_url, token)
             existing_client.update(client_doc)
+            if public_client:
+                existing_client.pop("secret", None)
             request("PUT", client_url, token, existing_client, expected=(204,))
         else:
             request("POST", realm_path + "/clients", token, client_doc, expected=(201,))
@@ -951,11 +963,12 @@ def bootstrap() -> None:
             resource_id = found[0]["id"]
             client_url = realm_path + f"/clients/{urllib.parse.quote(resource_id, safe='')}"
 
-        actual_secret = request("GET", client_url + "/client-secret", token).get("value")
-        if actual_secret != secret:
-            raise RuntimeError(
-                f"Client secret reconciliation failed for {client_spec['clientId']}"
-            )
+        if not public_client:
+            actual_secret = request("GET", client_url + "/client-secret", token).get("value")
+            if actual_secret != secret:
+                raise RuntimeError(
+                    f"Client secret reconciliation failed for {client_spec['clientId']}"
+                )
 
         mapper_url = client_url + "/protocol-mappers/models"
         existing_mappers = request("GET", mapper_url, token)

@@ -29,7 +29,7 @@
   gap: 7px;
   flex: none;
   border-radius: 9px;
-  cursor: pointer;
+  cursor: default;
   transition:
     background-color 130ms ease,
     color 130ms ease,
@@ -375,6 +375,56 @@
   .tabs .tabName {
     padding-left: 7px;
     gap: 5px;
+  }
+}
+/* Chrome already owns the top edge of the browser. Keep workspace tools
+   alongside it, or below it when there is no room for a rail. */
+.strip[data-browser] {
+  order: 1;
+  border-bottom: 0;
+  border-top: 1px solid #ffffff12;
+}
+.strip[data-browser] .tab:not([data-active]) .tabClose {
+  display: none;
+}
+@container preview (width < 420px) {
+  .strip[data-browser] .tab:not([data-active]) .tabName > span {
+    display: none;
+  }
+}
+@container preview (width >= 560px) {
+  .strip[data-browser] {
+    position: absolute;
+    inset: 0 auto 0 0;
+    flex-direction: column;
+    min-height: 0;
+    width: 48px;
+    padding: 7px 3px;
+    border-block: 0;
+    border-right: 1px solid #ffffff12;
+  }
+  .strip[data-browser] ~ .panel {
+    margin-left: 48px;
+  }
+  .strip[data-browser] .tabs {
+    flex-direction: column;
+    min-height: 0;
+  }
+  .strip[data-browser] .tab {
+    flex-direction: column;
+    padding: 2px;
+    gap: 0;
+  }
+  .strip[data-browser] .tabName {
+    padding: 0;
+    width: 34px;
+    min-height: 34px;
+  }
+  .strip[data-browser] .tabName > span {
+    display: none;
+  }
+  .strip[data-browser] .tabClose {
+    width: 32px;
   }
 }
 @media (hover: hover) and (pointer: fine) {

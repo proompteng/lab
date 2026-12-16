@@ -44,7 +44,7 @@ def _session_dates(values: object, label: str) -> list[str]:
 
 def _aligned_rows(rows: list, dates: list[str], label: str) -> None:
     if any(not isinstance(row, list) or len(row) != len(dates) for row in rows):
-        raise ValueError(f"{label} must have one return per development session")
+        raise ValueError(f"{label} must have one value per development session")
 
 
 def _discovery_input(payload: object, records: list[dict]) -> dict:
@@ -76,26 +76,22 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
             "the family must include the selected candidate; trial count cannot be smaller than the family"
         )
 
-    turnover_fields = payload.keys() & TURNOVER_FIELDS
-    if turnover_fields:
-        if turnover_fields != TURNOVER_FIELDS:
-            raise ValueError("candidateDailyTurnover and familyDailyTurnoverMatrix must be provided together")
-        cand_turnover = payload["candidateDailyTurnover"]
-        family_turnover = payload["familyDailyTurnoverMatrix"]
-        if not isinstance(family_turnover, list) or len(family_turnover) != len(family):
-            raise ValueError("familyDailyTurnoverMatrix must have one row per family arm")
-        _aligned_rows([cand_turnover], dates, "candidate daily turnover")
-        _aligned_rows(family_turnover, dates, "family daily turnover")
-        for row in [cand_turnover, *family_turnover]:
-            if any(
-                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in row
-            ):
-                raise ValueError("daily turnover must contain finite non-negative traded NAV fractions")
-        if not any(
-            arm == candidate and arm_turnover == cand_turnover
-            for arm, arm_turnover in zip(family, family_turnover, strict=True)
-        ):
-            raise ValueError("family must include a row matching both candidateReturns and candidateDailyTurnover")
+    if TURNOVER_FIELDS - payload.keys():
+        raise ValueError("daily turnover is required for the candidate and every family arm")
+    cand_turnover = payload["candidateDailyTurnover"]
+    family_turnover = payload["familyDailyTurnoverMatrix"]
+    if not isinstance(family_turnover, list) or len(family_turnover) != len(family):
+        raise ValueError("familyDailyTurnoverMatrix must have one row per family arm")
+    _aligned_rows([cand_turnover], dates, "candidate daily turnover")
+    _aligned_rows(family_turnover, dates, "family daily turnover")
+    for row in [cand_turnover, *family_turnover]:
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in row):
+            raise ValueError("daily turnover must contain finite non-negative traded NAV fractions")
+    if not any(
+        arm == candidate and arm_turnover == cand_turnover
+        for arm, arm_turnover in zip(family, family_turnover, strict=True)
+    ):
+        raise ValueError("family must include a row matching both candidateReturns and candidateDailyTurnover")
 
     # TypeScript verifies the manifest, registry digest, birth time, and all returns, and owns the decision.
     return {

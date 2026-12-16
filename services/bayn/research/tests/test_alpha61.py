@@ -299,7 +299,7 @@ def test_frozen_convolution_matches_causal_training_operator(dilation):
         assert not torch.equal(changed[..., -6:], frozen[..., -6:])
 
 
-def test_read_phases_validates_optional_daily_turnover(tmp_path):
+def test_read_phases_requires_measured_daily_turnover(tmp_path):
     n = 2012
     dates = np.datetime_as_string(np.datetime64("2018-01-01", "D") + np.arange(n))
     panel = Panel(dates, np.zeros((n, 2, 6)), ("SPY",), np.zeros((n, 1, 6)), np.zeros((n, 2)))
@@ -344,10 +344,11 @@ def test_read_phases_validates_optional_daily_turnover(tmp_path):
 
     legacy = tmp_path / "legacy.npz"
     np.savez(legacy, **base)
-    _, _, _, daily_none, *_ = read_phases(legacy, panel, gpu, canonical)
-    assert daily_none is None
+    with pytest.raises(ValueError, match="daily_turnover"):
+        read_phases(legacy, panel, gpu, canonical)
 
     daily = np.full((len(LABELS), len(eval_dates)), 0.02, dtype=np.float32)
+    turnover[:, COSTS.index(0)] = daily.mean(axis=1) * 252
     with_daily = tmp_path / "with_daily.npz"
     np.savez(with_daily, **base, daily_turnover=daily)
     _, _, _, parsed_daily, *_ = read_phases(with_daily, panel, gpu, canonical)
@@ -357,5 +358,8 @@ def test_read_phases_validates_optional_daily_turnover(tmp_path):
 
     bad_daily = tmp_path / "bad_daily.npz"
     np.savez(bad_daily, **base, daily_turnover=-daily)
+    with pytest.raises(ValueError, match="daily_turnover"):
+        read_phases(bad_daily, panel, gpu, canonical)
+    np.savez(bad_daily, **base, daily_turnover=daily * 2)
     with pytest.raises(ValueError, match="daily_turnover"):
         read_phases(bad_daily, panel, gpu, canonical)

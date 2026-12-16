@@ -481,6 +481,7 @@ const main = async () => {
         ON ce.chunk_id = fc.id
        AND ce.model = ${process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL ?? 'qwen3-embedding-saigak:8b'}
        AND ce.dimension = ${1024}
+       AND vector_norm(ce.embedding) > 0
       WHERE fk.repository_id = ${repository.id}
       GROUP BY fk.path, fv.repository_commit, fv.content_hash, fv.metadata
       ORDER BY fk.path;

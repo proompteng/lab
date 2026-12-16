@@ -1,3 +1,4 @@
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
@@ -437,11 +438,12 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         )
       }
       const command = input.be30
-      const v47 = authority.strategy.parameterSchemaVersion === 'bayn.jev.protocol.v47'
-      if (command === undefined && !v47) return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const requiresBe30 = hasCompositeEntryProtocol({ schemaVersion: authority.strategy.parameterSchemaVersion })
+      if (command === undefined && !requiresBe30)
+        return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
       const transmit = dependencies.intentStore.transmitBe30
       if (
-        !v47 ||
+        !requiresBe30 ||
         command === undefined ||
         authority.strategy.name !== 'jev' ||
         command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
@@ -454,7 +456,8 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           new ReplaceOrderError({
             kind: ReplaceOrderErrorKind.FatalContract,
             recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
-            message: 'BE30 requires matching v47 mutation authority, a fenced reservation and atomic stop replacement',
+            message:
+              'BE30 requires matching composite mutation authority, a fenced reservation and atomic stop replacement',
             retryable: false,
             sentToBroker: false,
             brokerOrderId: input.parent.brokerOrderId,
@@ -493,13 +496,38 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         Effect.andThen(
           Effect.gen(function* () {
             const observedAt = yield* dependencies.currentUtcInstant
-            const admission = yield* dependencies.intentStore.beginProtectionCancel(
+            let admission = yield* dependencies.intentStore.beginProtectionCancel(
               intentId,
               brokerOrderId,
               observedAt,
               exitTarget,
               reanchor,
             )
+            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
+              // No SQL lease spans this network read. A child lookup may omit its verified parent.
+              const { parentBrokerOrderId } = admission.verifyWorkingOrder
+              const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+              const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+              if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
+              const { value, evidence } = read.success
+              admission = yield* dependencies.intentStore.beginProtectionCancel(
+                intentId,
+                brokerOrderId,
+                observedAt,
+                exitTarget,
+                reanchor,
+                {
+                  requestedAt: admission.command.requestedAt,
+                  read: {
+                    evidence,
+                    value:
+                      parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                        ? { ...value, parentBrokerOrderId }
+                        : value,
+                  },
+                },
+              )
+            }
             switch (admission._tag) {
               case 'NotEligible':
                 return { _tag: 'NotEligible' } as const

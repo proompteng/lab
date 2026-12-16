@@ -54,10 +54,21 @@ test.each([
   expect(result.captures).toBe(mode === 'acquisition' ? 1 : 2)
   expect(result.finalized).toBe(result.captures)
   expect(result.settlements).toBe(mode === 'defect' || mode === 'interruption' ? 0 : 1)
+  if (mode === 'retryable')
+    expect(result.logs).toContainEqual({
+      message: ['Broker observation poll failed'],
+      annotations: expect.objectContaining({
+        'broker.failure_kind': 'SNAPSHOT_REJECTED',
+        'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+      }),
+    })
   if (mode === 'timeout')
     expect(result.logs).toContainEqual({
       message: ['Broker observation poll failed'],
-      annotations: expect.objectContaining({ 'broker.poll_failure_reason': 'POLL_DEADLINE' }),
+      annotations: expect.objectContaining({
+        'broker.failure_kind': 'TIMEOUT',
+        'broker.poll_failure_reason': 'POLL_DEADLINE',
+      }),
     })
 })
 
@@ -65,6 +76,7 @@ test('snapshot diagnostics expose only direct typed reasons and allowlisted firs
   for (const reason of [
     'HistoryChanged',
     'FillActivitiesPending',
+    'FillOrderMissing',
     'AccountBaselineMissing',
     'TradingDayChanged',
   ] as const) {

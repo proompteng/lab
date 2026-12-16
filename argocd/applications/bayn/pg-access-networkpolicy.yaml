@@ -1,0 +1,45 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bayn-db-admin-ingress
+  namespace: bayn
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: bayn-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pgadmin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgadmin4
+              app.kubernetes.io/instance: pgadmin
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/parent-resource: kubernetes-subnet-router
+        # Tailscale CGNAT (pre-SNAT client IPs when the DB pod runs on the subnet router node, plus node LAN IPs)
+        # and host-level subnet router SNAT addresses (local cni0 .1, Flannel VTEP .0, and 100G inter-node links).
+        - ipBlock:
+            cidr: 100.64.0.0/10
+        - ipBlock:
+            cidr: 10.244.0.0/31
+        - ipBlock:
+            cidr: 10.244.3.0/31
+        - ipBlock:
+            cidr: 10.244.4.0/31
+        - ipBlock:
+            cidr: 10.244.5.0/31
+        - ipBlock:
+            cidr: 10.100.0.11/32
+        - ipBlock:
+            cidr: 10.100.0.12/32
+      ports:
+        - protocol: TCP
+          port: 5432

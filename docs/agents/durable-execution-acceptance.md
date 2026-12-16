@@ -1,8 +1,9 @@
 # Durable AgentRun Execution Acceptance Proof & Rollout Criteria
 
-Status: Integrated eight-branch contract (`codex/ar-durable-1213-integrate`, 2026-12-13). All six empirical
-cross-branch integration hooks pass under `AGENTS_DURABLE_INTEGRATION_STRICT=1` (`missing.length === 0`); all
-production defaults remain unchanged and durable execution remains strictly opt-in pending staged rollout.
+Status: End-to-end provider-agnostic durable execution contract across Standalone, Workflow, Swarm, Managed, and
+Ofz/Relay recovery paths (2026-12-14). All six empirical cross-slice integration hooks pass under
+`AGENTS_DURABLE_INTEGRATION_STRICT=1` (`missing.length === 0`); all existing default non-durable `AgentRun` paths remain
+unchanged and durable execution remains strictly opt-in per workload.
 
 Docs index: [README](README.md)
 
@@ -42,14 +43,22 @@ This acceptance proof covers provider-agnostic durable `AgentRun` execution reus
   checkpoints and SigV4 S3 verified readback into `reconcileExecution` / `controller-http.ts`.
 - **Managed, Workflow, Swarm & Operation Gateway boundaries**:
   - `services/agents/src/server/durable-agent-run/managed/*` (`ManagedAgentRunExecution` on pinned
-    `@restatedev/restate-sdk@1.16.5`; see [durable-managed-execution.md](durable-managed-execution.md)).
-  - `services/agents/src/server/agents-controller/workflow-checkpoint.ts` & `workflow-reconciler.ts` (checkpoint-aware
-    workflow-step coordination, fail-closed without wired `durableExecution` hooks).
-  - `services/agents/src/swarm/durable.ts`, `reconciler.ts`, `resources.ts`, `http.ts` (checkpoint-aware Swarm
-    coordination reusing retained Swarm PVCs without allocating a second checkout, fail-closed without wired
-    `durableExecution` / `loadSwarmAssignment` hooks).
-  - `services/agents/src/server/agent-run-tools/*` (durable AgentRun operation gateway with run-scoped identity,
-    workspace fencing, and canonical input digests).
+    `@restatedev/restate-sdk@1.16.5`, PostgreSQL ledger/generations/approvals, live K8s+Ofz authority verifier,
+    native OpenAI-compatible & HTTP provider bridges, and RBAC-protected `/v1/agent-runs/:id/managed/*` operator routes;
+    see [durable-managed-execution.md](durable-managed-execution.md)).
+  - `services/agents/src/server/agents-controller/workflow-checkpoint.ts`, `workflow-reconciler.ts`, and
+    `durable-agent-run/workflow-hooks.ts` (wired Restate + PostgreSQL `durable_workflow_step_checkpoints` + SigV4 S3
+    readback for non-loop `runtime.type: workflow`, `execution: restate` runs; loops remain explicitly rejected).
+  - `services/agents/src/swarm/{durable,durable-hooks,reconciler,resources,http}.ts` & `supporting-primitives-controller.ts`
+    (wired Restate member dispatch reusing retained Swarm PVCs without allocating a second checkout, plus live
+    `createSwarmDurableAssignmentLoader` in `controller-http.ts`).
+  - `services/agents/src/server/agent-run-tools/*`, `services/agents/src/server/v1/runner-tools.ts`,
+    `services/agents/src/server/migrations/20261214_agents_run_tool_operations.ts`,
+    `services/agents/src/runner/{tools-transport,steering}.ts`, and `services/anypi/src/steering.ts` (durable AgentRun
+    operation gateway mounted on `Service/agents-runner-steering:8091` under `/internal/agent-run-tools/operations*`
+    reusing `STEERING_AUDIENCE`, PostgreSQL `agent_run_tool_{fences,operations}`, SigV4 S3 verified readback, and
+    provider-neutral durable `steering.ack` lost-response recovery across `codex-app-server`, `agy-cli`, `exec`, and
+    `anypi`).
 - **Relay/Ofz & private artifact storage**: `services/ofz/src/platform/{result_store,executions,recovery_integration}.rs`,
   `services/ofz/migrations/0010_execution_result_recovery.sql`, `packages/platform-client/src/recovery.rs`,
   `services/relay/src/{connector,registered,mcp,service}.rs`, `services/agents/src/server/relay/{service,store,server,transport}.ts`,
@@ -138,25 +147,30 @@ implemented and verified on `codex/ar-durable-1213-integrate` (`AGENTS_DURABLE_I
 
 | Surface | Default Behavior | Opt-In Mechanism | Capability Checks & Status |
 | --- | --- | --- | --- |
-| Standalone durable Job (`codex-app-server`, `agy-cli`, `anypi`, `exec`) | Unchanged (non-durable Job) | `spec.runtime.type: job` + `spec.runtime.config.execution: restate` | End-to-end wired: RWOP PVC, `backoffLimit: 0` attempt fencing, Restate `AgentRunExecution`, PostgreSQL checkpoint + verified S3 recovery bridge, live writer fencing, provider session recovery (`codex-app-server`, `agy-cli` OAuth PVC, `anypi`), and `exec` workspace/steering parity. |
-| Workflow durable steps | Unchanged (standard workflow steps); fails closed if `execution: restate` requested without wired hooks | `spec.runtime.type: workflow` + `execution: restate` (requires wired `WorkflowDurableExecutionHooks`) | Checkpoint contract, step identity, canonical input digests, single-writer fencing, opaque S3 result refs, and loop gating (`supportsLoops: false`) implemented and tested; fails closed (`InvalidExecutionConfig`) in default controller until live Restate workflow dispatcher is wired into `agents-controller/index.ts`. |
-| Swarm durable members | Unchanged (standard Swarm member Jobs); fails closed if `execution: restate` requested without wired hooks | `spec.coordination.execution: restate` (requires wired `SwarmDurableExecutionHooks` + `loadSwarmAssignment`) | Checkpoint-aware member state machine, retained Swarm PVC reuse (never allocates second checkout), Swarm HTTP bridge fencing, and `reconcileExecution` -> `reconcileSwarmDurableActivation` delegation implemented and tested; fails closed (`400` / `InvalidExecutionConfig` / `Superseded`) until live Restate Swarm dispatcher is wired into `swarm/server.ts`. |
-| Managed step-level execution (`ManagedAgentRunExecution`) | Disabled (only `AgentRunExecution` registered) | `AGENTS_MANAGED_EXECUTION_CONTROLLER_URL` on `server.ts` + `managedBackend` on `controller-http.ts` | Implemented on pinned `@restatedev/restate-sdk@1.16.5` with isolated JWT audience `/invoke/ManagedAgentRunExecution/run` (rejected `@restatedev/harness@0.4.0` for SDK/privacy violations); requires PostgreSQL `ManagedOperationLedger`/`ManagedGenerationStore` and native `ManagedProviderAdapter` wiring before production enablement. |
-| Ofz/Relay protected result recovery | Disabled (`OFZ_EXECUTION_RESULT_KEY_FILE` unset; per-operation `result_recovery` opt-in) | Sealed encryption key file + operation catalog `result_recovery` policy | Protects sealed execution results bound to caller identity, delegation scope, writer fence, and retention TTL; reconciles `agents/lab:start_run` on ambiguous transport failures without duplicate submission. Zero enrollment, grant, or credential-destination changes. |
+| Standalone durable Job (`codex-app-server`, `agy-cli`, `anypi`, `exec`) | Unchanged (non-durable Job) | `spec.runtime.type: job` + `spec.runtime.config.execution: restate` | End-to-end wired & live-ready: RWOP PVC, `backoffLimit: 0` attempt fencing, Restate `AgentRunExecution`, PostgreSQL checkpoint + verified S3 recovery bridge, live writer fencing, provider session recovery (`codex-app-server`, `agy-cli` OAuth PVC, `anypi`), and `exec` workspace/steering parity. |
+| Workflow durable steps | Unchanged (standard workflow steps) | `spec.runtime.type: workflow` + `spec.runtime.config.execution: restate` (non-loop workflows) | End-to-end wired in `agents-controller/index.ts` via `workflow-hooks.ts` + PostgreSQL `durable_workflow_step_checkpoints` + SigV4 S3 readback + Restate `AgentRunExecution` activation. Workflow loops (`step.loop`) remain fail-closed (`supportsLoops: false`). |
+| Swarm durable members | Unchanged (standard Swarm member Jobs) | `spec.coordination.execution: restate` on `AgentSwarm` | End-to-end wired in `supporting-primitives-controller.ts`, `agents-controller/index.ts`, and `controller-http.ts` via `swarm/durable-hooks.ts` (`createSwarmDurableExecutionHooks` + `createSwarmDurableAssignmentLoader`) reusing retained Swarm PVCs without allocating a second checkout. |
+| Managed step-level execution (`ManagedAgentRunExecution`) | Unchanged (non-managed runs unaffected; chart default `controllers.restate.managedEnabled: false`) | Cluster `controllers.restate.managedEnabled: true` (`AGENTS_MANAGED_EXECUTION_ENABLED=true`) + per-run `spec.runtime.config: { execution: "restate", managed: true }` | End-to-end wired on pinned `@restatedev/restate-sdk@1.16.5` with isolated JWT audience `/invoke/ManagedAgentRunExecution/run`, PostgreSQL `durable_managed_{generations,operations,approvals}`, live K8s+Ofz authority verification, native OpenAI-compatible & authenticated HTTP provider bridges, and RBAC-protected `/v1/agent-runs/:id/managed/*` operator endpoints. |
+| Ofz/Relay reconciliation & protected result recovery | `agents/lab:start_run` read-only lost-response reconciliation active; encrypted result retention double opt-in (disabled unless caller sets `recovery.retain_result: true` AND cluster provisions `OFZ_EXECUTION_RESULT_KEY_FILE`) | `argocd/applications/relay/config.json` wires `reconcile: agents_start_run` + `result_recovery` policy on `start_run`/`get_run`/`get_result`; `start_run` accepts optional `execution: "restate"`; Ofz fails closed before dispatch if `retain_result: true` is requested without `OFZ_EXECUTION_RESULT_KEY_FILE` | Verified in Relay + Ofz + Agents suites. Zero enrollment, grant, identity, or credential-destination changes; encrypted result body storage requires out-of-band `OFZ_EXECUTION_RESULT_KEY_FILE` SealedSecret provisioning in `argocd/applications/ofz/control-plane/api.yaml`. |
 
 ### Migration Requirements
 
-1. **Agents CNPG PostgreSQL**: apply `services/agents/src/server/migrations/20261213_agents_durable_execution_checkpoints.ts` (creates `durable_agent_run_checkpoints` and `durable_agent_run_operations`; runs automatically via `createDurableCheckpointStore` unless `runMigrations: false`).
-2. **Ofz PostgreSQL**: apply `services/ofz/migrations/0010_execution_result_recovery.sql` during normal Ofz migration flow; configure `OFZ_EXECUTION_RESULT_KEY_FILE` only when enabling protected result recovery.
-3. **Relay / Ofz gRPC contracts**: `proto/proompteng/authz/v1/platform.proto` and `proto/proompteng/relay/v1/relay.proto` add backward-compatible recovery RPC/fields with synchronized generated TS bindings (`bun services/relay/generate.ts --check`).
-4. **Optional CRD follow-up (`charts/agents/crds/agents.proompteng.ai_agentruns.yaml`)**: `status.runner` (`x-kubernetes-preserve-unknown-fields: true`) already persists full SHA-256/byte verified receipts (`status.runner.artifacts.outputArtifacts`) used for fail-closed readback verification; extending the strict OpenAPI schema on `status.artifacts[]` to persist `sha256`, `bytes`, and `verifiedReadback` alongside `{name, path, key, url}` requires a separate chart/CRD bump validated with `helm`/`kubeconform`.
+1. **Agents CNPG PostgreSQL**:
+   - `20261213_agents_durable_execution_checkpoints.ts` (`agent_run_durable_checkpoints`, `agent_run_durable_operations`).
+   - `20261214_agents_durable_workflow_checkpoints.ts` (`durable_workflow_step_checkpoints`).
+   - `20261214_agents_durable_managed_execution.ts` (`durable_managed_generations`, `durable_managed_operations`, `durable_managed_approvals`).
+   - `20261214_agents_run_tool_operations.ts` (`agent_run_tool_fences`, `agent_run_tool_operations`).
+2. **Ofz PostgreSQL**: apply `services/ofz/migrations/0010_execution_result_recovery.sql` during normal Ofz migration flow; provision `OFZ_EXECUTION_RESULT_KEY_FILE` via SealedSecret when enabling encrypted execution result retention in `ofz-api`.
+3. **Relay / Ofz gRPC contracts & catalog**: `proto/proompteng/authz/v1/platform.proto`, `proto/proompteng/relay/v1/relay.proto`, and `argocd/applications/relay/config.json` stay synchronized via `bun services/relay/generate.ts --check`.
+4. **AgentRun CRD (`charts/agents/crds/agents.proompteng.ai_agentruns.yaml`, chart `0.13.2`)**: extends `status.artifacts[]` with optional `sha256`, `bytes`, and `verifiedReadback` fields alongside `status.runner.artifacts.outputArtifacts`, synchronized with `services/agents/src/control-plane/primitive-registry.generated.ts`.
 
 ### Explicit Limitations
 
 - **Non-recoverable external side effects**: Durable orchestration cannot make arbitrary shell commands, git pushes, or non-idempotent third-party HTTP/API writes transactional. If a Pod or controller crashes between dispatching an un-idempotent external effect and recording acknowledgement, the run pauses honestly in `NeedsReconciliation` (`UnknownWriteOutcome` / `NoCommittedCheckpoint`) and requires explicit operator or downstream-readback reconciliation rather than blind retry.
-- **Unwired live dispatchers for Workflow, Swarm, and Managed**: Standalone Job mode (`AgentRunExecution`) is wired end-to-end with the PostgreSQL + S3 checkpoint recovery bridge. Workflow (`agents-controller/index.ts`), Swarm (`swarm/server.ts`), and Managed (`ManagedOperationLedger` / `ManagedProviderAdapter`) intentionally remain fail-closed / opt-in until their live production dispatchers and persistent adapters are wired and soaked.
+- **Workflow loops**: Durable Restate workflow mode explicitly rejects `step.loop` (`supportsLoops: false`) and fails closed instead of silently downgrading to non-durable execution.
+- **Encrypted Ofz execution result key prerequisite**: Relay declares `result_recovery` on `agents/lab:{start_run,get_run,get_result}` with double opt-in (`recovery.retain_result: true`), and Ofz fails closed before upstream dispatch until an operator provisions the cluster-local `OFZ_EXECUTION_RESULT_KEY_FILE` secret mount on `Deployment/ofz-api`.
 - **Storage & Restate quorum boundaries**: A committed checkpoint receipt never reconstructs a deleted or corrupted S3 object body (`CheckpointBodyMissing`) or a lost RWOP Ceph PVC; durable execution availability remains bounded by Restate quorum and Ceph RBD health.
-- **Local validation boundary**: All automated tests (unit, fault-injection, PostgreSQL checkpoint/recovery/Swarm integration, and Ofz+Relay loopback platform fixture) run locally without touching live clusters, production workloads, permissions, or Kargo/Argo CD state. Live cluster rollout still requires the promotion gates and opt-in isolated cluster drill below.
+- **Local vs live cluster validation boundary**: All automated tests (unit, fault-injection, PostgreSQL standalone/workflow/swarm/managed integration, and Ofz+Relay loopback platform fixture) run deterministically without touching live clusters, production workloads, permissions, or Kargo/Argo CD state. Live cluster rollout flows through `main` -> CI -> Kargo -> Argo CD, and isolated disruption drills require explicit operator opt-in and Kubernetes cluster access.
 
 ## Opt-In Isolated Cluster Drill
 

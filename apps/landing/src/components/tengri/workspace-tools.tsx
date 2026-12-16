@@ -11,6 +11,7 @@ import { TerminalApp } from './terminal-app'
 import type { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { useWorkspaceResources } from './workspace-file-context'
 import { WorkspaceFileLinkProvider } from './workspace-file-link'
+import type { OpenSettings } from './tengri-settings'
 import { WorkspaceLauncher, workspaceTools } from './workspace-launcher'
 import { WorkspacePage } from './workspace-page'
 import type { BrowserNavigation, SideTool, WorkspaceTab } from './workspace-tools-model'
@@ -26,6 +27,7 @@ export function WorkspaceTools(props: Parameters<typeof ToolPanels>[0]) {
 
 function ToolPanels({
   onOpenCode,
+  onSettings,
   changes,
   agentId,
   active,
@@ -43,6 +45,7 @@ function ToolPanels({
   sideChat,
 }: {
   onOpenCode?: (path: string) => void
+  onSettings: OpenSettings
   changes: ReadonlyMap<string, string>
   agentId: string
   active: boolean
@@ -146,7 +149,7 @@ function ToolPanels({
   if (tab === 'start') add('start')
   return (
     <>
-      <div className={styles.strip}>
+      <div className={styles.strip} data-browser={tab === 'browser' || undefined}>
         {preview.compact && (
           <button type="button" className={styles.icon} onClick={onChat} aria-label="Back to chat" title="Back to chat">
             <ChevronLeft aria-hidden />
@@ -185,6 +188,7 @@ function ToolPanels({
           addressRef={addressRef}
           discovery={discovery}
           onApp={onApp}
+          onSettings={onSettings}
           onOpen={open}
           onFile={(entry) => {
             if (entry.directory) {

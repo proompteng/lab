@@ -248,6 +248,64 @@ export const putS3Object = async (input: S3ObjectRequest & { body: Uint8Array; i
   await response.body?.cancel().catch(() => undefined)
 }
 
+export const readS3ObjectBytes = async (
+  input: S3ObjectRequest & { maxBytes: number },
+): Promise<{ body: Uint8Array; sha256: string; bytes: number }> => {
+  const response = await requestS3Object({
+    config: input.config,
+    key: input.key,
+    method: 'GET',
+    body: EMPTY_BYTES,
+    bodySha256: EMPTY_SHA256,
+    fetch: input.fetch,
+    now: input.now,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+  })
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new ArtifactStorageError(
+      response.status,
+      `artifact read failed for s3://${input.config.bucket}/${normalizeArtifactKey(input.key)}: HTTP ${response.status}`,
+    )
+  }
+  const contentLengthHeader = response.headers.get('content-length')?.trim()
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader) && Number(contentLengthHeader) > input.maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new ArtifactVerificationError('artifact readback exceeds its byte budget')
+  }
+  const reader = response.body?.getReader()
+  const hash = createHash('sha256')
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  if (reader) {
+    let ended = false
+    try {
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          ended = true
+          break
+        }
+        bytes += chunk.value.byteLength
+        if (bytes > input.maxBytes) {
+          throw new ArtifactVerificationError('artifact readback exceeds its byte budget')
+        }
+        hash.update(chunk.value)
+        chunks.push(chunk.value)
+      }
+    } finally {
+      if (!ended) await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
+    }
+  }
+  return {
+    body: Buffer.concat(chunks),
+    sha256: hash.digest('hex'),
+    bytes,
+  }
+}
+
 export const readS3ObjectSha256 = async (input: S3ObjectRequest & { maxBytes: number }) => {
   const response = await requestS3Object({
     config: input.config,

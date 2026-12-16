@@ -174,7 +174,12 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   }),
   z.strictObject({ action: z.literal('set-thread-archived'), agentId, threadId: codexId, archived: z.boolean() }),
   z.strictObject({ action: z.literal('create-thread'), agentId, ...codexOptions }),
-  z.strictObject({ action: z.literal('resume-thread'), agentId, threadId: codexId }),
+  z.strictObject({
+    action: z.literal('resume-thread'),
+    agentId,
+    threadId: codexId,
+    cursor: z.string().min(1).max(4096).optional(),
+  }),
   z
     .strictObject({
       action: z.literal('send-turn'),
@@ -226,11 +231,24 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
       'deny',
     ]),
   }),
-  z.strictObject({
-    action: z.literal('get-app-publications'),
-    agentId,
-    preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
-  }),
+  z
+    .strictObject({
+      action: z.literal('get-app-publications'),
+      agentId,
+      preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
+      saved: z
+        .strictObject({
+          cursor: z.union([
+            z.literal(''),
+            z
+              .string()
+              .regex(/^[0-9a-f]{64}-[1-9][0-9]{3,4}$/)
+              .refine((id) => appPreviewPort(Number(id.slice(65)))),
+          ]),
+        })
+        .optional(),
+    })
+    .refine(({ preview, saved }) => !(preview && saved), 'Choose a preview or a page of saved apps.'),
   z.strictObject({
     action: z.literal('publish-app'),
     agentId,

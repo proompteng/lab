@@ -137,7 +137,7 @@ export function CodexQuestionCard({
                       <Label
                         key={choice.value}
                         htmlFor={`${id}-${key}-${choiceIndex}`}
-                        className="min-h-7 cursor-pointer items-start rounded-md px-1 py-1.5 text-copy-14 hover:bg-white/[0.04]"
+                        className="min-h-7 cursor-default items-start rounded-md px-1 py-1.5 text-copy-14 hover:bg-white/[0.04]"
                       >
                         <RadioGroupItem id={`${id}-${key}-${choiceIndex}`} value={choice.value} className="mt-0.5" />
                         <span className="min-w-0 whitespace-pre-wrap break-words">

@@ -982,6 +982,12 @@ const executeBoundExecutionCycle = (
         } else if (ongoing._tag !== 'LegSettled') return ongoing
       }
       if (closeDue) {
+        const activeClosure =
+          committedClosure === undefined || input.executionCycleClosureStore === undefined
+            ? undefined
+            : readLatestExecutionCycleCloseReplan(cycle.identity.cycleId, input.executionCycleClosureStore).pipe(
+                Effect.map((latest) => latest ?? committedClosure),
+              )
         const protectionFacts = yield* reconcile.pipe(Effect.mapError(reconciliationRunnerError))
         const protection = yield* advancePositionProtection({
           input,
@@ -993,6 +999,7 @@ const executeBoundExecutionCycle = (
           capability,
           closeDue: true,
           closeExpiresAt: closeWindow.expiresAt,
+          ...(activeClosure === undefined ? {} : { committedClosure: activeClosure }),
         })
         if (protection._tag === 'PostMutationReconciliation') return protection
         if (protection._tag === 'Step') {

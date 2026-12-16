@@ -74,10 +74,16 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/signals/resources'),
   () => import('../routes/v1/swarms/resources'),
   () => import('../routes/v1/agent-runs/$id'),
+  () => import('../routes/v1/agent-runs/$id/delivery-receipts'),
   () => import('../routes/v1/agent-runs/$id/reruns'),
   () => import('../routes/v1/agent-runs/$id/steer'),
   () => import('../routes/v1/agent-runs/$id/steering'),
   () => import('../routes/v1/agent-runs/$id/steering/$directiveId/ack'),
+  () => import('../routes/v1/agent-runs/$id/managed/status'),
+  () => import('../routes/v1/agent-runs/$id/managed/approvals'),
+  () => import('../routes/v1/agent-runs/$id/managed/interrupt'),
+  () => import('../routes/v1/agent-runs/$id/managed/resume'),
+  () => import('../routes/v1/agent-runs/$id/managed/reconcile'),
   () => import('../routes/v1/runs/$id'),
 ]
 

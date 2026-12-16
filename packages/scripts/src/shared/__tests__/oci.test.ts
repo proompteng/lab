@@ -1094,7 +1094,7 @@ describe('native OCI build workflows', () => {
       expect(workflow).not.toContain("- '.github/actions/setup-nix-toolchain/**'")
     }
     expect(agentsCiWorkflow).not.toContain("- '.github/workflows/")
-    expect(torghutCiWorkflow.match(/- '\.github\/workflows\/[^']+'/g)).toEqual(["- '.github/workflows/torghut-ci.yml'"])
+    expect(torghutCiWorkflow).not.toContain("- '.github/workflows/")
     expect(agentsCiWorkflow).toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(agentsCiWorkflow).not.toContain("- 'package.json'")
@@ -1360,6 +1360,8 @@ describe('native OCI build workflows', () => {
     expect(repoFileExists('nix/images/symphony.nix')).toBe(false)
     expect(repoFileExists('.github/workflows/symphony-build-push.yaml')).toBe(false)
     expect(repoFileExists('.github/workflows/symphony-ci.yml')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-post-deploy-verify.yml')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony')).toBe(false)
     expect(repoFileExists('packages/scripts/src/symphony/build-image.ts')).toBe(false)
     expect(repoFileExists('packages/scripts/src/symphony/resolve-release-metadata.ts')).toBe(false)
     expect(openaiCodexCliModule).toContain('pname = "openai-codex-cli"')

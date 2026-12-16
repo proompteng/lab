@@ -4,7 +4,7 @@ import { MacroContextSchema } from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
-  isJevProtocolV47,
+  hasCompositeEntryProtocol,
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
@@ -98,10 +98,10 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
       }),
     )(value.numericalState)
     const source = yield* decodeChartSource(value.chartSource)
-    if (isJevProtocolV47(value.protocol)) {
+    if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
-        return yield* Result.fail(new JevContractError({ message: 'v47 entry evidence requires a US equity' }))
+        return yield* Result.fail(new JevContractError({ message: 'Composite entry evidence requires a US equity' }))
     }
     const candidate = yield* Schema.decodeUnknownResult(
       Schema.Struct({ symbol: SymbolSchema, bars1m: ChartSourceSchema.fields.bars }),

@@ -27,7 +27,7 @@ import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } fro
 import { completedHalf, priorSource, shadowHistory, stamp, v48Cut } from './v48.test-support'
 
 test('v48 is registered for shadow and replay only, never a funded chart observation', () => {
-  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v47')
+  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v49')
   expect(Result.getOrThrow(loadActiveStrategyProtocol())).toEqual(defaultJevProtocolDocument)
   expect(Schema.is(JevProtocolSchema)(document)).toBe(false)
   expect(jevDocumentsByVersion['bayn.jev.protocol.v48']).toBe(document)

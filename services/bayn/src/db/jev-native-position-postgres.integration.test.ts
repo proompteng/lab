@@ -21,7 +21,7 @@ import { BrokerEnvironment } from '../broker/identity'
 import { sourceTimestamp } from '../broker/observations'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { CycleStore } from '../cycle/store/model'
-import { Authority, OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { Authority, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { readProtectionRelease } from '../execution/protection-release'
 import { canonicalHashV1Result } from '../hash'
 import { JevClient } from '../jev/client'
@@ -812,6 +812,7 @@ const insertStopOrderEvent = (
   quantityAtoms: string,
   levels: { readonly stopLimitPriceMicros: string; readonly stopPriceMicros: string },
   status: 'NEW' | 'CANCELED',
+  projection?: { readonly parent: string; readonly filled: string; readonly tif?: TimeInForce },
 ) =>
   sql.withTransaction(
     Effect.gen(function* () {
@@ -822,10 +823,10 @@ const insertStopOrderEvent = (
           ${`order:${stopBrokerOrderId}:${providerUpdatedAt}`}, ${sequence}, ${observedAt}, ${observedAt})`
       yield* sql`INSERT INTO orders (event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id,
         symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, stop_price_micros,
-        status, broker_updated_at)
+        status, broker_updated_at,parent_broker_order_id)
         VALUES (${eventId}, ${replayAccountId}, 'bayn.order.v3', ${stopBrokerOrderId}, 'stop-client', ${intentId},
-          'AAPL', 'SELL', 'STOP_LIMIT', 'DAY', ${quantityAtoms}, 0, ${levels.stopLimitPriceMicros},
-          ${levels.stopPriceMicros}, ${status}, ${providerUpdatedAt})`
+          'AAPL', 'SELL', 'STOP_LIMIT', ${projection?.tif ?? TimeInForce.Day}, ${quantityAtoms}, ${projection?.filled ?? '0'}, ${levels.stopLimitPriceMicros},
+          ${levels.stopPriceMicros}, ${status}, ${providerUpdatedAt},${projection?.parent ?? null})`
     }),
   )
 
@@ -834,6 +835,7 @@ const seedProtectionReleaseReadback = (options?: {
   readonly sessionTimeZone?: string
   readonly cancelDelayMs?: number
   readonly withBenignActivity?: boolean
+  readonly earlyCancellation?: boolean
 }) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -858,12 +860,14 @@ const seedProtectionReleaseReadback = (options?: {
     const ordersWithChildren = [
       {
         ...entryOrder,
+        timeInForce: TimeInForce.Day,
         quantityAtoms: position.quantityAtoms,
         filledQuantityAtoms: position.quantityAtoms,
         status: OrderStatus.Filled,
       },
       {
         ...entryOrder,
+        timeInForce: TimeInForce.Day,
         brokerOrderId: profitBrokerOrderId,
         parentBrokerOrderId,
         clientOrderId: 'tp-client',
@@ -876,6 +880,7 @@ const seedProtectionReleaseReadback = (options?: {
       },
       {
         ...entryOrder,
+        timeInForce: TimeInForce.Day,
         brokerOrderId: stopBrokerOrderId,
         parentBrokerOrderId,
         clientOrderId: 'stop-client',
@@ -979,6 +984,21 @@ const seedProtectionReleaseReadback = (options?: {
       protection_read_cost_ms = 600 WHERE account_id = ${replayAccountId}`
     yield* obsStore.invalidate
 
+    if (options?.earlyCancellation) {
+      yield* TestClock.setTime(acceptMs + 100)
+      yield* insertStopOrderEvent(
+        sql,
+        'a'.repeat(64),
+        101,
+        utcInstantFromEpochMillis(acceptMs + 50),
+        intentId,
+        stopBrokerOrderId,
+        position.quantityAtoms,
+        levels,
+        'CANCELED',
+        { parent: parentBrokerOrderId, filled: '0' },
+      )
+    }
     const basis = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
     if (basis === undefined) throw new Error('Expected protection release basis')
     const claimId = 'release-read-claim-1'
@@ -1072,6 +1092,7 @@ const seedProtectionReleaseReadback = (options?: {
       obsStore,
       basis,
       proof,
+      readMock,
       claimId,
       intentId,
       readAt,
@@ -1090,6 +1111,32 @@ const interveningRaceCases: {
   readonly expectedReason: string
   readonly race: (seeded: SeededRelease) => Effect.Effect<void, unknown>
 }[] = [
+  {
+    label: 'late account activity conflict',
+    expectedReason: 'frontier-unavailable',
+    race: ({ sql, readAt, revision }) =>
+      sql`INSERT INTO broker_activity_source_conflicts(
+        account_id,source_event_id,conflicting_source_event_hash,transport_event_id,
+        source_revision,session_id,request_id,received_at,recorded_at,activity_json)
+        VALUES (${replayAccountId},'00000000000000000000000001',${'a'.repeat(64)},${'b'.repeat(64)},
+          ${revision},'session-1','request-1',${readAt},${readAt},'{}')`.pipe(Effect.asVoid),
+  },
+  {
+    label: 'poisoned activity coverage',
+    expectedReason: 'frontier-unavailable',
+    race: ({ sql, readAt, revision }) => {
+      const hash = 'c'.repeat(64)
+      const cursor = '00000000000000000000000001'
+      return sql`INSERT INTO broker_activity_coverage_receipts(
+       account_id,transport_event_id,source_revision,session_id,request_id,received_at,
+       replay_from_id,replay_until_id,event_count,prefix_hash,range_request_hash,completion_hash,
+       observed_event_count,observed_prefix_hash,observed_range_request_hash,observed_completion_hash,status,reason)
+       VALUES (${replayAccountId},${hash},${revision},'session-1','request-1',${readAt},
+         ${cursor},${cursor},0,${hash},${hash},${hash},1,${hash},${hash},${hash},'POISONED','CATCHUP_CURSOR_MISMATCH')`.pipe(
+        Effect.asVoid,
+      )
+    },
+  },
   {
     label: 'trade_updates notification via recordNotification (first mismatch beats notifications)',
     expectedReason: 'frontier-observation-generation',
@@ -1253,6 +1300,241 @@ describeNativeJevPostgres((postgres) => {
           expect(spans.last()).toEqual({ 'bayn.protection_release.record.outcome': 'replayed' })
           expect(yield* sql`SELECT count(*)::int AS count FROM protection_release_proofs`).toEqual([{ count: 1 }])
         }).pipe(Effect.provide(Layer.merge(TestClock.layer(), spans.layer))),
+      )
+    },
+  )
+
+  test('refuses stale, partial, contradictory or overlapping protection readbacks after a cancel receipt', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, proof, readMock, stopBrokerOrderId, reconciledAt, readMs } =
+          yield* seedProtectionReleaseReadback()
+        const { root, account, positions } = proof
+        const legs = root.value.legs
+        if (legs === undefined) throw new Error('Expected bracket legs')
+        const rejected = (changes: Partial<typeof readMock>) =>
+          readProtectionRelease({ ...readMock, ...changes }, basis, 60_000).pipe(Effect.map((result) => result._tag))
+        for (const patch of [
+          { status: BrokerOrderStatus.PartiallyFilled },
+          { status: BrokerOrderStatus.PendingCancel },
+          { filledQuantityAtoms: '1000000' },
+          { observedAt: reconciledAt },
+          { canceledAt: reconciledAt },
+          { canceledAt: utcInstantFromEpochMillis(readMs + 500) },
+          { updatedAt: utcInstantFromEpochMillis(readMs + 500) },
+          { quantityAtoms: '100000000' },
+        ]) {
+          const value = {
+            ...root.value,
+            legs: legs.map((leg) => (leg.brokerOrderId === stopBrokerOrderId ? { ...leg, ...patch } : leg)),
+          }
+          expect([patch, yield* rejected({ orderByClientId: () => Effect.succeed({ ...root, value }) })]).toEqual([
+            patch,
+            'Unproven',
+          ])
+        }
+        expect(
+          yield* rejected({
+            account: Effect.succeed({ ...account, value: { ...account.value, observedAt: reconciledAt } }),
+          }),
+        ).toBe('Unproven')
+        expect(
+          yield* rejected({
+            positions: Effect.succeed({
+              ...positions,
+              value: positions.value.map((p) => ({ ...p, observedAt: reconciledAt })),
+            }),
+          }),
+        ).toBe('Unproven')
+        expect(
+          yield* rejected({
+            orders: () =>
+              Effect.succeed({ evidence: root.evidence, value: [{ ...root.value, status: BrokerOrderStatus.New }] }),
+          }),
+        ).toBe('Unproven')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('a partial stop needs post-request cancellation evidence and the same posted fills even on the fast path', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { basis, proof, readMock, stopBrokerOrderId } = yield* seedProtectionReleaseReadback()
+        const portfolio = basis.trigger.evidence.portfolio
+        const state = portfolio.brokerState
+        const position = state.positions[0]
+        const legs = proof.root.value.legs
+        if (portfolio.purpose !== JevPurpose.Manage || !position || !legs) throw new Error('Expected managed bracket')
+        const filledQuantityAtoms = '1000000000'
+        const quantityAtoms = String(BigInt(position.quantityAtoms) - BigInt(filledQuantityAtoms))
+        const remaining = {
+          quantityAtoms,
+          costBasisMicros: String(
+            (BigInt(position.costBasisMicros) * BigInt(quantityAtoms)) / BigInt(position.quantityAtoms),
+          ),
+        }
+        const updated = {
+          ...state,
+          positions: state.positions.map((p) => ({ ...p, ...remaining })),
+          orders: state.orders.map((o) =>
+            o.brokerOrderId === stopBrokerOrderId
+              ? { ...o, filledQuantityAtoms, status: OrderStatus.PartiallyFilled }
+              : o,
+          ),
+        }
+        const postedFills = [
+          ...basis.postedFills,
+          { orderId: stopBrokerOrderId, filledQuantityAtoms, signedQuantityAtoms: '-' + filledQuantityAtoms },
+        ]
+        const trigger = {
+          ...basis.trigger,
+          evidence: { ...basis.trigger.evidence, portfolio: { ...portfolio, brokerState: updated } },
+        }
+        const verify = (
+          cancel: { readonly canceledAt?: string; readonly updatedAt?: string },
+          filled = filledQuantityAtoms,
+        ) =>
+          readProtectionRelease(
+            {
+              ...readMock,
+              positions: Effect.succeed({
+                ...proof.positions,
+                value: proof.positions.value.map((p) => ({ ...p, ...remaining })),
+              }),
+              orderByClientId: () =>
+                Effect.succeed({
+                  ...proof.root,
+                  value: {
+                    ...proof.root.value,
+                    legs: legs.map((o) =>
+                      o.brokerOrderId === stopBrokerOrderId ? { ...o, filledQuantityAtoms: filled, ...cancel } : o,
+                    ),
+                  },
+                }),
+            },
+            { ...basis, trigger, postedFills },
+            60_000,
+          ).pipe(Effect.map((result) => result._tag))
+        expect(yield* verify({})).toBe('Unproven')
+        expect(yield* verify({ updatedAt: state.reconciliation.reconciledAt })).toBe('Unproven')
+        expect(yield* verify({ canceledAt: basis.acceptedAt }, '2000000000')).toBe('Unproven')
+        expect(yield* verify({ canceledAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
+        expect(yield* verify({ updatedAt: basis.acceptedAt })).toBe('VerifiedProtectionRelease')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test.each(['TRD', 'FEE', 'BUST'])(
+    'protection frontier rechecks %s activity before reading or reusing the proof',
+    async (kind) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, basis, proof, claimId, readAt, revision } = yield* seedProtectionReleaseReadback()
+          const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+          if (proofId === undefined) throw new Error('Unrecorded release')
+          const reopen = withCurrentProtectionReleaseProof(
+            { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+            60_000,
+            (stored) => Effect.succeed(stored.readback),
+          )
+          expect(yield* reopen).toEqual(proof)
+          const activity = (account: string) => sql`INSERT INTO broker_activity_events(
+         account_id,source_event_id,transport_event_id,source_event_hash,source_revision,ref_id,activity_type,
+         session_id,request_id,received_at,recorded_at,activity_json)
+         VALUES (${account},'00000000000000000000000001',${'1'.repeat(64)},${'2'.repeat(64)},${revision},
+          '00000000-0000-4000-8000-000000000001',${kind},'session-1','request-1',${readAt},${readAt},'{}')`
+          yield* activity('unrelated-account')
+          expect(yield* reopen).toEqual(proof)
+          yield* activity(replayAccountId)
+          expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+          expect(yield* reopen).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test.each(['pending', 'different', 'fill', 'matching', 'unrelated'])(
+    'protection frontier binds the one notification to a fill-free cancel projection: %s',
+    async (kind) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, readAt, revision } = yield* seedProtectionReleaseReadback({
+            earlyCancellation: kind !== 'unrelated',
+          })
+          yield* sql`INSERT INTO broker_source_events (account_id,event_id,source_revision,received_at,recorded_at,event_kind,session_id,notification)
+        VALUES (${replayAccountId},${'e'.repeat(64)},${revision},${readAt},${readAt},'TradeUpdate','session-1','{}'::jsonb)`
+          if (kind !== 'pending' && kind !== 'unrelated') {
+            yield* sql`INSERT INTO broker_source_event_projections(account_id,event_id,source_revision,outcome,order_event_id,fill_event_id,observed_at)
+          VALUES (${replayAccountId},${'e'.repeat(64)},${revision},'PROJECTED',${(kind === 'different' ? 'f' : 'a').repeat(64)},
+              ${kind === 'fill' ? '2'.repeat(64) : null},${readAt})`
+          }
+          const value = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
+          if (kind === 'matching') expect(value?.frontier.notifications).toBe('1')
+          else expect(value).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test('checks a stop cancellation that arrived before the release read and still fences any later event', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { sql, basis, proof, claimId, readAt, levels, intentId, stopBrokerOrderId } =
+          yield* seedProtectionReleaseReadback({ earlyCancellation: true })
+        expect(basis.frontier.brokerEvents).toBe('1')
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Unrecorded release')
+        const reopen = withCurrentProtectionReleaseProof(
+          { proofId, accountId: replayAccountId, cycleId: nativeInput.cycleId },
+          60_000,
+          (stored) => Effect.succeed(stored.readback),
+        )
+        expect(yield* reopen).toEqual(proof)
+        const parent = proof.root.value.brokerOrderId
+        yield* insertStopOrderEvent(
+          sql,
+          'b'.repeat(64),
+          102,
+          readAt,
+          intentId,
+          stopBrokerOrderId,
+          basis.protectionIntent.quantityAtoms!,
+          levels,
+          'CANCELED',
+          { parent, filled: '0' },
+        )
+        expect(yield* reopen).toBeUndefined()
+        expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test.each(['fill', 'status', 'parent', 'price', 'time in force', 'quantity', 'unrelated', 'before command'])(
+    'blocks a projected stop update with a different %s before the release read',
+    async (change) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, basis, readAt, levels, intentId, stopBrokerOrderId, proof } =
+            yield* seedProtectionReleaseReadback()
+          const parent = change === 'parent' ? 'another-parent' : proof.root.value.brokerOrderId
+          yield* insertStopOrderEvent(
+            sql,
+            'b'.repeat(64),
+            101,
+            change === 'before command' ? utcInstantFromEpochMillis(Date.parse(basis.command.requestedAt) - 1) : readAt,
+            intentId,
+            change === 'unrelated' ? 'another-order' : stopBrokerOrderId,
+            change === 'quantity' ? '1000000000' : basis.protectionIntent.quantityAtoms!,
+            change === 'price' ? { ...levels, stopLimitPriceMicros: '1000000' } : levels,
+            change === 'status' ? 'NEW' : 'CANCELED',
+            {
+              parent,
+              filled: change === 'fill' ? '1000000000' : '0',
+              tif: change === 'time in force' ? TimeInForce.ImmediateOrCancel : TimeInForce.Day,
+            },
+          )
+          expect(yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
       )
     },
   )

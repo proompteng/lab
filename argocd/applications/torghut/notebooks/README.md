@@ -1,6 +1,6 @@
 # Torghut notebooks
 
-This overlay renders upstream `jupyterhub/jupyterhub` chart `4.4.5` (Hub `5.5.5`, configurable HTTP proxy `5.4.0`) into the existing `torghut` namespace. The public
+This overlay renders upstream `jupyterhub/jupyterhub` chart `4.5.0` (Hub `5.5.5`, configurable HTTP proxy `5.4.0`) into the existing `torghut` namespace. The public
 proxy remains `ClusterIP`; `torghut-notebooks.ide-newton.ts.net` is reachable only through the Tailscale ingress.
 The runtime is standard JupyterLab on the cluster; it does not use a Colab VM or local-runtime bridge.
 

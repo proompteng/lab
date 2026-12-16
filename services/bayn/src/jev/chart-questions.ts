@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, isJevProtocolV47 } from './protocol-features'
+import { hasEquityShortProtocol, hasCompositeEntryProtocol } from './protocol-features'
 import { decodeJevResponse, jevModel, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -73,7 +73,7 @@ export const compositeChartQuestionPolicy = {
 } as const
 
 export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
-  isJevProtocolV47(protocol) ? compositeChartQuestionPolicy : chartQuestionPolicy
+  hasCompositeEntryProtocol(protocol) ? compositeChartQuestionPolicy : chartQuestionPolicy
 
 export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) =>
   Object.fromEntries(
@@ -112,7 +112,7 @@ export const imagePriceGuide = (projection: ReturnType<typeof candleProjection>,
 export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecisionSource) => {
   const { reference, assets } = chartImageAsset(chart)
   const policy = chartPolicyFor(protocol)
-  if (isJevProtocolV47(protocol))
+  if (hasCompositeEntryProtocol(protocol))
     return prepareJevRequest({
       model: protocol.model,
       state: {
