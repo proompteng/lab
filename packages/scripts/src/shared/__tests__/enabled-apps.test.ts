@@ -598,14 +598,14 @@ describe('enabled app inventory', () => {
 
   it('pins the Open WebUI migration wave to its immutable image', () => {
     expect(jangarKustomization.helmCharts?.find((chart) => chart.name === 'open-webui')).toMatchObject({
-      version: '18.5.0',
+      version: '19.0.0',
     })
     expect(jangarKustomization.images?.find((image) => image.name === 'ghcr.io/open-webui/open-webui')).toEqual({
       name: 'ghcr.io/open-webui/open-webui',
-      newTag: 'v0.13.5',
-      digest: 'sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22',
+      newTag: 'v0.14.0',
+      digest: 'sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10',
     })
-    expect(openWebUIValues.image?.tag).toBe('v0.13.5')
+    expect(openWebUIValues.image?.tag).toBe('v0.14.0')
   })
 
   it('decouples Open WebUI scheduling requests from streaming burst limits', () => {
