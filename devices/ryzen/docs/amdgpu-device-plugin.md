@@ -18,11 +18,11 @@ We vendor the upstream manifests under:
 - `devices/ryzen/manifests/k8s/amdgpu-device-labeller.yaml`
 - `devices/ryzen/manifests/k8s/kustomization.yaml`
 
-Images follow the upstream `v1.31.0.10` tag scheme and are pinned by digest for
+Images follow the upstream `v1.31.0.12` tag scheme and are pinned by digest for
 reproducibility (pulled from Docker Hub):
 
-- Device plugin: `docker.io/rocm/k8s-device-plugin:1.31.0.10@sha256:0555caf9ccc1cf407b353d1aade87d4598059f87a784085aafe3ece19405b612`
-- Node labeller: `docker.io/rocm/k8s-device-plugin:labeller-1.31.0.10@sha256:60deb236b5fc00cdca36a911d436eb397502cfd78fa45256491fc095cc8e773d`
+- Device plugin: `docker.io/rocm/k8s-device-plugin:1.31.0.12@sha256:6437c74f6566e5d11c20c42369fca7194315943aea91f7bd6c98de1b19caf117`
+- Node labeller: `docker.io/rocm/k8s-device-plugin:labeller-1.31.0.12@sha256:c7a7a8634b0a29f230e923858c4bd8c670446d6ae3f1f4f60a96fcd26632c6c3`
 
 ## Install (Ryzen cluster)
 
