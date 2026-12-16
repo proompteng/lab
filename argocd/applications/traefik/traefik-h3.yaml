@@ -103,7 +103,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: traefik-h3
-          image: docker.io/traefik:v3.8.0
+          image: docker.io/traefik:v3.8.2
           imagePullPolicy: IfNotPresent
           args:
             - --global.checkNewVersion=false
