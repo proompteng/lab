@@ -1,5 +1,5 @@
-FROM registry:3@sha256:1be55279f18a2fe1a74edf2664cac61c1bea305b7b4642dab412e7affdcb3e33 AS distribution
-FROM haproxy:3.4.4-alpine@sha256:c0afc4864dca9c68694cd1290433f0ee79b5c55be80f6745a165ffe373b9a564
+FROM registry:3@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2 AS distribution
+FROM haproxy:3.5.0-alpine@sha256:74094db2855f3ed2186c22eefd87335c15f5b791497f1fc3d3a69fee97dfef09
 USER root
 RUN apk add --no-cache python3
 USER 99:99

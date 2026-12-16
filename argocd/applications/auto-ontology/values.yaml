@@ -11,10 +11,10 @@ postgres:
     storageClassName: rook-ceph-block
 backend:
   image:
-    digest: sha256:20e1a20758b99aa51901aefb64e48191368d3d263ec067e5021c8ba5ff907c65
+    digest: sha256:b0e6fb80a03f82cb01f38c8222d6f09b6785ee547d5c513f0188bb74ea44080c
 ingestion:
   image:
-    digest: sha256:20e1a20758b99aa51901aefb64e48191368d3d263ec067e5021c8ba5ff907c65
+    digest: sha256:b0e6fb80a03f82cb01f38c8222d6f09b6785ee547d5c513f0188bb74ea44080c
 frontend:
   image:
-    digest: sha256:9ccfccdcc52d8b20c2e6b27ec5af481d40efef4938f79de505705e2c8ee42247
+    digest: sha256:87f3213516b3d77928136523ee92afe1044567ffae0e8573efc894e6f7e494dc

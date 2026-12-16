@@ -46,5 +46,5 @@ images:
     newTag: v0.14.0
     digest: sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10
   - name: registry.ide-newton.ts.net/lab/jangar
-    newTag: kargo-sha-6600207ef71bf50f3a186bc0ed09aba6d3819320-run-49723512732
-    digest: sha256:b0e927bd5748f2afbd6fa8495a64cadf698ddcab0b6e66546a7af3f1f345e049
+    newTag: kargo-sha-2f77ca6ca65ada116b77ed3d842de5f958c6ecf5-run-49731535125
+    digest: sha256:7ebcc0e167f6f07ea1a6cc57744a02630aa1cf9651f35dcd065ccafbef125f79
