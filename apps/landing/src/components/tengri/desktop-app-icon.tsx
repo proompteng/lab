@@ -21,7 +21,7 @@ export function DesktopAppIcon({ app, className }: { app: TengriApp; className?:
       draggable={false}
       height={56}
       loading="eager"
-      sizes="56px"
+      sizes="(hover: hover) 78px, 56px"
       src={APP_ICONS[app]}
       width={56}
     />

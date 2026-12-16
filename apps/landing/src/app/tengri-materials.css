@@ -34,12 +34,56 @@
   background: var(--tengri-titlebar, #2b2b30);
 }
 
+.tengri-window-controls [data-control='close'] {
+  --light: #ff5c60;
+  --lens: linear-gradient(#ed32204d, transparent 36%, #ffb3a875);
+  color: #690000b8;
+}
+.tengri-window-controls [data-control='minimize'] {
+  --light: #fac800;
+  --lens: linear-gradient(#ff900078, transparent 52%, #fff39572);
+  color: #653900d9;
+}
+.tengri-window-controls [data-control='maximize'] {
+  --light: #35c759;
+  --lens: linear-gradient(#8ae51266, #a6ef5229 40%, #c1ffb375);
+  color: #064709bf;
+}
+.tengri-window-controls button > span {
+  background-color: #ffffff35;
+  box-shadow:
+    inset 0 0 0 0.5px #0002,
+    inset 0 0.5px 0.5px #0001,
+    0 0.5px 0 #ffffff29;
+}
+.tengri-window-controls:is([data-active='true'], :hover, :focus-within) button:enabled > span {
+  background-color: var(--light);
+  background-image: var(--lens);
+}
+.tengri-window-controls button:disabled > span {
+  background-color: #ffffff20;
+}
+.tengri-window-controls button:enabled:active > span {
+  filter: brightness(80%);
+}
+.tengri-window-controls svg {
+  opacity: 0;
+}
+.tengri-window-controls:hover svg,
+.tengri-window-controls button:focus-visible svg {
+  opacity: 1;
+}
+@media (forced-colors: active), (hover: none) {
+  .tengri-window-controls svg {
+    opacity: 1;
+  }
+}
+
 /* Leave room for the blur kernel outside each visible edge. In a short bar
    or on a high-density display, clipping the sample to the bar itself can
    leave readable text from other windows along its lower and right edges. */
 .tengri-titlebar,
-[data-chat-layout] > .tengri-rail,
-.tengri-dock-glass {
+[data-chat-layout] > .tengri-rail {
   isolation: isolate;
   overflow: clip;
 }
@@ -56,11 +100,6 @@
   pointer-events: none;
   backdrop-filter: var(--tengri-rail-filter, none);
 }
-.tengri-dock-glass::before {
-  inset: -48px;
-  backdrop-filter: var(--tengri-dock-filter, none);
-}
-
 .tengri-menu-bar::before {
   content: '';
   position: absolute;
@@ -73,14 +112,54 @@
   background: var(--tengri-panel, #242428);
   backdrop-filter: var(--tengri-panel-filter, none);
 }
+[data-tengri-dock] {
+  --dock-radius: 26px;
+  border-radius: var(--dock-radius);
+}
+/* Clip only the glass. The icons, labels and hit areas rise above the Dock. */
 .tengri-dock-glass {
+  --sample-margin: 36px;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: inherit;
   background: var(--tengri-dock, #323238);
-  border-color: #ffffff42;
   box-shadow:
-    inset 0 1px 0 #ffffff80,
-    inset 0 -1px 0 #ffffff30,
-    inset 0 1px 5px #ffffff16,
-    0 6px 25px #0004;
+    0 1px 3px #0002,
+    0 5px 22px #0003;
+}
+/* A composited backdrop can ignore the parent's rounded overflow clip.
+   Cut the expanded sample itself to the plate, including during magnification. */
+.tengri-dock-glass::before {
+  inset: calc(-1 * var(--sample-margin));
+  clip-path: inset(var(--sample-margin) round var(--dock-radius));
+  backdrop-filter: var(--tengri-dock-filter, none);
+}
+.tengri-dock-glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(156deg, #ffffff12, transparent 30%, transparent 70%, #ffffff0d);
+  border: 1px solid #ffffff24;
+  box-shadow:
+    inset 0 0.5px 0.5px #ffffff75,
+    inset 0 -0.5px 0.5px #ffffff32,
+    inset 1px 0 1.5px #ffffff26,
+    inset -1px 0 1.5px #ffffff20,
+    inset 0 1px 5px #ffffff0c;
+}
+/* The visible tile occupies the inner 80% of each icon, including at full magnification. */
+.tengri-dock-icon::after {
+  content: '';
+  position: absolute;
+  inset: 10%;
+  border-radius: 23%;
+  background: linear-gradient(156deg, #ffffff24, transparent 36%, transparent 60%, #ffffff14);
+  box-shadow:
+    inset 0 0 0 0.5px #0001,
+    inset 0 0.75px 1px #ffffff9c,
+    inset 0.9px 0 1px #ffffff48,
+    inset 0 -1px 1px #ffffff20;
 }
 
 .tengri-chat-sheet {
@@ -153,8 +232,8 @@
     --tengri-menubar: rgb(16 16 22 / 43%);
     --tengri-panel: linear-gradient(160deg, #ffffff09, transparent 44%), rgb(32 32 38 / 83%);
     --tengri-panel-filter: blur(28px) saturate(155%);
-    --tengri-dock: linear-gradient(158deg, #ffffff35, transparent 32%, #ffffff09 65%, #ffffff36), #17182838;
-    --tengri-dock-filter: blur(18px) saturate(170%) brightness(120%);
+    --tengri-dock: linear-gradient(158deg, #ffffff21, transparent 32%, #ffffff08 65%, #ffffff1a), #1c1d2a42;
+    --tengri-dock-filter: blur(11px) saturate(165%) brightness(120%);
   }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {

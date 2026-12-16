@@ -296,7 +296,9 @@
   }
   [data-tengri-dock-container] {
     height: var(--tengri-dock-space, 88px);
-    overflow: hidden;
+  }
+  [data-dock-obscured] [data-tengri-dock-container] {
+    visibility: hidden;
   }
 }
 
