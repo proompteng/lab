@@ -11,8 +11,6 @@ service RelayService {
   rpc GetExecutionResult(GetExecutionResultRequest) returns (GetExecutionResultResponse);
 }
 message ListOperationsRequest {
-  reserved 1;
-  reserved "client_service";
   proompteng.authz.v1.PlatformSubject subject = 2;
 }
 message ConnectorOperation {

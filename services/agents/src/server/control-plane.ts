@@ -74,6 +74,7 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/signals/resources'),
   () => import('../routes/v1/swarms/resources'),
   () => import('../routes/v1/agent-runs/$id'),
+  () => import('../routes/v1/agent-runs/$id/delivery-receipts'),
   () => import('../routes/v1/agent-runs/$id/reruns'),
   () => import('../routes/v1/agent-runs/$id/steer'),
   () => import('../routes/v1/agent-runs/$id/steering'),

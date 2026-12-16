@@ -26,9 +26,14 @@ metadata:
     argocd.argoproj.io/sync-wave: '-4'
 spec:
   binary: /bin/bash
-  # Stage 0 foundation: leave spec.authorization unset until Stage 1 Platform Admin MFA
-  # principal bindings and SpiceDB agents_provider:agents/agy-ultra grants are provisioned,
-  # then enable mode=ofz in Stage 2 (see docs/agents/provider-authorization.md).
+  authorization:
+    mode: ofz
+    resourceId: agents/agy-ultra
+    account: personal-google-ai
+    allowSwarmDelegation: true
+    requireJobRuntime: true
+    protectedVolumes:
+      - agy-ultra-shared-session
   argsTemplate:
     - -ec
     - |
@@ -62,7 +67,7 @@ spec:
   adapter:
     type: agy-cli
     agy:
-      model: gemini-4-neon
+      model: gemini-pro-orchestrator-neon
       effort: xhigh
       cwd: /workspace/lab
       adcAuth: false

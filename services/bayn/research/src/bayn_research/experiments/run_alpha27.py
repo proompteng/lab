@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 import torch
 
 from bayn_research.data.etf_regime import DEV_END, ETFS, INTRADAY, SECTORS, SESSIONS, load_tensor
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.models import etf_regime_loggrowth_gpu as model
 from bayn_research.playground.colab_runner import (
@@ -285,16 +286,14 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
     data = load_tensor(input_path)
     trials = checkpoint_trials(input_path, checkpoint)
     tape = OpeningReplay(data.dates, data.bars)
-    returns = {}
+    paths = {}
     for key, build in trials.items():
         aims, mask = build(data.dates, ETFS, data.bars, np.ones(len(data.dates), dtype=bool))
         # The recursive evaluator adds its own slippage and impact, so deduct borrow here but no per-side fee.
-        returns[key] = (
-            tape.run(aims, (0,), annual_borrow=model.BORROW, long_only=None, rebalance_mask=mask).returns[0].tolist()
-        )
+        paths[key] = tape.run(aims, (0,), annual_borrow=model.BORROW, long_only=None, rebalance_mask=mask)
     registered = json.loads(cohort_path.read_text())
     cohort = registered["cohort"]
-    if set(cohort["memberIds"]) != set(returns):
+    if set(cohort["memberIds"]) != set(paths):
         raise ValueError("registered cohort is not the complete ALPHA-27 grid")
     snapshot = json.loads(registry.read_text())
     [record] = [r for r in snapshot["records"] if r["cohort"]["cohortId"] == cohort["cohortId"]]
@@ -303,7 +302,8 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
     adv = np.nanmedian(data.bars[..., 3] * data.bars[..., 4], axis=0)
     command = ["bun", str(ROOT.parent / "tools" / "run-recursive-discovery.ts")]
     results = {}
-    for key, series in returns.items():
+    family = [paths[key] for key in cohort["memberIds"]]
+    for i, key in enumerate(cohort["memberIds"]):
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
             "candidateId": key,
@@ -332,11 +332,10 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
         payload = {
             "manifest": manifest,
             "registeredCohort": cohort,
-            "candidateReturns": series,
-            "familyReturnMatrix": [returns[s] for s in cohort["memberIds"]],
+            **opening_paths(family, (0,), i),
             "incumbentSleeveReturns": baseline.T.tolist(),
             "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
-            "totalTrialsEvaluated": len(returns),
+            "totalTrialsEvaluated": len(family),
         }
         input_json = work / f"{key}.json"
         with input_json.open("x") as stream:

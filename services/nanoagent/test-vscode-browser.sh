@@ -188,4 +188,5 @@ for port in (8080, 18082, 18083, 3143, 3443):
             time.sleep(.2)
 PY
 cd "$repository"
+export PLAYWRIGHT_HTML_OUTPUT_DIR="${PLAYWRIGHT_HTML_OUTPUT_DIR:-$repository/apps/landing/playwright-report}/${fixture_test_filter#@}"
 bun run --cwd apps/landing test:e2e --grep "$fixture_test_filter" --output "$fixture_root/browser-results"

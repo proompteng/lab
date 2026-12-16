@@ -2,6 +2,16 @@ import { createHash } from 'node:crypto'
 
 import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
+import { canonicalizeAgyModelIdentifier, resolveAgyProviderAdapterConfig } from '../../agy-model'
+import {
+  DEPLOYMENT_MCP_AUDIENCE,
+  DEPLOYMENT_MCP_MOUNT_PATH,
+  DEPLOYMENT_MCP_SERVER,
+  DEPLOYMENT_MCP_TOKEN_PATH,
+  deploymentMcpUrl,
+} from '../../deployment-mcp/config'
+import { deploymentMcpBridge, deploymentMcpDescriptor, withDeploymentProtocol } from '../../deployment-mcp/projection'
+import { parseAgentRunDeploymentScope } from '../../deployment-mcp/scope'
 import {
   MEMORY_MCP_AUDIENCE,
   MEMORY_ACCESS_ANNOTATION,
@@ -611,10 +621,12 @@ const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
 const DEFAULT_CODEX_APP_SERVER_THREAD_CONFIG = { mcp_servers: {}, web_search: 'live' }
-const DEFAULT_AGY_CLI_MODEL = 'gemini-4-neon'
-const DEFAULT_AGY_CLI_EFFORT = 'high'
 const DEFAULT_AGY_CLI_LOCATION = 'global'
 const DEFAULT_GEMINI_HOME = '/root/.gemini'
+// Keep AGY private OAuth/session state in per-Pod RAM (medium: Memory), sized
+// above the 1 GiB Codex auth home so SQLite WAL, transcripts, and brain scratch
+// files stay bounded without hitting ENOSPC on long AgentRuns.
+const DEFAULT_GEMINI_HOME_TMPFS_GIB = 4
 
 const compactRecord = (record: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined))
@@ -675,6 +687,7 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -688,7 +701,31 @@ const buildCodexAppServerAdapterForRunner = (
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
   const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
-  const prompt = resolveCodexPrompt(codex, runSpec, context)
+  const rawPrompt = resolveCodexPrompt(codex, runSpec, context)
+  const memoryPrompt = options.memoryMcpUrl ? withMemoryProtocol(rawPrompt, options.memoryReadOnly) : rawPrompt
+  const prompt = options.deploymentMcpUrl ? withDeploymentProtocol(memoryPrompt) : memoryPrompt
+  const projectedMcpServers = {
+    ...(options.memoryMcpUrl
+      ? {
+          [MEMORY_MCP_SERVER]: {
+            ...memoryMcpBridge(options.memoryMcpUrl),
+            required: false,
+            startup_timeout_sec: 15,
+            tool_timeout_sec: 155,
+          },
+        }
+      : {}),
+    ...(options.deploymentMcpUrl
+      ? {
+          [DEPLOYMENT_MCP_SERVER]: {
+            ...deploymentMcpBridge(options.deploymentMcpUrl),
+            required: false,
+            startup_timeout_sec: 15,
+            tool_timeout_sec: 135,
+          },
+        }
+      : {}),
+  }
 
   return {
     type: 'codex-app-server',
@@ -701,26 +738,22 @@ const buildCodexAppServerAdapterForRunner = (
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),
-      threadConfig: options.memoryMcpUrl
-        ? {
-            ...threadConfig,
-            mcp_servers: {
-              ...asRecord(threadConfig?.mcp_servers),
-              [MEMORY_MCP_SERVER]: {
-                ...memoryMcpBridge(options.memoryMcpUrl),
-                required: false,
-                startup_timeout_sec: 15,
-                tool_timeout_sec: 155,
+      threadConfig:
+        Object.keys(projectedMcpServers).length > 0
+          ? {
+              ...threadConfig,
+              mcp_servers: {
+                ...asRecord(threadConfig?.mcp_servers),
+                ...projectedMcpServers,
               },
-            },
-          }
-        : threadConfig,
+            }
+          : threadConfig,
       experimentalRawEvents: copyBoolean(codex.experimentalRawEvents),
       persistExtendedHistory: copyBoolean(codex.persistExtendedHistory),
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
+      prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -737,15 +770,35 @@ const buildAgyCliAdapterForRunner = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
   const agy = asRecord(explicitAdapter.agy) ?? {}
   const context = buildRunnerTemplateContext(runSpec, parameters)
-  const settings =
+  const rawSettings =
     typeof agy.settings === 'string'
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
+  let parsedProviderSettings: Record<string, unknown> | undefined
+  let passthroughSettingsString: string | undefined
+  if (typeof rawSettings === 'string') {
+    const trimmed = rawSettings.trim()
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (asRecord(parsed)) {
+          parsedProviderSettings = asRecord(parsed) ?? undefined
+        } else {
+          passthroughSettingsString = rawSettings
+        }
+      } catch {
+        passthroughSettingsString = rawSettings
+      }
+    }
+  } else {
+    parsedProviderSettings = rawSettings
+  }
   const prompt = resolveCodexPrompt(agy, runSpec, context)
   if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
     throw new Error('agy-cli adapter adcAuth must be a boolean')
@@ -763,13 +816,27 @@ const buildAgyCliAdapterForRunner = (
     throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
   }
 
+  const resolvedModel = resolveAgyProviderAdapterConfig({
+    providerModel: renderOptionalString(agy.model, context),
+    providerEffort: renderOptionalString(agy.effort, context),
+    providerSettings: parsedProviderSettings,
+    adcAuth,
+    parameters,
+  })
+  if (passthroughSettingsString && resolvedModel.orchestrator) {
+    throw new Error(
+      'agy-cli adapter.settings must be a JSON object or JSON object string when configuring Orchestrator settings',
+    )
+  }
+  const settings = resolvedModel.settings ?? passthroughSettingsString
+
   return {
     type: 'agy-cli',
     agy: compactRecord({
       binaryPath: renderOptionalString(agy.binaryPath, context),
       cwd: renderOptionalString(agy.cwd, context),
-      model: renderOptionalString(agy.model, context) ?? DEFAULT_AGY_CLI_MODEL,
-      effort: renderOptionalString(agy.effort, context) ?? DEFAULT_AGY_CLI_EFFORT,
+      model: resolvedModel.model,
+      effort: resolvedModel.effort,
       agent: renderOptionalString(agy.agent, context),
       mode: renderOptionalString(agy.mode, context),
       printTimeout: renderOptionalString(agy.printTimeout, context),
@@ -777,7 +844,10 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
+      prompt: (() => {
+        const memoryPrompt = options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt
+        return options.deploymentMcpUrl ? withDeploymentProtocol(memoryPrompt) : memoryPrompt
+      })(),
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth,
@@ -833,6 +903,7 @@ const buildAgentRunnerSpec = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
     outputArtifacts?: DeclaredOutputArtifact[]
   } = {},
 ) => {
@@ -1097,6 +1168,20 @@ export const submitJobRun = async (
     configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
+  const deploymentScope = parseAgentRunDeploymentScope(agentRun)
+  const configuredDeploymentUrl = process.env.AGENTS_DEPLOYMENT_MCP_URL?.trim()
+  const deploymentAllowed = process.env.AGENTS_DEPLOYMENT_MCP_NAMESPACES?.split(',').some(
+    (name) => name.trim() === namespace,
+  )
+  let deploymentUrl: string | undefined
+  if (deploymentScope) {
+    if (!configuredDeploymentUrl || !deploymentAllowed || !asString(readNested(agentRun, ['metadata', 'uid']))) {
+      throw new Error(
+        'AgentRun carries a deployment scope annotation but Deployment MCP gateway is not enabled for this namespace or metadata.uid is missing',
+      )
+    }
+    deploymentUrl = deploymentMcpUrl(configuredDeploymentUrl).href
+  }
   if (
     swarm &&
     (runtimeType !== 'job' || !process.env.AGENTS_SWARM_RUNNER_URL || swarm.config.provider !== providerName)
@@ -1141,15 +1226,26 @@ export const submitJobRun = async (
     vcsContext,
     options.systemPrompt ?? null,
   )
-  const runSpec = memoryUrl
-    ? {
-        ...baseRunSpec,
-        mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && {
-          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
-        }),
-      }
-    : baseRunSpec
+  const runSpecMcpServers = {
+    ...(memoryUrl ? { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) } : {}),
+    ...(deploymentUrl ? { [DEPLOYMENT_MCP_SERVER]: deploymentMcpDescriptor(deploymentUrl) } : {}),
+  }
+  const execPrompt =
+    adapterType === 'exec' && (memoryUrl || deploymentUrl)
+      ? (() => {
+          const basePrompt = resolveCodexPrompt({}, baseRunSpec, {})
+          const withMem = memoryUrl ? withMemoryProtocol(basePrompt, memoryReadOnly) : basePrompt
+          return deploymentUrl ? withDeploymentProtocol(withMem) : withMem
+        })()
+      : undefined
+  const runSpec =
+    Object.keys(runSpecMcpServers).length > 0
+      ? {
+          ...baseRunSpec,
+          mcpServers: runSpecMcpServers,
+          ...(execPrompt ? { prompt: execPrompt } : {}),
+        }
+      : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
@@ -1179,6 +1275,9 @@ export const submitJobRun = async (
   if (swarm) addSwarmRunnerFiles(inputEntries, adapterType)
   if (memoryUrl && adapterType === 'agy-cli') {
     addAgyMcpServer(inputEntries, MEMORY_MCP_SERVER, { ...memoryMcpBridge(memoryUrl), timeoutSeconds: 155 })
+  }
+  if (deploymentUrl && adapterType === 'agy-cli') {
+    addAgyMcpServer(inputEntries, DEPLOYMENT_MCP_SERVER, { ...deploymentMcpBridge(deploymentUrl), timeoutSeconds: 135 })
   }
 
   const runtimeConfig = options.runtimeConfig ?? asRecord(readNested(agentRun, ['spec', 'runtime', 'config'])) ?? {}
@@ -1213,6 +1312,7 @@ export const submitJobRun = async (
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
         memoryReadOnly,
+        deploymentMcpUrl: deploymentUrl,
         outputArtifacts: runnerProviderOutputArtifacts,
       })
     : null
@@ -1252,6 +1352,34 @@ export const submitJobRun = async (
       },
     ]
     for (const entry of binding) {
+      if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
+      env.push(entry)
+    }
+  }
+  if (deploymentUrl) {
+    const deploymentTokens = serviceAccountTokens.filter(
+      ({ audience, mountPath }) => audience === DEPLOYMENT_MCP_AUDIENCE || mountPath === DEPLOYMENT_MCP_MOUNT_PATH,
+    )
+    if (
+      deploymentTokens.length > 1 ||
+      deploymentTokens.some(
+        ({ audience, mountPath }) => audience !== DEPLOYMENT_MCP_AUDIENCE || mountPath !== DEPLOYMENT_MCP_MOUNT_PATH,
+      )
+    ) {
+      throw new Error('AgentProvider conflicts with the reserved Deployment MCP token projection')
+    }
+    if (deploymentTokens.length === 0) {
+      serviceAccountTokens.push({
+        audience: DEPLOYMENT_MCP_AUDIENCE,
+        mountPath: DEPLOYMENT_MCP_MOUNT_PATH,
+        expirationSeconds: 600,
+      })
+    }
+    const deploymentBinding = [
+      { name: 'AGENTS_DEPLOYMENT_MCP_URL', value: deploymentUrl },
+      { name: 'AGENTS_DEPLOYMENT_MCP_TOKEN_PATH', value: DEPLOYMENT_MCP_TOKEN_PATH },
+    ]
+    for (const entry of deploymentBinding) {
       if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
       env.push(entry)
     }
@@ -1452,7 +1580,20 @@ export const submitJobRun = async (
       )
     }
     const annotatedModel = asString(readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION]))
-    const effectiveModel = resolveEffectiveProviderModel(provider, swarm?.config.model ?? annotatedModel)
+    const paramModel = asString(parameters.model)?.trim() || undefined
+    if (
+      annotatedModel &&
+      paramModel &&
+      (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !==
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel)
+    ) {
+      throw new ProviderAuthorizationError(
+        403,
+        'AgentRun spec.parameters.model does not match provider-model authorization annotation',
+        'ProviderAuthorizationDenied',
+      )
+    }
+    const effectiveModel = resolveEffectiveProviderModel(provider, swarm?.config.model ?? annotatedModel ?? paramModel)
     const runLeaseId = asString(
       readNested(agentRun, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION]),
     )?.trim()
@@ -1465,10 +1606,28 @@ export const submitJobRun = async (
           'ProviderAuthorizationDenied',
         )
       }
-      if (annotatedModel && swarm.config.model && annotatedModel !== swarm.config.model) {
+      const swarmCanonical = swarm.config.model
+        ? (canonicalizeAgyModelIdentifier(swarm.config.model) ?? swarm.config.model.trim())
+        : undefined
+      if (
+        annotatedModel &&
+        swarmCanonical &&
+        (canonicalizeAgyModelIdentifier(annotatedModel) ?? annotatedModel.trim()) !== swarmCanonical
+      ) {
         throw new ProviderAuthorizationError(
           403,
           'Swarm AgentRun model annotation does not match active member assignment',
+          'ProviderAuthorizationDenied',
+        )
+      }
+      if (
+        paramModel &&
+        swarmCanonical &&
+        (canonicalizeAgyModelIdentifier(paramModel) ?? paramModel) !== swarmCanonical
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Swarm AgentRun spec.parameters.model does not match active member assignment',
           'ProviderAuthorizationDenied',
         )
       }
@@ -1484,7 +1643,10 @@ export const submitJobRun = async (
       swarmUid: swarm?.key.uid,
       memberName: swarm?.config.member,
       runNonce: swarm ? runNonce : undefined,
-      attempt: swarm?.attempt,
+      attempt:
+        swarm?.attempt ??
+        options.durableAttempt?.attemptGeneration ??
+        options.durableWorkflowStep?.fence.attemptGeneration,
       agentRef: agentName ?? asString(readNested(agentRun, ['spec', 'agentRef', 'name'])) ?? '',
       providerResourceId: providerAuth.resourceId,
       providerAccount: providerAuth.account,
@@ -1701,7 +1863,7 @@ export const submitJobRun = async (
       )
       volumes.push({
         name: geminiHomeVolumeName,
-        spec: { emptyDir: usesStandardRunner ? tmpfs(1) : {} },
+        spec: { emptyDir: usesStandardRunner ? tmpfs(DEFAULT_GEMINI_HOME_TMPFS_GIB) : {} },
       })
       configVolumeMounts.unshift({
         name: geminiHomeVolumeName,
@@ -1752,7 +1914,12 @@ export const submitJobRun = async (
       mountPath: serviceAccountToken.mountPath,
       readOnly: true,
     })
-    if (index === 0 && primaryToken != null && serviceAccountToken.audience !== MEMORY_MCP_AUDIENCE) {
+    if (
+      index === 0 &&
+      primaryToken != null &&
+      serviceAccountToken.audience !== MEMORY_MCP_AUDIENCE &&
+      serviceAccountToken.audience !== DEPLOYMENT_MCP_AUDIENCE
+    ) {
       env.push({
         name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
         value: `${serviceAccountToken.mountPath}/token`,

@@ -114,7 +114,7 @@ test('does not deploy the paid Google credential or its consumers', () => {
     'agents-auto-ontology-google-egress',
   )
   expect(get(agents, 'AgentProvider', 'agy-ultra').spec).toMatchObject({
-    adapter: { type: 'agy-cli', agy: { adcAuth: false, model: 'gemini-4-neon', effort: 'xhigh' } },
+    adapter: { type: 'agy-cli', agy: { adcAuth: false, model: 'gemini-pro-orchestrator-neon', effort: 'xhigh' } },
     workload: { serviceAccountName: agyServiceAccountName, automountServiceAccountToken: true },
   })
 })

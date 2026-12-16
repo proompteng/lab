@@ -11,6 +11,7 @@ import { currentActivityContext } from '@proompteng/temporal-bun-sdk/worker'
 import { resolveAtlasEmbeddings, type StoredAtlasEmbedding } from '../atlas/embedding-reuse'
 import { LEGACY_RECONCILE_PENDING_ERROR } from '../atlas/ingestion-status'
 import {
+  ATLAS_PUBLICATION_VERSION,
   assertAtlasManifestMatches,
   type AtlasCurrentFile,
   type AtlasGitFile,
@@ -1893,6 +1894,7 @@ const applyAtlasReconciliation = async (input: {
 
     const readyMetadata = JSON.stringify({
       indexStatus: 'ready',
+      publicationVersion: ATLAS_PUBLICATION_VERSION,
       indexedCommit: commit,
       gitHead: commit,
       treeHash: manifest.treeHash,

@@ -84,40 +84,41 @@ await mock.module('../broker/alpaca/session', () => ({
 }))
 await mock.module('../broker/alpaca/snapshot-cache', () => ({
   ...actualCapture,
-  makeBrokerObservationCapture: Effect.succeed(() =>
-    Effect.gen(function* () {
-      captures++
-      if (captures === 1 && mode !== 'acquisition') {
-        entered.resolve()
-        if (mode === 'timeout') return yield* Effect.never
-        if (mode === 'defect') return yield* Effect.die(new Error('capture fixture defect'))
-        if (mode === 'interruption') return yield* Effect.interrupt
-        if (mode === 'provider-timeout' || mode === 'transport')
-          return yield* new BrokerReadError({
-            operation: 'fill-activities',
-            kind: mode === 'provider-timeout' ? BrokerReadErrorKind.Timeout : BrokerReadErrorKind.Transport,
-            retryable: true,
-            message: 'synthetic stalled transport',
+  makeBrokerObservationCapture: () =>
+    Effect.succeed(() =>
+      Effect.gen(function* () {
+        captures++
+        if (captures === 1 && mode !== 'acquisition') {
+          entered.resolve()
+          if (mode === 'timeout') return yield* Effect.never
+          if (mode === 'defect') return yield* Effect.die(new Error('capture fixture defect'))
+          if (mode === 'interruption') return yield* Effect.interrupt
+          if (mode === 'provider-timeout' || mode === 'transport')
+            return yield* new BrokerReadError({
+              operation: 'fill-activities',
+              kind: mode === 'provider-timeout' ? BrokerReadErrorKind.Timeout : BrokerReadErrorKind.Transport,
+              retryable: true,
+              message: 'synthetic stalled transport',
+            })
+          if (mode === 'retryable')
+            return yield* observationUnavailable(
+              'pending fill history',
+              undefined,
+              BrokerPollFailureReason.SnapshotRejected,
+            )
+          const failure = new BrokerReadError({
+            operation: 'account',
+            kind: mode === 'identity' ? BrokerReadErrorKind.AccountMismatch : BrokerReadErrorKind.Forbidden,
+            retryable: false,
+            message: 'broker authority unavailable',
           })
-        if (mode === 'retryable')
-          return yield* observationUnavailable(
-            'pending fill history',
-            undefined,
-            BrokerPollFailureReason.SnapshotRejected,
-          )
-        const failure = new BrokerReadError({
-          operation: 'account',
-          kind: mode === 'identity' ? BrokerReadErrorKind.AccountMismatch : BrokerReadErrorKind.Forbidden,
-          retryable: false,
-          message: 'broker authority unavailable',
-        })
-        return yield* mode === 'mixed'
-          ? Effect.failCause(Cause.combine(Cause.fail(observationUnavailable('retryable read')), Cause.fail(failure)))
-          : Effect.fail(failure)
-      }
-      return observedBrokerSnapshotFixture('test-account', startedAt)
-    }).pipe(Effect.ensuring(Effect.sync(() => finalized++))),
-  ),
+          return yield* mode === 'mixed'
+            ? Effect.failCause(Cause.combine(Cause.fail(observationUnavailable('retryable read')), Cause.fail(failure)))
+            : Effect.fail(failure)
+        }
+        return observedBrokerSnapshotFixture('test-account', startedAt)
+      }).pipe(Effect.ensuring(Effect.sync(() => finalized++))),
+    ),
 }))
 
 const { acquireBrokerObservationRuntime } = await import('./broker-observation-runtime')

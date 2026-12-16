@@ -15,7 +15,7 @@ from bayn_research.data.alpha34_equities import STOCKS
 from bayn_research.experiments.alpha33_publish import upload
 from bayn_research.experiments.alpha42_eval import write_json
 from bayn_research.experiments.alpha42_formal import register, shadow_input
-from bayn_research.experiments.alpha44_formal import formal_replays, read_json, run_shadow
+from bayn_research.experiments.alpha44_formal import formal_replays, pooled_daily_turnover, read_json, run_shadow
 from bayn_research.experiments.alpha44_formal import publish as publish_artifacts
 from bayn_research.experiments.alpha44_protocol import COSTS
 from bayn_research.experiments.alpha49_formal import verify_audit
@@ -248,6 +248,7 @@ def evaluate(pack, inputs, cuda, registry, output):
     gpu, canonical, panel = verify_admission(pack, inputs, cuda)
     dates = panel.dates[WARMUP:]
     with np.load(cuda / "phases.npz", allow_pickle=False) as paths:
+        daily_turnover = pooled_daily_turnover(paths)
         zero, pooled, metrics, vol, turnover, cpcv, phases = verify_paths(paths, dates, gpu, canonical)
     counts, causal = verify_causality(gpu, canonical)
     formal = formal_replays(
@@ -258,6 +259,7 @@ def evaluate(pack, inputs, cuda, registry, output):
         output,
         gpu["binding"],
         study=ALPHA58,
+        daily_turnover=daily_turnover,
         cohort_id=COHORT,
         member_ids=MEMBER_IDS,
         policy_parameters=policy_parameters(),

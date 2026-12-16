@@ -913,6 +913,8 @@ export function ReadyDesktop({
                 />
               ) : desktopWindow.app === 'tengri' ? (
                 <MemoizedAgentChat
+                  user={user}
+                  workspaceName={agent.displayName}
                   onOpenCode={openCode}
                   desktopId={desktopId}
                   active={desktopWindow.id === windowState.activeWindowId}
