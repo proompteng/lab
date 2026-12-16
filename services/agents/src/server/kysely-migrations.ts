@@ -8,6 +8,8 @@ import * as durableExecutionCheckpoints from './migrations/20261213_agents_durab
 import * as memoryKnowledge from './migrations/20261213_agents_memory_knowledge'
 import * as durableWorkflowCheckpoints from './migrations/20261214_agents_durable_workflow_checkpoints'
 import * as durableManagedExecution from './migrations/20261214_agents_durable_managed_execution'
+import * as deploymentMcpReceipts from './migrations/20261214_agents_deployment_mcp_receipts'
+import * as agentRunToolOperations from './migrations/20261214_agents_run_tool_operations'
 import { type Migration, type MigrationProvider, Migrator, sql } from 'kysely'
 
 import type { Db } from './db'
@@ -40,8 +42,10 @@ class StaticMigrationProvider implements MigrationProvider {
 }
 
 const migrations: MigrationMap = {
+  '20261214_agents_deployment_mcp_receipts': deploymentMcpReceipts,
   '20261214_agents_durable_managed_execution': durableManagedExecution,
   '20261214_agents_durable_workflow_checkpoints': durableWorkflowCheckpoints,
+  '20261214_agents_run_tool_operations': agentRunToolOperations,
   '20261213_agents_durable_execution_checkpoints': durableExecutionCheckpoints,
   '20261213_agents_memory_knowledge': memoryKnowledge,
   '20261129_agents_swarm_board': swarmBoard,

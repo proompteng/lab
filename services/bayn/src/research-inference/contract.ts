@@ -165,6 +165,11 @@ export const hashResearch = (input: unknown) =>
     Result.mapError((cause) => new ResearchError({ message: 'Research evidence cannot be hashed', cause })),
   )
 
+export const validResearchCostRate = (basis: NonNullable<ResearchRun['costBasis']>) =>
+  basis.effectiveFrom < basis.effectiveUntil &&
+  BigInt(basis.picoUsdPerSecond) > 0n &&
+  BigInt(basis.picoUsdPerSecond) * 180n < 2n ** 128n
+
 const validateResearchRun = <Run extends RetainedResearchRun>(run: Run) =>
   Result.gen(function* () {
     if (Buffer.byteLength(JSON.stringify(run)) > 262144)
@@ -189,8 +194,7 @@ const validateResearchRun = <Run extends RetainedResearchRun>(run: Run) =>
       run.costBasis !== null &&
       (run.costBasis.effectiveFrom > run.featureCutoff ||
         run.costBasis.effectiveUntil < run.deadlineAt ||
-        BigInt(run.costBasis.picoUsdPerSecond) === 0n ||
-        BigInt(run.costBasis.picoUsdPerSecond) * 180n >= 2n ** 128n)
+        !validResearchCostRate(run.costBasis))
     )
       return yield* Result.fail(
         new ResearchError({

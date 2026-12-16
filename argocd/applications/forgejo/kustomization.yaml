@@ -13,11 +13,11 @@ resources:
 helmCharts:
 - name: forgejo
   repo: oci://code.forgejo.org/forgejo-helm
-  version: 17.3.3
+  version: 17.3.4
   releaseName: forgejo
   namespace: forgejo
   valuesFile: values.yaml
 images:
 - name: code.forgejo.org/forgejo/forgejo
   newName: registry.ide-newton.ts.net/lab/forgejo
-  digest: sha256:b927bbf3ef0c69f15c44f5a81899a3bf130f14032ea47c3cea2e9b123411b147
+  digest: sha256:328ef582143d7632f3fc8251c3750379049021366c74347afd00975f21780159

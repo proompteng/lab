@@ -1,8 +1,8 @@
-# MIT-licensed GlitchTip 7.0.0 on the official Helm chart 9.2.0.
+# MIT-licensed GlitchTip 7.0.1 on the official Helm chart 9.2.0.
 # Keep logs and distributed tracing in Loki/Tempo; only ingest Sentry SDK errors here.
 image:
   repository: glitchtip/glitchtip
-  tag: 7.0.0@sha256:c245745b4179667da3aebd73fb8d4f1fd918f7d68ba07d1fd73ea688933b6e01
+  tag: 7.0.1@sha256:21e73ff06844268d9410c5bf3585fe125452608d1ff88f98d9a0405b9d9d2876
   pullPolicy: IfNotPresent
 
 replicaCount: 2

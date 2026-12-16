@@ -74,6 +74,13 @@ same consumer through GitOps and leave it disabled until `atlas:verify` exits ze
 commit. If `origin/main` advances, let the existing reconcile finish and verify again. Re-enable the same consumer in Git
 only after the final verification passes; never add a second consumer or corpus.
 
+Queued main pushes already covered by a published snapshot do not rebuild that corpus. The consumer requires the
+current publication contract and Git ancestry proof, then rechecks and locks the exact repository and event rows before
+recording a skipped ingestion with its covering commit. Existing ingestion work and failures remain unchanged, and each
+event still schedules its durable merge-note workflow before it is marked processed. Missing ancestry or a changing
+snapshot follows the normal reconciliation path. A shallow checkout gets one bounded history fetch before the ancestry
+check is retried. The publication version is written only after full corpus validation.
+
 The rebuild writes bounded file batches while repository status is `building`, so all search surfaces return unavailable
 until the final complete-manifest transaction changes the status to `ready`. Temporal heartbeats detect a dead worker in
 90 seconds and carry the build ID, commit, and persisted progress into the retry. A database build lease fences concurrent

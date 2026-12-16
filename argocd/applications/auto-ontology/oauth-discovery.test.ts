@@ -167,7 +167,7 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   const name = spec.volumes?.find((v) => v.name === 'sql-routing')?.configMap?.name
   expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
   const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
-  expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['sql-routing.patch']).toBeUndefined()
   expect(configMap.data['model-error-propagation.patch']).toContain('class UpstreamModelError(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')

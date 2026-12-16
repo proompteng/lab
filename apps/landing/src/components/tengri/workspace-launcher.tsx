@@ -8,6 +8,8 @@ import {
   Folder,
   Folders,
   Globe,
+  LayoutGrid,
+  Settings,
   LoaderCircle,
   MessageCirclePlus,
   PanelsTopLeft,
@@ -20,6 +22,7 @@ import {
 import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriFileEntry, TengriFileSearchResult } from '@/lib/tengri/types'
+import type { OpenSettings } from './tengri-settings'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH } from './finder-model'
 import { AppPreviewLink } from './app-preview'
@@ -46,6 +49,7 @@ export function WorkspaceLauncher({
   onFile,
   onBrowse,
   onApp,
+  onSettings,
 }: {
   agentId: string
   addressRef: RefObject<HTMLInputElement | null>
@@ -54,6 +58,7 @@ export function WorkspaceLauncher({
   onFile: (entry: TengriFileEntry) => void
   onBrowse: (url: string) => void
   onApp: (app: AppPreviewTarget) => void
+  onSettings: OpenSettings
 }) {
   const [draft, setDraft] = useState('')
   const [invalid, setInvalid] = useState(false)
@@ -242,6 +247,28 @@ export function WorkspaceLauncher({
                     >
                       <RefreshCw aria-hidden />
                       Check for running apps
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMore(false)
+                        moreButton.current?.focus()
+                        onSettings('apps')
+                      }}
+                    >
+                      <LayoutGrid aria-hidden />
+                      Manage apps
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMore(false)
+                        moreButton.current?.focus()
+                        onSettings('account')
+                      }}
+                    >
+                      <Settings aria-hidden />
+                      Tengri settings
                     </button>
                   </div>
                 )}

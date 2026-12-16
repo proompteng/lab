@@ -2527,11 +2527,11 @@ const file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc = "" +
 	"\x06method\x18\x02 \x01(\tR\x06method\x12\x1f\n" +
 	"\vapproval_id\x18\x03 \x01(\tR\n" +
 	"approvalId\x12\x19\n" +
-	"\braw_json\x18\x04 \x01(\fR\arawJson\"\xb8\x01\n" +
+	"\braw_json\x18\x04 \x01(\fR\arawJson\"\xa5\x01\n" +
 	"\x10OperationFailure\x12)\n" +
 	"\x10current_revision\x18\x02 \x01(\tR\x0fcurrentRevision\x12,\n" +
 	"\x12resource_too_large\x18\x03 \x01(\bR\x10resourceTooLarge\x128\n" +
-	"\x18codex_operation_rejected\x18\x04 \x01(\bR\x16codexOperationRejectedJ\x04\b\x01\x10\x02R\vhttp_status\"Y\n" +
+	"\x18codex_operation_rejected\x18\x04 \x01(\bR\x16codexOperationRejected\"Y\n" +
 	"\rDownloadRange\x12\x16\n" +
 	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x16\n" +
 	"\x06length\x18\x02 \x01(\rR\x06length\x12\x18\n" +
