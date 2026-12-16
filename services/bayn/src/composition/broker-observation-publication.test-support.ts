@@ -71,9 +71,8 @@ await mock.module('../broker/alpaca/session', () => ({
 }))
 await mock.module('../broker/alpaca/snapshot-cache', () => ({
   ...actualCapture,
-  makeBrokerObservationCapture: Effect.succeed(() =>
-    Effect.succeed(observedBrokerSnapshotFixture(privateDetail, startedAt)),
-  ),
+  makeBrokerObservationCapture: () =>
+    Effect.succeed(() => Effect.succeed(observedBrokerSnapshotFixture(privateDetail, startedAt))),
 }))
 await mock.module('../db/broker-observations', () => ({
   ...actualStore,

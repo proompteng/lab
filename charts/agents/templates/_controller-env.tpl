@@ -35,6 +35,12 @@
 - name: AGENTS_MEMORY_MCP_NAMESPACES
   value: {{ include "agents.memoryMcpNamespaces" . | quote }}
 {{- end }}
+{{- if .Values.deploymentMcpGateway.enabled }}
+- name: AGENTS_DEPLOYMENT_MCP_URL
+  value: {{ printf "http://%s.%s.svc.cluster.local:8080/mcp" (include "agents.deploymentMcpName" .) (.Values.namespaceOverride | default .Release.Namespace) | quote }}
+- name: AGENTS_DEPLOYMENT_MCP_NAMESPACES
+  value: {{ include "agents.deploymentMcpNamespaces" . | quote }}
+{{- end }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE
   value: {{ .Values.controller.concurrency.perNamespace | default 10 | quote }}
 - name: AGENTS_CONTROLLER_CONCURRENCY_AGENT
@@ -114,6 +120,12 @@
 {{- end }}
 {{- if and .Values.memoryMcpGateway.enabled .Values.memoryMcpGateway.researchWriterSecretRef .Values.memoryMcpGateway.researchWriterSecretRef.name }}
 {{- $blockedSecrets = append $blockedSecrets .Values.memoryMcpGateway.researchWriterSecretRef.name }}
+{{- end }}
+{{- if and .Values.deploymentMcpGateway.enabled .Values.deploymentMcpGateway.githubTokenSecretRef .Values.deploymentMcpGateway.githubTokenSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.deploymentMcpGateway.githubTokenSecretRef.name }}
+{{- end }}
+{{- if and .Values.deploymentMcpGateway.enabled .Values.deploymentMcpGateway.argocdTokenSecretRef .Values.deploymentMcpGateway.argocdTokenSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.deploymentMcpGateway.argocdTokenSecretRef.name }}
 {{- end }}
 {{- $blockedSecrets = uniq $blockedSecrets }}
 {{- if gt (len $blockedSecrets) 0 }}

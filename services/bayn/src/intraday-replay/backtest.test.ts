@@ -196,6 +196,8 @@ test('original arrival replay binds the historical policy and carries its inheri
   for (const change of [
     { observedAt: '2026-09-04T13:30:00.001Z' },
     { dayStartEquityMicros: '1' },
+    { postedCashFeesMicros: '10000' },
+    { dayStartEquityMicros: '100000010000', postedCashFeesMicros: '10000', observedAt: '2026-09-04T03:59:59Z' },
     { peakEquityMicros: '1' },
     { dailyTradedNotionalMicros: '1' },
     { policyHash: 'f'.repeat(64) },
@@ -240,7 +242,7 @@ test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
     expect(Result.isFailure(prepareBacktest({ ...input, policy: JevResearchPolicy.Momentum }))).toBe(true)
     const legacy = Result.getOrThrow(prepareBacktest(old))
     expect(isIntradayAlphaRuntime(legacy.strategy)).toBe(false)
-    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v47')
+    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v49')
   },
 )
 test('v13 preparation uses its explicit prospective source contract without accepting a v12 source fallback', () => {
@@ -757,7 +759,7 @@ test('native backtest binds Jev identity, provider cost assumptions and the unch
   const input = fixture()
   const prepared = Result.getOrThrow(prepareBacktest(input))
   expect(prepared.strategy.provenance.strategy.name).toBe('jev')
-  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v47')
+  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v49')
   expect(prepared.protocol.model).toBe(jevModel)
   expect(prepared.input.inference.inputDefinition).toBe(prepared.protocol.inputDefinition)
   expect(prepared.runtimeBuild).toMatchObject(input.build)

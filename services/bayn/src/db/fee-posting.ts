@@ -3,7 +3,7 @@ import { Effect, Schema } from 'effect'
 import type { Fragment } from 'effect/sql/Statement'
 import { pendingPostedCashFeeCount } from '../accounting/broker-fees'
 import type { FeeActivity } from '../broker/alpaca/model'
-import { StrictNonEmptyStringSchema, strictParseOptions } from '../schemas'
+import { PositiveMicrosSchema, StrictNonEmptyStringSchema, strictParseOptions } from '../schemas'
 import type { BrokerSnapshot } from './reconciliation'
 
 export enum FeePostingKind {
@@ -81,4 +81,35 @@ export const readPendingPostedCashFeeCount = (
   `.pipe(
     Effect.flatMap(decodeUnreconciledPostings),
     Effect.map((postings) => pendingPostedCashFeeCount(fees, postings, cashDifferenceMicros)),
+  )
+
+// A prior session's fee may post after today's anchor. Accept only the complete,
+// confirmed set seen since New York midnight, never a subset matching a desired balance.
+export const postedOpeningCashFees = (sql: PgClient.PgClient, accountId: string, observedAt: string) =>
+  sql`
+    SELECT CASE WHEN bool_and((
+        f.fee_date < (cut.at AT TIME ZONE 'America/New_York')::date
+        AND f.net_amount_micros < 0
+        AND NOT (f.data ? 'cryptoCashFee' OR f.data ? 'coinDebit')
+        AND f.first_observed_at = (f.read_evidence->>'observedAt')::timestamptz
+        AND f.posted_at BETWEEN f.first_observed_at AND cut.at
+        AND ack.acknowledged_at BETWEEN f.posted_at AND cut.at
+        AND NOT EXISTS (SELECT 1 FROM broker_fee_accrual_matches m
+          WHERE m.account_id=f.account_id AND m.activity_id=f.activity_id)
+      ) IS TRUE) THEN (-sum(f.net_amount_micros))::text END AS debit
+    FROM broker_fee_accounting f
+    CROSS JOIN (SELECT ${observedAt}::timestamptz AS at) cut
+    LEFT JOIN broker_fee_posting_acknowledgements ack ON ack.account_id=f.account_id
+      AND ack.source_kind='ACTIVITY' AND ack.source_id=f.activity_id AND ack.ledger_plan_hash=f.ledger_plan_hash
+    WHERE f.account_id=${accountId}
+      AND f.first_observed_at >= (date_trunc('day',cut.at AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')
+      AND f.first_observed_at <= cut.at
+  `.pipe(
+    Effect.flatMap(
+      Schema.decodeUnknownEffect(
+        Schema.Tuple([Schema.Struct({ debit: Schema.NullOr(PositiveMicrosSchema) })]),
+        strictParseOptions,
+      ),
+    ),
+    Effect.map(([row]) => row.debit),
   )

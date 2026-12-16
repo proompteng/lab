@@ -38,6 +38,9 @@
     "packages/temporal-bun-sdk-example",
     "apps/docs/.source"
   ],
+  "rules": {
+    "typescript/ban-ts-comment": "error"
+  },
   "overrides": [
     {
       "files": ["**/services/bayn/src/**/*.ts"],

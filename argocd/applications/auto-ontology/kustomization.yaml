@@ -10,7 +10,6 @@ resources:
 configMapGenerator:
   - name: auto-ontology-sql-routing
     files:
-      - sql-routing.patch
       - model-error-propagation.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
@@ -25,7 +24,7 @@ helmCharts:
   - name: auto-ontology
     releaseName: auto-ontology
     namespace: auto-ontology
-    version: 1.3.0
+    version: 1.4.0
     repo: https://helm.ngc.nvidia.com/nvidia
     valuesFile: values.yaml
 patches:

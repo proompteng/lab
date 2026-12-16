@@ -92,6 +92,7 @@ export type PaginationFailureReason =
 export type SnapshotFailureReason =
   | 'HistoryChanged'
   | 'FillActivitiesPending'
+  | 'FillOrderMissing'
   | 'AccountBaselineMissing'
   | 'TradingDayChanged'
 /** First rejected member only. Diagnostic facts never authorize a snapshot. */

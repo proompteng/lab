@@ -1,5 +1,5 @@
 import { advanceBe30 } from './be30'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
 import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
@@ -59,10 +59,39 @@ import {
 import { mutationRunnerError } from './mutation-interpreter'
 import type { ExecutionCapability, ObserveAutonomousCycleInput, PostMutationReconciliation } from './model'
 
-const terminal = (status: OrderStatus) =>
-  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
-    status,
-  )
+import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
+import { resumeResidualClose, isPartialTarget, terminalOrder as terminal, freshExitEvidence } from './stop-residual'
+
+// A broker may report an exit fill before it publishes the smaller position.
+// "Canceled" releases only the unfilled balance, including during mandatory close.
+const canReconcileExit = (
+  state: ReconciliationPassResult['brokerState'],
+  exits: ReconciliationPassResult['brokerState']['orders'],
+  disposals: ReconciliationPassResult['brokerState']['orders'],
+  inventory: bigint,
+  now: number,
+  maxAgeMs: number,
+) => {
+  if (!freshExitEvidence(state, disposals, now, maxAgeMs)) return false
+  if (disposals.length === 0) return false
+  const active = exits.filter((o) => !terminal(o.status))
+  if (active.length > 1 || active.some((o) => !disposals.includes(o))) return false
+  // Once the position is gone or reversed, an outstanding exit can add exposure.
+  // Only the original protective order may be canceled. A closing sale is never admitted here.
+  if (inventory <= 0n)
+    return (
+      disposals.length === 1 &&
+      active.length === 1 &&
+      active[0]?.status === OrderStatus.PartiallyFilled &&
+      BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms)
+    )
+  return disposals.every((order) => {
+    const remaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
+    return terminal(order.status)
+      ? inventory <= remaining
+      : order.status === OrderStatus.PartiallyFilled && inventory === remaining
+  })
+}
 
 type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
@@ -80,6 +109,7 @@ export const advancePositionProtection = (request: {
   readonly capability: ExecutionCapability
   readonly closeDue: boolean
   readonly closeExpiresAt: string
+  readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
@@ -157,27 +187,77 @@ export const advancePositionProtection = (request: {
       const short = isShortExitPlan(plan)
       const exitSide = short ? OrderSide.Buy : OrderSide.Sell
       const quantityAtoms = quantityForSymbol(symbol)
-      const open = state.orders.filter(
-        (order) =>
-          order.symbol === symbol &&
-          order.side === exitSide &&
-          !terminal(order.status) &&
-          protective.some((record) => record.intent.intentId === order.intentId),
+      const exits = state.orders.filter((order) => order.symbol === symbol && order.side === exitSide)
+      const owned = exits.filter((order) => protective.some((record) => record.intent.intentId === order.intentId))
+      const open = owned.filter((order) => !terminal(order.status))
+      const consumed = owned.filter((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
+      // A partial target may leave a resized stop, or the broker may cancel it immediately.
+      // Only the latter shares the partial-stop recovery path.
+      for (const profit of owned.filter(isPartialTarget)) {
+        const siblings = owned.filter(
+          (o) =>
+            o.orderType === OrderType.StopLimit &&
+            o.status !== OrderStatus.Replaced &&
+            o.accountId === profit.accountId &&
+            o.intentId === profit.intentId &&
+            o.parentBrokerOrderId === profit.parentBrokerOrderId,
+        )
+        const [stop] = siblings
+        if (
+          siblings.length !== 1 ||
+          stop === undefined ||
+          !freshExitEvidence(state, [profit, stop], Date.parse(observedAt), policy.maxBrokerStateAgeMs)
+        )
+          return wait('PROTECTION_AWAITING_RECONCILIATION')
+        if (stop.status === OrderStatus.Canceled && stop.filledQuantityAtoms === '0') consumed.push(profit)
+      }
+      const priorExit = consumed[0]
+      const inventory = short ? -quantityAtoms : quantityAtoms
+      const workingPartial = consumed.some((o) => !terminal(o.status))
+      if (
+        request.closeDue &&
+        request.committedClosure !== undefined &&
+        priorExit !== undefined &&
+        (exits.some((o) => !terminal(o.status)) ||
+          reconciliation.riskContext.unknownMutationCount > 0 ||
+          state.reconciliation.status !== 'EXACT') &&
+        terminal(priorExit.status)
+      ) {
+        if (consumed.length !== 1 || planEntries.length !== 1) return wait('PROTECTION_AWAITING_RECONCILIATION')
+        const step = yield* resumeResidualClose({
+          input,
+          cycle,
+          closure: yield* request.committedClosure,
+          exit: priorExit,
+          facts: reconciliation,
+          inventory,
+          observedAt,
+          maxAgeMs: policy.maxBrokerStateAgeMs,
+          canCancel: capability._tag !== 'RecoveryOnly',
+        })
+        return { _tag: 'Step', step } as const
+      }
+      if (
+        consumed.length > 0 &&
+        (quantityAtoms !== 0n || workingPartial) &&
+        !canReconcileExit(state, exits, consumed, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
       )
+        return wait('PROTECTION_AWAITING_RECONCILIATION')
       let management: Effect.Success<ReturnType<typeof evaluateJevPositionManagement>> = {
         _tag: 'Wait',
         details: { waitReason: 'JEV_POSITION_HELD' },
       }
       if (
-        quantityAtoms !== 0n &&
-        !request.closeDue &&
+        (quantityAtoms !== 0n || workingPartial) &&
+        (!request.closeDue || consumed.length > 0) &&
         (state.reconciliation.status !== 'EXACT' ||
           !reconciliation.report.metrics.accountingExact ||
           reconciliation.riskContext.unknownMutationCount !== 0 ||
           state.unknownOrderCount !== 0)
       )
         return wait('PROTECTION_AWAITING_RECONCILIATION')
-      if (quantityAtoms !== 0n && !request.closeDue && !brokerManagedExits) {
+      const manageOpenPosition = quantityAtoms !== 0n && !request.closeDue && !(workingPartial && inventory < 0n)
+      if (manageOpenPosition && !brokerManagedExits) {
         if (input.intradayMarketData === undefined || document.executionSession === undefined)
           return yield* mutationRunnerError({
             message: 'Strategy protection requires its bound market reader and session',
@@ -196,7 +276,7 @@ export const advancePositionProtection = (request: {
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
-      if (fillAnchored && quantityAtoms !== 0n && !request.closeDue) {
+      if (fillAnchored && manageOpenPosition) {
         const portfolio = yield* JevPositionStore.pipe(
           Effect.flatMap((store) =>
             store.read({
@@ -319,7 +399,7 @@ export const advancePositionProtection = (request: {
               (candidate) => candidate.intentId === protection.intentId && candidate.symbol === symbol,
             )
           : undefined
-      const be30 = target.schemaVersion === 'bayn.jev-entry-target.v7' && isJevProtocolV47(protocol)
+      const be30 = target.schemaVersion === 'bayn.jev-entry-target.v7' && hasCompositeEntryProtocol(protocol)
       if (be30 && group?.be30?._tag === 'Verified' && group.verifiedRatchet === undefined) {
         // A sibling fill can reduce the stop quantity after replacement. Compare the remaining
         // protection to the verified replacement, never to the looser entry prices.

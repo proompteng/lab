@@ -23,6 +23,7 @@ from bayn_research.experiments.alpha34_bab_semibeta import (
     replay,
     target,
 )
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha34 import CHECKPOINT, REPORT, _payload, _write_json
 from bayn_research.kernels.bab_semibeta_ops import rolling_features
@@ -310,8 +311,7 @@ def evaluate(pack_path: Path, panel_path: Path, canonical_path: Path, cuda: Path
             "bornAt": born.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         },
         "registeredCohort": cohort,
-        "candidateReturns": primary.returns[0].tolist(),
-        "familyReturnMatrix": [path.returns[0].tolist() for path in paths.values()],
+        **opening_paths(list(paths.values()), COSTS, list(paths).index(PRIMARY)),
         "incumbentSleeveReturns": panel.baseline.T.tolist(),
         "incumbentPortfolioReturns": panel.baseline.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(GRID),
