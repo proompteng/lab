@@ -514,13 +514,13 @@ describe('enabled app inventory', () => {
 
   it('pins the enabled observability collector upgrade wave', () => {
     for (const deploymentPath of enabledAlloyDeploymentPaths) {
-      expect(readFileSync(deploymentPath, 'utf8')).toContain('grafana/alloy:v1.22.0')
+      expect(readFileSync(deploymentPath, 'utf8')).toContain('grafana/alloy:v1.23.0')
     }
     expect(readFileSync('argocd/applications/buzz/alloy-deployment.yaml', 'utf8')).toContain(
-      'sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189',
+      'sha256:b209f37fad4426ba7ce4bc9911a5b4db3d369502543558845c7d3699fd48fb74',
     )
-    expect(natsKustomization).toContain('newTag: v1.22.0')
-    expect(observabilityKustomization).toContain('version: 9.1.1')
+    expect(natsKustomization).toContain('newTag: v1.23.0')
+    expect(observabilityKustomization).toContain('version: 9.2.0')
   })
 
   it('pins the enabled service image upgrade wave', () => {
