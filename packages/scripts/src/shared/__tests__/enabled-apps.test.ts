@@ -471,11 +471,11 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the Argo control-plane upgrade wave and applies its large CRD server-side', () => {
-    expect(argoCdKustomization).toContain('argo-cd/v3.6.4/manifests/ha/install.yaml')
+    expect(argoCdKustomization).toContain('argo-cd/v3.6.7/manifests/ha/install.yaml')
     expect(argoCdKustomization).not.toContain('argo-cd/v3.4.6/')
-    expect(applicationSetsReadme.split('argo-cd/v3.6.4/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
+    expect(applicationSetsReadme.split('argo-cd/v3.6.7/manifests/crds/applicationset-crd.yaml')).toHaveLength(3)
     expect(applicationSetsReadme).not.toContain('argo-cd/v3.4.6/')
-    expect(argoCdReadme).toContain('## Argo CD v3.6.4 upgrade')
+    expect(argoCdReadme).toContain('## Argo CD v3.6.7 upgrade')
     expect(argoCdReadme).toContain('argocd login argocd.proompteng.ai --username admin --grpc-web')
     expect(argoCdReadme).not.toContain('argocd login argocd.proompteng.ai --sso')
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
@@ -497,11 +497,11 @@ describe('enabled app inventory', () => {
 
     expect(kubeVirtKustomization).toContain('kubevirt/releases/download/v1.10.0/')
     expect(kubeVirtKustomization).not.toContain('MultiArchitecture')
-    expect(cdiKustomization).toContain('containerized-data-importer/releases/download/v1.66.1/')
+    expect(cdiKustomization).toContain('containerized-data-importer/releases/download/v1.67.0/')
     expect(knativeKustomization).toContain('knative/operator/releases/download/knative-v1.24.2/operator.yaml')
     expect(knativeKustomization).toContain('$patch: delete')
     expect(knativeKustomization).not.toContain('argocd.argoproj.io/sync-options: Prune=false')
-    expect(knativeServingManifest).toContain('version: 1.24.1')
+    expect(knativeServingManifest).toContain('version: 1.24.2')
     expect(knativeEventingManifest).toContain('version: 1.24.1')
     expect(knativeEventingKustomization).toContain('eventing-kafka-controller.yaml')
     expect(knativeEventingKustomization).toContain('eventing-kafka-source.yaml')
@@ -530,7 +530,7 @@ describe('enabled app inventory', () => {
       'digest: sha256:121830e237c3a0d2b875f73905944d6ff301fdd7881c5abdec5f24f5549537e8',
     )
     expect(cloudflaredDeployment).toContain(
-      'cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6',
+      'cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254',
     )
     expect(karapaceManifest).toContain(
       'ghcr.io/aiven-open/karapace:6.2.4@sha256:005eda40272a09f34e60605ae40b1c205c0a5119164b8a090a51ad7f939f79f3',
@@ -683,12 +683,14 @@ describe('enabled app inventory', () => {
   })
 
   it('pins Local Path Provisioner and its helper to immutable security releases', () => {
-    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.38')
-    expect(localPathKustomization.images?.find((image) => image.name === 'rancher/local-path-provisioner')).toEqual({
-      name: 'rancher/local-path-provisioner',
+    expect(localPathKustomization.resources).toContain('github.com/rancher/local-path-provisioner/deploy?ref=v0.0.39')
+    expect(
+      localPathKustomization.images?.find((image) => image.name === 'docker.io/rancher/local-path-provisioner'),
+    ).toEqual({
+      name: 'docker.io/rancher/local-path-provisioner',
       newName: 'docker.io/rancher/local-path-provisioner',
-      newTag: 'v0.0.38',
-      digest: 'sha256:fda898fc822433e0e6372c66eca1959c135d666a1677123782b6ce5364a2769c',
+      newTag: 'v0.0.39',
+      digest: 'sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7',
     })
     expect(localPathConfigPatch).toContain(
       'docker.io/library/busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616',
