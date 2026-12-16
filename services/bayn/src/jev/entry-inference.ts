@@ -35,7 +35,7 @@ import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
   usesTimedAlphaFilter,
-  isJevProtocolV47,
+  hasCompositeEntryProtocol,
 } from './protocol-features'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
@@ -234,7 +234,7 @@ export const evaluateEntrySourceFeasibility = (
         resistanceBarCount: 0,
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
-    const macro = isJevProtocolV47(input.protocol)
+    const macro = hasCompositeEntryProtocol(input.protocol)
       ? yield* Schema.decodeUnknownResult(MacroContextSchema)(input.numericalState?.['macro'])
       : undefined
     const usesEquityFunding =
@@ -338,7 +338,9 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
       capitalMicros: input.funding.capitalMicros,
       cryptoFeeTier: input.funding.cryptoFeeTier,
     })
-    const composite = isJevProtocolV47(input.protocol) ? yield* compositeEntryContext(input.numericalState) : undefined
+    const composite = hasCompositeEntryProtocol(input.protocol)
+      ? yield* compositeEntryContext(input.numericalState)
+      : undefined
     const macro = composite?.macro
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity

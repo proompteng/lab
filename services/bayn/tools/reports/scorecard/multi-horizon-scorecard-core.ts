@@ -11,6 +11,7 @@ import {
   type EquityKTrancheShadowReceipt,
   EquityKTrancheShadowReceiptSchema,
   verifyEquityKTrancheShadowReceipt,
+  wholeShareEstimate,
 } from '@/tools/equity-ktranche-runner/receipt'
 import { Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode } from '@/tools/macro-canary-runner/contract'
@@ -489,6 +490,7 @@ const summarizeEquityKTrancheReceipt = (receipt: EquityKTrancheShadowReceipt) =>
   longCount: receipt.longCount,
   shortCount: receipt.shortCount,
   targetCount: receipt.targets.length,
+  wholeShares: wholeShareEstimate(receipt),
   audit: receipt.audit,
 })
 
@@ -1009,6 +1011,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
         : [
             `- Macro V3 shadow (${macroV3.freshness}, session ${macroV3.latest.executionSession}): equity ${centsDollars(macroV3.latest.equityCents)}, budget ${centsDollars(macroV3.latest.budgetCents)}, ${macroV3.latest.positionCount} broker positions / ${macroV3.latest.targetPositions.length} target sleeves, expected turnover ${pct(macroV3.latest.expectedTurnover)} (sleeve ${pct(macroV3.latest.expectedSleeveTurnover)}), vol scale ${macroV3.latest.volatilityScale.toFixed(3)}.`,
           ]
+  const whole = equityKTranche?.latest?.wholeShares
   const equityKTrancheLine =
     equityKTranche === null
       ? []
@@ -1017,7 +1020,10 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
             `- Equity K-tranche shadow: ${equityKTranche.freshness} (fresh sessions: ${equityKTranche.freshSessions}, stale receipts: ${equityKTranche.staleReceipts}).`,
           ]
         : [
-            `- Equity K-tranche shadow (${equityKTranche.freshness}, ${equityKTranche.latest.experimentId}, session ${equityKTranche.latest.sessionDate}, ${equityKTranche.latest.trancheState} ${equityKTranche.latest.priorTrancheCount}/${equityKTranche.latest.targetTrancheCount}): budget ${centsDollars(equityKTranche.latest.capitalBudgetCents)}, gross ${dollars(equityKTranche.latest.grossNotionalMicros)}, net ${dollars(equityKTranche.latest.netNotionalMicros)}, ${equityKTranche.latest.longCount}L/${equityKTranche.latest.shortCount}S (${equityKTranche.latest.targetCount} targets).`,
+            `- Equity K-tranche shadow (${equityKTranche.freshness}, ${equityKTranche.latest.experimentId}, ${equityKTranche.latest.sessionDate}, ${equityKTranche.latest.audit.trancheCount}/${equityKTranche.latest.targetTrancheCount} tranches) · ${centsDollars(equityKTranche.latest.capitalBudgetCents)} budget · ${equityKTranche.latest.longCount}L/${equityKTranche.latest.shortCount}S · ${dollars(equityKTranche.latest.grossNotionalMicros)} gross · ${dollars(equityKTranche.latest.netNotionalMicros)} net`,
+            whole !== null && whole !== undefined
+              ? `  Whole shares at the supplied marks would leave ${whole.longCount}L/${whole.shortCount}S, gross ${dollars(whole.grossNotionalMicros)}, net ${dollars(whole.netNotionalMicros)}.`
+              : '  Whole-share estimate unavailable.',
           ]
   const eqLine =
     executionQuality === null

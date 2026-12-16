@@ -269,6 +269,7 @@ def score(panel, builders, device, changed_text):
                 phase_full_sharpe=sharpe(net).cpu().numpy(),
                 phase_full_fills=(turn > 0).sum(dim=-1).cpu().numpy(),
                 phase_full_turnover=(252 * turn.mean(dim=-1)).cpu().numpy(),
+                daily_turnover=turn[:, :, COSTS.index(0)].mean(dim=1).cpu().numpy(),
             )
         else:
             ix = split.test_indices

@@ -1,6 +1,6 @@
 # Bayn Jev v47 protocol cutover
 
-`bayn.jev.protocol.v47` is the US equity intraday strategy. It trades only the ten configured equity candidates,
+The [v49 paper entry repair](v49-protocol-cutover.md) supersedes this US equity intraday strategy. It trades only the ten configured equity candidates,
 never SPY or crypto. Entries stop and forced flattening starts five minutes before the exchange close. The account
 must be flat by the close. This cutover ships **without a capital mandate**. It does not authorize PAPER execution.
 The [v46](v46-protocol-cutover.md) and earlier contracts remain available for historical replay and audit. The

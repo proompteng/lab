@@ -2,7 +2,7 @@ import { equityFeatureSegmentStartMs } from '../equity-hours'
 import { jevMarketForSymbol, jevBenchmarkSymbol } from './markets'
 import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
 
-import { isJevProtocolV47 } from './protocol-features'
+import { hasCompositeEntryProtocol } from './protocol-features'
 import { IntradayBenchmarkEvidencePolicy, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { utcInstantFromEpochMillis } from '../time'
 import type { JevProtocol } from './protocol'
@@ -62,7 +62,7 @@ export const makeJevEntryQuery = (input: {
     universeId: market.universeId,
     universeSymbolHash: market.universeSymbolHash,
     universe: market.universe,
-    ...(isJevProtocolV47(protocol) && market.feed === 'iex'
+    ...(hasCompositeEntryProtocol(protocol) && market.feed === 'iex'
       ? {
           symbols: [...new Set([...candidates, 'SPY'])].sort(),
           benchmarkSymbols: ['SPY'],

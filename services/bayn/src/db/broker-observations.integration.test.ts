@@ -16,7 +16,15 @@ import {
   observedBrokerState,
   type BrokerObservationTicket,
 } from '../broker/alpaca/observed-snapshot'
-import type { BrokerReadShape, FeeActivity } from '../broker/alpaca/model'
+import {
+  decodeOrder,
+  OrderCollection,
+  type BrokerReadShape,
+  type FeeActivity,
+  type Order,
+} from '../broker/alpaca/model'
+import { normalizeOrderResult } from '../broker/alpaca/normalizers'
+import { filledOrderResponse } from '../broker/alpaca/order-response.fixture'
 import { makeBrokerObservationCapture, makeProjectedBrokerRead } from '../broker/alpaca/snapshot-cache'
 import { CycleState } from '../cycle/model'
 import { CycleOperationsCondition, CycleOperationsReason } from '../cycle/observability'
@@ -230,6 +238,7 @@ const activityEvent = (
   reference: number,
   executionType: 'fill' | 'trade_correct' | 'trade_bust',
   previous?: number,
+  orderReference = 99,
 ) =>
   activityFixture(
     sequence,
@@ -240,7 +249,7 @@ const activityEvent = (
       price: String(100 + sequence),
       qty: '1',
       details: {
-        order_id: activityRef(99),
+        order_id: activityRef(orderReference),
         cum_qty: '1',
         leaves_qty: '0',
         symbol: 'AAPL',
@@ -1709,7 +1718,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controller = { controllerKey: 'a'.repeat(64), planHash: 'c'.repeat(64) }
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
 
       const [clockRow] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ nowIso: Schema.String })]))(
         yield* sql`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "nowIso"`,
@@ -3517,6 +3526,85 @@ describePostgres('Durable per-account broker observations', () => {
       return { boundary, hb, receipt }
     })
 
+  test('a fresh heartbeat renewal leaves the execution writer available through commit', async () =>
+    run(function* (sql, store) {
+      const { hb, receipt } = yield* seedReadyActivity(store, activityEvent(1, 1, 'fill'))
+      const peer = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const connection = yield* sql.reserve
+          const executionAvailable = connection.executeValues(
+            'SELECT pg_try_advisory_xact_lock($1::integer,$2::integer)',
+            [1_111_578_958, 1],
+          )
+          const test = (heartbeat: BrokerActivityHeartbeat, activated: boolean) =>
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const observed = accepted<BrokerActivityHeartbeatReceipt>(
+                  yield* store.recordActivityHeartbeat(heartbeat),
+                )
+                expect(observed).toEqual({ ...receipt, activated })
+                return yield* executionAvailable
+              }),
+            )
+          const fresh = activityHeartbeat(hb.cursor)
+          expect(yield* test(fresh, false)).toEqual([[true]])
+          expect(yield* test(hb, false)).toEqual([[true]])
+          expect(
+            yield* sql`SELECT heartbeat_at=${fresh.receivedAt}::timestamptz AS retained FROM broker_activity_cursors WHERE account_id=${accountId}`,
+          ).toEqual([{ retained: true }])
+          yield* sql`UPDATE broker_activity_cursors SET heartbeat_at=clock_timestamp()-interval '60 seconds' WHERE account_id=${accountId}`
+          expect(yield* test(fresh, false)).toEqual([[false]])
+          const reconnect = { ...fresh, session: { ...fresh.session, requestId: 'new-request' } }
+          expect(yield* test(reconnect, true)).toEqual([[false]])
+          yield* sql`UPDATE broker_activity_cursors SET fill_fee_complete=false WHERE account_id=${accountId}`
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const observed = accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(reconnect))
+              expect(observed.fillFeeComplete).toBe(false)
+              return yield* executionAvailable
+            }),
+          )
+        }),
+      )
+      expect(peer).toEqual([[false]])
+    }))
+
+  test('a renewal racing a handover rechecks ownership and cannot advance the retired cursor', async () =>
+    run(function* (sql, store) {
+      const { hb } = yield* seedReadyActivity(store, activityEvent(1, 1, 'fill'))
+      const successorRevision = 'b'.repeat(40)
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* sql.reserve
+          yield* owner.executeUnprepared('BEGIN', [], undefined)
+          yield* Effect.addFinalizer(() => owner.executeUnprepared('ROLLBACK', [], undefined).pipe(Effect.ignore))
+          yield* owner.executeValues('SELECT pg_advisory_xact_lock($1::integer,$2::integer)', [1_111_578_958, 1])
+          yield* owner.executeValues('UPDATE broker_observations SET source_revision=$1 WHERE account_id=$2', [
+            successorRevision,
+            accountId,
+          ])
+          const renewal = yield* store
+            .recordActivityHeartbeat(activityHeartbeat(hb.cursor))
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          const waiting = yield* owner
+            .executeValues(
+              "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=$1 AND objid=$2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+              [1_111_578_958, 1],
+            )
+            .pipe(Effect.repeat({ until: (rows) => rows[0]?.[0] === true, times: 100 }))
+          expect(waiting).toEqual([[true]])
+          yield* owner.executeUnprepared('COMMIT', [], undefined)
+          expect(yield* Fiber.join(renewal)).toEqual({
+            _tag: 'RetiredRevision',
+            activeSourceRevision: successorRevision,
+          })
+          expect(
+            yield* sql`SELECT heartbeat_at=${hb.receivedAt}::timestamptz AS retained FROM broker_activity_cursors WHERE account_id=${accountId}`,
+          ).toEqual([{ retained: true }])
+        }),
+      )
+    }))
+
   const publishCut = (store: ReturnType<typeof makeBrokerObservationStore>) =>
     Effect.gen(function* () {
       const ticket = yield* claim(store)
@@ -3550,7 +3638,7 @@ describePostgres('Durable per-account broker observations', () => {
       const successorRevision = 'c'.repeat(40)
       const successor = observationStore(sql, { revision: successorRevision })
       const controllerKey = activitySession.identityHash
-      const capture = yield* makeBrokerObservationCapture
+      const capture = yield* makeBrokerObservationCapture()
       const initial = canonicalActivityEvent(1, 1)
       yield* seedReadyActivity(predecessor, initial)
 
@@ -3606,6 +3694,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       let invalidations = 0
       let heartbeatSent = false
+      let closedOrders: readonly Order[] = []
       const sendHeartbeatOnce = () =>
         Effect.promise(async () => {
           if (heartbeatSent) return
@@ -3686,7 +3775,14 @@ describePostgres('Durable per-account broker observations', () => {
             accountConfiguration: Effect.succeed(template.configuration),
             assetBySymbol: () => Effect.die('unexpected assetBySymbol'),
             positions: Effect.succeed({ value: [], evidence: ev('positions') }),
-            orders: () => Effect.succeed({ value: [], evidence: ev('orders') }),
+            orders: (query) =>
+              Effect.succeed({
+                value:
+                  query?.status === OrderCollection.Open
+                    ? []
+                    : closedOrders.map((order) => ({ ...order, observedAt: at })),
+                evidence: ev('orders'),
+              }),
             orderById: () => Effect.die('unexpected orderById'),
             orderByClientId: () => Effect.die('unexpected orderByClientId'),
             fillActivities: () =>
@@ -3761,8 +3857,9 @@ describePostgres('Durable per-account broker observations', () => {
           yield* Effect.promise(() => obsHandlers.reconcile(makeCtx(obsDurable, `rec-${tag}`), rec!.parameter))
           return queuedDeliveries.find((d) => d.method === 'capture')
         })
-      const completeCapture = (captureDelivery: { parameter: unknown }, tag: string) =>
+      const completeCapture = (captureDelivery: { parameter: unknown }, tag: string, filled: readonly Order[] = []) =>
         Effect.gen(function* () {
+          closedOrders = filled
           yield* sql`UPDATE broker_observations SET next_poll_not_before = to_timestamp(0) WHERE account_id = ${accountId}`
           queuedDeliveries.length = 0
           yield* Effect.promise(() => obsHandlers.capture(makeCtx(obsDurable, `cap-${tag}`), captureDelivery.parameter))
@@ -4185,8 +4282,8 @@ describePostgres('Durable per-account broker observations', () => {
     run(function* (sql, predecessor) {
       const scenario = yield* runActivityHandoverScenario(sql, predecessor, 'ready-handoff')
       const session = scenario.successorHeartbeat.session
-      const fill2: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill'), session }
-      const fill3: BrokerActivityEvent = { ...activityEvent(3, 3, 'fill'), session }
+      const fill2: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill', undefined, 102), session }
+      const fill3: BrokerActivityEvent = { ...activityEvent(3, 3, 'fill', undefined, 103), session }
 
       // Ingest fill2 + fill3 while a capture is already pending (without draining fill3's reconcile yet).
       const captureForFill = yield* scenario.deliverActivity(fill2, 'fill2')
@@ -4228,7 +4325,14 @@ describePostgres('Durable per-account broker observations', () => {
       )
       expect(fill3ReconcileDeliveries).toEqual([{ eventId: fill3.eventId, activityEvent: true }])
       // Complete capture AFTER both fill2 and fill3 committed, then verify PostgreSQL proves both covered.
-      yield* scenario.completeCapture(captureForFill!, 'burst')
+      const orders = [3, 2].map((sequence) => {
+        const filledAt = `2026-11-21T16:00:0${sequence}.123456789Z`
+        const raw = Result.getOrThrow(
+          decodeOrder(filledOrderResponse(activityRef(100 + sequence), 'buy', '1', filledAt, String(100 + sequence))),
+        )
+        return Result.getOrThrow(normalizeOrderResult(raw, accountId, filledAt))
+      })
+      yield* scenario.completeCapture(captureForFill!, 'burst', orders)
       const [cursorRow] = yield* sql<{
         cursor: string | null
         completionHash: string | null

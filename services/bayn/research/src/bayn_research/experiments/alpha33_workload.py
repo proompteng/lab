@@ -41,6 +41,7 @@ BOOTSTRAP_REPLICATES, BOOTSTRAP_MEAN_BLOCK = 2_000, 20
 
 class Replay(NamedTuple):
     returns: np.ndarray
+    turnover: np.ndarray
     selected: tuple[np.ndarray, np.ndarray]
     target_audits: dict[str, dict]
 
@@ -75,7 +76,7 @@ def family(
     audit: bool = False,
 ) -> Replay:
     scorers = {cadence: graph_scores(panel.momentum, graph) for cadence, graph in graphs.items()}
-    values = []
+    values, turnover = [], []
     selected = None
     audits = {}
     for label in TRIAL_IDS:
@@ -83,14 +84,14 @@ def family(
         aims, mask = positions(panel, scorers[cadence], groups, signal, cadence, neutrality)
         if audit:
             audits[label] = target_audit(aims, panel, groups, sector_neutral=neutrality == "sector_beta")
-        values.append(
-            tape.run(aims, fees, annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True).returns
-        )
+        path = tape.run(aims, fees, annual_borrow=BORROW, long_only=None, rebalance_mask=mask, defer_unquoted=True)
+        values.append(path.returns)
+        turnover.append(path.turnover)
         if label == PRIMARY:
             selected = (aims, mask)
     if selected is None:
         raise ValueError("selected trial missing from the preregistered family")
-    return Replay(np.stack(values, axis=1), selected, audits)
+    return Replay(np.stack(values, axis=1), np.stack(turnover, axis=1), selected, audits)
 
 
 def study(dates, symbols, bars, panel, groups, graphs, device: str) -> Sweep:

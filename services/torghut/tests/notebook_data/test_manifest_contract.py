@@ -42,7 +42,7 @@ def _representative_render() -> list[dict[str, object]]:
                         "containers": [
                             {
                                 "name": "hub",
-                                "image": "quay.io/jupyterhub/k8s-hub@sha256:6ce210488f5598e2dd5130d82e84d9f74b72538b66895861240bd84926ec50bd",
+                                "image": "quay.io/jupyterhub/k8s-hub@sha256:91ea918ba4d69f371289dd6875512fe1b576116ab94c0f6df80f1221cce2c1e9",
                                 "resources": hub_resources,
                                 "env": [
                                     _secret_env(
@@ -195,14 +195,14 @@ def test_chart_and_digest_contracts_are_pinned() -> None:
         {
             "name": "jupyterhub",
             "repo": "https://hub.jupyter.org/helm-chart/",
-            "version": "4.4.5",
+            "version": "4.5.0",
             "releaseName": "torghut-notebooks",
             "namespace": "torghut",
             "valuesFile": "values.yaml",
         }
     ]
     values = yaml.safe_load((NOTEBOOKS_DIR / "values.yaml").read_text())
-    assert values["hub"]["image"]["tag"] == "4.4.5"
+    assert values["hub"]["image"]["tag"] == "4.5.0"
     assert values["proxy"]["chp"]["image"]["tag"] == "5.4.0"
     assert values["singleuser"]["cmd"] is None
     notebook_image = values["hub"]["extraEnv"]["TORGHUT_NOTEBOOK_IMAGE"]["value"]

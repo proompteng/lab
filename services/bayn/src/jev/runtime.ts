@@ -1,5 +1,5 @@
 import { equityRiskParityMode } from './v47-equity-policy'
-import { isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
+import { hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -128,7 +128,7 @@ export const jevObservationQuery = (
   if (
     cycle.identity.strategyName !== 'jev' ||
     cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
-    (isJevProtocolV47(protocol) &&
+    (hasCompositeEntryProtocol(protocol) &&
       (outsideEquitySession(cycle, calendar) ||
         candidates.length === 0 ||
         candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
@@ -175,7 +175,7 @@ export const jevPricingQuery = (
     )
   if (
     cycle.identity.strategyName !== 'jev' ||
-    (isJevProtocolV47(protocol) && outsideEquitySession(cycle, calendar)) ||
+    (hasCompositeEntryProtocol(protocol) && outsideEquitySession(cycle, calendar)) ||
     symbols.length === 0 ||
     new Set(symbols).size !== symbols.length ||
     symbols.some((symbol) => !protocol.universe.includes(symbol)) ||
