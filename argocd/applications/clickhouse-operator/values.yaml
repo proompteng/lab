@@ -3,10 +3,9 @@ commonLabels:
   app.kubernetes.io/part-of: data-platform
 commonAnnotations:
   argocd.argoproj.io/sync-wave: "10"
+# CRDs are rendered directly via includeCRDs: true; disable the Helm hook installer so Argo does not wait on non-Job hooks.
 crdHook:
-  image:
-    repository: mirror.gcr.io/bitnami/kubectl
-    tag: latest
+  enabled: false
 deployment:
   strategy:
     type: RollingUpdate
