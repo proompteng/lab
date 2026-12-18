@@ -222,8 +222,6 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     '- dashboard\n            - --host\n            - 0.0.0.0\n            - --port\n            - "9119"\n            - --no-open\n            - --skip-build',
     'name: HERMES_WEB_DIST\n              value: /opt/hermes/hermes_cli/web_dist',
     'name: HERMES_HOME\n              value: /opt/data',
-    'name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME\n              value: tuslagch',
-    'name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD\n              valueFrom:\n                secretKeyRef:\n                  name: hermes-api-auth\n                  key: API_SERVER_KEY',
     "d.get('auth_required') is True and 'basic' in d.get('auth_providers', [])",
     'containerPort: 9119',
     'runAsUser: 10000',
@@ -241,6 +239,8 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   }
   for (const runtimeContainer of [gatewayContainer, dashboardContainer]) {
     requireTerms(failures, productionPaths.statefulSet, runtimeContainer, [
+      'name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME\n              value: tuslagch',
+      'name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD\n              valueFrom:\n                secretKeyRef:\n                  name: hermes-api-auth\n                  key: API_SERVER_KEY',
       'mountPath: /opt/data/.env\n              subPath: runtime.env\n              readOnly: true',
     ])
   }
