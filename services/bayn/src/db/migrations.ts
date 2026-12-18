@@ -1,3 +1,5 @@
+import cycleLiquidityBlocks from '../../migrations/0249_cycle_liquidity_blocks'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v48DeterministicCoreShadow from '../../migrations/0247_v48_deterministic_core_shadow'
 import be30Protection from '../../migrations/0246_be30_protection'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
@@ -249,6 +251,8 @@ import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
   '246_be30_protection': be30Protection,
+  '249_cycle_liquidity_blocks': cycleLiquidityBlocks,
+  '248_v49_protocol_cutover': v49ProtocolCutover,
   '247_v48_deterministic_core_shadow': v48DeterministicCoreShadow,
   '245_v47_protocol_cutover': v47ProtocolCutover,
   '244_paper_fee_recovery': paperFeeRecovery,

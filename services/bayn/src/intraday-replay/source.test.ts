@@ -12,6 +12,7 @@ import {
 } from '../testing/retained-replay-fixture'
 import {
   openBacktestSource,
+  prepareBacktestSource,
   ReplaySourceFailure,
   validateBacktestSourceCuts,
   validateBacktestSourceManifest,
@@ -653,13 +654,26 @@ test('execution consumes the validated snapshot after the original file is chang
       const fs = yield* FileSystem.FileSystem
       const path = yield* fs.makeTempFileScoped()
       yield* fs.writeFile(path, gzipSync(data.body))
-      const source = yield* openBacktestSource(path, data.manifest, data.input.source.runId, data.capture)
-      yield* fs.writeFileString(path, 'changed in place\n')
-      yield* fs.remove(path)
-      yield* fs.writeFileString(path, 'replacement file\n')
-      yield* source.finish
-      expect((yield* source.cursor).processedRecords).toBe(data.events.length)
-      expect((yield* source.cursor).projection.sequence).toBe(data.input.cursor.projection.sequence)
+      const tape = yield* prepareBacktestSource(path, data.manifest, data.input.source.runId, data.capture)
+      const first = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const source = yield* tape.open
+          expect((yield* Effect.exit(tape.open))._tag).toBe('Failure')
+          yield* fs.writeFileString(path, 'changed in place\n')
+          yield* fs.remove(path)
+          yield* fs.writeFileString(path, 'replacement file\n')
+          yield* source.finish
+          return yield* source.cursor
+        }),
+      )
+      expect(first.processedRecords).toBe(data.events.length)
+      expect(first.projection.sequence).toBe(data.input.cursor.projection.sequence)
+      const closed = yield* Effect.scoped(tape.open)
+      const replay = yield* tape.open
+      expect((yield* Effect.exit(closed.finish))._tag).toBe('Failure')
+      expect((yield* replay.cursor).processedRecords).toBe(0)
+      yield* replay.finish
+      expect(yield* replay.cursor).toEqual(first)
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })
@@ -1132,6 +1146,25 @@ test('original source emits null on unchanged redelivery and preserves causal fr
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const path = yield* fs.makeTempFileScoped()
+      const forgedBytes = gzipSync(
+        records
+          .map((row, index) =>
+            JSON.stringify(
+              index === records.length - 1
+                ? { ...row, receipt: { ...row.receipt, consumerSequence: row.receipt.consumerSequence + 1 } }
+                : row,
+            ),
+          )
+          .join('\n') + '\n',
+      )
+      const forged = { ...manifest, dataSha256: sha256(forgedBytes) }
+      const forgedText = receiptText.replace(manifest.dataSha256, forged.dataSha256)
+      const forgedReceipt = Result.getOrThrow(validateBacktestSourceReceipt(forgedText, sha256(forgedText)))
+      yield* fs.writeFile(path, forgedBytes)
+      const rejected = yield* Effect.exit(
+        Effect.scoped(openBacktestSource(path, forged, data.input.source.runId, forgedReceipt)),
+      )
+      expect(rejected._tag).toBe('Failure')
       yield* fs.writeFile(path, bytes)
 
       const observedSource = yield* openBacktestSource(path, manifest, data.input.source.runId, receipt)
@@ -1156,6 +1189,7 @@ test('original source emits null on unchanged redelivery and preserves causal fr
       expect((yield* benchmarkSource.cursor).projection.sequence).toBe(redeliverySequence)
       expect((yield* benchmarkSource.cursor).processedRecords).toBe(records.length - 1)
       yield* benchmarkSource.finish
+      expect(yield* benchmarkSource.cursor).toEqual(yield* observedSource.cursor)
 
       const rejectedFrontier = yield* openBacktestSource(path, manifest, data.input.source.runId, receipt)
       expect((yield* Effect.exit(rejectedFrontier.advanceToBenchmarkCut(tailTime, fullCut, postCutTime)))._tag).toBe(

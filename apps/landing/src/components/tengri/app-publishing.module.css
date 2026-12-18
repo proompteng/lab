@@ -1,6 +1,6 @@
 .split,
 .manage,
-.panel button,
+:is(.panel, .site) button,
 .link,
 .header,
 .notice,
@@ -27,7 +27,7 @@
 }
 .split button,
 .manage,
-.panel button {
+:is(.panel, .site) button {
   min-height: 32px;
   border-radius: 8px;
   font-size: 13px;
@@ -60,7 +60,7 @@
 }
 .split svg,
 .manage svg,
-.panel svg {
+:is(.panel, .site) svg {
   flex: none;
   width: 15px;
   height: 15px;
@@ -107,7 +107,8 @@
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
-  background: rgb(31 32 36 / 97%);
+  background: var(--tengri-panel, #222226);
+  backdrop-filter: var(--tengri-panel-filter, none);
   box-shadow:
     0 18px 70px rgb(0 0 0 / 48%),
     inset 0 0 0 1px rgb(255 255 255 / 12%);
@@ -145,7 +146,7 @@
   letter-spacing: -0.025em;
   font-size: 17px;
 }
-.panel p,
+:is(.panel, .site) p,
 .block summary {
   color: var(--color-zinc-400);
   line-height: 1.5;
@@ -182,7 +183,7 @@
   user-select: text;
 }
 .block summary {
-  cursor: pointer;
+  cursor: default;
   width: fit-content;
 }
 .block ul {
@@ -193,7 +194,7 @@
     12px/1.6 var(--font-mono),
     monospace;
 }
-.panel .commit {
+:is(.panel, .site) .commit {
   background: var(--color-zinc-100);
   color: #121316;
   min-height: 36px;
@@ -269,29 +270,29 @@
 
 .split button:disabled,
 .manage:disabled,
-.panel button:disabled {
+:is(.panel, .site) button:disabled {
   opacity: 0.6;
 }
 .split button:focus-visible,
 .manage:focus-visible,
-.panel :is(button, a, summary):focus-visible {
+:is(.panel, .site) :is(button, a, summary):focus-visible {
   outline: 2px solid #8abfff;
   outline-offset: 2px;
 }
 @media (hover: hover) and (pointer: fine) {
   .split button:hover:not(:disabled),
-  .panel button:hover:not(:disabled),
+  :is(.panel, .site) button:hover:not(:disabled),
   .manage:hover:not(:disabled) {
     background-color: rgb(255 255 255 / 9%);
   }
   .split[data-ready] button:hover:not(:disabled) {
     background-color: rgb(0 0 0 / 8%);
   }
-  .panel .commit:hover:not(:disabled) {
+  :is(.panel, .site) .commit:hover:not(:disabled) {
     background-color: #dddfe2;
   }
-  .panel button.remove:hover:not(:disabled),
-  .panel button.danger:hover:not(:disabled) {
+  :is(.panel, .site) button.remove:hover:not(:disabled),
+  :is(.panel, .site) button.danger:hover:not(:disabled) {
     color: #ffb7b4;
     background-color: rgb(239 68 68 / 13%);
   }
@@ -305,14 +306,14 @@
 @media (prefers-reduced-motion: no-preference) {
   .split button,
   .manage,
-  .panel button {
+  :is(.panel, .site) button {
     transition:
       background-color 140ms ease,
       scale 120ms ease-out;
   }
   .split button:active:not(:disabled),
   .manage:active:not(:disabled),
-  .panel button:active:not(:disabled) {
+  :is(.panel, .site) button:active:not(:disabled) {
     scale: 0.97;
   }
   .panel[data-state='open'] {
@@ -336,7 +337,7 @@
     min-height: 44px;
   }
   .panel .icon,
-  .panel button,
+  :is(.panel, .site) button,
   .manage,
   .split button {
     min-width: 44px;

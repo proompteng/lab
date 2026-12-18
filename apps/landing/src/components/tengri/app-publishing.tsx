@@ -5,6 +5,7 @@ import { ArrowUpRight, Check, ChevronDown, Copy, Globe, LoaderCircle, RefreshCw,
 import { useEffect, useRef, useState } from 'react'
 import type { AppPublication, AppPublications, PreparedApp } from '@/lib/tengri/types'
 import { runTengriAction, TengriRequestError } from './client'
+import { buildSize, displayName, publishBuild, unpublishSite, watchApps } from './app-library'
 import styles from './app-publishing.module.css'
 
 type Props = {
@@ -17,15 +18,6 @@ type Props = {
     visible: boolean
     onPrepare: (text: string) => Promise<void>
   }
-}
-
-function displayName(name: string) {
-  return /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(name)
-    ? name
-        .split(/[-_]/)
-        .map((part) => part[0].toUpperCase() + part.slice(1))
-        .join(' ')
-    : name
 }
 
 export function AppPublishing({ agentId, principalId, disabled, preview }: Props) {
@@ -47,6 +39,18 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   const canPublish = prepared && !live && !loading && !error
   const featured = current && live && !loading && !error ? current : null
   const title = live ? 'Live' : current ? 'Update' : 'Publish'
+
+  useEffect(
+    () =>
+      watchApps(agentId, () => {
+        if (lock.current) return
+        setRemoving('')
+        setMessage('')
+        setApps(null)
+        setRetry((value) => value + 1)
+      }),
+    [agentId],
+  )
 
   useEffect(() => {
     if (!active) {
@@ -112,16 +116,13 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   function publish() {
     if (!preview || !prepared || !canPublish || !apps) return
     void perform(async () => {
-      const site = await runTengriAction<AppPublication>(
-        {
-          action: 'publish-app',
-          agentId,
-          port: preview.port,
-          registrationId: preview.registrationId,
-          revision: prepared.revision,
-          expectedVersion: current?.version ?? '',
-        },
-        { principalId },
+      const site = await publishBuild(
+        agentId,
+        preview.port,
+        preview.registrationId,
+        prepared.revision,
+        current,
+        principalId,
       )
       setApps({ prepared, published: [site, ...apps.published.filter((item) => item.appKey !== site.appKey)] })
       setMessage(current ? 'Changes are live at the same address.' : 'Your app is live.')
@@ -132,10 +133,7 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   function unpublish(site: AppPublication) {
     if (!apps) return
     void perform(async () => {
-      await runTengriAction(
-        { action: 'unpublish-app', agentId, appKey: site.appKey, expectedVersion: site.version },
-        { principalId },
-      )
+      await unpublishSite(agentId, site, principalId)
       setApps({ ...apps, published: apps.published.filter((item) => item.appKey !== site.appKey) })
       setMessage(displayName(site.name) + ' is no longer public.')
     })
@@ -318,12 +316,6 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   )
 }
 
-function buildSize(count: number, bytes: number) {
-  const size =
-    bytes >= 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + ' MB' : Math.ceil(bytes / 1024).toLocaleString() + ' KB'
-  return count + (count === 1 ? ' file · ' : ' files · ') + size
-}
-
 function BuildDetails({ build }: { build: PreparedApp }) {
   return (
     <>
@@ -341,7 +333,7 @@ function BuildDetails({ build }: { build: PreparedApp }) {
   )
 }
 
-function Publication({
+export function Publication({
   site,
   featured = false,
   busy,

@@ -61,8 +61,8 @@ updates the StatefulSet reference, commits and pushes that branch, and lets Argo
 digest bump PR, release PR, or manual SHA change.
 
 Before the first rollout using a new Hermes Agent release, dispatch the repository's `hermes-agent-mirror` workflow and
-wait for its immutable-index, platform, attached SLSA subject, predicate, and source-revision checks to pass. It publishes the exact verified upstream index
-under `registry.ide-newton.ts.net/lab/hermes-agent:v2026.9.24-amd64`; the manifest below then proves that the private
+wait for its immutable-index, platform, and embedded image-provenance (`image-provenance.json` / `install-stamp.json`) checks to pass. It publishes the exact verified upstream index
+under `registry.ide-newton.ts.net/lab/hermes-agent:v1.0.6-amd64`; the manifest below then proves that the private
 amd64 digest is the upstream amd64 manifest. The workflow does not publish Kargo tags or alter the Kargo-managed toolchain
 reference.
 
@@ -73,54 +73,45 @@ git fetch --quiet origin kargo/hermes-toolchain
 main_revision=$(git rev-parse origin/main)
 kargo_revision=$(git rev-parse origin/kargo/hermes-toolchain)
 test "$(git rev-parse origin/kargo/hermes-toolchain)" = "$kargo_revision"
-upstream_ref=docker.io/nousresearch/hermes-agent:v2026.9.24
-mirror_ref=registry.ide-newton.ts.net/lab/hermes-agent:v2026.9.24-amd64
+upstream_ref=docker.io/nousresearch/hermes-agent:v1.0.6
+mirror_ref=registry.ide-newton.ts.net/lab/hermes-agent:v1.0.6-amd64
 upstream_digest=$(crane digest "$upstream_ref")
 upstream_manifest=$(crane manifest "$upstream_ref")
 upstream_amd64_digest=$(printf '%s' "$upstream_manifest" | jq -er '
   .manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest
 ')
-upstream_attestation_digest=$(printf '%s' "$upstream_manifest" | jq -er --arg subject "$upstream_amd64_digest" '
-  .manifests[]
-  | select(
-      .annotations["vnd.docker.reference.type"] == "attestation-manifest" and
-      .annotations["vnd.docker.reference.digest"] == $subject
-    )
-  | .digest
+upstream_arm64_digest=$(printf '%s' "$upstream_manifest" | jq -er '
+  .manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest
 ')
-provenance_manifest=$(crane manifest "docker.io/nousresearch/hermes-agent@$upstream_attestation_digest")
-provenance_subject=$(printf '%s' "$provenance_manifest" | jq -er '.subject.digest')
-case "$provenance_subject" in
-  sha256:*) ;;
-  *) provenance_subject="sha256:$provenance_subject" ;;
-esac
-provenance_layer_digest=$(printf '%s' "$provenance_manifest" | jq -er '
-  [.layers[] | select(.mediaType == "application/vnd.in-toto+json") | .digest]
-  | if length == 1 then .[0] else error("expected exactly one SLSA provenance layer") end
-')
+amd64_manifest=$(crane manifest "docker.io/nousresearch/hermes-agent@$upstream_amd64_digest")
+provenance_layer_digest=sha256:335f3a2a65fa826aa340cfe1ad023898c2a2a902a8de2cffefd0cbf365236a66
+printf '%s' "$amd64_manifest" | jq -e --arg layer "$provenance_layer_digest" '
+  any(.layers[]?; .digest == $layer)
+' >/dev/null
 provenance_path=$(mktemp)
 trap 'rm -f "$provenance_path"' EXIT
 crane blob "docker.io/nousresearch/hermes-agent@$provenance_layer_digest" > "$provenance_path"
-test "$(jq -er '.predicateType' "$provenance_path")" = 'https://slsa.dev/provenance/v1'
-upstream_revision=$(jq -er '.predicate.buildDefinition.externalParameters.request.args["build-arg:HERMES_GIT_SHA"]' "$provenance_path")
+test "$(sha256sum "$provenance_path" | cut -d ' ' -f1)" = "${provenance_layer_digest#sha256:}"
+upstream_revision=$(tar -xzOf "$provenance_path" etc/hermes/image-provenance.json | jq -er '.revision')
+test "$(tar -xzOf "$provenance_path" opt/hermes/install-stamp.json | jq -er '.commit')" = "$upstream_revision"
+test "$(tar -xzOf "$provenance_path" opt/hermes/install-stamp.json | jq -er '.baseVersion')" = 1.0.6
 mirror_index_digest=$(crane digest "$mirror_ref")
 mirror_manifest=$(crane manifest "$mirror_ref")
 mirror_digest=$(printf '%s' "$mirror_manifest" | jq -er --arg subject "$upstream_amd64_digest" '
   .manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and .digest == $subject) | .digest
 ')
-mirror_revision=$(crane config --platform linux/amd64 "$mirror_ref" | jq -er '.config.Labels["org.opencontainers.image.revision"]')
+mirror_revision=$(crane blob "registry.ide-newton.ts.net/lab/hermes-agent@$provenance_layer_digest" | tar -xzO etc/hermes/image-provenance.json | jq -er '.revision')
 toolchain_ref=$(git show "origin/kargo/hermes-toolchain:argocd/applications/hermes/statefulset.yaml" | \
   sed -n 's#.*reference: \(registry\.ide-newton\.ts\.net/lab/hermes-toolchain@sha256:[0-9a-f]\{64\}\).*#\1#p')
 test -n "$toolchain_ref"
 test "$(printf '%s\n' "$toolchain_ref" | wc -l | tr -d '[:space:]')" -eq 1
 toolchain_digest=$(crane digest "$toolchain_ref")
-test "$upstream_digest" = sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7
-test "$upstream_amd64_digest" = sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283
-test "$upstream_attestation_digest" = sha256:c9d52f53bd421aedcd1bc78acbaa2e1c60580d259259e9ee5bd6713a2acb094c
-test "$provenance_subject" = "$upstream_amd64_digest"
-test "$upstream_revision" = f97608f178d1ffeca59860195ab7da295f7c8e5f
+test "$upstream_digest" = sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b
+test "$upstream_amd64_digest" = sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
+test "$upstream_arm64_digest" = sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba
+test "$upstream_revision" = bfc3c81caa2837c53baa6930c3c9a458b1c0acc0
 test "$mirror_index_digest" = "$upstream_digest"
-test "$mirror_digest" = sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283
+test "$mirror_digest" = sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80
 test "$mirror_revision" = "$upstream_revision"
 test "$toolchain_digest" = "${toolchain_ref##*@}"
 toolchain_platforms=$(crane manifest "$toolchain_ref" | jq -r \
@@ -144,25 +135,26 @@ hermes_revision=$(kubectl -n argocd get application hermes -o jsonpath='{.status
 hermes_target_revision=$(kubectl -n argocd get application hermes -o jsonpath='{.spec.source.targetRevision}')
 test "$hermes_target_revision" = kargo/hermes-toolchain
 test "$hermes_revision" = "$kargo_revision"
-printf 'main=%s kargo=%s upstream=%s amd64=%s attestation=%s mirror_index=%s mirror_amd64=%s revision=%s argo=%s\n' \
-  "$main_revision" "$kargo_revision" "$upstream_digest" "$upstream_amd64_digest" \
-  "$upstream_attestation_digest" "$mirror_index_digest" "$mirror_digest" "$upstream_revision" "$hermes_revision"
+printf 'main=%s kargo=%s upstream=%s amd64=%s arm64=%s provenance_layer=%s mirror_index=%s mirror_amd64=%s revision=%s argo=%s\n' \
+  "$main_revision" "$kargo_revision" "$upstream_digest" "$upstream_amd64_digest" "$upstream_arm64_digest" \
+  "$provenance_layer_digest" "$mirror_index_digest" "$mirror_digest" "$upstream_revision" "$hermes_revision"
 printf 'toolchain=%s platforms=%s\n' "$toolchain_digest" "$toolchain_platforms"
 rm -f "$provenance_path"
 trap - EXIT
-unset main_revision kargo_revision upstream_ref mirror_ref upstream_digest upstream_manifest upstream_amd64_digest
-unset upstream_attestation_digest provenance_manifest provenance_subject provenance_layer_digest provenance_path
+unset main_revision kargo_revision upstream_ref mirror_ref upstream_digest upstream_manifest upstream_amd64_digest upstream_arm64_digest
+unset amd64_manifest provenance_layer_digest provenance_path
 unset upstream_revision mirror_index_digest mirror_manifest mirror_digest mirror_revision
 unset toolchain_ref toolchain_digest toolchain_platforms platform hermes_revision hermes_target_revision
 ```
 
-The expected upstream index digest is `sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7`.
+The expected upstream index digest is `sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b`.
 The expected upstream amd64 manifest digest is
-`sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283`; its attached SLSA provenance manifest is
-`sha256:c9d52f53bd421aedcd1bc78acbaa2e1c60580d259259e9ee5bd6713a2acb094c` and records source revision
-`f97608f178d1ffeca59860195ab7da295f7c8e5f`.
+`sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80` (arm64:
+`sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba`); its embedded provenance layer is
+`sha256:335f3a2a65fa826aa340cfe1ad023898c2a2a902a8de2cffefd0cbf365236a66` and records source revision
+`bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`.
 The expected mirrored amd64 manifest digest is
-`sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283`.
+`sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80`.
 The current Hermes toolchain digest is intentionally not repeated in this runbook. The Kargo-managed StatefulSet on
 `kargo/hermes-toolchain` is the sole committed owner; derive its `reference` as shown above and verify the resolved image
 digest and platform labels from that reference.
@@ -343,7 +335,7 @@ digest and platform labels from that reference.
    Job must complete and its log, archived SQLite integrity checks, and checksum verification must succeed. The data mount
    is write-capable only because SQLite read-only WAL connections require shared-memory sidecar access; the pinned backup
    process still opens each source database in read-only mode and fails closed on any safe-copy fallback.
-   Hermes 0.21.5 runs as PID 1 and may omit the live `gateway.sock` and `state/gateway.loop-tick.1.sock` runtime sockets.
+   Hermes 1.0.6 runs as PID 1 and may omit the live `gateway.sock` and `state/gateway.loop-tick.1.sock` runtime sockets.
    The production wrapper requires every warning to match one of those exact paths and proves each is a Unix socket,
    not a regular file or symlink. It rejects every other skipped file or incomplete database copy and verifies that
    neither transient socket is present in the published archive.
@@ -355,7 +347,7 @@ digest and platform labels from that reference.
    validation from the durable lab checkout without changing its existing branch or dirty state:
 
    ```bash
-   test "$(kubectl -n hermes exec hermes-0 -c hermes -- /usr/local/bin/node --version)" = v26.5.1
+   test "$(kubectl -n hermes exec hermes-0 -c hermes -- /usr/local/bin/node --version)" = v26.12.1
    kubectl -n hermes exec hermes-0 -c hermes -- /usr/bin/bash -lc '
      set -euo pipefail
      test "$(command -v gh)" = /opt/tools/gh

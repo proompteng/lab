@@ -38,6 +38,8 @@ import { OperationDeadlineClock } from '../operation-timeout'
 import { evaluate as evaluateRisk } from '../risk'
 import {
   decodeExecutionDecisionDocument,
+  executionDecisionPlannerInput,
+  executionRiskState,
   makeExecutionDecisionDocument,
   type ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
@@ -123,7 +125,9 @@ const withSchemaValidPeakEquity = (
             document.bindings.authorityGenerationHash,
           ),
         )
-        const state = { ...risk.facts.state, peakEquityMicros }
+        const entry = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+        if (entry === undefined) throw new Error('Missing risk orders')
+        const state = { ...entry, peakEquityMicros }
         const evaluation = Result.getOrThrow(
           evaluateRisk({
             intent,

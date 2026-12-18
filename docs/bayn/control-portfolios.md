@@ -95,9 +95,16 @@ diagnostic evidence and will fail binding's freshness check. The capture receipt
 when the file existed or qualify an economic result.
 
 Binding requires the same account, build and risk policy, exact flat native state, fully available cash, fresh observations
-available before the first regular open, zero used daily turnover and unchanged day-start equity. The comparison interval
-must start and finish at regular-session boundaries. It inherits the actual cash and original peak, including
-used drawdown. A different request, stale state, noncash equity or a changed export is rejected. Unknown costs remain
+available before the first regular open and zero used daily turnover. The comparison interval must start and finish at
+regular-session boundaries. Opening cash must equal day-start equity less any verified prior-session fees. When cash
+is lower, native capture checks the complete set of cash fees observed since New York midnight. Each fee must be
+posted, acknowledged against its ledger plan and unaccrued at the broker cutoff. Unexplained changes, credits,
+unconfirmed charges, noncash equity, stale state and changes to the request or export fail binding. Leave old
+receipts intact if they lack fee evidence.
+
+The comparison and matched Jev replay carry the same opening file digest, day-start equity and original peak. The
+debit consumes the first session's daily loss budget. Performance starts at actual post-fee cash so it is charged once.
+Each later session uses its own opening equity. Unknown costs remain
 null and every execution assumption stays frozen. `input.json` and the final `binding.json` use private permissions in
 a new directory. Existing output is never overwritten. Pass `input.json` and its printed SHA-256 to the existing study
 or preflight command below.

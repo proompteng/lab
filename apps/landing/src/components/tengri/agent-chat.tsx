@@ -6,17 +6,7 @@ import { reportBrowserFailure } from '@/lib/observability/client'
 import { CodexHistoryInterruptedError } from '@/lib/tengri/codex-history'
 import { TENGRI_UNARY_TIMEOUT_MS } from '@/lib/tengri/limits'
 
-import {
-  Button,
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-  SelectValue,
-  Skeleton,
-} from '@proompteng/design/ui'
+import { Button, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Skeleton } from '@proompteng/design/ui'
 import {
   ArrowDown,
   ArrowUp,
@@ -38,11 +28,12 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { CodexModelPicker, composerSelectMenuClass, composerSelectItemClass } from './composer-model'
 import { ReplyDraft } from './replies/context'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
 import {
   codexOptionsForSelection,
-  codexReasoningLabels,
+  isSelectableModel,
   codexSelectionSchema,
   defaultCodexSelection,
   type TengriCodexModel,
@@ -51,6 +42,7 @@ import {
   type TengriCodexSelection,
 } from '@/lib/tengri/codex-models'
 import type {
+  TengriUser,
   TengriCodexAccount,
   TengriCodexEvent,
   TengriCodexLogin,
@@ -81,6 +73,7 @@ import {
   codexEventAsyncQuestionRequest,
 } from './codex-async-questions'
 import { CodexEventCard } from './codex-event-card'
+import { SubagentGroup, subagentNames } from './subagent-group'
 import { groupCodexActivity } from './codex-activity'
 import { automaticApprovalDecision, readApprovalMode, writeApprovalMode, type ApprovalMode } from './approval-mode'
 import { useWorkspaceResources } from './workspace-file-context'
@@ -97,12 +90,14 @@ import {
   codexEventConfirmsRuntimeReady,
   codexEventDisplayText,
   codexEventActivityTitle,
+  codexEventSubagent,
   codexEventAppPreview,
   codexEventFileChanges,
   codexEventStartsApp,
   codexEventOpensApp,
   codexEventImageGeneration,
   codexEventWithThread,
+  threadContextUsage,
   codexEventIsReplayOmission,
   codexEventIsRuntimeError,
   codexEventIsIndependentOfThreadSnapshot,
@@ -130,6 +125,7 @@ import {
 import { runTengriAction, TengriRequestError } from './client'
 import { completeCodexOperation, prepareCodexOperation } from '@/lib/tengri/codex-operation'
 import { codexRunCanStop, codexRunIsTerminal, recoveredCodexRun, type TengriCodexRun } from '@/lib/tengri/codex-run'
+import { SettingsButtons, useTengriSettings } from './tengri-settings'
 import { useModalFocus } from './modal-focus'
 
 type EventStreamState = 'connected' | 'connecting' | 'reconnecting'
@@ -196,6 +192,8 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 }
 
 type AgentChatProps = {
+  user: TengriUser
+  workspaceName: string
   desktopId: string
   side?: boolean
   onOpenCode?: (path: string) => void
@@ -216,6 +214,8 @@ export function AgentChat(props: AgentChatProps) {
 }
 
 function AgentChatView({
+  user,
+  workspaceName,
   active,
   agentId,
   desktopId,
@@ -234,6 +234,18 @@ function AgentChatView({
   const previewAddress = useRef<HTMLInputElement>(null)
   const previewId = useId()
   const [account, setAccount] = useState<TengriCodexAccount | null>(null)
+  const settings = useTengriSettings({
+    user,
+    workspaceName,
+    account,
+    agentId,
+    active: active && !side,
+    onPreview(target) {
+      setDrawerOpen(false)
+      preview.open(target)
+      requestAnimationFrame(() => document.getElementById(previewId)?.focus({ preventScroll: true }))
+    },
+  })
   const [login, setLogin] = useState<TengriCodexLogin | null>(null)
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
@@ -256,6 +268,11 @@ function AgentChatView({
   const activeRunsRecoveryFailure = useRef<Error | undefined>(undefined)
   const runRecoveryFailure = useRef<Error | undefined>(undefined)
   const [historyItems, setHistoryItems] = useState<CodexTranscriptItem[]>([])
+  const [olderCursor, setOlderCursor] = useState<string>()
+  const [olderState, setOlderState] = useState<'idle' | 'loading' | 'failed'>('idle')
+  const olderRequest = useRef<AbortController | null>(null)
+  const olderCursors = useRef(new Set<string>())
+  const distanceFromBottom = useRef<number | null>(null)
   const [restoredHistorySequence, setRestoredHistorySequence] = useState(0)
   const [events, setEvents] = useState<CodexBufferedEvent[]>([])
   const retainedEvents = useRef<CodexBufferedEvent[]>([])
@@ -318,7 +335,7 @@ function AgentChatView({
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
-  const compactDrawerOpen = Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
+  const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
   const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   const accountRefreshGeneration = useRef(0)
   const completedTurns = useRef(new Set<string>())
@@ -347,6 +364,7 @@ function AgentChatView({
     submittedOperation && (submittedOperation.turnId || clientTurnIds.current.get(submittedOperation.id))
   const submittedTurnCompleted = Boolean(submittedTurnId && completedTurns.current.has(submittedTurnId))
   const connectionInterrupted = eventStreamState === 'reconnecting' || error instanceof AgentConnectionError
+  const contextUsage = useMemo(() => threadContextUsage(events, threadId), [events, threadId])
   const selectedOptions = codexOptionsForSelection(selection, models ?? [])
   const runMatchesThread = Boolean(run && run.runId === runId && run.agentId === agentId && run.threadId === threadId)
   const selectedRunTerminal = Boolean(runMatchesThread && run && codexRunIsTerminal(run))
@@ -836,6 +854,11 @@ function AgentChatView({
   const commitThreadState = useCallback(
     (thread: TengriCodexThread, commitActiveTurn = true) => {
       const restored = commitThread(conversationKey, thread, threadIdRef, setThreadId, setHistoryItems)
+      olderRequest.current?.abort()
+      olderRequest.current = null
+      olderCursors.current.clear()
+      setOlderCursor(thread.olderCursor)
+      setOlderState('idle')
       setRecoveryFailed(false)
       lastScrollTop.current = 0
       setFollowingConversation(true)
@@ -919,9 +942,59 @@ function AgentChatView({
     }
   }, [account?.authenticated, agentId, commitThreadState, threadId, threadReady, threadResumeRevision])
 
+  useEffect(() => () => olderRequest.current?.abort(), [])
+
+  useLayoutEffect(() => {
+    const conversation = conversationRef.current
+    if (conversation && distanceFromBottom.current !== null) {
+      conversation.scrollTop = conversation.scrollHeight - distanceFromBottom.current
+      lastScrollTop.current = conversation.scrollTop
+      distanceFromBottom.current = null
+    }
+  }, [historyItems])
+
+  async function loadOlderMessages() {
+    if (!threadReady || !threadId || !olderCursor || olderRequest.current) return
+    const controller = new AbortController()
+    olderRequest.current = controller
+    setOlderState('loading')
+    try {
+      const page = await runTengriAction<TengriCodexThread>(
+        { action: 'resume-thread', agentId, threadId, cursor: olderCursor },
+        controller.signal,
+      )
+      if (controller.signal.aborted) return
+      if (page.olderCursor === olderCursor || (page.olderCursor && olderCursors.current.has(page.olderCursor))) {
+        throw new Error('Repeated conversation cursor')
+      }
+      const sequences = new Map(restoredItemSequencesRef.current)
+      for (const [id, sequence] of Object.entries(page.itemEventSequences ?? {})) {
+        if (sequences.has(id)) throw new Error('Overlapping conversation windows')
+        sequences.set(id, sequence)
+      }
+      const earlier = codexTranscriptFromThread(page.rawJson, page.itemEventSequences)
+      const restored = new Map(restoredHistoryRef.current)
+      for (const item of earlier) restored.set(item.id, item)
+      restoredHistoryRef.current = restored
+      restoredItemSequencesRef.current = sequences
+      olderCursors.current.add(olderCursor)
+      const conversation = conversationRef.current
+      if (conversation) distanceFromBottom.current = conversation.scrollHeight - conversation.scrollTop
+      setFollowingConversation(false)
+      setHistoryItems((current) => [...earlier, ...current])
+      setOlderCursor(page.olderCursor)
+      setOlderState('idle')
+    } catch {
+      if (!controller.signal.aborted) setOlderState('failed')
+    } finally {
+      if (olderRequest.current === controller) olderRequest.current = null
+    }
+  }
+
   const recoverThreadState = useCallback(() => {
     if (!threadIdRef.current || replayRecoveryRef.current) return
     threadStartupController.current?.abort()
+    olderRequest.current?.abort()
     replayRecoveryRef.current = true
     setThreadReady(false)
     setReplayRecovering(true)
@@ -1052,27 +1125,22 @@ function AgentChatView({
     }
   }, [accountChecked, agentId, recoverThreadState, refreshAccount, retireApproval, setCurrentActiveTurnId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !followingConversation || (threadId && !threadReady)) return
     const conversation = conversationRef.current
     const content = conversationContentRef.current
     if (!conversation || !content) return
-    let frame = 0
+    // Pin before paint. A second animation frame can outlive a scroll up
+    // and pull the reader back to the end of a restored or expanding thread.
     const follow = () => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        conversation.scrollTop = conversation.scrollHeight
-        lastScrollTop.current = conversation.scrollTop
-      })
+      conversation.scrollTop = conversation.scrollHeight
+      lastScrollTop.current = conversation.scrollTop
     }
     follow()
     const observer = new ResizeObserver(follow)
     observer.observe(conversation)
     observer.observe(content)
-    return () => {
-      observer.disconnect()
-      cancelAnimationFrame(frame)
-    }
+    return () => observer.disconnect()
   }, [account?.authenticated, active, followingConversation, threadId, threadReady])
 
   const resizePrompt = useCallback(() => {
@@ -1120,13 +1188,15 @@ function AgentChatView({
           event,
           text: codexEventDisplayText(event),
           activityTitle: codexEventActivityTitle(event),
+          subagent: codexEventSubagent(event),
           imageGeneration: codexEventImageGeneration(event),
           appPreview: codexEventAppPreview(event),
           fileChanges: codexEventFileChanges(event),
           questionRequest: codexEventAsyncQuestionRequest(event),
         }))
         .filter(
-          ({ event, text, questionRequest, appPreview }) =>
+          ({ event, text, questionRequest, appPreview, subagent }) =>
+            Boolean(subagent) ||
             Boolean(appPreview) ||
             Boolean(text) ||
             Boolean(questionRequest) ||
@@ -1223,6 +1293,7 @@ function AgentChatView({
         kind: item.kind,
         appPreview: update?.appPreview ?? item.appPreview,
         imageGeneration: update?.imageGeneration ?? item.imageGeneration,
+        subagent: update?.subagent ?? item.subagent,
         text: update?.text ?? item.text,
         card: update ? (
           renderEvent(update)
@@ -1247,10 +1318,12 @@ function AgentChatView({
         kind: update.event.kind,
         appPreview: update.appPreview,
         imageGeneration: update.imageGeneration,
+        subagent: update.subagent,
         text: update.text,
         card: renderEvent(update),
       })),
   ]
+  const names = subagentNames(transcriptCards)
   const currentSubmissions = submittedPrompts.filter((prompt) => prompt.threadId === threadId)
   const { pending: pendingPrompts, matches: livePromptMatches } = reconcileSubmittedPrompts(
     transcriptCards,
@@ -1310,6 +1383,7 @@ function AgentChatView({
       kind: 'user-message',
       text: prompt.text,
       imageGeneration: undefined,
+      subagent: undefined,
       appPreview: undefined,
       card: (
         <CodexEventCard
@@ -1869,6 +1943,10 @@ function AgentChatView({
     setRunRecovered(!nextThreadId)
     setThreadReady(false)
     setCurrentActiveTurnId('')
+    olderRequest.current?.abort()
+    olderRequest.current = null
+    distanceFromBottom.current = null
+    setOlderCursor(undefined)
     setHistoryItems([])
     setRestoredHistorySequence(0)
     setEvents(retainedEvents.current.filter((event) => codexEventMatchesThread(event, nextThreadId)))
@@ -1956,13 +2034,23 @@ function AgentChatView({
 
   if (!account.authenticated) {
     return (
-      <CodexLogin
-        busy={loginBusy}
-        error={errorMessage}
-        login={login}
-        onRefresh={() => void refreshAccount()}
-        onStart={() => void startLogin()}
-      />
+      <>
+        {settings.panel}
+        <div
+          className="flex h-full flex-col bg-zinc-950 text-zinc-100"
+          hidden={!!settings.panel}
+          inert={!!settings.panel}
+        >
+          <CodexLogin
+            busy={loginBusy}
+            error={errorMessage}
+            login={login}
+            onRefresh={() => void refreshAccount()}
+            onStart={() => void startLogin()}
+          />
+          {!side && <SettingsButtons open={settings.open} />}
+        </div>
+      </>
     )
   }
 
@@ -2006,8 +2094,14 @@ function AgentChatView({
                 : eventStreamState !== 'connected'
                   ? 'Connecting'
                   : 'Ready'))
-  return (
-    <div ref={rootRef} className="@container/agent relative isolate flex h-full min-h-0 bg-zinc-950 text-zinc-100">
+  const chat = (
+    <div
+      ref={rootRef}
+      inert={!!settings.panel}
+      style={settings.panel ? { visibility: 'hidden' } : undefined}
+      data-chat-layout={!settings.panel && sidebarWide ? (sidebarPinned ? 'sidebar' : 'collapsed') : undefined}
+      className="@container/agent relative isolate flex h-full min-h-0 text-zinc-100"
+    >
       {compactDrawerOpen ? (
         <div
           aria-hidden="true"
@@ -2036,7 +2130,7 @@ function AgentChatView({
             : undefined
         }
         className={cn(
-          '@container/sidebar z-30 min-h-0 w-[240px] max-w-full flex-col border-r border-white/[0.065] bg-[#19191c] @[720px]/agent:w-[260px]',
+          '@container/sidebar z-30 min-h-0 w-[240px] max-w-full flex-col tengri-rail border-r @[720px]/agent:w-[260px]',
           sidebarOpen ? 'flex' : 'hidden',
           sidebarWide ? 'relative shrink-0' : 'absolute inset-y-0 left-0 shadow-xl shadow-black/25',
         )}
@@ -2079,17 +2173,21 @@ function AgentChatView({
           onSelect={switchConversation}
           onArchived={setArchivedThread}
         />
+        {!side && <SettingsButtons open={settings.open} />}
       </aside>
 
       <div
         className={cn(
-          'min-h-0 min-w-0 flex-1 flex-col',
+          'tengri-chat-sheet min-h-0 min-w-0 flex-1 flex-col',
           preview.visible && !preview.split ? 'hidden' : 'flex',
           preview.split && '@container/agent',
         )}
         inert={compactDrawerOpen || undefined}
       >
-        <div className="flex h-11 shrink-0 items-center gap-2 px-3 @max-[23rem]/agent:gap-1 @max-[23rem]/agent:px-2">
+        <div
+          data-window-drag-region={!side || undefined}
+          className="tengri-chat-toolbar flex h-12 shrink-0 touch-none select-none items-center gap-2 px-3 @max-[23rem]/agent:gap-1 @max-[23rem]/agent:px-2"
+        >
           <button
             ref={sidebarToggleRef}
             type="button"
@@ -2097,7 +2195,7 @@ function AgentChatView({
             aria-controls={sidebarId}
             aria-label={sidebarOpen ? 'Hide conversations' : 'Show conversations'}
             onClick={() => setSidebarOpen((open) => !open)}
-            className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/10 [@media(pointer:coarse)]:size-11"
+            className="tengri-capsule relative inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/10 [@media(pointer:coarse)]:size-11"
           >
             <PanelLeft className="size-3.5" aria-hidden="true" />
           </button>
@@ -2136,7 +2234,7 @@ function AgentChatView({
               disabled={!canChangeConversation}
               onClick={newConversation}
               aria-label="New conversation"
-              className="ml-auto inline-flex min-h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label-12 text-zinc-400 outline-none transition-colors hover:bg-white/[0.04] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-35 motion-reduce:transition-none"
+              className="tengri-capsule ml-auto inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-label-12 text-zinc-400 outline-none transition-colors hover:bg-white/[0.04] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-35 motion-reduce:transition-none"
             >
               <Plus className="size-3.5" aria-hidden="true" />
               <span className="hidden @[420px]/agent:inline" aria-hidden="true">
@@ -2150,7 +2248,7 @@ function AgentChatView({
             <button
               ref={previewToggle}
               type="button"
-              className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 transition-[scale,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 aria-expanded:bg-white/8 aria-expanded:text-zinc-100 [@media(pointer:coarse)]:min-h-10"
+              className="tengri-capsule inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 transition-[scale,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 aria-expanded:bg-white/8 aria-expanded:text-zinc-100 [@media(pointer:coarse)]:min-h-10"
               aria-label={preview.visible ? 'Hide app preview' : 'Show app preview'}
               aria-controls={preview.mode === 'closed' ? undefined : previewId}
               aria-expanded={preview.visible}
@@ -2182,7 +2280,7 @@ function AgentChatView({
             <div
               ref={conversationRef}
               data-testid="agent-conversation-scroll"
-              className="tengri-chat-scrollbar h-full overflow-auto px-4 pt-5 pb-10 [scrollbar-gutter:stable] scroll-pb-8 @[540px]/agent:px-6"
+              className="tengri-transcript tengri-chat-scrollbar h-full overflow-auto scroll-pt-6 px-4 pt-5 pb-10 [scrollbar-gutter:stable] scroll-pb-8 @[540px]/agent:px-6"
               onScroll={(event) => {
                 const conversation = event.currentTarget
                 if (threadId && !threadReady) {
@@ -2212,7 +2310,23 @@ function AgentChatView({
                   </button>
                 </div>
               ) : null}
-              {(!threadId || threadReady) && transcriptCards.length === 0 && !responsePending ? (
+              {threadReady && olderCursor ? (
+                <div className="mb-4 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={olderState === 'loading'}
+                    className="rounded-md px-3 py-2 text-label-13 text-zinc-300 hover:bg-white/[0.06] focus-visible:ring-1 focus-visible:ring-blue-400"
+                    onClick={() => void loadOlderMessages()}
+                  >
+                    {olderState === 'loading'
+                      ? 'Loading earlier messages…'
+                      : olderState === 'failed'
+                        ? 'Couldn’t load earlier messages. Retry'
+                        : 'Load earlier messages'}
+                  </button>
+                </div>
+              ) : null}
+              {(!threadId || threadReady) && !olderCursor && transcriptCards.length === 0 && !responsePending ? (
                 <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
@@ -2226,7 +2340,9 @@ function AgentChatView({
               >
                 <ReplyDraft.Provider value={appendSuggestion}>
                   {groupCodexActivity(transcriptCards).map((group) =>
-                    group.activity ? (
+                    group.subagents ? (
+                      <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
+                    ) : group.activity ? (
                       <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
                         {group.items.map((item) => item.card)}
                       </ToolActivityGroup>
@@ -2319,7 +2435,7 @@ function AgentChatView({
               <form
                 aria-label="Message composer"
                 aria-busy={submittingHere || replayRecovering}
-                className="@container/composer w-full rounded-[22px] bg-[#1b1b1e] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.085),0_4px_16px_rgba(0,0,0,0.12)] transition-colors focus-within:bg-[#202023] data-[dragging=true]:ring-2 data-[dragging=true]:ring-blue-400 motion-reduce:transition-none"
+                className="@container/composer tengri-composer w-full rounded-[25px] transition-colors data-[dragging=true]:ring-2 data-[dragging=true]:ring-blue-400 motion-reduce:transition-none"
                 data-dragging={draggingFiles}
                 onDragOver={(event) => {
                   if (!event.dataTransfer.types.includes('Files')) return
@@ -2378,7 +2494,12 @@ function AgentChatView({
                       void attachImages(files)
                     }}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing &&
+                        (settings.sendOnEnter || event.metaKey || event.ctrlKey)
+                      ) {
                         event.preventDefault()
                         void send()
                       }
@@ -2470,9 +2591,16 @@ function AgentChatView({
                     <SelectTrigger
                       aria-label="Approvals"
                       title="Automatically approve command, file and connected-app actions while this chat is open. Questions still need your answer."
-                      className={cn(composerSelectTriggerClass, 'mb-0.5 shrink-0')}
+                      className={cn(composerSelectTriggerClass, 'mb-0.5 shrink-0 @max-[23rem]/composer:[&_svg]:hidden')}
                     >
-                      <SelectValue>{approvalMode === 'auto' ? 'Auto approve' : 'Ask first'}</SelectValue>
+                      <SelectValue>
+                        <span className="@max-[23rem]/composer:sr-only">
+                          {approvalMode === 'auto' ? 'Auto approve' : 'Ask first'}
+                        </span>
+                        <span className="hidden @max-[23rem]/composer:inline" aria-hidden="true">
+                          {approvalMode === 'auto' ? 'Auto' : 'Ask'}
+                        </span>
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent
                       side="top"
@@ -2490,6 +2618,7 @@ function AgentChatView({
                     </SelectContent>
                   </Select>
                   <CodexModelPicker
+                    usage={settings.showUsage ? contextUsage : undefined}
                     disabled={Boolean(activeTurnId) || submitting || replayRecovering}
                     error={modelError}
                     models={models}
@@ -2532,6 +2661,7 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
             active={active}
@@ -2551,6 +2681,8 @@ function AgentChatView({
             onApp={changePreview}
             sideChat={(focused) => (
               <AgentChat
+                user={user}
+                workspaceName={workspaceName}
                 side
                 onPreview={preview.open}
                 active={focused}
@@ -2606,6 +2738,12 @@ function AgentChatView({
         </PreviewPane>
       )}
     </div>
+  )
+  return (
+    <>
+      {settings.panel}
+      {chat}
+    </>
   )
 }
 
@@ -2777,154 +2915,6 @@ function EmptyConversation({ onSelectPrompt }: { onSelectPrompt: (text: string) 
 
 const composerSelectTriggerClass =
   'min-w-0 max-w-full gap-1 rounded-lg border-transparent bg-transparent px-2 text-button-12 text-zinc-300 @max-[24rem]/composer:px-1.5 @max-[21rem]/composer:px-1 @max-[21rem]/composer:[&_svg]:hidden data-[size=default]:h-8 hover:bg-white/5 hover:text-zinc-200 dark:bg-transparent dark:hover:bg-white/5 focus-visible:border-transparent focus-visible:ring-white/15 data-popup-open:bg-white/5 data-popup-open:text-zinc-200 disabled:opacity-100 disabled:hover:bg-transparent disabled:hover:text-zinc-400 [&_svg]:text-current motion-reduce:transition-none'
-const composerSelectMenuClass =
-  'font-geist w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-white/[0.08] bg-zinc-950 p-1 text-zinc-200 shadow-none motion-reduce:animate-none'
-const composerSelectItemClass =
-  'min-h-10 rounded-lg px-3 py-2 pr-8 text-label-14 focus:bg-white/8 focus:text-zinc-100 data-highlighted:bg-white/8 data-highlighted:text-zinc-100'
-
-function CodexModelPicker({
-  disabled,
-  error,
-  models,
-  onChange,
-  onRetry,
-  selection,
-}: {
-  disabled: boolean
-  error: string
-  models: TengriCodexModel[] | null
-  onChange: (selection: TengriCodexSelection) => void
-  onRetry: () => void
-  selection: TengriCodexSelection
-}) {
-  const model = models?.find((model) => model.model === selection.model)
-  const validSelection = models && codexOptionsForSelection(selection, models)
-  const reasoningLabel = `${codexReasoningLabels[selection.reasoningEffort]}${model && !model.supportedReasoningEfforts.some((effort) => effort.reasoningEffort === selection.reasoningEffort) ? ' (unavailable)' : ''}`
-  return (
-    <div className="min-w-0 flex-1 space-y-1">
-      <div className="flex flex-wrap items-center justify-end gap-0.5 rounded-lg p-0.5">
-        <Select
-          disabled={disabled || !models?.length}
-          onValueChange={(value) => {
-            const next = models?.find((model) => model.model === value)
-            if (!next) return
-            const reasoningEffort = next.supportedReasoningEfforts.some(
-              (effort) => effort.reasoningEffort === selection.reasoningEffort,
-            )
-              ? selection.reasoningEffort
-              : next.defaultReasoningEffort
-            onChange({ model: next.model, reasoningEffort })
-          }}
-          value={selection.model}
-        >
-          <SelectTrigger
-            aria-label="Model"
-            className={cn(
-              composerSelectTriggerClass,
-              'min-w-[min(100%,7.75rem)] @max-[21rem]/composer:min-w-[min(100%,5.75rem)]',
-            )}
-            title={
-              disabled
-                ? 'Model settings are available when the response and conversation recovery finish.'
-                : model?.description
-            }
-          >
-            <SelectValue>
-              {model?.displayName ??
-                (models ? `${selection.model} (unavailable)` : error ? 'Models unavailable' : 'Loading…')}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent
-            side="top"
-            align="end"
-            sideOffset={8}
-            alignItemWithTrigger={false}
-            className={composerSelectMenuClass}
-          >
-            <SelectGroup>
-              <SelectLabel className="px-3 pt-2 pb-1.5 text-label-12 text-zinc-400">Model</SelectLabel>
-              {models?.map((model) => (
-                <SelectItem
-                  key={model.model}
-                  value={model.model}
-                  className={composerSelectItemClass}
-                  title={model.description}
-                >
-                  {model.displayName}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        <Select
-          disabled={disabled || !model}
-          onValueChange={(value) => {
-            if (value !== null) onChange(codexSelectionSchema.parse({ ...selection, reasoningEffort: value }))
-          }}
-          value={selection.reasoningEffort}
-        >
-          <SelectTrigger
-            aria-label="Reasoning effort"
-            className={composerSelectTriggerClass}
-            title={
-              disabled
-                ? 'Reasoning settings are available when the response and conversation recovery finish.'
-                : 'Reasoning effort'
-            }
-          >
-            <SelectValue>{reasoningLabel}</SelectValue>
-          </SelectTrigger>
-          <SelectContent
-            side="top"
-            align="end"
-            sideOffset={8}
-            alignItemWithTrigger={false}
-            className={`${composerSelectMenuClass} w-60`}
-          >
-            <SelectGroup>
-              <SelectLabel className="px-3 pt-2 pb-1.5 text-label-12 text-zinc-400">Reasoning effort</SelectLabel>
-              {model?.supportedReasoningEfforts.map((effort) => (
-                <SelectItem
-                  key={effort.reasoningEffort}
-                  value={effort.reasoningEffort}
-                  className={composerSelectItemClass}
-                  title={effort.description}
-                >
-                  {codexReasoningLabels[effort.reasoningEffort]}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-      </div>
-      {error ? (
-        <p className="text-label-12 text-amber-200/80" role="alert">
-          {error}{' '}
-          <button
-            type="button"
-            className="rounded underline outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-            onClick={onRetry}
-          >
-            Retry models
-          </button>
-        </p>
-      ) : models && !validSelection ? (
-        <p className="text-label-12 text-amber-200/80" role="alert">
-          {model
-            ? 'Choose a supported reasoning effort.'
-            : 'This model is unavailable for your Codex account. Choose another model or refresh.'}{' '}
-          <button
-            type="button"
-            className="rounded underline outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-            onClick={onRetry}
-          >
-            Refresh models
-          </button>
-        </p>
-      ) : null}
-    </div>
-  )
-}
 
 async function loadCodexModels(agentId: string, signal: AbortSignal): Promise<TengriCodexModel[]> {
   const models: TengriCodexModel[] = []
@@ -2932,11 +2922,12 @@ async function loadCodexModels(agentId: string, signal: AbortSignal): Promise<Te
   let cursor: string | undefined
   for (let pageIndex = 0; pageIndex < 8; pageIndex += 1) {
     const page = await runTengriAction<TengriCodexModelPage>({ action: 'codex-models', agentId, cursor }, signal)
-    models.push(...page.models)
+    models.push(...page.models.filter((model) => isSelectableModel(model.model)))
     if (!page.nextCursor) {
       if (new Set(models.map((model) => model.model)).size !== models.length) {
         throw new Error('The guest returned duplicate Codex models')
       }
+      if (!models.length) throw new Error('No Codex models are available for this account.')
       return models
     }
     if (cursors.has(page.nextCursor)) throw new Error('The guest repeated a Codex model page')

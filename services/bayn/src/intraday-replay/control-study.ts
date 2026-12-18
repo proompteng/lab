@@ -1,3 +1,4 @@
+import { hasPostStopCooldownProtocol } from '../jev/protocol-features'
 import type { InferenceRateCardSchema } from '../inference-costs'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { momentumExitDefinition } from '../strategy/repeated-momentum/policy'
@@ -53,7 +54,7 @@ import {
   triggerControlExit,
   type ControlQuote,
 } from './control-portfolio'
-import { openBacktestSource, type BacktestSourceReceipt } from './source'
+import { prepareBacktestSource, type BacktestSourceReceipt } from './source'
 import { residualShockDefinition, selectResidualShock } from './residual-shock'
 import {
   BoundRidgeInputSchema,
@@ -142,7 +143,7 @@ export const controlStudyDefinition = {
     'The input selects immediate adjustment or entry plus expected exit at the reference price and adverse allowance. The reserve is not a hard bound on future prices; mandatory reducing exits are unchanged.',
   risk: 'The frozen input explicitly selects the native live or sandbox risk profile. No implicit environment default may change turnover or drawdown limits relative to the candidate.',
   openingRisk:
-    'Every portfolio starts with the declared pre-existing broker equity peak. An inherited drawdown cannot be erased by starting the comparison. External-cost accrual starts at this experiment boundary and remains separate from broker risk.',
+    'Every portfolio starts with the declared pre-existing broker equity peak. Verified pre-open fees use the first session loss budget. Performance starts from post-fee cash. External-cost accrual starts at this experiment boundary and remains separate from broker risk.',
   execution:
     'Fresh decision and arrival quotes, shared native IOC execution and accounting. Each portfolio consumes displayed liquidity once per quote identity, symbol and side. One entry IOC; persistent risk-reducing exit retries on the next poll.',
   management:
@@ -229,6 +230,7 @@ export interface ControlMarket {
 }
 
 export interface ControlCapital {
+  readonly dayStartEquityMicros?: string
   readonly cashMicros: string
   readonly peakBrokerEquityMicros: string
   readonly peakNetEquityMicros: string
@@ -395,6 +397,10 @@ export const runControlSession = (input: {
       return Result.succeed(undefined)
     }
     const openingCash = BigInt(input.openingCapital.cashMicros)
+    const riskAnchor = BigInt(input.openingCapital.dayStartEquityMicros ?? input.openingCapital.cashMicros)
+    const priorLoss = riskAnchor - openingCash
+    if (priorLoss < 0n || riskAnchor > BigInt(input.openingCapital.peakBrokerEquityMicros))
+      return yield* new ControlStudyFailure({ message: 'Invalid opening daily loss anchor' })
     const dataCost = BigInt(input.dataCostMicros ?? '0')
     const openingNetEquity = openingCash - BigInt(input.openingCapital.accruedExternalCostMicros)
     const accruedExternalCost = BigInt(input.openingCapital.accruedExternalCostMicros) + dataCost
@@ -417,7 +423,7 @@ export const runControlSession = (input: {
     let peakBrokerEquity = BigInt(input.openingCapital.peakBrokerEquityMicros)
     let peakNetEquity = BigInt(input.openingCapital.peakNetEquityMicros)
     let maximumDrawdown = 0n
-    let maximumSessionLoss = dataCost
+    let maximumSessionLoss = priorLoss + dataCost
     let lastWindow = -1
     let lastEntryDecisionHash: string | undefined
     const decisions: {
@@ -509,7 +515,8 @@ export const runControlSession = (input: {
         if (brokerEquity > peakBrokerEquity) peakBrokerEquity = brokerEquity
         if (netEquity > peakNetEquity) peakNetEquity = netEquity
         if (peakNetEquity - netEquity > maximumDrawdown) maximumDrawdown = peakNetEquity - netEquity
-        if (openingNetEquity - netEquity > maximumSessionLoss) maximumSessionLoss = openingNetEquity - netEquity
+        if (priorLoss + openingNetEquity - netEquity > maximumSessionLoss)
+          maximumSessionLoss = priorLoss + openingNetEquity - netEquity
         marks.push({
           observedAt: utcInstantFromEpochMillis(atMs),
           brokerEquityMicros: String(brokerEquity),
@@ -775,7 +782,7 @@ export const runControlSession = (input: {
           const riskBlocked =
             side === OrderSide.Buy &&
             (!input.eligibleSymbols.has(symbol) ||
-              openingCash - BigInt(portfolio.ledger.cashMicros) > BigInt(risk.maxDailyLossMicros) ||
+              riskAnchor - BigInt(portfolio.ledger.cashMicros) > BigInt(risk.maxDailyLossMicros) ||
               peakBrokerEquity - BigInt(portfolio.ledger.cashMicros) > BigInt(risk.maxDrawdownMicros))
           const quantity = riskBlocked
             ? 0n
@@ -974,12 +981,7 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'Control net outcomes require a priced data allocation' }),
       )
     const falsification = input.falsificationCandidate != null
-    const expectedHoldMinutes =
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v47'
-        ? 45
-        : 15
+    const expectedHoldMinutes = hasPostStopCooldownProtocol(prepared.protocol) ? 45 : 15
     if (
       falsification &&
       (prepared.input.cadence.pollIntervalMs !== residualShockDefinition.pollIntervalMs ||
@@ -1083,6 +1085,7 @@ export const runControlStudy = (
         yield* directory.sync
       }).pipe(Effect.scoped)
     }
+    const tape = yield* prepareBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
     const sessions = []
     for (const policy of boundRidge !== null
       ? [ControlPolicy.Ridge, ControlPolicy.TrainingMean]
@@ -1107,7 +1110,7 @@ export const runControlStudy = (
                 },
               }
             : null
-        const source = yield* openBacktestSource(arrivalsPath, prepared.input.source, runId, receipt)
+        const source = yield* tape.open
         const market: ControlMarket = {
           advanceTo: (atMs) =>
             source
@@ -1133,6 +1136,9 @@ export const runControlStudy = (
         const results = []
         let capital: ControlCapital = {
           cashMicros: prepared.input.openingCashMicros,
+          ...(prepared.openingRisk?.firstSession === undefined
+            ? {}
+            : { dayStartEquityMicros: prepared.openingRisk.firstSession.dayStartEquityMicros }),
           peakBrokerEquityMicros: input.openingPeakEquityMicros,
           peakNetEquityMicros: input.openingPeakEquityMicros,
           accruedExternalCostMicros: '0',
@@ -1230,4 +1236,4 @@ export const runControlStudy = (
       sessions,
     }
     return { ...report, reportHash: yield* Effect.fromResult(canonicalHashV1Result(report)) }
-  })
+  }).pipe(Effect.scoped)

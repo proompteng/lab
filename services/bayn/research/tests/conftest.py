@@ -57,3 +57,25 @@ def synthetic_payload(synthetic_pack: DevPack) -> Payload:
     from bayn_research.playground.colab_runner import payload_for
 
     return payload_for(synthetic_pack)
+
+
+@pytest.fixture
+def frozen_policy_weights():
+    import numpy as np
+
+    from bayn_research.experiments.alpha49_protocol import EXPERTS
+    from bayn_research.models.alpha42_features import RESIDUAL_NAMES, RISK_NAMES, SEEDS, TUG_NAMES, WIDTH
+
+    policies = len(EXPERTS) * len(SEEDS)
+    features = len(RISK_NAMES) + len(TUG_NAMES) + len(RESIDUAL_NAMES)
+    tensors = {
+        "embed": np.zeros((policies, features, WIDTH), dtype=np.float32),
+        "attention": np.zeros((policies, WIDTH, 1), dtype=np.float32),
+        "gate": np.zeros((policies, WIDTH, WIDTH), dtype=np.float32),
+        "residual": np.zeros((policies, WIDTH, WIDTH), dtype=np.float32),
+        "score": np.zeros((policies, WIDTH, 1), dtype=np.float32),
+        "log_tau": np.zeros(policies, dtype=np.float32),
+    }
+    tensors["embed"][:, 0, 0] = np.arange(1, policies + 1) / policies
+    tensors["score"][:, 0, 0] = 2
+    return tensors

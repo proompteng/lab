@@ -223,7 +223,12 @@ export function useAppDiscovery({
   }
 }
 
-async function discover(agentId: string, registrationId: string, includeDevServers: boolean, signal: AbortSignal) {
+export async function discover(
+  agentId: string,
+  registrationId: string,
+  includeDevServers: boolean,
+  signal: AbortSignal,
+) {
   const result = await runTengriAction<{ ports: number[]; snapshot: string; path?: string; registrationId?: string }>(
     {
       action: 'find-preview-apps',

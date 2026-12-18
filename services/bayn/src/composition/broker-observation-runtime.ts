@@ -28,7 +28,11 @@ import {
   brokerReadBackoffUntil,
   makeBrokerObservationBudget,
 } from '../broker/alpaca/poll-budget'
-import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
+import {
+  brokerSnapshotCacheConfig,
+  makeBrokerObservationCapture,
+  makeBrokerPageHints,
+} from '../broker/alpaca/snapshot-cache'
 import {
   observationUnavailable,
   type BrokerObservationTicket,
@@ -117,7 +121,13 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
   const reason = diagnosticData(detail, 'reason')
   if (
     typeof reason !== 'string' ||
-    !['HistoryChanged', 'FillActivitiesPending', 'AccountBaselineMissing', 'TradingDayChanged'].includes(reason)
+    ![
+      'HistoryChanged',
+      'FillActivitiesPending',
+      'FillOrderMissing',
+      'AccountBaselineMissing',
+      'TradingDayChanged',
+    ].includes(reason)
   )
     return {}
   const annotations: Record<string, string> = { 'broker.snapshot_failure_reason': reason }
@@ -330,12 +340,14 @@ export const acquireBrokerObservationRuntime = (
       Layer.provide(pollingHttp),
       Layer.provideMerge(telemetry),
     )
+    // Reopening the HTTP pool must discard evidence, but the same account can reuse pagination boundaries.
+    const pages = makeBrokerPageHints()
     const acquireBroker = Effect.gen(function* () {
       const runtime = yield* Effect.acquireRelease(
         Effect.sync(() => ManagedRuntime.make(brokerResources)),
         (value) => value.disposeEffect,
       )
-      return { runtime, capture: yield* makeBrokerObservationCapture }
+      return { runtime, capture: yield* makeBrokerObservationCapture(pages) }
     })
     const brokerRuntimes = yield* ScopedRef.fromAcquire(acquireBroker)
     const protectionHttp = yield* Effect.acquireRelease(
@@ -766,12 +778,16 @@ export const acquireBrokerObservationRuntime = (
                 )
                 if (Result.isFailure(result)) {
                   yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
+                  const diagnostics = brokerPollFailureAnnotations(result.failure)
                   yield* Effect.logWarning('Broker observation poll failed').pipe(
                     Effect.annotateLogs({
                       'broker.operation': result.failure.operation,
-                      'broker.failure_kind': result.failure.kind,
+                      'broker.failure_kind':
+                        diagnostics['broker.poll_failure_reason'] === BrokerPollFailureReason.SnapshotRejected
+                          ? BrokerPollFailureReason.SnapshotRejected
+                          : result.failure.kind,
                       'broker.retryable': result.failure.retryable,
-                      ...brokerPollFailureAnnotations(result.failure),
+                      ...diagnostics,
                       ...(result.failure.status === undefined ? {} : { 'broker.http_status': result.failure.status }),
                     }),
                   )

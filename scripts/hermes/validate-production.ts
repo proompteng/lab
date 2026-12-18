@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 
-const hermesRelease = 'v2026.9.24'
-const hermesVersion = '0.21.5'
-const hermesSourceRevision = 'f97608f178d1ffeca59860195ab7da295f7c8e5f'
-const hermesUpstreamIndexDigest = 'sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7'
-const hermesUpstreamAmd64Digest = 'sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283'
-const hermesAttestationManifestDigest = 'sha256:c9d52f53bd421aedcd1bc78acbaa2e1c60580d259259e9ee5bd6713a2acb094c'
+const hermesRelease = 'v1.0.6'
+const hermesVersion = '1.0.6'
+const hermesSourceRevision = 'bfc3c81caa2837c53baa6930c3c9a458b1c0acc0'
+const hermesUpstreamIndexDigest = 'sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b'
+const hermesUpstreamAmd64Digest = 'sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80'
+const hermesUpstreamArm64Digest = 'sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba'
+const hermesProvenanceLayerDigest = 'sha256:335f3a2a65fa826aa340cfe1ad023898c2a2a902a8de2cffefd0cbf365236a66'
 const hermesImage = `registry.ide-newton.ts.net/lab/hermes-agent@${hermesUpstreamAmd64Digest}`
 const squidImage = 'docker.io/ubuntu/squid@sha256:8a3baed477e2c282ab8aa5edad442f69873246964f225c5c2ae8364b6610963c'
 const kubectlImage = 'registry.k8s.io/kubectl@sha256:0bb95b2a450875fc8ceaea2f9987a99fe27c228846e2e00b93b65ebb0d59034e'
@@ -514,7 +515,7 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   }
 
   requireTerms(failures, productionPaths.config, files.config, [
-    '_config_version: 46',
+    '_config_version: 59',
     ['model:', '  default: qwen38-flash-next-flamingo', '  provider: flamingo', '  context_length: 262144'].join('\n'),
     'terminal:\n  backend: local\n  cwd: /opt/data/workspace/tuslagch/lab',
     'shell_init_files:\n    - /etc/profile.d/hermes-tools.sh',
@@ -970,8 +971,9 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     hermesSourceRevision,
     hermesUpstreamIndexDigest,
     hermesUpstreamAmd64Digest,
-    hermesAttestationManifestDigest,
-    'gateway process keeps the upstream `/usr/local/bin/node` `v26.5.1`',
+    hermesUpstreamArm64Digest,
+    hermesProvenanceLayerDigest,
+    'gateway process keeps the upstream `/usr/local/bin/node` `v26.12.1`',
     'model-authored terminals retain repository-pinned Node `24.11.1`',
     'digest-pinned Kubernetes 1.35 `kubectl` binary',
     'only `get`, `list`, and `watch`',
@@ -1027,14 +1029,14 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     '"proompteng.ai/toolchain.node" = lib.getVersion nodejs;',
     '"proompteng.ai/toolchain.bun" = lib.getVersion bun;',
     '"proompteng.ai/toolchain.go" = lib.getVersion go;',
-    'exa_py-2.10.2-py3-none-any.whl',
-    'sha256 = "ecb2a7581f4b7a8aeb6b434acce1bbc40f92ed1d4126b2aa6029913acd904a47";',
+    'exa_py-2.26.0-py3-none-any.whl',
+    'sha256 = "010f9774642debce0b95ef6a69f4e9a36c3e9160f024f9f3d43ac6d0c98ee58f";',
     'unzip -q ${exaWheel} -d "$out/python"',
     '    pythonDependencies\n',
-    '"proompteng.ai/toolchain.exa-py" = "2.10.2";',
+    '"proompteng.ai/toolchain.exa-py" = "2.26.0";',
   ])
   requireTerms(failures, productionPaths.bootstrap, files.bootstrap, [
-    'check_tool_version exa-py 2.10.2 /opt/hermes/.venv/bin/python -c',
+    'check_tool_version exa-py 2.26.0 /opt/hermes/.venv/bin/python -c',
     'import exa_py; import importlib.metadata as m; print(m.version("exa-py"))',
   ])
   forbidTerms(failures, productionPaths.toolchainImage, files.toolchainImage, [
@@ -1351,7 +1353,7 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     'test "$(pwd -P)" = /opt/data/workspace/tuslagch/lab',
     'test "$(git rev-parse --show-toplevel)" = /opt/data/workspace/tuslagch/lab',
     'test "$(command -v node)" = /opt/lab-toolchain/bin/node',
-    'test "$(kubectl -n hermes exec hermes-0 -c hermes -- /usr/local/bin/node --version)" = v26.5.1',
+    'test "$(kubectl -n hermes exec hermes-0 -c hermes -- /usr/local/bin/node --version)" = v26.12.1',
     'test "$(command -v bun)" = /opt/lab-toolchain/bin/bun',
     'test "$(command -v go)" = /opt/lab-toolchain/bin/go',
     'test "$(node --version)" = v24.11.1',
@@ -1415,16 +1417,14 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     `upstream_ref=docker.io/nousresearch/hermes-agent:${hermesRelease}`,
     `test "$upstream_digest" = ${hermesUpstreamIndexDigest}`,
     `test "$upstream_amd64_digest" = ${hermesUpstreamAmd64Digest}`,
-    `test "$upstream_attestation_digest" = ${hermesAttestationManifestDigest}`,
-    'provenance_manifest=$(crane manifest "docker.io/nousresearch/hermes-agent@$upstream_attestation_digest")',
-    'provenance_layer_digest=$(printf \'%s\' "$provenance_manifest" | jq -er',
+    `test "$upstream_arm64_digest" = ${hermesUpstreamArm64Digest}`,
+    `provenance_layer_digest=${hermesProvenanceLayerDigest}`,
+    'amd64_manifest=$(crane manifest "docker.io/nousresearch/hermes-agent@$upstream_amd64_digest")',
     'crane blob "docker.io/nousresearch/hermes-agent@$provenance_layer_digest" > "$provenance_path"',
-    'test "$(jq -er \'.predicateType\' "$provenance_path")" = \'https://slsa.dev/provenance/v1\'',
-    'case "$provenance_subject" in',
-    'sha256:*) ;;',
-    '*) provenance_subject="sha256:$provenance_subject" ;;',
-    'upstream_revision=$(jq -er \'.predicate.buildDefinition.externalParameters.request.args["build-arg:HERMES_GIT_SHA"]\' "$provenance_path")',
-    'test "$provenance_subject" = "$upstream_amd64_digest"',
+    'test "$(sha256sum "$provenance_path" | cut -d \' \' -f1)" = "${provenance_layer_digest#sha256:}"',
+    'upstream_revision=$(tar -xzOf "$provenance_path" etc/hermes/image-provenance.json | jq -er \'.revision\')',
+    'test "$(tar -xzOf "$provenance_path" opt/hermes/install-stamp.json | jq -er \'.commit\')" = "$upstream_revision"',
+    `test "$(tar -xzOf "$provenance_path" opt/hermes/install-stamp.json | jq -er '.baseVersion')" = ${hermesVersion}`,
     `test "$upstream_revision" = ${hermesSourceRevision}`,
     'mirror_index_digest=$(crane digest "$mirror_ref")',
     'mirror_manifest=$(crane manifest "$mirror_ref")',
@@ -1443,12 +1443,13 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   ])
   requireTerms(failures, productionPaths.mirrorWorkflow, files.mirrorWorkflow, [
     'workflow_dispatch: {}',
-    'SOURCE_REF: docker.io/nousresearch/hermes-agent@sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7',
+    `SOURCE_REF: docker.io/nousresearch/hermes-agent@${hermesUpstreamIndexDigest}`,
     `SOURCE_INDEX_DIGEST: ${hermesUpstreamIndexDigest}`,
-    'SOURCE_AMD64_DIGEST: sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283',
-    'SOURCE_ATTESTATION_DIGEST: sha256:c9d52f53bd421aedcd1bc78acbaa2e1c60580d259259e9ee5bd6713a2acb094c',
-    'SOURCE_PROVENANCE_LAYER_DIGEST: sha256:80bc715251a9a4cb80b1c7127baa208ef2585859c09302d5c218cddcb9dc4317',
-    'EXPECTED_SOURCE_REVISION: f97608f178d1ffeca59860195ab7da295f7c8e5f',
+    `SOURCE_AMD64_DIGEST: ${hermesUpstreamAmd64Digest}`,
+    `SOURCE_ARM64_DIGEST: ${hermesUpstreamArm64Digest}`,
+    `SOURCE_PROVENANCE_LAYER_DIGEST: ${hermesProvenanceLayerDigest}`,
+    `EXPECTED_SOURCE_REVISION: ${hermesSourceRevision}`,
+    `EXPECTED_BASE_VERSION: ${hermesVersion}`,
     `TARGET_REF: registry.ide-newton.ts.net/lab/hermes-agent:${hermesRelease}-amd64`,
     'push:',
     'branches:',
@@ -1463,15 +1464,19 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     '--all --preserve-digests --image-parallel-copies 1',
     '--src-tls-verify=true --dest-tls-verify=true',
     '"docker://$SOURCE_REF" "docker://$TARGET_REF"',
-    'docker.io/nousresearch/hermes-agent@$SOURCE_ATTESTATION_DIGEST',
-    'provenance_subject="$(jq -er \'.subject.digest\' attestation.json)"',
-    'sha256:$provenance_subject',
-    'test "$provenance_subject" = "$SOURCE_AMD64_DIGEST"',
-    "test \"$(jq -er '.predicateType' provenance.json)\" = 'https://slsa.dev/provenance/v1'",
-    'crane blob "docker.io/nousresearch/hermes-agent@$SOURCE_PROVENANCE_LAYER_DIGEST" > provenance.json',
-    'test "$(jq -er \'.subject | map(select(("sha256:" + .digest.sha256) == $digest)) | length\' --arg digest "$SOURCE_AMD64_DIGEST" provenance.json)" = 1',
-    'provenance_revision="$(jq -er \'.predicate.buildDefinition.externalParameters.request.args["build-arg:HERMES_GIT_SHA"]\' provenance.json)"',
+    'docker buildx imagetools inspect --raw "docker.io/nousresearch/hermes-agent@$SOURCE_AMD64_DIGEST" > amd64-manifest.json',
+    'test "sha256:$(sha256sum amd64-manifest.json | cut -d \' \' -f1)" = "$SOURCE_AMD64_DIGEST"',
+    'crane blob "docker.io/nousresearch/hermes-agent@$SOURCE_PROVENANCE_LAYER_DIGEST" > provenance-layer.tar.gz',
+    'test "$(sha256sum provenance-layer.tar.gz | cut -d \' \' -f1)" = "${SOURCE_PROVENANCE_LAYER_DIGEST#sha256:}"',
+    'tar -xzOf provenance-layer.tar.gz etc/hermes/image-provenance.json > image-provenance.json',
+    'tar -xzOf provenance-layer.tar.gz opt/hermes/install-stamp.json > install-stamp.json',
+    "test \"$(jq -er '.image' image-provenance.json)\" = 'nousresearch/hermes-agent'",
+    'provenance_revision="$(jq -er \'.revision\' image-provenance.json)"',
     'test "$provenance_revision" = "$EXPECTED_SOURCE_REVISION"',
+    'test "$(jq -er \'.commit\' install-stamp.json)" = "$EXPECTED_SOURCE_REVISION"',
+    'test "$(jq -er \'.baseVersion\' install-stamp.json)" = "$EXPECTED_BASE_VERSION"',
+    "test \"$(jq -er '.source' install-stamp.json)\" = 'ci'",
+    "test \"$(jq -er '.dirty' install-stamp.json)\" = 'false'",
     'set +e',
     'docker buildx imagetools inspect --raw "$TARGET_REF" > existing-target.json 2>existing-target.error',
     'inspect_status=$?',

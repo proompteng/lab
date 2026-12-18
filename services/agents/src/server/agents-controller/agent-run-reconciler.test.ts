@@ -1677,4 +1677,317 @@ describe('agents controller agent-run reconciler', () => {
     await reconcileRun(guardReconciler, kube, deletingDuringRecovery)
     expect(deletedJobs).toEqual(expect.arrayContaining(['durable-e2e-job', 'durable-e2e-job-a2']))
   })
+
+  it('launches, observes, reconciles, and cancels opt-in managed Restate runs without creating Kubernetes Jobs', async () => {
+    const statuses: Record<string, unknown>[] = []
+    const setStatus = vi.fn(async (_kube, _resource, status: Record<string, unknown>) => {
+      statuses.push(structuredClone(status))
+    })
+    const submitJobRun = vi.fn()
+    const runUid = '44444444-5555-4666-8777-888888888801'
+    const baseRun: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'managed-demo',
+        namespace: 'agents',
+        uid: runUid,
+        generation: 1,
+        resourceVersion: '1',
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'managed-agent' },
+        runtime: { type: 'job', config: { execution: 'restate', managed: true } },
+        implementation: { inline: { text: 'Execute managed workflow' } },
+        parameters: {},
+      },
+      status: { phase: 'Pending' },
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name, namespace: 'agents' },
+            spec: { providerRef: { name: 'api-provider' }, defaults: { systemPrompt: 'managed system prompt' } },
+          }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider) {
+          return { metadata: { name, namespace: 'agents' }, spec: {} }
+        }
+        return null
+      }),
+    }
+
+    // 1. Default disabled rejects managed: true cleanly without falling back to Job submission.
+    const disabledReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus,
+        submitJobRun,
+        resolveJobImage: () => null,
+      }),
+    )
+    await reconcileRun(disabledReconciler, kube, structuredClone(baseRun))
+    expect(submitJobRun).not.toHaveBeenCalled()
+    expect(statuses.at(-1)).toMatchObject({
+      phase: 'Failed',
+      conditions: expect.arrayContaining([
+        expect.objectContaining({ type: 'InvalidSpec', status: 'True', reason: 'InvalidExecutionConfig' }),
+      ]),
+    })
+
+    // 2. Enabled managed reconciler launches without workloadImage or K8s Job, observes WaitingApproval -> NeedsReconciliation -> Succeeded, and cancels on deletion.
+    const submitManagedRun = vi.fn(async () => ({
+      type: 'job',
+      name: 'managed-demo-managed',
+      namespace: 'agents',
+      uid: runUid,
+      workspaceUid: 'pvc-managed-1',
+      restateInvocationId: 'inv_managed_e2e',
+      attemptGeneration: 1,
+      managed: true,
+    }))
+    let observedPhase: 'WaitingApproval' | 'NeedsReconciliation' | 'Running' | 'Succeeded' = 'WaitingApproval'
+    const observeManagedRun = vi.fn(async () => ({
+      namespace: 'agents',
+      name: 'managed-demo',
+      uid: runUid,
+      provider: 'api-provider',
+      workspaceUid: 'pvc-managed-1',
+      attemptGeneration: observedPhase === 'Succeeded' ? 2 : 1,
+      phase: observedPhase,
+      step: 1,
+      pauseEpoch: 0,
+      toolCallsExecuted: 1,
+      transcriptRefs: [],
+      pendingApproval:
+        observedPhase === 'WaitingApproval'
+          ? {
+              approvalId: 'apr_0123456789abcdef0123456789abcdef',
+              operationId: 'op_0123456789abcdef0123456789abcdef',
+              logicalStepId: 'step-0001-tool-000',
+              toolName: 'deploy_patch',
+              effectClass: 'non_idempotent_write' as const,
+              inputDigest: 'a'.repeat(64),
+              inputRef: {
+                refId: 'chk_0123456789abcdef0123456789abcdef',
+                kind: 'tool_request' as const,
+                version: 1 as const,
+                sha256: 'a'.repeat(64),
+                bytes: 48,
+                contentType: 'application/json' as const,
+                verifiedReadback: true as const,
+              },
+              attemptGeneration: 1,
+            }
+          : null,
+      unknownOutcome:
+        observedPhase === 'NeedsReconciliation'
+          ? {
+              operationId: 'op_0123456789abcdef0123456789abcdef',
+              logicalStepId: 'step-0001-tool-000',
+              toolName: 'deploy_patch',
+              effectClass: 'non_idempotent_write' as const,
+              inputDigest: 'a'.repeat(64),
+              attemptGeneration: 1,
+              reasonCode: 'dispatch_outcome_unknown' as const,
+            }
+          : null,
+      finalOutputRef:
+        observedPhase === 'Succeeded'
+          ? {
+              refId: 'chk_0123456789abcdef0123456789abcdef',
+              kind: 'model_response' as const,
+              version: 1 as const,
+              sha256: 'b'.repeat(64),
+              bytes: 64,
+              contentType: 'application/json' as const,
+              verifiedReadback: true as const,
+            }
+          : null,
+      terminalReasonCode:
+        observedPhase === 'NeedsReconciliation'
+          ? ('unknown_write_outcome' as const)
+          : observedPhase === 'Succeeded'
+            ? ('completed' as const)
+            : null,
+    }))
+    const cancelManagedRun = vi.fn(async () => undefined)
+
+    const enabledReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus,
+        submitJobRun,
+        resolveJobImage: () => null,
+        buildConditions: readConditions,
+        managedDurableEnabled: true,
+        submitManagedRun,
+        observeManagedRun,
+        cancelManagedRun,
+      }),
+    )
+
+    await reconcileRun(enabledReconciler, kube, structuredClone(baseRun))
+    expect(submitJobRun).not.toHaveBeenCalled()
+    expect(submitManagedRun).toHaveBeenCalledTimes(1)
+    const submittedStatus = statuses.at(-1)!
+    expect(submittedStatus).toMatchObject({
+      phase: 'Running',
+      runtimeRef: { managed: true, restateInvocationId: 'inv_managed_e2e' },
+    })
+
+    // WaitingApproval
+    await reconcileRun(enabledReconciler, kube, { ...baseRun, status: submittedStatus })
+    expect(statuses.at(-1)).toMatchObject({
+      phase: 'Running',
+      conditions: expect.arrayContaining([
+        expect.objectContaining({ type: 'WaitingApproval', status: 'True', reason: 'deploy_patch' }),
+      ]),
+    })
+
+    // NeedsReconciliation
+    observedPhase = 'NeedsReconciliation'
+    await reconcileRun(enabledReconciler, kube, { ...baseRun, status: statuses.at(-1)! })
+    const needsReconStatus = statuses.at(-1)!
+    expect(needsReconStatus).toMatchObject({
+      phase: DURABLE_NEEDS_RECONCILIATION_PHASE,
+      reason: 'unknown_write_outcome',
+    })
+
+    // Resolved reconciliation -> Succeeded (must observe from NeedsReconciliation!)
+    observedPhase = 'Succeeded'
+    await reconcileRun(enabledReconciler, kube, { ...baseRun, status: needsReconStatus })
+    expect(statuses.at(-1)).toMatchObject({
+      phase: 'Succeeded',
+      runtimeRef: {
+        attemptGeneration: 2,
+        resumeResultRef: 'chk_0123456789abcdef0123456789abcdef',
+        resumeResultDigest: 'b'.repeat(64),
+      },
+    })
+
+    // Deleting a running managed run sends cancelManagedRun and never tries to delete a Kubernetes Job!
+    await reconcileRun(enabledReconciler, kube, {
+      ...baseRun,
+      metadata: { ...(baseRun.metadata as Record<string, unknown>), deletionTimestamp: '2026-12-14T01:15:00Z' },
+      status: submittedStatus,
+    })
+    expect(cancelManagedRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        namespace: 'agents',
+        reasonCode: 'run_deleting',
+      }),
+    )
+    expect(kube.delete).not.toHaveBeenCalled()
+  })
+
+  it('retries Attempt 2 recovery on transient Ofz 503 and surfaces ProviderAuthorizationDenied on 403', async () => {
+    const statuses: Record<string, unknown>[] = []
+    const setStatus = vi.fn(async (_kube, _resource, status: Record<string, unknown>) => {
+      statuses.push(structuredClone(status))
+    })
+    const { ProviderAuthorizationError } = await import('../provider-auth/contract')
+    let submitCalls = 0
+    const submitJobRun = vi.fn(async () => {
+      submitCalls += 1
+      if (submitCalls === 1) {
+        throw new ProviderAuthorizationError(503, 'Ofz temporarily unavailable', 'ProviderAuthUnavailable')
+      }
+      throw new ProviderAuthorizationError(403, 'Grant revoked before attempt 2', 'ProviderAuthorizationDenied')
+    })
+
+    const baseRun = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'ofz-a2-run', namespace: 'agents', uid: '22222222-2222-4222-8222-222222222222', generation: 1 },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Test Ofz Attempt 2 recovery errors' } },
+      },
+    }
+    const specHash = hashAgentRunImmutableSpec(baseRun)
+    const runWithRecovery = {
+      ...baseRun,
+      status: {
+        phase: 'Running',
+        specHash,
+        runtimeRef: {
+          type: 'job',
+          name: 'ofz-a2-run-job',
+          namespace: 'agents',
+          uid: 'job-uid-a1',
+          restateInvocationId: 'inv_ofz_a2',
+          workspaceUid: 'pvc-uid-a2',
+          attemptGeneration: 1,
+          recovery: {
+            fromAttemptGeneration: 1,
+            targetAttemptGeneration: 2,
+            operationId: 'op-a2',
+            inputDigest: specHash,
+            checkpointId: 'cp-1',
+            resultRef: 'agentruns/agents/ofz-a2-run/22222222-2222-4222-8222-222222222222/cp-1.json',
+            resultDigest: 'c'.repeat(64),
+            workspaceUid: 'pvc-uid-a2',
+            restateInvocationId: 'inv_ofz_a2',
+            reason: 'DisruptionTarget',
+            authorizedAt: '2026-12-14T00:00:00Z',
+          },
+        },
+      },
+    }
+    const kube = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name: 'agy-ultra', namespace: 'agents' },
+            spec: { providerRef: { name: 'agy-ultra' }, defaults: { systemPrompt: 'You are a test agent.' } },
+          }
+        }
+        if (resource === RESOURCE_MAP.AgentProvider) {
+          return {
+            metadata: { name: 'agy-ultra', namespace: 'agents' },
+            spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'agy-cli', agy: {} } },
+          }
+        }
+        return null
+      }),
+      list: vi.fn(async () => ({ items: [] })),
+      patch: vi.fn(),
+      delete: vi.fn(),
+      apply: vi.fn(),
+      createManifest: vi.fn(),
+      applyStatus: vi.fn(),
+    }
+
+    const reconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus,
+        submitJobRun,
+        resolveJobImage: () => 'registry.example/runner:latest',
+      }),
+    )
+
+    // 1. Transient Ofz 503 MUST schedule retry instead of wedging into NeedsReconciliation (CheckpointInputConflict).
+    const retryAt = await reconcileRun(reconciler, kube, structuredClone(runWithRecovery))
+    expect(typeof retryAt).toBe('number')
+    expect(statuses).toHaveLength(0)
+
+    // 2. Explicit 403 ProviderAuthorizationDenied transitions cleanly to Failed with ProviderAuthorization: False.
+    await reconcileRun(reconciler, kube, structuredClone(runWithRecovery))
+    expect(statuses.at(-1)).toMatchObject({
+      phase: 'Failed',
+      runtimeRef: { recovery: null },
+      conditions: expect.arrayContaining([
+        expect.objectContaining({
+          type: 'ProviderAuthorization',
+          status: 'False',
+          reason: 'ProviderAuthorizationDenied',
+        }),
+        expect.objectContaining({ type: 'Failed', status: 'True', reason: 'ProviderAuthorizationDenied' }),
+      ]),
+    })
+  })
 })

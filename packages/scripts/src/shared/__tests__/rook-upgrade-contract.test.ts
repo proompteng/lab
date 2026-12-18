@@ -58,9 +58,9 @@ test('keeps the Rook v1.21 operator, CSI, and cluster charts aligned', () => {
   const kustomization = readYaml<Kustomization>('argocd/applications/rook-ceph/kustomization.yaml')
 
   expect(kustomization.helmCharts).toMatchObject([
-    { name: 'rook-ceph', version: '1.21.3' },
-    { name: 'ceph-csi-drivers', version: '1.0.4' },
-    { name: 'rook-ceph-cluster', version: '1.21.3' },
+    { name: 'rook-ceph', version: '1.21.4' },
+    { name: 'ceph-csi-drivers', version: '1.1.0' },
+    { name: 'rook-ceph-cluster', version: '1.21.4' },
   ])
   expect(kustomization.resources).not.toContain('csi-legacy-service-account-bridge.yaml')
 
@@ -186,7 +186,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
 
   expect(operatorValues.image).toMatchObject({
     repository: 'docker.io/rook/ceph',
-    tag: 'v1.21.3@sha256:3956e9b95a3c1803e5ae5db12d28b61f937faba753fcc50c3d068e08a1f0ecbe',
+    tag: 'v1.21.4@sha256:d31dd93b3a2d5c8132398b7f946fb9e9b5683d7e5bd72335ee6eb28dd9e6e3a4',
   })
   expect(clusterValues.cephClusterSpec.security.cephx.allowedCiphers).toEqual(['aes256k'])
   expect(operatorValues.csi).toMatchObject({

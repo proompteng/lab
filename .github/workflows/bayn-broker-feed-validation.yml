@@ -25,10 +25,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Keep test selection and behavior unchanged; retain the assertion and cause chain.
+          # Preserve the complete Gradle selection and report the failing method.
           cat > "$RUNNER_TEMP/bayn-broker-test-logging.gradle" <<'GRADLE'
           allprojects {
               tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+                  // The suites use loopback sockets. Bound individual tests so JUnit can record a stuck case.
+                  if (project.path == ':websockets') {
+                      maxParallelForks = 2
+                      systemProperty 'junit.jupiter.execution.timeout.test.method.default', '90 s'
+                      systemProperty 'junit.jupiter.execution.timeout.thread.mode.default', 'separate_thread'
+                  }
                   testLogging {
                       exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
                       showExceptions = true

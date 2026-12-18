@@ -598,7 +598,7 @@ export function WorkspaceFileLink({
     return (
       <button
         type="button"
-        className="inline cursor-pointer break-words text-left text-blue-300 underline decoration-blue-300/40 underline-offset-4 focus-visible:outline focus-visible:outline-blue-400"
+        className="inline cursor-default break-words text-left text-blue-300 underline decoration-blue-300/40 underline-offset-4 focus-visible:outline focus-visible:outline-blue-400"
         disabled={!openFile}
         title={`Preview ${file.path}${file.line ? `:${file.line}` : ''}`}
         onClick={() => openFile?.(file)}

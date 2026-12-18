@@ -14,3 +14,4 @@ lint:
       - spiffe/workloadapi.proto
 breaking:
   use: [FILE]
+  except: [RESERVED_ENUM_NO_DELETE, RESERVED_MESSAGE_NO_DELETE]

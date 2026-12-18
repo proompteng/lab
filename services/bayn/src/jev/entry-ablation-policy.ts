@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { compositeChartQuestionPolicy } from './chart-questions'
-import { hasBoxChartProtocol, isJevProtocolV47 } from './protocol-features'
+import { hasBoxChartProtocol, hasCompositeEntryProtocol } from './protocol-features'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { strictParseOptions } from '../schemas'
@@ -28,7 +28,7 @@ export const entryAblationBehaviorHash = sha256('bayn.chart-entry-ablation.behav
 export const historicalAblationQuestionPolicyHash = (protocol: JevProtocolMaterial) =>
   canonicalHashV1Result(
     usesJevOnlyInference(protocol)
-      ? isJevProtocolV47(protocol)
+      ? hasCompositeEntryProtocol(protocol)
         ? compositeChartQuestionPolicy
         : hasBoxChartProtocol(protocol)
           ? stagedChartQuestionPolicy
@@ -50,7 +50,9 @@ export const EntryAblationPolicySchema = Schema.Struct({
   Schema.makeFilter(
     (policy) =>
       policy.questionPolicyHash ===
-      (isJevProtocolV47(policy.sharedProtocol) ? compositeAblationQuestionPolicyHash : boxAblationQuestionPolicyHash),
+      (hasCompositeEntryProtocol(policy.sharedProtocol)
+        ? compositeAblationQuestionPolicyHash
+        : boxAblationQuestionPolicyHash),
   ),
 )
 export type EntryAblationPolicy = typeof EntryAblationPolicySchema.Type

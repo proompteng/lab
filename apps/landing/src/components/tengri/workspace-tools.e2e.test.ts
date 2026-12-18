@@ -231,14 +231,16 @@ test('sends an explicit URL once through the connected Chrome viewer', async ({ 
     '__TENGRI_DESKTOP_ORIGIN_JSON__',
     JSON.stringify(desktopOrigin),
   )
-  await routeTengriAction(page, 'browser-session', (_, route) =>
-    replyWithResult(route, {
+  let sessions = 0
+  await routeTengriAction(page, 'browser-session', (_, route) => {
+    sessions++
+    return replyWithResult(route, {
       id,
       launchUrl: 'https://tengri.proompteng.ai/v1/preview/open#' + previewTicket(1),
       previewOrigin: origin,
       expiresAt: new Date(Date.now() + 1800000).toISOString(),
-    }),
-  )
+    })
+  })
   await page.route('https://tengri.proompteng.ai/v1/preview/open**', (route) =>
     route.fulfill({ contentType: 'text/html', body: '<script>location.replace("' + origin + '")</script>' }),
   )
@@ -261,16 +263,43 @@ test('sends an explicit URL once through the connected Chrome viewer', async ({ 
     }),
   )
   await search.fill('https://example.org/one?x=hello')
-  expect(mock.calls('browser-session')).toHaveLength(0)
+  expect(sessions).toBe(0)
   await search.press('Enter')
   const frame = pane.getByTitle('Chrome browser').contentFrame()
   await expect(frame.locator('output')).toHaveText('https://example.org/one?x=hello|')
+  const tools = pane.getByRole('group', { name: 'Open tools' })
+  const browserTab = exactButton(tools, 'Browser')
+  const files = exactButton(tools, 'Files')
+  await exactButton(pane, 'New tab').click()
+  await exactButton(pane, 'Files').click()
+  await files.press('ArrowLeft')
+  await expect(browserTab).toBeFocused()
+  await browserTab.press('ArrowDown')
+  await expect(files).toBeFocused()
+  await files.press('ArrowLeft')
+  await expect(browserTab).toBeFocused()
   await exactButton(pane, 'New tab').click()
   await search.fill('https://example.org/two')
   await search.press('Enter')
   await expect(frame.locator('output')).toHaveText('https://example.org/one?x=hello|https://example.org/two|')
   expect(mock.calls('search-files')).toHaveLength(0)
   expect(mock.calls('preview-session')).toHaveLength(0)
+
+  // Chromium already has a tab row. Workspace tools sit to the side on
+  // desktop and move below it on narrow panels without replacing the guest.
+  const viewer = pane.getByTitle('Chrome browser')
+  const rail = (await tools.boundingBox())!
+  expect(rail.x + rail.width).toBeLessThanOrEqual((await viewer.boundingBox())!.x)
+  await page.setViewportSize({ width: 365, height: 780 })
+  await expect(async () => {
+    expect(await viewer.evaluate((el) => el.clientWidth)).toBe(1000)
+    const phone = (await viewer.boundingBox())!
+    expect(phone.width).toBeCloseTo((await pane.boundingBox())!.width, -1)
+    expect(phone.y + phone.height).toBeLessThanOrEqual((await tools.boundingBox())!.y)
+  }).toPass({ timeout: 10_000 })
+  await expect(files).toBeInViewport({ ratio: 1 })
+  await expect(exactButton(tools, 'Close Browser tab')).toBeInViewport({ ratio: 1 })
+  expect(sessions).toBe(1)
 })
 
 test('keeps the launcher and file cards usable on a narrow phone', async ({ page }) => {

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +11,8 @@ import { runWithActivityContext, type ActivityContext } from '@proompteng/tempor
 import activities, { __test__ as activityTest } from '../activities/index'
 import { __test__ as eventConsumerTest } from '../event-consumer'
 import { LEGACY_RECONCILE_PENDING_ERROR } from './ingestion-status'
+import { coverGithubEventFromPublishedSnapshot } from './event-coverage'
+import { ATLAS_PUBLICATION_VERSION, buildAtlasReconciliationWorkflowId } from './reconciliation'
 
 const databaseUrl = process.env.ATLAS_INTEGRATION_DATABASE_URL?.trim()
 if (process.env.ATLAS_REQUIRE_INTEGRATION_TESTS === '1' && !databaseUrl) {
@@ -39,7 +41,9 @@ let checkout = ''
 let db: SQL | null = null
 let embeddingServer: ReturnType<typeof Bun.serve> | null = null
 let embeddingRequestCount = 0
+let embeddingInputs: string[] = []
 let failEmbeddingAfterRequest: number | null = null
+let beforeEmbeddingResponse: (() => Promise<void>) | null = null
 
 const git = async (cwd: string, args: string[]) => {
   const process = Bun.spawn(['git', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })
@@ -81,6 +85,10 @@ beforeAll(async () => {
       }
       const body = (await request.json()) as { input?: string | string[] }
       const inputs = Array.isArray(body.input) ? body.input : [body.input ?? '']
+      embeddingInputs.push(...inputs)
+      const beforeResponse = beforeEmbeddingResponse
+      beforeEmbeddingResponse = null
+      await beforeResponse?.()
       return Response.json({
         data: inputs.map((input, index) => ({
           index,
@@ -172,7 +180,11 @@ beforeAll(async () => {
   await db`
     CREATE TABLE atlas.github_events (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-      delivery_id text NOT NULL UNIQUE
+      delivery_id text NOT NULL UNIQUE,
+      repository text NOT NULL DEFAULT 'proompteng/lab',
+      event_type text NOT NULL DEFAULT 'push',
+      payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+      processed_at timestamptz
     );
   `
   await db`
@@ -519,6 +531,185 @@ integrationTest(
 )
 
 integrationTest(
+  'unchanged Git files repair zero and missing embeddings without rewriting healthy files',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const repository = 'proompteng/vector-validity-repair'
+    const zeroPath = 'src/zero-vector-repair.ts'
+    const missingPath = 'src/missing-vector-repair.ts'
+    const healthyPath = 'src/healthy-vector-repair.ts'
+    await writeFile(join(checkout, zeroPath), "export const zeroRepair = () => 'zero source'\n")
+    await writeFile(join(checkout, missingPath), "export const missingRepair = () => 'missing source'\n")
+    await writeFile(join(checkout, healthyPath), "export const healthyRepair = () => 'healthy source'\n")
+    const commit = await commitAndPush('vector validity baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    const prior = (await db`
+      SELECT fk.path, fv.id, fc.content
+      FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      WHERE r.name = ${repository} AND fk.path = ANY(${db.array([zeroPath, missingPath, healthyPath], 'text')});
+    `) as Array<{ path: string; id: string; content: string }>
+    const healthyId = prior.find((row) => row.path === healthyPath)?.id
+    if (!healthyId) throw new Error('healthy vector fixture was not indexed')
+    const zeroVector = `[${Array.from({ length: 1024 }, () => 0).join(',')}]`
+    await db`
+      UPDATE atlas.chunk_embeddings ce SET embedding = ${zeroVector}::vector
+      FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+      WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+        AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${zeroPath};
+    `
+    await db`
+      DELETE FROM atlas.chunk_embeddings ce USING atlas.file_chunks fc, atlas.file_versions fv,
+        atlas.file_keys fk, atlas.repositories r
+      WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+        AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${missingPath};
+    `
+    embeddingInputs = []
+    const result = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(result).toMatchObject({ commit, changedFiles: 2, chunks: result.embeddings })
+    const expected = [...new Set(prior.filter((row) => row.path !== healthyPath).map((row) => row.content))].sort()
+    expect(expected.length).toBeGreaterThan(0)
+    expect([...embeddingInputs].sort()).toEqual(expected)
+    const healthy = (await db`
+      SELECT fv.id FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      WHERE r.name = ${repository} AND fk.path = ${healthyPath};
+    `) as Array<{ id: string }>
+    expect(healthy[0]?.id).toBe(healthyId)
+    const [coverage] = await db`
+      SELECT count(*) FILTER (WHERE ce.chunk_id IS NULL OR vector_norm(ce.embedding) = 0)::int AS invalid
+      FROM atlas.repositories r JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      LEFT JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+      WHERE r.name = ${repository};
+    `
+    expect(coverage.invalid).toBe(0)
+  },
+  120_000,
+)
+
+integrationTest(
+  'publication rejects a stored vector corrupted after planning and the next run repairs it',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const repository = 'proompteng/vector-validity-publication'
+    const stablePath = 'src/vector-gate-stable.ts'
+    const changingPath = 'src/vector-gate-changing.ts'
+    await writeFile(join(checkout, stablePath), "export const stableGate = () => 'stable'\n")
+    await writeFile(join(checkout, changingPath), "export const changingGate = () => 'before'\n")
+    await commitAndPush('vector publication baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    await writeFile(join(checkout, changingPath), "export const changingGate = () => 'after'\n")
+    const commit = await commitAndPush('exercise vector publication gate')
+    let corrupted = false
+    beforeEmbeddingResponse = async () => {
+      const zeroVector = `[${Array.from({ length: 1024 }, () => 0).join(',')}]`
+      await database`
+        UPDATE atlas.chunk_embeddings ce SET embedding = ${zeroVector}::vector
+        FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+        WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+          AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${stablePath};
+      `
+      corrupted = true
+    }
+    try {
+      await expect(
+        activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' }),
+      ).rejects.toThrow('Atlas embedding coverage mismatch')
+      expect(corrupted).toBe(true)
+      const [failed] =
+        await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+      expect(failed.status).toBe('failed')
+    } finally {
+      beforeEmbeddingResponse = null
+    }
+    const repaired = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(repaired).toMatchObject({ commit, changedFiles: 1, chunks: repaired.embeddings })
+    const [ready] =
+      await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+    expect(ready.status).toBe('ready')
+  },
+  120_000,
+)
+
+integrationTest(
+  'changed files reuse exact valid chunks while model changes regenerate them',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const repository = 'proompteng/embedding-reuse'
+    const filePath = 'src/embedding-reuse.ts'
+    const source = (value: string) =>
+      [
+        "export function stableAlpha() { return 'alpha' }",
+        "export function stableBeta() { return 'beta' }",
+        `export function changing() { return '${value}' }`,
+        '',
+      ].join('\n')
+    await writeFile(join(checkout, filePath), source('before'))
+    await commitAndPush('embedding reuse baseline')
+    await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+
+    const prior = (await db`
+    SELECT fc.content
+    FROM atlas.repositories r
+    JOIN atlas.file_keys fk ON fk.repository_id = r.id
+    JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+    JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+    WHERE r.name = ${repository} AND fk.path = ${filePath};
+  `) as Array<{ content: string }>
+    const foreignModelInput = prior.find(
+      (row) => row.content.includes('stableAlpha') && !row.content.includes('stableBeta'),
+    )?.content
+    expect(foreignModelInput).toBeDefined()
+    if (foreignModelInput === undefined) throw new Error('expected the stable Alpha chunk')
+    await db`
+    UPDATE atlas.chunk_embeddings ce SET model = 'foreign-model'
+    FROM atlas.file_chunks fc, atlas.file_versions fv, atlas.file_keys fk, atlas.repositories r
+    WHERE ce.chunk_id = fc.id AND fc.file_version_id = fv.id AND fv.file_key_id = fk.id
+      AND fk.repository_id = r.id AND r.name = ${repository} AND fk.path = ${filePath}
+      AND fc.content = ${foreignModelInput ?? ''};
+  `
+    const reusable = new Set(prior.filter((row) => row.content !== foreignModelInput).map((row) => row.content))
+    const nextSource = source('after')
+    const chunks = await activityTest.extractFileChunks(nextSource, filePath)
+    const expectedInputs = [...new Set(chunks.map((chunk) => chunk.content))].filter((text) => !reusable.has(text))
+    expect(expectedInputs.length).toBeLessThan(chunks.length)
+    await writeFile(join(checkout, filePath), nextSource)
+    const commit = await commitAndPush('change one function')
+    embeddingInputs = []
+    const result = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+    expect(result).toMatchObject({ commit, changedFiles: 1, chunks: result.embeddings })
+    expect(embeddingInputs).toEqual(expectedInputs)
+    expect(embeddingInputs).toContain(foreignModelInput)
+
+    const model = process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL
+    try {
+      process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL = 'atlas-replacement-model'
+      embeddingInputs = []
+      const replaced = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+      expect(replaced.changedFiles).toBe(replaced.expectedFiles)
+      expect(embeddingInputs.length).toBeGreaterThan(expectedInputs.length)
+      const models = (await db`
+      SELECT DISTINCT ce.model FROM atlas.repositories r
+      JOIN atlas.file_keys fk ON fk.repository_id = r.id
+      JOIN atlas.file_versions fv ON fv.file_key_id = fk.id
+      JOIN atlas.file_chunks fc ON fc.file_version_id = fv.id
+      JOIN atlas.chunk_embeddings ce ON ce.chunk_id = fc.id
+      WHERE r.name = ${repository};
+    `) as Array<{ model: string }>
+      expect(models).toEqual([{ model: 'atlas-replacement-model' }])
+    } finally {
+      if (model === undefined) delete process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL
+      else process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL = model
+    }
+  },
+  120_000,
+)
+
+integrationTest(
   'reconciliation prepares every batch before waiting for the final heartbeat acknowledgement',
   async () => {
     if (!db) throw new Error('integration database was not initialized')
@@ -536,6 +727,7 @@ integrationTest(
       observeFinalHeartbeat = resolve
     })
     let heartbeatCount = 0
+    let initialProgressObserved = false
     const context: ActivityContext = {
       info: {
         activityId: 'heartbeat-pacing',
@@ -553,10 +745,18 @@ integrationTest(
       isCancellationRequested: false,
       heartbeat: async (...details: unknown[]) => {
         heartbeatCount += 1
-        if (heartbeatCount > 1) {
-          observeFinalHeartbeat(details[0])
-          await blockedHeartbeat
+        const progress = details[0] as { version?: number; preparedFiles?: number; changedFiles?: number }
+        if (progress?.version !== 1) return
+        if (!initialProgressObserved && progress.preparedFiles === 0) {
+          initialProgressObserved = true
+          return
         }
+        if (progress.preparedFiles === progress.changedFiles && (progress.changedFiles ?? 0) > 0) {
+          observeFinalHeartbeat(progress)
+        }
+        // Every acknowledgement after initial planning is blocked. Awaiting an
+        // intermediate batch heartbeat must prevent reaching the final one.
+        await blockedHeartbeat
       },
       throwIfCancelled: () => undefined,
     }
@@ -589,7 +789,8 @@ integrationTest(
         const result = await reconciliation
         expect(result.indexedFiles).toBe(result.expectedFiles)
         expect(result.embeddings).toBe(result.chunks)
-        expect(heartbeatCount).toBe(2)
+        expect(initialProgressObserved).toBe(true)
+        expect(heartbeatCount).toBeGreaterThanOrEqual(3)
       }
     } finally {
       clearTimeout(timeout)
@@ -621,9 +822,16 @@ integrationTest('final heartbeat cancellation prevents publishing repository rea
     },
     cancellationSignal: new AbortController().signal,
     isCancellationRequested: false,
-    heartbeat: async () => {
+    heartbeat: async (...details: unknown[]) => {
       heartbeatCount += 1
-      if (heartbeatCount === 2) cancelled = true
+      const progress = details[0] as { version?: number; preparedFiles?: number; changedFiles?: number }
+      if (
+        progress?.version === 1 &&
+        progress.preparedFiles === progress.changedFiles &&
+        (progress.changedFiles ?? 0) > 0
+      ) {
+        cancelled = true
+      }
     },
     throwIfCancelled: () => {
       if (cancelled) throw new Error('final heartbeat cancellation')
@@ -645,7 +853,7 @@ integrationTest('final heartbeat cancellation prevents publishing repository rea
   `) as Array<{ metadata: Record<string, unknown> }>
   expect(rows[0]?.metadata.indexStatus).toBe('failed')
   expect(rows[0]?.metadata.indexedCommit).toBeUndefined()
-  expect(heartbeatCount).toBe(2)
+  expect(heartbeatCount).toBeGreaterThanOrEqual(3)
 })
 
 integrationTest(
@@ -751,4 +959,223 @@ integrationTest(
     expect(retainedAfterRetry).toEqual(persistedBeforeRetry)
   },
   120_000,
+)
+
+const createCoverageFixture = async (label: string) => {
+  if (!db) throw new Error('integration database was not initialized')
+  const repository = `proompteng/event-coverage-${label}`
+  const path = join(checkout, `coverage-${label}.ts`)
+  await writeFile(path, 'export const covered = 1\n')
+  const older = await commitAndPush(`coverage ${label} parent`)
+  await writeFile(path, 'export const covered = 2\n')
+  const indexed = await commitAndPush(`coverage ${label} publication`)
+  await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
+  const rows = (await db`SELECT metadata FROM atlas.repositories WHERE name = ${repository};`) as Array<{
+    metadata: Record<string, unknown>
+  }>
+  const metadata = rows[0]!.metadata
+  expect(metadata).toMatchObject({
+    indexStatus: 'ready',
+    indexedCommit: indexed,
+    publicationVersion: ATLAS_PUBLICATION_VERSION,
+  })
+  return { repository, older, indexed, metadata }
+}
+
+const createCoverageEvent = async (repository: string, commit: string) => {
+  if (!db) throw new Error('integration database was not initialized')
+  const deliveryId = `coverage-${randomUUID()}`
+  const payload = { after: commit, ref: 'refs/heads/main' }
+  const rows = (await db`
+    INSERT INTO atlas.github_events (delivery_id, repository, event_type, payload)
+    VALUES (${deliveryId}, ${repository}, 'push', ${JSON.stringify(payload)}::text::jsonb)
+    RETURNING id;
+  `) as Array<{ id: string }>
+  return { id: rows[0]!.id, delivery_id: deliveryId, repository, event_type: 'push', payload }
+}
+
+const coverageInput = (event: Awaited<ReturnType<typeof createCoverageEvent>>) => ({
+  eventId: event.id,
+  repository: event.repository,
+  repoRoot: checkout,
+  ref: 'main',
+  commit: event.payload.after,
+})
+
+const coverageConsumerConfig = () => ({
+  enabled: true,
+  defaultRef: 'main',
+  pollIntervalMs: 10_000,
+  batchSize: 20,
+  maxDispatchEventsPerTick: 20,
+  maxDispatchFailures: 6,
+  nonterminalIngestionStaleMs: 12 * 60 * 60 * 1000,
+  taskQueue: 'bumba',
+  repoRoot: checkout,
+})
+
+const waitForCoverageRowLock = async (database: SQL) => {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const rows = (await database`
+      SELECT count(*)::int AS count FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid()
+        AND wait_event_type = 'Lock' AND query LIKE ${'%FOR UPDATE OF e FOR SHARE OF r%'};
+    `) as Array<{ count: number }>
+    if (rows[0]!.count > 0) return
+    await Bun.sleep(25)
+  }
+  throw new Error('Coverage did not reach the held database row lock')
+}
+
+integrationTest(
+  'published snapshots cover ancestor and exact events without rebuilding or losing merge notes',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('accepted')
+    await git(checkout, ['fetch', '--quiet', '--depth=1', 'origin', fixture.indexed])
+    expect(await git(checkout, ['rev-parse', '--is-shallow-repository'])).toBe('true')
+    const notes: string[] = []
+    for (const commit of [fixture.older, fixture.indexed]) {
+      const event = await createCoverageEvent(fixture.repository, commit)
+      const result = await eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, {
+        startWorkflow: async () => {
+          throw new Error('Covered event dispatched a redundant reconciliation')
+        },
+        startMainMergeNoteWorkflow: async (_client, _config, input) => {
+          notes.push(input.commit)
+        },
+      })
+      expect(result).toMatchObject({ processed: true, dispatchStarted: 0, dispatchAlreadyStarted: 0 })
+      const rows = await db`
+      SELECT i.status, i.error, e.processed_at IS NOT NULL AS processed
+      FROM atlas.ingestions i JOIN atlas.github_events e ON e.id = i.event_id WHERE e.id = ${event.id}::uuid;
+    `
+      expect(rows).toEqual([
+        { status: 'skipped', error: `Covered by validated Atlas commit ${fixture.indexed}`, processed: true },
+      ])
+    }
+    expect(notes).toEqual([fixture.older, fixture.indexed])
+    const rows = await db`SELECT metadata FROM atlas.repositories WHERE name = ${fixture.repository};`
+    expect(rows[0].metadata).toEqual(fixture.metadata)
+  },
+  30_000,
+)
+
+integrationTest(
+  'event coverage rejects unverified snapshots, unrelated commits, mismatched events, and existing work',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('rejected')
+    for (const patch of [
+      { indexStatus: 'building' },
+      { indexStatus: 'failed' },
+      { publicationVersion: undefined },
+      { publicationVersion: 99 },
+    ]) {
+      const event = await createCoverageEvent(fixture.repository, fixture.older)
+      await db`UPDATE atlas.repositories SET metadata = ${JSON.stringify({ ...fixture.metadata, ...patch })}::text::jsonb WHERE name = ${fixture.repository};`
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      expect(await db`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+    }
+    await db`UPDATE atlas.repositories SET metadata = ${JSON.stringify(fixture.metadata)}::text::jsonb WHERE name = ${fixture.repository};`
+    const tree = await git(checkout, ['rev-parse', 'HEAD^{tree}'])
+    const unrelated = await git(checkout, ['commit-tree', tree, '-m', 'unrelated root'])
+    const newer = await git(checkout, ['commit-tree', tree, '-p', fixture.indexed, '-m', 'unpublished descendant'])
+    for (const commit of [unrelated, newer, 'f'.repeat(40)]) {
+      const event = await createCoverageEvent(fixture.repository, commit)
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      expect(await db`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+    }
+    const mismatch = await createCoverageEvent(fixture.repository, newer)
+    expect(
+      await coverGithubEventFromPublishedSnapshot(db, { ...coverageInput(mismatch), commit: fixture.older }),
+    ).toBeNull()
+    for (const status of ['running', 'failed']) {
+      const event = await createCoverageEvent(fixture.repository, fixture.older)
+      await db`INSERT INTO atlas.ingestions (event_id, workflow_id, status, error) VALUES (${event.id}::uuid, 'existing-work', ${status}, 'preserve this outcome');`
+      expect(await coverGithubEventFromPublishedSnapshot(db, coverageInput(event))).toBeNull()
+      const rows = await db`SELECT status, error FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+      expect(rows).toEqual([{ status, error: 'preserve this outcome' }])
+    }
+  },
+  30_000,
+)
+
+integrationTest(
+  'coverage rechecks a snapshot that changes while its database lock is held',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const fixture = await createCoverageFixture('snapshot-race')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let pending: Promise<string | null> = Promise.resolve(null)
+    try {
+      await database.begin(async (tx) => {
+        await tx`UPDATE atlas.repositories SET metadata = metadata || '{"indexStatus":"building"}'::jsonb WHERE name = ${fixture.repository};`
+        pending = coverGithubEventFromPublishedSnapshot(database, coverageInput(event))
+        await waitForCoverageRowLock(database)
+      })
+    } finally {
+      expect(await pending).toBeNull()
+    }
+    expect(await database`SELECT id FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`).toHaveLength(0)
+  },
+  30_000,
+)
+
+integrationTest(
+  'coverage sees ingestion work committed while it waits for the event lock',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const database = db
+    const fixture = await createCoverageFixture('ingestion-race')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let pending: Promise<string | null> = Promise.resolve(null)
+    try {
+      await database.begin(async (tx) => {
+        await tx`INSERT INTO atlas.ingestions (event_id, workflow_id, status) VALUES (${event.id}::uuid, 'concurrent-work', 'running');`
+        pending = coverGithubEventFromPublishedSnapshot(database, coverageInput(event))
+        await waitForCoverageRowLock(database)
+      })
+    } finally {
+      expect(await pending).toBeNull()
+    }
+    const rows = await database`SELECT workflow_id, status FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+    expect(rows).toEqual([{ workflow_id: 'concurrent-work', status: 'running' }])
+  },
+  30_000,
+)
+
+integrationTest(
+  'covered-event retries preserve merge-note dispatch after a partial failure',
+  async () => {
+    if (!db) throw new Error('integration database was not initialized')
+    const fixture = await createCoverageFixture('retry')
+    const event = await createCoverageEvent(fixture.repository, fixture.older)
+    let attempts = 0
+    const dependencies = {
+      startWorkflow: async () => {
+        throw new Error('Covered retry dispatched a redundant reconciliation')
+      },
+      startMainMergeNoteWorkflow: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('temporary Temporal outage')
+      },
+    }
+    await expect(
+      eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, dependencies),
+    ).rejects.toThrow('temporary Temporal outage')
+    const before = await db`SELECT processed_at FROM atlas.github_events WHERE id = ${event.id}::uuid;`
+    expect(before[0].processed_at).toBeNull()
+    expect(
+      await eventConsumerTest.processEvent(db, {} as never, coverageConsumerConfig(), event, dependencies),
+    ).toMatchObject({ processed: true })
+    expect(attempts).toBe(2)
+    const ingestions = await db`SELECT workflow_id, status FROM atlas.ingestions WHERE event_id = ${event.id}::uuid;`
+    expect(ingestions).toEqual([
+      { workflow_id: buildAtlasReconciliationWorkflowId(fixture.repository), status: 'skipped' },
+    ])
+  },
+  30_000,
 )
