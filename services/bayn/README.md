@@ -2984,10 +2984,9 @@ measurement or a pre-spawn identity baseline. No command, environment, pathname,
 error text is emitted, and native child stdout/stderr remain suppressed. If the observation or its logger cannot finish,
 the extra record can be absent; the original test failure still takes precedence.
 
-New Flamingo research registrations pin the vLLM 0.34.0 serving image introduced by
-[the reviewed Flamingo upgrade](https://github.com/proompteng/lab/commit/66badfc269c0cbaa69c150cd46cb35475e7b6890),
-while keeping the same Qwen 3.8 checkpoint, tokenizer and chat template. Retained receipt decoding freezes all four
-previous Flamingo identities with their original image so historical run, request, receipt and expense identities
+New Flamingo research registrations pin the vLLM 0.35.0 serving image (CUDA 13.2.1 with forward compatibility),
+while keeping the same Qwen 3.8 checkpoint, tokenizer and chat template. Retained receipt decoding freezes all previous
+Flamingo identities (including v0.34.0) with their original image so historical run, request, receipt and expense identities
 remain unchanged. The current worker allowlist admits only the new Flamingo image and the existing OpenCode policy.
 Existing approvals cannot be retargeted: a prospective run still needs its own frozen evidence, cost basis and valid
 signature through the normal research workflow. This compatibility update creates no run, approval or capital grant.

@@ -481,7 +481,7 @@ describe('enabled app inventory', () => {
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
     expect(argoCdReadme).toContain('first normal Kargo promotion')
     expect(argoCdKustomization).not.toContain('argocd-image-updater')
-    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:1.2.5')
+    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:v2.0.1')
     expect(argoCdApplicationSetCrdOverlay).toContain(
       'argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false',
     )
@@ -658,7 +658,7 @@ describe('enabled app inventory', () => {
     const vllm = flamingoDeployment.spec?.template?.spec?.containers?.find((container) => container.name === 'vllm')
 
     expect(vllm?.image).toBe(
-      'vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1',
+      'vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56',
     )
   })
 
