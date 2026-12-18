@@ -41,6 +41,7 @@ export const productionPaths = {
   rbac: 'argocd/applications/kube-router/rbac.yaml',
   safetyPolicies: 'argocd/applications/kube-router/safety-policies.yaml',
   preflightHook: 'argocd/applications/kube-router/preflight-hook.yaml',
+  atuinPolicies: 'argocd/applications/agents/atuin/server.yaml',
   buzzPolicies: 'argocd/applications/buzz/networkpolicy.yaml',
   devboxPolicies: 'argocd/applications/devbox/network-policy.yaml',
   froussardPolicies: 'argocd/applications/froussard/approval-networkpolicy.yaml',
@@ -57,6 +58,7 @@ export const productionPaths = {
   proomptengPolicies: 'argocd/applications/proompteng/network-policy.yaml',
   platformAdminPolicies: 'argocd/applications/proompteng/admin-network-policy.yaml',
   restatePolicies: 'argocd/applications/restate/networkpolicy.yaml',
+  saigakPolicies: 'argocd/applications/saigak/networkpolicy.yaml',
   cassandra311Policies: 'argocd/applications/temporal/upgrade/cassandra-31119-backup.yaml',
   cassandra411Policies: 'argocd/applications/temporal/upgrade/cassandra-4112-backup.yaml',
   cassandra411v2Policies: 'argocd/applications/temporal/upgrade/cassandra-4112-v2-backup.yaml',
@@ -85,6 +87,7 @@ export const productionPaths = {
 } as const
 
 export const reviewedPolicySources = {
+  atuin: ['atuinPolicies'],
   buzz: ['buzzPolicies', 'kargoSmokePolicies'],
   'codex-devbox': ['devboxPolicies', 'kargoSmokePolicies'],
   froussard: ['froussardPolicies'],
@@ -98,6 +101,7 @@ export const reviewedPolicySources = {
   pelican: ['pelicanPolicies'],
   proompteng: ['proomptengPolicies', 'platformAdminPolicies', 'kargoSmokePolicies'],
   restate: ['restatePolicies', 'kargoSmokePolicies', 'tengriReaderPolicies'],
+  saigak: ['saigakPolicies'],
   temporal: [
     'cassandra311Policies',
     'cassandra411Policies',
@@ -111,7 +115,7 @@ export const reviewedPolicySources = {
 // These namespaces combine policies rendered by a pinned Helm chart or owned by an external repository.
 const renderedPolicyHashes = {
   'rook-ceph': '72ec16072dbec52057f238d5cdb5b7639465636dbd575ee4dc5a924abdee9732',
-  stash: '8564654c8298dd42db2da5af776b925a6a146bdc05a303e87d26cd1caa89de54',
+  stash: '3c37c453fa3602be001fc391ee78af346103d89841d21d42803b91c0605ac8c7',
 }
 
 export type ProductionPath = keyof typeof productionPaths

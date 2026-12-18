@@ -481,7 +481,7 @@ describe('enabled app inventory', () => {
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
     expect(argoCdReadme).toContain('first normal Kargo promotion')
     expect(argoCdKustomization).not.toContain('argocd-image-updater')
-    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:1.2.5')
+    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:v2.0.1')
     expect(argoCdApplicationSetCrdOverlay).toContain(
       'argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false',
     )
@@ -524,10 +524,10 @@ describe('enabled app inventory', () => {
   })
 
   it('pins the enabled service image upgrade wave', () => {
-    expect(featureFlagsKustomization).toContain('version: 2.14.2')
-    expect(featureFlagsKustomization).toContain('newTag: v2.14.2')
+    expect(featureFlagsKustomization).toContain('version: 2.14.3')
+    expect(featureFlagsKustomization).toContain('newTag: v2.14.3')
     expect(featureFlagsKustomization).toContain(
-      'digest: sha256:121830e237c3a0d2b875f73905944d6ff301fdd7881c5abdec5f24f5549537e8',
+      'digest: sha256:bb5979c890d57695423d794cf62947173c087408827baf839f3c9ad7804ede56',
     )
     expect(cloudflaredDeployment).toContain(
       'cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254',
@@ -658,26 +658,26 @@ describe('enabled app inventory', () => {
     const vllm = flamingoDeployment.spec?.template?.spec?.containers?.find((container) => container.name === 'vllm')
 
     expect(vllm?.image).toBe(
-      'vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1',
+      'vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56',
     )
   })
 
   it('pins Keycloak to the immutable multi-architecture security release', () => {
     expect(keycloakManifest).toContain(
-      'quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3',
+      'quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222',
     )
   })
 
   it('pins Coder to the immutable multi-architecture stable release', () => {
     expect(coderChart).toMatchObject({
-      appVersion: '2.39.5',
-      version: '2.39.5',
+      appVersion: '2.40.2',
+      version: '2.40.2',
     })
-    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.39.5')
+    expect(coderChart.dependencies?.find((dependency) => dependency.name === 'coder')?.version).toBe('2.40.2')
     expect(coderValues.coder?.coder).toMatchObject({
       replicaCount: 1,
       image: {
-        tag: 'v2.39.5@sha256:40fade40473a8a143d762f8ba0be07c0239be9932651f22046c0c0b21800552d',
+        tag: 'v2.40.2@sha256:16a783a01a206a836e1fce306786b49f54c75b772aeb0fe98cc95853d033fdb5',
       },
     })
   })
