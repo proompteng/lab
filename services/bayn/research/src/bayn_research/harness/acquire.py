@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 import exchange_calendars as xcals
@@ -26,6 +26,7 @@ _MAX_BYTES = 8 << 20
 FEEDS: tuple[Literal["iex", "sip"], ...] = ("iex", "sip")
 Feed = Literal["iex", "sip"]
 FetchPage = Callable[[dict[str, Any]], dict[str, Any]]
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class MissingCoverageError(ValueError):
@@ -52,6 +53,16 @@ def _validate_feed(feed: Any) -> Feed:
     raise ValueError("feed must be 'iex' or 'sip'")
 
 
+def _validate_symbol_asof(value: Any, *, field: str = "symbol_asof") -> str:
+    if type(value) is str and _ISO_DATE.fullmatch(value):
+        try:
+            if date.fromisoformat(value).isoformat() == value:
+                return value
+        except ValueError:
+            pass
+    raise ValueError(f"{field} must be a canonical YYYY-MM-DD date string")
+
+
 def _copy_request(request: dict[str, Any]) -> dict[str, Any]:
     copied = dict(request)
     if isinstance(copied.get("symbols"), list):
@@ -73,9 +84,14 @@ class Batch:
     minutes: int
     adjustment: str
     feed: Feed
+    symbol_asof: str
+
+    def __post_init__(self) -> None:
+        _validate_symbol_asof(self.symbol_asof)
 
     def request(self) -> dict[str, Any]:
         feed = _validate_feed(self.feed)
+        symbol_asof = _validate_symbol_asof(self.symbol_asof)
         last = self.sessions[-1]
         stop = datetime.fromisoformat(last.start) + timedelta(minutes=last.max_bars * self.minutes)
         return {
@@ -87,7 +103,7 @@ class Batch:
             "feed": feed,
             "sort": "asc",
             "adjustment": self.adjustment,
-            "asof": "-",
+            "asof": symbol_asof,
         }
 
 
@@ -97,12 +113,21 @@ def plan_batches(
     end: str,
     *,
     feed: Feed,
+    symbol_asof: str,
     minutes: int = 5,
     opening_minutes: int | None = None,
     adjustment: str = "all",
 ) -> Iterator[Batch]:
-    """Pack the longest contiguous RTH prefix that fits each array; page through intervening extended hours."""
+    """Pack the longest contiguous RTH prefix that fits each array; page through intervening extended hours.
+
+    ``symbol_asof`` is a required canonical ``YYYY-MM-DD`` symbol-identity anchor forwarded as Alpaca
+    ``asof``. It must be an externally verified date on which the requested ticker(s) identify the
+    intended entities, and is not a guarantee of historical coverage or survivorship-free listings
+    (tickers absent on that date can still fall back to literal lookup); pre-known universe
+    membership and symbol availability must be independently verified.
+    """
     validated_feed = _validate_feed(feed)
+    validated_asof = _validate_symbol_asof(symbol_asof)
     if (
         isinstance(symbols, str)
         or not symbols
@@ -142,10 +167,10 @@ def plan_batches(
             for j, session in enumerate(sessions):
                 slots = session.max_bars * len(group)
                 if count + slots > LIMIT:
-                    yield Batch(group, tuple(sessions[first:j]), minutes, adjustment, validated_feed)
+                    yield Batch(group, tuple(sessions[first:j]), minutes, adjustment, validated_feed, validated_asof)
                     first, count = j, 0
                 count += slots
-            yield Batch(group, tuple(sessions[first:]), minutes, adjustment, validated_feed)
+            yield Batch(group, tuple(sessions[first:]), minutes, adjustment, validated_feed, validated_asof)
 
     return _batches()
 
@@ -155,6 +180,7 @@ def alpaca_rest(client: httpx.Client) -> FetchPage:
 
     def fetch(request: dict[str, Any]) -> dict[str, Any]:
         feed = _validate_feed(request.get("feed"))
+        asof = _validate_symbol_asof(request.get("asof"), field="asof")
         symbols = request.get("symbols")
         if (
             isinstance(symbols, str)
@@ -163,7 +189,7 @@ def alpaca_rest(client: httpx.Client) -> FetchPage:
             or any(type(s) is not str or not s for s in symbols)
         ):
             raise ValueError("expected non-empty stock symbols")
-        params = {**request, "feed": feed, "symbols": ",".join(symbols)}
+        params = {**request, "feed": feed, "asof": asof, "symbols": ",".join(symbols)}
         response = client.get("https://data.alpaca.markets/v2/stocks/bars", params=params, follow_redirects=False)
         response.raise_for_status()
         return response.json()
@@ -261,6 +287,7 @@ def acquire(
         if not isinstance(batch, Batch):
             raise ValueError("expected Batch instances")
         _validate_feed(batch.feed)
+        _validate_symbol_asof(batch.symbol_asof)
         if (
             not 1 <= len(batch.symbols) <= MAX_SYMBOLS
             or not batch.sessions
@@ -272,6 +299,7 @@ def acquire(
             batch.sessions[0].date,
             batch.sessions[-1].date,
             feed=batch.feed,
+            symbol_asof=batch.symbol_asof,
             minutes=batch.minutes,
             opening_minutes=max(s.max_bars for s in batch.sessions) * batch.minutes,
             adjustment=batch.adjustment,
@@ -280,6 +308,8 @@ def acquire(
             raise ValueError("batch does not follow the XNYS schedule")
     if len({batch.feed for batch in batches}) != 1:
         raise ValueError("batches in one acquisition must share one feed")
+    if len({batch.symbol_asof for batch in batches}) != 1:
+        raise ValueError("batches in one acquisition must share one symbol_asof")
     s3 = _storage.client()
 
     def run(batch: Batch) -> Artifact:
