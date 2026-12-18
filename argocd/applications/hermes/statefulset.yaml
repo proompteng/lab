@@ -208,6 +208,13 @@ spec:
                 secretKeyRef:
                   name: hermes-api-auth
                   key: API_SERVER_KEY
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              value: tuslagch
+            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: hermes-api-auth
+                  key: API_SERVER_KEY
             - name: EXA_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -556,7 +563,7 @@ spec:
             pullPolicy: IfNotPresent
         - name: lab-toolchain-image
           image:
-            reference: registry.ide-newton.ts.net/lab/hermes-toolchain@sha256:e69857c24aa1a792635ef31e107d6e954d713f2c34f877fe490caa05bd49a550
+            reference: registry.ide-newton.ts.net/lab/hermes-toolchain@sha256:792754b976a5cfec019d3a7010adf68d99687af2550d7ef48e809770f927bd72
             pullPolicy: IfNotPresent
         - name: tools
           emptyDir:
