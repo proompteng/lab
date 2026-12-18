@@ -180,7 +180,11 @@ uv run --directory services/bayn/research python -m bayn_research.intraday.lagge
   "$PANEL_JSON" --sha256 "$PANEL_SHA256" > "$WORK/forecasts.json"
 ```
 
-Use a local panel prepared before joining realized outcomes. All clocks are integer UTC nanoseconds,
+Use only a development panel prepared before joining realized outcomes; never load or supply protected historical data.
+The entire panel is rejected before scoring if any session open, close or label-availability timestamp
+reaches the canonical sealed holdout beginning 2024-01-02 UTC. This offline study is separate from
+operational PAPER observation; it must not train on prospective or protected session panels.
+All clocks are integer UTC nanoseconds,
 prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.
 See `tests/test_intraday_lagged_study.py` for a complete input example.
 

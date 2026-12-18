@@ -3,15 +3,18 @@
 import argparse
 import json
 from dataclasses import asdict
+from datetime import date
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 
-from .lagged import WINDOW, Gap, Signal, cross_section
+from ..data.dev_cube import CANONICAL_HOLDOUT_START, HoldoutLeakageError
+from .lagged import SECOND, WINDOW, Gap, Signal, cross_section
 from .lagged_replay import Candidate, Example, forecast, match_rejection, score
 
 _MODELS = ("ridge", "local", "context")
 _CONTEXT = ("SPY", "QQQ")
+_HOLDOUT_START_NS = (date.fromisoformat(CANONICAL_HOLDOUT_START) - date(1970, 1, 1)).days * 86400 * SECOND
 
 
 def _candidates(row, universe):
@@ -127,13 +130,19 @@ def walk_forward(panel: dict) -> list[dict]:
     days = panel["sessions"]
     if not days:
         raise ValueError("empty panel")
+    # Check the entire panel before scoring even the first development session.
+    # A mixed panel is rejected, never truncated into a selectively scored cohort.
+    for day in days:
+        clocks = (day["open"], day["close"], day["labels_at"])
+        if not all(type(t) is int for t in clocks):
+            raise ValueError("expected integer session clocks")
+        if any(t >= _HOLDOUT_START_NS for t in clocks):
+            raise HoldoutLeakageError("lagged replay panel enters the sealed holdout")
     opens = [day["open"] for day in days]
     history, results = [], []
     seen = set()
     for i, day in enumerate(days):
         op, end = day["open"], day["close"]
-        if not all(type(t) is int for t in (op, end, day["labels_at"])):
-            raise ValueError("expected integer session clocks")
         if not 0 < op < end or (i and op <= days[i - 1]["close"]):
             raise ValueError("overlapping or unordered sessions")
         if i >= 2 and days[i - 2]["labels_at"] >= op:
