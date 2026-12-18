@@ -481,7 +481,7 @@ describe('enabled app inventory', () => {
     expect(argoCdReadme).toContain('kargo login https://kargo.ide-newton.ts.net --sso')
     expect(argoCdReadme).toContain('first normal Kargo promotion')
     expect(argoCdKustomization).not.toContain('argocd-image-updater')
-    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:1.2.5')
+    expect(argoCdLovelyPluginOverlay).toContain('ghcr.io/crumbhole/lovely:v2.0.1')
     expect(argoCdApplicationSetCrdOverlay).toContain(
       'argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false',
     )
