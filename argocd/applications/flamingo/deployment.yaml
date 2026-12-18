@@ -92,6 +92,8 @@ spec:
               value: "1"
             - name: HF_HOME
               value: /models/huggingface
+            - name: HF_HUB_OFFLINE
+              value: "1"
             - name: VLLM_CACHE_ROOT
               value: /models/vllm
             - name: VLLM_LOGGING_LEVEL
