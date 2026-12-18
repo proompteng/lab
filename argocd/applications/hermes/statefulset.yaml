@@ -208,6 +208,13 @@ spec:
                 secretKeyRef:
                   name: hermes-api-auth
                   key: API_SERVER_KEY
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              value: tuslagch
+            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: hermes-api-auth
+                  key: API_SERVER_KEY
             - name: EXA_API_KEY
               valueFrom:
                 secretKeyRef:

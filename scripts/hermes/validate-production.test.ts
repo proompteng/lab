@@ -1572,12 +1572,29 @@ test('rejects a PR workflow that omits migration audit tests', async () => {
   )
 })
 
+test('rejects a gateway without the existing Secret-backed dashboard basic auth password', async () => {
+  const files = await loadProductionFiles()
+  const gatewayStart = files.statefulSet.indexOf('        - name: hermes\n')
+  const dashboardStart = files.statefulSet.indexOf('        - name: dashboard\n')
+  files.statefulSet =
+    files.statefulSet.slice(0, gatewayStart) +
+    files.statefulSet
+      .slice(gatewayStart, dashboardStart)
+      .replace('name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD', 'name: UNAUTHENTICATED_GATEWAY_DASHBOARD') +
+    files.statefulSet.slice(dashboardStart)
+  expect(
+    validateProductionContent(files).some((failure) => failure.includes('HERMES_DASHBOARD_BASIC_AUTH_PASSWORD')),
+  ).toBe(true)
+})
+
 test('rejects a dashboard without the existing Secret-backed password', async () => {
   const files = await loadProductionFiles()
-  files.statefulSet = files.statefulSet.replace(
-    'name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD',
-    'name: UNAUTHENTICATED_DASHBOARD',
-  )
+  const dashboardStart = files.statefulSet.indexOf('        - name: dashboard\n')
+  files.statefulSet =
+    files.statefulSet.slice(0, dashboardStart) +
+    files.statefulSet
+      .slice(dashboardStart)
+      .replace('name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD', 'name: UNAUTHENTICATED_DASHBOARD')
   expect(
     validateProductionContent(files).some((failure) => failure.includes('HERMES_DASHBOARD_BASIC_AUTH_PASSWORD')),
   ).toBe(true)
