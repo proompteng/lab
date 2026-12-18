@@ -864,7 +864,7 @@ describe('enabled app inventory', () => {
       class: 'vendor-manifest',
       hasHelmChart: false,
       repoImages: [
-        'registry.ide-newton.ts.net/lab/hermes-agent@sha256:2fd023efbb8d3d2b0ce1a73d028b07370cff34f567cfe0e999553e8c327ea283',
+        'registry.ide-newton.ts.net/lab/hermes-agent@sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80',
       ],
     })
     expect(entry('hermes').deferredReason).toContain('NousResearch/hermes-agent')
