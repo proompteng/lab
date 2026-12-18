@@ -4,7 +4,7 @@ This is the active GitOps source for the existing Keycloak database, master real
 branded login theme for Headlamp, Agents Shell, and admin SSO), Headlamp and Agents Shell clients, and the dedicated
 [Tengri realm](tengri/README.md) (using the `tengri` login theme). The old prepared Keycloak overlay is removed.
 
-Two Keycloak 26.8.2 servers require separate hosts. They use JDBC cache discovery, transport mTLS, Pod/node topology
+Two Keycloak 26.8.3 servers require separate hosts. They use JDBC cache discovery, transport mTLS, Pod/node topology
 names and verified PostgreSQL TLS. Each server has a maximum of twenty SQL connections. The database requires three
 host-spread instances, one synchronous standby and a 100-connection budget. Only its Pods tolerate Ryzen's exact
 `workload.proompteng.ai/compute-local=true:NoSchedule` taint; the node taint stays in place. The serving disruption

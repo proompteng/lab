@@ -15,5 +15,5 @@ configMapGenerator:
 
 images:
   - name: ghcr.io/pelican/panel
-    newTag: v1.0.0-rc.2
-    digest: sha256:cb717c15da9bcdc93f22a22a02d5460a1ce51fd03f2975b4ce53d745f4cc9ac8
+    newTag: v1.0.0
+    digest: sha256:cda1dd6fd0382b7711d0c1ded756ee68575353254718804c9b289a0ab391971d

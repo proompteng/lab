@@ -2,7 +2,7 @@
 
 GlitchTip runs as a dedicated Argo CD application at
 `https://glitchtip.ide-newton.ts.net` (Tailscale-only HTTPS ingress; no public ingress).
-The official Helm chart is pinned to 9.2.0 and the app to 7.0.0.
+The official Helm chart is pinned to 9.2.0 and the app to 7.0.1.
 
 - Persistent data: the chart-managed CloudNativePG `glitchtip-pg` cluster, on
   `rook-ceph-block`, two 20Gi PVCs. Do not prune the CNPG cluster during an

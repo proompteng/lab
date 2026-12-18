@@ -364,7 +364,7 @@ for (const [namespace, sources] of Object.entries(reviewedPolicySources)) {
       const files = await loadProductionFiles()
       files.preflightHook = files.preflightHook.replace(`|${namespace}|`, '|')
       expect(validateProductionContent(files)).toContainEqual(
-        expect.stringContaining(`${productionPaths.preflightHook}: missing production invariant "buzz|`),
+        expect.stringContaining(`${productionPaths.preflightHook}: missing production invariant "atuin|`),
       )
     })
   } else {

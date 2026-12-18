@@ -6,7 +6,7 @@ appUrl: https://auto-ontology.ide-newton.ts.net
 mcpPublicUrl: https://auto-ontology-mcp.ide-newton.ts.net
 postgres:
   image:
-    tag: 0.8.7-pg19@sha256:89879f41d564f67b0c1462a491d16fcbc6de39ac10db17e7a4bba2138a5e0ba5
+    tag: 1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837
   persistence:
     storageClassName: rook-ceph-block
 backend:
