@@ -68,8 +68,11 @@ export function patchChunksDir(
   return { patchedFiles, totalMatches }
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const { patchedFiles, totalMatches } = patchChunksDir()
+if (
+  process.argv[1] &&
+  pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url
+) {
+  const { patchedFiles, totalMatches } = patchChunksDir(process.argv[2], process.argv[3])
   console.log(
     `[oauth-offline-access] patched ${patchedFiles.length} chunk(s) (${totalMatches} match(es)): ${patchedFiles.join(', ')}`,
   )

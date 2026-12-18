@@ -189,3 +189,24 @@ test('patchChunksDir patches nested chunks and fails closed when an upgraded ima
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('CLI executes when invoked through a Kubernetes ConfigMap-style symlink', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-oauth-symlink-'))
+  try {
+    const src = path.join(tmp, 'src')
+    const dst = path.join(tmp, 'dst')
+    const link = path.join(tmp, 'frontend-oauth-offline-access.mjs')
+    fs.mkdirSync(src, { recursive: true })
+    fs.writeFileSync(path.join(src, 'server.js'), SERVER_CHUNK_VALIDATOR, 'utf8')
+    fs.symlinkSync(path.join(import.meta.dir, 'frontend-oauth-offline-access.mjs'), link)
+
+    const run = Bun.spawnSync(['node', link, src, dst], { stderr: 'pipe', stdout: 'pipe' })
+    expect(run.exitCode).toBe(0)
+    expect(run.stdout.toString()).toContain('[oauth-offline-access] patched 1 chunk(s)')
+    expect(fs.readFileSync(path.join(dst, 'server.js'), 'utf8')).toContain(
+      'scopes?.includes("offline_access")',
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
