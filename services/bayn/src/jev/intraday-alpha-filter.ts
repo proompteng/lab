@@ -133,6 +133,12 @@ export const timedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy =
   postStopCooldownMs: 900_000,
 })
 
+export const floor50TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...timedCooldownIntradayAlphaFilterPolicy,
+  excludedModeledRewardRiskMinInclusiveBps: 0,
+  excludedModeledRewardRiskMaxExclusiveBps: 5_000,
+})
+
 export const defaultIntradayAlphaFilterPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultIntradayAlphaFilterPolicy),
 )

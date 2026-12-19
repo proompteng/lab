@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, hasCompositeEntryProtocol, isJevProtocolV50 } from './protocol-features'
+import { hasEquityShortProtocol, hasCompositeEntryProtocol, usesJev116 } from './protocol-features'
 import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -75,7 +75,7 @@ export const retainedCompositeChartQuestionPolicy = {
 export const compositeChartQuestionPolicy = { ...retainedCompositeChartQuestionPolicy, model: jevModel } as const
 
 export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
-  isJevProtocolV50(protocol)
+  usesJev116(protocol)
     ? compositeChartQuestionPolicy
     : hasCompositeEntryProtocol(protocol)
       ? retainedCompositeChartQuestionPolicy

@@ -501,3 +501,15 @@ test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to on
   expect(decisionRefQuery).toContain('AND NOT EXISTS (SELECT 1 FROM actionable_entries)')
   expect(decisionRefQuery).toContain('LIMIT 1')
 })
+
+test('reconciliationCut exempts only post-reconciliation precision-equivalent order re-observations', async () => {
+  const queries: string[] = []
+  await Effect.runPromise(readQuietSession(queries, []))
+  const cutQuery = queries.find((statement) => statement.includes('AS "coversActivity"'))
+  expect(cutQuery).toBeDefined()
+  expect(cutQuery).toContain("e.event_kind='ORDER' AND e.observed_at>r.reconciled_at AND NOT EXISTS")
+  expect(cutQuery).toContain("right(late_o.broker_updated_at, 4)='000Z'")
+  expect(cutQuery).toContain("right(prior_o.broker_updated_at, 4)<>'000Z'")
+  expect(cutQuery).toContain('prior_o.broker_updated_at::timestamptz=late_o.broker_updated_at::timestamptz')
+  expect(cutQuery).toContain('prior_o.status=late_o.status')
+})

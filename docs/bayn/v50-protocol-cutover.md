@@ -25,3 +25,19 @@ model and validates each answer. Entry thresholds, funding limits, stop rules, p
 
 A successful API call establishes transport and schema compatibility. Threshold calibration and economic
 performance require new forward observations. The LIVE qualification gate stays closed.
+
+## Separate v51 research candidate
+
+[PR #17381](https://github.com/proompteng/lab/pull/17381) staged a second strategy using the v50 name before
+either change had execution authority. The candidate now uses its own v51 identity and the same Jev 1.16.0 model
+as v50. It tests four changes together.
+
+- Require modeled reward of at least 0.50 per unit of planned loss.
+- Stop opening positions 45 minutes before the close.
+- Model a 20 basis point protective limit offset for initial and replacement stops.
+- Exclude MU from entries.
+
+The v50 trading protocol retains the five basis point protective limit offset, full candidate set, original
+reward and risk filter, and original entry cutoff. Its PostgreSQL admission and sealed mandate exclude the v51
+candidate. The observations that motivated the candidate come from the same five sessions used to design it.
+Evaluate each change on new sessions with fees and stressed costs before considering a separate mandate.

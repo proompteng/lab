@@ -1,6 +1,11 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
-import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import {
+  equityAlphaFilterPolicyForProtocol,
+  equityRiskParityMode,
+  fundedRiskParityQuantity,
+  protectiveStopLimitSlippageBps,
+} from './v47-equity-policy'
 import { usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
@@ -24,7 +29,6 @@ import {
   IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
-  timedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import type { JevProtocolMaterial } from './protocol'
 import {
@@ -162,7 +166,13 @@ export const hasRequiredRewardRiskRatio = (
 ): boolean => {
   if (usesTimedAlphaFilter(protocol)) {
     if (market === MarketKind.Crypto) return modeledGainMicros * 5n >= modeledLossMicros * 6n
-    return evaluateModeledRewardRiskDeadZoneGate({ modeledGainMicros, modeledLossMicros }).admitted
+    const filterPolicy = equityAlphaFilterPolicyForProtocol(protocol)
+    return evaluateModeledRewardRiskDeadZoneGate({
+      modeledGainMicros,
+      modeledLossMicros,
+      excludedMinInclusiveBps: filterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+      excludedMaxExclusiveBps: filterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+    }).admitted
   }
   if (
     protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
@@ -177,9 +187,10 @@ export const hasRequiredRewardRiskRatio = (
 const fundProposalPrices = (input: ProposalFundingInput) =>
   Result.gen(function* () {
     const { symbol, economics, protocol, bidMicros, stop, target } = input
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
     const stopLimit = quantizeInstrumentPriceMicros(
       symbol,
-      (stop * BigInt(10_000 - protocol.maximumEntryLimitSlippageBps) + 9_999n) / 10_000n,
+      (stop * BigInt(10_000 - stopSlippageBps) + 9_999n) / 10_000n,
       'UP',
     )
     if (
@@ -544,9 +555,10 @@ const prepareOptInStopFunding = (
   Result.gen(function* () {
     const { chart, symbol, economics, protocol, capitalMicros, sizingMode } = input
     const useRiskParity = sizingMode?.mode === 'risk-parity'
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
     const stopLimit = quantizeInstrumentPriceMicros(
       symbol,
-      (stop * BigInt(10_000 - protocol.maximumEntryLimitSlippageBps) + 9_999n) / 10_000n,
+      (stop * BigInt(10_000 - stopSlippageBps) + 9_999n) / 10_000n,
       'UP',
     )
     if (stopLimit <= 0n || stopLimit > stop || stop >= effectiveEntryMicros) {
@@ -709,7 +721,7 @@ const completeOptInTargetFunding = (
           evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
           ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
         },
-        timedCooldownIntradayAlphaFilterPolicy,
+        equityAlphaFilterPolicyForProtocol(protocol),
       )
       if (!alphaDecision.admitted) {
         const cooldownRejected =

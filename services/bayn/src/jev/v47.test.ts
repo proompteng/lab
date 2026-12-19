@@ -24,16 +24,28 @@ import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
 import { makeJevEntryQuery } from './observation-query'
 import {
+  candidateJevProtocolV51Document,
+  candidateJevProtocolV51Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
 } from './protocol'
 import { compileJevEntry } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
-import { equityMacroContext, equityRiskParityMode, v47RiskParityPolicy, MacroContextSchema } from './v47-equity-policy'
+import {
+  equityMacroContext,
+  equityRiskParityMode,
+  protectiveStopLimitSlippageBps,
+  v47RiskParityPolicy,
+  v51CandidateSymbols,
+  v51EquityPolicyHash,
+  v51ProtectiveStopLimitSlippageBps,
+  MacroContextSchema,
+} from './v47-equity-policy'
 
 const hash = (x: unknown) => Result.getOrThrow(canonicalHashV1Result(x))
 const funding = {
@@ -449,5 +461,41 @@ test('a missing interior minute excludes only that v50 symbol and leaves the v46
       })
       expect(Result.getOrThrow(decideJevEntry(evidence)).selectedSymbols).toEqual(['AMZN'])
     }
+  }
+})
+
+test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp protective stop-limit collar, and MU exclusion without altering v49 hashes', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  expect(decodedV51.schemaVersion).toBe('bayn.jev.protocol.v51')
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(45)
+  expect(decodedV51.model).toBe('jev-1.16.0')
+  expect(protocol.entryCutoffMinutesBeforeClose).toBe(5)
+  expect(protocol.candidateSymbols).toContain('MU')
+  expect(decodedV51.maximumEntryLimitSlippageBps).toBe(5)
+  expect(protectiveStopLimitSlippageBps(decodedV51)).toBe(v51ProtectiveStopLimitSlippageBps)
+  expect(protectiveStopLimitSlippageBps(protocol)).toBe(5)
+  expect(decodedV51.equityPolicyHash).toBe(v51EquityPolicyHash)
+  expect(decodedV51.candidateSymbols).toEqual(v51CandidateSymbols)
+  expect(decodedV51.candidateSymbols.includes('MU')).toBe(false)
+  expect(candidateJevProtocolV51Identity.parameterHash).toBe(hash(candidateJevProtocolV51Document))
+
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
+  for (const direction of ['long', 'short'] as const) {
+    expect(
+      [100n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
+        hasRequiredRewardRiskRatio(candidateJevProtocolV51Document, MarketKind.Equity, gain, 10_000n, direction),
+      ),
+    ).toEqual([false, false, false, false, true])
+  }
+
+  for (const invalid of [
+    { ...candidateJevProtocolV51Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV51Document, equityPolicyHash: protocol.equityPolicyHash },
+    { ...candidateJevProtocolV51Document, candidateSymbols: protocol.candidateSymbols },
+    { ...protocol, entryCutoffMinutesBeforeClose: 45 as const },
+    { ...protocol, equityPolicyHash: v51EquityPolicyHash },
+  ]) {
+    expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
   }
 })
