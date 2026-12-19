@@ -52,6 +52,15 @@ test('maximum hold caps a normal wait using the remaining time at the current pa
   expect(maximumHoldContinuationDelayMs(waiting(instant(1)), 30_000, observedAt)).toBe(1)
 })
 
+test('the timed exit wakes at its start and rechecks once if a pass crossed it', () => {
+  const result = { ...waiting(instant(31_000)), maximumHoldExitAt: instant(1_000), maximumHoldEvaluatedAt: observedAt }
+  expect(maximumHoldContinuationDelayMs(result, 30_000, observedAt)).toBe(1_000)
+  expect(maximumHoldContinuationDelayMs(result, 30_000, instant(1_001))).toBe(1)
+  expect(
+    maximumHoldContinuationDelayMs({ ...result, maximumHoldEvaluatedAt: instant(1_000) }, 30_000, instant(1_001)),
+  ).toBeUndefined()
+})
+
 test.each([
   [3_000, 7_000, 3_000],
   [12_000, 7_000, 5_000],
