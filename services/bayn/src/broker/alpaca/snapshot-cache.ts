@@ -58,7 +58,7 @@ const parsePositiveOrderMicros = (value: string | undefined): bigint | undefined
   return parsed > 0n && parsed <= U128_MAX ? parsed : undefined
 }
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
-const heldStopReadbackConcurrency = 4
+const heldLegReadbackConcurrency = 4
 const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
 const nanosPerMicrosecond = 1_000n
 const halfMicrosecondNanos = 500n
@@ -72,7 +72,7 @@ const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
   ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
 
 /** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
-const sameHeldStopTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+const sameHeldLegTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
   if (history === undefined || direct === undefined) return history === direct
   if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
   const historyNanos = intradayInstantNanos(history)
@@ -87,7 +87,7 @@ const sameHeldStopTimestamp = (history: string | undefined, direct: string | und
   )
 }
 
-const heldStopMaterial = ({
+const heldLegMaterial = ({
   observedAt: _readClock,
   legs: _nested,
   createdAt: _createdAt,
@@ -101,16 +101,16 @@ const heldStopMaterial = ({
   ...material
 }: Order) => material
 
-const sameHeldStop = (history: Order, direct: Order): boolean =>
-  isDeepStrictEqual(heldStopMaterial(history), heldStopMaterial(direct)) &&
-  sameHeldStopTimestamp(history.createdAt, direct.createdAt) &&
-  sameHeldStopTimestamp(history.updatedAt, direct.updatedAt) &&
-  sameHeldStopTimestamp(history.submittedAt, direct.submittedAt) &&
-  sameHeldStopTimestamp(history.filledAt, direct.filledAt) &&
-  sameHeldStopTimestamp(history.expiredAt, direct.expiredAt) &&
-  sameHeldStopTimestamp(history.canceledAt, direct.canceledAt) &&
-  sameHeldStopTimestamp(history.failedAt, direct.failedAt) &&
-  sameHeldStopTimestamp(history.replacedAt, direct.replacedAt)
+const sameHeldLeg = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(heldLegMaterial(history), heldLegMaterial(direct)) &&
+  sameHeldLegTimestamp(history.createdAt, direct.createdAt) &&
+  sameHeldLegTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameHeldLegTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameHeldLegTimestamp(history.filledAt, direct.filledAt) &&
+  sameHeldLegTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameHeldLegTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameHeldLegTimestamp(history.failedAt, direct.failedAt) &&
+  sameHeldLegTimestamp(history.replacedAt, direct.replacedAt)
 
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
@@ -308,7 +308,55 @@ const resolveReplacedStopLineage = (
   return Result.succeed({ chainParents, chainTips })
 }
 
-/** The full history supplies lineage. A held stop omitted by the open filter requires an individual readback. */
+const hasTerminalTime = (order: Order) =>
+  order.filledAt !== undefined ||
+  order.canceledAt !== undefined ||
+  order.expiredAt !== undefined ||
+  order.failedAt !== undefined ||
+  order.replacedAt !== undefined
+
+const isDormantPartialBracketLeg = (parent: Order, id: string): boolean => {
+  if (
+    parent.orderClass !== OrderClass.Bracket ||
+    parent.status !== OrderStatus.PartiallyFilled ||
+    parent.updatedAt === undefined ||
+    hasTerminalTime(parent) ||
+    parent.legs?.length !== 2 ||
+    !parent.legs.some((leg) => leg.brokerOrderId === id)
+  )
+    return false
+  const quantity = parsePositiveOrderMicros(parent.quantityAtoms)
+  const filled = parsePositiveOrderMicros(parent.filledQuantityAtoms)
+  if (quantity === undefined || filled === undefined || filled >= quantity) return false
+  const profit = parent.legs.find((leg) => leg.orderType === OrderType.Limit)
+  const stop = parent.legs.find((leg) => leg.orderType === OrderType.StopLimit)
+  const target = parsePositiveOrderMicros(profit?.limitPriceMicros)
+  const trigger = parsePositiveOrderMicros(stop?.stopPriceMicros)
+  const limit = parsePositiveOrderMicros(stop?.limitPriceMicros)
+  if (target === undefined || trigger === undefined || limit === undefined || profit?.stopPriceMicros !== undefined)
+    return false
+  if (parent.side === OrderSide.Buy ? limit > trigger || trigger >= target : limit < trigger || trigger <= target)
+    return false
+  return parent.legs.every(
+    (leg) =>
+      leg.status === OrderStatus.Held &&
+      leg.updatedAt !== undefined &&
+      leg.filledQuantityAtoms === '0' &&
+      !hasTerminalTime(leg) &&
+      leg.filledAveragePriceMicros === undefined &&
+      leg.replaces === undefined &&
+      leg.accountId === parent.accountId &&
+      leg.assetId === parent.assetId &&
+      leg.assetClass === parent.assetClass &&
+      leg.symbol === parent.symbol &&
+      leg.side !== parent.side &&
+      leg.timeInForce === parent.timeInForce &&
+      leg.extendedHours === parent.extendedHours &&
+      leg.quantityAtoms === parent.quantityAtoms,
+  )
+}
+
+/** The full history supplies lineage. Each held leg omitted by the open filter requires an individual readback. */
 const completeOpenOrders = (
   read: ReadResult<readonly Order[]>,
   history: BrokerHistory['orders'],
@@ -411,7 +459,7 @@ const completeOpenOrders = (
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
     }
-    const missingStops: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
+    const missingHeldLegs: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
     for (const [id, order] of expected) {
       if (observed.has(id)) continue
       const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
@@ -430,20 +478,35 @@ const completeOpenOrders = (
         parent.legs[0] !== undefined &&
         matchesLegOrTip(parent.legs[0]) &&
         observed.has(parent.brokerOrderId)
+      const heldStop = order.orderType === OrderType.StopLimit && (bracketHeldStop || ocoHeldStop)
+      const dormantLeg =
+        parent !== undefined && observed.has(parent.brokerOrderId) && isDormantPartialBracketLeg(parent, id)
       if (
         order.status !== OrderStatus.Held ||
-        order.orderType !== OrderType.StopLimit ||
         order.updatedAt === undefined ||
         parent === undefined ||
-        (!bracketHeldStop && !ocoHeldStop)
-      )
+        (!heldStop && !dormantLeg)
+      ) {
+        yield* Effect.annotateCurrentSpan({
+          'broker.open_orders.missing_type': order.orderType,
+          'broker.open_orders.missing_status': order.status,
+          'broker.open_orders.missing_parent_status': parent?.status ?? 'none',
+        })
         return yield* Effect.fromResult(
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
-      missingStops.push({ id, order, parentId: parent.brokerOrderId })
+      }
+      if (dormantLeg)
+        yield* Effect.annotateCurrentSpan(
+          order.orderType === OrderType.Limit
+            ? 'broker.open_orders.omitted_partial_profit'
+            : 'broker.open_orders.omitted_partial_stop',
+          true,
+        )
+      missingHeldLegs.push({ id, order, parentId: parent.brokerOrderId })
     }
-    const confirmedStops = yield* Effect.forEach(
-      missingStops,
+    const confirmedHeldLegs = yield* Effect.forEach(
+      missingHeldLegs,
       ({ id, order, parentId }) =>
         Effect.gen(function* () {
           const confirmed = yield* orderById(id)
@@ -451,16 +514,18 @@ const completeOpenOrders = (
           if (
             confirmed.value.legs !== undefined ||
             (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-            !sameHeldStop(order, value)
+            !sameHeldLeg(order, value)
           )
             return yield* Effect.fromResult(
-              unavailableOpenOrders('Held broker stop differs from the complete broker history'),
+              unavailableOpenOrders(
+                `Held broker ${order.orderType === OrderType.Limit ? 'take-profit' : 'stop'} differs from the complete broker history`,
+              ),
             )
           return { id, value } as const
         }),
-      { concurrency: heldStopReadbackConcurrency },
+      { concurrency: heldLegReadbackConcurrency },
     )
-    for (const { id, value } of confirmedStops) observed.set(id, value)
+    for (const { id, value } of confirmedHeldLegs) observed.set(id, value)
     return { ...read, value: [...observed.values()] }
   })
 

@@ -1586,6 +1586,7 @@ const interpretBoundExecutionCycleOutcome = (
         cycle,
         ...(outcome.readiness === undefined ? { waitReason: outcome.waitReason } : { readiness: outcome.readiness }),
         ...(outcome.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: outcome.maximumHoldDueAt }),
+        ...(outcome.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: outcome.maximumHoldExitAt }),
         ...(outcome.positionHold === undefined ? {} : { positionHold: outcome.positionHold }),
         ...(outcome.maximumHoldEvaluatedAt === undefined
           ? {}
@@ -1789,6 +1790,9 @@ export const runRecoveryFirstCyclePass = (
           return {
             ...result,
             maximumHoldDueAt: earliestHeld.maximumHoldDueAt,
+            ...(earliestHeld.maximumHoldExitAt === undefined
+              ? {}
+              : { maximumHoldExitAt: earliestHeld.maximumHoldExitAt }),
             ...(earliestHeld.maximumHoldEvaluatedAt === undefined
               ? {}
               : { maximumHoldEvaluatedAt: earliestHeld.maximumHoldEvaluatedAt }),

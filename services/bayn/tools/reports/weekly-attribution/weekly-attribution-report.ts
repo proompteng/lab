@@ -1,11 +1,12 @@
 import { Result, Schema } from 'effect'
 
-import { compareIntradayInstants as compareAt } from '@/src/market-data/intraday/time'
 import { GitSourceRevisionSchema, IsoDateSchema, strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { microsPerCent } from '@/tools/macro-canary-runner/planner'
 import { intradaySymbols } from '@/tools/macro-etf-core-runner/contract'
 import { SleeveMode } from '@/tools/multi-account-daily-sleeves/contract'
+import { hasJevV49, inJevV49Scope, jevV49Slippage } from '@/tools/reports/scorecard/jev-v49'
+import { intradayLedger } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
   AuditVerdict,
@@ -112,31 +113,12 @@ const scopeIsV3 = (audit: AuditSession) => {
   )
 }
 
-const intradayObservation = (audit: AuditSession) => {
-  const { evidence: e, metrics, calendar, slippageGate: gate } = audit
+const intradayObservation = (audit: AuditSession, jev: boolean) => {
+  const { evidence: e, metrics, slippageGate: gate } = audit
   const openingEquity = money(e.openingEquityMicros)
-  const inScope = scopeIsV3(audit)
+  const inScope = jev ? inJevV49Scope(audit) : scopeIsV3(audit)
   const completeFills = inScope && e.missingFillEvents === 0 && e.unresolvedFills === 0 && e.unverifiedDecisions === 0
-  const finalized =
-    completeFills &&
-    calendar !== null &&
-    compareAt(audit.asOf, calendar.closeAt) >= 0 &&
-    e.eodEvidence &&
-    e.positionEvidence &&
-    e.reconciliationExact === true &&
-    e.positionsAt !== null &&
-    compareAt(e.positionsAt, calendar.closeAt) >= 0 &&
-    e.reconciliationAt !== null &&
-    compareAt(e.reconciliationAt, e.positionsAt) >= 0 &&
-    compareAt(audit.asOf, e.reconciliationAt) >= 0 &&
-    e.brokerPositionCount === 0 &&
-    e.pendingFees === 0 &&
-    e.unresolvedOrders === 0 &&
-    audit.positions.every(
-      (position) =>
-        position.lastBrokerQuantity !== null &&
-        ![position.openingQuantity, position.lastLedgerQuantity, position.lastBrokerQuantity].some(nz),
-    )
+  const finalized = inScope && intradayLedger(audit).settled
   const day: Day = {
     openingEquity,
     net: finalized ? money(metrics.netRealizedMicros) : null,
@@ -273,6 +255,7 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
     const friday = dateAt(4)
     const inWeek = (date: string) => date >= start && date <= friday
     const dates = new Set<string>()
+    const jev = audit.sessions.some(hasJevV49)
     const audits = new Map<string, ReturnType<typeof intradayObservation>>()
     for (const session of audit.sessions) {
       const { date, slippageGate, metrics } = session
@@ -288,7 +271,7 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       )
         return yield* reject('Audit samples or net P&L do not reconcile', 'InvalidAuditTotals')
       dates.add(date)
-      audits.set(date, intradayObservation(session))
+      audits.set(date, intradayObservation(session, jev))
     }
 
     const byHash = new Map<string, VerifiedPortfolio>()
@@ -373,7 +356,9 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       core: coreDays.get(date) ?? missingDay,
       canary: canaryDays.get(date) ?? missingDay,
     }))
-    const slippage = pooledSlippage([...audits.values()], sessions.length)
+    const slippage = jev
+      ? { ...jevV49Slippage(audit.sessions), budgetBps: null, complete: false, status: AttributionStatus.Watch }
+      : pooledSlippage([...audits.values()], sessions.length)
     const corePortfolios = [...byHash.values()].map(({ core }) => core)
     const canaryPortfolios = [...byHash.values()].map(({ canary }) => canary)
     const dated = sortedDates.flatMap((date) => byDate.get(date) ?? [])
@@ -468,7 +453,11 @@ export const renderWeeklyAttributionMarkdown = ({
     n === null ? '—' : `${(n * scale).toFixed(4)}${suffix}`
   const usd = (n: string | null) => (n === null ? '—' : `$${(Number(n) / micros).toFixed(2)}`)
   const rows = [
-    ['#1 Intraday v3 (QQQ + SMH)', accounts.intraday.status, accounts.intraday],
+    [
+      slippage.budgetBps === null ? '#1 Jev v49' : '#1 Intraday v3 (QQQ + SMH)',
+      accounts.intraday.status,
+      accounts.intraday,
+    ],
     ['#2 F4 Macro Core', accounts.macroCore.status, accounts.macroCore],
     ['#3 O1 Macro Canary', accounts.macroCanary.status, accounts.macroCanary],
     ['Combined', status, combined],
@@ -485,7 +474,9 @@ export const renderWeeklyAttributionMarkdown = ({
         `| ${label} | **${badge}** | ${usd(row.netPnlMicros)} | ${decimal(row.annualizedSharpe)} | ${decimal(row.maxDrawdown, 100, '%')} | ${usd(row.tradedNotionalMicros)} | ${decimal(row.turnover, 100, '%')} | ${row.sessionsWithNetPnl}/${week.sessions.length} |`,
     ),
     '',
-    `- **#1 B0 slippage: ${slippage.status}.** Mean ${decimal(slippage.meanBps)} bp; median ${decimal(slippage.medianBps)} bp; live budget ${slippage.budgetBps} bp (${slippage.samples} measured round trips${slippage.complete ? '' : '; incomplete evidence'}). Audit account binding: ${identityBound ? 'matched' : 'unattested'}.`,
+    slippage.budgetBps === null
+      ? `- **#1 Jev v49 slippage** averaged ${decimal(slippage.meanBps)} bp across ${slippage.samples} measured round trips. Daily summaries alone cannot establish a pooled median or qualification. The audit account is ${identityBound ? 'matched' : 'unattested'}.`
+      : `- **#1 B0 slippage: ${slippage.status}.** Mean ${decimal(slippage.meanBps)} bp; median ${decimal(slippage.medianBps)} bp; live budget ${slippage.budgetBps} bp (${slippage.samples} measured round trips${slippage.complete ? '' : '; incomplete evidence'}). Audit account binding: ${identityBound ? 'matched' : 'unattested'}.`,
     `- **#2 whole-share tracking drift (sizing only):** maximum ${decimal(drift.maxBps)} bp across ${drift.reviews.length} sizing reviews (${drift.fullBudgetReviews} at the full $10,000 budget). Not fill or realized position drift.`,
     `- **#3 two-phase rotation: ${rotation.status}.** Review signal: ${rotation.reviewSignalSession ?? 'not observed'}; last actionable evidence session: ${rotation.lastActionableSession ?? 'not observed'}. Submitted orders are not fills.`,
     ...(scorecard === null

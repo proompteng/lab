@@ -39,7 +39,7 @@ import {
   decideJevExit,
   oppositeAlphaBandCrossed,
   JevExitReason,
-  jevMaximumHoldDueAt,
+  jevMaximumHoldSchedule,
   type JevExitTarget,
 } from '../jev/exit'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -462,9 +462,9 @@ export const advancePositionProtection = (request: {
                   undefined,
                 )
             : undefined
-        const maximumHoldDueAt =
+        const schedule =
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
-            ? jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes)
+            ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
         yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
           Effect.annotateLogs({
@@ -478,9 +478,7 @@ export const advancePositionProtection = (request: {
           _tag: 'Wait',
           details: {
             waitReason: 'JEV_POSITION_HELD',
-            ...(maximumHoldDueAt === undefined
-              ? {}
-              : { maximumHoldDueAt, maximumHoldEvaluatedAt: management.target.observedAt }),
+            ...(schedule === undefined ? {} : { ...schedule, maximumHoldEvaluatedAt: management.target.observedAt }),
           },
         }
       }
