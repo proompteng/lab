@@ -72,6 +72,8 @@ spec:
               value: "true"
             - name: KC_HEALTH_ENABLED
               value: "true"
+            - name: KC_FEATURES
+              value: cimd
             - name: KC_CACHE
               value: ispn
             - name: POD_IP

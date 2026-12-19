@@ -204,9 +204,10 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const { input, clocks } = yield* readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
       const validated = yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input)
       const executionQuality = yield* readExecutionQuality(sql, date, account)
-      const overnightCash = yield* readOvernightCash(sql, date, account)
+      const clock = clocks.get(date)
+      const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
       const cuts = includeCuts && overnightCash !== null ? { quoteCuts: yield* readQuoteCuts(sql, account, date) } : {}
-      return { input: validated, executionQuality, overnightCash, clocks: clocks.get(date), ...cuts }
+      return { input: validated, executionQuality, overnightCash, clocks: clock, ...cuts }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -245,7 +246,7 @@ export const readPaperDay = (session?: string, includeCuts = false) =>
     if (auditRuntimeIssue !== null) return yield* scorecardError(auditRuntimeIssue, null)
     const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const audit = yield* readStandbyAudit(fs, intradayAccountId, date, includeCuts)
-    return { ...audit, daily: { intradayAccountId, date } }
+    return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }
   })
 
 const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>

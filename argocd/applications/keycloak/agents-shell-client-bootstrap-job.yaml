@@ -53,8 +53,14 @@ spec:
               client_secret = require_env('AGENTS_SHELL_OIDC_CLIENT_SECRET')
               openwebui_client_id = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_ID')
               openwebui_client_secret = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET')
+              gemini_client_id = require_env('AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID')
               local_client_id = require_env('AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID')
               resource_audience = require_env('AGENTS_SHELL_RESOURCE_AUDIENCE')
+              cimd_trusted_domains = [
+                value.strip()
+                for value in os.environ.get('AGENTS_SHELL_CIMD_TRUSTED_DOMAINS', '').split(',')
+                if value.strip()
+              ]
               chatgpt_username = require_env('AGENTS_SHELL_CHATGPT_USERNAME')
               chatgpt_email = require_env('AGENTS_SHELL_CHATGPT_EMAIL')
               chatgpt_password = require_env('AGENTS_SHELL_CHATGPT_PASSWORD')
@@ -169,6 +175,37 @@ spec:
                 },
               }
 
+              def reconcile_audience_mapper(mapper_path, label):
+                for mapper in request('GET', mapper_path, token=token):
+                  if mapper.get('name') == 'agents-shell-audience':
+                    mapper_id = urllib.parse.quote(mapper['id'], safe='')
+                    request('DELETE', f'{mapper_path}/{mapper_id}', token=token, expected=(204,))
+
+                request('POST', mapper_path, token=token, data=mapper_doc, expected=(201, 204))
+
+                configured = [
+                  mapper
+                  for mapper in request('GET', mapper_path, token=token)
+                  if mapper.get('name') == 'agents-shell-audience'
+                ]
+                if len(configured) != 1 or configured[0].get('config', {}) != mapper_doc['config']:
+                  raise RuntimeError(
+                    f'Failed to configure agents-shell audience mapper for {label}: {configured!r}',
+                  )
+
+              for scope_name in ('agents-shell.read', 'agents-shell.write', 'agents-shell.admin'):
+                scope_id_quoted = urllib.parse.quote(scope_ids[scope_name], safe='')
+                reconcile_audience_mapper(
+                  f'{client_scopes_path}/{scope_id_quoted}/protocol-mappers/models',
+                  f'client-scope/{scope_name}',
+                )
+                request(
+                  'PUT',
+                  f'/admin/realms/{realm_path}/default-optional-client-scopes/{scope_id_quoted}',
+                  token=token,
+                  expected=(204, 409),
+                )
+
               def reconcile_client(client_doc):
                 target_client_id = client_doc['clientId']
                 query_client_id = urllib.parse.quote(target_client_id, safe='')
@@ -204,23 +241,10 @@ spec:
                     expected=(204, 409),
                   )
 
-                mapper_path = f'{clients_path}/{client_resource_id}/protocol-mappers/models'
-                for mapper in request('GET', mapper_path, token=token):
-                  if mapper.get('name') == 'agents-shell-audience':
-                    mapper_id = urllib.parse.quote(mapper['id'], safe='')
-                    request('DELETE', f'{mapper_path}/{mapper_id}', token=token, expected=(204,))
-
-                request('POST', mapper_path, token=token, data=mapper_doc, expected=(201, 204))
-
-                configured = [
-                  mapper
-                  for mapper in request('GET', mapper_path, token=token)
-                  if mapper.get('name') == 'agents-shell-audience'
-                ]
-                if len(configured) != 1 or configured[0].get('config', {}) != mapper_doc['config']:
-                  raise RuntimeError(
-                    f'Failed to configure agents-shell audience mapper for {target_client_id}: {configured!r}',
-                  )
+                reconcile_audience_mapper(
+                  f'{clients_path}/{client_resource_id}/protocol-mappers/models',
+                  target_client_id,
+                )
 
               reconcile_client(
                 {
@@ -269,6 +293,39 @@ spec:
                     'https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell/callback',
                   ],
                   'webOrigins': ['https://openwebui.k8s.proompteng.ai'],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
+
+              reconcile_client(
+                {
+                  'clientId': gemini_client_id,
+                  'name': 'Gemini agents-shell',
+                  'description': 'Public PKCE OAuth client for Google Gemini Connected Apps agents-shell MCP integration.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': True,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': [
+                    'https://oauth-redirect.googleusercontent.com/r/*',
+                    'https://oauth-redirect-sandbox.googleusercontent.com/r/*',
+                    'https://oauth-redirect-test.googleusercontent.com/r/*',
+                    'https://oauth-redirect.googleusercontent.com/a/*',
+                    'https://oauth-redirect-sandbox.googleusercontent.com/a/*',
+                    'https://oauth-redirect-test.googleusercontent.com/a/*',
+                    'https://vertexaisearch.cloud.google.com/oauth-redirect',
+                  ],
+                  'webOrigins': ['https://gemini.google.com'],
                   'attributes': {
                     'access.token.lifespan': '28800',
                     'client.session.idle.timeout': '28800',
@@ -377,8 +434,71 @@ spec:
               for local_user_id in sorted(local_user_ids):
                 ensure_offline_access_role(local_user_id)
 
+              if cimd_trusted_domains:
+                cimd_profile_name = 'agents-shell-cimd'
+                cimd_policy_name = 'agents-shell-cimd'
+                cimd_profile = {
+                  'name': cimd_profile_name,
+                  'description': 'Allow OAuth 2.1 CIMD clients from trusted MCP domains with mandatory PKCE S256.',
+                  'executors': [
+                    {
+                      'executor': 'client-id-metadata-document',
+                      'configuration': {
+                        'cimd-allow-http-scheme': False,
+                        'cimd-allow-permitted-domains': cimd_trusted_domains,
+                        'cimd-restrict-same-domain': False,
+                        'only-allow-confidential-client': False,
+                      },
+                    },
+                    {
+                      'executor': 'pkce-enforcer',
+                      'configuration': {
+                        'auto-configure': True,
+                      },
+                    },
+                  ],
+                }
+                cimd_policy = {
+                  'name': cimd_policy_name,
+                  'description': 'Apply agents-shell-cimd profile to HTTPS URL client_ids from trusted MCP domains.',
+                  'enabled': True,
+                  'conditions': [
+                    {
+                      'condition': 'client-id-uri',
+                      'configuration': {
+                        'client-id-uri-scheme': ['https'],
+                        'client-id-uri-allow-permitted-domains': cimd_trusted_domains,
+                      },
+                    },
+                  ],
+                  'profiles': [cimd_profile_name],
+                }
+                profiles_path = f'/admin/realms/{realm_path}/client-policies/profiles'
+                policies_path = f'/admin/realms/{realm_path}/client-policies/policies'
+                for attempt in range(30):
+                  try:
+                    existing_profiles = request('GET', profiles_path, token=token) or {}
+                    profiles_list = [
+                      p for p in existing_profiles.get('profiles', []) if p.get('name') != cimd_profile_name
+                    ]
+                    profiles_list.append(cimd_profile)
+                    request('PUT', profiles_path, token=token, data={'profiles': profiles_list}, expected=(204,))
+
+                    existing_policies = request('GET', policies_path, token=token) or {}
+                    policies_list = [
+                      p for p in existing_policies.get('policies', []) if p.get('name') != cimd_policy_name
+                    ]
+                    policies_list.append(cimd_policy)
+                    request('PUT', policies_path, token=token, data={'policies': policies_list}, expected=(204,))
+                    break
+                  except RuntimeError:
+                    if attempt == 29:
+                      raise
+                    time.sleep(3)
+
               print(
-                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, and {local_client_id} and user {chatgpt_username} in realm {realm}',
+                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, {gemini_client_id}, and {local_client_id}, '
+                f'CIMD policy ({len(cimd_trusted_domains)} trusted domains), and user {chatgpt_username} in realm {realm}',
               )
               PY
           securityContext:
@@ -401,6 +521,10 @@ spec:
               value: https://agents-shell.proompteng.ai
             - name: AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID
               value: agents-shell-local
+            - name: AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID
+              value: agents-shell-gemini
+            - name: AGENTS_SHELL_CIMD_TRUSTED_DOMAINS
+              value: "*.google.com,*.googleusercontent.com,*.openai.com,*.chatgpt.com,*.claude.ai,*.anthropic.com,*.cursor.com,*.cursor.sh,*.visualstudio.com,*.vscode.dev,*.github.com,*.proompteng.ai,*.modelcontextprotocol.io"
             - name: AGENTS_SHELL_LOCAL_OFFLINE_USERNAMES
               value: admin
             - name: AGENTS_SHELL_LOCAL_OFFLINE_EMAILS

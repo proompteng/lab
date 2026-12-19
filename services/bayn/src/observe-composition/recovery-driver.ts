@@ -594,7 +594,7 @@ export const maximumHoldContinuationDelayMs = (
 ): number | undefined => {
   if (result.outcome !== 'RECOVERED' || result.action !== 'WAITING' || result.maximumHoldDueAt === undefined)
     return undefined
-  const dueAt = Date.parse(result.maximumHoldDueAt)
+  const dueAt = Date.parse(result.maximumHoldExitAt ?? result.maximumHoldDueAt)
   const remainingMs = dueAt - Date.parse(observedAt)
   const closeRemainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
   if (!Number.isSafeInteger(remainingMs) || !Number.isSafeInteger(closeRemainingMs) || closeRemainingMs <= 0)
