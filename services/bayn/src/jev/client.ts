@@ -14,12 +14,9 @@ import {
   JevInferenceSchema,
   JevResponseSchema,
   jevModel,
+  retainedJevModelV49,
 } from './contract'
 
-const failedResponseUsageSchema = Schema.Struct({
-  model: Schema.Literal(jevModel),
-  usage: JevResponseSchema.fields.usage,
-})
 const minimumCompressionBytes = 1024
 const compressionOptions = { params: { [constants.ZSTD_c_compressionLevel]: 1, [constants.ZSTD_c_windowLog]: 17 } }
 const maximumFailureBodyBytes = 8192
@@ -54,7 +51,11 @@ export class JevClient extends Context.Service<
   { readonly evaluate: (request: unknown, budgetMs: number) => Effect.Effect<JevInference, JevError> }
 >()('@proompteng/bayn/JevClient') {}
 
-export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+const pinnedJevClient = (
+  key: Redacted.Redacted<string>,
+  timeoutMs: number,
+  model: typeof jevModel | typeof retainedJevModelV49,
+) =>
   Layer.effect(
     JevClient,
     Effect.gen(function* () {
@@ -70,6 +71,10 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
           message: 'Jev requires a key and a 1-10000ms timeout',
         })
       }
+      const failedResponseUsageSchema = Schema.Struct({
+        model: Schema.Literal(model),
+        usage: JevResponseSchema.fields.usage,
+      })
       const evaluate = (input: unknown, budgetMs: number): Effect.Effect<JevInference, JevError> =>
         Effect.gen(function* () {
           if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0 || budgetMs > 10_000)
@@ -85,10 +90,10 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
             ),
           )
           const { requestHash } = prepared
-          if (prepared.request.model !== jevModel)
+          if (prepared.request.model !== model)
             return yield* new JevError({
               failure: JevFailure.Request,
-              message: 'New inference requires the current pinned Jev model',
+              message: 'Jev request differs from the pinned client model',
               requestHash,
             })
           const started = yield* Clock.currentTimeMillis
@@ -236,3 +241,9 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
       return { evaluate }
     }),
   )
+
+export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+  pinnedJevClient(key, timeoutMs, jevModel)
+
+export const V48ShadowJevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+  pinnedJevClient(key, timeoutMs, retainedJevModelV49)
