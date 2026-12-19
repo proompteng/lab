@@ -561,14 +561,14 @@ describe('enabled app inventory', () => {
 
   it('pins the Temporal upgrade wave to immutable multi-architecture images', () => {
     expect(temporalKustomization.helmCharts?.find((chart) => chart.name === 'temporal')).toMatchObject({
-      version: '1.9.0',
+      version: '1.10.0',
     })
     expect(temporalKustomization.images).toEqual([
       {
         name: 'temporal-worker-runtime',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.3',
-        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
+        newTag: '1.33.0',
+        digest: 'sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518',
       },
       {
         name: 'docker.elastic.co/elasticsearch/elasticsearch',
@@ -578,20 +578,20 @@ describe('enabled app inventory', () => {
       {
         name: 'mirror.gcr.io/temporalio/server',
         newName: 'mirror.gcr.io/temporalio/server',
-        newTag: '1.32.3',
-        digest: 'sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3',
+        newTag: '1.33.0',
+        digest: 'sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518',
       },
       {
         name: 'mirror.gcr.io/temporalio/admin-tools',
         newName: 'mirror.gcr.io/temporalio/admin-tools',
-        newTag: '1.32.3',
-        digest: 'sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5',
+        newTag: '1.33.0',
+        digest: 'sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f',
       },
       {
         name: 'mirror.gcr.io/temporalio/ui',
         newName: 'mirror.gcr.io/temporalio/ui',
-        newTag: '2.60.1',
-        digest: 'sha256:f062bec6eee6cda24a485ebeb36ae89f0927370f92b4c9df84b3c15be9fc338e',
+        newTag: '2.61.0',
+        digest: 'sha256:182cf87609221e4629beb63e81642c04933b4527681f2ac0a669188e4cd2901a',
       },
     ])
   })
