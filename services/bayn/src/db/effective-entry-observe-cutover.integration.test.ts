@@ -16,6 +16,7 @@ import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
 import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
 import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
@@ -24,6 +25,7 @@ import {
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
   retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
 } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
@@ -606,8 +608,14 @@ const protocolCutovers = [
   {
     migrationId: 248,
     predecessor: retainedJevProtocolV47Document,
-    successor: defaultJevProtocolDocument,
+    successor: retainedJevProtocolV49Document,
     cutover: v49ProtocolCutover,
+  },
+  {
+    migrationId: 250,
+    predecessor: retainedJevProtocolV49Document,
+    successor: defaultJevProtocolDocument,
+    cutover: v50ProtocolCutover,
   },
 ] as const
 

@@ -1,5 +1,9 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
-import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
 import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
@@ -131,6 +135,40 @@ const fixture = () => {
   }
 }
 
+const retainedInference = (input: ReturnType<typeof fixture>) => ({
+  ...input.inference,
+  models: { jev: retainedJevProtocolV49Document.model },
+  costs: {
+    ...input.inference.costs,
+    rates: input.inference.costs.rates.map((rate) =>
+      rate.provider === 'typesafe' ? { ...rate, model: retainedJevProtocolV49Document.model } : rate,
+    ),
+  },
+})
+
+test('reproducing v49 binds the original Jev model and tariff without admitting them to v50', () => {
+  const current = fixture()
+  const capture = retainedReplayCaptureFixture(current.source)
+  const retained = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...current,
+    build: { ...current.build, strategyParameterHash: testHash(retainedJevProtocolV49Document) },
+    inference: retainedInference(current),
+  })
+  const replay = Result.getOrThrow(reproduceRegisteredJevBacktest(retained, capture, retainedJevProtocolV49Document))
+  expect(replay.protocol).toMatchObject({ schemaVersion: 'bayn.jev.protocol.v49', model: 'jev-1.14.0' })
+  expect(replay.input.inference.costs.rates.map((rate) => rate.model)).toEqual(['jev-1.14.0'])
+  expect(Result.isFailure(prepareWithCapture({ ...current, inference: retained.inference }, capture))).toBe(true)
+  for (const inference of [
+    { ...retained.inference, models: current.inference.models },
+    { ...retained.inference, costs: current.inference.costs },
+  ])
+    expect(
+      Result.isFailure(
+        reproduceRegisteredJevBacktest({ ...retained, inference }, capture, retainedJevProtocolV49Document),
+      ),
+    ).toBe(true)
+})
+
 test('original arrival replay binds the historical policy and carries its inherited equity peak', () => {
   const input = fixture()
   const protocol = Result.getOrThrow(loadSharedJevProtocol())
@@ -242,7 +280,7 @@ test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
     expect(Result.isFailure(prepareBacktest({ ...input, policy: JevResearchPolicy.Momentum }))).toBe(true)
     const legacy = Result.getOrThrow(prepareBacktest(old))
     expect(isIntradayAlphaRuntime(legacy.strategy)).toBe(false)
-    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v49')
+    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v50')
   },
 )
 test('v13 preparation uses its explicit prospective source contract without accepting a v12 source fallback', () => {
@@ -759,7 +797,7 @@ test('native backtest binds Jev identity, provider cost assumptions and the unch
   const input = fixture()
   const prepared = Result.getOrThrow(prepareBacktest(input))
   expect(prepared.strategy.provenance.strategy.name).toBe('jev')
-  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v49')
+  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
   expect(prepared.protocol.model).toBe(jevModel)
   expect(prepared.input.inference.inputDefinition).toBe(prepared.protocol.inputDefinition)
   expect(prepared.runtimeBuild).toMatchObject(input.build)
@@ -1019,6 +1057,7 @@ test('a declared mixed-market weekend interval preserves one account, broker ass
       Schema.decodeUnknownSync(BacktestInputV11Schema)({
         ...input,
         build: retainedBuild,
+        inference: retainedInference(input),
         jevInstructionsHash: testHash(retainedBoxEntryInstructions),
       }),
       capture,

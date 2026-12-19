@@ -3,7 +3,7 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { defaultJevProtocolDocument, JevProtocolSchema, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
@@ -89,7 +89,6 @@ import {
   reproduceIntradayAlphaObservation,
 } from '../strategy/intraday-alpha/observation'
 import { JevClient } from '../jev/client'
-import { jevModel } from '../jev/contract'
 import {
   makeReplayInferenceBudget,
   momentumReplayProviders,
@@ -209,7 +208,7 @@ export const assessBacktestSession = (input: {
 }
 
 const inferenceFields = {
-  models: Schema.Struct({ jev: Schema.Literal(jevModel) }),
+  models: Schema.Struct({ jev: JevProtocolSchema.fields.model }),
   inputDefinition: Schema.Literal(defaultJevProtocolDocument.inputDefinition),
   costs: InferenceRateCardSchema,
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
@@ -345,6 +344,10 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
     const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
+    if (supplied.inference.models.jev !== baselineProtocol.model)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay inference model differs from its protocol' }),
+      )
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
@@ -366,12 +369,7 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         ? supplied.policy !== JevResearchPolicy.Momentum
         : researchStrategyInferenceModels(strategyBinding).length !== 0
     const costs = yield* strategyBinding === null
-      ? registeredReplayInferenceTariff(
-          supplied.inference.costs,
-          supplied.interval,
-          supplied.policy,
-          defaultJevProtocolDocument,
-        )
+      ? registeredReplayInferenceTariff(supplied.inference.costs, supplied.interval, supplied.policy, baselineProtocol)
       : registeredStrategyReplayInferenceTariff(supplied.inference.costs, supplied.interval, strategyBinding)
     const decoded = {
       ...supplied,

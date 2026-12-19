@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from './hash'
+import { priceInferenceUsage } from './inference-costs'
 import {
+  buildInferenceExpensePlan,
   inferenceExpenseBatchSize,
   inferenceExpenseRateCard,
   makeInferenceExpenseQuotes,
@@ -16,11 +18,27 @@ import {
   stagedCheckpointFixture,
 } from './jev/entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './jev/evidence'
+import { defaultJevProtocolDocument, retainedJevProtocolV49Document } from './jev/protocol'
 import { makeJevResolution, JevResolutionStatus } from './jev/resolution'
+import { IsoDateSchema } from './schemas'
+import { accountTradingDate } from './time'
 
-const sourceFixture = (observedAt = '2026-10-25T07:00:32.000Z'): InferenceExpenseSource => {
-  const request = entryEvaluationRequestFixture(observedAt)
-  const completion = entryCompletionFixture(request)
+const sourceFixture = (
+  observedAt = '2026-12-18T15:00:32.000Z',
+  judgmentAt = observedAt,
+  protocol: typeof defaultJevProtocolDocument | typeof retainedJevProtocolV49Document = defaultJevProtocolDocument,
+): InferenceExpenseSource => {
+  const request = entryEvaluationRequestFixture(observedAt, 'AAPL', undefined, protocol)
+  const result = entryCompletionFixture(request)
+  if (result.jev.status !== 'RECEIVED') throw new Error('Expected metered judgment')
+  const completion = {
+    ...result,
+    completedAt: judgmentAt,
+    jev: {
+      ...result.jev,
+      inference: { ...result.jev.inference, startedAt: judgmentAt, completedAt: judgmentAt },
+    },
+  }
   const receipt = Result.getOrThrow(
     makeJevEvaluationReceipt(request, {
       schemaVersion: 'bayn.jev-evaluation-receipt.v3',
@@ -40,7 +58,7 @@ const sourceFixture = (observedAt = '2026-10-25T07:00:32.000Z'): InferenceExpens
   )
   return {
     accountId: 'pending-batch-test',
-    sessionDate: '2026-10-25',
+    sessionDate: Schema.decodeUnknownSync(IsoDateSchema)(accountTradingDate(observedAt)),
     asOf: request.expiresAt,
     requestId: request.requestId,
     cycleId: request.cycleId,
@@ -63,9 +81,59 @@ const rehash = <T extends { quoteHash: string }>(quote: T) => {
   return { ...material, quoteHash: Result.getOrThrow(canonicalHashV1Result(material)) }
 }
 
+test.each([
+  ['2026-12-15T23:59:59.999Z', null],
+  ['2026-12-16T00:00:00.000Z', '21000'],
+  ['2026-12-31T23:59:59.999Z', '21000'],
+  ['2027-01-01T00:00:00.000Z', '42000'],
+] as const)('freezes the Jev 1.16 price at provider start %s even when projected later', (startedAt, price) => {
+  const rows = rowsFor({ ...sourceFixture(startedAt), asOf: '2027-01-02T00:00:00.000Z' })
+  const quotes = Result.getOrThrow(verifyPendingInferenceExpenses(rows))
+  expect(quotes).toHaveLength(2)
+  for (const { line, rate } of quotes) {
+    expect(line.model).toBe('jev-1.16.0')
+    if (price === null) {
+      expect(rate).toBeNull()
+      expect(line.estimatedCostPicoUsd).toBeNull()
+      continue
+    }
+    if (rate === null) throw new Error('Missing Jev tariff')
+    expect(rate.provider).toBe('typesafe')
+    expect(rate.inputMicrosPerMillionTokens).toBe(price)
+    expect(rate.outputMicrosPerMillionTokens).toBe('0')
+    const usage = { inputTokens: 1_000_000n, outputTokens: 10_000n, cachedInputTokens: 0n, cacheWriteInputTokens: 0n }
+    expect(Result.getOrThrow(priceInferenceUsage(usage, rate))).toBe(BigInt(price) * 1_000_000n)
+  }
+  const plan = Result.getOrThrow(buildInferenceExpensePlan(quotes))
+  expect(plan.transfers.map(({ amount }) => amount).sort((a, b) => Number(a - b))).toEqual(
+    price === null ? [] : [100n * BigInt(price), 200n * BigInt(price)],
+  )
+})
+
+test('a single decision crossing UTC midnight freezes the two provider tariffs independently', () => {
+  const source = sourceFixture('2026-12-31T23:59:59.999Z', '2027-01-01T00:00:00.000Z')
+  const quotes = Result.getOrThrow(verifyPendingInferenceExpenses(rowsFor(source)))
+  expect(quotes.map(({ line }) => ['stage' in line ? line.stage : null, line.estimatedCostPicoUsd])).toEqual([
+    ['JEV', '8400000'],
+    ['CHART', '2100000'],
+  ])
+  for (const quote of quotes) expect(Result.isSuccess(verifyInferenceExpenseQuote(source, quote))).toBe(true)
+})
+
+test('retained v49 charges both 1.14 stages at the original rate during the 1.16 promotion', () => {
+  const at = '2026-12-18T15:00:32.000Z'
+  const quotes = Result.getOrThrow(
+    verifyPendingInferenceExpenses(rowsFor(sourceFixture(at, at, retainedJevProtocolV49Document))),
+  )
+  expect(quotes.map(({ line }) => [line.model, line.estimatedCostPicoUsd])).toEqual([
+    ['jev-1.14.0', '8400000'],
+    ['jev-1.14.0', '4200000'],
+  ])
+})
+
 test('pending batches preserve individual validation and interleaved quote order', () => {
   const a = rowsFor(sourceFixture())
-  const b = rowsFor(sourceFixture('2026-10-25T07:01:32.000Z'))
+  const b = rowsFor(sourceFixture('2026-12-18T15:01:32.000Z'))
   const rows = a.flatMap((row, index) => [row, ...b.slice(index, index + 1)])
   expect(rows).toHaveLength(4)
   const expected = rows.map((row) => Result.getOrThrow(verifyInferenceExpenseQuote(row.source, row.payload)))
@@ -104,9 +172,9 @@ test('pending batches reject conflicting complete cuts even when request IDs mat
   if (first === undefined || second === undefined) throw new Error('Expected multiple stages')
   for (const changed of [
     { ...second.source, accountId: 'different-account' },
-    { ...second.source, sessionDate: '2026-10-26' as const },
+    { ...second.source, sessionDate: '2026-12-19' as const },
     { ...second.source, handoff: null },
-    { ...second.source, asOf: '2026-10-25T07:01:01.000Z' },
+    { ...second.source, asOf: '2026-12-18T15:01:01.000Z' },
   ]) {
     expect(Result.isFailure(verifyPendingInferenceExpenses([first, { ...second, source: changed }]))).toBe(true)
   }
@@ -119,7 +187,7 @@ test('every pending quote retains its row identity, hash, price and source assoc
   if (first === undefined || second === undefined) throw new Error('Expected multiple stages')
   const incorrectPrice = rehash({ ...second.payload, line: { ...second.payload.line, estimatedCostPicoUsd: '1' } })
   const incorrectAccount = rehash({ ...second.payload, accountBindingHash: 'f'.repeat(64) })
-  const other = rowsFor(sourceFixture('2026-10-25T07:01:32.000Z'))[0]
+  const other = rowsFor(sourceFixture('2026-12-18T15:01:32.000Z'))[0]
   if (other === undefined) throw new Error('Expected other request quote')
   for (const invalid of [
     { ...second, quoteHash: 'f'.repeat(64) },

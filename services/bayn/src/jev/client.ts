@@ -1,3 +1,4 @@
+import { constants, zstdCompressSync } from 'node:zlib'
 import { Cause, Clock, Context, Data, Effect, Layer, Redacted, Result, Schema, Stream } from 'effect'
 import { HttpClient, HttpClientRequest } from 'effect/http'
 
@@ -16,9 +17,11 @@ import {
 } from './contract'
 
 const failedResponseUsageSchema = Schema.Struct({
-  model: JevResponseSchema.fields.model,
+  model: Schema.Literal(jevModel),
   usage: JevResponseSchema.fields.usage,
 })
+const minimumCompressionBytes = 1024
+const compressionOptions = { params: { [constants.ZSTD_c_compressionLevel]: 1, [constants.ZSTD_c_windowLog]: 17 } }
 const maximumFailureBodyBytes = 8192
 const inferenceTraceHeaders = new Set([
   'retry-after',
@@ -92,17 +95,31 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
           let failureHttpStatus: number | undefined
           let providerDiagnostics: JevProviderDiagnostics | undefined
           return yield* Effect.gen(function* () {
+            const json = Buffer.from(prepared.body)
+            const compressed =
+              json.byteLength < minimumCompressionBytes
+                ? undefined
+                : yield* Effect.try({
+                    try: () => zstdCompressSync(json, compressionOptions),
+                    catch: (cause) =>
+                      new JevError({
+                        failure: JevFailure.Request,
+                        message: 'Jev request compression failed',
+                        requestHash,
+                        cause: Redacted.make(cause),
+                      }),
+                  })
             const request = HttpClientRequest.post(jevEndpoint).pipe(
               HttpClientRequest.bearerToken(key),
-              HttpClientRequest.bodyText(prepared.body, 'application/json'),
+              HttpClientRequest.bodyUint8Array(compressed ?? json, 'application/json'),
+              HttpClientRequest.setHeaders({
+                ...(compressed === undefined ? {} : { 'Content-Encoding': 'zstd' }),
+                ...(prepared.request.assets === undefined ? {} : { 'TypeSafe-Danger-Zone-Images': 'true' }),
+              }),
               HttpClientRequest.acceptJson,
             )
             const response = yield* http
-              .execute(
-                prepared.request.assets === undefined
-                  ? request
-                  : HttpClientRequest.setHeader(request, 'TypeSafe-Danger-Zone-Images', 'true'),
-              )
+              .execute(request)
               .pipe(
                 Effect.provideService(
                   HttpClient.TracerHeaderFilter,

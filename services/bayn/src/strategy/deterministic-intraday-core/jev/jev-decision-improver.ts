@@ -6,7 +6,7 @@ import {
   decodeJevResponse,
   JevContractError,
   JevFailure,
-  jevModel,
+  retainedJevModelV49,
   prepareJevRequest,
   type JevRequest,
   type JevResponse,
@@ -79,7 +79,7 @@ export const prepareIntradayJevRequest = (candidates: readonly ScreenedCandidate
       for (const [key, question] of Object.entries(questions(label, attachment))) prompts[label + '_' + key] = question
     }
     const prepared = yield* prepareJevRequest({
-      model: jevModel,
+      model: retainedJevModelV49,
       state: states,
       questions: prompts,
       ...(assets === undefined ? {} : { assets }),

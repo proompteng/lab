@@ -58,7 +58,7 @@ const response = () => ({
 })
 
 test('one image request localizes all three structures without a base-start choice', () => {
-  expect(prepared.request.model).toBe('jev-1.14.0')
+  expect(prepared.request.model).toBe('jev-1.16.0')
   expect(
     Object.values(prepared.request.questions)
       .map((question) => question.type)

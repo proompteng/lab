@@ -5,7 +5,11 @@ import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { canonicalHashV1Result } from '../hash'
 import { jevMarketForSymbol } from '../jev/markets'
 import { jevEntryQuoteExclusion } from '../jev/trading-signals'
-import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
 import { isContinuousMarket, observationSession } from '../market-hours'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { PolicySchema } from '../risk'
@@ -125,10 +129,12 @@ const hurdleRecord = (proxy: bigint, cost: bigint, principal: bigint) => ({
   projectedEntryNotionalMicros: String(principal),
 })
 
-export const capitalPopulationProtocol = (opportunities: readonly CapitalOpportunity[]) =>
-  opportunities[0]?.batch.observation.protocol.schemaVersion === 'bayn.jev.protocol.v46'
-    ? retainedJevProtocolV46Document
-    : defaultJevProtocolDocument
+export const capitalPopulationProtocol = (opportunities: readonly CapitalOpportunity[]) => {
+  const version = opportunities[0]?.batch.observation.protocol.schemaVersion
+  if (version === retainedJevProtocolV46Document.schemaVersion) return retainedJevProtocolV46Document
+  if (version === retainedJevProtocolV49Document.schemaVersion) return retainedJevProtocolV49Document
+  return defaultJevProtocolDocument
+}
 
 export const capitalAblationDefinition = (protocol: ReturnType<typeof capitalPopulationProtocol>) =>
   ({

@@ -26,7 +26,7 @@ import {
   intradayLookbackMinutes,
   intradayDecisionDelaySeconds,
 } from '../strategy/intraday-market'
-import { JevContractError, jevModel, retainedJevModel } from './contract'
+import { JevContractError, jevModel, retainedJevModel, retainedJevModelV49 } from './contract'
 import { stagedChartQuestionPolicy } from './staged-chart-questions'
 import { stagedChartQuestionPolicy as retainedJevChartPolicy } from './retained-jev-staged-chart-questions'
 import { retainedFilteredChartStages, retainedObservedChartStages } from './retained-chart-questions'
@@ -40,8 +40,9 @@ import {
   hasCompositeEntryProtocol,
   hasVerifiedStopProtocol,
   isJevProtocolV48,
+  isJevProtocolV50,
 } from './protocol-features'
-import { compositeChartQuestionPolicy } from './chart-questions'
+import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from './composite-questions'
 import type { JevInstructions } from './instructions-contract'
 import { v47EquityPolicyHash } from './v47-equity-policy'
@@ -65,7 +66,16 @@ const hashCompositeQuestions = (instructions: string) =>
     jev: { ...verifiedStopJudgmentPolicy, instructions },
   })
 export const compositeQuestionPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result({ chart: compositeChartQuestionPolicy, jev: compositeEntryJudgmentPolicy }),
+  canonicalHashV1Result({
+    chart: retainedCompositeChartQuestionPolicy,
+    jev: { ...compositeEntryJudgmentPolicy, model: retainedJevModelV49 },
+  }),
+)
+const retainedVerifiedStopQuestionPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    chart: retainedCompositeChartQuestionPolicy,
+    jev: { ...verifiedStopJudgmentPolicy, model: retainedJevModelV49 },
+  }),
 )
 export const verifiedStopQuestionPolicyHash = Result.getOrThrow(
   hashCompositeQuestions(verifiedStopJudgmentPolicy.instructions),
@@ -139,7 +149,7 @@ const CurrentProtocol = Schema.Struct({
   ...protocolFields(entryQuestionPolicyHash),
   inputDefinition: Schema.Literal('bayn.jev-entry-state.v24'),
   schemaVersion: Schema.Literal('bayn.jev.protocol.v40'),
-  model: Schema.Literal(jevModel),
+  model: Schema.Literal(retainedJevModelV49),
   entrySignalPolicy: Schema.Literal('jev-only'),
   lookbackMinutes: Schema.Struct({
     equity: Schema.Literal(marketHistoryMinutes[MarketKind.Equity]),
@@ -159,7 +169,7 @@ type ProtocolFields = Omit<
   | 'maximumEntryQuoteDriftBps'
   | 'maximumEntryLimitSlippageBps'
 > & {
-  readonly model: typeof jevModel | typeof retainedJevModel
+  readonly model: typeof jevModel | typeof retainedJevModelV49 | typeof retainedJevModel
   readonly positionPolicy: 'long-only' | 'equity-long-short'
   readonly entryQuestionPolicyHash: string
   readonly maximumEntryQuoteDriftBps: 5 | 10
@@ -252,7 +262,9 @@ export const JevProtocolSchema = Schema.Struct({
     'bayn.jev.protocol.v46',
     'bayn.jev.protocol.v47',
     'bayn.jev.protocol.v49',
+    'bayn.jev.protocol.v50',
   ]),
+  model: Schema.Literals([retainedJevModelV49, jevModel]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
   positionPolicy: Schema.Literals(['long-only', 'equity-long-short']),
@@ -261,6 +273,7 @@ export const JevProtocolSchema = Schema.Struct({
     longShortQuestionPolicyHash,
     symmetricQuestionPolicyHash,
     compositeQuestionPolicyHash,
+    retainedVerifiedStopQuestionPolicyHash,
     verifiedStopQuestionPolicyHash,
   ]),
   equityPolicyHash: Schema.optionalKey(Schema.Literal(v47EquityPolicyHash)),
@@ -284,6 +297,9 @@ export const JevProtocolSchema = Schema.Struct({
           ? currentEquityMarketProfile.universe
           : currentJevUniverse,
     ),
+    ...(protocol.model === (isJevProtocolV50(protocol) ? jevModel : retainedJevModelV49)
+      ? []
+      : [{ path: ['model'], issue: 'Jev model must match the protocol version' }]),
     ...(hasCompositeEntryProtocol(protocol) === (protocol.equityPolicyHash !== undefined)
       ? []
       : [{ path: ['equityPolicyHash'], issue: 'only composite protocols bind the equity execution policy' }]),
@@ -291,7 +307,11 @@ export const JevProtocolSchema = Schema.Struct({
       hasCompositeEntryProtocol(protocol)
         ? protocol.positionPolicy === 'equity-long-short' &&
           protocol.entryQuestionPolicyHash ===
-            (hasVerifiedStopProtocol(protocol) ? verifiedStopQuestionPolicyHash : compositeQuestionPolicyHash) &&
+            (isJevProtocolV50(protocol)
+              ? verifiedStopQuestionPolicyHash
+              : hasVerifiedStopProtocol(protocol)
+                ? retainedVerifiedStopQuestionPolicyHash
+                : compositeQuestionPolicyHash) &&
           protocol.maximumEntryQuoteDriftBps === 5 &&
           protocol.maximumEntryLimitSlippageBps === 5 &&
           protocol.maximumGrossWeight <= 0.2 &&
@@ -548,6 +568,7 @@ export {
   hasCompositeEntryProtocol,
   hasVerifiedStopProtocol,
   isJevProtocolV48,
+  isJevProtocolV50,
 } from './protocol-features'
 
 export const usesJevOnlyInference = (
@@ -570,7 +591,7 @@ export const retainedJevProtocolV40Document = Object.freeze({
   maximumEntryQuoteDriftBps: 10,
   maximumEntryLimitSlippageBps: 10,
   entrySignalPolicy: 'jev-only',
-  model: jevModel,
+  model: retainedJevModelV49,
   inputDefinition: 'bayn.jev-entry-state.v24',
   marketProfiles: jevMarketProfiles,
   universe: jevUniverse,
@@ -648,9 +669,16 @@ export const retainedJevProtocolV47Document = Object.freeze({
   candidateSymbols: currentEquityMarketProfile.candidateSymbols,
 } as const)
 
-export const defaultJevProtocolDocument = Object.freeze({
+export const retainedJevProtocolV49Document = Object.freeze({
   ...retainedJevProtocolV47Document,
   schemaVersion: 'bayn.jev.protocol.v49',
+  entryQuestionPolicyHash: retainedVerifiedStopQuestionPolicyHash,
+} as const)
+
+export const defaultJevProtocolDocument = Object.freeze({
+  ...retainedJevProtocolV49Document,
+  schemaVersion: 'bayn.jev.protocol.v50',
+  model: jevModel,
   entryQuestionPolicyHash: verifiedStopQuestionPolicyHash,
 } as const)
 
@@ -685,8 +713,9 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v45': retainedJevProtocolV45Document,
   'bayn.jev.protocol.v46': retainedJevProtocolV46Document,
   'bayn.jev.protocol.v47': retainedJevProtocolV47Document,
-  'bayn.jev.protocol.v49': defaultJevProtocolDocument,
   'bayn.jev.protocol.v48': v48DeterministicCoreProtocolDocument,
+  'bayn.jev.protocol.v49': retainedJevProtocolV49Document,
+  'bayn.jev.protocol.v50': defaultJevProtocolDocument,
 } as const
 
 export const decodeChartJevProtocol = (input: unknown) =>
