@@ -68,6 +68,25 @@ import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.te
 import { readEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { alpacaRestArrivalNormalization, alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
+const inferenceFixture = (model: (typeof JevProtocolSchema.Type)['model']) => ({
+  mode: 'measured-providers',
+  maximumCalls: 1000,
+  models: { jev: model },
+  inputDefinition: 'bayn.jev-entry-state.v24',
+  costs: replayRateCardFixture(
+    {
+      jev: { inputMicrosPerMillionTokens: '42000', outputMicrosPerMillionTokens: '0' },
+      chart: {
+        inputMicrosPerMillionTokens: '100000',
+        outputMicrosPerMillionTokens: '0',
+        cachedInputMicrosPerMillionTokens: '10000',
+        cacheWriteInputMicrosPerMillionTokens: '125000',
+      },
+    },
+    model,
+  ),
+})
+
 const fixture = () => {
   const source = currentJevReplayFixture()
   const { verification: _verification, ...build } = config.build
@@ -76,21 +95,7 @@ const fixture = () => {
     policy: 'JEV' as const,
     latencyStress: null,
     jevInstructionsHash: Result.getOrThrow(canonicalHashV1Result(jevInstructions)),
-    inference: {
-      mode: 'measured-providers',
-      maximumCalls: 1000,
-      models: { jev: jevModel },
-      inputDefinition: 'bayn.jev-entry-state.v24',
-      costs: replayRateCardFixture({
-        jev: { inputMicrosPerMillionTokens: '42000', outputMicrosPerMillionTokens: '0' },
-        chart: {
-          inputMicrosPerMillionTokens: '100000',
-          outputMicrosPerMillionTokens: '0',
-          cachedInputMicrosPerMillionTokens: '10000',
-          cacheWriteInputMicrosPerMillionTokens: '125000',
-        },
-      }),
-    },
+    inference: inferenceFixture(jevModel),
     allocatedDataCostPerSessionMicros: '0',
     replicate: 'validation-test',
     interval: { startAt: '2026-09-04T13:30:00.000Z', endAt: '2026-09-04T20:00:00.000Z' },
@@ -135,24 +140,13 @@ const fixture = () => {
   }
 }
 
-const retainedInference = (input: ReturnType<typeof fixture>) => ({
-  ...input.inference,
-  models: { jev: retainedJevProtocolV49Document.model },
-  costs: {
-    ...input.inference.costs,
-    rates: input.inference.costs.rates.map((rate) =>
-      rate.provider === 'typesafe' ? { ...rate, model: retainedJevProtocolV49Document.model } : rate,
-    ),
-  },
-})
-
 test('reproducing v49 binds the original Jev model and tariff without admitting them to v50', () => {
   const current = fixture()
   const capture = retainedReplayCaptureFixture(current.source)
   const retained = Schema.decodeUnknownSync(BacktestInputV11Schema)({
     ...current,
     build: { ...current.build, strategyParameterHash: testHash(retainedJevProtocolV49Document) },
-    inference: retainedInference(current),
+    inference: inferenceFixture(retainedJevProtocolV49Document.model),
   })
   const replay = Result.getOrThrow(reproduceRegisteredJevBacktest(retained, capture, retainedJevProtocolV49Document))
   expect(replay.protocol).toMatchObject({ schemaVersion: 'bayn.jev.protocol.v49', model: 'jev-1.14.0' })
@@ -1057,7 +1051,7 @@ test('a declared mixed-market weekend interval preserves one account, broker ass
       Schema.decodeUnknownSync(BacktestInputV11Schema)({
         ...input,
         build: retainedBuild,
-        inference: retainedInference(input),
+        inference: inferenceFixture(retainedJevProtocolV46Document.model),
         jevInstructionsHash: testHash(retainedBoxEntryInstructions),
       }),
       capture,
