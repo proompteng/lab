@@ -308,11 +308,19 @@ const resolveReplacedStopLineage = (
   return Result.succeed({ chainParents, chainTips })
 }
 
+const hasTerminalTime = (order: Order) =>
+  order.filledAt !== undefined ||
+  order.canceledAt !== undefined ||
+  order.expiredAt !== undefined ||
+  order.failedAt !== undefined ||
+  order.replacedAt !== undefined
+
 const isDormantPartialBracketLeg = (parent: Order, id: string): boolean => {
   if (
     parent.orderClass !== OrderClass.Bracket ||
     parent.status !== OrderStatus.PartiallyFilled ||
     parent.updatedAt === undefined ||
+    hasTerminalTime(parent) ||
     parent.legs?.length !== 2 ||
     !parent.legs.some((leg) => leg.brokerOrderId === id)
   )
@@ -334,7 +342,7 @@ const isDormantPartialBracketLeg = (parent: Order, id: string): boolean => {
       leg.status === OrderStatus.Held &&
       leg.updatedAt !== undefined &&
       leg.filledQuantityAtoms === '0' &&
-      leg.filledAt === undefined &&
+      !hasTerminalTime(leg) &&
       leg.filledAveragePriceMicros === undefined &&
       leg.replaces === undefined &&
       leg.accountId === parent.accountId &&
