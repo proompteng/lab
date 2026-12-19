@@ -329,6 +329,63 @@ describe('ExecutionStore decisions', () => {
     expect(value(decideOrderVersion(refreshedTruncated, { ...retained, content_hash: 'f'.repeat(64) }))).toMatchObject({
       _tag: 'SupersedeOrderVersion',
     })
+
+    // Half-up microsecond rounding from Alpaca REST (e.g. .971331888Z -> .971332Z and second/day carry)
+    // retains the nanosecond WebSocket version when payload fields are identical, while genuine updates accept.
+    const roundUpWsTimestamp = '2026-12-18T16:02:29.971331888Z'
+    const roundUpWsEvent = orderEvent(roundUpWsTimestamp)
+    const roundUpRetained = {
+      ...current,
+      content_hash: Result.getOrThrow(orderSourceContentHashResult(roundUpWsEvent.order, roundUpWsTimestamp)),
+      source_event_id: roundUpWsEvent.sourceEventId,
+      broker_updated_at: roundUpWsTimestamp,
+    }
+    const roundUpRest = orderEvent('2026-12-18T16:02:29.971332000Z', 'order:broker-order-1:2026-12-18T16:02:29.971332Z')
+    expect(value(decideOrderVersion(roundUpRest, roundUpRetained))).toEqual({
+      _tag: 'RetainEquivalentOrderVersion',
+      receipt: {
+        eventId: roundUpRetained.event_id,
+        sourceSequence: roundUpRetained.source_sequence,
+        deduplicated: true,
+        superseded: true,
+      },
+    })
+    expect(
+      value(
+        decideOrderVersion(
+          { ...roundUpRest, order: { ...roundUpRest.order, status: OrderStatus.Canceled } },
+          roundUpRetained,
+        ),
+      ),
+    ).toEqual({ _tag: 'AcceptOrderVersion' })
+
+    // Below the half-microsecond midpoint (.971331499Z), .971332Z is not a rounding of the retained timestamp.
+    const subHalfTimestamp = '2026-12-18T16:02:29.971331499Z'
+    const subHalfEvent = orderEvent(subHalfTimestamp)
+    const subHalfRetained = {
+      ...current,
+      content_hash: Result.getOrThrow(orderSourceContentHashResult(subHalfEvent.order, subHalfTimestamp)),
+      source_event_id: subHalfEvent.sourceEventId,
+      broker_updated_at: subHalfTimestamp,
+    }
+    expect(value(decideOrderVersion(roundUpRest, subHalfRetained))).toEqual({ _tag: 'AcceptOrderVersion' })
+
+    // Second/day rollover on half-up microsecond rounding (23:59:59.999999888Z -> 00:00:00.000000Z).
+    const rolloverWsTimestamp = '2026-12-18T23:59:59.999999888Z'
+    const rolloverWsEvent = orderEvent(rolloverWsTimestamp)
+    const rolloverRetained = {
+      ...current,
+      content_hash: Result.getOrThrow(orderSourceContentHashResult(rolloverWsEvent.order, rolloverWsTimestamp)),
+      source_event_id: rolloverWsEvent.sourceEventId,
+      broker_updated_at: rolloverWsTimestamp,
+    }
+    const rolloverRest = orderEvent(
+      '2026-12-19T00:00:00.000000000Z',
+      'order:broker-order-1:2026-12-19T00:00:00.000000Z',
+    )
+    expect(value(decideOrderVersion(rolloverRest, rolloverRetained))).toMatchObject({
+      _tag: 'RetainEquivalentOrderVersion',
+    })
   })
 
   test('derives source sequences without a hidden partial bigint conversion', () => {

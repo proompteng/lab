@@ -367,8 +367,33 @@ const readReconciliationCut = (
         LEFT JOIN accounting_receipts receipt ON receipt.broker_event_id=e.event_id
         LEFT JOIN orders o USING (account_id,event_id)
         WHERE e.account_id=r.account_id AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
-          AND ((e.event_kind IN ('ORDER','FILL') AND e.observed_at>r.reconciled_at)
-            OR (e.event_kind='FILL' AND (e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at)))
+          AND (
+            (e.event_kind='FILL' AND (e.observed_at>r.reconciled_at OR e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at))
+            OR (e.event_kind='ORDER' AND e.observed_at>r.reconciled_at AND NOT EXISTS (
+              SELECT 1 FROM orders late_o
+              JOIN orders prior_o ON prior_o.account_id=late_o.account_id AND prior_o.broker_order_id=late_o.broker_order_id
+              JOIN broker_events prior_e ON prior_e.event_id=prior_o.event_id
+              WHERE late_o.event_id=e.event_id
+                AND prior_e.account_id=e.account_id AND prior_e.event_kind='ORDER' AND prior_e.observed_at<=r.reconciled_at
+                AND right(late_o.broker_updated_at, 4)='000Z' AND right(prior_o.broker_updated_at, 4)<>'000Z'
+                AND (prior_o.broker_updated_at::timestamptz=late_o.broker_updated_at::timestamptz
+                  OR left(prior_o.broker_updated_at, 26)=left(late_o.broker_updated_at, 26))
+                AND prior_o.schema_version=late_o.schema_version
+                AND prior_o.client_order_id=late_o.client_order_id
+                AND prior_o.intent_id IS NOT DISTINCT FROM late_o.intent_id
+                AND prior_o.symbol=late_o.symbol
+                AND prior_o.side=late_o.side
+                AND prior_o.order_type=late_o.order_type
+                AND prior_o.time_in_force=late_o.time_in_force
+                AND prior_o.quantity_atoms IS NOT DISTINCT FROM late_o.quantity_atoms
+                AND prior_o.notional_micros IS NOT DISTINCT FROM late_o.notional_micros
+                AND prior_o.filled_quantity_atoms=late_o.filled_quantity_atoms
+                AND prior_o.limit_price_micros IS NOT DISTINCT FROM late_o.limit_price_micros
+                AND prior_o.stop_price_micros IS NOT DISTINCT FROM late_o.stop_price_micros
+                AND prior_o.parent_broker_order_id IS NOT DISTINCT FROM late_o.parent_broker_order_id
+                AND prior_o.status=late_o.status
+            ))
+          )
       ) gap
     `.pipe(read(SessionCut))
     if (cut === undefined) return undefined
