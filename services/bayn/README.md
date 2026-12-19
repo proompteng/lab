@@ -75,7 +75,7 @@ evidence. Historical recipes and measurements do not establish current deploymen
 
 ## Weekly attribution
 
-The Jev v49 daily scorecard binds the strategy protocol from verified decisions. It checks the candidate
+The Jev v49 and v50 daily scorecard binds the strategy protocol from verified decisions. It checks the candidate
 universe, 45-minute holding limit, controller coverage, filled trips and settled ledger. Weekly Jev slippage
 uses the sample-weighted mean of daily summaries. Multiple daily medians cannot recover a pooled median.
 The B0 thresholds apply only to the historical ETF cohort. Jev still requires a registered forward assessment.
@@ -195,7 +195,7 @@ labeled completed M1 bar for the candidate, with exact native decimal strings an
 existing snapshot proof supplies it; no new query or service runs on the decision path. Jev questions explicitly
 consider this supplemental observation. Unavailable context is `null`. IEX remains the chart, execution-price and
 liquidity source, and its original candidate exclusions still apply. Nasdaq Basic and IEX retain separate prices
-and volume. Activation follows the current [Jev 1.14 cutover](../../docs/bayn/jev114-box-cutover.md) and reviewed mandate procedure.
+and volume. Activation follows the [Jev 1.16 cutover](../../docs/bayn/v50-protocol-cutover.md) and reviewed mandate procedure.
 The acceptance boundary is a deployed consumer receipt, regular-session completeness and latency measurements, then
 a comparison against IEX using recorded availability. Better returns require separate economic evidence.
 
@@ -929,7 +929,7 @@ of an already filled position remains valid after that deadline within the execu
 and accounted position evidence. It retains the original first-fill holding deadline and forced-close window,
 including continuous crypto cycles whose entry lease lasts one minute.
 
-Bayn supplies pinned `jev-1.14.0` with a deterministic candlestick PNG, verified candidate bars, quotes and funded
+Bayn supplies pinned `jev-1.16.0` with a deterministic candlestick PNG, verified candidate bars, quotes and funded
 proposal economics. Current [chart questions](src/jev/staged-chart-questions.ts) use a single Box stage:
 
 1. **CHART:** three independent presence judgments and support, resistance and consolidation Boxes. Code maps regions
@@ -940,6 +940,10 @@ proposal economics. Current [chart questions](src/jev/staged-chart-questions.ts)
    can reject impossible sources before either paid call.
 3. **JEV:** the final call judges the funded proposal's setup, stop and target obstruction under the compiled
    question policy.
+
+Jev v50 pins the [1.16.0 release](https://docs.typesafe.ai/models) in both stages. The request hash binds the
+canonical JSON before transport compression. A model mismatch fails the call. Historical v49 decisions retain
+their 1.14.0 identity. Reports separate the two protocols even when the same symbols traded.
 
 Each symbol commits its CHART terminal and handoff before final inference. Fast symbols may proceed while other
 charts run, but selection requires the complete batch. Claims prevent repeated paid calls after retries or lost
@@ -1053,7 +1057,7 @@ intent, symbol, side, fill, parent and conditional-order terms. Unproven child r
 A verified native stop disposal releases a prior profit restriction; an unknown later disposal does not create stop
 evidence or release that restriction. Overdue positions are evaluated before archive or model work, including crypto positions from a prior
 UTC date. Expired broker evidence waits for reconciliation before authorizing a close. The entry plan's holding
-limit starts at the first actual fill. Jev v49 equity exits reserve the final 30 seconds for cancellation,
+limit starts at the first actual fill. Jev v49 and v50 equity exits reserve the final 30 seconds for cancellation,
 reconciliation and execution. The audit still checks the final fill against the original deadline.
 A verified adverse bid triggers the absolute strategy stop. A verified bid at the absolute strategy target triggers
 the application profit exit when a broker group has not already disposed of inventory. Its initial close must
@@ -1745,6 +1749,10 @@ Freezing quotes retires a queue item only when its current source is fully cover
 sequence revision, preserving a concurrent late receipt; deletion and re-enqueue cannot reuse a revision. A crash
 between freezing and cleanup leaves recoverable work. Historical quotes, tariffs, verification timestamps, financial
 transfers, and source evidence keep their original identities and bytes.
+
+For Jev 1.16 the [published input price](https://docs.typesafe.ai/models) is $0.021 per million tokens from
+December 16 through December 31, 2026 UTC. January 1, 2027 starts the standard $0.042 rate. Output tokens are free.
+The quote uses the stage date and preserves the original price after settlement.
 
 This projection starts with sessions on 2026-10-05 and the reviewed, frozen Jev 1.13.0 list-price assumption:
 $0.042 per million input tokens and zero output charge, verified at `https://docs.typesafe.ai/models` on
@@ -2558,7 +2566,7 @@ node services/bayn/dist/research/backtest-command.js \
 ```
 
 Provider-backed replay uses `BAYN_JEV_API_KEY` and `BAYN_EGRESS_PROXY` through the existing protected environment.
-Retained requests use `bayn.backtest.v11`, with an `inference` object containing `mode: "measured-providers"`,
+Historical v49 requests use `bayn.backtest.v11`, with an `inference` object containing `mode: "measured-providers"`,
 `models: {"jev": "jev-1.14.0"}`, `inputDefinition: "bayn.jev-entry-state.v24"` and a positive `maximumCalls`
 shared by every Jev stage. The input binds `jevInstructionsHash` to the exact compiled instruction document.
 `bayn-backtest --instructions` reports it. `costs` uses `bayn.inference-rate-card.v1` with effective-dated provider/model

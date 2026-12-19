@@ -389,6 +389,34 @@ test('reports Jev v49 PAPER round trips without ETF thresholds or economic quali
   expect(text).not.toMatch(/B0|Pure-ETF|20 required clean|PAPER v3/)
 })
 
+test('Jev v50 binds its own protocol and excludes v49 from pooled performance', () => {
+  const hash50 = '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a'
+  const current = report(calendar[0], '14180000', 'JEV_V50', 'MU', 45)
+  const card = scoreJevDay(current, hash50)
+  expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(card.intraday.cumulativeNetMicros).toBe('14180000')
+  expect(card.intraday.slippage).toEqual({
+    cohort: 'JEV_V50',
+    strategyProtocol: hash50,
+    samples: 1,
+    medianBps: 1,
+    meanBps: 1,
+  })
+  expect(renderScorecardMarkdown(card)).toContain('Jev v50')
+  expect(renderScorecardMarkdown(card)).not.toContain('Jev v49')
+  expect(scoreJevDay(current, jevScope.strategyProtocol).QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(scoreJevDay(jevDay(), hash50).QUALIFICATION_GATE).toBe(Gate.Fail)
+  const retained = report(calendar[1], '14180000', 'JEV_V49', 'MU', 45)
+  expect(Result.isFailure(buildScorecard({ intraday: [current, retained], macroCore: [], macroCanary: [] }))).toBe(true)
+  const etf = campaign(2)
+  etf.intraday = [current, retained]
+  for (const [index, audit] of etf.intraday.entries())
+    etf.qualification.proofs[index].auditSessionSha256 = hash(audit.sessions[0])
+  expect(Result.isFailure(buildScorecard(etf))).toBe(true)
+  current.sessions[0].metrics.timedExitBreaches = 1
+  expect(scoreJevDay(current, hash50).sessions[0].critical).toContain('MISSED_TIMED_EXIT')
+})
+
 test('Jev v49 still blocks controller, timed exit, unsettled fees and incomplete slippage evidence', () => {
   const audit = jevDay()
   const day = audit.sessions[0]

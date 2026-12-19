@@ -37,7 +37,7 @@ describeNativeJevPostgres((postgres) => {
     30_000,
   )
   test.each([OrderSide.Buy, OrderSide.Sell])(
-    'BE30 %s reserves one PATCH, proves broker lineage and protects a restarted v47 position',
+    'BE30 %s reserves one PATCH, proves broker lineage and protects the position after restart',
     (side) => nativeExitPersistence(postgres, 'protection-be30', side),
     30_000,
   )

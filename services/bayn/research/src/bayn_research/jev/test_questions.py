@@ -64,6 +64,8 @@ def test_nested_state(issue, value):
 
 def test_strict_spec_and_request_budgets():
     request = build_request(STATE, BANK, image=PNG)
+    assert request["model"] == "jev-1.16.0"
+    assert lint_request({**request, "model": "jev-1.14.0"}) == ["model"]
     assert len(request["questions"]) == 14
     assert lint_request(request) == []
     assert lint_request({"model": MODEL, "state": STATE, "questions": {}}) == ["question_count"]

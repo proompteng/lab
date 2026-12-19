@@ -3,6 +3,7 @@ import { isProtectedEntryTarget } from '../strategy/runtime-decision'
 import { Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
+import { JevProtocolSchema } from '../jev/protocol'
 import {
   decodeExecutionDecisionDocument,
   decodeRetainedJevExecutionDecisionDocument,
@@ -96,20 +97,10 @@ const readDecision = (reference: SourceReference, registration: OperationalRegis
       Schema.Struct({ sessionDate: IsoDateSchema, document: Schema.Unknown }),
       strictParseOptions,
     )(record.payload)
-    const document = ![
-      'bayn.jev.protocol.v40',
-      'bayn.jev.protocol.v41',
-      'bayn.jev.protocol.v42',
-      'bayn.jev.protocol.v43',
-      'bayn.jev.protocol.v44',
-      'bayn.jev.protocol.v45',
-      'bayn.jev.protocol.v46',
-      'bayn.jev.protocol.v47',
-      'bayn.jev.protocol.v49',
-      'bayn.jev.protocol.v50',
-    ].includes(registration.obligations.configuration.protocol.schemaVersion)
-      ? yield* Effect.fromResult(decodeRetainedJevExecutionDecisionDocument(row.document))
-      : yield* Effect.fromResult(decodeExecutionDecisionDocument(row.document))
+    const protocol = registration.obligations.configuration.protocol
+    const document = Schema.is(JevProtocolSchema.fields.schemaVersion)(protocol.schemaVersion)
+      ? yield* Effect.fromResult(decodeExecutionDecisionDocument(row.document))
+      : yield* Effect.fromResult(decodeRetainedJevExecutionDecisionDocument(row.document))
     if (document.contentHash !== reference.sourceId)
       return yield* new SystemAssessmentError({ message: 'Decision source identity differs' })
     if (!decisionMarketScopeSupported(document, registration))
