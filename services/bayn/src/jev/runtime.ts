@@ -86,7 +86,7 @@ import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
 import {
   decideJevExit,
   jevBrokerEvidenceFreshUntilMs,
-  jevMaximumHoldDueAt,
+  jevMaximumHoldSchedule,
   jevProtectiveQuoteIsFresh,
   jevProtectiveStopCrossed,
   JevExitReason,
@@ -868,9 +868,12 @@ export const evaluateJevPositionManagement = (input: {
 }) =>
   Effect.suspend(() => {
     // Per-evaluation only: failures before the validated portfolio read have no holding deadline.
-    let maximumHoldDueAt: string | undefined
-    let maximumHoldEvaluatedAt: string | undefined
-    let maximumHoldEvidence: JevExitEvidence | undefined
+    let maximumHold:
+      | {
+          readonly schedule: ReturnType<typeof jevMaximumHoldSchedule>
+          readonly evidence: Omit<JevExitEvidence, 'trigger'>
+        }
+      | undefined
     let positionHold: JevPositionHold | undefined
     return Effect.gen(function* () {
       const store = yield* JevPositionStore
@@ -907,17 +910,15 @@ export const evaluateJevPositionManagement = (input: {
       if (firstFill === undefined || position === undefined)
         return yield* new JevContractError({ message: 'Managed position is missing its validated fill or cost basis' })
       const exitPlan = yield* Effect.fromResult(jevManagedExitPlan(portfolio, position.symbol))
-      maximumHoldDueAt = jevMaximumHoldDueAt(firstFill.occurredAt, exitPlan.levels.maximumHoldingMinutes)
-      maximumHoldEvaluatedAt = observedAt
-      maximumHoldEvidence = { ...evidence, trigger: { reason: JevExitReason.MaximumHold } }
-      if (Date.parse(observedAt) >= Date.parse(maximumHoldDueAt)) {
-        if (Date.parse(observedAt) >= jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)) return undefined
-        return yield* Effect.fromResult(decideJevExit({ ...evidence, trigger: { reason: JevExitReason.MaximumHold } }))
-      }
+      const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
+      maximumHold = { schedule, evidence }
+      const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
+      if (observedAt >= exitAt) return undefined
+      const timeToExitMs = Date.parse(exitAt) - Date.parse(observedAt)
       const pricingBudgetMs = Math.max(
         0,
         Math.min(
-          Date.parse(maximumHoldDueAt) - Date.parse(observedAt),
+          timeToExitMs,
           input.protocol.maximumQuoteAgeMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState) - Date.parse(observedAt) - 1,
         ),
@@ -959,6 +960,9 @@ export const evaluateJevPositionManagement = (input: {
           positionHold = yield* Effect.fromResult(
             decideJevPositionHold({
               ...evidence,
+              ...(schedule.maximumHoldExitAt !== undefined && timeToExitMs < input.protocol.maximumQuoteAgeMs
+                ? { maximumHoldExitAt: schedule.maximumHoldExitAt }
+                : {}),
               authorityGenerationHash: input.authorityGenerationHash,
               source: {
                 manifest: pricing.manifest,
@@ -1033,41 +1037,47 @@ export const evaluateJevPositionManagement = (input: {
       }),
       Effect.flatMap((management) =>
         Effect.gen(function* () {
-          if (
-            maximumHoldDueAt === undefined ||
-            maximumHoldEvidence === undefined ||
-            maximumHoldEvaluatedAt === undefined
-          )
-            return management
+          if (maximumHold === undefined) return management
+          const { schedule, evidence } = maximumHold
+          const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
           const checkedAt = yield* currentUtcInstant
-          if (Date.parse(checkedAt) >= Date.parse(maximumHoldDueAt)) {
-            yield* Effect.logInfo('Jev holding deadline reached').pipe(
+          if (checkedAt >= (schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt)) {
+            const remainingMs = Date.parse(schedule.maximumHoldDueAt) - Date.parse(checkedAt)
+            const freshUntil = jevBrokerEvidenceFreshUntilMs(evidence.portfolio.brokerState)
+            yield* Effect.logInfo(
+              remainingMs > 0 ? 'Jev timed exit window opened' : 'Jev holding deadline reached',
+            ).pipe(
               Effect.annotateLogs({
                 cycleId: input.cycle.identity.cycleId,
-                maximumHoldDueAt,
+                ...timing,
                 checkedAt,
-                deadlineOverrunMs: Date.parse(checkedAt) - Date.parse(maximumHoldDueAt),
-                brokerEvidenceFreshUntil: utcInstantFromEpochMillis(
-                  jevBrokerEvidenceFreshUntilMs(maximumHoldEvidence.portfolio.brokerState),
-                ),
+                remainingBudgetMs: Math.max(0, remainingMs),
+                deadlineOverrunMs: Math.max(0, -remainingMs),
+                brokerEvidenceFreshUntil: utcInstantFromEpochMillis(freshUntil),
               }),
             )
-            if (Date.parse(checkedAt) >= jevBrokerEvidenceFreshUntilMs(maximumHoldEvidence.portfolio.brokerState))
+            if (Date.parse(checkedAt) >= freshUntil)
               return {
                 _tag: 'Wait' as const,
                 details: {
                   waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' as const,
-                  maximumHoldDueAt,
-                  maximumHoldEvaluatedAt,
+                  ...timing,
                 },
               }
             return {
               _tag: 'Exit' as const,
-              target: yield* Effect.fromResult(decideJevExit({ ...maximumHoldEvidence, observedAt: checkedAt })),
+              target: yield* Effect.fromResult(
+                decideJevExit({
+                  ...evidence,
+                  ...(remainingMs > 0 ? { maximumHoldExitAt: schedule.maximumHoldExitAt } : {}),
+                  observedAt: checkedAt,
+                  trigger: { reason: JevExitReason.MaximumHold },
+                }),
+              ),
             }
           }
           return management._tag === 'Wait'
-            ? { ...management, details: { ...management.details, maximumHoldDueAt, maximumHoldEvaluatedAt } }
+            ? { ...management, details: { ...management.details, ...timing } }
             : management
         }),
       ),

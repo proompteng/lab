@@ -150,9 +150,14 @@ describe('paper execution observations', () => {
       observePaperExecution(binding, snapshot, [{ ...filled, status: 'partially_filled', filled_qty: '2' }], observedAt)
         .state,
     ).toBe(PaperExecutionState.Pending)
-    expect(
-      observePaperExecution(binding, snapshot, [{ ...filled, status: 'expired', filled_qty: '2' }], observedAt).state,
-    ).toBe(PaperExecutionState.Incomplete)
+    const expired = { ...filled, status: 'expired', filled_qty: '2' }
+    const partial = { ...snapshot, positions: [{ ...filledSnapshot.positions[0], qty: '2', qty_available: '2' }] }
+    expect(observePaperExecution(binding, partial, [expired], observedAt).state).toBe(PaperExecutionState.Incomplete)
+    for (const mismatch of [snapshot, filledSnapshot, { ...partial, openOrders: [filled] }])
+      expect(observePaperExecution(binding, mismatch, [expired], observedAt).state).toBe(PaperExecutionState.Unresolved)
+    expect(observePaperExecution(binding, filledSnapshot, [{ ...filled, status: 'canceled' }], observedAt).state).toBe(
+      PaperExecutionState.Unresolved,
+    )
   })
 
   test('unknown or contradictory order history never reports an exact filled-order total', () => {

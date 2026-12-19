@@ -9,6 +9,7 @@ describeNativeJevPostgres((postgres) => {
   test.each([
     'fee-source',
     'recovery',
+    'timed-recovery',
     'protection-committed-ack-loss',
     'protection-receipt-missing',
     'protection-native-tp-keeps-coverage',

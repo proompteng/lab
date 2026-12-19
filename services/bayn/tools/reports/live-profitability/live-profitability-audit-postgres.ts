@@ -10,7 +10,7 @@ import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/s
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
-import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
+import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, strictParseOptions } from '@/src/schemas'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
@@ -65,6 +65,10 @@ const StoredOrder = Schema.Struct({
 })
 const { positions: PositionRows, ...reconciliationFields } = Session.fields.reconciliation.members[0].fields
 const ReconciliationCut = Schema.Struct({ id: nullableId, ...reconciliationFields })
+const SessionCut = Schema.Struct({
+  ...ReconciliationCut.fields,
+  lateReplacementAt: Schema.NullOr(UtcSourceTimestampSchema),
+})
 type Calendar = NonNullable<typeof Calendar.Type>
 
 class AuditScopeError extends Data.TaggedError('AuditScopeError')<{ readonly message: string }> {}
@@ -332,6 +336,84 @@ const readController = (
     }
   })
 
+const readReconciliationCut = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  { startAt, endAt }: typeof CutRow.Type,
+  closeAt: string | undefined,
+) =>
+  Effect.gen(function* () {
+    const [cut] = yield* sql`
+      WITH latest AS (
+        SELECT account_id, account_event_id, position_snapshot_id, reconciled_at, status, discrepancies
+        FROM reconciliations WHERE account_id=${account} AND reconciled_at>=${startAt} AND reconciled_at<${endAt}
+        ORDER BY reconciled_at DESC,reconciliation_id COLLATE "C" DESC LIMIT 1
+      )
+      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
+        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
+        p.position_count AS "positionCount",
+        (r.account_event_id IS NOT NULL AND gap.covered) AS "coversActivity",
+        CASE WHEN r.account_event_id IS NOT NULL AND gap.only_replacements
+          THEN to_char(gap.last_seen AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS "lateReplacementAt"
+      FROM latest r LEFT JOIN position_snapshots p
+        ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
+      CROSS JOIN LATERAL (
+        SELECT count(*)=0 AS covered, max(e.observed_at) AS last_seen,
+          bool_and((e.event_kind='ORDER' AND e.observed_at>=${endAt}
+            AND o.status='REPLACED' AND o.filled_quantity_atoms=0) IS TRUE) AS only_replacements
+        FROM broker_events e
+        LEFT JOIN accounting_receipts receipt ON receipt.broker_event_id=e.event_id
+        LEFT JOIN orders o USING (account_id,event_id)
+        WHERE e.account_id=r.account_id AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
+          AND ((e.event_kind IN ('ORDER','FILL') AND e.observed_at>r.reconciled_at)
+            OR (e.event_kind='FILL' AND (e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at)))
+      ) gap
+    `.pipe(read(SessionCut))
+    if (cut === undefined) return undefined
+    const { lateReplacementAt, ...day } = cut
+    if (
+      lateReplacementAt === null ||
+      !day.exact ||
+      day.positionCount !== 0 ||
+      closeAt === undefined ||
+      day.positionsAt === null ||
+      day.positionsAt < closeAt ||
+      day.positionsAt > day.at
+    )
+      return day
+
+    const [proof] = yield* sql`
+      WITH latest AS (
+        SELECT account_id, account_event_id, position_snapshot_id, reconciled_at, status, discrepancies
+        FROM reconciliations WHERE account_id=${account}
+          AND reconciled_at >= ((${date}::date + 1)::timestamp AT TIME ZONE 'America/New_York')
+          AND reconciled_at < ((${date}::date + 1 + TIME '09:30') AT TIME ZONE 'America/New_York')
+          AND reconciled_at <= transaction_timestamp()
+        ORDER BY reconciled_at DESC,reconciliation_id COLLATE "C" DESC LIMIT 1
+      )
+      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
+        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
+        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
+        p.position_count AS "positionCount",
+        (p.observed_at BETWEEN ${lateReplacementAt}::timestamptz AND r.reconciled_at
+          AND NOT EXISTS (
+            SELECT 1 FROM broker_events e WHERE e.account_id=r.account_id AND e.event_kind IN ('ORDER','FILL')
+              AND e.occurred_at BETWEEN ${endAt} AND r.reconciled_at
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM broker_fee_accounting f WHERE f.account_id=r.account_id AND f.fee_date=${date}::date
+              AND (f.posted_at IS NULL OR f.posted_at>r.reconciled_at OR f.first_observed_at>r.reconciled_at)
+          )) AS "coversActivity"
+      FROM latest r
+      JOIN account_snapshots a ON a.account_id=r.account_id AND a.event_id=r.account_event_id
+      JOIN position_snapshots p ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
+      WHERE a.cash_micros=a.equity_micros AND p.position_count=0
+    `.pipe(read(ReconciliationCut))
+    return proof?.exact && proof.coversActivity ? proof : day
+  })
+
 const readSession = (
   sql: PgClient.PgClient,
   account: string,
@@ -472,22 +554,7 @@ const readSession = (
         AND e.occurred_at>=${startAt}::timestamptz - interval '4 days'
       ORDER BY e.occurred_at DESC,e.source_sequence DESC LIMIT 1
     `.pipe(read(Schema.Struct({ equity: Session.fields.openingEquityMicros })))
-    const [reconciliationCut] = yield* sql`
-      SELECT p.snapshot_id AS id,to_char(r.reconciled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
-        to_char(p.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "positionsAt",
-        (r.status='EXACT' AND jsonb_array_length(r.discrepancies)=0) AS exact,
-        p.position_count AS "positionCount",
-        (r.account_event_id IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM broker_events e LEFT JOIN accounting_receipts receipt ON receipt.broker_event_id=e.event_id
-          WHERE e.account_id=${account} AND e.occurred_at>=${startAt} AND e.occurred_at<${endAt}
-            AND ((e.event_kind IN ('ORDER','FILL') AND e.observed_at>r.reconciled_at)
-              OR (e.event_kind='FILL' AND (e.occurred_at>p.observed_at OR receipt.recorded_at>r.reconciled_at)))
-        )) AS "coversActivity"
-      FROM reconciliations r LEFT JOIN position_snapshots p
-        ON p.account_id=r.account_id AND p.snapshot_id=r.position_snapshot_id
-      WHERE r.account_id=${account} AND r.reconciled_at>=${startAt} AND r.reconciled_at<${endAt}
-      ORDER BY r.reconciled_at DESC,r.reconciliation_id COLLATE "C" DESC LIMIT 1
-    `.pipe(read(ReconciliationCut))
+    const reconciliationCut = yield* readReconciliationCut(sql, account, date, { startAt, endAt }, calendar?.closeAt)
     let reconciliation: typeof Session.fields.reconciliation.Type = null
     if (reconciliationCut !== undefined) {
       const { id, ...bound } = reconciliationCut
@@ -539,10 +606,11 @@ const readSession = (
       ORDER BY o.content_hash
     `.pipe(readBrokerKeys)
 
+    const sessionEnd = endAt.toISOString()
     return {
       date,
       dayStartAt: startAt.toISOString(),
-      asOf: endAt.toISOString(),
+      asOf: reconciliation !== null && reconciliation.at > sessionEnd ? reconciliation.at : sessionEnd,
       calendar: calendar ?? null,
       openingEquityMicros: equity?.equity ?? null,
       openingPositions,

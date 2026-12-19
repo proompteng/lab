@@ -40,6 +40,7 @@ import {
 import { brokerReadBackoffUntil } from './poll-budget'
 import {
   AssetReadPurpose,
+  OrderCollection,
   ResponseHeadersSchema,
   decodeAccount,
   decodeAccountConfiguration,
@@ -172,12 +173,20 @@ const isolatedReadRetry = Context.Reference<boolean>('@proompteng/bayn/IsolatedR
 const isHeaderTimeout = (error: HttpClientError.HttpClientError) =>
   error.reason._tag === 'TransportError' && Cause.isTimeoutError(error.reason.cause)
 
-const boundedRead = (client: HttpClient.HttpClient) =>
-  HttpClient.transformResponse(client.pipe(HttpClient.timeout(readAttemptTimeoutMs)), (attempt) => {
+type RetryPolicy = 'order-history' | 'entry-asset' | 'ordinary'
+
+const retryingRead = (client: HttpClient.HttpClient, timeoutMs: number, retryAttempts: number, policy: RetryPolicy) => {
+  // Shorter whole-read deadlines own cancellation. An equal attempt timer can race them into another retry.
+  const initial = timeoutMs > readAttemptTimeoutMs ? HttpClient.timeout(client, readAttemptTimeoutMs) : client
+  const shareHistoryHeaderBudget = policy === 'order-history' && retryAttempts > 1
+  const retry = shareHistoryHeaderBudget ? client : initial
+  const attempts = HttpClient.makeWith((request) => {
     // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
     let stalled = false
     return Effect.suspend(() =>
-      stalled ? attempt.pipe(Effect.provideService(isolatedReadRetry, true)) : attempt,
+      stalled
+        ? retry.postprocess(request).pipe(Effect.provideService(isolatedReadRetry, true))
+        : initial.postprocess(request),
     ).pipe(
       Effect.tapError((error) =>
         Effect.sync(() => {
@@ -185,7 +194,17 @@ const boundedRead = (client: HttpClient.HttpClient) =>
         }),
       ),
     )
-  })
+  }, client.preprocess).pipe(
+    HttpClient.retryTransient({
+      times: retryAttempts,
+      ...(policy === 'entry-asset' ? { schedule: assetReadRetrySchedule } : {}),
+    }),
+  )
+  const headerBudgetMs = readAttemptTimeoutMs * (retryAttempts + 1)
+  return shareHistoryHeaderBudget && timeoutMs > headerBudgetMs
+    ? HttpClient.timeout(attempts, headerBudgetMs)
+    : attempts
+}
 
 const executeMarketCalendarHeaders = (
   client: HttpClient.HttpClient,
@@ -352,21 +371,15 @@ export const make = (connection: BrokerConnection) =>
       decoder: (input: unknown) => Result.Result<A, E>,
       {
         timeoutMs = connection.operationTimeoutMs,
-        respectAssetQuota = false,
-      }: { readonly timeoutMs?: number; readonly respectAssetQuota?: boolean } = {},
+        retryPolicy = 'ordinary',
+      }: { readonly timeoutMs?: number; readonly retryPolicy?: RetryPolicy } = {},
     ): Effect.Effect<ReadResult<A> & { readonly diagnostic?: ReadDiagnostic }, BrokerReadError> => {
-      // A shorter whole-read deadline owns cancellation; an equal attempt timer can race it into another retry.
       const client =
         operation === 'market-calendar'
           ? undefined
-          : (timeoutMs > readAttemptTimeoutMs ? boundedRead(baseClient) : baseClient).pipe(
-              HttpClient.retryTransient({
-                times: connection.retryAttempts,
-                ...(respectAssetQuota ? { schedule: assetReadRetrySchedule } : {}),
-              }),
-            )
+          : retryingRead(baseClient, timeoutMs, connection.retryAttempts, retryPolicy)
       return Effect.gen(function* () {
-        if (respectAssetQuota) {
+        if (retryPolicy === 'entry-asset') {
           const notBefore = yield* Ref.get(assetReadNotBefore)
           if ((yield* Clock.currentTimeMillis) < notBefore)
             return yield* new BrokerReadError({
@@ -400,7 +413,7 @@ export const make = (connection: BrokerConnection) =>
           ),
         )
         const retryNotBefore =
-          respectAssetQuota && response.status === 429
+          retryPolicy === 'entry-asset' && response.status === 429
             ? yield* Clock.currentTimeMillis.pipe(
                 Effect.flatMap((now) =>
                   Ref.updateAndGet(assetReadNotBefore, (current) =>
@@ -597,7 +610,7 @@ export const make = (connection: BrokerConnection) =>
       decodeInput('asset-by-symbol', decodeAssetSymbol, symbol, 'invalid Alpaca asset symbol').pipe(
         Effect.flatMap((decoded) =>
           readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
-            respectAssetQuota: purpose === AssetReadPurpose.EntryEligibility,
+            retryPolicy: purpose === AssetReadPurpose.EntryEligibility ? 'entry-asset' : 'ordinary',
           }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
@@ -623,7 +636,16 @@ export const make = (connection: BrokerConnection) =>
 
     const orders = (query: OrdersQuery = {}) =>
       decodeInput('orders', decodeOrdersQuery, query, 'invalid Alpaca orders query').pipe(
-        Effect.flatMap((decoded) => readResponse('orders', ordersUrl(connection, decoded), decodeOrders)),
+        Effect.flatMap((decoded) =>
+          readResponse('orders', ordersUrl(connection, decoded), decodeOrders, {
+            retryPolicy:
+              decoded.status === OrderCollection.All &&
+              decoded.direction === SortDirection.Descending &&
+              decoded.until !== undefined
+                ? 'order-history'
+                : 'ordinary',
+          }),
+        ),
         Effect.flatMap((result) =>
           normalizeRead(
             'orders',
