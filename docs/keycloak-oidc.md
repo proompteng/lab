@@ -51,6 +51,15 @@ the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and th
 `https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback` (and
 `mcp:agents-shell/callback`).
 
+### Gemini client (`agents-shell-gemini`)
+
+The same bootstrap job reconciles a confidential PKCE (`S256`) client `agents-shell-gemini` for Google Gemini
+Developer Mode / Connected Apps (`argocd/applications/keycloak/agents-shell-gemini-client-sealedsecret.yaml`). It
+shares the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and the `agents-shell.read`,
+`agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, with callbacks restricted to Google's
+official Connected Apps OAuth redirect URIs (`https://oauth-redirect*.googleusercontent.com/{r,a}/*` and
+`https://vertexaisearch.cloud.google.com/oauth-redirect`) and web origin `https://gemini.google.com`.
+
 ### Local workstation client (`agents-shell-local`)
 
 The same bootstrap job also reconciles a public PKCE (`S256`) client `agents-shell-local` for local workstation MCP
