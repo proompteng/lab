@@ -1,4 +1,4 @@
-import { Result, Schema } from 'effect'
+import { BigDecimal, Result, Schema } from 'effect'
 
 import { OrderStatus } from '@/src/broker/alpaca/model'
 import { canonicalHashV1Result } from '@/src/hash'
@@ -206,6 +206,57 @@ const pending = new Set<string>([
   OrderStatus.Held,
 ])
 
+export const reconciledShortfalls = (
+  binding: PaperExecutionBinding,
+  orders: readonly PaperOrderObservation[],
+  snapshot: Snapshot,
+) => {
+  if (
+    snapshot.account.id !== binding.accountId ||
+    snapshot.openOrders.length > 0 ||
+    orders.length !== binding.orders.length
+  )
+    return null
+  const expected = new Map(binding.initialPositions.map(({ symbol, qty }) => [symbol, quantity(qty)]))
+  const unfilled = []
+  for (const [index, request] of binding.orders.entries()) {
+    const order = orders[index]
+    if (
+      order.clientOrderId !== request.client_order_id ||
+      order.symbol !== request.symbol ||
+      order.requestedQty !== request.qty ||
+      !Schema.is(Decimal)(order.filledQty)
+    )
+      return null
+    const filled = quantity(order.filledQty)
+    const remainder = quantity(request.qty) - filled
+    if (
+      filled < 0n ||
+      remainder < 0n ||
+      order.state !== (remainder > 0n ? PaperExecutionState.Incomplete : PaperExecutionState.Filled)
+    )
+      return null
+    expected.set(request.symbol, (expected.get(request.symbol) ?? 0n) + filled * (request.side === Side.Buy ? 1n : -1n))
+    if (remainder > 0n)
+      unfilled.push({
+        symbol: request.symbol,
+        side: request.side,
+        requestedQty: request.qty,
+        filledQty: order.filledQty,
+        unfilledQty: BigDecimal.format(BigDecimal.make(remainder, 18)),
+      })
+  }
+  const actual = new Map(snapshot.positions.map(({ symbol, qty }) => [symbol, quantity(qty)]))
+  if (
+    actual.size !== snapshot.positions.length ||
+    [...new Set([...expected.keys(), ...actual.keys()])].some(
+      (symbol) => (expected.get(symbol) ?? 0n) !== (actual.get(symbol) ?? 0n),
+    )
+  )
+    return null
+  return unfilled
+}
+
 export const observePaperExecution = (
   binding: PaperExecutionBinding,
   snapshot: Snapshot,
@@ -322,24 +373,12 @@ export const observePaperExecution = (
         ? PaperExecutionState.Incomplete
         : PaperExecutionState.Filled
   let reason: string | undefined
-  if (state === PaperExecutionState.Filled) {
-    const expected = new Map(binding.initialPositions.map(({ symbol, qty }) => [symbol, quantity(qty)]))
-    for (const request of binding.orders)
-      expected.set(
-        request.symbol,
-        (expected.get(request.symbol) ?? 0n) + quantity(request.qty) * (request.side === Side.Buy ? 1n : -1n),
-      )
-    const actual = new Map(decodedPositions.success.map(({ symbol, qty }) => [symbol, quantity(qty)]))
-    if (
-      snapshot.openOrders.length > 0 ||
-      actual.size !== snapshot.positions.length ||
-      [...new Set([...expected.keys(), ...actual.keys()])].some(
-        (symbol) => (expected.get(symbol) ?? 0n) !== (actual.get(symbol) ?? 0n),
-      )
-    ) {
-      state = PaperExecutionState.Unresolved
-      reason = 'Filled orders lack matching position quantities or the account still has open orders'
-    }
+  if (
+    (state === PaperExecutionState.Filled || state === PaperExecutionState.Incomplete) &&
+    reconciledShortfalls(binding, orders, snapshot) === null
+  ) {
+    state = PaperExecutionState.Unresolved
+    reason = 'Terminal orders lack matching fill or position quantities or the account still has open orders'
   }
   return {
     schemaVersion: 'bayn.paper-execution-observation.v1',
