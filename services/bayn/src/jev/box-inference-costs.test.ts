@@ -24,7 +24,7 @@ import {
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 
-const request = entryEvaluationRequestFixture()
+const request = entryEvaluationRequestFixture('2026-12-18T15:00:32.000Z')
 const completion = entryCompletionFixture(request)
 const receipt = Result.getOrThrow(
   makeJevEvaluationReceipt(request, {
@@ -38,7 +38,7 @@ const receipt = Result.getOrThrow(
 const checkpoint = stagedCheckpointFixture(request)
 const source = (): InferenceExpenseSource => ({
   accountId: 'box-cost-test',
-  sessionDate: '2026-10-25',
+  sessionDate: '2026-12-18',
   asOf: request.expiresAt,
   requestId: request.requestId,
   cycleId: request.cycleId,
@@ -72,7 +72,7 @@ const report = (row: InferenceExpenseSource) => {
   return Result.getOrThrow(makeInferenceCostReport(decoded, inferenceExpenseRateCard))
 }
 
-test('current Box completion prices exactly CHART and JEV against the 1.14 tariff', () => {
+test('current Box completion prices exactly CHART and JEV against the 1.16 tariff', () => {
   const row = source()
   const result = report(row)
   expect(result.requests).toHaveLength(2)
@@ -80,7 +80,7 @@ test('current Box completion prices exactly CHART and JEV against the 1.14 tarif
     InferenceStage.Jev,
     InferenceStage.Chart,
   ])
-  expect(result.requests.every((line) => line.model === 'jev-1.14.0')).toBe(true)
+  expect(result.requests.every((line) => line.model === 'jev-1.16.0')).toBe(true)
   expect(result.unknownUsageCount).toBe(0)
   const quotes = Result.getOrThrow(makeInferenceExpenseQuotes(row, inferenceExpenseRateCard))
   expect(quotes).toHaveLength(2)
@@ -130,7 +130,7 @@ test('a late final judgment retains its frozen unknown prefix and charges each a
   expect(Result.getOrThrow(buildInferenceExpensePlan(all)).transfers).toHaveLength(2)
 })
 
-test('a v40 checkpoint refuses a validly sealed BASE_START claim or skip', () => {
+test('a v50 checkpoint refuses a validly sealed BASE_START claim or skip', () => {
   const chart = checkpoint.claims[0]
   const terminal = checkpoint.terminals[0]
   if (chart === undefined || terminal === undefined) throw new Error('Missing Box checkpoint')
@@ -140,7 +140,7 @@ test('a v40 checkpoint refuses a validly sealed BASE_START claim or skip', () =>
       ...material,
       stage: 'BASE_START',
       predecessorHash: terminal.terminalHash,
-      selectedEnd: 'bar_2026-10-25T06:58:00.000Z',
+      selectedEnd: 'bar_2026-12-18T14:58:00.000Z',
     }),
   )
   expect(

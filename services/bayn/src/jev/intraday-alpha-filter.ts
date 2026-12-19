@@ -133,12 +133,6 @@ export const timedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy =
   postStopCooldownMs: 900_000,
 })
 
-/**
- * Profitability-hardened timed-cooldown variant for `v50`: closes the `[0.00, 0.25)` (`[0, 2500)` bps)
- * micro-target reward-to-risk loophole exposed by Dec 14-18 live `v49` execution (32 trades, avg RR 0.19,
- * -$46.72 net) by excluding the entire sub-0.50 interval `[0, 5000)` bps while preserving `RR >= 0.50`
- * (`+$248.13` on `[0.50, 0.70)`), short displayed bid-depth >= 90%, and 15-minute same-side post-stop cooldown.
- */
 export const floor50TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
   ...timedCooldownIntradayAlphaFilterPolicy,
   excludedModeledRewardRiskMinInclusiveBps: 0,

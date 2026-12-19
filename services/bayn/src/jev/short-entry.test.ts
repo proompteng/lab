@@ -206,6 +206,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...input,
+        model: input.protocol.model,
         proposals,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },
       }),
@@ -260,6 +261,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...input,
+        model: input.protocol.model,
         proposals,
         symmetric: true,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },
@@ -471,6 +473,7 @@ describe('native JeV equity shorts', () => {
     const prepared = Result.getOrThrow(
       makeNativeEntryJudgmentRequest({
         ...v41Input,
+        model: v41Input.protocol.model,
         proposals,
         symmetric: true,
         numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },

@@ -453,7 +453,7 @@ const hashJevBatchQuestionSet = (
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
             : hasCompositeEntryProtocol(protocol)
-              ? compositeEntryJudgmentPolicy
+              ? { ...compositeEntryJudgmentPolicy, model: protocol.model }
               : hasRiskSymmetryProtocol(protocol)
                 ? {
                     ...symmetricEntryJudgmentPolicy,

@@ -3,7 +3,7 @@ import { Result, Schema } from 'effect'
 import { makeStrategyProtocolHashResult } from '../../contracts'
 import { canonicalHashV1Result, sha256 } from '../../hash'
 import { MarketKind } from '../../instruments'
-import { JevContractError, jevModel } from '../../jev/contract'
+import { JevContractError, retainedJevModelV49 } from '../../jev/contract'
 import { retainedEquityMarketProfile } from '../../jev/markets'
 import { JevProtocolSchema, type JevProtocolMaterial } from '../../jev/protocol'
 import { IntradayBenchmarkEvidencePolicy, type IntradaySnapshotQuery } from '../../market-data/intraday/model'
@@ -110,7 +110,7 @@ export const intradayAlphaDefinition = Object.freeze({
   }),
   catalystVeto: Object.freeze({
     enabled: false,
-    model: jevModel,
+    model: retainedJevModelV49,
     vetoThreshold: 0.85,
     maxCandidatesPerSide: 4,
   }),

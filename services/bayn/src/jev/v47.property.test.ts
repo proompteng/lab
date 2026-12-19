@@ -223,6 +223,7 @@ test('property: both PNG stages fit the transport budgets with every admissible 
     const visual = Result.getOrThrow(buildChartJevRequest({ chart, funding, protocol: input.protocol }))
     const stage2 = Result.getOrThrow(
       makeCompositeEntryJudgmentRequest({
+        model: input.protocol.model,
         chart,
         assessments,
         proposals,

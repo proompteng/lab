@@ -3,12 +3,12 @@ import { Result, Schema } from 'effect'
 import { OrderType, PositionSide, type Order } from '../broker/alpaca/model'
 import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
 import { canonicalHashV1Result } from '../hash'
-import { isJevProtocolV50 } from '../jev/protocol-features'
+import { isJevProtocolV51 } from '../jev/protocol-features'
 import {
   be30BufferBps,
   be30LimitSlippageBps,
   be30Policy,
-  v50ProtectiveStopLimitSlippageBps,
+  v51ProtectiveStopLimitSlippageBps,
 } from '../jev/v47-equity-policy'
 import { Sha256Schema, StrictNonEmptyStringSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { DynamicExitSnapshotSchema, evaluateDynamicExitPolicy, type DynamicExitSnapshot } from './dynamic-exit-policy'
@@ -27,13 +27,13 @@ export const be30Config = Object.freeze({
   maxQuoteAgeMs: be30Policy.maximumEvidenceAgeMs,
 } as const)
 
-export const v50Be30Config = Object.freeze({
+export const v51Be30Config = Object.freeze({
   ...be30Config,
-  limitSlippageBps: v50ProtectiveStopLimitSlippageBps,
+  limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
 } as const)
 
 export const be30ConfigForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV50(protocol) ? v50Be30Config : be30Config
+  isJevProtocolV51(protocol) ? v51Be30Config : be30Config
 
 export const be30CostBuffer = (price: bigint) => (price * BigInt(be30BufferBps) + 9_999n) / 10_000n
 
@@ -51,7 +51,7 @@ const Basis = Schema.Struct({
   parentBrokerOrderId: StrictNonEmptyStringSchema,
   profitBrokerOrderId: StrictNonEmptyStringSchema,
   profitClientOrderId: StrictNonEmptyStringSchema,
-  limitSlippageBps: Schema.optionalKey(Schema.Literals([be30LimitSlippageBps, v50ProtectiveStopLimitSlippageBps])),
+  limitSlippageBps: Schema.optionalKey(Schema.Literals([be30LimitSlippageBps, v51ProtectiveStopLimitSlippageBps])),
   snapshot: Schema.toEncoded(snapshotCodec),
 })
 
@@ -77,7 +77,7 @@ const planBe30 = (snapshot: DynamicExitSnapshot, limitSlippageBps: number = be30
       return yield* Result.fail('Invalid BE30 basis')
     const decision = yield* evaluateDynamicExitPolicy(be30Policy, snapshot)
     if (decision.kind !== 'RATCHET') return null
-    // Bind the protocol's sealed protective stop-limit collar (5 bps for v47/v49, 20 bps for v50).
+    // Bind the protocol's sealed protective stop-limit collar (5 bps through v50, 20 bps in the v51 study).
     const replaceInput = {
       ...identity,
       symbol,
@@ -100,7 +100,7 @@ const planBe30 = (snapshot: DynamicExitSnapshot, limitSlippageBps: number = be30
 export const makeBe30Command = (
   basis: Omit<typeof Basis.Type, 'snapshot' | 'schemaVersion' | 'limitSlippageBps'>,
   snapshot: DynamicExitSnapshot,
-  limitSlippageBps: typeof be30LimitSlippageBps | typeof v50ProtectiveStopLimitSlippageBps = be30LimitSlippageBps,
+  limitSlippageBps: typeof be30LimitSlippageBps | typeof v51ProtectiveStopLimitSlippageBps = be30LimitSlippageBps,
 ) =>
   Result.gen(function* () {
     const plan = yield* planBe30(snapshot, limitSlippageBps)

@@ -18,7 +18,7 @@ import { orderPrefix as canaryOrderPrefix } from '@/tools/macro-canary-runner/pl
 import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
 import { orderPrefix as coreOrderPrefix } from '@/tools/macro-etf-core-runner/planner'
 import { CanaryProfile, SleeveMode, Strategy } from '@/tools/multi-account-daily-sleeves/contract'
-import { jevV49ProtocolHash } from '@/tools/reports/scorecard/jev-v49'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
@@ -331,7 +331,12 @@ const ScorecardReceipt = Schema.Struct({
       Schema.Struct({
         ...Distribution.fields,
         cohort: Schema.Literal('JEV_V49'),
-        strategyProtocol: Schema.NullOr(Schema.Literal(jevV49ProtocolHash)),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V49.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V50'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V50.strategyProtocol)),
       }),
       Schema.Struct({
         ...Distribution.fields,
@@ -394,7 +399,7 @@ const ScorecardReceipt = Schema.Struct({
         card.qualificationSha256 === null &&
         card.registeredSessions === 0 &&
         card.cleanPaperSessions === 0),
-    { expected: 'Jev v49 scorecards cannot attest ETF qualification' },
+    { expected: 'Jev scorecards cannot attest ETF qualification' },
   ),
 )
 

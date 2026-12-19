@@ -8,7 +8,7 @@ import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './chart-assessments'
 import {
   JevContractError,
-  jevModel,
+  retainedJevModelV49,
   retainedJevModel,
   prepareJevRequest,
   type JevRequest,
@@ -109,7 +109,7 @@ export const retainedEntryJudgmentPolicy = {
 
 export const entryJudgmentPolicy = {
   ...retainedEntryJudgmentPolicy,
-  model: jevModel,
+  model: retainedJevModelV49,
   stateDefinition: entryEvidenceStateDefinition,
   evidenceInstructions:
     jevInstructions.entry +
@@ -139,7 +139,7 @@ export const symmetricEntryJudgmentPolicy = {
 }
 
 export const makeEntryJudgmentRequest = (input: {
-  readonly model?: JevRequest['model']
+  readonly model: JevRequest['model']
   readonly includeEquityObstruction?: boolean
   readonly numericalState: Readonly<Record<string, Schema.Json>>
   readonly chart: NativeChartEvidence
@@ -274,7 +274,7 @@ export const makeEntryJudgmentRequest = (input: {
         }
     }
     return yield* prepareJevRequest({
-      model: input.model ?? jevModel,
+      model: input.model,
       state: {
         schemaVersion:
           state.schemaVersion === 'bayn.jev-entry-state.v24'
