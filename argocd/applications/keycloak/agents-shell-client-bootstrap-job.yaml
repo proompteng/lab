@@ -53,6 +53,8 @@ spec:
               client_secret = require_env('AGENTS_SHELL_OIDC_CLIENT_SECRET')
               openwebui_client_id = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_ID')
               openwebui_client_secret = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET')
+              gemini_client_id = require_env('AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID')
+              gemini_client_secret = require_env('AGENTS_SHELL_GEMINI_OIDC_CLIENT_SECRET')
               local_client_id = require_env('AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID')
               resource_audience = require_env('AGENTS_SHELL_RESOURCE_AUDIENCE')
               chatgpt_username = require_env('AGENTS_SHELL_CHATGPT_USERNAME')
@@ -281,6 +283,41 @@ spec:
 
               reconcile_client(
                 {
+                  'clientId': gemini_client_id,
+                  'name': 'Gemini agents-shell',
+                  'description': 'Confidential OAuth client for the Google Gemini Connected Apps agents-shell MCP integration.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': False,
+                  'clientAuthenticatorType': 'client-secret',
+                  'secret': gemini_client_secret,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': [
+                    'https://oauth-redirect.googleusercontent.com/r/*',
+                    'https://oauth-redirect-sandbox.googleusercontent.com/r/*',
+                    'https://oauth-redirect-test.googleusercontent.com/r/*',
+                    'https://oauth-redirect.googleusercontent.com/a/*',
+                    'https://oauth-redirect-sandbox.googleusercontent.com/a/*',
+                    'https://oauth-redirect-test.googleusercontent.com/a/*',
+                    'https://vertexaisearch.cloud.google.com/oauth-redirect',
+                  ],
+                  'webOrigins': ['https://gemini.google.com'],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
+
+              reconcile_client(
+                {
                   'clientId': local_client_id,
                   'name': 'Local agents-shell',
                   'description': 'Public PKCE OAuth client for local workstation agents-shell MCP bridges.',
@@ -378,7 +415,7 @@ spec:
                 ensure_offline_access_role(local_user_id)
 
               print(
-                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, and {local_client_id} and user {chatgpt_username} in realm {realm}',
+                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, {gemini_client_id}, and {local_client_id} and user {chatgpt_username} in realm {realm}',
               )
               PY
           securityContext:
@@ -439,6 +476,16 @@ spec:
                 secretKeyRef:
                   name: keycloak-agents-shell-openwebui-client
                   key: AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET
+            - name: AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-agents-shell-gemini-client
+                  key: AGENTS_SHELL_GEMINI_OIDC_CLIENT_ID
+            - name: AGENTS_SHELL_GEMINI_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-agents-shell-gemini-client
+                  key: AGENTS_SHELL_GEMINI_OIDC_CLIENT_SECRET
             - name: AGENTS_SHELL_CHATGPT_PASSWORD
               valueFrom:
                 secretKeyRef:
