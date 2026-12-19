@@ -992,9 +992,9 @@ describe('complete open broker order capture', () => {
       stopPriceMicros: protection.stopPriceMicros,
       limitPriceMicros: protection.stopLimitPriceMicros,
     }
-    const source = (open: readonly Order[], legs: readonly Order[], direct = legs) =>
+    const source = (open: readonly Order[], legs: readonly Order[], direct = legs, entry: Order = parent) =>
       fixture({
-        orders: [{ ...parent, legs }],
+        orders: [{ ...entry, legs }],
         openOrders: open.map(f.standalone),
         orderById: (id) => {
           const response = direct.find((leg) => leg.brokerOrderId === id)
@@ -1058,6 +1058,28 @@ describe('complete open broker order capture', () => {
           ])
         }),
       )
+    },
+  )
+
+  test.each(['canceledAt', 'expiredAt', 'failedAt', 'replacedAt', 'filledAt'] as const)(
+    'rejects partial bracket evidence with %s even when the detail matches history',
+    async (field) => {
+      const { source, parent, profit, stop } = partialBracket('MU', 23, 15)
+      const terminal = { ...parent, [field]: at }
+      for (const { read } of [
+        source([terminal], [profit, stop], [profit, stop], terminal),
+        source([parent], [{ ...profit, [field]: at }, stop]),
+        source([parent], [profit, { ...stop, [field]: at }]),
+      ]) {
+        await run(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(at))
+            const capture = yield* makeBrokerObservationCapture()
+            const error = yield* capture(read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+            expect(error.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          }),
+        )
+      }
     },
   )
 
