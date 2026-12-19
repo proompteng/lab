@@ -17,6 +17,7 @@ import {
   evaluateModeledRewardRiskDeadZoneGate,
   evaluateSetupEligibilityGate,
   evaluateTimedPostStopCooldownGate,
+  floor50TimedCooldownIntradayAlphaFilterPolicy,
   intradayAlphaFilterPolicyHash,
   timedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
@@ -33,6 +34,27 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
     expect(timedHash).toMatch(/^[a-f0-9]{64}$/)
     expect(defaultIntradayAlphaFilterPolicyHash).not.toBe(timedHash)
     expect(Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedDefault))).toBe(defaultIntradayAlphaFilterPolicyHash)
+
+    const decodedFloor50 = Result.getOrThrow(
+      decodeIntradayAlphaFilterPolicy(floor50TimedCooldownIntradayAlphaFilterPolicy),
+    )
+    expect(decodedFloor50).toEqual(floor50TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 1_900n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(false)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 5_000n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(true)
   })
 
   it('rejects malformed policies (unsorted or duplicate setups, inverted RR bounds, out-of-range fields)', () => {

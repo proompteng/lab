@@ -13,8 +13,12 @@ import {
   selectCausalBenchmarkBarPair,
   type CrossAssetBenchmarkBar,
 } from './cross-asset-alpha-signal'
-import { timedCooldownIntradayAlphaFilterPolicy } from './intraday-alpha-filter'
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { sp100EntrySymbols } from '../strategy/intraday-market'
+import {
+  floor50TimedCooldownIntradayAlphaFilterPolicy,
+  timedCooldownIntradayAlphaFilterPolicy,
+} from './intraday-alpha-filter'
+import { hasCompositeEntryProtocol, isJevProtocolV50 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
@@ -22,6 +26,17 @@ export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPol
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
+export const v50ProtectiveStopLimitSlippageBps = 20
+export const v50CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
+
+export const protectiveStopLimitSlippageBps = (protocol: {
+  readonly schemaVersion: string
+  readonly maximumEntryLimitSlippageBps: number
+}): number => (isJevProtocolV50(protocol) ? v50ProtectiveStopLimitSlippageBps : protocol.maximumEntryLimitSlippageBps)
+
+export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
+  isJevProtocolV50(protocol) ? floor50TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
+
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
   maximumEvidenceAgeMs: defaultTradeAnchoredEntryPolicy.maximumQuoteAgeMs,
@@ -39,6 +54,22 @@ export const v47EquityPolicyHash = Result.getOrThrow(
       policy: be30Policy,
       bufferBps: be30BufferBps,
       limitSlippageBps: be30LimitSlippageBps,
+      evidence: 'contiguous-full-post-fill-bars.v1',
+    },
+    obstruction: 'two-strict-interior-wick-pivots.v1',
+  }),
+)
+
+export const v50EquityPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    sizing: v47RiskParityPolicy,
+    macro: neutralFallbackCrossAssetLeadLagPolicy,
+    pricing: defaultTradeAnchoredEntryPolicy,
+    filter: floor50TimedCooldownIntradayAlphaFilterPolicy,
+    exit: {
+      policy: be30Policy,
+      bufferBps: be30BufferBps,
+      limitSlippageBps: v50ProtectiveStopLimitSlippageBps,
       evidence: 'contiguous-full-post-fill-bars.v1',
     },
     obstruction: 'two-strict-interior-wick-pivots.v1',

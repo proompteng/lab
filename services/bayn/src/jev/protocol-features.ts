@@ -2,7 +2,9 @@ type Version = { readonly schemaVersion: string }
 
 export const isJevProtocolV45 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v45'
 export const isJevProtocolV46 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v46'
-export const hasVerifiedStopProtocol = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v49'
+export const isJevProtocolV50 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v50'
+export const hasVerifiedStopProtocol = (protocol: Version) =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v49' || isJevProtocolV50(protocol)
 export const hasCompositeEntryProtocol = (protocol: Version) =>
   protocol.schemaVersion === 'bayn.jev.protocol.v47' || hasVerifiedStopProtocol(protocol)
 

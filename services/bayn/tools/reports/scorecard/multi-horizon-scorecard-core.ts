@@ -869,7 +869,12 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       const shadow = sip.get(date)
       const critical: string[] = []
       const missing: string[] = []
-      const paperDate = session !== undefined || audit !== undefined || core !== undefined || canary !== undefined
+      const paperDate =
+        session !== undefined ||
+        audit !== undefined ||
+        core !== undefined ||
+        canary !== undefined ||
+        v3?.mode === Mode.PaperSubmit
       if (!jev && daily === undefined && paperDate && session === undefined)
         missing.push('No registered PAPER session calendar binding')
       const intraday = audit === undefined ? null : inspectIntradayAudit(audit, session, jev ? 'JEV_V49' : 'B0')
@@ -1071,7 +1076,7 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
             `- Macro V3 shadow: ${macroV3.freshness} (fresh sessions: ${macroV3.freshSessions}, stale receipts: ${macroV3.staleReceipts}).`,
           ]
         : [
-            `- Macro V3 shadow (${macroV3.freshness}, session ${macroV3.latest.executionSession}): equity ${centsDollars(macroV3.latest.equityCents)}, budget ${centsDollars(macroV3.latest.budgetCents)}, ${macroV3.latest.positionCount} broker positions / ${macroV3.latest.targetPositions.length} target sleeves, expected turnover ${pct(macroV3.latest.expectedTurnover)} (sleeve ${pct(macroV3.latest.expectedSleeveTurnover)}), vol scale ${macroV3.latest.volatilityScale.toFixed(3)}.`,
+            `- Macro V3 ${macroV3.latest.mode === Mode.PaperSubmit ? 'paper-submit' : 'shadow'} (${macroV3.freshness}, session ${macroV3.latest.executionSession}): equity ${centsDollars(macroV3.latest.equityCents)}, budget ${centsDollars(macroV3.latest.budgetCents)}, ${macroV3.latest.positionCount} broker positions / ${macroV3.latest.targetPositions.length} target sleeves, expected turnover ${pct(macroV3.latest.expectedTurnover)} (sleeve ${pct(macroV3.latest.expectedSleeveTurnover)}), vol scale ${macroV3.latest.volatilityScale.toFixed(3)}.`,
           ]
   const whole = equityKTranche?.latest?.wholeShares
   const equityKTrancheLine =
