@@ -74,6 +74,13 @@ class SessionView:
     close: np.ndarray  # (N, bar_index + 1) float32
     vwap: np.ndarray  # (N, bar_index + 1) float32
     volume: np.ndarray  # (N, bar_index + 1) float32
+    # Strictly prior-session read-only slices [0:day_index] (never include day_index or future sessions).
+    prior_dates: tuple[str, ...] = ()
+    prior_max_bars: np.ndarray | None = None  # (day_index,) int32
+    prior_open_px: np.ndarray | None = None  # (day_index, N) float32
+    prior_ohlcvw: np.ndarray | None = None  # (day_index, N, B, 5) float32
+    prior_volume: np.ndarray | None = None  # (day_index, N, B) float32
+    prior_eligible_mask: np.ndarray | None = None  # (day_index, N) bool
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,9 @@ class OneSlotReplayConfig:
     min_effective_rr_after_entry_gap: float = 1.2
     skip_early_closes: bool = True
     stress_bps_per_side: tuple[float, ...] = (1.0, 2.0, 5.0)
+    # 2026 effective-dated proxy fees applied uniformly across DEV 2019-2022 panels for forward
+    # apples-to-apples comparison (NOT historical 2019-2022 SEC/TAF tables; stress 1/2/5bp dominates).
+    fee_schedule_label: str = "alpaca-effective-dated-2026-10-12-proxy"
     sec_sell_bps: float = 0.206
     taf_sell_per_share_usd: float = 0.0
     cat_per_share_usd: float = 0.000003
@@ -347,6 +357,12 @@ def _make_session_view(
         close=_read_only_view(day_ohlcvw[:, :end, 3]),
         vwap=_read_only_view(day_ohlcvw[:, :end, 4]),
         volume=_read_only_view(day_vol[:, :end]),
+        prior_dates=panel.dates[:day_index],
+        prior_max_bars=_read_only_view(panel.max_bars[:day_index]),
+        prior_open_px=_read_only_view(panel.open_px[:day_index]),
+        prior_ohlcvw=_read_only_view(panel.ohlcvw[:day_index]),
+        prior_volume=_read_only_view(panel.volume[:day_index]),
+        prior_eligible_mask=_read_only_view(panel.eligible_mask[:day_index]),
     )
 
 

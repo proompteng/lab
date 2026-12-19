@@ -497,13 +497,18 @@ def test_adverse_collision_gaps_unpriced_exit_and_entry_guards() -> None:
     assert rep_late["totals"]["priced_trades_count"] == 0
     assert rep_late["totals"]["reason_counts"]["LAST_HOUR_NO_NEW_ENTRY"] == 1
 
-    # 5) Read-only causal slice enforcement
+    # 5) Read-only causal slice enforcement (intraday + strictly prior sessions)
     def mutating_signal(view: SessionView) -> list[SignalProposal]:
         assert not view.close.flags.writeable
         assert view.close.shape[1] == view.bar_index + 1
+        assert view.prior_ohlcvw is not None
+        assert not view.prior_ohlcvw.flags.writeable
+        assert view.prior_ohlcvw.shape[0] == view.day_index
+        assert len(view.prior_dates) == view.day_index
         return []
 
-    run_one_slot_replay(make_panel(p, v), mutating_signal, strategy_name="t", rules_hash="h")
+    rep_cfg = run_one_slot_replay(make_panel(p, v), mutating_signal, strategy_name="t", rules_hash="h")
+    assert rep_cfg["config"]["fee_schedule_label"] == "alpaca-effective-dated-2026-10-12-proxy"
 
 
 def test_dynamic_1m_panel_and_causality_verifier_and_cli(tmp_path: Path) -> None:
