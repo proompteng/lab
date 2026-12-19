@@ -21,7 +21,7 @@ import { JevObservationSchema } from './observation-contract'
 import { type JevManagedPortfolio, JevPortfolioSchema, JevPurpose, jevManagedExitPlan } from './portfolio'
 import type { JevStrategyExitPlan } from './strategy-exit-plan'
 import { JevProtocolSchema } from './protocol'
-import { isIntradayAlphaExitPlan, isShortExitPlan } from '../strategy/funded-exit-plan'
+import { isIntradayAlphaExitPlan, isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/constants'
 
 export enum JevExitReason {
@@ -48,6 +48,7 @@ export const JevPositionEvidenceSchema = Schema.Struct({
   portfolio: JevPortfolioSchema,
   observedAt: UtcInstantSchema,
   symbol: Schema.optionalKey(SymbolSchema),
+  maximumHoldExitAt: Schema.optionalKey(UtcInstantSchema),
 })
 export const JevExitEvidenceSchema = Schema.Struct({
   ...JevPositionEvidenceSchema.fields,
@@ -84,6 +85,26 @@ export const jevProtectiveStopCrossed = (
 }
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
   new Date(Date.parse(firstFillAt) + maximumHoldingMinutes * 60_000).toISOString()
+
+const maximumHoldExecutionLeadMs = 30_000
+export const jevMaximumHoldSchedule = (
+  firstFillAt: string,
+  plan: FundedEntryExitPlan,
+  protocol: { readonly schemaVersion?: string },
+): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } => {
+  const maximumHoldDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
+  if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v49' ||
+    (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4' &&
+      plan.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1')
+  )
+    return { maximumHoldDueAt }
+  return {
+    maximumHoldDueAt,
+    maximumHoldExitAt: new Date(Date.parse(maximumHoldDueAt) - maximumHoldExecutionLeadMs).toISOString(),
+  }
+}
+
 export const jevBrokerEvidenceFreshUntilMs = (state: {
   readonly account: { readonly observedAt: string }
   readonly positionsObservedAt: string
@@ -213,7 +234,16 @@ export const validateJevPositionEvidence = (evidence: Omit<JevExitEvidenceMateri
       now >= jevBrokerEvidenceFreshUntilMs(state)
     )
       return yield* invalid('Exit requires current position evidence for its strategy session')
-    return { portfolio, position, firstFill, entryPlan, now }
+    const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, entryPlan, protocol)
+    if (
+      evidence.maximumHoldExitAt !== undefined &&
+      (evidence.maximumHoldExitAt !== schedule.maximumHoldExitAt ||
+        evidence.observedAt >= schedule.maximumHoldDueAt ||
+        portfolio.exitRequestedAt !== null)
+    )
+      return yield* invalid('The timed exit must match the first fill and the original entry plan')
+    const exitAt = evidence.maximumHoldExitAt ?? schedule.maximumHoldDueAt
+    return { portfolio, position, entryPlan, now, exitAt }
   })
 
 /** A zero width is a real observation: the gap-aware open and prior close remain the bands. */
@@ -251,7 +281,9 @@ export const oppositeAlphaBandCrossed = (
 export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
     const { protocol, trigger } = evidence
-    const { portfolio, position, firstFill, entryPlan, now } = yield* validateJevPositionEvidence(evidence)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
+    if (evidence.maximumHoldExitAt !== undefined && trigger.reason !== JevExitReason.MaximumHold)
+      return yield* invalid('Only a timed exit can carry a holding execution window')
     let commitDeadlineAt = new Date(now + protocol.maximumQuoteAgeMs).toISOString()
     switch (trigger.reason) {
       case JevExitReason.ProtectionReleased:
@@ -259,8 +291,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           return yield* invalid('Protection release requires a durable exit request or an accounted protective fill')
         break
       case JevExitReason.MaximumHold:
-        if (now < Date.parse(firstFill.occurredAt) + entryPlan.levels.maximumHoldingMinutes * 60_000)
-          return yield* invalid('Maximum holding time has not elapsed since the actual first fill')
+        if (now < Date.parse(exitAt)) return yield* invalid('The entry-bound timed exit is not due')
         break
       case JevExitReason.ProtectiveStop:
       case JevExitReason.ProfitTarget:
