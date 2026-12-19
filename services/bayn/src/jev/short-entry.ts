@@ -1,6 +1,11 @@
 import { Result, Schema } from 'effect'
 
-import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import {
+  equityAlphaFilterPolicyForProtocol,
+  equityRiskParityMode,
+  fundedRiskParityQuantity,
+  protectiveStopLimitSlippageBps,
+} from './v47-equity-policy'
 import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
@@ -32,7 +37,6 @@ import {
   IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
-  timedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import { chartPresenceIsAbsent } from './judgment-policy'
 import type { JevProtocolMaterial } from './protocol'
@@ -236,11 +240,8 @@ const evaluateShortProposalFunding = (input: {
 }) =>
   Result.gen(function* () {
     const { protocol, symbol, feeAt, askMicros, economics, stop, target } = input
-    const stopLimit = quantizeInstrumentPriceMicros(
-      symbol,
-      (stop * BigInt(10_000 + protocol.maximumEntryLimitSlippageBps)) / 10_000n,
-      'DOWN',
-    )
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
+    const stopLimit = quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + stopSlippageBps)) / 10_000n, 'DOWN')
     if (
       target <= 0n ||
       target >= BigInt(economics.minimumEntryPriceMicros) ||
@@ -511,7 +512,7 @@ const evaluateOptInShortProposal = (input: {
 
     const stopLimit = quantizeInstrumentPriceMicros(
       symbol,
-      (stop * BigInt(10_000 + protocol.maximumEntryLimitSlippageBps)) / 10_000n,
+      (stop * BigInt(10_000 + protectiveStopLimitSlippageBps(protocol))) / 10_000n,
       'DOWN',
     )
     if (target <= 0n || target >= minimumEntryPrice || stop <= minimumEntryPrice || stopLimit < stop) {
@@ -602,7 +603,7 @@ const evaluateOptInShortProposal = (input: {
           evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? feeAt,
           ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
         },
-        timedCooldownIntradayAlphaFilterPolicy,
+        equityAlphaFilterPolicyForProtocol(protocol),
       )
       if (!alphaDecision.admitted)
         return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone

@@ -1,4 +1,4 @@
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -94,7 +94,7 @@ export const jevMaximumHoldSchedule = (
 ): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } => {
   const maximumHoldDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
   if (
-    protocol.schemaVersion !== 'bayn.jev.protocol.v49' ||
+    !hasVerifiedStopProtocol({ schemaVersion: protocol.schemaVersion ?? '' }) ||
     (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4' &&
       plan.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1')
   )

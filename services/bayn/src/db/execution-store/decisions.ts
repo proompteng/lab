@@ -245,13 +245,29 @@ const orderSourceVersion = (sourceEventId: string, brokerOrderId: string) => {
   const raw = sourceEventId.slice(prefix.length)
   const match = orderSourceVersionPattern.exec(raw)
   if (match === null || match[1] === undefined) return undefined
+  const secondEpochMs = Date.parse(`${match[1]}Z`)
+  if (!Number.isFinite(secondEpochMs)) return undefined
   const fraction = match[2] ?? ''
+  const paddedFraction = fraction.padEnd(9, '0')
   return {
     raw,
     second: match[1],
     fraction,
-    canonical: `${match[1]}.${fraction.padEnd(9, '0')}Z`,
+    canonical: `${match[1]}.${paddedFraction}Z`,
+    epochNanos: BigInt(secondEpochMs) * 1_000_000n + BigInt(paddedFraction),
   }
+}
+
+const isCoarserPrecisionTimestampMatch = (
+  candidate: NonNullable<ReturnType<typeof orderSourceVersion>>,
+  retained: NonNullable<ReturnType<typeof orderSourceVersion>>,
+): boolean => {
+  if (candidate.fraction.length >= retained.fraction.length) return false
+  const unitNanos = 10n ** BigInt(9 - candidate.fraction.length)
+  const truncatedNanos = (retained.epochNanos / unitNanos) * unitNanos
+  if (candidate.epochNanos === truncatedNanos) return true
+  const remainderNanos = retained.epochNanos - truncatedNanos
+  return remainderNanos * 2n >= unitNanos && candidate.epochNanos === truncatedNanos + unitNanos
 }
 
 const isPrecisionEquivalentOrderVersion = (
@@ -265,9 +281,7 @@ const isPrecisionEquivalentOrderVersion = (
     retained === undefined ||
     candidate.canonical !== input.sourceTimestamp ||
     retained.canonical !== current.broker_updated_at ||
-    candidate.second !== retained.second ||
-    candidate.fraction.length >= retained.fraction.length ||
-    !retained.fraction.startsWith(candidate.fraction)
+    !isCoarserPrecisionTimestampMatch(candidate, retained)
   )
     return false
   const order = input.order
@@ -314,8 +328,20 @@ export const decideOrderVersion = (
   input: Extract<BrokerEventInput, { readonly _tag: 'Order' }>,
   current: CurrentOrderVersionRow | undefined,
 ): Result.Result<OrderVersionDecision, ExecutionStoreDecisionFailure> => {
-  if (current === undefined || current.broker_updated_at < input.sourceTimestamp)
+  if (current === undefined) return Result.succeed({ _tag: 'AcceptOrderVersion' })
+  if (current.broker_updated_at < input.sourceTimestamp) {
+    if (isPrecisionEquivalentOrderVersion(input, current))
+      return Result.succeed({
+        _tag: 'RetainEquivalentOrderVersion',
+        receipt: {
+          eventId: current.event_id,
+          sourceSequence: current.source_sequence,
+          deduplicated: true,
+          superseded: true,
+        },
+      })
     return Result.succeed({ _tag: 'AcceptOrderVersion' })
+  }
   if (current.broker_updated_at > input.sourceTimestamp)
     return Result.succeed({
       _tag: isPrecisionEquivalentOrderVersion(input, current)

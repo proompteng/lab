@@ -3,7 +3,13 @@ import { Result, Schema } from 'effect'
 import { OrderType, PositionSide, type Order } from '../broker/alpaca/model'
 import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
 import { canonicalHashV1Result } from '../hash'
-import { be30BufferBps, be30LimitSlippageBps, be30Policy } from '../jev/v47-equity-policy'
+import { isJevProtocolV50 } from '../jev/protocol-features'
+import {
+  be30BufferBps,
+  be30LimitSlippageBps,
+  be30Policy,
+  v50ProtectiveStopLimitSlippageBps,
+} from '../jev/v47-equity-policy'
 import { Sha256Schema, StrictNonEmptyStringSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { DynamicExitSnapshotSchema, evaluateDynamicExitPolicy, type DynamicExitSnapshot } from './dynamic-exit-policy'
 
@@ -21,6 +27,14 @@ export const be30Config = Object.freeze({
   maxQuoteAgeMs: be30Policy.maximumEvidenceAgeMs,
 } as const)
 
+export const v50Be30Config = Object.freeze({
+  ...be30Config,
+  limitSlippageBps: v50ProtectiveStopLimitSlippageBps,
+} as const)
+
+export const be30ConfigForProtocol = (protocol: { readonly schemaVersion: string }) =>
+  isJevProtocolV50(protocol) ? v50Be30Config : be30Config
+
 export const be30CostBuffer = (price: bigint) => (price * BigInt(be30BufferBps) + 9_999n) / 10_000n
 
 const snapshotCodec = Schema.toCodecJson(DynamicExitSnapshotSchema)
@@ -37,6 +51,7 @@ const Basis = Schema.Struct({
   parentBrokerOrderId: StrictNonEmptyStringSchema,
   profitBrokerOrderId: StrictNonEmptyStringSchema,
   profitClientOrderId: StrictNonEmptyStringSchema,
+  limitSlippageBps: Schema.optionalKey(Schema.Literals([be30LimitSlippageBps, v50ProtectiveStopLimitSlippageBps])),
   snapshot: Schema.toEncoded(snapshotCodec),
 })
 
@@ -49,7 +64,7 @@ export const Be30CommandSchema = Schema.Struct({
 })
 export type Be30Command = typeof Be30CommandSchema.Type
 
-const planBe30 = (snapshot: DynamicExitSnapshot) =>
+const planBe30 = (snapshot: DynamicExitSnapshot, limitSlippageBps: number = be30LimitSlippageBps) =>
   Result.gen(function* () {
     const { protection, entry, symbol, side } = snapshot
     const { identity, takeProfit } = protection
@@ -62,7 +77,7 @@ const planBe30 = (snapshot: DynamicExitSnapshot) =>
       return yield* Result.fail('Invalid BE30 basis')
     const decision = yield* evaluateDynamicExitPolicy(be30Policy, snapshot)
     if (decision.kind !== 'RATCHET') return null
-    // The live collar stays at the sealed five basis points, not a fixed dollar distance.
+    // Bind the protocol's sealed protective stop-limit collar (5 bps for v47/v49, 20 bps for v50).
     const replaceInput = {
       ...identity,
       symbol,
@@ -70,7 +85,7 @@ const planBe30 = (snapshot: DynamicExitSnapshot) =>
       currentStopPriceMicros: protection.stopPriceMicros,
       stopPriceMicros: decision.stopPriceMicros,
       takeProfitLimitPriceMicros: takeProfit.priceMicros,
-      limitSlippageBps: be30LimitSlippageBps,
+      limitSlippageBps,
     }
     const request = yield* buildAtomicStopReplaceRequest(replaceInput)
     return {
@@ -83,11 +98,12 @@ const planBe30 = (snapshot: DynamicExitSnapshot) =>
   })
 
 export const makeBe30Command = (
-  basis: Omit<typeof Basis.Type, 'snapshot' | 'schemaVersion'>,
+  basis: Omit<typeof Basis.Type, 'snapshot' | 'schemaVersion' | 'limitSlippageBps'>,
   snapshot: DynamicExitSnapshot,
+  limitSlippageBps: typeof be30LimitSlippageBps | typeof v50ProtectiveStopLimitSlippageBps = be30LimitSlippageBps,
 ) =>
   Result.gen(function* () {
-    const plan = yield* planBe30(snapshot)
+    const plan = yield* planBe30(snapshot, limitSlippageBps)
     if (plan === null) return null
     const { request } = plan
     return yield* Schema.decodeUnknownResult(
@@ -96,6 +112,7 @@ export const makeBe30Command = (
     )({
       ...basis,
       schemaVersion: 'bayn.jev-be30.v1',
+      ...(limitSlippageBps === be30LimitSlippageBps ? {} : { limitSlippageBps }),
       snapshot: yield* Schema.encodeResult(snapshotCodec)(snapshot),
       requestHash: request.requestHash,
       replacementClientOrderId: request.clientOrderId,
@@ -107,7 +124,7 @@ export const makeBe30Command = (
 export const reproduceBe30Plan = (command: Be30Command) =>
   Result.gen(function* () {
     const snapshot = yield* Schema.decodeUnknownResult(snapshotCodec, strictParseOptions)(command.snapshot)
-    const plan = yield* planBe30(snapshot)
+    const plan = yield* planBe30(snapshot, command.limitSlippageBps ?? be30LimitSlippageBps)
     if (
       plan === null ||
       command.validUntil <= snapshot.asOf ||
