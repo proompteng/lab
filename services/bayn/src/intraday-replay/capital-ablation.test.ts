@@ -14,7 +14,12 @@ import {
 } from '../jev/native.test-support'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
-import { defaultJevProtocolDocument, retainedJevProtocolV39Document, retainedJevProtocolV46Document, retainedJevProtocolV49Document } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV39Document,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
 import { cryptoMomentumFixture as cryptoMarketFixture } from '../testing/crypto-market-fixture'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import type { IntradayQuote } from '../market-data/intraday/model'
