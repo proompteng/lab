@@ -53,12 +53,23 @@ the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and th
 
 ### Gemini client (`agents-shell-gemini`)
 
-The same bootstrap job reconciles a confidential PKCE (`S256`) client `agents-shell-gemini` for Google Gemini
-Developer Mode / Connected Apps (`argocd/applications/keycloak/agents-shell-gemini-client-sealedsecret.yaml`). It
-shares the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and the `agents-shell.read`,
-`agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, with callbacks restricted to Google's
-official Connected Apps OAuth redirect URIs (`https://oauth-redirect*.googleusercontent.com/{r,a}/*` and
-`https://vertexaisearch.cloud.google.com/oauth-redirect`) and web origin `https://gemini.google.com`.
+The same bootstrap job reconciles a public PKCE (`S256`) client `agents-shell-gemini` (no client secret) for Google
+Gemini Developer Mode / Connected Apps. It shares the `agents-shell-audience` mapper
+(`https://agents-shell.proompteng.ai`) and the `agents-shell.read`, `agents-shell.write`, `agents-shell.admin`, and
+`offline_access` scopes, with callbacks restricted to Google's official Connected Apps OAuth redirect URIs
+(`https://oauth-redirect*.googleusercontent.com/{r,a}/*` and `https://vertexaisearch.cloud.google.com/oauth-redirect`)
+and web origin `https://gemini.google.com`.
+
+### OAuth 2.1 CIMD (Client ID Metadata Documents)
+
+Keycloak enables the `cimd` feature (`KC_FEATURES=cimd` in `argocd/applications/keycloak/keycloak.yaml`), advertising
+`client_id_metadata_document_supported: true` on
+`https://auth.proompteng.ai/realms/master/.well-known/oauth-authorization-server`. The bootstrap job reconciles the
+`agents-shell-cimd` realm client profile (`client-id-metadata-document` + `pkce-enforcer` with `auto-configure: true`)
+and policy (`client-id-uri` restricted to `https` URLs under trusted MCP client domains), registers
+`agents-shell.read`, `agents-shell.write`, and `agents-shell.admin` as realm default-optional client scopes, and
+attaches the `agents-shell-audience` mapper to those scopes so CIMD-issued access tokens carry
+`aud: https://agents-shell.proompteng.ai` while `agents-shell` continues enforcing its email/username allowlist.
 
 ### Local workstation client (`agents-shell-local`)
 
