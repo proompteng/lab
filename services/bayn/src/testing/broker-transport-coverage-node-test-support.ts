@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict'
 import * as Undici from '@effect/platform-node/Undici'
-import { Effect, Exit, Logger, Redacted, References, Result, Tracer } from 'effect'
+import { Effect, Exit, Logger, Metric, Redacted, References, Result, Tracer } from 'effect'
+import { PrometheusMetrics } from 'effect/observability'
 import { alpacaHttpLayer, make } from '../broker/alpaca/http'
 import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connection'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
+
+const metricSum = (metrics: string, name: string, labels: Readonly<Record<string, string>>): number => {
+  const lookaheads = Object.entries(labels)
+    .map(([key, value]) => `(?=[^\\n]*${key}="${value}")`)
+    .join('')
+  const pattern = new RegExp(`^${name}\\{${lookaheads}[^\\n]*\\} ([0-9.eE+-]+)$`, 'gm')
+  let total = 0
+  for (const match of metrics.matchAll(pattern)) total += Number(match[1])
+  return total
+}
 
 const connection = Result.getOrThrow(
   decodeBrokerConnection({
@@ -67,10 +78,10 @@ for (const intercepted of [true, false]) {
         return true
       }
     }
-    const result = await Effect.runPromise(
+    const { result, metrics } = await Effect.runPromise(
       Effect.gen(function* () {
         const underlying = yield* Tracer.Tracer
-        return yield* Effect.gen(function* () {
+        const result = yield* Effect.gen(function* () {
           const broker = yield* make(currentConnection)
           const read = retry
             ? broker.accountConfiguration.pipe(Effect.asVoid)
@@ -103,7 +114,10 @@ for (const intercepted of [true, false]) {
             },
           }),
         )
+        const metrics = yield* PrometheusMetrics.format()
+        return { result, metrics }
       }).pipe(
+        Effect.provideService(Metric.MetricRegistry, new Map()),
         Effect.provide(
           Logger.layer([Logger.make(({ fiber }) => logs.push(fiber.getRef(References.CurrentLogAnnotations)))]),
         ),
@@ -141,6 +155,141 @@ for (const intercepted of [true, false]) {
       for (const forbidden of ['fixture-key', 'fixture-secret', 'proxy.invalid', connection.expectedAccountId])
         assert(!JSON.stringify(log).includes(forbidden))
     }
+    const operation = retry ? 'account-configuration' : 'market-calendar'
+    if (!intercepted) {
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', { operation, phase: 'pre_dispatch' }),
+        0,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', { operation, phase: 'response_wait' }),
+        0,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', { operation, phase: 'headers' }),
+        retry ? 3 : 1,
+      )
+    } else if (mode === 'before-start') {
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'pre_dispatch',
+          outcome: 'failed',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', { operation, phase: 'response_wait' }),
+        0,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'headers',
+          outcome: 'failed',
+        }),
+        1,
+      )
+    } else if (mode === 'after-start') {
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'pre_dispatch',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'response_wait',
+          outcome: 'failed',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'headers',
+          outcome: 'failed',
+        }),
+        1,
+      )
+    } else if (mode === 'retry-after-start') {
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'pre_dispatch',
+          outcome: 'succeeded',
+        }),
+        3,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'response_wait',
+          outcome: 'failed',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'response_wait',
+          outcome: 'succeeded',
+        }),
+        2,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_attempts_total', {
+          operation,
+          pool: 'primary',
+          outcome: 'header_timeout',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_attempts_total', {
+          operation,
+          pool: 'isolated',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_attempts_total', {
+          operation,
+          pool: 'primary',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+    } else {
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'pre_dispatch',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'response_wait',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+      assert.equal(
+        metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+          operation,
+          phase: 'headers',
+          outcome: 'succeeded',
+        }),
+        1,
+      )
+    }
     process.stdout.write(JSON.stringify({ mode, intercepted, attributes }) + '\n')
   }
 }
@@ -163,10 +312,10 @@ const address = server.address()
 assert(address && typeof address !== 'string')
 const spans: Tracer.Span[] = []
 try {
-  const result = await Effect.runPromise(
+  const { result, metrics } = await Effect.runPromise(
     Effect.gen(function* () {
       const underlying = yield* Tracer.Tracer
-      return yield* Effect.gen(function* () {
+      const result = yield* Effect.gen(function* () {
         const broker = yield* make({ ...connection, operationTimeoutMs: 1000 })
         return yield* broker.marketCalendar({ start: '2026-11-11', end: '2026-11-11' }).pipe(Effect.exit)
       }).pipe(
@@ -187,7 +336,8 @@ try {
           },
         }),
       )
-    }).pipe(Effect.provide(Logger.layer([]))),
+      return { result, metrics: yield* PrometheusMetrics.format() }
+    }).pipe(Effect.provideService(Metric.MetricRegistry, new Map()), Effect.provide(Logger.layer([]))),
   )
   assert(Exit.isFailure(result))
   assert.equal(connects, 1)
@@ -198,6 +348,29 @@ try {
   assert.equal(attributes['broker.transport.attempts'], 1)
   assert.equal(attributes['broker.transport.interceptor_available'], true)
   assert.equal(attributes['broker.transport.interceptor_installed'], true)
+  assert.equal(
+    metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+      operation: 'market-calendar',
+      phase: 'pre_dispatch',
+      outcome: 'failed',
+    }),
+    1,
+  )
+  assert.equal(
+    metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+      operation: 'market-calendar',
+      phase: 'response_wait',
+    }),
+    0,
+  )
+  assert.equal(
+    metricSum(metrics, 'bayn_alpaca_read_phase_duration_seconds_count', {
+      operation: 'market-calendar',
+      phase: 'headers',
+      outcome: 'failed',
+    }),
+    1,
+  )
   process.stdout.write(JSON.stringify({ mode: 'real-proxy-withheld-connect', connects, destroyed, attributes }) + '\n')
 } finally {
   for (const socket of sockets) socket.destroy()
