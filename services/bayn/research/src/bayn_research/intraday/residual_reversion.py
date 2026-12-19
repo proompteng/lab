@@ -33,11 +33,13 @@ Mechanism (long-only primary, no live/execution authority):
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -135,6 +137,12 @@ class SessionViewLike(Protocol):
     close: np.ndarray
     vwap: np.ndarray
     volume: np.ndarray
+    prior_dates: tuple[str, ...]
+    prior_max_bars: np.ndarray | None
+    prior_open_px: np.ndarray | None
+    prior_ohlcvw: np.ndarray | None
+    prior_volume: np.ndarray | None
+    prior_eligible_mask: np.ndarray | None
 
 
 @dataclass(frozen=True)
@@ -231,6 +239,19 @@ class CausalBaselines:
     k_bars: int
     bar_minutes: int
     dates: tuple[str, ...]
+    symbols: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _DayBaselines:
+    """Strictly lag-1 prior-session baselines for a single session."""
+
+    med_vol: np.ndarray  # (N, B) float64
+    sigma_idio: np.ndarray  # (N,) float64
+    med_range: np.ndarray  # (N,) float64
+    k_bars: int
+    bar_minutes: int
+    session_date: str
     symbols: tuple[str, ...]
 
 
@@ -536,9 +557,158 @@ def build_causal_baselines(
     )
 
 
+def _compute_single_day_baselines(
+    prior_dates: tuple[str, ...],
+    symbols: tuple[str, ...],
+    bar_min: int,
+    prior_max_bars: np.ndarray,
+    prior_ohlcvw: np.ndarray,
+    prior_volume: np.ndarray,
+    prior_eligible: np.ndarray,
+    target_date: str,
+    config: ClimaxReversionConfig,
+) -> _DayBaselines:
+    k_bars = max(1, round(config.horizon_minutes / bar_min))
+    p_len, n, b_max, _ = prior_ohlcvw.shape
+    med_vol = np.full((n, b_max), np.nan, dtype=np.float64)
+    sigma_idio = np.full((n,), np.nan, dtype=np.float64)
+    med_range = np.full((n,), np.nan, dtype=np.float64)
+
+    min_sess = config.min_baseline_sessions
+    if p_len < min_sess:
+        return _DayBaselines(med_vol, sigma_idio, med_range, k_bars, bar_min, target_date, symbols)
+
+    windows = trailing_history_windows(
+        (*prior_dates, target_date),
+        (target_date,),
+        window=config.baseline_window_sessions,
+        lag=1,
+    )
+    prior_idx = windows.indices[0, windows.valid[0]]
+    if prior_idx.size < min_sess:
+        return _DayBaselines(med_vol, sigma_idio, med_range, k_bars, bar_min, target_date, symbols)
+
+    # Slice strictly to the trailing <= baseline_window_sessions prior days.
+    vol_sub = np.asarray(prior_volume[prior_idx], dtype=np.float64).copy()
+    high_sub = np.asarray(prior_ohlcvw[prior_idx, ..., 1], dtype=np.float64).copy()
+    low_sub = np.asarray(prior_ohlcvw[prior_idx, ..., 2], dtype=np.float64).copy()
+    close_sub = np.asarray(prior_ohlcvw[prior_idx, ..., 3], dtype=np.float64).copy()
+    mb_sub = np.asarray(prior_max_bars[prior_idx], dtype=np.int64)
+    elig_sub = np.asarray(prior_eligible[prior_idx], dtype=np.bool_)
+
+    w_len = prior_idx.size
+    closed = np.arange(b_max)[None, :] >= mb_sub[:, None]
+    for arr in (vol_sub, high_sub, low_sub, close_sub):
+        arr[~elig_sub] = np.nan
+        arr[np.broadcast_to(closed[:, None, :], (w_len, n, b_max))] = np.nan
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        range_frac = np.where(
+            np.isfinite(high_sub) & np.isfinite(low_sub) & np.isfinite(close_sub) & (close_sub > 0.0),
+            (high_sub - low_sub) / close_sub,
+            np.nan,
+        )
+    valid_range_day = np.isfinite(range_frac).any(axis=2)
+
+    res_sum_sq = np.zeros((w_len, n), dtype=np.float64)
+    res_count = np.zeros((w_len, n), dtype=np.int64)
+    for local_d in range(w_len):
+        end_b = int(mb_sub[local_d])
+        elig_d = elig_sub[local_d]
+        for b in range(k_bars, end_b):
+            c_start = close_sub[local_d, :, b - k_bars]
+            c_end = close_sub[local_d, :, b]
+            for s in range(n):
+                if symbols[s] in BENCHMARK_ETFS or not bool(elig_d[s]):
+                    continue
+                pair = _peer_basket_return(symbols, elig_d, c_start, c_end, s, config.min_peers)
+                if pair is None:
+                    continue
+                basket_ret, stock_ret, _ = pair
+                residual = stock_ret - basket_ret
+                res_sum_sq[local_d, s] += residual * residual
+                res_count[local_d, s] += 1
+
+    sigma_floor = config.sigma_idio_floor_bps / 10_000.0
+    range_floor = config.range_scale_floor_bps / 10_000.0
+    for s in range(n):
+        if symbols[s] in BENCHMARK_ETFS:
+            continue
+        if symbols[s] == "META" and target_date < META_ISSUER_CUTOVER:
+            continue
+        sym_mask = elig_sub[:, s]
+        if int(sym_mask.sum()) < min_sess:
+            continue
+        sym_pos = np.flatnonzero(sym_mask)
+
+        v_win = vol_sub[sym_pos, s, :]
+        v_pos = np.where(np.isfinite(v_win) & (v_win > 0.0), v_win, np.nan)
+        ok_clock = np.isfinite(v_pos).sum(axis=0) >= min_sess
+        if bool(ok_clock.any()):
+            med_vol[s, ok_clock] = np.nanmedian(v_pos[:, ok_clock], axis=0)
+
+        day_cnt = res_count[sym_pos, s]
+        valid_res_days = day_cnt > 0
+        if int(valid_res_days.sum()) >= min_sess:
+            total_obs = int(day_cnt[valid_res_days].sum())
+            rms = math.sqrt(float(res_sum_sq[sym_pos[valid_res_days], s].sum()) / total_obs)
+            sigma_idio[s] = max(sigma_floor, rms)
+
+        valid_rng_days = valid_range_day[sym_pos, s]
+        if int(valid_rng_days.sum()) >= min_sess:
+            vals = range_frac[sym_pos[valid_rng_days], s, :]
+            finite_vals = vals[np.isfinite(vals) & (vals >= 0.0)]
+            if finite_vals.size > 0:
+                med_range[s] = max(range_floor, float(np.median(finite_vals)))
+
+    return _DayBaselines(med_vol, sigma_idio, med_range, k_bars, bar_min, target_date, symbols)
+
+
+def compute_day_baselines_from_prior(
+    view: SessionViewLike,
+    config: ClimaxReversionConfig = DEFAULT_CONFIG,
+) -> _DayBaselines:
+    """Compute strictly lag-1 baselines from ``SessionView.prior_*`` slices."""
+    bar_min = _validate_bar_minutes(int(view.bar_minutes))
+    symbols = tuple(view.symbols)
+    prior_dates = tuple(session_date(d) for d in view.prior_dates)
+    if (
+        view.prior_max_bars is None
+        or view.prior_ohlcvw is None
+        or view.prior_volume is None
+        or view.prior_eligible_mask is None
+    ):
+        raise ValueError("SessionView must supply prior_* slices for panel-free residual reversion")
+    p_len = len(prior_dates)
+    n = len(symbols)
+    prior_ohlcvw = np.asarray(view.prior_ohlcvw, dtype=np.float64)
+    prior_volume = np.asarray(view.prior_volume, dtype=np.float64)
+    prior_max_bars = np.asarray(view.prior_max_bars, dtype=np.int64)
+    if (
+        prior_ohlcvw.ndim != 4
+        or prior_ohlcvw.shape[:2] != (p_len, n)
+        or prior_ohlcvw.shape[3] != 5
+        or prior_volume.shape != prior_ohlcvw.shape[:3]
+        or prior_max_bars.shape != (p_len,)
+    ):
+        raise ValueError("inconsistent prior_* slice dimensions")
+    prior_eligible = _eligible_mask(prior_dates, symbols, np.asarray(view.prior_eligible_mask, dtype=np.bool_))
+    return _compute_single_day_baselines(
+        prior_dates=prior_dates,
+        symbols=symbols,
+        bar_min=bar_min,
+        prior_max_bars=prior_max_bars,
+        prior_ohlcvw=prior_ohlcvw,
+        prior_volume=prior_volume,
+        prior_eligible=prior_eligible,
+        target_date=session_date(view.session_date),
+        config=config,
+    )
+
+
 def evaluate_view(
     view: SessionViewLike,
-    baselines: CausalBaselines,
+    baselines: CausalBaselines | _DayBaselines,
     config: ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> list[SignalProposal]:
     """Evaluate one strictly causal ``SessionView`` and return ranked ``SignalProposal`` items."""
@@ -549,8 +719,18 @@ def evaluate_view(
     bar_min = _validate_bar_minutes(int(view.bar_minutes))
     if bar_min != baselines.bar_minutes:
         raise ValueError("view.bar_minutes does not match precomputed baselines")
-    if day_idx < 0 or day_idx >= len(baselines.dates) or baselines.dates[day_idx] != session:
-        raise ValueError("view session does not match precomputed baselines")
+    if isinstance(baselines, CausalBaselines):
+        if day_idx < 0 or day_idx >= len(baselines.dates) or baselines.dates[day_idx] != session:
+            raise ValueError("view session does not match precomputed baselines")
+        day_med_vol = baselines.med_vol[day_idx]
+        day_sigma_idio = baselines.sigma_idio[day_idx]
+        day_med_range = baselines.med_range[day_idx]
+    else:
+        if baselines.session_date != session:
+            raise ValueError("view session does not match day baselines")
+        day_med_vol = baselines.med_vol
+        day_sigma_idio = baselines.sigma_idio
+        day_med_range = baselines.med_range
     if tuple(view.symbols) != baselines.symbols:
         raise ValueError("view symbols do not match precomputed baselines")
 
@@ -608,9 +788,9 @@ def evaluate_view(
             continue
 
         # Causal lag-1 baselines.
-        sigma = float(baselines.sigma_idio[day_idx, s])
-        rng_scale = float(baselines.med_range[day_idx, s])
-        mv_ext = float(baselines.med_vol[day_idx, s, b - 1])
+        sigma = float(day_sigma_idio[s])
+        rng_scale = float(day_med_range[s])
+        mv_ext = float(day_med_vol[s, b - 1])
         if not (
             math.isfinite(sigma)
             and sigma > 0.0
@@ -726,13 +906,99 @@ def evaluate_view(
 
 
 def make_residual_reversion_signal(
-    panel: CompactPanelLike | DecodedPanel,
+    panel: CompactPanelLike | DecodedPanel | None = None,
     config: ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> Callable[[SessionViewLike], list[SignalProposal]]:
-    """Build a causal ``SessionView -> list[SignalProposal]`` callable bound to ``panel``'s lag-1 history."""
-    baselines = build_causal_baselines(panel, config=config)
+    """Build a causal ``SessionView -> list[SignalProposal]`` callable.
 
-    def _signal(view: SessionViewLike) -> list[SignalProposal]:
-        return evaluate_view(view, baselines, config=config)
+    When ``panel`` is omitted (primary ``one_slot_replay`` contract), lag-1 baselines
+    are derived on demand from ``view.prior_*`` slices and cached for the active
+    session/buffer so ``verify_one_slot_causality`` recomputes cleanly on mutated copies.
+    When ``panel`` is supplied, baselines are precomputed once with ``build_causal_baselines``.
+    """
+    if panel is not None:
+        baselines = build_causal_baselines(panel, config=config)
 
-    return _signal
+        def _precomputed_signal(view: SessionViewLike) -> list[SignalProposal]:
+            return evaluate_view(view, baselines, config=config)
+
+        return _precomputed_signal
+
+    cache_key: tuple[int, str, int, int, tuple[int, ...]] | None = None
+    cache_refs: tuple[np.ndarray, np.ndarray] | None = None
+    cached_day: _DayBaselines | None = None
+
+    def _prior_slice_signal(view: SessionViewLike) -> list[SignalProposal]:
+        nonlocal cache_key, cache_refs, cached_day
+        if view.prior_ohlcvw is None or view.prior_volume is None:
+            raise ValueError("SessionView must supply prior_* slices for panel-free residual reversion")
+        prior_ohlcvw = np.asarray(view.prior_ohlcvw)
+        prior_volume = np.asarray(view.prior_volume)
+        key = (
+            int(view.day_index),
+            view.session_date,
+            int(prior_ohlcvw.ctypes.data),
+            int(prior_volume.ctypes.data),
+            prior_ohlcvw.shape,
+        )
+        if key != cache_key or cached_day is None:
+            cached_day = compute_day_baselines_from_prior(view, config=config)
+            cache_key = key
+            # Retain references for the single cached entry so freed buffer addresses cannot ABA-collide.
+            cache_refs = (prior_ohlcvw, prior_volume)
+        _ = cache_refs
+        return evaluate_view(view, cached_day, config=config)
+
+    return _prior_slice_signal
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
+    parser.add_argument("--sha256", help="expected dataset SHA-256 hex digest")
+    parser.add_argument("--dev-end", help="enforce all dataset sessions strictly after YYYY-MM-DD")
+    parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
+    parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
+    parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
+    parser.add_argument(
+        "--strict-unpriced-exit",
+        action="store_true",
+        help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
+    )
+    args = parser.parse_args()
+
+    try:
+        from .one_slot_replay import (  # type: ignore[import-not-found]
+            OneSlotReplayConfig,
+            load_compact_panel,
+            run_one_slot_replay,
+            verify_one_slot_causality,
+        )
+    except ImportError as exc:
+        raise RuntimeError("bayn_research.intraday.one_slot_replay is required to run residual_reversion CLI") from exc
+
+    rules = DEFAULT_CONFIG
+    replay_config = OneSlotReplayConfig(strict_unpriced_exit=args.strict_unpriced_exit)
+    panel = load_compact_panel(
+        args.dataset,
+        args.sha256,
+        dev_end=args.dev_end,
+        bar_minutes=args.bar_minutes,
+    )
+    signal_fn = make_residual_reversion_signal(config=rules)
+    report = run_one_slot_replay(
+        panel,
+        signal_fn,
+        replay_config,
+        strategy_name=rules.schema_version,
+        rules_hash=rules_hash(rules),
+        include_trades=args.include_trades,
+    )
+    report["rules"] = asdict(rules)
+    if args.verify_causality:
+        report["causality_check"] = verify_one_slot_causality(panel, signal_fn, replay_config)
+    print(json.dumps(report, allow_nan=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

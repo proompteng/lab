@@ -38,6 +38,12 @@ class FakeSessionView:
     close: np.ndarray
     vwap: np.ndarray
     volume: np.ndarray
+    prior_dates: tuple[str, ...] = ()
+    prior_max_bars: np.ndarray | None = None
+    prior_open_px: np.ndarray | None = None
+    prior_ohlcvw: np.ndarray | None = None
+    prior_volume: np.ndarray | None = None
+    prior_eligible_mask: np.ndarray | None = None
 
 
 def _weekdays(start: str, count: int) -> tuple[str, ...]:
@@ -149,6 +155,12 @@ def _slice_view(
         close=panel.ohlcvw[day, :, :end, 3],
         vwap=panel.ohlcvw[day, :, :end, 4],
         volume=panel.volume[day, :, :end],
+        prior_dates=panel.dates[:day],
+        prior_max_bars=panel.max_bars[:day],
+        prior_open_px=panel.open_px[:day],
+        prior_ohlcvw=panel.ohlcvw[:day],
+        prior_volume=panel.volume[:day],
+        prior_eligible_mask=panel.eligible_mask[:day],
     )
 
 
@@ -366,3 +378,38 @@ def test_decode_compact_panel_matches_dataset_math_and_fails_closed() -> None:
             },
             bar_minutes=0,
         )
+
+
+def test_panel_free_prior_slice_mode_matches_precomputed_and_recomputes_on_mutation() -> None:
+    panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
+
+    precomputed = make_residual_reversion_signal(panel)
+    panel_free = make_residual_reversion_signal()
+
+    view = _slice_view(panel, day=12, bar=16)
+    expected = precomputed(view)
+    actual = panel_free(view)
+    assert len(actual) == 1
+    assert actual == expected
+
+    # Mutating prior-session volume in a copied buffer invalidates the 1-entry cache and suppresses RVOL climax.
+    mut_vol = panel.volume.copy()
+    mut_vol[:12, 0, :] = 30_000.0
+    mut_panel = dataclasses.replace(panel, volume=mut_vol)
+    assert panel_free(_slice_view(mut_panel, day=12, bar=16)) == []
+
+    # Forged prior_eligible_mask=True on META before 2022-06-09 still cannot leak into post-cutover baselines.
+    symbols = ("META", "AAPL", "MSFT", "GOOGL", "AMZN")
+    meta_panel = _make_panel(symbols=symbols, start_date="2022-05-24", num_days=15)
+    cutover_idx = next(i for i, d in enumerate(meta_panel.dates) if d >= META_ISSUER_CUTOVER)
+    _inject_climax_long(meta_panel, day=cutover_idx, sym_idx=0, confirm_bar=16)
+    forged_view = _slice_view(meta_panel, day=cutover_idx, bar=16)
+    forged_prior_elig = np.ones_like(forged_view.prior_eligible_mask, dtype=np.bool_)
+    forged_view = dataclasses.replace(forged_view, prior_eligible_mask=forged_prior_elig)
+    assert make_residual_reversion_signal()(forged_view) == []
+
+    # Missing prior_* slices fail closed when panel is omitted.
+    no_prior = dataclasses.replace(view, prior_ohlcvw=None, prior_volume=None)
+    with pytest.raises(ValueError, match="prior_"):
+        make_residual_reversion_signal()(no_prior)
