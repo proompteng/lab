@@ -5,7 +5,13 @@ import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { microsPerCent } from '@/tools/macro-canary-runner/planner'
 import { intradaySymbols } from '@/tools/macro-etf-core-runner/contract'
 import { SleeveMode } from '@/tools/multi-account-daily-sleeves/contract'
-import { hasJevV49, inJevV49Scope, jevV49Slippage } from '@/tools/reports/scorecard/jev-v49'
+import {
+  inJevScope,
+  jevPrograms,
+  jevSlippage,
+  selectJevProgram,
+  type JevProgram,
+} from '@/tools/reports/scorecard/jev-cohort'
 import { intradayLedger } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
@@ -113,10 +119,10 @@ const scopeIsV3 = (audit: AuditSession) => {
   )
 }
 
-const intradayObservation = (audit: AuditSession, jev: boolean) => {
+const intradayObservation = (audit: AuditSession, jev?: JevProgram) => {
   const { evidence: e, metrics, slippageGate: gate } = audit
   const openingEquity = money(e.openingEquityMicros)
-  const inScope = jev ? inJevV49Scope(audit) : scopeIsV3(audit)
+  const inScope = jev === undefined ? scopeIsV3(audit) : inJevScope(audit, jev)
   const completeFills = inScope && e.missingFillEvents === 0 && e.unresolvedFills === 0 && e.unverifiedDecisions === 0
   const finalized = inScope && intradayLedger(audit).settled
   const day: Day = {
@@ -255,7 +261,11 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
     const friday = dateAt(4)
     const inWeek = (date: string) => date >= start && date <= friday
     const dates = new Set<string>()
-    const jev = audit.sessions.some(hasJevV49)
+    const slips = scorecard?.intraday.slippage
+    const reported = slips !== undefined && 'cohort' in slips ? slips : undefined
+    const jev = selectJevProgram(audit.sessions, reported?.strategyProtocol)
+    if (jev === 'MIXED' || (reported !== undefined && jev?.cohort !== reported.cohort))
+      return yield* reject('Cannot pool different Jev protocols', 'MixedJevProtocols')
     const audits = new Map<string, ReturnType<typeof intradayObservation>>()
     for (const session of audit.sessions) {
       const { date, slippageGate, metrics } = session
@@ -356,9 +366,16 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       core: coreDays.get(date) ?? missingDay,
       canary: canaryDays.get(date) ?? missingDay,
     }))
-    const slippage = jev
-      ? { ...jevV49Slippage(audit.sessions), budgetBps: null, complete: false, status: AttributionStatus.Watch }
-      : pooledSlippage([...audits.values()], sessions.length)
+    const slippage =
+      jev !== undefined
+        ? {
+            ...jevSlippage(audit.sessions, jev),
+            cohort: jev.cohort,
+            budgetBps: null,
+            complete: false,
+            status: AttributionStatus.Watch,
+          }
+        : pooledSlippage([...audits.values()], sessions.length)
     const corePortfolios = [...byHash.values()].map(({ core }) => core)
     const canaryPortfolios = [...byHash.values()].map(({ canary }) => canary)
     const dated = sortedDates.flatMap((date) => byDate.get(date) ?? [])
@@ -454,7 +471,7 @@ export const renderWeeklyAttributionMarkdown = ({
   const usd = (n: string | null) => (n === null ? '—' : `$${(Number(n) / micros).toFixed(2)}`)
   const rows = [
     [
-      slippage.budgetBps === null ? '#1 Jev v49' : '#1 Intraday v3 (QQQ + SMH)',
+      slippage.budgetBps === null ? `#1 ${jevPrograms[slippage.cohort].label}` : '#1 Intraday v3 (QQQ + SMH)',
       accounts.intraday.status,
       accounts.intraday,
     ],
@@ -475,7 +492,7 @@ export const renderWeeklyAttributionMarkdown = ({
     ),
     '',
     slippage.budgetBps === null
-      ? `- **#1 Jev v49 slippage** averaged ${decimal(slippage.meanBps)} bp across ${slippage.samples} measured round trips. Daily summaries alone cannot establish a pooled median or qualification. The audit account is ${identityBound ? 'matched' : 'unattested'}.`
+      ? `- **#1 ${jevPrograms[slippage.cohort].label} slippage** averaged ${decimal(slippage.meanBps)} bp across ${slippage.samples} measured round trips. Daily summaries alone cannot establish a pooled median or qualification. The audit account is ${identityBound ? 'matched' : 'unattested'}.`
       : `- **#1 B0 slippage: ${slippage.status}.** Mean ${decimal(slippage.meanBps)} bp; median ${decimal(slippage.medianBps)} bp; live budget ${slippage.budgetBps} bp (${slippage.samples} measured round trips${slippage.complete ? '' : '; incomplete evidence'}). Audit account binding: ${identityBound ? 'matched' : 'unattested'}.`,
     `- **#2 whole-share tracking drift (sizing only):** maximum ${decimal(drift.maxBps)} bp across ${drift.reviews.length} sizing reviews (${drift.fullBudgetReviews} at the full $10,000 budget). Not fill or realized position drift.`,
     `- **#3 two-phase rotation: ${rotation.status}.** Review signal: ${rotation.reviewSignalSession ?? 'not observed'}; last actionable evidence session: ${rotation.lastActionableSession ?? 'not observed'}. Submitted orders are not fills.`,

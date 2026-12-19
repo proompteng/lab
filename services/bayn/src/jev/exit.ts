@@ -94,7 +94,8 @@ export const jevMaximumHoldSchedule = (
 ): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } => {
   const maximumHoldDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
   if (
-    !hasVerifiedStopProtocol({ schemaVersion: protocol.schemaVersion ?? '' }) ||
+    protocol.schemaVersion === undefined ||
+    !hasVerifiedStopProtocol({ schemaVersion: protocol.schemaVersion }) ||
     (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4' &&
       plan.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1')
   )

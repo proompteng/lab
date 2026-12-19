@@ -8,6 +8,7 @@ import { IsoDateSchema } from '../schemas'
 import { InferenceUsageStatus } from '../inference-costs'
 import { inferenceExpenseRateCard, makeInferenceExpenseQuotes, verifyInferenceExpenseQuote } from '../inference-expense'
 import { JevClient, JevClientLive } from './client'
+import { jevModel } from './contract'
 import { JevOutcome, type JevEvaluationReceipt } from './evidence'
 import { JevEvaluationStore } from './evaluation'
 import { admitAndEvaluateFixture } from './evaluation.test-support'
@@ -24,7 +25,7 @@ test.each([
 ] as const)(
   'HTTP 529 diagnostics survive $stage journal and cost evidence with metered=$metered',
   async ({ stage, metered }) => {
-    const request = entryEvaluationRequestFixture()
+    const request = entryEvaluationRequestFixture('2027-01-04T15:00:32.000Z')
     const claims: StagedDispatchClaim[] = []
     const terminals: StagedTerminalReceipt[] = []
     const handoffs: EntryHandoff[] = []
@@ -44,7 +45,7 @@ test.each([
           providerRequest,
           new Response(
             JSON.stringify({
-              ...(metered ? { model: 'jev-1.14.0', usage } : {}),
+              ...(metered ? { model: jevModel, usage } : {}),
               error: { type: 'overloaded_error', message: 'private provider explanation' },
               authorization: 'private-api-key',
             }),
@@ -129,7 +130,7 @@ test.each([
           : null
     expect(failure).toMatchObject({
       httpStatus: 529,
-      responseHash: metered ? Result.getOrThrow(canonicalHashV1Result({ model: 'jev-1.14.0', usage })) : null,
+      responseHash: metered ? Result.getOrThrow(canonicalHashV1Result({ model: jevModel, usage })) : null,
       usage: metered ? usage : null,
       providerDiagnostics: diagnostics,
     })
@@ -162,6 +163,7 @@ test.each([
     const quotes = Result.getOrThrow(makeInferenceExpenseQuotes(source, inferenceExpenseRateCard))
     for (const quote of quotes) expect(Result.isSuccess(verifyInferenceExpenseQuote(source, quote))).toBe(true)
     const failed = quotes.find((quote) => 'stage' in quote.line && quote.line.stage === stage)
+    expect(failed?.line.model).toBe('jev-1.16.0')
     expect(failed?.line.usageStatus).toBe(metered ? InferenceUsageStatus.Rejected : InferenceUsageStatus.Unknown)
     expect(failed?.line.estimatedCostPicoUsd).toBe(metered ? '420000' : null)
     if (stage === 'CHART')

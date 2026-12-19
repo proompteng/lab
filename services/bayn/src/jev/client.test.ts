@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'bun:test'
+import { zstdDecompressSync } from 'node:zlib'
 import { Cause, Effect, Exit, Fiber, Redacted, Result, Stream, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result } from '../hash'
 import { JevClient, JevClientLive, JevError } from './client'
-import { JevFailure, jevEndpoint } from './contract'
+import { JevFailure, jevEndpoint, jevModel, prepareJevRequest } from './contract'
 import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
+import { retainedJevProtocolV49Document } from './protocol'
 import { requestFixture, responseFixture } from './test-support'
 
 const key = Redacted.make('test-secret-never-log')
@@ -19,7 +21,7 @@ const responseClient = (body: unknown, status = 200) =>
   )
 
 describe('Jev inference transport', () => {
-  test('historical Jev receipts cannot dispatch the retired model', async () => {
+  test.each(['jev-1.13.0', 'jev-1.14.0', 'jev-latest', 'jev-preview'])('never dispatches %s', async (model) => {
     let calls = 0
     const http = HttpClient.make(() => {
       calls++
@@ -28,14 +30,35 @@ describe('Jev inference transport', () => {
     const result = await Effect.runPromise(
       run(
         JevClient.pipe(
-          Effect.flatMap((client) => client.evaluate({ ...requestFixture, model: 'jev-1.13.0' }, 1000)),
+          Effect.flatMap((client) => client.evaluate({ ...requestFixture, model }, 1000)),
           Effect.result,
         ),
         http,
       ),
     )
     expect(Result.isFailure(result)).toBe(true)
+    if (Result.isFailure(result)) expect(result.failure.failure).toBe(JevFailure.Request)
     expect(calls).toBe(0)
+  })
+  test('retains the v49 request and response hashes without rebinding either to the active model', async () => {
+    const request = entryEvaluationRequestFixture(
+      '2026-12-18T15:00:32.000Z',
+      'AAPL',
+      undefined,
+      retainedJevProtocolV49Document,
+    )
+    const { handoff, jev } = entryCompletionFixture(request)
+    if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED') throw new Error('Missing v49 fixture')
+    const { jevRequest } = handoff.disposition
+    expect(jevRequest.model).toBe('jev-1.14.0')
+    expect(jev.inference.response.model).toBe('jev-1.14.0')
+    expect(jev.inference.requestHash).toBe(Result.getOrThrow(canonicalHashV1Result(jevRequest)))
+    expect(jev.inference.responseHash).toBe(Result.getOrThrow(canonicalHashV1Result(jev.inference.response)))
+    const stale = await Effect.runPromise(
+      run(Effect.result(evaluate), responseClient({ ...responseFixture(), model: jevRequest.model })),
+    )
+    expect(Result.isFailure(stale)).toBe(true)
+    if (Result.isFailure(stale)) expect(stale.failure.failure).toBe(JevFailure.Response)
   })
   test.each([200, 429])(
     'omits sensitive HTTP headers while retaining rate-limit trace diagnostics for status %i',
@@ -89,7 +112,9 @@ describe('Jev inference transport', () => {
       calls += 1
       expect(url.toString()).toBe(jevEndpoint)
       expect(request.method).toBe('POST')
+      expect(request.headers['content-encoding']).toBeUndefined()
       expect(request.headers['typesafe-danger-zone-images']).toBeUndefined()
+      expect(request.headers['typesafe-danger-zone-long-context']).toBeUndefined()
       expect(request.headers['authorization']).toBe(`Bearer ${Redacted.value(key)}`)
       return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(responseFixture()))))
     })
@@ -118,11 +143,16 @@ describe('Jev inference transport', () => {
     expect(result.requestHash).toBe(Result.getOrThrow(canonicalHashV1Result(input)))
   })
 
-  test('sends one image-enabled Jev 1.14.0 request for all Stage-2 judgments without Box questions', async () => {
-    const { handoff, jev } = entryCompletionFixture(entryEvaluationRequestFixture())
+  test('sends all v50 Stage-2 judgments in one compressed image request with exact replay bytes', async () => {
+    const input = entryEvaluationRequestFixture()
+    expect(input.request.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
+    expect(input.request.protocol.model).toBe('jev-1.16.0')
+    const { handoff, jev } = entryCompletionFixture(input)
     if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED')
       throw new Error('Missing composite handoff')
     const { jevRequest } = handoff.disposition
+    expect(jevRequest.model).toBe(jevModel)
+    const canonical = Result.getOrThrow(prepareJevRequest(jevRequest))
     expect(
       Object.values(jevRequest.questions)
         .map((question) => question.type)
@@ -133,27 +163,50 @@ describe('Jev inference transport', () => {
       calls++
       expect(url.toString()).toBe(jevEndpoint)
       expect(request.headers['typesafe-danger-zone-images']).toBe('true')
+      expect(request.headers['typesafe-danger-zone-long-context']).toBeUndefined()
+      expect(request.headers['content-type']).toBe('application/json')
+      expect(request.headers['content-encoding']).toBe('zstd')
       expect(request.body._tag).toBe('Uint8Array')
-      if (request.body._tag === 'Uint8Array')
-        expect(JSON.parse(new TextDecoder().decode(request.body.body))).toEqual(jevRequest)
+      if (request.body._tag === 'Uint8Array') {
+        expect(request.headers['content-length']).toBe(String(request.body.body.byteLength))
+        expect(request.body.body.byteLength).toBeLessThan(Buffer.byteLength(canonical.body))
+        const body = zstdDecompressSync(request.body.body).toString('utf8')
+        expect(body).toBe(canonical.body)
+        expect(JSON.parse(body)).toEqual(jevRequest)
+      }
       return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(jev.inference.response))))
     })
     const result = await Effect.runPromise(
       run(JevClient.pipe(Effect.flatMap((client) => client.evaluate(jevRequest, 1000))), http),
     )
     expect(calls).toBe(1)
+    expect(result.requestHash).toBe(canonical.requestHash)
+    expect(result.responseHash).toBe(jev.inference.responseHash)
     expect(result.response).toEqual(jev.inference.response)
-    expect(result.response.model).toBe('jev-1.14.0')
+    expect(result.response.model).toBe('jev-1.16.0')
   })
 
   test.each([401, 422, 429, 529])('retains status %i without retry or alternate model', async (status) => {
-    const result = await Effect.runPromise(
-      run(Effect.result(evaluate), responseClient({ error: 'unavailable' }, status)),
-    )
+    let calls = 0
+    const http = HttpClient.make((request) => {
+      calls++
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response('{"error":"unavailable"}', {
+            status,
+            headers: { 'retry-after': '2' },
+          }),
+        ),
+      )
+    })
+    const result = await Effect.runPromise(run(Effect.result(evaluate), http))
+    expect(calls).toBe(1)
     expect(Result.isFailure(result)).toBe(true)
     if (Result.isFailure(result)) {
       expect(result.failure.failure).toBe(JevFailure.Status)
       expect(result.failure.status).toBe(status)
+      expect(result.failure.providerDiagnostics?.retryAfter).toEqual({ kind: 'DELAY', seconds: 2 })
       expect(JSON.stringify(result.failure)).not.toContain(Redacted.value(key))
     }
   })
@@ -224,6 +277,7 @@ describe('Jev inference transport', () => {
     '{invalid',
     JSON.stringify({ error: 'unavailable' }),
     JSON.stringify({ model: 'unexpected-model', usage: { input_tokens: 10, output_tokens: 1 } }),
+    JSON.stringify({ model: 'jev-1.14.0', usage: { input_tokens: 10, output_tokens: 1 } }),
     JSON.stringify({ model: requestFixture.model, usage: { input_tokens: -1, output_tokens: 1 } }),
     JSON.stringify({ model: requestFixture.model, usage: { input_tokens: 1.5, output_tokens: 1 } }),
   ])('keeps missing or invalid HTTP failure usage unknown: %s', async (body) => {

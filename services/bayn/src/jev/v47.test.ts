@@ -24,11 +24,12 @@ import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
 import { makeJevEntryQuery } from './observation-query'
 import {
-  candidateJevProtocolV50Document,
-  candidateJevProtocolV50Identity,
+  candidateJevProtocolV51Document,
+  candidateJevProtocolV51Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
 } from './protocol'
 import { compileJevEntry } from './runtime'
@@ -40,9 +41,9 @@ import {
   equityRiskParityMode,
   protectiveStopLimitSlippageBps,
   v47RiskParityPolicy,
-  v50CandidateSymbols,
-  v50EquityPolicyHash,
-  v50ProtectiveStopLimitSlippageBps,
+  v51CandidateSymbols,
+  v51EquityPolicyHash,
+  v51ProtectiveStopLimitSlippageBps,
   MacroContextSchema,
 } from './v47-equity-policy'
 
@@ -60,6 +61,7 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
   const { chart, assessments, proposal } = obstructionFixture(short, condition === 'PRESENT' ? [103, 103] : [103, 104])
   const prepared = Result.getOrThrow(
     makeCompositeEntryJudgmentRequest({
+      model: protocol.model,
       chart,
       assessments,
       proposals: [proposal],
@@ -102,7 +104,7 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
   return { chart, proposal, request, evaluate }
 }
 
-test('v49 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
+test('v50 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
   expect(protocol.marketProfiles.map((m) => m.feed)).toEqual(['iex'])
   expect(protocol.universe.includes('SPY')).toBe(true)
   expect(protocol.candidateSymbols.some((s) => s.includes('/') || String(s) === 'SPY')).toBe(false)
@@ -184,7 +186,7 @@ for (const short of [false, true]) {
     expect(isSideInPostStopCooldown(stopped, 'AAPL', side, expired)).toBe(false)
     expect(isSideInPostStopCooldown([{ symbol: 'AAPL', side }], 'AAPL', side, expired)).toBe(true)
   })
-  test(side + ' v49 admits a jointly confirmed setup only with an intact protective stop', () => {
+  test(side + ' v50 admits a jointly confirmed setup only with an intact protective stop', () => {
     const { evaluate, request, proposal } = judgment(short, 'ABSENT')
     expect(evaluate(0.8, 0.6).supported).toHaveLength(1)
     expect(evaluate(0.8, 0.599999).supported).toHaveLength(0)
@@ -310,7 +312,7 @@ for (const [bps, regime, shares] of [
   ['stale', 'BENCHMARK_UNAVAILABLE', 56],
 ] as const)
   test(
-    'v49 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
+    'v50 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
     () => {
       const source = nativeJevFixture()
       const { snapshot } = source
@@ -363,7 +365,7 @@ for (const [bps, regime, shares] of [
     30_000,
   )
 
-test('v49 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
+test('v50 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
   const { snapshot, query, protocol: compiled } = nativeJevFixture()
   const q = makeJevEntryQuery({
     protocol: compiled,
@@ -413,7 +415,7 @@ test('v49 keeps IEX trade anchoring for a 40-share print and a wide quote at the
   expect(() => source(10_001)).toThrow('No candidate has complete raw data')
 }, 30_000)
 
-test('v49 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
+test('v50 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
   const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z')
   const evidence = nativeJevDecisionEvidence(warmup)
   const { plan, preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
@@ -437,7 +439,7 @@ test('v49 spends no inference slots before the fifth bar and rearms on the next 
   expect(Result.getOrThrow(decideJevEntry(ready)).selectedSymbols).toEqual(['AAPL'])
 })
 
-test('a missing interior minute excludes only that v49 symbol and leaves the v46 batch unchanged', () => {
+test('a missing interior minute excludes only that v50 symbol and leaves the v46 batch unchanged', () => {
   for (const doc of [protocol, retainedJevProtocolV46Document]) {
     const source = nativeJevFixture(undefined, undefined, undefined, { ...doc, candidateSymbols: ['AAPL', 'AMZN'] })
     const { snapshot } = streamingFixtureFromRaw(
@@ -462,35 +464,37 @@ test('a missing interior minute excludes only that v49 symbol and leaves the v46
   }
 })
 
-test('v50 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp protective stop-limit collar, and MU exclusion without altering v49 hashes', () => {
-  const decodedV50 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV50Document))
-  expect(decodedV50.schemaVersion).toBe('bayn.jev.protocol.v50')
-  expect(decodedV50.entryCutoffMinutesBeforeClose).toBe(45)
-  expect(decodedV50.maximumEntryLimitSlippageBps).toBe(5)
-  expect(protectiveStopLimitSlippageBps(decodedV50)).toBe(v50ProtectiveStopLimitSlippageBps)
+test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp protective stop-limit collar, and MU exclusion without altering v49 hashes', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  expect(decodedV51.schemaVersion).toBe('bayn.jev.protocol.v51')
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(45)
+  expect(decodedV51.model).toBe('jev-1.16.0')
+  expect(protocol.entryCutoffMinutesBeforeClose).toBe(5)
+  expect(protocol.candidateSymbols).toContain('MU')
+  expect(decodedV51.maximumEntryLimitSlippageBps).toBe(5)
+  expect(protectiveStopLimitSlippageBps(decodedV51)).toBe(v51ProtectiveStopLimitSlippageBps)
   expect(protectiveStopLimitSlippageBps(protocol)).toBe(5)
-  expect(decodedV50.equityPolicyHash).toBe(v50EquityPolicyHash)
-  expect(decodedV50.candidateSymbols).toEqual(v50CandidateSymbols)
-  expect(decodedV50.candidateSymbols.includes('MU')).toBe(false)
-  expect(candidateJevProtocolV50Identity.parameterHash).toBe(hash(candidateJevProtocolV50Document))
+  expect(decodedV51.equityPolicyHash).toBe(v51EquityPolicyHash)
+  expect(decodedV51.candidateSymbols).toEqual(v51CandidateSymbols)
+  expect(decodedV51.candidateSymbols.includes('MU')).toBe(false)
+  expect(candidateJevProtocolV51Identity.parameterHash).toBe(hash(candidateJevProtocolV51Document))
 
-  // v49 active protocol hash stays bit-for-bit untouched while v50 closes the [0, 2500) bps micro-RR loophole.
-  expect(hash(protocol)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
   for (const direction of ['long', 'short'] as const) {
     expect(
       [100n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
-        hasRequiredRewardRiskRatio(candidateJevProtocolV50Document, MarketKind.Equity, gain, 10_000n, direction),
+        hasRequiredRewardRiskRatio(candidateJevProtocolV51Document, MarketKind.Equity, gain, 10_000n, direction),
       ),
     ).toEqual([false, false, false, false, true])
   }
 
-  // Mismatched v50/v49 cutoffs, candidate symbols, or equity policy hashes fail closed.
   for (const invalid of [
-    { ...candidateJevProtocolV50Document, entryCutoffMinutesBeforeClose: 5 as const },
-    { ...candidateJevProtocolV50Document, equityPolicyHash: protocol.equityPolicyHash },
-    { ...candidateJevProtocolV50Document, candidateSymbols: protocol.candidateSymbols },
+    { ...candidateJevProtocolV51Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV51Document, equityPolicyHash: protocol.equityPolicyHash },
+    { ...candidateJevProtocolV51Document, candidateSymbols: protocol.candidateSymbols },
     { ...protocol, entryCutoffMinutesBeforeClose: 45 as const },
-    { ...protocol, equityPolicyHash: v50EquityPolicyHash },
+    { ...protocol, equityPolicyHash: v51EquityPolicyHash },
   ]) {
     expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
   }
