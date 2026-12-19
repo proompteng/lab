@@ -1034,9 +1034,23 @@ test('reports Macro V3 shadow attribution, handles missing and stale receipts gr
   expect(paperV3.macroV3?.latest?.mode).toBe(Mode.PaperSubmit)
   expect(paperV3.sessions.find((row) => row.date === next)?.macroV3?.mode).toBe(Mode.PaperSubmit)
   expect(paperV3.sessions.find((row) => row.date === next)?.macroCanary?.mode).toBe(Mode.PaperSubmit)
+  expect(renderScorecardMarkdown(paperV3)).toContain(`- Macro V3 paper-submit (fresh, session ${next}):`)
   // Shadow core has $50k projected gross, canary has $50k, while executing Macro V3 has $120k -> $170k (> $150k cap).
   expect(paperV3.sessions.find((row) => row.date === next)?.overnightGrossMicros).toBe(dollars(170_000).toString())
   expect(paperV3.blockingReasons.join('\n')).toContain('Combined overnight gross exceeds $150,000')
+
+  // Qualification mode treats a date with an executing Macro V3 paper-submit receipt as a paper session requiring full bindings.
+  const unregisteredPaperV3 = Result.getOrThrow(
+    buildScorecard({
+      intraday: [],
+      macroCore: [],
+      macroCanary: [],
+      macroV3: [{ ...v3Submitting, mode: Mode.PaperSubmit }],
+    }),
+  )
+  expect(unregisteredPaperV3.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(unregisteredPaperV3.blockingReasons).toContain(`${next}: No registered PAPER session calendar binding`)
+  expect(unregisteredPaperV3.blockingReasons).toContain(`${next}: Missing intraday audit`)
 
   expect(
     Result.isFailure(
