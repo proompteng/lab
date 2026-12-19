@@ -91,8 +91,12 @@ export const verifyPaperOpeningWindow = Effect.fn('macro-rebalance.verify-openin
   const now = yield* Clock.currentTimeMillis
   if (!Number.isFinite(opensAt) || now < opensAt || now >= dispatchDeadline)
     return yield* failure('paper-submit', 'Outside the first minute of the planned regular open')
-  if (orders.some(({ time_in_force }) => time_in_force !== TimeInForce.ImmediateOrCancel))
-    return yield* failure('paper-submit', 'Opening dispatch requires immediate-or-cancel limits')
+  if (
+    orders.some(
+      ({ time_in_force }) => time_in_force !== TimeInForce.Day && time_in_force !== TimeInForce.ImmediateOrCancel,
+    )
+  )
+    return yield* failure('paper-submit', 'Opening dispatch requires day or immediate-or-cancel limits')
 
   const fresh = yield* readSnapshot(alpaca, snapshot.account.id)
   const { account } = fresh

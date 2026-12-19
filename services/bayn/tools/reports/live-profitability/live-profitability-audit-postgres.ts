@@ -158,6 +158,7 @@ const readDecisions = (
     const entries: (typeof Entry.Type)[] = []
     const calendars: Calendar[] = []
     const decisions = new Map<string, string>()
+    const brackets = new Map<string, { readonly entryLimitMicros: string; readonly stopMicros: string }>()
     const nextOpens = new Set<string>()
     const protocols = new Set<string>()
     const exits = new Map<string, string>()
@@ -246,6 +247,18 @@ const readDecisions = (
           const key = JSON.stringify([document.contentHash, leg.symbol])
           entryBindings.set(key, entryBindings.has(key) ? null : id)
           decisions.set(id, document.createdAt)
+          const levels = target.exitPolicy.plans[leg.symbol]?.levels
+          if (levels !== undefined && 'stopPriceMicros' in levels) {
+            const entryLimitMicros =
+              'maximumEntryPriceMicros' in levels
+                ? levels.maximumEntryPriceMicros
+                : 'minimumEntryPriceMicros' in levels
+                  ? levels.minimumEntryPriceMicros
+                  : undefined
+            if (entryLimitMicros !== undefined) {
+              brackets.set(id, { entryLimitMicros, stopMicros: levels.stopPriceMicros })
+            }
+          }
           entries.push({
             id,
             sleeve,
@@ -269,6 +282,7 @@ const readDecisions = (
       unverifiedDecisions,
       entryBindings,
       decisions,
+      brackets,
       strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
       nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
     }
@@ -776,6 +790,7 @@ export const readTimedProfitability = (
           clocks: {
             available,
             decisions: decisions.decisions,
+            brackets: decisions.brackets,
             nextOpen: decisions.nextOpen,
             strategyProtocol: decisions.strategyProtocol,
           },

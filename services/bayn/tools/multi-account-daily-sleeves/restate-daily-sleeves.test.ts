@@ -24,6 +24,8 @@ import { etfs, historyLength, wave5dRevision } from '@/tools/macro-canary-runner
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
+import { structuralPolicy, type StructuralDay } from './structural'
+import { universe as macroV3Universe } from '@/src/strategy/macro-etf-core/policy'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -1611,5 +1613,252 @@ describe('durable paper execution observation', () => {
     expect(owner.sends).toHaveLength(1)
     expect(reads).toBe(1)
     expect(await handlers.paperExecution(daily.ctx as unknown as restate.ObjectSharedContext, input)).toEqual(archive)
+  })
+
+  test('fences off-cadence Macro V3 cash completion behind reconciled prior execution and settles structural shadow tracking', async () => {
+    const accountId = '11111111-1111-4111-8111-111111111111'
+    const targets = macroV3Universe.map((symbol) => ({ symbol, weight: symbol === 'SHY' ? 1 : 0 }))
+    const rows = macroV3Universe.map((symbol) => ({
+      symbol,
+      bar: { t: '2026-12-14T05:00:00.000Z', o: 81.1, h: 81.2, l: 81.0, c: 81.1, v: 1000 },
+    }))
+    const buildV3Plan = (
+      signalSession: string,
+      executionDate: Window['executionDate'],
+      reviewDue: boolean,
+      shyShares: number,
+    ) => {
+      const snapshot: Snapshot = {
+        ...mockSnapshot(accountId),
+        account: {
+          ...mockSnapshot(accountId).account,
+          cash: (10000 - shyShares * 81.1).toFixed(2),
+          buying_power: (10000 - shyShares * 81.1).toFixed(2),
+        },
+        positions:
+          shyShares === 0
+            ? []
+            : [
+                {
+                  symbol: 'SHY',
+                  side: 'long',
+                  qty: String(shyShares),
+                  qty_available: String(shyShares),
+                  market_value: (shyShares * 81.1).toFixed(2),
+                },
+              ],
+      }
+      const order: OrderRequest = {
+        symbol: 'SHY',
+        side: Side.Buy,
+        qty: String(120 - shyShares),
+        type: 'limit',
+        time_in_force: TimeInForce.Day,
+        limit_price: '81.22',
+        extended_hours: false,
+        client_order_id: `bayn-mv3-${executionDate}-fixture-SHY`,
+      }
+      const window = {
+        executionDate,
+        executionOpenAt: `${executionDate}T14:30:00.000Z`,
+        lastCloseAt: `${signalSession}T21:00:00.000Z`,
+      }
+      const material = {
+        schemaVersion: 'bayn.macro-v3-rebalance-receipt.v1' as const,
+        broker: 'alpaca-paper' as const,
+        profile: 'V3' as const,
+        policyHash: 'a'.repeat(64),
+        configuredExclusions: [],
+        configuredBudgetCents: 1_000_000,
+        signalSession,
+        signalCloseAt: window.lastCloseAt,
+        executionSession: executionDate,
+        executionOpenAt: window.executionOpenAt,
+        tif: TimeInForce.Day,
+        barSha256: 'b'.repeat(64),
+        signalBars: {
+          feed: 'sip' as const,
+          timeframe: '1Day' as const,
+          adjustment: 'all' as const,
+          sessions: 300,
+          snapshotSha256: 'c'.repeat(64),
+          missingCandidates: [],
+        },
+        rawSizingBars: { feed: 'sip' as const, timeframe: '1Day' as const, adjustment: 'raw' as const, rows },
+        allocation: {
+          f4PolicyHash: 'd'.repeat(64),
+          f4SignalSession: '2026-12-03',
+          f4ReviewDue: reviewDue,
+          o1ReviewDue: false,
+          f4Share: 0.5833333333333334,
+          volatilityScale: 1,
+          targetVolatility: 0.07,
+          covarianceSessionsUsed: 126,
+          excludedSymbols: [],
+          f4Targets: targets,
+          o1Targets: targets,
+          targets,
+        },
+        plan: {
+          blocked: null,
+          reviewDue,
+          rebalanceDue: true,
+          collarBps: 15,
+          deadbandBps: 1200,
+          budgetCents: 1_000_000,
+          cashCents: Math.round((10000 - shyShares * 81.1) * 100),
+          buyingPowerCents: Math.round((10000 - shyShares * 81.1) * 100),
+          equityCents: 1_000_000,
+          managedGrossCents: Math.round(shyShares * 81.1 * 100),
+          reservedGrossCents: 0,
+          overnightCapCents: 15_000_000,
+          intradayCapCents: 18_000_000,
+          maximumProjectedGrossCents: 974_640,
+          remainingIntradayGrossCents: 17_025_360,
+          buyLimitNotionalCents: (120 - shyShares) * 8122,
+          referenceNotionalMicros: (120 - shyShares) * 81_100_000,
+          expectedTurnover: 0.4,
+          expectedSleeveTurnover: 0.4,
+          orders: [
+            {
+              request: order,
+              referenceNotionalMicros: (120 - shyShares) * 81_100_000,
+              limitNotionalCents: (120 - shyShares) * 8122,
+            },
+          ],
+        },
+        reconciliation: snapshot,
+      }
+      const planSha256 = Result.getOrThrow(canonicalHashV1Result(material))
+      const ranAt = `${signalSession}T23:20:00.000Z`
+      return {
+        ok: true as const,
+        ranAt,
+        receipt: { ...material, mode: Mode.PaperSubmit, timestamp: ranAt, planSha256 },
+        planSha256,
+        blocked: null,
+        orders: [order],
+        snapshot,
+        window,
+      }
+    }
+
+    const priorPlan = buildV3Plan('2026-12-11', '2026-12-14', true, 0)
+    const binding = makePaperExecutionBinding(priorPlan)!
+    const continuation = buildV3Plan('2026-12-15', '2026-12-16', false, 20)
+    const history = [
+      {
+        ...priorPlan.orders[0],
+        id: '44444444-1111-4111-8111-111111111111',
+        status: 'canceled',
+        filled_qty: '20',
+        filled_avg_price: '81.10',
+        filled_at: '2026-12-14T14:30:10.000Z',
+      },
+    ]
+    const reconciledObs = observePaperExecution(binding, continuation.snapshot, history, '2026-12-14T21:15:00.000Z')
+    expect(reconciledObs.state).toBe(PaperExecutionState.Incomplete)
+
+    let executionRecord: unknown = {
+      binding,
+      observation: unresolvedPaperExecution(binding, '2026-12-14T21:15:00.000Z', 'Broker unavailable'),
+      lastObservationIndex: 2,
+      final: true,
+    }
+    const baseRuntime = runtimeWith(unusedObservation)
+    const structuralDay: StructuralDay = {
+      date: '2026-12-15',
+      accountHash: 'f'.repeat(64),
+      open: '2026-12-15T14:30:00.000Z',
+      nextOpen: '2026-12-16T14:30:00.000Z',
+      policy: structuralPolicy.hash,
+      openingEquityMicros: '92900000000',
+      episodes: 4,
+      retainedEpisodes: 2,
+      skippedEpisodes: 2,
+      evidenceHash: 'e'.repeat(64),
+      controlNetMicros: '15000000',
+      filteredNetMicros: '95000000',
+      sizedNetMicros: '190000000',
+      controlTurnoverMicros: '200000000000',
+      filteredTurnoverMicros: '90000000000',
+      sizedTurnoverMicros: '180000000000',
+    }
+    const handlers = makeBaynDailySleevesHandlers({
+      ...baseRuntime,
+      v3: { ...baseRuntime.v3, plan: async () => continuation },
+      runScorecard: async () => ({
+        ok: true,
+        ranAt: '2026-12-16T10:20:00.000Z',
+        intraday: {
+          ...emptyDay('2026-12-15', '2026-12-16T10:20:00.000Z'),
+          netRealizedMicros: '15000000',
+          overnightCash: { reconciledAt: '2026-12-16T10:20:00.000Z', cashMicros: '92915000000' },
+          evidence: {
+            ...emptyDay('2026-12-15', '2026-12-16T10:20:00.000Z').evidence,
+            openingEquityMicros: '92900000000',
+          },
+        },
+        structuralDay,
+      }),
+    })
+    const { ctx, sends, routeCalls, setNow } = createMockContext(Date.parse('2026-12-16T01:20:00.000Z'), {
+      v3OpeningPlan: priorPlan,
+      lastScheduledRun: '2026-12-16T01:20:00.000Z',
+    })
+    routeCalls(async ({ method, key, parameter }) =>
+      method === 'paperExecution' && key === 'macro-core' && parameter.planSha256 === priorPlan.planSha256
+        ? executionRecord
+        : null,
+    )
+
+    // Unresolved prior execution blocks off-cadence cash completion without dispatching runOpening.
+    const blocked = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    expect(blocked.v3.phase).toBe('unresolved')
+    expect(
+      sends.filter(
+        (send) =>
+          typeof send === 'object' &&
+          send !== null &&
+          'method' in send &&
+          send.method === 'runOpening' &&
+          'key' in send &&
+          send.key === 'macro-core',
+      ),
+    ).toHaveLength(0)
+
+    // Once reconciled Incomplete, off-cadence cash completion stages cleanly for the next open.
+    executionRecord = { binding, observation: reconciledObs, lastObservationIndex: 2, final: true }
+    const staged = await handlers.runSession(ctx as unknown as restate.ObjectContext)
+    expect(staged.v3.phase).toBe('planned')
+    expect(
+      sends.filter(
+        (send) =>
+          typeof send === 'object' &&
+          send !== null &&
+          'method' in send &&
+          send.method === 'runOpening' &&
+          'key' in send &&
+          send.key === 'macro-core',
+      ),
+    ).toHaveLength(1)
+
+    // Overnight scorecard refresh settles the structural shadow challenger and exposes structuralResult.
+    await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
+    setNow(Date.parse('2026-12-16T10:20:01.000Z'))
+    const refreshed = await handlers.refreshScorecard(ctx as unknown as restate.ObjectContext, {
+      scheduledFor: '2026-12-16T10:20:00.000Z',
+    })
+    expect(refreshed).toMatchObject({ skipped: false, error: null })
+    const status = await handlers.status(ctx as unknown as restate.ObjectSharedContext)
+    expect(status.structural).toMatchObject({
+      mode: 'shadow',
+      session: '2026-12-15',
+      retainedEpisodes: 2,
+      skippedEpisodes: 2,
+    })
+    expect(
+      await handlers.structuralResult(ctx as unknown as restate.ObjectSharedContext, { session: '2026-12-15' }),
+    ).toEqual(status.structural)
   })
 })

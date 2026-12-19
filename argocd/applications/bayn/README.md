@@ -37,14 +37,16 @@ Each daily run executes four durable steps in order:
 2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
    budget and empty-book bootstrap.
 3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
-   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
+   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap, buy-only uninvested-cash completion
+   into frozen review targets when unencumbered cash reaches the 12% drift band, and full QQQ eligibility.
 4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
    the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
    Restate-persisted sleeve receipts.
 
 The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
 account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
-available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
+available inventory, buying power, gross, broker clock and account-wide order occupancy before sending regular-session
+DAY limit orders (`extended_hours: false`; historical IOC receipts remain verifiable).
 Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
 
 `bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate

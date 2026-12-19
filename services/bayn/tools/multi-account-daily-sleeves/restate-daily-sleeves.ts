@@ -16,11 +16,12 @@ import {
   type PaperExecutionBinding,
   type PaperExecutionObservation,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
-import { CanaryReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import { CanaryReceipt, MacroV3Receipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
+import { learnStructural, structuralPolicy, type StructuralDay, type StructuralTrack } from './structural'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -197,6 +198,7 @@ export interface ScorecardRecord {
   readonly intraday?: IntradayResult
   readonly reentryDay?: ReentryDay | null
   readonly pressureDay?: PressureResult | null
+  readonly structuralDay?: StructuralDay | null
   readonly error?: string
 }
 
@@ -210,6 +212,7 @@ export interface DailySleevesStatus {
   readonly scorecardRefresh: ScorecardRefresh | null
   readonly reentry: ReentryStatus | null
   readonly pressure: PressureStatus | null
+  readonly structural: StructuralStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -483,16 +486,69 @@ const currentPaperExecution = async (ctx: restate.ObjectSharedContext, sleeve: O
   return planSha256 === null ? null : paperExecutionForPlan(ctx, sleeve, planSha256)
 }
 
+const isOpeningLimitTif = (tif: TimeInForce) => tif === TimeInForce.Day || tif === TimeInForce.ImmediateOrCancel
+
 const verifiedCanary = (value: unknown): value is CanaryReceipt => {
   if (!Schema.is(CanaryReceipt)(value)) return false
   const { mode, timestamp: _timestamp, planSha256, ...material } = value
   const digest = canonicalHashV1Result(material)
   return (
     mode === Mode.PaperSubmit &&
-    value.tif === TimeInForce.ImmediateOrCancel &&
+    isOpeningLimitTif(value.tif) &&
     Result.isSuccess(digest) &&
     digest.success === planSha256
   )
+}
+
+const verifiedMacroV3 = (value: unknown): value is MacroV3Receipt => {
+  if (!Schema.is(MacroV3Receipt)(value)) return false
+  const { mode, timestamp: _timestamp, planSha256, ...material } = value
+  const digest = canonicalHashV1Result(material)
+  return (
+    mode === Mode.PaperSubmit &&
+    isOpeningLimitTif(value.tif) &&
+    Result.isSuccess(digest) &&
+    digest.success === planSha256
+  )
+}
+
+const verifyOffCadenceV3Execution = async (
+  ctx: restate.ObjectSharedContext,
+  planned: OpeningPlan,
+): Promise<string | null> => {
+  const current = planned.receipt
+  if (!verifiedMacroV3(current) || current.plan.reviewDue || current.plan.managedGrossCents === 0) return null
+  const priorPlan = await ctx.get<OpeningPlan>(openingStateKeys.v3.plan)
+  if (priorPlan === null) return null
+  const source = priorPlan.receipt
+  if (
+    !verifiedMacroV3(source) ||
+    source.reconciliation.account.id !== current.reconciliation.account.id ||
+    source.planSha256 !== priorPlan.planSha256
+  )
+    return 'Macro V3 execution does not reconcile to the current book'
+  if (source.executionSession > current.signalSession) return null
+  const execution = await paperExecutionForPlan(ctx, 'v3', source.planSha256)
+  if (execution === null) {
+    return source.executionSession < current.signalSession && current.reconciliation.openOrders.length === 0
+      ? null
+      : 'Macro V3 prior opening execution observation is unavailable'
+  }
+  const observation = execution.observation
+  if (
+    !execution.final ||
+    observation == null ||
+    observation.planSha256 !== source.planSha256 ||
+    observation.executionSession !== source.executionSession ||
+    observation.accountId !== current.reconciliation.account.id ||
+    observation.outstandingOrders !== 0 ||
+    (observation.state !== PaperExecutionState.Filled && observation.state !== PaperExecutionState.Incomplete)
+  )
+    return 'Macro V3 execution does not reconcile to the current book'
+  const binding = recoverPaperExecutionBinding(source)
+  return binding !== null && reconciledShortfalls(binding, observation.orders, current.reconciliation) !== null
+    ? null
+    : 'Macro V3 execution does not reconcile to the current book'
 }
 
 const canaryAllocation = async (
@@ -626,6 +682,20 @@ const stagePaperOpening = async (
     }
     ctx.set(stateKey, idleRecord)
     return sleeve === 'canary' ? canaryAllocation(ctx, idleRecord) : idleRecord
+  }
+  if (sleeve === 'v3') {
+    const unresolvedError = await verifyOffCadenceV3Execution(ctx, planned)
+    if (unresolvedError !== null) {
+      const unresolvedRecord: SleeveReceiptRecord = {
+        ok: false,
+        phase: 'unresolved',
+        ranAt: planned.ranAt,
+        receipt: planned.receipt,
+        error: unresolvedError,
+      }
+      ctx.set(stateKey, unresolvedRecord)
+      return unresolvedRecord
+    }
   }
 
   const record: SleeveReceiptRecord = {
@@ -1001,6 +1071,38 @@ const settleReentry = async (
   ctx.set(reentryKey + ':' + intraday.date, status)
 }
 
+type StructuralStatus =
+  | NonNullable<ReturnType<typeof learnStructural>>['report']
+  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
+const structuralKey = 'structural:' + structuralPolicy.hash
+const settleStructural = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const day = record.structuralDay
+  const intraday = record.intraday!
+  const complete =
+    day != null &&
+    day.date === intraday.date &&
+    day.controlNetMicros === intraday.netRealizedMicros &&
+    !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+    !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+    !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+  const result = complete
+    ? learnStructural(await ctx.get<StructuralTrack>(structuralKey), day, frozenAt, revision)
+    : null
+  if (result !== null) ctx.set(structuralKey, result.track)
+  const status: StructuralStatus = result?.report ?? {
+    mode: 'shadow',
+    session: intraday.date,
+    blocked: complete ? 'continuity' : 'evidence',
+  }
+  ctx.set('latestStructural', status)
+  ctx.set(structuralKey + ':' + intraday.date, status)
+}
+
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
@@ -1131,6 +1233,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<ReentryStatus>(reentryKey + ':' + input.session)
     },
   ),
+  structuralResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<StructuralStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<StructuralStatus>(structuralKey + ':' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -1221,6 +1330,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     if (error === null) {
       storeScorecard(ctx, sessionDate, record)
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settleStructural(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = finished < retry ? retry : weekend
@@ -1259,6 +1369,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
+      structural: await ctx.get<StructuralStatus>('latestStructural'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }

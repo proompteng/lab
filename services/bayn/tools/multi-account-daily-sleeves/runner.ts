@@ -70,7 +70,7 @@ export const macroV3OrderPrefix = (accountId: string, session: string) =>
 export const usage = [
   'Usage: bun services/bayn/tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts --output <new-receipt.json>',
   '  [--mode shadow|paper-submit] [--confirm-paper-account <uuid>] [--exclude-symbols QQQ,SMH]',
-  '  [--capital-budget-usd 10000] [--tif opg|day] [--bootstrap-empty-book]',
+  '  [--capital-budget-usd 10000] [--tif opg|day] [--bootstrap-empty-book] [--complete-uninvested-cash]',
   '  Use --exclude-symbols "" only with verified isolated paper credentials.',
 ].join('\n')
 
@@ -88,6 +88,7 @@ export const parseOptions = (args: readonly string[]) =>
             'capital-budget-usd': { type: 'string' },
             tif: { type: 'string', default: TimeInForce.Open },
             'bootstrap-empty-book': { type: 'boolean', default: false },
+            'complete-uninvested-cash': { type: 'boolean', default: false },
           },
           tokens: true,
         }),
@@ -100,6 +101,7 @@ export const parseOptions = (args: readonly string[]) =>
       'confirm-paper-account': accountId,
       'capital-budget-usd': budget,
       'bootstrap-empty-book': bootstrapEmptyBook,
+      'complete-uninvested-cash': completeUninvestedCash,
     } = values
     const isolatedAccount = values['exclude-symbols'] === ''
     const exclusions = isolatedAccount
@@ -130,6 +132,7 @@ export const parseOptions = (args: readonly string[]) =>
       output,
       ...(accountId === undefined ? {} : { confirmPaperAccount: accountId }),
       ...(bootstrapEmptyBook ? { bootstrapEmptyBook: true } : {}),
+      ...(completeUninvestedCash ? { completeUninvestedCash: true } : {}),
       excludeSymbols: isolatedAccount ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
       capitalBudgetCents,
     }
@@ -286,9 +289,25 @@ const outsideCashV3Band = (
   return Math.max(buys, sells) + 1e-12 >= cashV3Rules.driftBand
 }
 
+const outsideCashV3BuyShortfall = (
+  rows: readonly { readonly weight: number; readonly priorMicros: bigint }[],
+  budgetMicros: bigint,
+) => {
+  if (budgetMicros <= 0n) return false
+  let buys = 0
+  const nav = Number(budgetMicros)
+  for (const { weight, priorMicros } of rows) {
+    const drift = weight - Number(priorMicros) / nav
+    if (drift > 0) buys += drift
+  }
+  return buys + 1e-12 >= cashV3Rules.driftBand
+}
+
 const planMacroV3Rebalance = (
   snapshot: Snapshot,
-  options: Pick<Options, 'capitalBudgetCents' | 'bootstrapEmptyBook'> & { readonly tif: TimeInForce },
+  options: Pick<Options, 'capitalBudgetCents' | 'bootstrapEmptyBook' | 'completeUninvestedCash'> & {
+    readonly tif: TimeInForce
+  },
   allocation: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['allocation'],
   priorWeights: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['priorWeights'],
   market: Market,
@@ -398,6 +417,8 @@ const planMacroV3Rebalance = (
       })
     }
 
+    const spend = Math.min(cashCents, buyingPowerCents)
+    const grossRoom = Math.max(0, budgetCents - managedGrossCents)
     const bootstrap = options.bootstrapEmptyBook === true && managedGrossCents === 0 && budgetCents > 0
     const reviewDue = allocation.f4ReviewDue || allocation.o1ReviewDue
     const f4Rebalance =
@@ -406,13 +427,23 @@ const planMacroV3Rebalance = (
     const o1Rebalance =
       (allocation.o1ReviewDue || bootstrap) &&
       (o1BudgetMicros === 0n ? o1HeldMicros > 0n : outsideCashV3Band(o1Drift, o1BudgetMicros))
-    const rebalance = f4Rebalance || o1Rebalance
+    const uninvestedCashDue =
+      options.completeUninvestedCash === true &&
+      !reviewDue &&
+      !bootstrap &&
+      budgetCents > 0 &&
+      Math.min(spend, grossRoom) * 10_000 >= budgetCents * deadbandBps
+    const f4CashCompletion = uninvestedCashDue && outsideCashV3BuyShortfall(f4Drift, f4BudgetMicros)
+    const o1CashCompletion = uninvestedCashDue && outsideCashV3BuyShortfall(o1Drift, o1BudgetMicros)
+    const rebalance = f4Rebalance || o1Rebalance || f4CashCompletion || o1CashCompletion
 
     const candidates = []
     if (rebalance && blocked === null) {
       for (const row of sleeveRows) {
-        const f4DeltaMicros = f4Rebalance ? row.f4TargetMicros - row.f4PriorMicros : 0n
-        const o1DeltaMicros = o1Rebalance ? row.o1TargetMicros - row.o1PriorMicros : 0n
+        const rawF4Delta = row.f4TargetMicros - row.f4PriorMicros
+        const rawO1Delta = row.o1TargetMicros - row.o1PriorMicros
+        const f4DeltaMicros = f4Rebalance ? rawF4Delta : f4CashCompletion && rawF4Delta > 0n ? rawF4Delta : 0n
+        const o1DeltaMicros = o1Rebalance ? rawO1Delta : o1CashCompletion && rawO1Delta > 0n ? rawO1Delta : 0n
         const deltaMicros = f4DeltaMicros + o1DeltaMicros
         if (deltaMicros === 0n) continue
         const targetMicros = row.priorMicros + deltaMicros
@@ -435,8 +466,6 @@ const planMacroV3Rebalance = (
     const buys = eligible.filter(({ side }) => side === Side.Buy)
     const desiredBuyCost = buys.reduce((sum, order) => sum + order.quantity * order.limit, 0)
     const desiredBuyGross = buys.reduce((sum, order) => sum + order.quantity * order.unitGross, 0)
-    const spend = Math.min(cashCents, buyingPowerCents)
-    const grossRoom = Math.max(0, budgetCents - managedGrossCents)
     const buyScale = desiredBuyCost === 0 ? 1 : Math.min(1, spend / desiredBuyCost, grossRoom / desiredBuyGross)
 
     const orders: { request: OrderRequest; referenceNotionalMicros: number; limitNotionalCents: number }[] = []
@@ -483,7 +512,7 @@ const planMacroV3Rebalance = (
     return {
       blocked,
       reviewDue,
-      rebalanceDue: rebalance,
+      rebalanceDue: f4Rebalance || o1Rebalance || orders.length > 0,
       collarBps: collarBp,
       deadbandBps,
       budgetCents,
@@ -506,7 +535,7 @@ const planMacroV3Rebalance = (
 
 export const planMacroV3RebalanceRun = Effect.fn('macro-v3.plan')(function* (
   args: readonly string[],
-  openingTimeInForce?: TimeInForce.ImmediateOrCancel,
+  openingTimeInForce?: TimeInForce.Day | TimeInForce.ImmediateOrCancel,
 ) {
   const parsed = yield* Effect.fromResult(parseOptions(args))
   const options = openingTimeInForce === undefined ? parsed : { ...parsed, tif: openingTimeInForce }

@@ -451,6 +451,73 @@ test('Macro V3 paper-submit verifies bound isolated account, submits paper order
     expect(investedOffCadence.posts).toEqual([])
   }))
 
+test('Macro V3 --complete-uninvested-cash deploys stranded off-cadence cash via buy-only DAY limits and stays idle once invested', () =>
+  inDirectory(async (dir) => {
+    const strandedOffCadence = mock({
+      count: 267,
+      scopedAccountId: accountId,
+      equity: '10000',
+      cash: '7999.70',
+      positions: [bookPosition('SHY', 10)],
+    })
+    const completedCash = success(
+      await strandedOffCadence.run(join(dir, 'v3-complete-cash.json'), [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--bootstrap-empty-book',
+        '--complete-uninvested-cash',
+        '--tif',
+        'day',
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    )
+    expect(completedCash.allocation.f4ReviewDue).toBe(false)
+    expect(completedCash.allocation.o1ReviewDue).toBe(false)
+    expect(completedCash.plan.reviewDue).toBe(false)
+    expect(completedCash.plan.rebalanceDue).toBe(true)
+    expect(completedCash.plan.orders.length).toBeGreaterThan(0)
+    expect(
+      completedCash.plan.orders.every(({ request }) => request.side === Side.Buy && request.time_in_force === 'day'),
+    ).toBe(true)
+    expect(strandedOffCadence.posts).toEqual(completedCash.plan.orders.map(({ request }) => request))
+
+    const mergedPositions = new Map<string, number>([['SHY', 10]])
+    for (const { request } of completedCash.plan.orders) {
+      mergedPositions.set(request.symbol, (mergedPositions.get(request.symbol) ?? 0) + Number(request.qty))
+    }
+    const nearlyFullPositions = [...mergedPositions.entries()].map(([symbol, qty]) => bookPosition(symbol, qty))
+    const nearlyFullGross = nearlyFullPositions.reduce((sum, p) => sum + Number(p.market_value), 0)
+    const fullyInvestedOffCadence = mock({
+      count: 267,
+      scopedAccountId: accountId,
+      equity: '10000',
+      cash: Math.max(0, 10000 - nearlyFullGross).toFixed(2),
+      positions: nearlyFullPositions,
+    })
+    const idleWhenInvested = success(
+      await fullyInvestedOffCadence.run(join(dir, 'v3-invested-no-cash-completion.json'), [
+        '--mode',
+        'paper-submit',
+        '--confirm-paper-account',
+        accountId,
+        '--bootstrap-empty-book',
+        '--complete-uninvested-cash',
+        '--exclude-symbols',
+        '',
+        '--capital-budget-usd',
+        '10000',
+      ]),
+    )
+    expect(idleWhenInvested.plan.rebalanceDue).toBe(false)
+    expect(idleWhenInvested.plan.orders).toEqual([])
+    expect(fullyInvestedOffCadence.posts).toEqual([])
+  }))
+
 test('Macro V3 preserves independent F4 and O1 review gates at session 268 (F4 due, O1 off-cadence) and session 254 (O1 due, F4 off-cadence)', () =>
   inDirectory(async (dir) => {
     const flags = ['--mode', 'shadow', '--exclude-symbols', '', '--capital-budget-usd', '100000']

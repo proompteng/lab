@@ -213,7 +213,7 @@ const makeLiveDailySleevesRuntime = (accounts: {
               '--output',
               'restate-state',
             ],
-            TimeInForce.ImmediateOrCancel,
+            TimeInForce.Day,
           ),
           signal,
         )
@@ -261,7 +261,7 @@ const makeLiveDailySleevesRuntime = (accounts: {
               'paper-submit',
               '--confirm-paper-account',
               accounts.macroCoreAccountId,
-              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+              ...(bootstrapEmptyBook ? ['--bootstrap-empty-book', '--complete-uninvested-cash'] : []),
               '--exclude-symbols',
               '',
               '--capital-budget-usd',
@@ -269,7 +269,7 @@ const makeLiveDailySleevesRuntime = (accounts: {
               '--output',
               'restate-state',
             ],
-            TimeInForce.ImmediateOrCancel,
+            TimeInForce.Day,
           ),
           signal,
         )

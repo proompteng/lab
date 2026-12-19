@@ -86,8 +86,13 @@ and fills. A failed Friday refresh gets one weekend retry before 07:20 Monday, w
 a verified next open and no intervening orders or fills.
 
 For the Restate O1 sleeve, inspect `latestCanary.allocation` on `BaynDailySleeves/daily/status` for a prior
-incomplete IOC allocation that still has out-of-band positions. It pairs unfilled quantities with current
+incomplete opening allocation that still has out-of-band positions. It pairs unfilled quantities with current
 and reviewed weights. The next scheduled review sizes orders from the current book.
+
+For Jev v50 settled intraday sessions, `BaynDailySleeves/daily/status` also tracks the paired `structural`
+shadow challenger (`POST /BaynDailySleeves/daily/structuralResult` with `{"session":"YYYY-MM-DD"}`), comparing
+actual v50 outcomes against a 50 bp pre-committed structural-stop floor and risk-capped 36 bp / 40% ($40,000 ceiling)
+whole-share sizing under raw, +1 bp/side, and +2 bp/side stress without modifying live trading authority.
 
 Run the [Jev downside sensitivity tool](tools/research/execution/jev-downside-replay.ts) offline with
 `bun services/bayn/tools/research/execution/jev-downside-replay.ts /private/tape.json`. The input contains

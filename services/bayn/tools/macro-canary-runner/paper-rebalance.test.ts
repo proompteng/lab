@@ -126,6 +126,85 @@ test('submits the exact opening IOC price and quantity and retains a terminal ze
   ])
 })
 
+test('submits regular-session DAY opening limit orders and rejects auction-only OPG orders after the bell', async () => {
+  const dayOrder: OrderRequest = { ...order, time_in_force: TimeInForce.Day }
+  const requests: OrderRequest[] = []
+  const http = HttpClient.make((request) => {
+    const reply = (value: unknown) => Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(value)))
+    switch (new URL(request.url).pathname) {
+      case '/v2/account':
+        return reply(account)
+      case '/v2/positions':
+        return reply([])
+      case '/v2/clock':
+        return reply({
+          timestamp: new Date(opensAt + 2_000).toISOString(),
+          is_open: true,
+          next_open: '2026-12-02T14:30:00.000Z',
+        })
+      case '/v2/orders': {
+        if (request.method === 'POST') {
+          if (request.body._tag !== 'Uint8Array') return Effect.die('Expected a JSON order')
+          const submitted: OrderRequest = JSON.parse(new TextDecoder().decode(request.body.body))
+          requests.push(submitted)
+          return reply({ ...submitted, id: priorOrder.id, status: 'accepted', filled_qty: '0' })
+        }
+        return reply([])
+      }
+      default:
+        return Effect.die('Unexpected Alpaca call')
+    }
+  })
+  const runtime = ManagedRuntime.make(Layer.merge(TestClock.layer(), Layer.succeed(HttpClient.HttpClient, http)))
+  try {
+    const ack = await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(opensAt + 2_000)
+        const credential = Redacted.make('fixture')
+        const alpaca = yield* makeAlpaca(paperOrigin, credential, credential)
+        const verified = yield* verifyPaperOpeningWindow({
+          alpaca,
+          snapshot,
+          window,
+          orders: [dayOrder],
+          capitalBudgetCents: 1_000_000,
+        })
+        return yield* submitVerifiedPaperOrder({
+          alpaca,
+          request: dayOrder,
+          dispatchDeadline: verified.dispatchDeadline,
+        })
+      }),
+    )
+    expect(ack).toMatchObject({ status: 'accepted', time_in_force: 'day' })
+    expect(requests).toEqual([dayOrder])
+
+    const opgOrder: OrderRequest = { ...order, time_in_force: TimeInForce.Open }
+    const failure = await runtime
+      .runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(opensAt + 2_000)
+          const credential = Redacted.make('fixture')
+          const alpaca = yield* makeAlpaca(paperOrigin, credential, credential)
+          return yield* verifyPaperOpeningWindow({
+            alpaca,
+            snapshot,
+            window,
+            orders: [opgOrder],
+            capitalBudgetCents: 1_000_000,
+          })
+        }),
+      )
+      .then(
+        () => null,
+        (cause: unknown) => String(cause),
+      )
+    expect(failure).toContain('Opening dispatch requires day or immediate-or-cancel limits')
+  } finally {
+    await runtime.dispose()
+  }
+})
+
 test.each([
   [{ at: opensAt - 1 }, 'Outside the first minute'],
   [{ at: deadline }, 'Outside the first minute'],

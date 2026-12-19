@@ -7,6 +7,7 @@ import {
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { measureReentries } from './reentry'
 import { measurePressure } from './pressure'
+import { measureStructural } from './structural'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperFillQuotes } from './intraday-shadow/quotes'
@@ -106,6 +107,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     intraday,
     pressureDay,
     reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks),
+    structuralDay: measureStructural(daily.intradayAccountId, session, episodes, clocks),
   }
 })
 

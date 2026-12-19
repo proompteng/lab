@@ -89,7 +89,7 @@ const fileMode = { flag: 'wx', mode: 0o600, noFollow: true } as const
 
 export const planMacroCanaryRebalance = Effect.fn('macro-canary.plan')(function* (
   args: readonly string[],
-  openingTimeInForce?: TimeInForce.ImmediateOrCancel,
+  openingTimeInForce?: TimeInForce.Day | TimeInForce.ImmediateOrCancel,
 ) {
   const parsed = yield* Effect.fromResult(parseOptions(args))
   const options = openingTimeInForce === undefined ? parsed : { ...parsed, tif: openingTimeInForce }
