@@ -27,8 +27,7 @@ const UnsignedBigIntSchema = UnsignedMicrosSchema.pipe(
   Schema.decodeTo(Schema.BigInt.check(Schema.isGreaterThanOrEqualToBigInt(0n)), SchemaTransformation.bigintFromString),
 )
 
-const IntRange = (minimum: number, maximum: number) =>
-  Schema.Int.check(Schema.isBetween({ minimum, maximum }))
+const IntRange = (minimum: number, maximum: number) => Schema.Int.check(Schema.isBetween({ minimum, maximum }))
 
 export const JevParticipationPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-participation-execution-policy.v1'),
@@ -154,6 +153,7 @@ export const ParticipationExecutionRejectionReasonSchema = Schema.Literals([
   'INVALID_QUOTE',
   'NON_MONOTONIC_QUOTE_CLOCK',
   'INVALID_CHILD_BAR',
+  'NON_MONOTONIC_CHILD_BAR_CLOCK',
   'ENTRY_LIMIT_NON_POSITIVE',
   'INVALID_BRACKET_GEOMETRY',
   'EFFECTIVE_STOP_BELOW_FLOOR',
@@ -237,6 +237,23 @@ const isValidChildBar = (bar: ParticipationChildBar): boolean =>
   bar.openPriceMicros <= bar.highPriceMicros &&
   bar.closePriceMicros >= bar.lowPriceMicros &&
   bar.closePriceMicros <= bar.highPriceMicros
+
+const isExecutableFillPriceValid = (
+  side: JevParticipationSide,
+  priceMicros: bigint,
+  stopMicros: bigint,
+  takeProfitMicros: bigint,
+  minimumEffectiveStopDistanceBps: number,
+): boolean => {
+  const buy = side === 'LONG'
+  const stopDist = buy ? priceMicros - stopMicros : stopMicros - priceMicros
+  const targetDist = buy ? takeProfitMicros - priceMicros : priceMicros - takeProfitMicros
+  return (
+    stopDist > 0n &&
+    targetDist > 0n &&
+    stopDist * PARTICIPATION_BPS_SCALE >= BigInt(minimumEffectiveStopDistanceBps) * priceMicros
+  )
+}
 
 const validateBracketAtLimit = (
   side: JevParticipationSide,
@@ -434,9 +451,16 @@ export const simulateParticipationExecution = (
     }
   }
 
-  for (const bar of data.childBars) {
-    if (!isValidChildBar(bar)) {
+  for (let index = 0; index < data.childBars.length; index += 1) {
+    const bar = data.childBars[index]
+    if (bar === undefined || !isValidChildBar(bar)) {
       return { ok: false, reason: 'INVALID_CHILD_BAR' }
+    }
+    if (index > 0) {
+      const previous = data.childBars[index - 1]
+      if (previous !== undefined && bar.minuteIndex <= previous.minuteIndex) {
+        return { ok: false, reason: 'NON_MONOTONIC_CHILD_BAR_CLOCK' }
+      }
     }
   }
 
@@ -472,8 +496,15 @@ export const simulateParticipationExecution = (
       const touch = buy ? firstQuote.askPriceMicros : firstQuote.bidPriceMicros
       const oppShares = buy ? firstQuote.askQuantityShares : firstQuote.bidQuantityShares
       const withinLimit = buy ? touch <= entryLimit : touch >= entryLimit
+      const validFillPrice = isExecutableFillPriceValid(
+        data.side,
+        touch,
+        data.stopPriceMicros,
+        data.takeProfitPriceMicros,
+        policy.minimumEffectiveStopDistanceBps,
+      )
       const available = (oppShares * sweepFraction) / PARTICIPATION_BPS_SCALE
-      if (withinLimit && available > 0n) {
+      if (withinLimit && validFillPrice && available > 0n) {
         const take = minBigInt(remainingShares, available)
         if (take > 0n) {
           remainingShares -= take
@@ -532,8 +563,15 @@ export const simulateParticipationExecution = (
       }
 
       const withinLimit = buy ? touch <= entryLimit : touch >= entryLimit
+      const validFillPrice = isExecutableFillPriceValid(
+        data.side,
+        touch,
+        data.stopPriceMicros,
+        data.takeProfitPriceMicros,
+        policy.minimumEffectiveStopDistanceBps,
+      )
       const available = (oppShares * sweepFraction) / PARTICIPATION_BPS_SCALE
-      if (withinLimit && available > 0n) {
+      if (withinLimit && validFillPrice && available > 0n) {
         const take = minBigInt(remainingShares, available)
         if (take > 0n) {
           remainingShares -= take
@@ -570,10 +608,16 @@ export const simulateParticipationExecution = (
 
         const childPrice = adversePriceWithSlippage(bar.openPriceMicros, data.side, policy.childBarSlippageBps)
         const withinLimit = buy ? childPrice <= entryLimit : childPrice >= entryLimit
-        const respectsStop = buy ? childPrice > data.stopPriceMicros : childPrice < data.stopPriceMicros
+        const validFillPrice = isExecutableFillPriceValid(
+          data.side,
+          childPrice,
+          data.stopPriceMicros,
+          data.takeProfitPriceMicros,
+          policy.minimumEffectiveStopDistanceBps,
+        )
         const barCap = (bar.volumeShares * capBps) / PARTICIPATION_BPS_SCALE
 
-        if (withinLimit && respectsStop && barCap > 0n) {
+        if (withinLimit && validFillPrice && barCap > 0n) {
           const take = minBigInt(remainingShares, barCap)
           if (take > 0n) {
             remainingShares -= take
@@ -587,12 +631,12 @@ export const simulateParticipationExecution = (
               shares: take.toString(),
               priceMicros: childPrice.toString(),
             })
-            const stopHit = buy ? bar.lowPriceMicros <= data.stopPriceMicros : bar.highPriceMicros >= data.stopPriceMicros
-            if (stopHit) {
-              sameBarStopTriggered = true
-              break
-            }
           }
+        }
+        const stopHit = buy ? bar.lowPriceMicros <= data.stopPriceMicros : bar.highPriceMicros >= data.stopPriceMicros
+        if (filledShares > 0n && stopHit) {
+          sameBarStopTriggered = true
+          break
         }
       }
     }

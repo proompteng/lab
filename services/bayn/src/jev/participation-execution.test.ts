@@ -145,15 +145,18 @@ describe('participation-execution policy and hashing', () => {
         longInput({ childBars: [bar(1, 100_000_000n, 99_900_000n, 99_950_000n, 99_980_000n, 1000n)] }),
       ),
     ).toEqual({ ok: false, reason: 'INVALID_CHILD_BAR' })
-    expect(
-      simulateParticipationExecution(longInput({ stopPriceMicros: 99_950_000n })),
-    ).toEqual({ ok: false, reason: 'EFFECTIVE_STOP_BELOW_FLOOR' })
-    expect(
-      simulateParticipationExecution(longInput({ takeProfitPriceMicros: 100_020_000n })),
-    ).toEqual({ ok: false, reason: 'INVALID_BRACKET_GEOMETRY' })
-    expect(
-      simulateParticipationExecution({ ...longInput(), symbol: 'BTC/USD' }),
-    ).toEqual({ ok: false, reason: 'INVALID_INPUT' })
+    expect(simulateParticipationExecution(longInput({ stopPriceMicros: 99_950_000n }))).toEqual({
+      ok: false,
+      reason: 'EFFECTIVE_STOP_BELOW_FLOOR',
+    })
+    expect(simulateParticipationExecution(longInput({ takeProfitPriceMicros: 100_020_000n }))).toEqual({
+      ok: false,
+      reason: 'INVALID_BRACKET_GEOMETRY',
+    })
+    expect(simulateParticipationExecution({ ...longInput(), symbol: 'BTC/USD' })).toEqual({
+      ok: false,
+      reason: 'INVALID_INPUT',
+    })
   })
 })
 
@@ -423,10 +426,7 @@ describe('simulateParticipationExecution', () => {
       simulateParticipationExecution(
         longInput({
           targetShares: 3n,
-          quotes: [
-            quote(250, 99_990_000n, 100_000_000n, 10n, 2n),
-            quote(500, 99_990_000n, 100_000_001n, 10n, 1n),
-          ],
+          quotes: [quote(250, 99_990_000n, 100_000_000n, 10n, 2n), quote(500, 99_990_000n, 100_000_001n, 10n, 1n)],
         }),
         adaptiveQuoteOnlyParticipationPolicy,
       ),
@@ -437,10 +437,7 @@ describe('simulateParticipationExecution', () => {
       simulateParticipationExecution(
         shortInput({
           targetShares: 3n,
-          quotes: [
-            quote(250, 100_000_000n, 100_010_000n, 2n, 10n),
-            quote(500, 99_999_999n, 100_010_000n, 1n, 10n),
-          ],
+          quotes: [quote(250, 100_000_000n, 100_010_000n, 2n, 10n), quote(500, 99_999_999n, 100_010_000n, 1n, 10n)],
         }),
         adaptiveQuoteOnlyParticipationPolicy,
       ),
@@ -488,5 +485,77 @@ describe('simulateParticipationExecution', () => {
     )
     const fromBigInts = unwrap(simulateParticipationExecution(longInput(), adaptiveQuoteOnlyParticipationPolicy))
     expect(fromStrings.receiptHash).toBe(fromBigInts.receiptHash)
+  })
+
+  test('rejects duplicate and out-of-order child bar minuteIndex values', () => {
+    const duplicate = simulateParticipationExecution(
+      longInput({
+        childBars: [
+          bar(1, 100_000_000n, 100_100_000n, 99_950_000n, 100_050_000n, 1_000n),
+          bar(1, 100_000_000n, 100_100_000n, 99_950_000n, 100_050_000n, 1_000n),
+        ],
+      }),
+      { ...adaptiveMultiSliceParticipationPolicy, maxChildBarSlices: 2 },
+    )
+    expect(duplicate).toEqual({ ok: false, reason: 'NON_MONOTONIC_CHILD_BAR_CLOCK' })
+
+    const outOfOrder = simulateParticipationExecution(
+      longInput({
+        childBars: [
+          bar(2, 100_000_000n, 100_100_000n, 99_950_000n, 100_050_000n, 1_000n),
+          bar(1, 100_000_000n, 100_100_000n, 99_950_000n, 100_050_000n, 1_000n),
+        ],
+      }),
+      { ...adaptiveMultiSliceParticipationPolicy, maxChildBarSlices: 2 },
+    )
+    expect(outOfOrder).toEqual({ ok: false, reason: 'NON_MONOTONIC_CHILD_BAR_CLOCK' })
+  })
+
+  test('refuses quote fills at/beyond stop or violating stop floor in both one-shot and adaptive modes', () => {
+    const breachedStopInput = longInput({
+      anchorPriceMicros: 100_000_000n,
+      stopPriceMicros: 99_000_000n,
+      takeProfitPriceMicros: 101_000_000n,
+      quotes: [quote(250, 98_980_000n, 98_990_000n, 200n, 200n)],
+    })
+    const oneShotBreached = unwrap(simulateParticipationExecution(breachedStopInput, oneShotIocParticipationPolicy))
+    const adaptiveBreached = unwrap(
+      simulateParticipationExecution(breachedStopInput, adaptiveQuoteOnlyParticipationPolicy),
+    )
+    expect(oneShotBreached.filledShares).toBe('0')
+    expect(adaptiveBreached.filledShares).toBe('0')
+
+    const tightStopQuote = longInput({
+      anchorPriceMicros: 100_000_000n,
+      stopPriceMicros: 99_000_000n,
+      takeProfitPriceMicros: 101_000_000n,
+      quotes: [quote(250, 99_090_000n, 99_100_000n, 200n, 200n)],
+    })
+    expect(unwrap(simulateParticipationExecution(tightStopQuote, oneShotIocParticipationPolicy)).filledShares).toBe('0')
+    expect(
+      unwrap(simulateParticipationExecution(tightStopQuote, adaptiveQuoteOnlyParticipationPolicy)).filledShares,
+    ).toBe('0')
+  })
+
+  test('triggers stop hit and halts later child slices even when a child bar adds zero shares', () => {
+    const result = unwrap(
+      simulateParticipationExecution(
+        longInput({
+          targetShares: 1_000n,
+          quotes: [quote(250, 99_990_000n, 100_000_000n, 200n, 100n)],
+          childBars: [
+            // Open above LONG entry limit ($100.05) so no child fill, yet low ($98.90) hits stop ($99.00)
+            bar(1, 100_100_000n, 100_150_000n, 98_900_000n, 99_200_000n, 5_000n),
+            // Subsequent bar would otherwise fill inside limit if stop was not detected
+            bar(2, 100_000_000n, 100_200_000n, 99_950_000n, 100_100_000n, 5_000n),
+          ],
+        }),
+        { ...adaptiveMultiSliceParticipationPolicy, maxChildBarSlices: 2 },
+      ),
+    )
+    expect(result.filledShares).toBe('100')
+    expect(result.quoteSlicesCount).toBe(1)
+    expect(result.childBarSlicesCount).toBe(0)
+    expect(result.sameBarStopTriggered).toBe(true)
   })
 })
