@@ -71,6 +71,7 @@ export const usage = [
   'Usage: bun services/bayn/tools/multi-account-daily-sleeves/run-macro-v3-rebalance.ts --output <new-receipt.json>',
   '  [--mode shadow|paper-submit] [--confirm-paper-account <uuid>] [--exclude-symbols QQQ,SMH]',
   '  [--capital-budget-usd 10000] [--tif opg|day] [--bootstrap-empty-book]',
+  '  [--catchup-unfilled-buys] [--collar-bps 15]',
   '  Use --exclude-symbols "" only with verified isolated paper credentials.',
 ].join('\n')
 
@@ -88,6 +89,8 @@ export const parseOptions = (args: readonly string[]) =>
             'capital-budget-usd': { type: 'string' },
             tif: { type: 'string', default: TimeInForce.Open },
             'bootstrap-empty-book': { type: 'boolean', default: false },
+            'catchup-unfilled-buys': { type: 'boolean', default: false },
+            'collar-bps': { type: 'string' },
           },
           tokens: true,
         }),
@@ -100,6 +103,8 @@ export const parseOptions = (args: readonly string[]) =>
       'confirm-paper-account': accountId,
       'capital-budget-usd': budget,
       'bootstrap-empty-book': bootstrapEmptyBook,
+      'catchup-unfilled-buys': catchupUnfilledBuys,
+      'collar-bps': collarBpsRaw,
     } = values
     const isolatedAccount = values['exclude-symbols'] === ''
     const exclusions = isolatedAccount
@@ -112,13 +117,20 @@ export const parseOptions = (args: readonly string[]) =>
       output === undefined ||
       output.trim().length === 0 ||
       exclusions.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||
-      (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget))
+      (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget)) ||
+      (collarBpsRaw !== undefined && !/^[1-9]\d{0,2}$/.test(collarBpsRaw))
     )
       return yield* Result.fail(failure('config', usage))
 
     const capitalBudgetCents = budget === undefined ? overnightCapCents : cents(budget)
     if (capitalBudgetCents <= 0 || capitalBudgetCents > overnightCapCents)
       return yield* Result.fail(failure('config', '--capital-budget-usd must be positive and no more than 150000'))
+    const parsedCollarBp = collarBpsRaw === undefined ? undefined : Number(collarBpsRaw)
+    if (
+      parsedCollarBp !== undefined &&
+      (!Number.isInteger(parsedCollarBp) || parsedCollarBp < 1 || parsedCollarBp > 100)
+    )
+      return yield* Result.fail(failure('config', '--collar-bps must be an integer between 1 and 100'))
     if ((mode === Mode.PaperSubmit && !isAccountId(accountId)) || (mode === Mode.Shadow && accountId !== undefined))
       return yield* Result.fail(
         failure('config', 'Only paper-submit accepts and requires --confirm-paper-account <uuid>'),
@@ -130,6 +142,8 @@ export const parseOptions = (args: readonly string[]) =>
       output,
       ...(accountId === undefined ? {} : { confirmPaperAccount: accountId }),
       ...(bootstrapEmptyBook ? { bootstrapEmptyBook: true } : {}),
+      ...(catchupUnfilledBuys ? { catchupUnfilledBuys: true } : {}),
+      ...(parsedCollarBp === undefined ? {} : { collarBp: parsedCollarBp }),
       excludeSymbols: isolatedAccount ? [] : [...new Set([...intradaySymbols, ...exclusions])].sort(),
       capitalBudgetCents,
     }
@@ -288,7 +302,9 @@ const outsideCashV3Band = (
 
 const planMacroV3Rebalance = (
   snapshot: Snapshot,
-  options: Pick<Options, 'capitalBudgetCents' | 'bootstrapEmptyBook'> & { readonly tif: TimeInForce },
+  options: Pick<Options, 'capitalBudgetCents' | 'bootstrapEmptyBook' | 'catchupUnfilledBuys' | 'collarBp'> & {
+    readonly tif: TimeInForce
+  },
   allocation: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['allocation'],
   priorWeights: Result.Result.Success<ReturnType<typeof computeMacroV3Allocation>>['priorWeights'],
   market: Market,
@@ -400,13 +416,24 @@ const planMacroV3Rebalance = (
 
     const bootstrap = options.bootstrapEmptyBook === true && managedGrossCents === 0 && budgetCents > 0
     const reviewDue = allocation.f4ReviewDue || allocation.o1ReviewDue
+    const effectiveCollarBp = options.collarBp ?? collarBp
+    const targetGrossMicros = sleeveRows.reduce((sum, row) => sum + row.f4TargetMicros + row.o1TargetMicros, 0n)
+    const idleShortfall =
+      options.catchupUnfilledBuys === true &&
+      !reviewDue &&
+      !bootstrap &&
+      budgetCents > 0 &&
+      cashCents >= Math.floor(budgetCents * cashV3Rules.driftBand) &&
+      Number(targetGrossMicros) / Number(budgetMicros) - managedGrossCents / budgetCents + 1e-12 >=
+        cashV3Rules.driftBand
     const f4Rebalance =
-      (allocation.f4ReviewDue || bootstrap) &&
+      (allocation.f4ReviewDue || bootstrap || idleShortfall) &&
       (f4BudgetMicros === 0n ? f4HeldMicros > 0n : outsideCashV3Band(f4Drift, f4BudgetMicros))
     const o1Rebalance =
-      (allocation.o1ReviewDue || bootstrap) &&
+      (allocation.o1ReviewDue || bootstrap || idleShortfall) &&
       (o1BudgetMicros === 0n ? o1HeldMicros > 0n : outsideCashV3Band(o1Drift, o1BudgetMicros))
     const rebalance = f4Rebalance || o1Rebalance
+    const buyOnlyCatchup = idleShortfall && !allocation.f4ReviewDue && !allocation.o1ReviewDue && !bootstrap
 
     const candidates = []
     if (rebalance && blocked === null) {
@@ -415,9 +442,10 @@ const planMacroV3Rebalance = (
         const o1DeltaMicros = o1Rebalance ? row.o1TargetMicros - row.o1PriorMicros : 0n
         const deltaMicros = f4DeltaMicros + o1DeltaMicros
         if (deltaMicros === 0n) continue
+        if (buyOnlyCatchup && deltaMicros < 0n) continue
         const targetMicros = row.priorMicros + deltaMicros
         const side = deltaMicros > 0n ? Side.Buy : Side.Sell
-        const limit = limitCents(row.price, side)
+        const limit = limitCents(row.price, side, effectiveCollarBp)
         const markedUnitCents =
           row.position === undefined ? 0 : Math.ceil(row.position.gross / (Number(row.held) / Number(shareScale)))
         const unitGross = Math.max(limit, Math.ceil(row.price / microsPerCent), markedUnitCents)
@@ -484,7 +512,7 @@ const planMacroV3Rebalance = (
       blocked,
       reviewDue,
       rebalanceDue: rebalance,
-      collarBps: collarBp,
+      collarBps: effectiveCollarBp,
       deadbandBps,
       budgetCents,
       cashCents,
