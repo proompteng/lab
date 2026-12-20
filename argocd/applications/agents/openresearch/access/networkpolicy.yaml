@@ -1,0 +1,127 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-default
+  namespace: openresearch
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - {port: 443, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-owner
+  namespace: openresearch
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openresearch
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/managed: "true"
+              tailscale.com/parent-resource: openresearch-tailscale
+              tailscale.com/parent-resource-ns: openresearch
+              tailscale.com/parent-resource-type: ingress
+      ports:
+        - {port: 8081, protocol: TCP}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openresearch-library
+      ports:
+        - {port: 8080, protocol: TCP}
+    - to:
+        - ipBlock: {cidr: 10.96.0.1/32}
+        - ipBlock: {cidr: 100.100.244.141/32}
+        - ipBlock: {cidr: 100.100.244.142/32}
+        - ipBlock: {cidr: 100.100.244.190/32}
+      ports:
+        - {port: 443, protocol: TCP}
+        - {port: 6443, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-contributors
+  namespace: openresearch
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openresearch-library
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openresearch
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-shell
+              app.kubernetes.io/instance: agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: agents.proompteng.ai/agent
+                operator: In
+                values: [agy-ultra, codex-agent, agents-primitives-agent, codex-smoke-agent, anypi-agent]
+              - key: agents.proompteng.ai/run-uid
+                operator: Exists
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jangar
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: jangar-openwebui
+              app.kubernetes.io/component: open-webui
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jangar
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: jangar
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: opencode
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opencode
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: hermes
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hermes
+              app.kubernetes.io/component: gateway
+      ports:
+        - {port: 8080, protocol: TCP}

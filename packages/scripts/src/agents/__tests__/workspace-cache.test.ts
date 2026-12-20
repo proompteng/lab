@@ -67,6 +67,10 @@ describe('Agents workspace cache', () => {
           select: { kind: 'DaemonSet', name: 'agents-workspace-cache' },
           fieldPaths: ['spec.template.spec.containers.[name=refresh].image'],
         },
+        {
+          select: { kind: 'Deployment', name: 'openresearch' },
+          fieldPaths: ['spec.template.spec.containers.[name=dashboard].image'],
+        },
       ],
     })
     const values = readYaml('values.yaml')
