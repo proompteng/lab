@@ -205,7 +205,6 @@ export type CausalBracketExitReason =
   | 'TARGET_GAP'
   | 'MAXIMUM_HOLD'
   | 'SESSION_FLATTEN'
-  | 'DATA_END'
 
 export interface CausalBracketSimulationResult {
   readonly exitMinute: number
@@ -287,13 +286,14 @@ export const simulateCausalBracketExit = (
     }
 
     const activeBars: CausalBracketBar[] = []
-    let previousMinute: number | undefined
-    for (const bar of bars) {
+    for (let index = 0; index < bars.length; index += 1) {
+      const bar = bars[index]
+      if (bar === undefined) continue
       if (bar.minute < entryBarMinute || bar.minute > flattenMinute) {
         return yield* fail(`Bar minute ${bar.minute} lies outside [${entryBarMinute}, ${flattenMinute}]`)
       }
-      if (previousMinute !== undefined && bar.minute <= previousMinute) {
-        return yield* fail('Bars must be strictly ordered by minute')
+      if (bar.minute !== entryBarMinute + index) {
+        return yield* fail('Bars must provide consecutive 1-minute coverage starting at entryBarMinute')
       }
       if (
         bar.openMicros <= 0n ||
@@ -309,7 +309,6 @@ export const simulateCausalBracketExit = (
         return yield* fail(`Invalid OHLC or non-positive volume at minute ${bar.minute}`)
       }
       activeBars.push(bar)
-      previousMinute = bar.minute
     }
     if (activeBars.length === 0 || activeBars[0]?.minute !== entryBarMinute) {
       return yield* fail('Bars must begin with the nonzero-volume entryBarMinute bar')
@@ -389,12 +388,12 @@ export const simulateCausalBracketExit = (
         return yield* finalize(bar.minute, extendedTargetPriceMicros, 'TARGET')
       }
 
-      // 3. End-of-bar time deadline or end of retained tape
+      // 3. End-of-bar time deadline or incomplete coverage failure
       if (bar.minute + 1 >= deadlineMinute) {
         return yield* finalize(bar.minute, bar.closeMicros, timeExitReason)
       }
       if (index === activeBars.length - 1) {
-        return yield* finalize(bar.minute, bar.closeMicros, 'DATA_END')
+        return yield* fail('Incomplete consecutive minute coverage before exit or holding deadline')
       }
 
       // 4. Causal end-of-bar ratchet update (applies strictly from the next bar onward)
@@ -406,10 +405,11 @@ export const simulateCausalBracketExit = (
         if (mfe * BPS_SCALE >= entryPriceMicros * BigInt(policy.ratchet.triggerBps)) {
           const offset = (entryPriceMicros * BigInt(policy.ratchet.bufferBps) + BPS_SCALE - 1n) / BPS_SCALE
           const rawCandidate = entryPriceMicros + direction * offset
+          // Match evaluateDynamicExitPolicy: round LONG up and SHORT down to fully fund the cost buffer.
           const quantizedCandidate = quantizeInstrumentPriceMicros(
             symbol,
             rawCandidate,
-            side === 'LONG' ? 'DOWN' : 'UP',
+            side === 'LONG' ? 'UP' : 'DOWN',
           )
           if (
             quantizedCandidate > 0n &&

@@ -390,6 +390,97 @@ describe('simulateCausalBracketExit', () => {
     expect(result).toMatchObject({ reason: 'TARGET', ratcheted: false, finalStopPriceMicros: 99_500_000n })
   })
 
+  test('rounds BE ratchet ticks identically to evaluateDynamicExitPolicy (LONG UP, SHORT DOWN)', () => {
+    const longRes = Result.getOrThrow(
+      simulateCausalBracketExit(
+        {
+          symbol: 'MSFT',
+          side: 'LONG',
+          referencePriceMicros: 123_450_000n,
+          entryPriceMicros: 123_450_000n,
+          initialStopPriceMicros: 122_800_000n,
+          originalTargetPriceMicros: 124_500_000n,
+          quantityAtoms: 100n * quantityScale,
+          entryBarMinute: 10,
+          sessionCloseMinute: 390,
+          slippageBps: 0,
+          regulatoryFeesMicros: 0n,
+          // Bar 10 touches +24bp (arms BE20+5bp -> $123.511725 -> UP to $123.52).
+          // Bar 11 dips to $123.515 (would survive $123.51 DOWN, must BE_STOP at $123.52 UP).
+          bars: [bar(10, 123.45, 123.75, 123.4, 123.7), bar(11, 123.7, 123.72, 123.515, 123.6)],
+        },
+        jevExitEconomicsControls.v52Extended45mBe20.policy,
+      ),
+    )
+    expect(longRes).toMatchObject({
+      reason: 'BE_STOP',
+      ratcheted: true,
+      finalStopPriceMicros: 123_520_000n,
+      rawExitPriceMicros: 123_520_000n,
+    })
+
+    const shortRes = Result.getOrThrow(
+      simulateCausalBracketExit(
+        {
+          symbol: 'MSFT',
+          side: 'SHORT',
+          referencePriceMicros: 123_450_000n,
+          entryPriceMicros: 123_450_000n,
+          initialStopPriceMicros: 124_100_000n,
+          originalTargetPriceMicros: 122_400_000n,
+          quantityAtoms: 100n * quantityScale,
+          entryBarMinute: 10,
+          sessionCloseMinute: 390,
+          slippageBps: 0,
+          regulatoryFeesMicros: 0n,
+          // Bar 10 touches -24bp (arms BE20+5bp -> $123.388275 -> DOWN to $123.38).
+          // Bar 11 pops to $123.385 (would survive $123.39 UP, must BE_STOP at $123.38 DOWN).
+          bars: [bar(10, 123.45, 123.5, 123.15, 123.2), bar(11, 123.2, 123.385, 123.18, 123.3)],
+        },
+        jevExitEconomicsControls.v52Extended45mBe20.policy,
+      ),
+    )
+    expect(shortRes).toMatchObject({
+      reason: 'BE_STOP',
+      ratcheted: true,
+      finalStopPriceMicros: 123_380_000n,
+      rawExitPriceMicros: 123_380_000n,
+    })
+  })
+
+  test('fails closed on missing interior minutes and incomplete coverage before deadline', () => {
+    const baseInput = {
+      symbol: 'NVDA',
+      side: 'LONG' as const,
+      referencePriceMicros: 100_000_000n,
+      entryPriceMicros: 100_000_000n,
+      initialStopPriceMicros: 99_500_000n,
+      originalTargetPriceMicros: 100_600_000n,
+      quantityAtoms: 100n * quantityScale,
+      entryBarMinute: 10,
+      sessionCloseMinute: 390,
+      slippageBps: 0,
+      regulatoryFeesMicros: 0n,
+    }
+    const gapped = simulateCausalBracketExit(
+      { ...baseInput, bars: [bar(10, 100.0, 100.1, 99.9, 100.05), bar(60, 100.05, 101.0, 100.0, 100.95)] },
+      jevExitEconomicsCandidates.unchoked15x45m.policy,
+    )
+    expect(Result.isFailure(gapped)).toBe(true)
+
+    const truncated = simulateCausalBracketExit(
+      { ...baseInput, bars: [bar(10, 100.0, 100.1, 99.9, 100.05), bar(11, 100.05, 100.12, 99.95, 100.08)] },
+      jevExitEconomicsCandidates.unchoked15x45m.policy,
+    )
+    expect(Result.isFailure(truncated)).toBe(true)
+
+    const resolvedPrefix = simulateCausalBracketExit(
+      { ...baseInput, bars: [bar(10, 100.0, 100.1, 99.9, 100.05), bar(11, 100.05, 101.0, 100.0, 100.95)] },
+      jevExitEconomicsCandidates.unchoked15x45m.policy,
+    )
+    expect(Result.getOrThrow(resolvedPrefix)).toMatchObject({ reason: 'TARGET', exitMinute: 11 })
+  })
+
   test('preserves never-loosening stop invariant and active protocol hashes', () => {
     expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
     expect(v52Be20Policy.ratchet.triggerBps).toBe(20)
