@@ -932,16 +932,7 @@ def run_signal_stream_replacement_replay(
             tb = abs(tgt - ref) / ref * 1e4
             if sb < min_stop_bps or tb < min_tgt_bps or (0.25 <= rr < 0.50):
                 continue
-            ent_m = int(tmin) + 1
-            adv(ent_m - 1)
-            if stopped_until.get((sym, side), -1) > ent_m:
-                continue
-            if any(str(p["sym"]) == sym for p in open_pos):
-                continue
             bars = sip.get(sym, {})
-            b = bars.get(str(ent_m))
-            if b is None or b[4] <= 0:
-                continue
             if entry_mode == "quote_500ms":
                 q = quotes[2] if isinstance(quotes, list) and len(quotes) > 2 else None
                 if q is None:
@@ -949,8 +940,28 @@ def run_signal_stream_replacement_replay(
                 ent_px = float(q[2] if side == 1 else q[1])
                 if ent_px <= 0 or (side == 1 and ent_px > lim) or (side == -1 and ent_px < lim):
                     continue
+                t_q = tmin + float(q[0]) / 60_000.0
+                decision_m = math.floor(t_q)
+                completed_m = decision_m - 1
+                evict_bar_m = decision_m + 1
+                first_monitor_m = decision_m + 1
+                b = bars.get(str(decision_m))
+                if b is None or b[4] <= 0:
+                    continue
             else:
+                decision_m = int(tmin) + 1
+                completed_m = decision_m - 1
+                evict_bar_m = decision_m
+                first_monitor_m = decision_m
+                b = bars.get(str(decision_m))
+                if b is None or b[4] <= 0:
+                    continue
                 ent_px = b[0] * (1.0 + slip_bps / 1e4) if side == 1 else b[0] * (1.0 - slip_bps / 1e4)
+            adv(completed_m)
+            if stopped_until.get((sym, side), -1) > decision_m:
+                continue
+            if any(str(p["sym"]) == sym for p in open_pos):
+                continue
             eff_tgt = ref + side * abs(tgt - ref) * tgt_mult
             if side * (ent_px - stop) <= 0 or side * (eff_tgt - ent_px) <= 0:
                 continue
@@ -959,7 +970,7 @@ def run_signal_stream_replacement_replay(
                     continue
                 incumbents: list[dict[str, float | int | str]] = []
                 for p in open_pos:
-                    pb = sip.get(str(p["sym"]), {}).get(str(ent_m - 1))
+                    pb = sip.get(str(p["sym"]), {}).get(str(completed_m))
                     if pb is None:
                         continue
                     unr_bps = int(p["side"]) * (pb[3] - float(p["ent_px"])) / float(p["ent_px"]) * 1e4
@@ -973,11 +984,13 @@ def run_signal_stream_replacement_replay(
                         }
                     )
                 cand_remaining_bps = max(0.0, side * (eff_tgt - ent_px) / ent_px * 1e4)
-                should, evict_sym, _ = evaluate_replacement_opportunity(rep, incumbents, sym, cand_remaining_bps, ent_m)
+                should, evict_sym, _ = evaluate_replacement_opportunity(
+                    rep, incumbents, sym, cand_remaining_bps, decision_m
+                )
                 if not should or evict_sym is None:
                     continue
                 ev_p = next((p for p in open_pos if str(p["sym"]) == evict_sym), None)
-                ev_b = sip.get(evict_sym, {}).get(str(ent_m)) if ev_p is not None else None
+                ev_b = sip.get(evict_sym, {}).get(str(evict_bar_m)) if ev_p is not None else None
                 if ev_p is None or ev_b is None or ev_b[0] <= 0 or ev_b[4] <= 0:
                     continue
                 ev_px = ev_b[0] * (1.0 - slip_bps / 1e4) if int(ev_p["side"]) == 1 else ev_b[0] * (1.0 + slip_bps / 1e4)
@@ -991,7 +1004,7 @@ def run_signal_stream_replacement_replay(
                 if int(projected_want // ent_px) <= 0:
                     continue
                 open_pos.remove(ev_p)
-                close_p(ev_p, ent_m, ev_px, "REPLACE")
+                close_p(ev_p, evict_bar_m, ev_px, "REPLACE")
                 repl_cnt += 1
             cur_gross = sum(float(p["notional"]) for p in open_pos)
             notional_want = min(
@@ -1006,9 +1019,9 @@ def run_signal_stream_replacement_replay(
                 {
                     "sym": sym,
                     "side": side,
-                    "ent_m": ent_m,
-                    "last_m": ent_m - 1,
-                    "end_m": min(max_m - 5, ent_m + hold_min),
+                    "ent_m": decision_m,
+                    "last_m": first_monitor_m - 1,
+                    "end_m": min(max_m - 5, decision_m + hold_min),
                     "ent_px": ent_px,
                     "stop": stop,
                     "tgt": eff_tgt,
