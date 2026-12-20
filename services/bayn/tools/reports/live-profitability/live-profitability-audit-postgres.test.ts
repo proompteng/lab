@@ -11,6 +11,7 @@ import { OrderSide, OrderStatus, type Position } from '@/src/execution/contracts
 import {
   candidateJevProtocolV51Document,
   candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
@@ -101,6 +102,7 @@ test.each([
   [defaultJevProtocolDocument, 'JEV_V50'],
   [candidateJevProtocolV51Document, 'JEV_V51'],
   [candidateJevProtocolV52Document, 'JEV_V52'],
+  [candidateJevProtocolV53Document, 'JEV_V53'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   const sides = protocol.positionPolicy === 'long-only' ? [OrderSide.Buy] : [OrderSide.Buy, OrderSide.Sell]
   for (const side of sides) {

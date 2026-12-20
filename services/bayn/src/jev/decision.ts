@@ -1,6 +1,6 @@
 import {
   isJevProtocolV48,
-  isJevProtocolV52,
+  isJevProtocolV52OrNewer,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
 } from './protocol-features'
@@ -10,7 +10,7 @@ import type { V48Result } from './v48-decision'
 import { V48DeterministicCoreProtocolSchema, type V48DeterministicCoreProtocol } from './v48-deterministic-core-policy'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
-import { isContinuousMarket } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
@@ -50,9 +50,10 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
 import {
+  jevEquityEntryCutoffMs,
+  portfolioRiskPolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
-  v52PortfolioRiskPolicy,
 } from './v47-equity-policy'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
@@ -230,11 +231,20 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     const session = isContinuousMarket(hours)
       ? undefined
       : hours.sessions.find((value) => value.date === observation.snapshot.manifest.sessionDate)
+    const regularSession = isContinuousMarket(hours)
+      ? undefined
+      : regularEquitySessions(hours).find((value) => value.date === observation.snapshot.manifest.sessionDate)
     if (
       !isContinuousMarket(hours) &&
       (session === undefined ||
+        regularSession === undefined ||
         Date.parse(evidence.decidedAt) >=
-          Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000)
+          (observation.portfolio.purpose === JevPurpose.Entry
+            ? Math.min(
+                Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000,
+                jevEquityEntryCutoffMs(observation.protocol, regularSession),
+              )
+            : Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000))
     )
       return yield* unavailable('Jev decision is beyond its market decision cutoff')
     const calendar = { executionCalendarHash: yield* canonicalHashV1Result(hours) }
@@ -384,7 +394,8 @@ export const selectJevEntryCandidates = (
         })
       }
     }
-    const v52Concurrent = isJevProtocolV52(observation.protocol)
+    const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
+    const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
     const heldPositions =
       v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
         ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
@@ -435,7 +446,7 @@ export const selectJevEntryCandidates = (
                 : 0n
           heldOpenRiskMicros += (absQty * perShareRisk + 999_999_999n) / 1_000_000_000n
         } else {
-          heldOpenRiskMicros += (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
+          heldOpenRiskMicros += (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps)) / 10_000n
         }
         const cluster = portfolioRiskClusterForSymbol(position.symbol)
         if (cluster !== undefined) {
@@ -446,7 +457,7 @@ export const selectJevEntryCandidates = (
     }
     const maxAggregateOpenRiskMicros =
       v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
         : 0n
     const remainingOpenRiskMicros =
       v52Concurrent && equityMicros > 0n
@@ -459,11 +470,11 @@ export const selectJevEntryCandidates = (
     }
     const maxPortfolioGrossMicros =
       v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
         : 0n
     const maxPortfolioNetMicros =
       v52Concurrent && equityMicros > 0n
-        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
         : 0n
     const remainingGrossMicros =
       v52Concurrent && equityMicros > 0n
@@ -517,7 +528,7 @@ export const selectJevEntryCandidates = (
           const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
           if (cluster !== undefined) {
             const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
-            if (existingCount >= v52PortfolioRiskPolicy.maxSameDirectionPerCluster) return false
+            if (existingCount >= portfolioRiskPolicy.maxSameDirectionPerCluster) return false
           }
           return headroomForCandidate(direction, candidate.proposal) > 0
         })

@@ -108,7 +108,12 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import { strategyTradingProtocol, supportsConcurrentDisjointPositions, type StrategyRuntime } from '../strategy'
+import {
+  isIntradayAlphaRuntime,
+  strategyTradingProtocol,
+  supportsConcurrentDisjointPositions,
+  type StrategyRuntime,
+} from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
 import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
@@ -938,7 +943,15 @@ const compileObserveStrategyDecision = <R>(
       })
     const protocol = yield* Effect.fromResult(nativeJevProtocol(input.strategy))
     const candidateQuery = yield* Effect.fromResult(
-      jevObservationQuery(input.cycle, protocol, executionSession.calendar, initialFacts.evaluatedAt, JevPurpose.Entry),
+      jevObservationQuery(
+        input.cycle,
+        protocol,
+        executionSession.calendar,
+        initialFacts.evaluatedAt,
+        JevPurpose.Entry,
+        undefined,
+        !isIntradayAlphaRuntime(input.strategy),
+      ),
     )
     const query = candidateQuery
     const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
@@ -1009,6 +1022,19 @@ const compileObserveStrategyDecision = <R>(
         component: 'strategy',
         operation: 'current-decision',
         message: 'Broker mutations changed during Jev inference',
+      })
+    if (
+      concurrentEntry &&
+      decision.selectedSymbols.some((symbol) =>
+        reconciliation.brokerState.positions.some(
+          (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+        ),
+      )
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol position opened during Jev inference',
       })
     yield* Effect.fromResult(
       requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
