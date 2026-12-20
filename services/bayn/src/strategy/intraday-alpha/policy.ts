@@ -21,6 +21,8 @@ import {
   intradayAlphaCandidateSymbols,
   intradayAlphaEquitySymbols,
   intradayAlphaNoiseAreaSymbols,
+  intradayAlphaV4CandidateSymbols,
+  intradayAlphaV4EquitySymbols,
 } from './constants'
 
 export {
@@ -30,6 +32,8 @@ export {
   intradayAlphaCandidateSymbols,
   intradayAlphaEquitySymbols,
   intradayAlphaNoiseAreaSymbols,
+  intradayAlphaV4CandidateSymbols,
+  intradayAlphaV4EquitySymbols,
 }
 
 /**
@@ -290,12 +294,152 @@ export const PureEtfPolicySchema = Schema.Struct({
   ),
 })
 
-export const IntradayAlphaPolicySchema = Schema.Union([IntradayAlphaV2PolicySchema, PureEtfPolicySchema])
+/**
+ * Two-sleeve disjoint concurrent intraday alpha policy (bayn.intraday-alpha-policy.v4):
+ *  - Sleeve 1 (Index Noise Area Momentum): QQQ & SMH on the 30-minute checkpoint grid (10:00–15:00 ET),
+ *    1.2x 14-session same-clock bands, VWAP-aligned entries, fill-anchored OppositeBandExit + 1.5x ATR14 stop,
+ *    0.60x max sleeve gross (<= 0.35x/leg), flatten 5 minutes before close (15:55 ET).
+ *  - Sleeve 2 (Afternoon Multi-Horizon Cross-Sectional Reversal): 17 single-name equities (disjoint from
+ *    QQQ/SMH/IWM/SPY/CRDO) entered at 13:30–13:35 ET on full 390-minute sessions only, ranked by causal
+ *    ATR14-normalized composite extension (0.4*r1d + 0.3*r2d + 0.3*rOpen), 3L+3S dollar-neutral inverse-ATR14
+ *    water-filled weights (0.49x long + 0.49x short = 0.98x <= 1.00x per-cycle planner bound, <= 0.35x/leg),
+ *    500 bp protective stop / 800 bp profit target, flatten at 15:55 ET.
+ * Combined simultaneous gross <= 1.58x (within Account #1's $180k sandbox gross / $40k symbol / 10 bp collar policy).
+ */
+export const intradayAlphaV4Definition = Object.freeze({
+  entryLimitSlippageBps: 10,
+  maximumPositions: 8,
+  maximumGrossWeight: 1.58,
+  maximumSymbolWeight: 0.35,
+  maximumHoldingMinutes: 390,
+  trailingBaseline: Object.freeze({ lookbackSessions: 14, minimumSessions: 5 }),
+  afternoonReversion: Object.freeze({
+    minimumSessionMinutes: 390,
+    entryStartMinuteFromOpen: 239,
+    entryEndMinuteFromOpen: 244,
+    minimumSessionBars: 180,
+    minimumRecent15MinBars: 13,
+    targetPairs: 3,
+    maximumPositions: 6,
+    sideGrossWeight: 0.49,
+    maximumWeightPerLeg: 0.35,
+    weightPrevClose: 0.4,
+    weightPrev2Close: 0.3,
+    weightSessionOpen: 0.3,
+    protectiveStopBps: 500,
+    profitTargetBps: 800,
+    flattenMinuteFromOpen: 385,
+  }),
+  noiseArea: Object.freeze({
+    checkpointMinutesFromOpen: pureEtfCheckpointMinutes,
+    bandMultiplier: 1.2,
+    minimumRecent15MinBars: 13,
+    sleeveGrossWeight: 0.6,
+    minimumWeightPerLeg: 0.15,
+    maximumWeightPerLeg: 0.35,
+    stopAtrMultiple: 1.5,
+    minimumStopBps: 150,
+    maximumStopBps: 600,
+    stopLimitAtrMultiple: 0.25,
+    minimumStopLimitBps: 50,
+    maximumStopLimitBps: 150,
+    profitTargetBps: 1500,
+    flattenBeforeCloseMinutes: 5,
+    lastEntryMinutesBeforeClose: 30,
+    maxEntriesPerSymbolPerSession: 1,
+  }),
+})
+
+export const IntradayAlphaV4PolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.intraday-alpha-policy.v4'),
+  sharedProtocol: JevProtocolSchema,
+  candidateSymbols: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(24)),
+  equitySymbols: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(24)),
+  noiseAreaSymbols: Schema.Tuple([Schema.Literal('QQQ'), Schema.Literal('SMH')]),
+  benchmarkSymbol: Schema.Literal(intradayAlphaBenchmarkSymbol),
+  entryLimitSlippageBps: Schema.Literal(intradayAlphaV4Definition.entryLimitSlippageBps),
+  maximumPositions: Schema.Literal(intradayAlphaV4Definition.maximumPositions),
+  maximumGrossWeight: Schema.Literal(intradayAlphaV4Definition.maximumGrossWeight),
+  maximumSymbolWeight: Schema.Literal(intradayAlphaV4Definition.maximumSymbolWeight),
+  maximumHoldingMinutes: Schema.Literal(intradayAlphaV4Definition.maximumHoldingMinutes),
+  trailingBaseline: Schema.Struct({
+    lookbackSessions: Schema.Literal(intradayAlphaV4Definition.trailingBaseline.lookbackSessions),
+    minimumSessions: Schema.Literal(intradayAlphaV4Definition.trailingBaseline.minimumSessions),
+  }),
+  afternoonReversion: Schema.Struct({
+    minimumSessionMinutes: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.minimumSessionMinutes),
+    entryStartMinuteFromOpen: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.entryStartMinuteFromOpen),
+    entryEndMinuteFromOpen: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.entryEndMinuteFromOpen),
+    minimumSessionBars: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.minimumSessionBars),
+    minimumRecent15MinBars: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.minimumRecent15MinBars),
+    targetPairs: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.targetPairs),
+    maximumPositions: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.maximumPositions),
+    sideGrossWeight: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.sideGrossWeight),
+    maximumWeightPerLeg: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.maximumWeightPerLeg),
+    weightPrevClose: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.weightPrevClose),
+    weightPrev2Close: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.weightPrev2Close),
+    weightSessionOpen: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.weightSessionOpen),
+    protectiveStopBps: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.protectiveStopBps),
+    profitTargetBps: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.profitTargetBps),
+    flattenMinuteFromOpen: Schema.Literal(intradayAlphaV4Definition.afternoonReversion.flattenMinuteFromOpen),
+  }),
+  noiseArea: Schema.Struct({
+    checkpointMinutesFromOpen: Schema.Array(Schema.Int),
+    bandMultiplier: Schema.Literal(intradayAlphaV4Definition.noiseArea.bandMultiplier),
+    minimumRecent15MinBars: Schema.Literal(intradayAlphaV4Definition.noiseArea.minimumRecent15MinBars),
+    sleeveGrossWeight: Schema.Literal(intradayAlphaV4Definition.noiseArea.sleeveGrossWeight),
+    minimumWeightPerLeg: Schema.Literal(intradayAlphaV4Definition.noiseArea.minimumWeightPerLeg),
+    maximumWeightPerLeg: Schema.Literal(intradayAlphaV4Definition.noiseArea.maximumWeightPerLeg),
+    stopAtrMultiple: Schema.Literal(intradayAlphaV4Definition.noiseArea.stopAtrMultiple),
+    minimumStopBps: Schema.Literal(intradayAlphaV4Definition.noiseArea.minimumStopBps),
+    maximumStopBps: Schema.Literal(intradayAlphaV4Definition.noiseArea.maximumStopBps),
+    stopLimitAtrMultiple: Schema.Literal(intradayAlphaV4Definition.noiseArea.stopLimitAtrMultiple),
+    minimumStopLimitBps: Schema.Literal(intradayAlphaV4Definition.noiseArea.minimumStopLimitBps),
+    maximumStopLimitBps: Schema.Literal(intradayAlphaV4Definition.noiseArea.maximumStopLimitBps),
+    profitTargetBps: Schema.Literal(intradayAlphaV4Definition.noiseArea.profitTargetBps),
+    flattenBeforeCloseMinutes: Schema.Literal(intradayAlphaV4Definition.noiseArea.flattenBeforeCloseMinutes),
+    lastEntryMinutesBeforeClose: Schema.Literal(intradayAlphaV4Definition.noiseArea.lastEntryMinutesBeforeClose),
+    maxEntriesPerSymbolPerSession: Schema.Literal(intradayAlphaV4Definition.noiseArea.maxEntriesPerSymbolPerSession),
+  }).check(
+    Schema.makeFilter(
+      ({ checkpointMinutesFromOpen }) =>
+        checkpointMinutesFromOpen.join(',') === pureEtfCheckpointMinutes.join(',') ||
+        'must bind the exact 30-minute ETF checkpoint grid',
+    ),
+  ),
+}).check(
+  Schema.makeFilter((policy) => {
+    const issues: Schema.FilterIssue[] = []
+    if (policy.candidateSymbols.join(',') !== intradayAlphaV4CandidateSymbols.join(',')) {
+      issues.push({
+        path: ['candidateSymbols'],
+        issue: 'must bind the exact reviewed 19-symbol v4 intraday alpha universe',
+      })
+    }
+    if (policy.equitySymbols.join(',') !== intradayAlphaV4EquitySymbols.join(',')) {
+      issues.push({
+        path: ['equitySymbols'],
+        issue: 'must bind the exact 17 single-name equity symbols disjoint from ETFs',
+      })
+    }
+    return issues
+  }),
+)
+
+export const IntradayAlphaPolicySchema = Schema.Union([
+  IntradayAlphaV2PolicySchema,
+  PureEtfPolicySchema,
+  IntradayAlphaV4PolicySchema,
+])
 export type IntradayAlphaPolicy = typeof IntradayAlphaPolicySchema.Type
 type PolicyMaterial<Policy, P = JevProtocolMaterial> = Omit<Policy, 'sharedProtocol'> & { readonly sharedProtocol: P }
 export type IntradayAlphaV2PolicyMaterial = PolicyMaterial<typeof IntradayAlphaV2PolicySchema.Type>
 export type PureEtfPolicyMaterial = PolicyMaterial<typeof PureEtfPolicySchema.Type>
-export type IntradayAlphaPolicyMaterial = IntradayAlphaV2PolicyMaterial | PureEtfPolicyMaterial
+export type IntradayAlphaV4PolicyMaterial = PolicyMaterial<typeof IntradayAlphaV4PolicySchema.Type>
+export type IntradayAlphaPolicyMaterial =
+  | IntradayAlphaV2PolicyMaterial
+  | PureEtfPolicyMaterial
+  | IntradayAlphaV4PolicyMaterial
 
 export const makePureEtfPolicy = <P extends JevProtocolMaterial>(
   sharedProtocol: P,
@@ -308,8 +452,34 @@ export const makePureEtfPolicy = <P extends JevProtocolMaterial>(
   ...pureEtfDefinition,
 })
 
+export const makeIntradayAlphaV4Policy = <P extends JevProtocolMaterial>(
+  sharedProtocol: P,
+): PolicyMaterial<typeof IntradayAlphaV4PolicySchema.Type, P> => ({
+  schemaVersion: 'bayn.intraday-alpha-policy.v4',
+  sharedProtocol,
+  candidateSymbols: [...intradayAlphaV4CandidateSymbols],
+  equitySymbols: [...intradayAlphaV4EquitySymbols],
+  noiseAreaSymbols: intradayAlphaNoiseAreaSymbols,
+  benchmarkSymbol: intradayAlphaBenchmarkSymbol,
+  entryLimitSlippageBps: intradayAlphaV4Definition.entryLimitSlippageBps,
+  maximumPositions: intradayAlphaV4Definition.maximumPositions,
+  maximumGrossWeight: intradayAlphaV4Definition.maximumGrossWeight,
+  maximumSymbolWeight: intradayAlphaV4Definition.maximumSymbolWeight,
+  maximumHoldingMinutes: intradayAlphaV4Definition.maximumHoldingMinutes,
+  trailingBaseline: { ...intradayAlphaV4Definition.trailingBaseline },
+  afternoonReversion: { ...intradayAlphaV4Definition.afternoonReversion },
+  noiseArea: {
+    ...intradayAlphaV4Definition.noiseArea,
+    checkpointMinutesFromOpen: [...pureEtfCheckpointMinutes],
+  },
+})
+
 export const isPureEtfPolicy = (policy: { readonly schemaVersion: string }): policy is PureEtfPolicyMaterial =>
   policy.schemaVersion === 'bayn.intraday-alpha-policy.v3'
+
+export const isIntradayAlphaV4Policy = (policy: {
+  readonly schemaVersion: string
+}): policy is IntradayAlphaV4PolicyMaterial => policy.schemaVersion === 'bayn.intraday-alpha-policy.v4'
 
 export const makeIntradayAlphaTrailingBaselineQuery = (
   policy: IntradayAlphaPolicy,
@@ -320,7 +490,10 @@ export const makeIntradayAlphaTrailingBaselineQuery = (
   symbols: policy.candidateSymbols,
   noiseAreaSymbols: policy.noiseAreaSymbols,
   ...policy.trailingBaseline,
-  ...(isPureEtfPolicy(policy) ? { checkpointMinutesFromOpen: policy.noiseArea.checkpointMinutesFromOpen } : {}),
+  ...(isPureEtfPolicy(policy) || isIntradayAlphaV4Policy(policy)
+    ? { checkpointMinutesFromOpen: policy.noiseArea.checkpointMinutesFromOpen }
+    : {}),
+  ...(isIntradayAlphaV4Policy(policy) ? { includePrev2Close: true as const } : {}),
   sourceContract: {
     provider: 'alpaca',
     feed: market.feed,
@@ -330,10 +503,15 @@ export const makeIntradayAlphaTrailingBaselineQuery = (
 })
 
 export const alphaObservationVersion = (policy: IntradayAlphaPolicyMaterial) =>
-  isPureEtfPolicy(policy) ? 'bayn.intraday-alpha-observation.v3' : 'bayn.intraday-alpha-observation.v2'
+  isIntradayAlphaV4Policy(policy)
+    ? ('bayn.intraday-alpha-observation.v4' as const)
+    : isPureEtfPolicy(policy)
+      ? ('bayn.intraday-alpha-observation.v3' as const)
+      : ('bayn.intraday-alpha-observation.v2' as const)
 
 export const intradayAlphaV2BehaviorHash = sha256('bayn.intraday-alpha.behavior.v3')
 export const intradayAlphaBehaviorHash = sha256('bayn.intraday-alpha.behavior.v4')
+export const intradayAlphaV4BehaviorHash = sha256('bayn.intraday-alpha.behavior.v5')
 
 export const makeIntradayAlphaPolicy = <P extends JevProtocolMaterial>(
   sharedProtocol: P,
@@ -359,7 +537,9 @@ export const makeIntradayAlphaPolicy = <P extends JevProtocolMaterial>(
   catalystVeto: { ...intradayAlphaDefinition.catalystVeto },
 })
 
-const decodeAlpha = <S extends typeof IntradayAlphaPolicySchema | typeof PureEtfPolicySchema>(
+const decodeAlpha = <
+  S extends typeof IntradayAlphaPolicySchema | typeof PureEtfPolicySchema | typeof IntradayAlphaV4PolicySchema,
+>(
   schema: S,
   input: unknown,
 ) =>
@@ -372,12 +552,17 @@ const decodeAlpha = <S extends typeof IntradayAlphaPolicySchema | typeof PureEtf
 
 export const decodeIntradayAlphaPolicy = (input: unknown) => decodeAlpha(IntradayAlphaPolicySchema, input)
 export const decodePureEtfPolicy = (input: unknown) => decodeAlpha(PureEtfPolicySchema, input)
+export const decodeIntradayAlphaV4Policy = (input: unknown) => decodeAlpha(IntradayAlphaV4PolicySchema, input)
 
 export const intradayAlphaStrategyIdentity = (policy: IntradayAlphaPolicyMaterial) =>
   Result.gen(function* () {
     const strategy = {
       name: 'jev' as const,
-      behaviorHash: isPureEtfPolicy(policy) ? intradayAlphaBehaviorHash : intradayAlphaV2BehaviorHash,
+      behaviorHash: isIntradayAlphaV4Policy(policy)
+        ? intradayAlphaV4BehaviorHash
+        : isPureEtfPolicy(policy)
+          ? intradayAlphaBehaviorHash
+          : intradayAlphaV2BehaviorHash,
       parameterHash: yield* canonicalHashV1Result(policy),
       parameterSchemaVersion: policy.schemaVersion,
     }

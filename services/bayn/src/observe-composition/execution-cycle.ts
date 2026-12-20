@@ -603,7 +603,9 @@ export const ensureExecutionCycleClosure = <R>({
     const active = latestReplan ?? existing
     const activeTarget = active.document.strategyDecision
     const scopedTarget =
-      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' &&
+      (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+        (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
+          entryDocument.strategyDecision.phase === 'NOISE_AREA_TREND')) &&
       observedAt < closeWindow.startAt &&
       activeTarget?.schemaVersion === 'bayn.jev-exit-target.v5'
         ? activeTarget
@@ -914,9 +916,13 @@ const executeBoundExecutionCycle = (
       input.executionCycleClosureStore === undefined
         ? undefined
         : yield* readExecutionCycleClosure(cycle.identity.cycleId, input.executionCycleClosureStore)
+    const isPerLegAlphaClosure =
+      document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+      (document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
+        document.strategyDecision.phase === 'NOISE_AREA_TREND')
     const closeDue =
       observedAt >= closeWindow.startAt ||
-      (document.strategyDecision?.schemaVersion !== 'bayn.intraday-alpha-target.v3' &&
+      (!isPerLegAlphaClosure &&
         committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5')
     const closeOnlyContainmentReason =
       document.targetPlan.status === TargetPlanStatus.Blocked &&
@@ -964,11 +970,7 @@ const executeBoundExecutionCycle = (
     if (step === undefined) {
       let closeDocument: ExecutionDecisionDocument | undefined
       let closeReconciliation: ReconciliationPassResult | undefined
-      if (
-        !closeDue &&
-        committedClosure !== undefined &&
-        document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
-      ) {
+      if (!closeDue && committedClosure !== undefined && isPerLegAlphaClosure) {
         const ongoing = yield* ensureExecutionCycleClosure({
           input,
           preparation,

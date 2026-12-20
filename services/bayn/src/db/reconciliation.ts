@@ -700,8 +700,8 @@ export const verifyBrokerStateVersion = (
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1'
               AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50'))
-            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
+            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4')
               AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50'))
           )
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
