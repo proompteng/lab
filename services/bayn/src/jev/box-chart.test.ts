@@ -176,3 +176,23 @@ test('v52 uses trade-anchored reference for bidGuide/candidates, requires wick-i
   expect(v52Base.base.first).toEqual({ status: 'ASSESSED', barId: chart.bars[2]?.id, probability: 0.94 })
   expect(v52Base.base.last).toEqual({ status: 'ASSESSED', barId: chart.bars[3]?.id, probability: 0.94 })
 })
+
+test('accepts nullable Box confidence per TypeSafe OpenAPI 3.1 and falls back to presence probability', () => {
+  const raw = {
+    model: jevModel,
+    answers: {
+      support_present: { type: 'noul', noul: 0.88 },
+      support_region: { type: 'box', box: boxFor(0), confidence: null },
+      resistance_present: { type: 'noul', noul: 0.84 },
+      resistance_region: { type: 'box', box: boxFor(1), confidence: null },
+      base_present: { type: 'noul', noul: 0.81 },
+      base_region: { type: 'box', box: boxFor(2, 3), confidence: null },
+    },
+    usage: { input_tokens: 2000, output_tokens: 100 },
+  }
+  const assessed = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, raw))
+  expect(assessed.support.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[0]?.id, probability: 0.88 })
+  expect(assessed.resistance.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[1]?.id, probability: 0.84 })
+  expect(assessed.base.first).toEqual({ status: 'ASSESSED', barId: chart.bars[2]?.id, probability: 0.81 })
+  expect(assessed.base.last).toEqual({ status: 'ASSESSED', barId: chart.bars[3]?.id, probability: 0.81 })
+})

@@ -214,6 +214,12 @@ const pinnedJevClient = (
                 rejectedResponse: Redacted.make(raw),
               })
             }
+            yield* Effect.annotateCurrentSpan({
+              'jev.model': decoded.model,
+              'jev.input_tokens': decoded.usage.input_tokens,
+              'jev.output_tokens': decoded.usage.output_tokens,
+              'jev.latency_ms': completed - started,
+            })
             return {
               requestHash,
               responseHash,

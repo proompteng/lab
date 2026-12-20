@@ -23,7 +23,7 @@ test('Jev production proxy transport and scoped lifecycle under Node', async () 
       new Response(child.stderr).text(),
     ])
     if (code !== 0) throw new Error(`Jev Node transport proof failed:\n${stdout}\n${stderr}`)
-    expect(stdout).toContain('# pass 6')
+    expect(stdout).toContain('# pass 7')
     expect(stdout).toContain('# fail 0')
   } finally {
     await rm(directory, { recursive: true, force: true })

@@ -22,25 +22,44 @@ import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
 import { canonicalHashV1Result } from '../hash'
 import { makeIntradayAlphaRuntime } from '../intraday-replay/strategy'
-import { JevBatchPlanVersion, decodeJevBatchPlan, decodeJevBatchResult, type JevBatchPlan } from '../jev/batch'
+import {
+  JevBatchPlanVersion,
+  JevCandidatePlanStatus,
+  JevCandidateResultStatus,
+  decodeJevBatchPlan,
+  decodeJevBatchResult,
+  makeJevBatchResult,
+  type JevBatchPlan,
+} from '../jev/batch'
 import { JevBatchStore, retainJevBatchPreparation } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
+import { JevFailure } from '../jev/contract'
+import { JevAvailabilityReason, JevOutcome, jevAvailabilityMessage, makeJevEvaluationReceipt } from '../jev/evidence'
+import { JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { decideJevEntry, prepareRestoredJevDecisionEvidence } from '../jev/decision'
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevInferenceWorkStore } from '../jev/inference-work'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { ownJevObservation, restoreJevObservation, type JevObservation } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
 import { strictParseOptions } from '../schemas'
 import { intradayAlphaStrategyIdentity } from '../strategy/intraday-alpha/policy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
+import { Authority } from '../execution/contracts'
+import { intradayExecutionModel } from '../strategy/intraday-market'
+import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
 import { preparedAlphaBaselineFixture } from './alpha-baseline-preparation.test-support'
 import { CandidateObservationStore } from './candidate-observation'
-import { ObserveDecisionAwaitingSignal } from './decision-builder'
+import {
+  ObserveDecisionAwaitingSignal,
+  prepareObserveDecisionReads,
+  readObserveDecisionFacts,
+} from './decision-builder'
 import { observeNativeAlphaEntry, observeNativeEntry, type EntryObservationContext } from './entry-observation'
 import { executionAdvanceDeadline, ExecutionDeadlineReason, unusedEntryHandoffDelayMs } from './recovery-driver'
 
@@ -1006,4 +1025,221 @@ test('restored cold-preparation decision evidence preserves exact replay equalit
     }),
   )
   expect(Result.isFailure(decideJevEntry(mismatched))).toBe(true)
+})
+
+test('failed completed Jev batch defers market wakes until the next signal window while preserving expiry', async () => {
+  const candidates = saved.result.candidates.map((candidate) => {
+    if (candidate.status !== JevCandidateResultStatus.Resolved || candidate.receipt === null) return candidate
+    const planCandidate = saved.plan.candidates.find(
+      (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === candidate.symbol,
+    )
+    if (
+      planCandidate === undefined ||
+      planCandidate.status !== JevCandidatePlanStatus.Requested ||
+      candidate.receipt.outcome.status !== JevOutcome.Completed
+    ) {
+      throw new Error(`Expected completed receipt for ${candidate.symbol}`)
+    }
+    const { receiptHash: _hash, ...receiptMaterial } = candidate.receipt
+    const failedReceipt = Result.getOrThrow(
+      makeJevEvaluationReceipt(planCandidate.request, {
+        ...receiptMaterial,
+        outcome: {
+          status: JevOutcome.Completed,
+          completion: {
+            ...candidate.receipt.outcome.completion,
+            jev: {
+              status: 'FAILED',
+              failure: JevFailure.Transport,
+              httpStatus: null,
+              responseHash: null,
+              usage: null,
+            },
+          },
+        },
+      }),
+    )
+    const resolution = Result.getOrThrow(
+      makeJevResolution(planCandidate.request, failedReceipt, {
+        schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+        requestId: planCandidate.request.requestId,
+        status: JevResolutionStatus.Recorded,
+        receiptHash: failedReceipt.receiptHash,
+      }),
+    )
+    return {
+      ...candidate,
+      receipt: failedReceipt,
+      resolution,
+    }
+  })
+  const failedBatchResult = Result.getOrThrow(
+    makeJevBatchResult(saved.plan, {
+      schemaVersion: 'bayn.jev-batch-result.v1',
+      batchId: saved.plan.batchId,
+      completedAt: saved.result.completedAt,
+      candidates,
+    }),
+  )
+  const failedSaved = { plan: saved.plan, result: failedBatchResult }
+  const nowMs = Date.parse(evidence.decidedAt) + 1
+  const nowAt = new Date(nowMs).toISOString()
+  const expectedAvailableAt = new Date(
+    jevSignalDueAtMs(Date.parse(context.query.rangeEndAt) + jevSignalIntervalMs, context.observation.protocol),
+  ).toISOString()
+
+  const outcome = await runObservation(
+    observeNativeEntry(context).pipe(
+      Effect.provideService(JevBatchStore, {
+        ...batches,
+        read: () => Effect.succeed(failedSaved),
+      }),
+    ),
+    nowMs,
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence') {
+    expect(outcome.failure.readiness).toBe(DecisionReadinessReason.InferenceUnavailable)
+    expect(outcome.failure.message).toBe(jevAvailabilityMessage(JevAvailabilityReason.InferenceFailed))
+    expect(outcome.failure.availableAt).toBe(expectedAvailableAt)
+    const readiness = {
+      reason: outcome.failure.readiness,
+      message: outcome.failure.message,
+      ...(outcome.failure.availableAt === undefined ? {} : { availableAt: outcome.failure.availableAt }),
+    }
+    const controllerActivation = {
+      schemaVersion: 'bayn.execution-controller-activation.v1' as const,
+      controllerKey: 'c'.repeat(64),
+      epoch: 1,
+      firstSequence: 0,
+      planHash: 'b'.repeat(64),
+      sourceRevision: 'd'.repeat(40),
+    }
+    const activated = Result.getOrThrow(decideExecutionControllerActivation(null, controllerActivation)).state
+    const waitingState = Result.getOrThrow(
+      completeExecutionControllerTick(
+        activated,
+        { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+        {
+          completedAt: nowAt,
+          observation: {
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            observedAt: nowAt,
+            readiness,
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: '1'.repeat(64),
+            nextDelayMs: Date.parse(expectedAvailableAt) - nowMs,
+            nextWakeAt: expectedAvailableAt,
+          },
+        },
+        controllerActivation.sourceRevision,
+      ),
+    )
+    const decodedState = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(waitingState))))
+    expect(decodedState.marketEligibleAt).toBe(expectedAvailableAt)
+    const marketHint = inspectWakeHint(decodedState, true)
+    expect(marketHint.value).toBe('CheckEligibility')
+    expect(checkWakeEligibility(marketHint, decodedState, Date.parse(expectedAvailableAt) - 1).value).toBe('RetainOnly')
+    expect(checkWakeEligibility(marketHint, decodedState, Date.parse(expectedAvailableAt)).value).toBe('Schedule')
+
+    const deadline = executionAdvanceDeadline(
+      {
+        result: {
+          outcome: 'RECOVERED',
+          action: 'WAITING',
+          cycle: {
+            ...Schema.decodeUnknownSync(
+              AutonomousCycleSchema,
+              strictParseOptions,
+            )({
+              ...fixture.draft,
+              state: CycleState.Active,
+              bindings: {},
+              stateVersion: 1,
+              createdAt: context.observedAt,
+              updatedAt: context.observedAt,
+            }),
+          },
+          observedAt: nowAt,
+          readiness,
+        },
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          observedAt: nowAt,
+          readiness,
+        },
+      },
+      nowAt,
+      { recoveryDelayMs: 30_000, financialFreshnessMs: 30_000, sessionCloseStartLeadMs: 300_000 },
+    )
+    expect(deadline).toEqual({ at: expectedAvailableAt, reason: ExecutionDeadlineReason.Eligibility })
+  } else {
+    throw new Error('Expected JevAwaitingEvidence failure')
+  }
+})
+
+test('readObserveDecisionFacts exits before reconciliation when unused entry admission has expired', async () => {
+  const expiredCycle = Schema.decodeUnknownSync(
+    AutonomousCycleSchema,
+    strictParseOptions,
+  )({
+    ...fixture.draft,
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt: context.observedAt,
+    updatedAt: context.observedAt,
+  })
+  const expiredAtMs = unusedEntryExpiresAt(expiredCycle)
+  let reconcileCalls = 0
+  let calendarCalls = 0
+  const input = {
+    authorityGenerationHash: fixture.input.authorityGenerationHash,
+    cycle: expiredCycle,
+    executionModel: intradayExecutionModel,
+    policy: Result.getOrThrow(strategyExecutionRiskPolicy(expiredCycle.identity.accountId, fixtureRuntime)),
+    reconcile: Effect.sync(() => {
+      reconcileCalls += 1
+      return undefined as never
+    }),
+    strategy: fixtureRuntime,
+  }
+  const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+  const outcome = await Effect.runPromise(
+    TestClock.setTime(expiredAtMs).pipe(
+      Effect.andThen(readObserveDecisionFacts(input, prep, Authority.Execution)),
+      Effect.result,
+      Effect.provideService(BrokerRead, {
+        ...brokerReads,
+        marketCalendar: () =>
+          Effect.sync(() => {
+            calendarCalls += 1
+            return undefined as never
+          }),
+      }),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(reconcileCalls).toBe(0)
+  expect(calendarCalls).toBe(0)
+  expect(outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'ObserveDecisionAwaitingSignal',
+      message: 'Entry admission expired before reconciliation',
+      readiness: {
+        reason: DecisionReadinessReason.NoEligibleCandidate,
+        message: 'The unused entry lease has expired',
+      },
+      observedAt: new Date(expiredAtMs).toISOString(),
+      submissionCutoffAt: expiredCycle.window.submissionCutoffAt,
+    },
+  })
 })

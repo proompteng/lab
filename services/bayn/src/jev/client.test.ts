@@ -552,4 +552,58 @@ describe('Jev inference transport', () => {
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(JevError)
   })
+
+  test('annotates bayn.jev.inference span with model, token usage, and latency while supporting structured score criteria', async () => {
+    const spans: Tracer.NativeSpan[] = []
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options)
+        spans.push(span)
+        return span
+      },
+    })
+    const structuredScoreRequest = {
+      model: jevModel,
+      state: { symbol: 'NVDA' },
+      questions: {
+        quality: {
+          type: 'score' as const,
+          instructions: { question: 'How clean is the setup?', inspect: 'symbol' },
+          criteria: [
+            { what: 'Broken structure', examples: ['Lower low'] },
+            { what: 'Clean structure', examples: ['Higher low rebound'] },
+          ],
+        },
+      },
+    }
+    const structuredScoreResponse = {
+      model: jevModel,
+      answers: {
+        quality: {
+          type: 'score',
+          score: 0.8,
+          confidence: 0.72,
+          probabilities: { '0': 0.2, '1': 0.8 },
+          legend: {
+            '0': { examples: ['Lower low'], what: 'Broken structure' },
+            '1': { examples: ['Higher low rebound'], what: 'Clean structure' },
+          },
+        },
+      },
+      usage: { input_tokens: 412, output_tokens: 0 },
+    }
+    const result = await Effect.runPromise(
+      run(
+        JevClient.pipe(Effect.flatMap((client) => client.evaluate(structuredScoreRequest, 1000))),
+        responseClient(structuredScoreResponse),
+      ).pipe(Effect.provideService(Tracer.Tracer, tracer)),
+    )
+    expect(result.response.model).toBe(jevModel)
+    const inferenceSpan = spans.find((span) => span.name === 'bayn.jev.inference')
+    expect(inferenceSpan).toBeDefined()
+    expect(inferenceSpan?.attributes.get('jev.model')).toBe(jevModel)
+    expect(inferenceSpan?.attributes.get('jev.input_tokens')).toBe(412)
+    expect(inferenceSpan?.attributes.get('jev.output_tokens')).toBe(0)
+    expect(typeof inferenceSpan?.attributes.get('jev.latency_ms')).toBe('number')
+  })
 })

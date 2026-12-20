@@ -115,6 +115,7 @@ const RUNNER_SHARED_SOURCE_PATHS = new Set([
   'services/agents/src/linear-mcp/bridge-auth.ts',
   'services/agents/src/linear-mcp/config.ts',
   'services/agents/src/linear-mcp/contract.ts',
+  'services/agents/src/server/projected-mcp-bridge.ts',
 ])
 
 const normalizePath = (value: string) => value.trim().replace(/\\/g, '/')

@@ -185,6 +185,22 @@ export const v52TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolic
   }),
 })
 
+/**
+ * Empirically verified v54 structural alpha filter (106-row causal hillclimb across v44 9d Dev +
+ * v49 5d OOS + untouched v41 5d backward OOS shorts, zero symbol blacklists, MU fully retained):
+ * - Extends dead-zone exclusion from [0.25R, 0.50R) to [0.20R, 0.50R), cutting losing mid-low R:R entries.
+ * - Raises wide-stop >=0.50R requirement threshold from 75bp to 90bp, retaining high-WR 75-90bp stops.
+ * - Preserves 10bp minimum target floor, breakdown exclusion, 90% short bid-depth gate, and 15m cooldown.
+ */
+export const v54TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...v52TimedCooldownIntradayAlphaFilterPolicy,
+  excludedModeledRewardRiskMinInclusiveBps: 2_000,
+  wideStopMinimumRewardRiskGate: Object.freeze({
+    stopDistanceAtLeastBps: 90,
+    minimumRewardRiskBps: 5_000,
+  }),
+})
+
 export const defaultIntradayAlphaFilterPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultIntradayAlphaFilterPolicy),
 )

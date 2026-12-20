@@ -24,12 +24,17 @@ def test_direct_dashboard():
     assert pod["nodeSelector"]["kubernetes.io/hostname"] == "turin"
     assert app["resources"]["limits"]["nvidia.com/gpu"] == "1"
     assert app["resources"]["requests"]["nvidia.com/gpu"] == "1"
-    assert app["command"] == [
-        "/bin/bash",
-        "-ec",
-        'export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"; exec "$@"',
-        "--",
+    assert app["command"][:2] == ["/bin/bash", "-ec"]
+    assert app["command"][2].splitlines() == [
+        'export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"',
+        "agy mcp add agents-shell /usr/local/bin/agents-shell-mcp-bridge",
+        "codex mcp add agents-shell -- /usr/local/bin/agents-shell-mcp-bridge",
+        'exec "$@"',
     ]
+    assert app["command"][3:] == ["--"]
+    assert app["readinessProbe"]["httpGet"] == {"path": "/api/health", "port": "dashboard"}
+    assert app["readinessProbe"]["timeoutSeconds"] == 12
+    assert app["resources"]["limits"]["cpu"] == "8"
     assert app["args"] == [
         "orx",
         "up",
@@ -125,7 +130,7 @@ def test_private_https_listener():
     assert ip.is_private and not ip.is_loopback and not ip.is_unspecified
 
 
-def test_colab_only_projection_and_network():
+def test_scoped_compute_and_shell_projections_and_network():
     sa, role, binding = yaml.safe_load_all((ROOT / "colab.yaml").read_text())
     _, deployment, *_ = yaml.safe_load_all((ROOT / "workloads.yaml").read_text())
     pod = deployment["spec"]["template"]["spec"]
@@ -147,17 +152,27 @@ def test_colab_only_projection_and_network():
             "name": "agents-colab-mcp-gateway",
         }
     ]
-    projections = [v["projected"] for v in pod["volumes"] if "projected" in v]
-    assert len(projections) == 1
-    assert projections[0]["sources"] == [
-        {
-            "serviceAccountToken": {
-                "audience": "agents.proompteng.ai/colab-mcp",
-                "expirationSeconds": 3600,
-                "path": "token",
-            }
+    projections = {v["name"]: v["projected"] for v in pod["volumes"] if "projected" in v}
+    assert set(projections) == {"colab", "agents-shell"}
+    for name, target in [("colab", "agents-colab-mcp"), ("agents-shell", "agents-shell")]:
+        audience = "colab-mcp" if name == "colab" else name
+        assert projections[name] == {
+            "defaultMode": 0o440,
+            "sources": [
+                {
+                    "serviceAccountToken": {
+                        "audience": f"agents.proompteng.ai/{audience}",
+                        "expirationSeconds": 3600,
+                        "path": "token",
+                    }
+                }
+            ],
         }
-    ]
+        assert {
+            "name": name,
+            "mountPath": f"/var/run/secrets/{target}",
+            "readOnly": True,
+        } in pod["containers"][0]["volumeMounts"]
     assert not any("secret" in v for v in pod["volumes"])
     _, policy = yaml.safe_load_all((ROOT / "access/networkpolicy.yaml").read_text())
     gateway = next(
@@ -167,17 +182,23 @@ def test_colab_only_projection_and_network():
         )
         if p["metadata"]["name"] == "agents-colab-mcp-openresearch"
     )
-    for source, direction, key, namespace, destination in [
-        (policy, "egress", "to", "agents", gateway),
-        (gateway, "ingress", "from", "openresearch", policy),
-    ]:
-        (rule,) = source["spec"][direction]
-        assert rule["ports"] == [{"port": 8080, "protocol": "TCP"}]
-        assert rule[key] == [
-            {
-                "namespaceSelector": {
-                    "matchLabels": {"kubernetes.io/metadata.name": namespace}
-                },
-                "podSelector": destination["spec"]["podSelector"],
-            }
-        ]
+    shell, _ = yaml.safe_load_all(
+        (ROOT.parent / "agents-shell-openwebui-networkpolicy.yaml").read_text()
+    )
+    assert shell["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "agents-shell"
+
+    def peer(name, destination):
+        return {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": name}},
+            "podSelector": destination["spec"]["podSelector"],
+        }
+
+    ports = [{"port": 8080, "protocol": "TCP"}]
+    assert policy["spec"]["egress"] == [
+        {"to": [peer("agents", dest)], "ports": ports} for dest in (gateway, shell)
+    ]
+    for dest in (gateway, shell):
+        (rule,) = dest["spec"]["ingress"]
+        assert rule["ports"] == ports
+        assert peer("openresearch", policy) in rule["from"]
+    assert gateway["spec"]["ingress"][0]["from"] == [peer("openresearch", policy)]
