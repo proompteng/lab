@@ -35,7 +35,7 @@ import statistics
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -78,8 +78,9 @@ STOP_EXIT_REASONS = frozenset({"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
 UNPRICED_STATUSES = frozenset({"MISSING_ENTRY_BAR", "UNPRICED_MISSING_HOLD_BAR", "UNPRICED_ZERO_VOLUME_HOLD_BAR"})
 
 DATA_LIMITATIONS = (
-    "Five sessions only (Dec 14-18, 2026): strictly in-sample operational diagnostics, no out-of-sample claims.",
-    "Dec 14, 2026 is a partial v49 session (afternoon only); Dec 14 morning is excluded from v49 receipts.",
+    "Operational sample window is strictly in-sample diagnostic evidence; no out-of-sample or forward claims.",
+    "Partial or shortened trading sessions (if present) are evaluated on observed regular-session boundaries "
+    "without extrapolating missing hours.",
     "Additive newly funded rows have NO second-stage Jev judgment; none is invented and none is authorized.",
     "Live-hold censorship: no entry decision cuts were recorded while the live Paper account held an open position.",
     "observed.json omits terminal orderType; stop-exit cooldowns for observed trips are inferred from duration/exit.",
@@ -184,6 +185,26 @@ def verify_file_sha256(path: Path, expected: str | None, label: str) -> str:
         if actual != norm:
             raise ValueError(f"SHA-256 mismatch for {label}: expected {norm}, got {actual}")
     return actual
+
+
+def write_and_verify_text(path: Path, content: str, *, expect_json: bool = False) -> str:
+    """Write UTF-8 text, read back from disk, verify bytes/SHA-256 (and optional JSON), return digest."""
+    expected_bytes = content.encode("utf-8")
+    expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(expected_bytes)
+    readback_bytes = path.read_bytes()
+    actual_sha = hashlib.sha256(readback_bytes).hexdigest()
+    if readback_bytes != expected_bytes or actual_sha != expected_sha:
+        raise OSError(
+            f"Readback verification failed for {path}: expected sha256={expected_sha}, got sha256={actual_sha}"
+        )
+    if expect_json:
+        try:
+            json.loads(readback_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OSError(f"JSON readback verification failed for {path}: {exc}") from exc
+    return actual_sha
 
 
 def calculate_session_fees_micros(
@@ -1787,15 +1808,33 @@ def _sim_to_executed(res: TradeResult, origin: str) -> ExecutedTrade:
 
 
 def _record_cooldown(
-    cooldown_until: dict[tuple[str, str], tuple[int, str]],
+    cooldown_until: dict[tuple[str, str], tuple[int, datetime | None, str]],
     key: tuple[str, str],
     until_min: int,
+    until_dt: datetime | None,
     owner: str,
 ) -> None:
     """Record the latest post-stop cooldown expiry, preferring ADDITIVE ownership on ties."""
+    new_eff = until_dt if until_dt is not None else datetime.fromtimestamp(until_min * 60, tz=UTC)
     existing = cooldown_until.get(key)
-    if existing is None or until_min > existing[0] or (until_min == existing[0] and owner == "ADDITIVE"):
-        cooldown_until[key] = (until_min, owner)
+    if existing is None:
+        cooldown_until[key] = (until_min, until_dt, owner)
+        return
+    old_eff = existing[1] if existing[1] is not None else datetime.fromtimestamp(existing[0] * 60, tz=UTC)
+    if new_eff > old_eff or (new_eff == old_eff and owner == "ADDITIVE"):
+        cooldown_until[key] = (until_min, until_dt, owner)
+
+
+def _is_in_cooldown(
+    cd: tuple[int, datetime | None, str] | None,
+    dec_min: int,
+    dec_dt: datetime,
+) -> bool:
+    if cd is None:
+        return False
+    if cd[1] is not None:
+        return dec_dt < cd[1]
+    return dec_min < cd[0]
 
 
 def _overlaps_incumbent_for_strict_retain(
@@ -1809,9 +1848,10 @@ def _overlaps_incumbent_for_strict_retain(
     """Return True if entering candidate_res would overlap or cool down ANY known incumbent decision."""
     assert candidate_res.free_at_min is not None
     cand_dec_min = candidate_res.proposal.decided_min
+    cand_dec_dt = candidate_res.proposal.decided_dt
     cand_free_min = candidate_res.free_at_min
     cand_cd_end = (
-        candidate_res.exit_min + post_stop_cooldown_minutes
+        cand_free_min + post_stop_cooldown_minutes
         if (
             post_stop_cooldown_minutes > 0
             and candidate_res.exit_reason in STOP_EXIT_REASONS
@@ -1835,7 +1875,7 @@ def _overlaps_incumbent_for_strict_retain(
             return True
         if inc_observed_by_key is not None:
             obs = inc_observed_by_key.get((sel.decided, sel.symbol, sel.side))
-            if obs is not None and obs.obs_entry_min < cand_free_min and cand_dec_min < obs.obs_free_at_min:
+            if obs is not None and obs.obs_entry_min < cand_free_min and cand_dec_dt < obs.last_exit_dt:
                 return True
         if inc_sim_by_key is not None:
             sres = inc_sim_by_key.get(sel.receipt_key)
@@ -1951,7 +1991,7 @@ def replay_screen(
         slot_owner: str | None = None
         slot_state_unknown = False
         session_ok = True
-        cooldown_until: dict[tuple[str, str], tuple[int, str]] = {}
+        cooldown_until: dict[tuple[str, str], tuple[int, datetime | None, str]] = {}
         sess_selected = [p for p in selected if p.session == sess]
 
         for ck in all_cuts_by_sess[sess]:
@@ -1967,14 +2007,10 @@ def replay_screen(
                 continue
 
             # Exact causal occupancy check at decision time:
-            # - Between two realized observed trips, compare exact UTC timestamps (avoids minute-rounding artifacts).
-            # - Whenever a 1-minute simulated trade is involved, use conservative decided_min < slot_free_at_min.
-            if (
-                slot_free_at_dt is not None
-                and uses_obs_incumbent
-                and inc_prop is not None
-                and mode != "additive_standalone_empty_cuts"
-            ):
+            # - After a realized observed trip (exact UTC last_exit_dt known), compare dec_dt < slot_free_at_dt
+            #   for both incumbent and additive cuts (additive enters at dec_min + 1 >= obs_free_at_min).
+            # - After a 1-minute simulated trade, use conservative dec_min < slot_free_at_min.
+            if slot_free_at_dt is not None and mode != "additive_standalone_empty_cuts":
                 slot_occupied = dec_dt < slot_free_at_dt
             else:
                 slot_occupied = dec_min < slot_free_at_min
@@ -2000,8 +2036,9 @@ def replay_screen(
                 # In strict-retain modes, overlapping/cooling additive stops were already filtered out.
                 if not is_strict_retain and cfg.post_stop_cooldown_minutes > 0:
                     cd = cooldown_until.get((inc_prop.symbol, inc_prop.side))
-                    if cd is not None and inc_prop.decided_min < cd[0]:
-                        if cd[1] == "ADDITIVE":
+                    if _is_in_cooldown(cd, inc_prop.decided_min, inc_prop.decided_dt):
+                        assert cd is not None
+                        if cd[2] == "ADDITIVE":
                             counters["incumbent_displaced_by_additive_cooldown"] += 1
                             _record_displacement(inc_prop, "ADDITIVE_COOLDOWN")
                             continue
@@ -2022,7 +2059,8 @@ def replay_screen(
                         _record_cooldown(
                             cooldown_until,
                             (obs_tr.symbol, obs_tr.side),
-                            minute_epoch(obs_tr.last_exit_dt) + cfg.post_stop_cooldown_minutes,
+                            obs_tr.obs_free_at_min + cfg.post_stop_cooldown_minutes,
+                            obs_tr.last_exit_dt + timedelta(minutes=cfg.post_stop_cooldown_minutes),
                             "INCUMBENT",
                         )
                 else:
@@ -2044,7 +2082,8 @@ def replay_screen(
                         _record_cooldown(
                             cooldown_until,
                             (ex.symbol, ex.side),
-                            ex.exit_min + cfg.post_stop_cooldown_minutes,
+                            ex.free_at_min + cfg.post_stop_cooldown_minutes,
+                            None,
                             "INCUMBENT",
                         )
                 continue
@@ -2066,7 +2105,7 @@ def replay_screen(
                     continue
                 if cfg.post_stop_cooldown_minutes > 0:
                     cd = cooldown_until.get((p.symbol, p.side))
-                    if cd is not None and p.decided_min < cd[0]:
+                    if _is_in_cooldown(cd, p.decided_min, p.decided_dt):
                         counters["additive_blocked_cooldown"] += 1
                         continue
                 if not screen.predicate(p):
@@ -2107,7 +2146,8 @@ def replay_screen(
                 _record_cooldown(
                     cooldown_until,
                     (ex.symbol, ex.side),
-                    ex.exit_min + cfg.post_stop_cooldown_minutes,
+                    ex.free_at_min + cfg.post_stop_cooldown_minutes,
+                    None,
                     "ADDITIVE",
                 )
 
@@ -2370,6 +2410,11 @@ def compute_hindsight_oracles(
             "Theoretical upper bound: best positive-net trade per unique empty receipt, IGNORING 1-slot occupancy."
         ),
         "is_hindsight_oracle": True,
+        "is_ex_post_diagnostic": True,
+        "is_simulated_proxy": True,
+        "executable_earnings": False,
+        "has_stage2_judgment_for_additive": False,
+        "authorized_for_execution": False,
         "tradable": False,
         "ignores_slot_constraint": True,
         "complete_net_available": all_ok,
@@ -2391,22 +2436,22 @@ def compute_hindsight_oracles(
         ),
         "oracle_additive_all_cuts_1slot": _build_1slot_oracle(
             "oracle_additive_all_cuts_1slot",
-            "Exact 1-slot DP hindsight ceiling on ALL additive cuts incl. 37 shared with incumbent.",
+            "Exact 1-slot DP hindsight ceiling on ALL additive cuts including cuts shared with incumbent.",
             all_cut_filled,
             all_cut_unpriced_by_sess,
         ),
         "oracle_combined_with_observed_incumbent_1slot": _build_1slot_oracle(
             "oracle_combined_with_observed_incumbent_1slot",
             (
-                "Exact 1-slot DP hindsight ceiling allowing additive trades to compete with and displace observed "
-                "62 trips."
+                "Exact 1-slot DP hindsight ceiling allowing additive trades to compete with and displace "
+                "observed incumbent trips."
             ),
             empty_cut_filled + obs_exec,
             empty_cut_unpriced_by_sess,
         ),
         "oracle_additive_strict_retain_observed_1slot": _build_1slot_oracle(
             "oracle_additive_strict_retain_observed_1slot",
-            "Strict ex-post ceiling: locks all 62 observed trips and optimizes additive trades in strictly free gaps.",
+            "Strict ex-post ceiling: locks all observed incumbent trips and optimizes additive trades in free gaps.",
             strict_retain_filled,
             strict_retain_unpriced_by_sess,
             fixed_obs=obs_exec,
@@ -2710,7 +2755,11 @@ def render_markdown_summary(report: Mapping[str, Any]) -> str:
     meta = report["metadata"]
     verdict = report["verdict"]
     obs = report["observed_baseline"]
-    lines.append("# Additive Jev Anchor Frontier Study (Dec 14-18, 2026)")
+    sessions = meta["sessions"]
+    window_label = f"{sessions[0]} to {sessions[-1]}" if len(sessions) > 1 else (sessions[0] if sessions else "empty")
+    obs_count = report["observed_audit"]["trip_count"]
+    sel_count = obs_count + report["observed_audit"]["unfilled_selected_count"]
+    lines.append(f"# Additive Jev Anchor Frontier Study ({window_label})")
     lines.append("")
     lines.append(f"- **Verdict**: `{verdict['verdict']}`")
     lines.append(f"- **Schema**: `{meta['schema_version']}`")
@@ -2723,7 +2772,7 @@ def render_markdown_summary(report: Mapping[str, Any]) -> str:
     lines.append(f"- **Proxy warning**: {SIMULATED_PROXY_WARNING}")
     lines.append("")
 
-    lines.append("## 1. Observed Incumbent Baseline (`observed.json`, 62 realized trips)")
+    lines.append(f"## 1. Observed Incumbent Baseline (`observed.json`, {obs['trade_count']} realized trips)")
     lines.append("")
     lines.append(
         f"- Gross: **{_fmt_usd(obs['gross_micros'])}** | Posted fees: **{_fmt_usd(obs['fees_micros'])}** "
@@ -2740,7 +2789,7 @@ def render_markdown_summary(report: Mapping[str, Any]) -> str:
     )
     lines.append("")
 
-    lines.append("### Sim-vs-Observed Calibration (`selected.json` 69 vs `observed.json` 62)")
+    lines.append(f"### Sim-vs-Observed Calibration (`selected.json` {sel_count} vs `observed.json` {obs_count})")
     lines.append("")
     lines.append(
         "| Fill model | Matched | Obs-only | Sim-only | Matched Obs | Matched Sim "
@@ -2817,7 +2866,10 @@ def render_markdown_summary(report: Mapping[str, Any]) -> str:
         )
     lines.append("")
 
-    lines.append("## 4. Occupancy Mode Comparison (Key Screens, `realistic_adverse`, Net@1bp)")
+    lines.append(
+        "## 4. Occupancy Mode Comparison "
+        "(Key Screens, `realistic_adverse`, Net@1bp; Strict Retain is ex-post non-causal diagnostic)"
+    )
     lines.append("")
     lines.append("| Screen | Hybrid (Obs Inc) | Pure Sim (Sim Inc) | Strict Retain Obs (Ex-Post) | Standalone Empty |")
     lines.append("|---|---:|---:|---:|---:|")
@@ -2914,7 +2966,12 @@ def run_study(
         session_complete={s: True for s in sessions},
         posted_fees_by_day=posted_fees_by_day,
         stress_bps=DEFAULT_STRESS_BPS_PER_SIDE,
-        extra={"description": "Actual 62 realized v49 round trips from observed.json (posted session fees)."},
+        extra={
+            "description": (
+                f"Actual realized {obs_audit['protocol']} round trips from observed.json "
+                f"({len(observed_trips)} trips, posted session fees)."
+            )
+        },
         is_observed_realized=True,
     )
 
@@ -2933,7 +2990,7 @@ def run_study(
 
     primary_sim_cache = primary_sim_by_id
 
-    # Calibration of selected.json (69) vs observed.json (62)
+    # Calibration of selected.json vs observed.json
     calibration = calibrate_selected_vs_observed(
         sessions=sessions,
         selected=selected,
@@ -3119,6 +3176,7 @@ def run_study(
             "fee_schedule": FEE_SCHEDULE_LABEL,
             "observed_protocol": obs_audit["protocol"],
             "sessions": sessions,
+            "session_window": f"{sessions[0]}..{sessions[-1]} ({len(sessions)} session(s))",
             "session_info": session_info,
             "universe": universe,
             "primary_fill_model": primary_cfg.fill_model,
@@ -3182,11 +3240,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ohlcv_sha256=args.ohlcv_sha256,
         early_closes_raw=args.early_close,
     )
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_and_verify_text(args.output_json, json.dumps(report, indent=2) + "\n", expect_json=True)
     if args.output_md is not None:
-        args.output_md.parent.mkdir(parents=True, exist_ok=True)
-        args.output_md.write_text(render_markdown_summary(report), encoding="utf-8")
+        write_and_verify_text(args.output_md, render_markdown_summary(report))
     return 0
 
 

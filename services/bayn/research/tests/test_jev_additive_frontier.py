@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 from datetime import timedelta
@@ -30,6 +31,7 @@ from bayn_research.jev.additive_frontier import (
     replay_screen,
     simulate_proposal,
     validate_disjoint_receipts,
+    write_and_verify_text,
 )
 
 
@@ -992,3 +994,331 @@ def test_oracle_completeness_scoped_to_eligible_candidates(tmp_path: Path) -> No
     for name, oracle in oracles_5.items():
         assert oracle["complete_net_available"] is False, name
         assert oracle["net_micros_by_bps"]["1"] is None, name
+
+
+def test_bidirectional_cooldown_and_slot_release_chronology(tmp_path: Path) -> None:
+    # Part A: observed incumbent stop at 15:01:45Z blocks additive at 15:16:05Z (14m20s < 15m)
+    # and allows additive at 15:16:50Z (15m05s >= 15m).
+    ohlcv_a = _session_bars("AAPL", "2026-12-15", base_price=100.0)
+    sel_a = [
+        _proposal_row(
+            session="2026-12-15",
+            decided="2026-12-15T15:00:05.000Z",
+            symbol="AAPL",
+            side="LONG",
+            gain_usd=50.0,
+            loss_usd=50.0,
+        ),
+    ]
+    add_a = [
+        _proposal_row(
+            session="2026-12-15",
+            decided="2026-12-15T15:16:05.000Z",
+            symbol="AAPL",
+            side="LONG",
+            gain_usd=100.0,
+            loss_usd=50.0,
+        ),
+        _proposal_row(
+            session="2026-12-15",
+            decided="2026-12-15T15:16:50.000Z",
+            symbol="AAPL",
+            side="LONG",
+            gain_usd=100.0,
+            loss_usd=50.0,
+        ),
+    ]
+    obs_a = {
+        "protocol": PROTOCOL_V49,
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": "2026-12-15T15:00:05.000Z",
+                "placed": "2026-12-15T15:00:06.000Z",
+                "firstFillAt": "2026-12-15T15:00:10.000Z",
+                "lastEntryAt": "2026-12-15T15:00:10.000Z",
+                "firstExitAt": "2026-12-15T15:01:45.000Z",
+                "lastExitAt": "2026-12-15T15:01:45.000Z",
+                "shares": 100,
+                "entryMicros": 10_000_000_000,
+                "exitMicros": 9_900_000_000,  # -$100 stop exit
+                "planRewardMicros": 50_000_000,
+                "planRiskMicros": 50_000_000,
+            }
+        ],
+        "feesMicrosByDay": {
+            "2026-12-15": calculate_session_fees_micros(
+                session_date="2026-12-15",
+                sell_notional_micros=9_900_000_000,
+                total_shares_both_sides=200,
+                sell_order_shares=(100,),
+            )["total_micros"]
+        },
+    }
+    _, bars_a, uni_a, _ = load_ohlcv(_write_json(tmp_path / "oa.json", ohlcv_a))
+    _, additive_a = load_proposals(
+        _write_json(tmp_path / "aa.json", add_a), source="ADDITIVE", label="additive", bars=bars_a, universe=uni_a
+    )
+    _, selected_a = load_proposals(
+        _write_json(tmp_path / "sa.json", sel_a), source="SELECTED", label="selected", bars=bars_a, universe=uni_a
+    )
+    _, obs_trips_a, fees_a, _ = load_observed(_write_json(tmp_path / "obsa.json", obs_a), selected=selected_a)
+    cfg = SimConfig(fill_model="realistic_adverse", post_stop_cooldown_minutes=15)
+    cache_a = {id(p): simulate_proposal(p, bars_a, cfg) for p in list(additive_a) + list(selected_a)}
+    hyb_a = replay_screen(
+        screen=_screen_by_name("additive_all_max_gain"),
+        mode="causal_hybrid_observed_incumbent",
+        sessions=["2026-12-15"],
+        additive=additive_a,
+        selected=selected_a,
+        observed_trips=obs_trips_a,
+        sim_cache=cache_a,
+        bars=bars_a,
+        cfg=cfg,
+        posted_fees_by_day=fees_a,
+    )
+    assert hyb_a["counters"]["additive_blocked_cooldown"] == 1
+    assert hyb_a["additive_trade_count"] == 1
+
+    # Part B: simulated intrabar stop on 15:01 (free_at_min=15:02) enforces full 15m cooldown until 15:17.
+    # Open-of-bar STOP_GAP on 15:02 (free_at_min=15:02) releases slot on 15:02:05Z and expires at 15:17.
+    ohlcv_b = _session_bars(
+        "AAPL",
+        "2026-12-15",
+        base_price=100.0,
+        overrides={
+            "2026-12-15T15:01:00Z": {"open": 100.0, "high": 100.1, "low": 98.5, "close": 98.8, "volume": 5000},
+        },
+    )
+    add_b = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:16:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:17:05.000Z", symbol="AAPL"),
+    ]
+    _, bars_b, uni_b, _ = load_ohlcv(_write_json(tmp_path / "ob.json", ohlcv_b))
+    _, additive_b = load_proposals(
+        _write_json(tmp_path / "ab.json", add_b), source="ADDITIVE", label="additive", bars=bars_b, universe=uni_b
+    )
+    cache_b = {id(p): simulate_proposal(p, bars_b, cfg) for p in additive_b}
+    standalone_b = replay_screen(
+        screen=_screen_by_name("additive_all_max_gain"),
+        mode="additive_standalone_empty_cuts",
+        sessions=["2026-12-15"],
+        additive=additive_b,
+        selected=(),
+        observed_trips=(),
+        sim_cache=cache_b,
+        bars=bars_b,
+        cfg=cfg,
+    )
+    assert standalone_b["counters"]["additive_blocked_cooldown"] == 1
+    assert standalone_b["additive_trade_count"] == 2
+
+    # Open-of-bar STOP_GAP on 15:02 releases slot immediately at 15:02:05Z for another symbol (MSFT).
+    # MSFT exits at open of 15:04 (STOP_GAP), freeing the slot before AAPL 15:16:05 (cooldown) and 15:17:05 (allowed).
+    ohlcv_c = _session_bars(
+        "AAPL",
+        "2026-12-15",
+        base_price=100.0,
+        overrides={
+            "2026-12-15T15:02:00Z": {"open": 98.5, "high": 99.0, "low": 98.0, "close": 98.5, "volume": 5000},
+        },
+    )
+    ohlcv_c += _session_bars(
+        "MSFT",
+        "2026-12-15",
+        base_price=100.0,
+        overrides={
+            "2026-12-15T15:04:00Z": {"open": 98.5, "high": 99.0, "low": 98.0, "close": 98.5, "volume": 5000},
+        },
+    )
+    add_c = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:02:05.000Z", symbol="MSFT"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:16:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:17:05.000Z", symbol="AAPL"),
+    ]
+    _, bars_c, uni_c, _ = load_ohlcv(_write_json(tmp_path / "oc.json", ohlcv_c))
+    _, additive_c = load_proposals(
+        _write_json(tmp_path / "ac.json", add_c), source="ADDITIVE", label="additive", bars=bars_c, universe=uni_c
+    )
+    cache_c = {id(p): simulate_proposal(p, bars_c, cfg) for p in additive_c}
+    standalone_c = replay_screen(
+        screen=_screen_by_name("additive_all_max_gain"),
+        mode="additive_standalone_empty_cuts",
+        sessions=["2026-12-15"],
+        additive=additive_c,
+        selected=(),
+        observed_trips=(),
+        sim_cache=cache_c,
+        bars=bars_c,
+        cfg=cfg,
+    )
+    assert standalone_c["counters"].get("additive_skipped_slot_occupied", 0) == 0
+    assert standalone_c["counters"]["additive_blocked_cooldown"] == 1
+    assert standalone_c["additive_trade_count"] == 3
+
+    # Part C: observed incumbent exiting at 15:10:02Z blocks additive at 15:10:01Z (same min)
+    # and admits additive at 15:10:30Z (enters at 15:11, non-overlapping).
+    ohlcv_d = _session_bars("AAPL", "2026-12-15", base_price=100.0)
+    ohlcv_d += _session_bars("MSFT", "2026-12-15", base_price=100.0)
+    sel_d = [_proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL")]
+    add_d = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:10:01.000Z", symbol="MSFT"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:10:30.000Z", symbol="MSFT"),
+    ]
+    obs_d = {
+        "protocol": PROTOCOL_V49,
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": "2026-12-15T15:00:05.000Z",
+                "placed": "2026-12-15T15:00:06.000Z",
+                "firstFillAt": "2026-12-15T15:00:10.000Z",
+                "lastEntryAt": "2026-12-15T15:00:10.000Z",
+                "firstExitAt": "2026-12-15T15:10:02.000Z",
+                "lastExitAt": "2026-12-15T15:10:02.000Z",
+                "shares": 100,
+                "entryMicros": 10_000_000_000,
+                "exitMicros": 10_020_000_000,
+                "planRewardMicros": 195_000_000,
+                "planRiskMicros": 105_000_000,
+            }
+        ],
+        "feesMicrosByDay": {
+            "2026-12-15": calculate_session_fees_micros(
+                session_date="2026-12-15",
+                sell_notional_micros=10_020_000_000,
+                total_shares_both_sides=200,
+                sell_order_shares=(100,),
+            )["total_micros"]
+        },
+    }
+    _, bars_d, uni_d, _ = load_ohlcv(_write_json(tmp_path / "od.json", ohlcv_d))
+    _, additive_d = load_proposals(
+        _write_json(tmp_path / "ad.json", add_d), source="ADDITIVE", label="additive", bars=bars_d, universe=uni_d
+    )
+    _, selected_d = load_proposals(
+        _write_json(tmp_path / "sd.json", sel_d), source="SELECTED", label="selected", bars=bars_d, universe=uni_d
+    )
+    _, obs_trips_d, fees_d, _ = load_observed(_write_json(tmp_path / "obsd.json", obs_d), selected=selected_d)
+    cache_d = {id(p): simulate_proposal(p, bars_d, cfg) for p in list(additive_d) + list(selected_d)}
+    hyb_d = replay_screen(
+        screen=_screen_by_name("additive_all_max_gain"),
+        mode="causal_hybrid_observed_incumbent",
+        sessions=["2026-12-15"],
+        additive=additive_d,
+        selected=selected_d,
+        observed_trips=obs_trips_d,
+        sim_cache=cache_d,
+        bars=bars_d,
+        cfg=cfg,
+        posted_fees_by_day=fees_d,
+    )
+    assert hyb_d["counters"]["additive_skipped_slot_occupied"] == 1
+    assert hyb_d["additive_trade_count"] == 1
+    assert hyb_d["incumbent_trade_count"] == 1
+
+
+def test_no_hardcoded_sample_counts_and_explicit_authority_flags(tmp_path: Path) -> None:
+    ohlcv = _session_bars("AAPL", "2026-12-15", base_price=100.0)
+    ohlcv += _session_bars("AAPL", "2026-12-16", base_price=100.0)
+    add_rows = [_proposal_row(session="2026-12-16", decided="2026-12-16T15:00:05.000Z", symbol="AAPL")]
+    sel_rows = [_proposal_row(session="2026-12-16", decided="2026-12-16T17:00:05.000Z", symbol="AAPL")]
+    obs_data = {
+        "protocol": PROTOCOL_V49,
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": "2026-12-16T17:00:05.000Z",
+                "placed": "2026-12-16T17:00:06.000Z",
+                "firstFillAt": "2026-12-16T17:00:10.000Z",
+                "lastEntryAt": "2026-12-16T17:00:10.000Z",
+                "firstExitAt": "2026-12-16T17:05:00.000Z",
+                "lastExitAt": "2026-12-16T17:05:00.000Z",
+                "shares": 100,
+                "entryMicros": 10_000_000_000,
+                "exitMicros": 10_020_000_000,
+                "planRewardMicros": 195_000_000,
+                "planRiskMicros": 105_000_000,
+            }
+        ],
+        "feesMicrosByDay": {
+            "2026-12-15": 0,
+            "2026-12-16": calculate_session_fees_micros(
+                session_date="2026-12-16",
+                sell_notional_micros=10_020_000_000,
+                total_shares_both_sides=200,
+                sell_order_shares=(100,),
+            )["total_micros"],
+        },
+    }
+    ap = _write_json(tmp_path / "additive.json", add_rows)
+    sp = _write_json(tmp_path / "selected.json", sel_rows)
+    op = _write_json(tmp_path / "observed.json", obs_data)
+    mp = _write_json(tmp_path / "ohlcv.json", ohlcv)
+    out_json = tmp_path / "out.json"
+    out_md = tmp_path / "out.md"
+    assert (
+        main(
+            [
+                "--additive",
+                str(ap),
+                "--selected",
+                str(sp),
+                "--observed",
+                str(op),
+                "--ohlcv",
+                str(mp),
+                "--output-json",
+                str(out_json),
+                "--output-md",
+                str(out_md),
+            ]
+        )
+        == 0
+    )
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    md = out_md.read_text(encoding="utf-8")
+
+    assert "2026-12-15 to 2026-12-16" in md
+    assert "1 realized trips" in md
+    assert "`selected.json` 1 vs `observed.json` 1" in md
+    assert "ex-post non-causal diagnostic" in md
+    for stale in ("62 realized trips", "all 62 observed trips", "observed 62 trips", "incl. 37 shared", "Dec 14-18"):
+        assert stale not in md
+        assert stale not in json.dumps(rep["metadata"]["limitations"])
+        assert stale not in json.dumps(rep["hindsight_oracles"])
+    assert rep["observed_baseline"]["executable_earnings"] is True
+    for oracle in rep["hindsight_oracles"].values():
+        assert oracle["is_hindsight_oracle"] is True
+        assert oracle["tradable"] is False
+        assert oracle["has_stage2_judgment_for_additive"] is False
+        assert oracle["authorized_for_execution"] is False
+        assert oracle["executable_earnings"] is False
+    unc = rep["hindsight_oracles"]["oracle_additive_unconstrained_per_receipt"]
+    assert unc["is_ex_post_diagnostic"] is True
+    assert (
+        rep["primary_arms"]["additive_all_max_gain__strict_retain_incumbent_ex_post"]["is_ex_post_diagnostic"] is True
+    )
+    assert (
+        rep["primary_arms"]["additive_all_max_gain__causal_hybrid_observed_incumbent"]["executable_earnings"] is False
+    )
+
+
+def test_write_and_verify_text_detects_corrupt_readback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jp = tmp_path / "sub" / "report.json"
+    mp = tmp_path / "sub" / "summary.md"
+    j_content = json.dumps({"ok": True}) + "\n"
+    m_content = "# Summary\n"
+    assert write_and_verify_text(jp, j_content, expect_json=True) == hashlib.sha256(j_content.encode()).hexdigest()
+    assert write_and_verify_text(mp, m_content) == hashlib.sha256(m_content.encode()).hexdigest()
+
+    monkeypatch.setattr(Path, "read_bytes", lambda _self: b"corrupted")
+    with pytest.raises(OSError, match="Readback verification failed"):
+        write_and_verify_text(jp, j_content, expect_json=True)
+    with pytest.raises(OSError, match="Readback verification failed"):
+        write_and_verify_text(mp, m_content)
