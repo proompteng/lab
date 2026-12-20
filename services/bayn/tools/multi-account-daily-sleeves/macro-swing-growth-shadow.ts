@@ -71,6 +71,7 @@ export interface MacroSwingGrowthShadowReceipt {
   readonly cashWeight: number
   readonly activePositions: readonly MacroSwingGrowthPositionWeight[]
   readonly weights: readonly number[]
+  readonly signalOpens: readonly number[]
   readonly signalCloses: readonly number[]
   readonly receiptSha256: string
 }
@@ -99,10 +100,13 @@ export interface MacroSwingGrowthShadowTrack {
   readonly lastSignalSession: string
   readonly lastWeights: readonly number[]
   readonly lastCloses: readonly number[]
+  readonly cash: number
+  readonly shares: readonly number[]
   readonly nav: number
   readonly peakNav: number
   readonly spyNav: number
   readonly maxDrawdown: number
+  readonly totalSessions: number
   readonly observations: readonly MacroSwingGrowthObservation[]
   readonly historyHash: string
 }
@@ -159,6 +163,7 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
           return {
             symbol,
             date,
+            open: bar.o,
             close: bar.c,
             availableAt: closeAt,
           }
@@ -175,7 +180,14 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
     datasetVersion: `alpaca-sip-1day-${window.lastDate}`,
     adjustment: 'all' as const,
     calendar,
-    bars,
+    bars: bars.map((row) =>
+      row.map(({ symbol, date, close, availableAt }) => ({
+        symbol,
+        date,
+        close,
+        availableAt,
+      })),
+    ),
   }
   const snapshotSha256 = yield* Effect.fromResult(canonicalHashV1Result(snapshot)).pipe(
     Effect.mapError(
@@ -208,7 +220,9 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
   activePositions.sort((a, b) => b.weight - a.weight || a.symbol.localeCompare(b.symbol))
   const grossWeight = etfWeight + growthStockWeight
   const cashWeight = Math.max(0, 1 - grossWeight)
-  const signalCloses = bars[bars.length - 1]!.map((row) => row.close)
+  const latestBars = bars[bars.length - 1]!
+  const signalOpens = latestBars.map((row) => row.open)
+  const signalCloses = latestBars.map((row) => row.close)
 
   const material = {
     schemaVersion: 'bayn.macro-swing-growth-shadow-receipt.v1' as const,
@@ -225,6 +239,7 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
     cashWeight,
     activePositions,
     weights: signal.weights,
+    signalOpens,
     signalCloses,
   }
   const receiptSha256 = yield* Effect.fromResult(canonicalHashV1Result(material)).pipe(
@@ -260,7 +275,9 @@ export const learnMacroSwingGrowthShadow = (
 ): { readonly track: MacroSwingGrowthShadowTrack; readonly report: MacroSwingGrowthShadowReport } | null => {
   if (
     receipt.weights.length !== macroSwingUniverse.length ||
+    receipt.signalOpens.length !== macroSwingUniverse.length ||
     receipt.signalCloses.length !== macroSwingUniverse.length ||
+    receipt.signalOpens.some((open) => !Number.isFinite(open) || open <= 0) ||
     receipt.signalCloses.some((close) => !Number.isFinite(close) || close <= 0)
   ) {
     return null
@@ -278,14 +295,14 @@ export const learnMacroSwingGrowthShadow = (
           policyHash: prior.policyHash,
           session: prior.lastSignalSession,
           executionSession: latest?.executionSession ?? receipt.executionSession,
-          observations: prior.observations.length,
+          observations: prior.totalSessions,
           nav: prior.nav,
           cumulativeReturn: prior.nav - 1,
           spyCumulativeReturn: prior.spyNav - 1,
           cumulativeExcessReturnVsSpy: prior.nav - prior.spyNav,
           maxDrawdown: prior.maxDrawdown,
           annualizedSharpe: computeAnnualizedSharpe(returns),
-          annualizedCagr: computeAnnualizedCagr(prior.nav, prior.observations.length),
+          annualizedCagr: computeAnnualizedCagr(prior.nav, prior.totalSessions),
           latestDailyNetReturn: latest?.dailyNetReturn ?? 0,
           latestGrossWeight: receipt.grossWeight,
           latestGrowthStockWeight: receipt.growthStockWeight,
@@ -297,36 +314,103 @@ export const learnMacroSwingGrowthShadow = (
     return null
   }
 
-  const oneWayCostRate = shadowCostRoundTripBps / 20_000
-  let dailyGrossReturn = 0
-  let dailyTurnover = 0
-  let spyDailyReturn = 0
-  if (prior !== null && prior.policyHash === receipt.policyHash) {
-    for (let i = 0; i < macroSwingUniverse.length; i++) {
-      const prevClose = prior.lastCloses[i]!
-      const nextClose = receipt.signalCloses[i]!
-      const assetReturn = nextClose / prevClose - 1
-      dailyGrossReturn += (prior.lastWeights[i] ?? 0) * assetReturn
-      dailyTurnover += Math.abs((receipt.weights[i] ?? 0) - (prior.lastWeights[i] ?? 0))
+  const continuing =
+    prior !== null && prior.policyHash === receipt.policyHash && prior.shares.length === macroSwingUniverse.length
+
+  // Session 1 (or policy reset): start flat in cash; store receipt.weights to execute at the next session's open.
+  if (!continuing) {
+    const initialShares = Array<number>(macroSwingUniverse.length).fill(0)
+    const historyHash = digest({
+      policyHash: receipt.policyHash,
+      totalSessions: 0,
+      observations: [],
+    })
+    const track: MacroSwingGrowthShadowTrack = {
+      policyHash: receipt.policyHash,
+      startedAt: frozenAt,
+      lastFrozenAt: frozenAt,
+      lastRevision: revision,
+      lastSignalSession: receipt.signalSession,
+      lastWeights: receipt.weights,
+      lastCloses: receipt.signalCloses,
+      cash: 1,
+      shares: initialShares,
+      nav: 1,
+      peakNav: 1,
+      spyNav: 1,
+      maxDrawdown: 0,
+      totalSessions: 0,
+      observations: [],
+      historyHash,
     }
-    const prevSpy = prior.lastCloses[asset.SPY]!
-    const nextSpy = receipt.signalCloses[asset.SPY]!
-    spyDailyReturn = nextSpy / prevSpy - 1
-  } else {
-    dailyTurnover = receipt.weights.reduce((sum, w) => sum + Math.abs(w), 0)
+    const report: MacroSwingGrowthShadowReport = {
+      mode: 'shadow',
+      policyHash: receipt.policyHash,
+      session: receipt.signalSession,
+      executionSession: receipt.executionSession,
+      observations: 0,
+      nav: 1,
+      cumulativeReturn: 0,
+      spyCumulativeReturn: 0,
+      cumulativeExcessReturnVsSpy: 0,
+      maxDrawdown: 0,
+      annualizedSharpe: null,
+      annualizedCagr: null,
+      latestDailyNetReturn: 0,
+      latestGrossWeight: receipt.grossWeight,
+      latestGrowthStockWeight: receipt.growthStockWeight,
+      activePositionCount: receipt.activePositions.length,
+      historyHash,
+    }
+    return { track, report }
   }
 
-  const dailyNetReturn = dailyGrossReturn - oneWayCostRate * dailyTurnover
-  const baseNav = prior !== null && prior.policyHash === receipt.policyHash ? prior.nav : 1
-  const baseSpyNav = prior !== null && prior.policyHash === receipt.policyHash ? prior.spyNav : 1
-  const nextNav = baseNav * (1 + dailyNetReturn)
-  const nextSpyNav = baseSpyNav * (1 + spyDailyReturn)
-  const peakNav = Math.max(prior !== null && prior.policyHash === receipt.policyHash ? prior.peakNav : 1, nextNav)
+  // Execute prior.lastWeights at this session's open (receipt.signalOpens) using the 6-pass self-financing
+  // fixed-point cost solver matching replayMacroSwingGrowthReturns, then mark to market at receipt.signalCloses.
+  const oneWayCostRate = shadowCostRoundTripBps / 20_000
+  const target = prior.lastWeights
+  const held = macroSwingUniverse.map((_, i) => {
+    const q = prior.shares[i] ?? 0
+    return q === 0 ? 0 : q * receipt.signalOpens[i]!
+  })
+  const before = held.reduce((total, value) => total + value, prior.cash)
+  const afterCosts = (capital: number) =>
+    before - oneWayCostRate * target.reduce((sum, w, i) => sum + Math.abs(w * capital - held[i]!), 0)
+  let post = before
+  for (let pass = 0; pass < 6; pass++) post = afterCosts(post)
+  if (!Number.isFinite(post) || post <= 0 || Math.abs(afterCosts(post) - post) > 2e-15 * before) {
+    return null
+  }
+
+  const targetWeightSum = target.reduce((sum, w) => sum + w, 0)
+  const nextCash = post * (1 - targetWeightSum)
+  const nextShares = target.map((w, i) => (w === 0 ? 0 : (w * post) / receipt.signalOpens[i]!))
+  if (nextShares.some((q, i) => !Number.isFinite(q) || (q === 0 && target[i] !== 0))) {
+    return null
+  }
+
+  const closeGross = nextShares.reduce((sum, q, i) => (q === 0 ? sum : sum + q * receipt.signalCloses[i]!), 0)
+  const nextNav = nextCash + closeGross
+  const dailyNetReturn = nextNav / prior.nav - 1
+  if (!Number.isFinite(dailyNetReturn) || dailyNetReturn <= -1) {
+    return null
+  }
+
+  const grossShares = target.map((w, i) => (w === 0 ? 0 : (w * before) / receipt.signalOpens[i]!))
+  const grossNav =
+    before * (1 - targetWeightSum) +
+    grossShares.reduce((sum, q, i) => (q === 0 ? sum : sum + q * receipt.signalCloses[i]!), 0)
+  const dailyGrossReturn = grossNav / prior.nav - 1
+  const dailyTurnover = before > 0 ? target.reduce((sum, w, i) => sum + Math.abs(w * post - held[i]!), 0) / before : 0
+
+  const prevSpy = prior.lastCloses[asset.SPY]!
+  const nextSpy = receipt.signalCloses[asset.SPY]!
+  const spyDailyReturn = nextSpy / prevSpy - 1
+  const nextSpyNav = prior.spyNav * (1 + spyDailyReturn)
+  const peakNav = Math.max(prior.peakNav, nextNav)
   const drawdown = peakNav > 0 ? Math.max(0, 1 - nextNav / peakNav) : 0
-  const maxDrawdown = Math.max(
-    prior !== null && prior.policyHash === receipt.policyHash ? prior.maxDrawdown : 0,
-    drawdown,
-  )
+  const maxDrawdown = Math.max(prior.maxDrawdown, drawdown)
+  const totalSessions = prior.totalSessions + 1
 
   const observation: MacroSwingGrowthObservation = {
     sessionDate: receipt.signalSession,
@@ -343,13 +427,11 @@ export const learnMacroSwingGrowthShadow = (
     drawdown,
     receiptSha256: receipt.receiptSha256,
   }
-  const observations = [
-    ...(prior !== null && prior.policyHash === receipt.policyHash ? prior.observations : []),
-    observation,
-  ].slice(-macroSwingGrowthShadowPolicy.historySessions)
+  const observations = [...prior.observations, observation].slice(-macroSwingGrowthShadowPolicy.historySessions)
 
   const historyHash = digest({
     policyHash: receipt.policyHash,
+    totalSessions,
     observations: observations.map((obs) => ({
       sessionDate: obs.sessionDate,
       receiptSha256: obs.receiptSha256,
@@ -359,16 +441,19 @@ export const learnMacroSwingGrowthShadow = (
 
   const track: MacroSwingGrowthShadowTrack = {
     policyHash: receipt.policyHash,
-    startedAt: prior !== null && prior.policyHash === receipt.policyHash ? prior.startedAt : frozenAt,
+    startedAt: prior.startedAt,
     lastFrozenAt: frozenAt,
     lastRevision: revision,
     lastSignalSession: receipt.signalSession,
     lastWeights: receipt.weights,
     lastCloses: receipt.signalCloses,
+    cash: nextCash,
+    shares: nextShares,
     nav: nextNav,
     peakNav,
     spyNav: nextSpyNav,
     maxDrawdown,
+    totalSessions,
     observations,
     historyHash,
   }
@@ -379,14 +464,14 @@ export const learnMacroSwingGrowthShadow = (
     policyHash: receipt.policyHash,
     session: receipt.signalSession,
     executionSession: receipt.executionSession,
-    observations: observations.length,
+    observations: totalSessions,
     nav: nextNav,
     cumulativeReturn: nextNav - 1,
     spyCumulativeReturn: nextSpyNav - 1,
     cumulativeExcessReturnVsSpy: nextNav - nextSpyNav,
     maxDrawdown,
     annualizedSharpe: computeAnnualizedSharpe(returns),
-    annualizedCagr: computeAnnualizedCagr(nextNav, observations.length),
+    annualizedCagr: computeAnnualizedCagr(nextNav, totalSessions),
     latestDailyNetReturn: dailyNetReturn,
     latestGrossWeight: receipt.grossWeight,
     latestGrowthStockWeight: receipt.growthStockWeight,
@@ -428,16 +513,26 @@ export const buildDailyMetaAllocationPlan = (input: {
   readonly swingGrowthReport: MacroSwingGrowthShadowReport | null
   readonly priorPeakMicros?: bigint | undefined
 }): DailyMetaAllocationSnapshot | null => {
-  const v3Equity = input.macroV3EquityCents !== null && input.macroV3EquityCents > 0 ? input.macroV3EquityCents : 0
-  const canaryEquity =
-    input.macroCanaryEquityCents !== null && input.macroCanaryEquityCents > 0 ? input.macroCanaryEquityCents : 0
+  if (
+    input.macroV3EquityCents === null ||
+    !Number.isFinite(input.macroV3EquityCents) ||
+    !(input.macroV3EquityCents > 0) ||
+    input.macroCanaryEquityCents === null ||
+    !Number.isFinite(input.macroCanaryEquityCents) ||
+    !(input.macroCanaryEquityCents > 0)
+  ) {
+    return null
+  }
+  const v3Equity = Math.round(input.macroV3EquityCents)
+  const canaryEquity = Math.round(input.macroCanaryEquityCents)
   const totalEquityCents = v3Equity + canaryEquity
-  const wealthMicros = totalEquityCents > 0 ? BigInt(totalEquityCents) * 10_000n : 20_000_000_000n
+  const wealthMicros = BigInt(totalEquityCents) * 10_000n
   const peakMicros =
     input.priorPeakMicros !== undefined && input.priorPeakMicros > wealthMicros ? input.priorPeakMicros : wealthMicros
+  const maxStepCostMicros = (wealthMicros * 5n + 9_999n) / 10_000n
 
-  const v3Nav = v3Equity > 0 ? v3Equity / 1_000_000 : 1
-  const canaryNav = canaryEquity > 0 ? canaryEquity / 1_000_000 : 1
+  const v3Nav = v3Equity / 1_000_000
+  const canaryNav = canaryEquity / 1_000_000
   const swingNav = input.swingGrowthReport?.nav ?? 1
   const swingDecayed = (input.swingGrowthReport?.maxDrawdown ?? 0) >= 0.2
 
@@ -472,7 +567,7 @@ export const buildDailyMetaAllocationPlan = (input: {
     policy: defaultDailyCompoundingPolicy,
     wealthMicros,
     peakMicros,
-    maxStepCostMicros: 500n, // 5 bps
+    maxStepCostMicros, // 5 bps of wealthMicros
     globalKill: false,
     aggregateExperimentCapMicros: 100_000n, // 10% aggregate unpromoted experiment budget
     shadowMicroCapMicros: 100_000n, // 10% single-sleeve shadow micro-cap

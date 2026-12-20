@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { replayMacroSwingGrowthReturns } from '@/src/strategy/macro-swing-growth/planner'
 import { universe as macroSwingUniverse } from '@/src/strategy/macro-swing-growth/policy'
 import { Side } from '@/tools/macro-canary-runner/alpaca'
 import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
@@ -18,6 +19,7 @@ const makeSwingReceipt = (overrides: {
   signalSession: string
   executionSession: string
   weights: readonly number[]
+  signalOpens?: readonly number[]
   signalCloses: readonly number[]
   receiptSha256: string
 }): MacroSwingGrowthShadowReceipt => ({
@@ -36,71 +38,137 @@ const makeSwingReceipt = (overrides: {
   cashWeight: Math.max(0, 1 - overrides.weights.reduce((sum, w) => sum + w, 0)),
   activePositions: [],
   weights: overrides.weights,
+  signalOpens: overrides.signalOpens ?? overrides.signalCloses,
   signalCloses: overrides.signalCloses,
   receiptSha256: overrides.receiptSha256,
 })
 
 describe('macro-swing-growth-shadow', () => {
-  test('tracks multi-session shadow NAV, 5bp costs, excess return vs SPY, Sharpe, and idempotency', () => {
-    const weights = macroSwingUniverse.map((_, idx) => (idx === 0 ? 0.4 : idx === 8 ? 0.2 : idx === 6 ? 0.3 : 0))
+  test('settles shadow returns at declared next-session open matching replayMacroSwingGrowthReturns, tracks Sharpe/CAGR beyond 252 sessions, and is idempotent', () => {
+    const weights = macroSwingUniverse.map((_, idx) =>
+      idx === 0 ? 0.35 : idx >= 8 && idx <= 11 ? 0.05 : idx === 6 ? 0.3 : 0,
+    )
     const baseCloses = macroSwingUniverse.map(() => 100)
 
     const r1 = makeSwingReceipt({
       signalSession: '2026-12-14',
       executionSession: '2026-12-15',
       weights,
+      signalOpens: baseCloses,
       signalCloses: baseCloses,
       receiptSha256: '1'.repeat(64),
     })
     const s1 = learnMacroSwingGrowthShadow(null, r1, '2026-12-15T01:20:00.000Z', 'rev1')
     expect(s1).not.toBeNull()
-    // First session pays initial entry cost (0.90 turnover * 2.5bp = -0.000225)
-    expect(s1!.report.observations).toBe(1)
-    expect(s1!.report.latestDailyNetReturn).toBeCloseTo(-0.9 * (5 / 20_000), 10)
+    // Session 1 starts flat in cash and stores weights for the next open
+    expect(s1!.report.observations).toBe(0)
+    expect(s1!.report.nav).toBe(1)
+    expect(s1!.report.latestDailyNetReturn).toBe(0)
+    expect(s1!.track.cash).toBe(1)
 
     // Idempotent on same session
     const s1Dup = learnMacroSwingGrowthShadow(s1!.track, r1, '2026-12-15T01:25:00.000Z', 'rev1')
     expect(s1Dup?.track).toEqual(s1!.track)
 
-    // Session 2: NVDA (idx 8) +5%, SPY (idx 0) +1%, IEF (idx 6) +0.5%
-    const closes2 = macroSwingUniverse.map((_, idx) => (idx === 0 ? 101 : idx === 8 ? 105 : idx === 6 ? 100.5 : 100))
+    // Session 2: opens gap up +0.5% on NVDA, closes at +5% NVDA, +1% SPY, +0.5% IEF
+    const opens2 = macroSwingUniverse.map((_, idx) => (idx === 8 ? 100.5 : 100))
+    const closes2 = macroSwingUniverse.map((_, idx) =>
+      idx === 0 ? 101 : idx >= 8 && idx <= 11 ? 105 : idx === 6 ? 100.5 : 100,
+    )
     const r2 = makeSwingReceipt({
       signalSession: '2026-12-15',
       executionSession: '2026-12-16',
       weights,
+      signalOpens: opens2,
       signalCloses: closes2,
       receiptSha256: '2'.repeat(64),
     })
     const s2 = learnMacroSwingGrowthShadow(s1!.track, r2, '2026-12-16T01:20:00.000Z', 'rev1')
     expect(s2).not.toBeNull()
-    // Gross return = 0.4*0.01 + 0.2*0.05 + 0.3*0.005 = 0.004 + 0.010 + 0.0015 = 0.0155, zero turnover
-    expect(s2!.report.latestDailyNetReturn).toBeCloseTo(0.0155, 10)
+    expect(s2!.report.observations).toBe(1)
     expect(s2!.report.cumulativeExcessReturnVsSpy).toBeGreaterThan(0)
 
-    // Add 4 more sessions to verify annualizedSharpe activates at 5+ observations
-    let track = s2!.track
-    let lastReport = s2!.report
-    for (let day = 16; day <= 19; day++) {
-      const factor = 1 + (day - 15) * 0.006
-      const closes = macroSwingUniverse.map((_, idx) => (idx === 8 ? 105 * factor : 101 * (1 + (day - 15) * 0.002)))
+    // Verify exact parity with replayMacroSwingGrowthReturns on open-to-close execution + 6-pass cost solver
+    const opens3 = macroSwingUniverse.map((_, idx) => (idx === 8 ? 105.2 : idx === 0 ? 101.1 : 100.5))
+    const closes3 = macroSwingUniverse.map((_, idx) => (idx === 8 ? 106.5 : idx === 0 ? 101.4 : 100.6))
+    const r3 = makeSwingReceipt({
+      signalSession: '2026-12-16',
+      executionSession: '2026-12-17',
+      weights,
+      signalOpens: opens3,
+      signalCloses: closes3,
+      receiptSha256: '3'.repeat(64),
+    })
+    const s3 = learnMacroSwingGrowthShadow(s2!.track, r3, '2026-12-17T01:20:00.000Z', 'rev1')
+    expect(s3).not.toBeNull()
+
+    // Add a dummy 3rd replay bar with zero target to avoid terminal exit cost on bar 2 of replay
+    const replay = replayMacroSwingGrowthReturns({
+      universe: macroSwingUniverse,
+      weights: [weights, weights, macroSwingUniverse.map(() => 0)],
+      opens: [opens2, opens3, closes3],
+      closes: [closes2, closes3, closes3],
+      roundTripBps: 5,
+    })
+    expect(Result.isSuccess(replay)).toBe(true)
+    if (Result.isSuccess(replay)) {
+      expect(s2!.report.latestDailyNetReturn).toBeCloseTo(replay.success[0]!, 12)
+      expect(s3!.report.latestDailyNetReturn).toBeCloseTo(replay.success[1]!, 12)
+    }
+
+    // Advance 258 more sessions (>252) to verify Sharpe activates and CAGR uses unbounded totalSessions
+    let track = s3!.track
+    let lastReport = s3!.report
+    const startMs = Date.parse('2026-12-17T00:00:00.000Z')
+    for (let step = 1; step <= 258; step++) {
+      const sessionDate = new Date(startMs + step * 86_400_000).toISOString().slice(0, 10)
+      const execDate = new Date(startMs + (step + 1) * 86_400_000).toISOString().slice(0, 10)
+      const openFactor = 1 + step * 0.0004
+      const closeFactor = 1 + step * 0.0005
+      const opens = macroSwingUniverse.map((_, idx) => (idx === 8 ? 106.5 * openFactor : 101.4 * openFactor))
+      const closes = macroSwingUniverse.map((_, idx) => (idx === 8 ? 106.5 * closeFactor : 101.4 * closeFactor))
       const rec = makeSwingReceipt({
-        signalSession: `2026-12-${day}`,
-        executionSession: `2026-12-${day + 1}`,
+        signalSession: sessionDate,
+        executionSession: execDate,
         weights,
+        signalOpens: opens,
         signalCloses: closes,
-        receiptSha256: String(day % 10).repeat(64),
+        receiptSha256: String(step % 10).repeat(64),
       })
-      const next = learnMacroSwingGrowthShadow(track, rec, `2026-12-${day + 1}T01:20:00.000Z`, 'rev1')
+      const next = learnMacroSwingGrowthShadow(track, rec, `${execDate}T01:20:00.000Z`, 'rev1')
       expect(next).not.toBeNull()
       track = next!.track
       lastReport = next!.report
     }
-    expect(lastReport.observations).toBe(6)
+    expect(track.observations.length).toBe(252)
+    expect(track.totalSessions).toBe(260)
+    expect(lastReport.observations).toBe(260)
     expect(lastReport.annualizedSharpe).not.toBeNull()
-    expect(lastReport.annualizedSharpe!).toBeGreaterThan(0)
+    expect(lastReport.annualizedCagr).not.toBeNull()
+    expect(lastReport.annualizedCagr!).toBeCloseTo(track.nav ** (252 / 260) - 1, 12)
   })
 
   test('buildDailyMetaAllocationPlan applies CPPI drawdown guard and two-tier water-filling', () => {
+    // Missing or non-positive equity on either account must return null (never fabricate equity)
+    expect(
+      buildDailyMetaAllocationPlan({
+        sessionDate: '2026-12-18',
+        computedAt: '2026-12-19T01:20:00.000Z',
+        macroV3EquityCents: null,
+        macroCanaryEquityCents: 1_005_000,
+        swingGrowthReport: null,
+      }),
+    ).toBeNull()
+    expect(
+      buildDailyMetaAllocationPlan({
+        sessionDate: '2026-12-18',
+        computedAt: '2026-12-19T01:20:00.000Z',
+        macroV3EquityCents: 1_002_928,
+        macroCanaryEquityCents: 0,
+        swingGrowthReport: null,
+      }),
+    ).toBeNull()
+
     const snapshot = buildDailyMetaAllocationPlan({
       sessionDate: '2026-12-18',
       computedAt: '2026-12-19T01:20:00.000Z',
