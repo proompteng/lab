@@ -2106,6 +2106,36 @@ test('v52 concurrent open-risk avoids underwater double-count, splits partial st
     ),
   )
   expect(bpTinyTarget.selectedSymbols).toEqual([])
+
+  // 4. A fully-filled stop order cannot act as a zero-risk sentinel covering shares:
+  //    only active remaining stop atoms count; uncovered shares fall back conservatively to riskBudgetBps (45bp).
+  const zeroRemainingStopPortfolio = buildPortfolio({
+    positions: [nvdaPosBase],
+    orders: [
+      {
+        ...makeStopOrder('nvda-stop-filled', OrderSide.Sell, '1000000000', avgEntry),
+        status: OrderStatus.Filled,
+        filledQuantityAtoms: '1000000000',
+      },
+      makeStopOrder(
+        'nvda-stop-active',
+        OrderSide.Sell,
+        '1000000000',
+        avgEntry - (maxOpenRiskMicros - uncoveredHalfFallback - (aaplPerShareRiskMicros - 1n)),
+      ),
+    ],
+  })
+  const zeroRemainingTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: zeroRemainingStopPortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(zeroRemainingTarget.selectedSymbols).toEqual([])
 })
 
 test('v53 W2 protocol preserves locked v52 identity, fixes Christmas Eve half-day CycleWindow and post-noon management, and halts post-noon entry inference', () => {

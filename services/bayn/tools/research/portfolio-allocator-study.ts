@@ -239,9 +239,8 @@ const replay = (sessions: readonly Session[], initialEquity: bigint, policy: Por
         // Once a modeled exit is due, value it at its fill, not at an unattainable better mark.
         const price = exitAt(held, frame, quote)?.fill ?? liquidationPrice(side, quote)
         const rawRiskToStop = (price - held.stop) * sign(side) * held.shares
-        const remainingRiskToStop = rawRiskToStop > 0n ? rawRiskToStop : 0n
         const entryRisk = BigInt(held.position.stopRiskMicros)
-        const boundedStopRisk = remainingRiskToStop < entryRisk ? remainingRiskToStop : entryRisk
+        const boundedStopRisk = rawRiskToStop > 0n && rawRiskToStop < entryRisk ? rawRiskToStop : entryRisk
         unrealized += (price - held.entryPrice) * sign(side) * held.shares
         positions.push({
           ...held.position,
