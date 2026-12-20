@@ -1853,6 +1853,261 @@ test('v52 concurrent open-risk headroom preserves exact 1-share affordability ac
   expect(zeroShareTarget.selectedSymbols).toEqual([])
 })
 
+test('v52 concurrent open-risk avoids underwater double-count, splits partial stops, and bounds buying power', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const morningIso = '2026-09-04T14:35:02.000Z'
+  const base = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const q = makeJevEntryQuery({
+    protocol: decodedV52,
+    calendar: base.snapshot.manifest.calendar,
+    sessionDate: base.query.sessionDate,
+    observedAtMs: Date.parse(base.query.observedAt),
+    candidates: ['AAPL'],
+  })
+  const cut = streamingFixtureFromRaw(
+    {
+      bars: base.snapshot.bars.filter((b) => b.symbol === 'AAPL'),
+      quotes: base.snapshot.quotes.filter((qRow) => qRow.symbol === 'AAPL'),
+      trades: base.snapshot.trades.filter((t) => t.symbol === 'AAPL'),
+    },
+    q,
+  ).snapshot
+
+  const flatObs = Result.getOrThrow(makeJevObservation({ ...base.input, snapshot: cut }))
+  const flatEv = nativeJevDecisionEvidence({ observation: flatObs, protocol: decodedV52 })
+  const flatTarget = Result.getOrThrow(decideJevEntry(flatEv))
+  expect(flatTarget.selectedSymbols).toEqual(['AAPL'])
+  const aaplLevels = flatTarget.exitPolicy.plans['AAPL']!.levels
+  const aaplEntryMicros = BigInt(
+    'maximumEntryPriceMicros' in aaplLevels ? aaplLevels.maximumEntryPriceMicros : aaplLevels.minimumEntryPriceMicros,
+  )
+  const aaplPerShareRiskMicros = aaplEntryMicros - BigInt(aaplLevels.stopPriceMicros)
+  const equityMicros = BigInt(base.portfolio.brokerState.account.equityMicros)
+  const maxOpenRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+
+  const buildPortfolio = (input: {
+    readonly buyingPowerMicros?: string
+    readonly positions: typeof base.portfolio.brokerState.positions
+    readonly orders: typeof base.portfolio.brokerState.orders
+  }) => {
+    const brokerStateBase = {
+      ...base.portfolio.brokerState,
+      account: {
+        ...base.portfolio.brokerState.account,
+        ...(input.buyingPowerMicros === undefined ? {} : { buyingPowerMicros: input.buyingPowerMicros }),
+      },
+      positions: input.positions,
+      orders: input.orders,
+    }
+    const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+    const reconMaterial = {
+      schemaVersion: base.portfolio.brokerState.reconciliation.schemaVersion,
+      reconciliationId: base.portfolio.brokerState.reconciliation.reconciliationId,
+      accountId: base.portfolio.brokerState.reconciliation.accountId,
+      expectedHash: stateHash,
+      observedHash: stateHash,
+      status: base.portfolio.brokerState.reconciliation.status,
+      discrepancies: base.portfolio.brokerState.reconciliation.discrepancies,
+      reconciledAt: base.portfolio.brokerState.reconciliation.reconciledAt,
+    }
+    return Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: {
+          ...brokerStateBase,
+          reconciliation: {
+            ...base.portfolio.brokerState.reconciliation,
+            expectedHash: stateHash,
+            observedHash: stateHash,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(reconMaterial)),
+          },
+        },
+      }),
+    )
+  }
+
+  const nvdaPosBase = {
+    schemaVersion: 'bayn.position.v2' as const,
+    accountId: base.portfolio.brokerState.account.accountId,
+    symbol: 'NVDA',
+    quantityAtoms: '2000000000',
+    averageEntryPriceMicros: '50000000000',
+    costBasisMicros: '100000000000',
+    marketPriceMicros: '100000000',
+    marketValueMicros: '200000000',
+    unrealizedPnlMicros: '0',
+    observedAt: base.portfolio.brokerState.positionsObservedAt,
+  }
+  const makeStopOrder = (id: string, side: OrderSide, qtyAtoms: string, stopPriceMicros: bigint) => ({
+    schemaVersion: 'bayn.order.v3' as const,
+    accountId: base.portfolio.brokerState.account.accountId,
+    brokerOrderId: id,
+    clientOrderId: `${id}-client`,
+    intentId: 'b'.repeat(64),
+    symbol: 'NVDA',
+    side,
+    orderType: OrderType.StopLimit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: qtyAtoms,
+    filledQuantityAtoms: '0',
+    stopPriceMicros: stopPriceMicros.toString(),
+    limitPriceMicros: (stopPriceMicros - 10_000n).toString(),
+    status: OrderStatus.New,
+    observedAt: base.portfolio.brokerState.ordersObservedAt,
+  })
+
+  // 1. Underwater held position does NOT double-count unrealized loss already reflected in equityMicros.
+  const avgEntry = 50_000_000_000n
+  const fullEntryRisk = maxOpenRiskMicros
+  const underwaterLoss = aaplPerShareRiskMicros
+  const underwaterPortfolio = buildPortfolio({
+    positions: [
+      {
+        ...nvdaPosBase,
+        quantityAtoms: '1000000000',
+        costBasisMicros: avgEntry.toString(),
+        marketValueMicros: '100000000',
+        unrealizedPnlMicros: (-underwaterLoss).toString(),
+      },
+    ],
+    orders: [makeStopOrder('nvda-stop-uw', OrderSide.Sell, '1000000000', avgEntry - fullEntryRisk)],
+  })
+  const underwaterTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: underwaterPortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(underwaterTarget.selectedSymbols).toEqual(['AAPL'])
+  const uwCompiled = Result.getOrThrow(compileJevEntry(underwaterTarget, cut, cut))
+  expect(uwCompiled.maximumBuyQuantityAtoms['AAPL']).toBe('1000000000')
+
+  // 2. Partial exit SELL STOP_LIMIT coverage (1 of 2 shares covered, 1 share uncovered) charges proportional
+  //    riskBudgetBps (45bp) fallback on the uncovered share while summing covered stop risk exactly.
+  const fullStopCoveragePortfolio = buildPortfolio({
+    positions: [nvdaPosBase],
+    orders: [
+      makeStopOrder(
+        'nvda-stop-a',
+        OrderSide.Sell,
+        '1000000000',
+        avgEntry - (maxOpenRiskMicros - aaplPerShareRiskMicros),
+      ),
+      makeStopOrder('nvda-stop-b', OrderSide.Sell, '1000000000', avgEntry),
+    ],
+  })
+  const splitTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: fullStopCoveragePortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(splitTarget.selectedSymbols).toEqual(['AAPL'])
+  const splitCompiled = Result.getOrThrow(compileJevEntry(splitTarget, cut, cut))
+  expect(splitCompiled.maximumBuyQuantityAtoms['AAPL']).toBe('1000000000')
+
+  // Partial coverage where 1 of 2 shares has a stop consuming (maxOpenRiskMicros - 45bp/2) and the other share is uncovered
+  // leaves strictly less than aaplPerShareRiskMicros -> rejects cleanly (0 whole shares affordable).
+  const fallbackRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
+  const uncoveredHalfFallback = (fallbackRiskMicros + 1n) / 2n
+  const partialUncoveredPortfolio = buildPortfolio({
+    positions: [nvdaPosBase],
+    orders: [
+      makeStopOrder(
+        'nvda-stop-half',
+        OrderSide.Sell,
+        '1000000000',
+        avgEntry - (maxOpenRiskMicros - uncoveredHalfFallback - (aaplPerShareRiskMicros - 1n)),
+      ),
+    ],
+  })
+  const partialUncoveredTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: partialUncoveredPortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(partialUncoveredTarget.selectedSymbols).toEqual([])
+
+  // Split stops straddling an underwater mark clamp unrealized loss per stop allocation, so an above-mark stop
+  // cannot offset remaining risk on a lower stop:
+  // 2 shares at avgEntry with total unrealized loss = 2 * L (L/share).
+  // Stop A (1 share) at avgEntry -> entryRisk = 0 -> max(0, 0 - L) = 0.
+  // Stop B (1 share) at avgEntry - (maxOpenRiskMicros + L) -> entryRisk = maxOpenRiskMicros + L -> remaining = maxOpenRiskMicros.
+  // Total remaining open risk = maxOpenRiskMicros -> leaves 0 headroom (would have falsely admitted if summed before clamping!).
+  const perShareUwLoss = aaplPerShareRiskMicros
+  const straddlePortfolio = buildPortfolio({
+    positions: [
+      {
+        ...nvdaPosBase,
+        unrealizedPnlMicros: (-2n * perShareUwLoss).toString(),
+      },
+    ],
+    orders: [
+      makeStopOrder('nvda-straddle-a', OrderSide.Sell, '1000000000', avgEntry),
+      makeStopOrder('nvda-straddle-b', OrderSide.Sell, '1000000000', avgEntry - (maxOpenRiskMicros + perShareUwLoss)),
+    ],
+  })
+  const straddleTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: straddlePortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(straddleTarget.selectedSymbols).toEqual([])
+
+  // 3. Tight buyingPowerMicros bounds LONG notional to exact 1x BP (2 whole shares) and rejects when < 1 whole share.
+  const twoSharesBp = (aaplEntryMicros * 2n).toString()
+  const bpLimited = buildPortfolio({
+    buyingPowerMicros: twoSharesBp,
+    positions: [],
+    orders: [],
+  })
+  const bpTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(makeJevObservation({ ...base.input, portfolio: bpLimited, snapshot: cut })),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(bpTarget.selectedSymbols).toEqual(['AAPL'])
+  const bpCompiled = Result.getOrThrow(compileJevEntry(bpTarget, cut, cut))
+  expect(bpCompiled.maximumBuyQuantityAtoms['AAPL']).toBe('2000000000')
+
+  const bpTiny = buildPortfolio({
+    buyingPowerMicros: (aaplEntryMicros - 1n).toString(),
+    positions: [],
+    orders: [],
+  })
+  const bpTinyTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(makeJevObservation({ ...base.input, portfolio: bpTiny, snapshot: cut })),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(bpTinyTarget.selectedSymbols).toEqual([])
+})
+
 test('v53 W2 protocol preserves locked v52 identity, fixes Christmas Eve half-day CycleWindow and post-noon management, and halts post-noon entry inference', () => {
   // v52 remains byte-for-byte immutable after live PAPER activation.
   expect(candidateJevProtocolV52Identity).toEqual({
