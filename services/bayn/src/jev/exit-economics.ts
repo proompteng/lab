@@ -231,6 +231,9 @@ export interface CausalBracketSimulationResult {
   readonly slippedExitPriceMicros: bigint
   readonly extendedTargetPriceMicros: bigint | null
   readonly finalStopPriceMicros: bigint
+  /** Favorable per-share excursions through completed bars only, excluding a stop or target bar. */
+  readonly completedBarMfeMicros: bigint
+  readonly closeMfeMicros: bigint
   readonly reason: CausalBracketExitReason
   readonly ratcheted: boolean
   readonly grossPnlMicros: bigint
@@ -380,6 +383,8 @@ export const simulateCausalBracketExit = (
         slippedExitPriceMicros,
         extendedTargetPriceMicros,
         finalStopPriceMicros: activeStopMicros,
+        completedBarMfeMicros: direction * (peakFavorableMicros - entryPriceMicros),
+        closeMfeMicros: direction * (peakCloseMicros - entryPriceMicros),
         reason,
         ratcheted,
         grossPnlMicros,
@@ -393,11 +398,11 @@ export const simulateCausalBracketExit = (
       const adverse = side === 'LONG' ? bar.lowMicros : bar.highMicros
       const favorable = side === 'LONG' ? bar.highMicros : bar.lowMicros
 
-      // 1. Open-of-bar chronology on subsequent bars
+      // 1. The first full bar after a fill can already open through the initial stop.
+      if (direction * (bar.openMicros - activeStopMicros) <= 0n) {
+        return yield* finalize(bar.minute, bar.openMicros, ratcheted ? ratchetedGapReason : 'STOP_GAP')
+      }
       if (bar.minute > entryBarMinute) {
-        if (direction * (bar.openMicros - activeStopMicros) <= 0n) {
-          return yield* finalize(bar.minute, bar.openMicros, ratcheted ? ratchetedGapReason : 'STOP_GAP')
-        }
         if (extendedTargetPriceMicros !== null && direction * (bar.openMicros - extendedTargetPriceMicros) >= 0n) {
           return yield* finalize(bar.minute, extendedTargetPriceMicros, 'TARGET_GAP')
         }
@@ -408,18 +413,19 @@ export const simulateCausalBracketExit = (
 
       // 2. Intrabar collision: protective stop takes priority over target
       if (direction * (adverse - activeStopMicros) <= 0n) {
-        const gapped = direction * (bar.openMicros - activeStopMicros) <= 0n
-        return yield* finalize(
-          bar.minute,
-          gapped ? bar.openMicros : activeStopMicros,
-          ratcheted ? ratchetedReason : 'STOP',
-        )
+        return yield* finalize(bar.minute, activeStopMicros, ratcheted ? ratchetedReason : 'STOP')
       }
       if (extendedTargetPriceMicros !== null && direction * (favorable - extendedTargetPriceMicros) >= 0n) {
         return yield* finalize(bar.minute, extendedTargetPriceMicros, 'TARGET')
       }
 
-      // 3. End-of-bar time deadline or incomplete coverage failure
+      // 3. Only a position that survived the bar can claim its extremes, including the flatten close.
+      if (direction * (favorable - peakFavorableMicros) > 0n) {
+        peakFavorableMicros = favorable
+      }
+      if (direction * (bar.closeMicros - peakCloseMicros) > 0n) {
+        peakCloseMicros = bar.closeMicros
+      }
       if (bar.minute + 1 >= deadlineMinute) {
         return yield* finalize(bar.minute, bar.closeMicros, timeExitReason)
       }
@@ -428,12 +434,6 @@ export const simulateCausalBracketExit = (
       }
 
       // 4. Causal end-of-bar ratchet update (applies strictly from the next bar onward)
-      if (direction * (favorable - peakFavorableMicros) > 0n) {
-        peakFavorableMicros = favorable
-      }
-      if (direction * (bar.closeMicros - peakCloseMicros) > 0n) {
-        peakCloseMicros = bar.closeMicros
-      }
       if (policy.ratchet.kind === 'FIXED_BPS') {
         const mfe = direction * (peakFavorableMicros - entryPriceMicros)
         if (mfe * BPS_SCALE >= entryPriceMicros * BigInt(policy.ratchet.triggerBps)) {
