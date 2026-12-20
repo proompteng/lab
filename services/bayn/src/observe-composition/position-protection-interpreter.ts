@@ -98,6 +98,11 @@ type ProtectionAdvance =
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
 
+const maximumHoldWakeAt = (details: {
+  readonly maximumHoldDueAt?: string
+  readonly maximumHoldExitAt?: string
+}): string | undefined => details.maximumHoldExitAt ?? details.maximumHoldDueAt
+
 /** One account writer owns entry settlement, native coverage, cancellation and residual liquidation. */
 export const advancePositionProtection = (request: {
   readonly input: ObserveAutonomousCycleInput
@@ -273,6 +278,8 @@ export const advancePositionProtection = (request: {
           marketData: input.intradayMarketData,
           symbol,
         })
+        if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION')
+          return { _tag: 'Step', step: { _tag: 'Wait', observedAt, ...management.details } } as const
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
@@ -661,13 +668,12 @@ export const advancePositionProtection = (request: {
       if (action._tag === 'Wait' && management._tag === 'Wait') {
         if (pendingWait === undefined) {
           pendingWait = management
-        } else if (
-          pendingWait._tag === 'Wait' &&
-          management.details.maximumHoldDueAt !== undefined &&
-          (pendingWait.details.maximumHoldDueAt === undefined ||
-            management.details.maximumHoldDueAt < pendingWait.details.maximumHoldDueAt)
-        ) {
-          pendingWait = management
+        } else if (pendingWait._tag === 'Wait') {
+          const candidateWakeAt = maximumHoldWakeAt(management.details)
+          const currentWakeAt = maximumHoldWakeAt(pendingWait.details)
+          if (candidateWakeAt !== undefined && (currentWakeAt === undefined || candidateWakeAt < currentWakeAt)) {
+            pendingWait = management
+          }
         }
       }
     }
