@@ -246,6 +246,13 @@ const readDecisions = (
           const key = JSON.stringify([document.contentHash, leg.symbol])
           entryBindings.set(key, entryBindings.has(key) ? null : id)
           decisions.set(id, document.createdAt)
+          const exitPlan = target.exitPolicy.plans[leg.symbol]
+          const planEntryLimitMicros =
+            exitPlan === undefined
+              ? null
+              : 'minimumEntryPriceMicros' in exitPlan.levels
+                ? exitPlan.levels.minimumEntryPriceMicros
+                : exitPlan.levels.maximumEntryPriceMicros
           entries.push({
             id,
             sleeve,
@@ -255,7 +262,8 @@ const readDecisions = (
             signalMicros: signal.get(leg.symbol) ?? null,
             referenceMicros:
               document.targetPlan.targets.find(({ symbol }) => symbol === leg.symbol)?.referencePriceMicros ?? null,
-            holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes ?? null,
+            planEntryLimitMicros,
+            holdMinutes: exitPlan?.levels.maximumHoldingMinutes ?? null,
           })
         }
       }

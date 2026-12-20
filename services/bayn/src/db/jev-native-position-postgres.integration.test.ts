@@ -804,6 +804,103 @@ describeNativeJevPostgres((postgres) => {
       }),
     )
   })
+
+  test('verifyJevPortfolioSources during Manage admits active sibling closing LIMIT intents backed by durable closure while rejecting unclosed and unknown intents', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const { portfolio } = yield* seedManagedPosition()
+        const siblingCycleId = 'e'.repeat(64)
+        const siblingIntentId = '7'.repeat(64)
+        const unclosedIntentId = '9'.repeat(64)
+        const unknownIntentId = '8'.repeat(64)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS SELECT * FROM public.autonomous_cycles`
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS SELECT * FROM public.intents`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures ON COMMIT DROP AS SELECT * FROM public.autonomous_cycle_paper_closures`
+            yield* sql`CREATE TEMP TABLE sibling_cycle ON COMMIT DROP AS SELECT * FROM autonomous_cycles WHERE cycle_id = ${nativeInput.cycleId} LIMIT 1`
+            yield* sql`UPDATE sibling_cycle SET cycle_id = ${siblingCycleId}, state = 'ACTIVE'`
+            yield* sql`INSERT INTO autonomous_cycles SELECT * FROM sibling_cycle`
+            yield* sql`INSERT INTO intents (
+              intent_id, schema_version, risk_decision_id, account_id, client_order_id, symbol, side, order_type,
+              time_in_force, quantity_atoms, notional_limit_micros, state, terminal_outcome, state_version,
+              created_at, updated_at, strategy_name, cycle_id, decision_hash, policy_hash,
+              authority_generation_hash, replan_generation_hash, limit_price_micros, protection
+            )
+            SELECT
+              ${siblingIntentId}, schema_version, risk_decision_id, account_id, 'sibling-close-client', 'NVDA',
+              'SELL', 'LIMIT', 'IOC', quantity_atoms, notional_limit_micros, 'ACKNOWLEDGED', NULL, 1,
+              created_at, updated_at, strategy_name, ${siblingCycleId}, decision_hash, policy_hash,
+              authority_generation_hash, replan_generation_hash, limit_price_micros, NULL
+            FROM intents LIMIT 1`
+            yield* sql`INSERT INTO intents (
+              intent_id, schema_version, risk_decision_id, account_id, client_order_id, symbol, side, order_type,
+              time_in_force, quantity_atoms, notional_limit_micros, state, terminal_outcome, state_version,
+              created_at, updated_at, strategy_name, cycle_id, decision_hash, policy_hash,
+              authority_generation_hash, replan_generation_hash, limit_price_micros, protection
+            )
+            SELECT
+              ${unclosedIntentId}, schema_version, risk_decision_id, account_id, 'sibling-unclosed-client', 'NVDA',
+              'SELL', 'LIMIT', 'IOC', quantity_atoms, notional_limit_micros, 'ACKNOWLEDGED', NULL, 1,
+              created_at, updated_at, strategy_name, ${siblingCycleId}, decision_hash, policy_hash,
+              authority_generation_hash, replan_generation_hash, limit_price_micros, NULL
+            FROM intents LIMIT 1`
+            yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+            VALUES (
+              ${siblingCycleId},
+              ${sql.json({ document: { orderedIntentIds: [siblingIntentId] } })},
+              NOW(),
+              NOW() + interval '5 minutes'
+            )`
+            const siblingOrder = {
+              ...portfolio.brokerState.orders[0]!,
+              brokerOrderId: 'sibling-close-order',
+              clientOrderId: 'sibling-close-client',
+              intentId: siblingIntentId,
+              symbol: 'NVDA',
+              side: OrderSide.Sell,
+              orderType: OrderType.Limit,
+              status: OrderStatus.New,
+            }
+            const withSibling = {
+              ...portfolio,
+              concurrentDisjointPositions: true as const,
+              brokerState: {
+                ...portfolio.brokerState,
+                orders: [...portfolio.brokerState.orders, siblingOrder],
+              },
+            }
+            yield* verifyJevPortfolioSources(sql, nativeInput.cycleId, withSibling)
+            const withUnclosed = {
+              ...withSibling,
+              brokerState: {
+                ...withSibling.brokerState,
+                orders: [...portfolio.brokerState.orders, { ...siblingOrder, intentId: unclosedIntentId }],
+              },
+            }
+            expect(
+              Result.isFailure(
+                yield* verifyJevPortfolioSources(sql, nativeInput.cycleId, withUnclosed).pipe(Effect.result),
+              ),
+            ).toBe(true)
+            const withUnknown = {
+              ...withSibling,
+              brokerState: {
+                ...withSibling.brokerState,
+                orders: [...portfolio.brokerState.orders, { ...siblingOrder, intentId: unknownIntentId }],
+              },
+            }
+            expect(
+              Result.isFailure(
+                yield* verifyJevPortfolioSources(sql, nativeInput.cycleId, withUnknown).pipe(Effect.result),
+              ),
+            ).toBe(true)
+          }),
+        )
+      }),
+    )
+  })
 })
 
 const captureProtectionRecordSpans = (throwOnAttribute = false) => {

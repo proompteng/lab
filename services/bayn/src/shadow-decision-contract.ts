@@ -1,4 +1,4 @@
-import { usesTimedAlphaFilter } from './jev/protocol-features'
+import { isJevProtocolV52, usesTimedAlphaFilter } from './jev/protocol-features'
 import { equityRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
@@ -1587,13 +1587,19 @@ const jevEntryEvidenceIssues = (
       !isIntradayAlphaTarget(target) &&
       usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
+    const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52(observation.protocol)
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
       askPriceMicros: plannerInput.referencePrices.askPriceMicros,
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
-      ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
+      ...(useRiskParity
+        ? {
+            sizingMode: equityRiskParityMode(observation.protocol),
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
+          }
+        : {}),
     })
     const actualHash = canonicalHashV1Result(plannerInput.executionTerms.maximumBuyQuantityAtoms)
     const expectedHash = Result.flatMap(expected, canonicalHashV1Result)
@@ -1626,7 +1632,12 @@ const jevEntryEvidenceIssues = (
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
               : {}),
-            ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
+            ...(useRiskParity
+              ? {
+                  sizingMode: equityRiskParityMode(observation.protocol),
+                  ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
+                }
+              : {}),
           }),
           equityShortEntries: protectedEntryShortEligibility(target),
         }
