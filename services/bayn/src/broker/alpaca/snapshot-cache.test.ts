@@ -1113,6 +1113,261 @@ describe('complete open broker order capture', () => {
     }
   })
 
+  test.each([
+    ['MU', 23, 15, 18, OrderSide.Buy, ['profit', 'stop']],
+    ['INTC', 318, 13, 19, OrderSide.Buy, ['stop']],
+    ['MU', 23, 15, 18, OrderSide.Sell, ['profit', 'stop']],
+    ['MU', 23, 15, 18, OrderSide.Sell, ['profit']],
+  ] as const)(
+    'accepts in-flight PendingCancel on a partial %s entry (%i shares, %i->%i filled, %s) with omitted held legs %j',
+    async (symbol, shares, initialFilled, finalFilled, side, omitted) => {
+      const { source, parent, profit, stop } = partialBracket(symbol, shares, initialFilled, side)
+      const legs = [profit, stop]
+      const pendingParent: Order = {
+        ...parent,
+        status: OrderStatus.PendingCancel,
+        filledQuantityAtoms: (BigInt(finalFilled) * quantityScale).toString(),
+      }
+      const open = [pendingParent, ...legs.filter((leg) => !omitted.some((id) => id === leg.brokerOrderId))]
+      const { read, calls } = source(open, legs, legs, pendingParent)
+      const pendingRead: BrokerReadShape = {
+        ...read,
+        fillActivities: (query) =>
+          read.fillActivities(query).pipe(
+            Effect.map((response) => ({
+              ...response,
+              value: {
+                items: response.value.items.map((item) => ({
+                  ...item,
+                  quantityAtoms: pendingParent.filledQuantityAtoms,
+                  cumulativeQuantityAtoms: pendingParent.filledQuantityAtoms,
+                  leavesQuantityAtoms: (BigInt(shares - finalFilled) * quantityScale).toString(),
+                  orderStatus: OrderStatus.PendingCancel,
+                })),
+              },
+            })),
+          ),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const cut = yield* capture(pendingRead, { generation: 1, startedAt: at }, 15_000)
+          yield* validateObservedBrokerSnapshot(cut, accountId, at, config.maxAgeMs)
+          expect(calls.filter((call) => call.startsWith('order:')).sort()).toEqual(omitted.map((id) => `order:${id}`))
+          expect(cut.openOrders.value).toHaveLength(3)
+          expect(cut.openOrders.value).toEqual(expect.arrayContaining([pendingParent, profit, stop]))
+          expect(cut.snapshot.history.orders.rows[0]?.value).toEqual({ ...pendingParent, legs })
+        }),
+      )
+    },
+  )
+
+  test.each([
+    [
+      'zero-fill PendingCancel parent',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [{ ...p, status: OrderStatus.PendingCancel, filledQuantityAtoms: '0' }],
+        entry: { ...p, status: OrderStatus.PendingCancel, filledQuantityAtoms: '0' },
+        legs: [profit, stop],
+      }),
+      'Partial bracket parent fill quantity is not strictly between zero and order quantity',
+    ],
+    [
+      'PendingCancel parent with canceledAt timestamp',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [{ ...p, status: OrderStatus.PendingCancel, canceledAt: at }],
+        entry: { ...p, status: OrderStatus.PendingCancel, canceledAt: at },
+        legs: [profit, stop],
+      }),
+      'Partial bracket parent carries terminal timestamps',
+    ],
+    [
+      'partial bracket missing parent from open orders',
+      (_p: Order, profit: Order, stop: Order) => ({
+        open: [],
+        entry: undefined,
+        legs: [profit, stop],
+      }),
+      'Partial bracket parent is missing from open broker orders',
+    ],
+    [
+      'partial bracket missing one dormant sibling in history',
+      (p: Order, profit: Order) => ({
+        open: [p],
+        entry: undefined,
+        legs: [profit],
+      }),
+      'Partial bracket is missing one of its two dormant protection children',
+    ],
+    [
+      'partial bracket with canceled sibling in history',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [p],
+        entry: undefined,
+        legs: [profit, { ...stop, status: OrderStatus.Canceled }],
+      }),
+      'Partial bracket protection child is not held',
+    ],
+    [
+      'partial bracket with terminal timestamp on dormant leg',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [p],
+        entry: undefined,
+        legs: [{ ...profit, canceledAt: at }, stop],
+      }),
+      'Partial bracket protection child carries terminal timestamps',
+    ],
+    [
+      'partial bracket with unversioned dormant leg',
+      (p: Order, profit: Order, stop: Order) => {
+        const { updatedAt: _u, ...unversioned } = profit
+        return { open: [p], entry: undefined, legs: [unversioned, stop] }
+      },
+      'Partial bracket protection child is missing updatedAt',
+    ],
+    [
+      'partial bracket with invalid inverted short prices',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [{ ...p, side: OrderSide.Sell }],
+        entry: { ...p, side: OrderSide.Sell },
+        legs: [
+          { ...profit, side: OrderSide.Buy, limitPriceMicros: '202000000' },
+          { ...stop, side: OrderSide.Buy, stopPriceMicros: '198000000', limitPriceMicros: '197900000' },
+        ],
+      }),
+      'Partial bracket dormant protection prices are invalid or crossed',
+    ],
+    [
+      'partial bracket with mismatched child quantity',
+      (p: Order, profit: Order, stop: Order) => ({
+        open: [p],
+        entry: undefined,
+        legs: [{ ...profit, quantityAtoms: '15000000000' }, stop],
+      }),
+      'Partial bracket protection child terms do not match parent',
+    ],
+  ] as const)(
+    'rejects %s with SnapshotRejected and precise diagnostic message',
+    async (_label, build, expectedMessage) => {
+      const { source, parent, profit, stop } = partialBracket('MU', 23, 15)
+      const scenario = build(parent, profit, stop)
+      const { read: baseRead } = source(scenario.open, scenario.legs, scenario.legs, scenario.entry ?? parent)
+      const read: BrokerReadShape =
+        (scenario.entry ?? parent).filledQuantityAtoms === '0'
+          ? {
+              ...baseRead,
+              fillActivities: () =>
+                Effect.sync(() => ({
+                  value: { items: [] },
+                  evidence: {
+                    requestId: 'empty-fills',
+                    status: 200,
+                    contentHash: Result.getOrThrow(canonicalHashV1Result({ items: [] })),
+                    observedAt: at,
+                  },
+                })),
+            }
+          : baseRead
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(failure.message).toBe(expectedMessage)
+        }),
+      )
+    },
+  )
+
+  test.each([
+    ['profit', 'take-profit'],
+    ['stop', 'stop'],
+  ] as const)(
+    'converts HTTP 404 NotFound for disappeared held %s leg into retryable SnapshotRejected',
+    async (missingId, legRole) => {
+      const { source, parent, profit, stop } = partialBracket('MU', 23, 15)
+      const legs = [profit, stop]
+      const { read } = source([parent, ...legs.filter((leg) => leg.brokerOrderId !== missingId)], legs)
+      const disappearingRead: BrokerReadShape = {
+        ...read,
+        orderById: (id) =>
+          id === missingId
+            ? Effect.fail(
+                new BrokerReadError({
+                  operation: 'order-by-id',
+                  kind: BrokerReadErrorKind.NotFound,
+                  message: `order ${id} not found`,
+                  retryable: false,
+                  status: 404,
+                }),
+              )
+            : read.orderById(id),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(disappearingRead, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(failure.retryable).toBe(true)
+          expect(failure.message).toBe(`Held broker ${legRole} disappeared before individual readback`)
+        }),
+      )
+    },
+  )
+
+  test.each([
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, status: OrderStatus.New })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, status: OrderStatus.Canceled, canceledAt: at })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, limitPriceMicros: '203000000' })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, quantityAtoms: '15000000000' })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, side: OrderSide.Buy })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, clientOrderId: 'contradictory-client' })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, parentBrokerOrderId: 'contradictory-parent' })],
+    ['profit', 'take-profit', (leg: Order) => ({ ...leg, legs: [leg] })],
+    ['stop', 'stop', (leg: Order) => ({ ...leg, status: OrderStatus.New })],
+    ['stop', 'stop', (leg: Order) => ({ ...leg, status: OrderStatus.Canceled, canceledAt: at })],
+    ['stop', 'stop', (leg: Order) => ({ ...leg, stopPriceMicros: '197000000' })],
+    ['stop', 'stop', (leg: Order) => ({ ...leg, filledQuantityAtoms: '1000000000' })],
+    ['stop', 'stop', (leg: Order) => ({ ...leg, parentBrokerOrderId: 'contradictory-parent' })],
+  ] as const)(
+    'rejects directly-read contradictory held %s child with exact role message (%#)',
+    async (legId, legRole, mutate) => {
+      const { source, parent, profit, stop } = partialBracket('MU', 23, 15)
+      const legs = [profit, stop]
+      const mutated = mutate(legs.find((leg) => leg.brokerOrderId === legId)!)
+      const direct = legs.map((leg) => (leg.brokerOrderId === legId ? mutated : leg))
+      const { read: baseRead } = source([parent, ...legs.filter((leg) => leg.brokerOrderId !== legId)], legs, direct)
+      const read: BrokerReadShape =
+        mutated.parentBrokerOrderId === 'contradictory-parent'
+          ? {
+              ...baseRead,
+              orderById: () =>
+                Effect.sync(() => ({
+                  value: mutated,
+                  evidence: {
+                    requestId: 'contradictory-parent-readback',
+                    status: 200,
+                    contentHash: Result.getOrThrow(canonicalHashV1Result(mutated)),
+                    observedAt: at,
+                  },
+                })),
+            }
+          : baseRead
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          const capture = yield* makeBrokerObservationCapture()
+          const failure = yield* capture(read, { generation: 1, startedAt: at }, 15_000).pipe(Effect.flip)
+          expect(failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+          expect(failure.message).toBe(`Held broker ${legRole} differs from the complete broker history`)
+        }),
+      )
+    },
+  )
+
   test('Black Friday: a filled GOOGL short bracket does not hide either live DAY child', async () => {
     const checkedAt = '2026-11-27T16:28:02.379Z'
     const fillAt = '2026-11-27T15:02:09.000Z'
