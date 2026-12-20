@@ -442,19 +442,21 @@ const fixture = (count: number = dates.length, slipBps = 1) => {
 
 const jevAudit = (date: Session['date'], slipBps: number, sleeve: keyof typeof jevPrograms): Session => {
   const source = auditSession(date, 20, slipBps)
+  const symbol = sleeve === 'JEV_V51' ? 'AAPL' : 'MU'
   return {
     ...source,
-    entries: source.entries.map((entry) => ({ ...entry, sleeve, symbol: 'MU', holdMinutes: 45 })),
-    orders: source.orders.map((order) => ({ ...order, symbol: 'MU' })),
-    fills: source.fills.map((fill) => ({ ...fill, symbol: 'MU' })),
+    entries: source.entries.map((entry) => ({ ...entry, sleeve, symbol, holdMinutes: 45 })),
+    orders: source.orders.map((order) => ({ ...order, symbol })),
+    fills: source.fills.map((fill) => ({ ...fill, symbol })),
   }
 }
 
-test.each(['JEV_V49', 'JEV_V50'] as const)(
+test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52'] as const)(
   'preserves settled %s returns and keeps daily slippage separate from B0 qualification',
   (cohort) => {
     const program = jevPrograms[cohort]
-    const other = cohort === 'JEV_V49' ? 'JEV_V50' : 'JEV_V49'
+    const other =
+      cohort === 'JEV_V49' ? 'JEV_V50' : cohort === 'JEV_V50' ? 'JEV_V49' : cohort === 'JEV_V51' ? 'JEV_V52' : 'JEV_V51'
     const input = fixture(2)
     input.audit = analyzeProfitability({
       schemaVersion: 'bayn.live-profitability-evidence.v3',

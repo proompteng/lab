@@ -340,6 +340,11 @@ const ScorecardReceipt = Schema.Struct({
       }),
       Schema.Struct({
         ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V51'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V51.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
         cohort: Schema.Literal('JEV_V52'),
         strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V52.strategyProtocol)),
       }),
