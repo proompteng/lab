@@ -259,10 +259,17 @@ export const MultiSleevePaperRiskPolicySchema = Schema.Struct({
   maxDailyTradedNotionalMicros: Schema.Null,
 })
 
+export const V7PaperRiskPolicySchema = Schema.Struct({
+  ...ExecutionRiskPolicySchema.fields,
+  schemaVersion: Schema.Literal('bayn.execution-risk-policy.v7'),
+  maxDailyTradedNotionalMicros: Schema.Null,
+})
+
 export const PolicySchema = Schema.Union([
   ExecutionRiskPolicySchema,
   UncappedTurnoverRiskPolicySchema,
   MultiSleevePaperRiskPolicySchema,
+  V7PaperRiskPolicySchema,
 ])
 export type Policy = typeof PolicySchema.Type
 

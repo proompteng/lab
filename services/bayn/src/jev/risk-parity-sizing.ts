@@ -15,7 +15,7 @@ import { JevContractError } from './contract'
 
 const BPS_SCALE = 10_000n
 const MAX_RISK_BUDGET_BPS = 1_000
-const MAX_WEIGHT_BPS = 10_000
+const MAX_WEIGHT_BPS = 15_000
 const MAX_STOP_FLOOR_BPS = 10_000
 
 export enum RiskParitySide {

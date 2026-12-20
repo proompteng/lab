@@ -76,7 +76,7 @@ const ProposalMaterial = Schema.Struct({
   chartAssessmentsHash: Sha256Schema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,
-  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   maximumEntryPriceMicros: Price,
   stopPriceMicros: Price,
   stopLimitPriceMicros: Price,
@@ -84,7 +84,7 @@ const ProposalMaterial = Schema.Struct({
   funding: Schema.Struct({
     maximumQuantityAtoms: Price,
     receivedQuantityAtoms: Price,
-    maximumTargetWeight: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1)),
+    maximumTargetWeight: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1.5)),
     acquisitionCostMicros: Price,
     estimatedStopNetMicros: Price,
     estimatedTargetNetMicros: Price,

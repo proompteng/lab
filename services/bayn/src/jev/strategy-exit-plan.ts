@@ -13,7 +13,7 @@ export const JevStrategyExitPlanSchema = Schema.Struct({
   symbol: SymbolSchema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,
-  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   maximumEntryPriceMicros: Price,
   stopPriceMicros: Price,
   stopLimitPriceMicros: Price,

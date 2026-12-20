@@ -20,7 +20,7 @@ import { buildChartJevRequest } from './chart-questions'
 import { makeCompositeEntryJudgmentRequest } from './composite-questions'
 import { compositeEvidenceVersion, compositeQuestionNames } from './composite-scoring'
 import { decodeJevResponse, type JevResponse } from './contract'
-import { decideJevEntry, selectJevEntryCandidatesFromSupported } from './decision'
+import { decideJevEntry, passesV54VwapRegimePullbackGate, selectJevEntryCandidatesFromSupported } from './decision'
 import { decodeEntryHandoff } from './entry-inference-evidence'
 import {
   entryCompletionFixture,
@@ -44,6 +44,8 @@ import {
   candidateJevProtocolV52Identity,
   candidateJevProtocolV53Document,
   candidateJevProtocolV53Identity,
+  candidateJevProtocolV54Document,
+  candidateJevProtocolV54Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -2339,4 +2341,105 @@ test('v53 W2 protocol preserves locked v52 identity, fixes Christmas Eve half-da
   if (Option.isSome(pmReadiness)) {
     expect(pmReadiness.value.availableAt).toBe('2026-12-21T20:55:00.000Z')
   }
+})
+
+test('v54 protocol preserves locked v53 identity and enforces QQQ VWAP regime + symbol VWAP pullback gate', () => {
+  // v53 remains byte-for-byte immutable after live PAPER activation.
+  expect(candidateJevProtocolV53Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v53',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    equityPolicyHash: '4f8dc13a1fa5d0aeaa57d5dcfd4a631c11fc93c955d489a506516aa8724435f6',
+    parameterHash: '85b795f8ee857e5177ec03cf40cdbb60774a99b20276dc28a9a41f196385c5cd',
+    protocolHash: 'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1',
+  })
+
+  // v54 identity and parameters.
+  const decodedV54 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV54Document))
+  expect(candidateJevProtocolV54Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v54',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    equityPolicyHash: 'cd90c300b8ab6494d2f483aa37e0cb9e181150766cbe135e29bea53811aa9816',
+    parameterHash: '1e4516b474c33c29367a56d9a0f112cc439cd21d9445cd567be72eb809622694',
+    protocolHash: 'c9a066913dca29f736d8f02f86b21c1683d5031c09d6859bd2246bcfe4fe86a8',
+  })
+  expect(decodedV54.maximumPositions).toBe(6)
+  expect(decodedV54.maximumGrossWeight).toBe(3.8)
+  expect(decodedV54.maximumSymbolWeight).toBe(1.25)
+  expect(decodedV54.maximumHoldingMinutes).toBe(360)
+  expect(decodedV54.entryCutoffMinutesBeforeClose).toBe(120)
+  expect(decodedV54.candidateSymbols).toContain('MU')
+  expect(decodedV54.candidateSymbols).toHaveLength(17)
+
+  // QQQ > VWAP & NVDA <= VWAP => LONG passes, SHORT fails; QQQ < VWAP & NVDA >= VWAP => SHORT passes, LONG fails.
+  const baseSnapshot = nativeJevFixture(
+    JevPurpose.Entry,
+    '2026-09-04T15:05:02.000Z',
+    undefined,
+    candidateJevProtocolV54Document,
+  ).snapshot
+  const templateBar = baseSnapshot.bars[0]!
+  const makeBars = (qqqClose: number, qqqPrev: number, nvdaClose: number, nvdaPrev: number) => [
+    {
+      ...templateBar,
+      symbol: 'QQQ',
+      eventAt: '2026-09-04T15:03:00.000Z',
+      open: qqqPrev,
+      high: qqqPrev,
+      low: qqqPrev,
+      close: qqqPrev,
+      volume: 10_000,
+    },
+    {
+      ...templateBar,
+      symbol: 'QQQ',
+      eventAt: '2026-09-04T15:04:00.000Z',
+      open: qqqClose,
+      high: qqqClose,
+      low: qqqClose,
+      close: qqqClose,
+      volume: 1_000,
+    },
+    {
+      ...templateBar,
+      symbol: 'NVDA',
+      eventAt: '2026-09-04T15:03:00.000Z',
+      open: nvdaPrev,
+      high: nvdaPrev,
+      low: nvdaPrev,
+      close: nvdaPrev,
+      volume: 10_000,
+    },
+    {
+      ...templateBar,
+      symbol: 'NVDA',
+      eventAt: '2026-09-04T15:04:00.000Z',
+      open: nvdaClose,
+      high: nvdaClose,
+      low: nvdaClose,
+      close: nvdaClose,
+      volume: 1_000,
+    },
+  ]
+  const { technical: _ignoredTechnical, ...streamingWithoutTechnical } = baseSnapshot.manifest.streaming
+  const fallbackManifest = {
+    ...baseSnapshot.manifest,
+    streaming: streamingWithoutTechnical,
+  }
+  expect(
+    passesV54VwapRegimePullbackGate({ manifest: fallbackManifest, bars: makeBars(505, 500, 118, 120) }, 'NVDA', 'LONG'),
+  ).toBe(true)
+  expect(
+    passesV54VwapRegimePullbackGate(
+      { manifest: fallbackManifest, bars: makeBars(505, 500, 118, 120) },
+      'NVDA',
+      'SHORT',
+    ),
+  ).toBe(false)
+  expect(
+    passesV54VwapRegimePullbackGate(
+      { manifest: fallbackManifest, bars: makeBars(495, 500, 122, 120) },
+      'NVDA',
+      'SHORT',
+    ),
+  ).toBe(true)
 })

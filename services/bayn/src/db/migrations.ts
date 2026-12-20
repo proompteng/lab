@@ -1,3 +1,4 @@
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
 import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
 import executionShadowDecisionMetadata from '../../migrations/0252_execution_shadow_decision_metadata'
@@ -255,6 +256,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '255_v54_protocol_cutover': v54ProtocolCutover,
   '254_v53_protocol_cutover': v53ProtocolCutover,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
