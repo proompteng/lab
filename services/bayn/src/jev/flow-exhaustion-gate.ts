@@ -501,6 +501,40 @@ export const evaluateFlowExhaustionGate = (
   const benchFirst = alignedBenchmarkBars[0]!
   const benchLast = alignedBenchmarkBars[alignedBenchmarkBars.length - 1]!
 
+  // Recheck freshness against the aligned endpoint so non-overlapping recent bars cannot admit stale prices.
+  const alignedLastEndNanos = intradayInstantNanos(ownLast.barStartAt) + millisecondsAsNanos(policy.barDurationMs)
+  if (intradayInstantNanos(candidate.evaluatedAt) - alignedLastEndNanos > millisecondsAsNanos(policy.maximumBarAgeMs)) {
+    const ownLatestEndNanos =
+      intradayInstantNanos(ownSelection.bars[ownSelection.bars.length - 1]!.barStartAt) +
+      millisecondsAsNanos(policy.barDurationMs)
+    const benchLatestEndNanos =
+      intradayInstantNanos(benchmarkSelection.bars[benchmarkSelection.bars.length - 1]!.barStartAt) +
+      millisecondsAsNanos(policy.barDurationMs)
+    const staleReasons: FlowExhaustionRejectionReason[] =
+      ownLatestEndNanos < benchLatestEndNanos
+        ? [FlowExhaustionRejectionReason.StaleOwnBars]
+        : benchLatestEndNanos < ownLatestEndNanos
+          ? [FlowExhaustionRejectionReason.StaleBenchmarkBars]
+          : [FlowExhaustionRejectionReason.StaleOwnBars, FlowExhaustionRejectionReason.StaleBenchmarkBars]
+    const canPassthrough = policy.missingDataBehavior === FlowExhaustionMissingDataBehavior.NeutralPassthrough
+    return finalizeDecision({
+      schemaVersion: 'bayn.jev-flow-exhaustion-gate-decision.v1',
+      policyHash,
+      symbol: candidate.symbol,
+      side: candidate.side,
+      benchmarkSymbolUsed,
+      admitted: canPassthrough,
+      neutralPassthrough: canPassthrough,
+      rejectionReasons: staleReasons,
+      ownWindowBarCount: alignedOwnBars.length,
+      benchmarkWindowBarCount: alignedBenchmarkBars.length,
+      ownReturnBpsMicros: null,
+      benchmarkReturnBpsMicros: null,
+      signedRelativeExtensionBpsMicros: null,
+      alignedOrderFlowImbalanceBps: null,
+    })
+  }
+
   const ownStart = BigInt(ownFirst.openPriceMicros)
   const ownEnd = BigInt(ownLast.closePriceMicros)
   const benchStart = BigInt(benchFirst.openPriceMicros)

@@ -482,6 +482,49 @@ describe('flow-exhaustion-gate', () => {
     expect(passthrough.admitted).toBe(true)
     expect(passthrough.neutralPassthrough).toBe(true)
     expect(passthrough.rejectionReasons).toEqual([FlowExhaustionRejectionReason.InsufficientBenchmarkHistory])
+
+    // Both series individually pass the 2m freshness limit (ends at minute 20 and 19),
+    // but their intersection [10, 11] ends at minute 12 (8m stale) and must fail freshness.
+    const staleOverlapOwn = [
+      makeBar('NVDA', 10, 100_000_000n, 100_000_000n),
+      makeBar('NVDA', 11, 100_000_000n, 100_000_000n),
+      makeBar('NVDA', 19, 100_000_000n, 100_000_000n),
+    ]
+    const staleOverlapBench = [
+      makeBar('QQQ', 10, 500_000_000n, 500_000_000n),
+      makeBar('QQQ', 11, 500_000_000n, 500_000_000n),
+      makeBar('QQQ', 18, 500_000_000n, 500_000_000n),
+    ]
+    const staleClosed = evaluateFlowExhaustionGate(
+      {
+        symbol: 'NVDA',
+        side: FlowExhaustionSide.Long,
+        evaluatedAt: atMinute(20),
+        ownBars: staleOverlapOwn,
+        benchmarkBars: staleOverlapBench,
+      },
+      defaultFlowExhaustionGatePolicy,
+    )
+    expect(staleClosed.admitted).toBe(false)
+    expect(staleClosed.neutralPassthrough).toBe(false)
+    expect(staleClosed.ownWindowBarCount).toBe(2)
+    expect(staleClosed.benchmarkWindowBarCount).toBe(2)
+    expect(staleClosed.ownReturnBpsMicros).toBeNull()
+    expect(staleClosed.rejectionReasons).toEqual([FlowExhaustionRejectionReason.StaleBenchmarkBars])
+
+    const stalePassthrough = evaluateFlowExhaustionGate(
+      {
+        symbol: 'NVDA',
+        side: FlowExhaustionSide.Long,
+        evaluatedAt: atMinute(20),
+        ownBars: staleOverlapOwn,
+        benchmarkBars: staleOverlapBench,
+      },
+      neutralFallbackFlowExhaustionGatePolicy,
+    )
+    expect(stalePassthrough.admitted).toBe(true)
+    expect(stalePassthrough.neutralPassthrough).toBe(true)
+    expect(stalePassthrough.rejectionReasons).toEqual([FlowExhaustionRejectionReason.StaleBenchmarkBars])
   })
 
   it('leaves pinned active protocol policy hashes completely unchanged', () => {
