@@ -1214,3 +1214,198 @@ def test_scheduled_exit_uses_valid_open_and_positive_volume_without_hlc_and_pres
     assert len(r_prior.trades) == 0
     assert r_prior.execution_gaps["unpriced_missing_hold_bar"] == 1
     assert r_prior.execution_gaps["unknown_slot_occupancy_after_hold_gap"] >= 1
+
+
+def test_incomplete_discovery_writes_verified_evidence_without_lock_or_validation(tmp_path: Path) -> None:
+    sessions = list(xcals.get_calendar("XNYS").sessions_in_range("2021-01-04", "2021-12-31").strftime("%Y-%m-%d"))
+    t = len(sessions)
+    syms = ["NVDA", "TSLA", "META", "QQQ", "SPY"]
+    open_px = np.full((t, 5), 100.0, dtype=np.float32)
+    px_1m = np.full((t, 5, 120, 5), 100.0, dtype=np.float64)
+    vol_1m = np.full((t, 5, 120), 20_000.0, dtype=np.float64)
+    px_5m = np.full((t, 5, 78, 5), 100.0, dtype=np.float64)
+    vol_5m = np.full((t, 5, 78), 20_000.0, dtype=np.float64)
+    for i in range(t):
+        end_px = 100.0 * (1.0 + (0.0015 if i % 2 == 0 else -0.0015))
+        px_5m[i, 3, -1, :] = end_px
+        px_5m[i, 4, -1, :] = end_px * 1.0002
+        if i % 5 == 0:
+            px_1m[i, 0, 0, :] = [100.0, 100.2, 98.2, 98.5, 99.0]
+            px_1m[i, 0, 1:40, :] = [98.5, 100.0, 98.4, 99.5, 99.2]
+            px_5m[i, 1, 2:10, :] = [97.5, 97.8, 97.2, 97.5, 97.5]
+            px_5m[i, 1, 10:25, :] = [97.6, 99.2, 97.5, 99.0, 98.5]
+
+    # Inject a real hold-bar NaN gap during Discovery (session 0, NVDA bar 4)
+    px_1m[0, 0, 4, :] = np.nan
+    vol_1m[0, 0, 4] = np.nan
+
+    p1 = tmp_path / "open1m_disc_gap.npz"
+    p5 = tmp_path / "core5m_disc_gap.npz"
+    h1 = _write_npz(p1, sessions, syms, np.full(t, 120, dtype=np.int16), open_px, px_1m, vol_1m)
+    h5 = _write_npz(
+        p5, sessions, syms, np.full(t, 78, dtype=np.int16), open_px, px_5m, vol_5m, include_prev_close=False
+    )
+    digests = {"open-1m-2019-2022": h1, "core-5m-2019-2022": h5}
+
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    out_dir = tmp_path / "inc_disc_out"
+    res = run_study(
+        open_1m_path=str(p1),
+        core_5m_path=str(p5),
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=True,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    assert res["status"] == "INCOMPLETE_DISCOVERY"
+    assert res["verdict"] == "NO_PROMOTION_INCOMPLETE_DISCOVERY_PRICING"
+    assert res["inference_allowed"] is False
+    assert res["interpretation_prohibited"] is True
+    assert res["validation_ran"] is False
+    assert res["locked_arm"] is None
+    assert res["discovery_gate_passed"] is False
+    assert res["freeze_sha256"] is None
+    assert res["all_complete_net_available"] is False
+    assert res["causality_all_passed"] is True
+    assert res["unpriced_arms"] == ["V50_M1_BAR0_100_15M", "V50_M1_BAR0_125_15M"]
+    assert res["affected_sessions"] == [sessions[0]]
+    assert res["affected_symbols"] == ["NVDA"]
+    assert res["unpriced_causes"] == {"missing_all_ohlc_bar": 2}
+    assert not (out_dir / "freeze.json").exists()
+
+    rep_bytes = (out_dir / "study_results.json").read_bytes()
+    md_bytes = (out_dir / "summary.md").read_bytes()
+    assert res["study_results_sha256"] == hashlib.sha256(rep_bytes).hexdigest()
+    assert res["summary_md_sha256"] == hashlib.sha256(md_bytes).hexdigest()
+
+    report = json.loads(rep_bytes)
+    assert report["freeze"] is None
+    assert report["discovery"]["harness"] is None
+    assert report["discovery"]["harness_barred_reason"] == "incomplete_pricing_in_discovery"
+    assert report["validation"]["ran"] is False
+    assert report["validation"]["arms"] is None
+    assert set(report["discovery"]["arms"]) == {"V50_M1_BAR0_100_15M", "V50_M1_BAR0_125_15M"}
+    audit = report["incomplete_pricing_audit"]["discovery"]
+    assert audit["complete"] is False
+    assert audit["incomplete_sessions_any_arm"] == 1
+    assert audit["complete_sessions_all_arms"] == audit["total_sessions"] - 1
+    assert len(audit["events"]) == 2
+    assert all(ev["first_missing_hold_bar"] == 4 for ev in audit["events"])
+
+    md = md_bytes.decode("utf-8")
+    assert "NO_PROMOTION_INCOMPLETE_DISCOVERY_PRICING" in md
+    assert "INTERPRETATION PROHIBITED" in md
+    assert sessions[0] in md
+    assert "NVDA" in md
+    assert "missing_all_ohlc_bar" in md
+
+    # Stale freeze.json must fail closed rather than coexist with incomplete discovery
+    (out_dir / "freeze.json").write_text('{"stale": true}')
+    with pytest.raises(FileExistsError, match="incomplete discovery"):
+        run_study(
+            open_1m_path=str(p1),
+            core_5m_path=str(p5),
+            out_dir=out_dir,
+            discovery_end="2021-06-30",
+            validation_start="2021-07-01",
+            n_eff=8,
+            verify_causality=False,
+            arms=subset,
+            unconstrained_diagnostic_arms=(),
+            panel_loader=synth_loader,
+        )
+
+
+def test_incomplete_validation_preserves_lock_and_prohibits_interpretation(tmp_path: Path) -> None:
+    sessions = list(xcals.get_calendar("XNYS").sessions_in_range("2021-01-04", "2021-12-31").strftime("%Y-%m-%d"))
+    t = len(sessions)
+    syms = ["NVDA", "TSLA", "META", "QQQ", "SPY"]
+    open_px = np.full((t, 5), 100.0, dtype=np.float32)
+    px_1m = np.full((t, 5, 120, 5), 100.0, dtype=np.float64)
+    vol_1m = np.full((t, 5, 120), 20_000.0, dtype=np.float64)
+    px_5m = np.full((t, 5, 78, 5), 100.0, dtype=np.float64)
+    vol_5m = np.full((t, 5, 78), 20_000.0, dtype=np.float64)
+    val_gap_idx: int | None = None
+    for i in range(t):
+        end_px = 100.0 * (1.0 + (0.0015 if i % 2 == 0 else -0.0015))
+        px_5m[i, 3, -1, :] = end_px
+        px_5m[i, 4, -1, :] = end_px * 1.0002
+        if i % 5 == 0:
+            px_1m[i, 0, 0, :] = [100.0, 100.2, 98.2, 98.5, 99.0]
+            px_1m[i, 0, 1:40, :] = [98.5, 100.0, 98.4, 99.5, 99.2]
+            px_5m[i, 1, 2:10, :] = [97.5, 97.8, 97.2, 97.5, 97.5]
+            px_5m[i, 1, 10:25, :] = [97.6, 99.2, 97.5, 99.0, 98.5]
+            if val_gap_idx is None and sessions[i] >= "2021-07-01":
+                val_gap_idx = i
+    assert val_gap_idx is not None
+    # Inject a zero-volume hold bar strictly inside Validation (Discovery stays 100% clean)
+    vol_1m[val_gap_idx, 0, 4] = 0.0
+
+    p1 = tmp_path / "open1m_val_gap.npz"
+    p5 = tmp_path / "core5m_val_gap.npz"
+    h1 = _write_npz(p1, sessions, syms, np.full(t, 120, dtype=np.int16), open_px, px_1m, vol_1m)
+    h5 = _write_npz(
+        p5, sessions, syms, np.full(t, 78, dtype=np.int16), open_px, px_5m, vol_5m, include_prev_close=False
+    )
+    digests = {"open-1m-2019-2022": h1, "core-5m-2019-2022": h5}
+
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    out_dir = tmp_path / "inc_val_out"
+    res = run_study(
+        open_1m_path=str(p1),
+        core_5m_path=str(p5),
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    assert res["status"] == "INCOMPLETE_VALIDATION"
+    assert res["verdict"] == "NO_PROMOTION_INCOMPLETE_VALIDATION_PRICING"
+    assert res["inference_allowed"] is False
+    assert res["interpretation_prohibited"] is True
+    assert res["validation_ran"] is True
+    assert res["all_complete_net_available"] is False
+    assert res["locked_arm"] in {"V50_M1_BAR0_100_15M", "V50_M1_BAR0_125_15M"}
+    assert res["unpriced_arms"] == ["V50_M1_BAR0_100_15M", "V50_M1_BAR0_125_15M"]
+    assert res["affected_sessions"] == [sessions[val_gap_idx]]
+    assert res["affected_symbols"] == ["NVDA"]
+    assert res["unpriced_causes"] == {"zero_volume_during_hold": 2}
+
+    freeze_bytes = (out_dir / "freeze.json").read_bytes()
+    rep_bytes = (out_dir / "study_results.json").read_bytes()
+    md_bytes = (out_dir / "summary.md").read_bytes()
+    assert res["freeze_sha256"] == hashlib.sha256(freeze_bytes).hexdigest()
+    assert res["study_results_sha256"] == hashlib.sha256(rep_bytes).hexdigest()
+    assert res["summary_md_sha256"] == hashlib.sha256(md_bytes).hexdigest()
+
+    report = json.loads(rep_bytes)
+    assert report["freeze"] == json.loads(freeze_bytes)
+    assert report["discovery"]["harness"] is not None
+    assert report["validation"]["harness"] is None
+    assert report["validation"]["harness_barred_reason"] == "incomplete_pricing_in_validation"
+    assert set(report["validation"]["arms"]) == {"V50_M1_BAR0_100_15M", "V50_M1_BAR0_125_15M"}
+    val_audit = report["incomplete_pricing_audit"]["validation"]
+    assert val_audit["complete"] is False
+    assert val_audit["affected_sessions"] == [sessions[val_gap_idx]]
+    assert val_audit["causes"] == {"zero_volume_during_hold": 2}
+
+    md = md_bytes.decode("utf-8")
+    assert "NO_PROMOTION_INCOMPLETE_VALIDATION_PRICING" in md
+    assert "zero_volume_during_hold" in md
+    assert sessions[val_gap_idx] in md

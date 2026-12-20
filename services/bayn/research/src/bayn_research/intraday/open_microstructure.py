@@ -55,6 +55,7 @@ __all__ = [
     "ArmResult",
     "ArmSpec",
     "DevPanel",
+    "UnpricedExitRecord",
     "compute_opportunity_ceiling",
     "evaluate_family_with_harness",
     "family_sha256",
@@ -713,6 +714,23 @@ class TradeRecord:
 
 
 @dataclass(frozen=True)
+class UnpricedExitRecord:
+    session_date: str
+    symbol: str
+    side: int  # +1 long, -1 short
+    shares: int
+    decision_bar: int
+    entry_bar: int
+    entry_px: float
+    stop_px: float
+    deadline_bar: int
+    reason: str  # "UNPRICED_MISSING_HOLD_BAR" or "UNPRICED_MISSING_EXIT"
+    first_missing_hold_bar: int | None
+    first_missing_cause: str
+    missing_bars_during_hold: int
+
+
+@dataclass(frozen=True)
 class ArmResult:
     arm: ArmSpec
     dates: tuple[str, ...]
@@ -730,6 +748,7 @@ class ArmResult:
     filled_at_ns: np.ndarray
     peak_active_symbols: int
     trades: tuple[TradeRecord, ...]
+    unpriced_exits: tuple[UnpricedExitRecord, ...]
     decision_events: tuple[tuple[str, str, int, int, int, float, float], ...]
     entry_events: tuple[tuple[str, str, int, int, int, int, float, float], ...]
     skipped_early_closes: int
@@ -743,6 +762,28 @@ class ArmResult:
     long_summary: dict[str, float | int | bool | None]
     short_summary: dict[str, float | int | bool | None]
     tier_metrics: dict[str, dict[str, float | int | bool | None]]
+
+    def coverage_summary(self) -> dict[str, Any]:
+        total_sessions = len(self.dates)
+        incomplete_sessions = int(self.unpriced_session_mask.sum())
+        complete_sessions = total_sessions - incomplete_sessions
+        causes: dict[str, int] = {}
+        reasons: dict[str, int] = {}
+        for rec in self.unpriced_exits:
+            causes[rec.first_missing_cause] = causes.get(rec.first_missing_cause, 0) + 1
+            reasons[rec.reason] = reasons.get(rec.reason, 0) + 1
+        return {
+            "total_sessions": total_sessions,
+            "complete_sessions": complete_sessions,
+            "incomplete_sessions": incomplete_sessions,
+            "complete_session_coverage_pct": round(100.0 * complete_sessions / max(total_sessions, 1), 4),
+            "priced_trades": int(self.daily_trades.sum()),
+            "unpriced_exits": self.unpriced_exit_count,
+            "affected_sessions": sorted({rec.session_date for rec in self.unpriced_exits}),
+            "affected_symbols": sorted({rec.symbol for rec in self.unpriced_exits}),
+            "unpriced_causes": dict(sorted(causes.items())),
+            "unpriced_reasons": dict(sorted(reasons.items())),
+        }
 
     def summary_dict(self, *, include_trades: bool = False) -> dict[str, Any]:
         complete = self.complete_net_available
@@ -758,6 +799,8 @@ class ArmResult:
             "skipped_early_closes": self.skipped_early_closes,
             "unpriced_exit_count": self.unpriced_exit_count,
             "complete_net_available": complete,
+            "coverage": self.coverage_summary(),
+            "unpriced_exits": [asdict(u) for u in self.unpriced_exits],
             "total_gross_usd": None if gross_total is None else round(gross_total, 4),
             "total_fees_usd_2026_proxy": None if not complete else round(float(self.daily_fees_usd.sum()), 4),
             "total_fees_usd_taf2023_sens": None if not complete else round(float(self.daily_fees_taf2023_usd.sum()), 4),
@@ -926,14 +969,51 @@ def _is_valid_open_for_scheduled_exit(open_p: float, high_p: float, low_p: float
     return not (low_fin and close_fin and low_p > close_p + tol)
 
 
+def _classify_invalid_bar_cause(
+    bar_hidden: bool,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    vol: float,
+    *,
+    scheduled_exit: bool,
+) -> str:
+    """Classify the root cause of an unusable hold or scheduled-exit bar."""
+    if bar_hidden:
+        return "masked_missing_bar"
+    all_ohlc_nonfinite = not any(math.isfinite(px) for px in (open_p, high_p, low_p, close_p))
+    if all_ohlc_nonfinite:
+        return "missing_all_ohlc_bar"
+    if scheduled_exit:
+        if not math.isfinite(open_p):
+            return "missing_open_on_scheduled_exit"
+        if not math.isfinite(vol):
+            return "missing_volume_on_scheduled_exit"
+        if vol <= 0.0:
+            return "zero_volume_on_scheduled_exit"
+        if open_p <= 0.0 or any(math.isinf(px) or (math.isfinite(px) and px <= 0.0) for px in (high_p, low_p, close_p)):
+            return "non_positive_or_infinite_price"
+        return "inconsistent_ohlc_bar"
+    if not all(math.isfinite(px) for px in (open_p, high_p, low_p, close_p)):
+        return "missing_partial_ohlc_during_hold"
+    if not math.isfinite(vol):
+        return "missing_volume_during_hold"
+    if vol <= 0.0:
+        return "zero_volume_during_hold"
+    if any(math.isinf(px) or px <= 0.0 for px in (open_p, high_p, low_p, close_p)):
+        return "non_positive_or_infinite_price"
+    return "inconsistent_ohlc_bar"
+
+
 def _side_summary(
     trades: list[TradeRecord],
     side: int,
     *,
-    unpriced_records: Sequence[dict[str, Any]] = (),
+    unpriced_records: Sequence[UnpricedExitRecord] = (),
 ) -> dict[str, float | int | bool | None]:
     sub = [t for t in trades if t.side == side]
-    unp_count = sum(1 for rec in unpriced_records if rec["side"] == side)
+    unp_count = sum(1 for rec in unpriced_records if rec.side == side)
     if unp_count > 0:
         return {
             "trades": len(sub),
@@ -991,7 +1071,7 @@ def _replay_session_bars(
     list[tuple[str, str, int, int, int, int, float, float]],
     list[tuple[int, int, int]],
     dict[str, int],
-    list[dict[str, Any]],
+    list[UnpricedExitRecord],
     np.ndarray,
     dict[str, float],
 ]:
@@ -1038,7 +1118,7 @@ def _replay_session_bars(
     decision_events: list[tuple[str, str, int, int, int, float, float]] = []
     entry_events: list[tuple[str, str, int, int, int, int, float, float]] = []
     timestamps: list[tuple[int, int, int]] = []
-    unpriced_records: list[dict[str, Any]] = []
+    unpriced_records: list[UnpricedExitRecord] = []
     exposures = np.zeros(n_syms, dtype=np.float64)
     sell_notional = 0.0
     total_shares_both_legs = 0.0
@@ -1167,6 +1247,7 @@ def _replay_session_bars(
                             "trigger": order["trigger"],
                             "missing_bars_during_hold": 0,
                             "first_missing_hold_bar": None,
+                            "first_missing_cause": None,
                             "resumed_after_missing_hold_bar": False,
                         }
 
@@ -1203,6 +1284,9 @@ def _replay_session_bars(
                     pos["missing_bars_during_hold"] += 1
                     if pos["first_missing_hold_bar"] is None:
                         pos["first_missing_hold_bar"] = b
+                        pos["first_missing_cause"] = _classify_invalid_bar_cause(
+                            bar_hidden, o_b, h_b, l_b, c_b, v_b, scheduled_exit=True
+                        )
                     gaps["hold_missing_bar_gap"] += 1
                     slot_state_unknown = True
                 else:
@@ -1228,6 +1312,9 @@ def _replay_session_bars(
                 pos["missing_bars_during_hold"] += 1
                 if pos["first_missing_hold_bar"] is None:
                     pos["first_missing_hold_bar"] = b
+                    pos["first_missing_cause"] = _classify_invalid_bar_cause(
+                        bar_hidden, o_b, h_b, l_b, c_b, v_b, scheduled_exit=False
+                    )
                 gaps["hold_missing_bar_gap"] += 1
                 slot_state_unknown = True
             else:
@@ -1395,19 +1482,21 @@ def _replay_session_bars(
             unpriced_reason = "UNPRICED_MISSING_EXIT"
             gaps["unpriced_missing_exit"] += 1
         unpriced_records.append(
-            {
-                "session_date": session_day,
-                "symbol": symbols[si_p],
-                "side": side_p,
-                "shares": sh,
-                "decision_bar": pos["decision_bar"],
-                "entry_bar": pos["entry_bar"],
-                "entry_px": en_px,
-                "stop_px": pos["stop_px"],
-                "reason": unpriced_reason,
-                "missing_bars_during_hold": pos["missing_bars_during_hold"],
-                "first_missing_hold_bar": pos["first_missing_hold_bar"],
-            }
+            UnpricedExitRecord(
+                session_date=session_day,
+                symbol=symbols[si_p],
+                side=side_p,
+                shares=sh,
+                decision_bar=pos["decision_bar"],
+                entry_bar=pos["entry_bar"],
+                entry_px=en_px,
+                stop_px=pos["stop_px"],
+                deadline_bar=pos["deadline_bar"],
+                reason=unpriced_reason,
+                first_missing_hold_bar=pos["first_missing_hold_bar"],
+                first_missing_cause=str(pos["first_missing_cause"] or "unknown_invalid_bar"),
+                missing_bars_during_hold=pos["missing_bars_during_hold"],
+            )
         )
         pos = None
 
@@ -1461,7 +1550,7 @@ def replay_arm(
     all_trades: list[TradeRecord] = []
     all_decision_events: list[tuple[str, str, int, int, int, float, float]] = []
     all_entry_events: list[tuple[str, str, int, int, int, int, float, float]] = []
-    all_unpriced: list[dict[str, Any]] = []
+    all_unpriced: list[UnpricedExitRecord] = []
     obs_list: list[int] = []
     dec_list: list[int] = []
     fill_list: list[int] = []
@@ -1513,7 +1602,7 @@ def replay_arm(
             unpriced_session_mask[t] = True
             for rec in day_unpriced_recs:
                 # Account for entry-leg notional on unpriced trade
-                daily_turn[t] += rec["shares"] * rec["entry_px"]
+                daily_turn[t] += rec.shares * rec.entry_px
             all_unpriced.extend(day_unpriced_recs)
         for k, v in day_gaps.items():
             agg_gaps[k] = agg_gaps.get(k, 0) + v
@@ -1547,10 +1636,10 @@ def replay_arm(
     }
 
     by_symbol: dict[str, dict[str, float | int | bool | None]] = {}
-    all_symbols = sorted({tr.symbol for tr in all_trades} | {str(rec["symbol"]) for rec in all_unpriced})
+    all_symbols = sorted({tr.symbol for tr in all_trades} | {rec.symbol for rec in all_unpriced})
     for sym in all_symbols:
         sub = [tr for tr in all_trades if tr.symbol == sym]
-        sym_unp = sum(1 for rec in all_unpriced if rec["symbol"] == sym)
+        sym_unp = sum(1 for rec in all_unpriced if rec.symbol == sym)
         if sym_unp > 0:
             by_symbol[sym] = {
                 "trades": len(sub),
@@ -1614,6 +1703,7 @@ def replay_arm(
         filled_at_ns=np.asarray(fill_list, dtype=np.int64),
         peak_active_symbols=1 if len(all_trades) > 0 or unpriced_total > 0 else 0,
         trades=tuple(all_trades),
+        unpriced_exits=tuple(all_unpriced),
         decision_events=tuple(all_decision_events),
         entry_events=tuple(all_entry_events),
         skipped_early_closes=skipped_early,

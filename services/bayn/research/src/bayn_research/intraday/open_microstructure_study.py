@@ -234,6 +234,98 @@ def _format_arm_row(name: str, res: ArmResult, harness_tier: dict[str, Any] | No
     )
 
 
+def _build_incomplete_pricing_audit(
+    split_name: str,
+    dates: tuple[str, ...],
+    results: Mapping[str, ArmResult],
+) -> dict[str, Any]:
+    """Summarize pricing completeness, affected sessions/symbols, causes, and events across all arms."""
+    total_sessions = len(dates)
+    incomplete_mask_any = [False] * total_sessions
+    unpriced_arms: list[str] = []
+    affected_sessions: set[str] = set()
+    affected_symbols: set[str] = set()
+    causes: dict[str, int] = {}
+    reasons: dict[str, int] = {}
+    per_arm: dict[str, dict[str, Any]] = {}
+    events: list[dict[str, Any]] = []
+
+    for name, res in results.items():
+        cov = res.coverage_summary()
+        per_arm[name] = cov
+        if not res.complete_net_available or res.unpriced_exit_count > 0:
+            unpriced_arms.append(name)
+        for i in range(total_sessions):
+            if bool(res.unpriced_session_mask[i]):
+                incomplete_mask_any[i] = True
+        for rec in res.unpriced_exits:
+            affected_sessions.add(rec.session_date)
+            affected_symbols.add(rec.symbol)
+            causes[rec.first_missing_cause] = causes.get(rec.first_missing_cause, 0) + 1
+            reasons[rec.reason] = reasons.get(rec.reason, 0) + 1
+            events.append({"arm": name, **asdict(rec)})
+
+    events.sort(
+        key=lambda ev: (
+            str(ev["session_date"]),
+            str(ev["arm"]),
+            str(ev["symbol"]),
+            int(ev["entry_bar"]),
+        )
+    )
+    incomplete_sessions_any = sum(1 for flag in incomplete_mask_any if flag)
+    complete_sessions_all = total_sessions - incomplete_sessions_any
+    return {
+        "split": split_name,
+        "complete": len(unpriced_arms) == 0 and incomplete_sessions_any == 0,
+        "total_arms": len(results),
+        "complete_arms": len(results) - len(unpriced_arms),
+        "unpriced_arms": sorted(unpriced_arms),
+        "total_sessions": total_sessions,
+        "complete_sessions_all_arms": complete_sessions_all,
+        "incomplete_sessions_any_arm": incomplete_sessions_any,
+        "complete_session_coverage_pct_all_arms": round(100.0 * complete_sessions_all / max(total_sessions, 1), 4),
+        "affected_sessions": sorted(affected_sessions),
+        "affected_symbols": sorted(affected_symbols),
+        "total_unpriced_exits": len(events),
+        "causes": dict(sorted(causes.items())),
+        "reasons": dict(sorted(reasons.items())),
+        "per_arm": per_arm,
+        "events": events,
+    }
+
+
+def _render_incomplete_audit_md(audit: dict[str, Any], label: str) -> list[str]:
+    lines = [
+        "",
+        f"## Incomplete Pricing Audit — {label} (INTERPRETATION PROHIBITED)",
+        "",
+        "> **WARNING**: Partial pricing detected. No rows, dates, or arms were dropped; no gaps were "
+        "filled; harness inference on this split is **barred**.",
+        "",
+        f"- **Arms complete / total**: `{audit['complete_arms']} / {audit['total_arms']}`",
+        f"- **Unpriced arms**: `{', '.join(audit['unpriced_arms']) if audit['unpriced_arms'] else 'none'}`",
+        f"- **Session coverage (all arms complete)**: `{audit['complete_sessions_all_arms']} / "
+        f"{audit['total_sessions']}` (`{audit['complete_session_coverage_pct_all_arms']:.4f}%`)",
+        f"- **Affected sessions**: `{', '.join(audit['affected_sessions']) if audit['affected_sessions'] else 'none'}`",
+        f"- **Affected symbols**: `{', '.join(audit['affected_symbols']) if audit['affected_symbols'] else 'none'}`",
+        f"- **Root causes**: `{json.dumps(audit['causes'], sort_keys=True)}`",
+        f"- **Unpriced reasons**: `{json.dumps(audit['reasons'], sort_keys=True)}`",
+        "",
+        "| Session | Arm | Symbol | Side | Entry Bar | Deadline "
+        "| First Missing Bar | Cause | Reason | Missing Hold Bars |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |",
+    ]
+    for ev in audit["events"]:
+        first_bar = "n/a" if ev["first_missing_hold_bar"] is None else str(ev["first_missing_hold_bar"])
+        lines.append(
+            f"| `{ev['session_date']}` | `{ev['arm']}` | `{ev['symbol']}` | {ev['side']:+d} | "
+            f"{ev['entry_bar']} | {ev['deadline_bar']} | {first_bar} | `{ev['first_missing_cause']}` | "
+            f"`{ev['reason']}` | {ev['missing_bars_during_hold']} |"
+        )
+    return lines
+
+
 def _render_summary_markdown(
     report: dict[str, Any],
     arms: Sequence[ArmSpec],
@@ -243,33 +335,56 @@ def _render_summary_markdown(
     unconstrained_disc: dict[str, ArmResult],
     unconstrained_val: dict[str, ArmResult],
 ) -> str:
+    freeze_doc = report["freeze"]
+    locked_display = "None — NOT LOCKED" if freeze_doc is None else f"`{freeze_doc['locked_arm']}`"
+    gate_display = "False" if freeze_doc is None else str(freeze_doc["discovery_gate_passed"])
     lines: list[str] = [
         "# Bayn 1m Opening-Microstructure Study (`@openalpha`)",
         "",
         f"- **Generated (UTC)**: `{report['generated_at_utc']}`",
+        f"- **Status**: `{report['status']}`",
+        f"- **Verdict**: `{report['verdict']}`",
+        f"- **Inference Allowed**: `{report['inference_allowed']}`",
+        f"- **Interpretation Prohibited**: `{report['interpretation_prohibited']}`",
         f"- **Analysis Kind**: `{report['analysis_kind']}` "
         f"(validation previously observed: `{report['validation_previously_observed']}`)",
         f"- **Selection-Eligible Family SHA-256**: `{report['family_sha256']}`",
         f"- **Discovery Split**: `{report['discovery']['start_date']}` .. `{report['discovery']['end_date']}` "
         f"({report['discovery']['sessions']} sessions)",
         f"- **Validation Split**: `{report['validation']['start_date']}` .. "
-        f"`{report['validation']['end_date']}` ({report['validation']['sessions']} sessions)",
-        f"- **Locked v50-Eligible Arm (from Discovery ONLY)**: `{report['freeze']['locked_arm']}` "
-        f"(discovery gate passed: `{report['freeze']['discovery_gate_passed']}`)",
+        f"`{report['validation']['end_date']}` ({report['validation']['sessions']} sessions; "
+        f"ran: `{report['validation']['ran']}`)",
+        f"- **Locked v50-Eligible Arm (from Discovery ONLY)**: {locked_display} "
+        f"(discovery gate passed: `{gate_display}`)",
         f"- **META Pre-Cutover Masking**: `open-1m` masked "
         f"`{report['datasets']['open_1m']['meta_masked_sessions']}` sessions; "
         f"`core-5m` masked `{report['datasets']['core_5m']['meta_masked_sessions']}` sessions (`< 2022-06-09`)",
         f"- **v50 Limits (selection-eligible arms)**: NAV `${NAV_USD:,.0f}`, 1 capital slot, "
         f"20% max weight (`${NAV_USD * 0.20:,.2f}`), `{V50_RISK_BUDGET_BPS:.0f}bp` portfolio stop risk "
         f"(`${NAV_USD * V50_RISK_BUDGET_BPS / 1e4:,.2f}`), max 45m hold, no leverage, 0 overnight.",
-        "",
-        "## Opportunity Ceiling (Hindsight Oracle, 1 Slot x 20% NAV x 45m Hold)",
-        "",
-        "| Split | Panel | 1-Trade 0bp Mean | >=$500 | >$1,000 | 1-Trade Net (1bp/s) Mean | "
-        "v50 18bp/150bp-stop >=$500 | 2-Trade Net >=$500 | Unlim Net Mean |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for split_key, label in (("discovery", "Discovery"), ("validation", "Validation")):
+
+    if report["status"] != "COMPLETE":
+        inc = report["incomplete_pricing_audit"]
+        if inc.get("discovery") is not None and not inc["discovery"]["complete"]:
+            lines.extend(_render_incomplete_audit_md(inc["discovery"], "Discovery"))
+        if inc.get("validation") is not None and not inc["validation"]["complete"]:
+            lines.extend(_render_incomplete_audit_md(inc["validation"], "Validation"))
+
+    lines.extend(
+        [
+            "",
+            "## Opportunity Ceiling (Hindsight Oracle, 1 Slot x 20% NAV x 45m Hold)",
+            "",
+            "| Split | Panel | 1-Trade 0bp Mean | >=$500 | >$1,000 | 1-Trade Net (1bp/s) Mean | "
+            "v50 18bp/150bp-stop >=$500 | 2-Trade Net >=$500 | Unlim Net Mean |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    oc_splits: list[tuple[str, str]] = [("discovery", "Discovery")]
+    if report["validation"]["ran"]:
+        oc_splits.append(("validation", "Validation"))
+    for split_key, label in oc_splits:
         for panel_key in ("open_1m", "core_5m"):
             oc = report[split_key]["opportunity_ceiling"][panel_key]
             g1 = oc["single_trade_0bp_gross"]
@@ -297,32 +412,47 @@ def _render_summary_markdown(
         if report["validation_previously_observed"]
         else "Independent Validation Split (ZERO retuning)"
     )
-    for split_key, title, results_map in (
+    split_sections: list[tuple[str, str, dict[str, ArmResult]]] = [
         (
             "discovery",
             f"Discovery Split — v50-Eligible Arms ({report['discovery']['start_date']} .. "
             f"{report['discovery']['end_date']})",
             disc_res,
-        ),
-        (
-            "validation",
-            f"{val_label} — v50-Eligible Arms ({report['validation']['start_date']} .. "
-            f"{report['validation']['end_date']})",
-            val_res,
-        ),
-    ):
-        ht = report[split_key]["harness"]["tiers"]["2bp_rt"]
+        )
+    ]
+    if report["validation"]["ran"]:
+        split_sections.append(
+            (
+                "validation",
+                f"{val_label} — v50-Eligible Arms ({report['validation']['start_date']} .. "
+                f"{report['validation']['end_date']})",
+                val_res,
+            )
+        )
+    else:
         lines.extend(
             [
                 "",
-                f"## {title}",
+                "## Validation Split",
                 "",
-                f"Harness `2bp_rt` (`1bp/side`, `n_eff={report[split_key]['harness']['n_eff']}`): "
-                f"PBO=`{ht['pbo']}`, White RC p vs cash=`{ht['white_p_vs_cash']}`, "
-                f"SPY SR=`{ht['spy_sharpe']}`, QQQ SR=`{ht['qqq_sharpe']}`.",
-                *header,
+                "Validation was **NOT RUN** because Discovery pricing is incomplete; no arm was locked or selected.",
             ]
         )
+
+    for split_key, title, results_map in split_sections:
+        h_obj = report[split_key]["harness"]
+        ht = h_obj["tiers"]["2bp_rt"] if h_obj is not None else None
+        lines.extend(["", f"## {title}", ""])
+        if ht is not None:
+            lines.append(
+                f"Harness `2bp_rt` (`1bp/side`, `n_eff={h_obj['n_eff']}`): "
+                f"PBO=`{ht['pbo']}`, White RC p vs cash=`{ht['white_p_vs_cash']}`, "
+                f"SPY SR=`{ht['spy_sharpe']}`, QQQ SR=`{ht['qqq_sharpe']}`."
+            )
+        else:
+            barred_reason = report[split_key].get("harness_barred_reason", "unavailable")
+            lines.append(f"Harness inference **BARRED** (`{barred_reason}`); partial-evidence inference prohibited.")
+        lines.extend(header)
         for arm in arms:
             lines.append(_format_arm_row(arm.name, results_map[arm.name], ht))
 
@@ -337,28 +467,32 @@ def _render_summary_markdown(
                 *header,
             ]
         )
-        for split_tag, results_map in (("DISC", unconstrained_disc), ("VAL", unconstrained_val)):
+        diag_splits = [("DISC", unconstrained_disc)]
+        if report["validation"]["ran"]:
+            diag_splits.append(("VAL", unconstrained_val))
+        for split_tag, results_map in diag_splits:
             for arm in unconstrained_arms:
                 row = _format_arm_row(f"{split_tag}:{arm.name}", results_map[arm.name], None)
                 lines.append(row)
 
-    locked = report["freeze"]["locked_arm"]
-    lines.extend(
-        [
-            "",
-            f"## Adversarial Stress Suite — Locked Arm `{locked}` (Validation, 1bp/side unless noted)",
-            "",
-            "| Scenario | Trades | $/day Net | Total Net | Sharpe | MDD$ | >=$500 | >$1k |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    for scen, vals in report["validation"]["stresses"][locked].items():
-        lines.append(
-            f"| `{scen}` | {vals['trades']} | {_fmt_opt(vals['mean_daily_net_usd'], '+.2f')} | "
-            f"{_fmt_opt(vals['total_net_usd'], '+.2f')} | {_fmt_opt(vals['sharpe'], '+.2f')} | "
-            f"{_fmt_opt(vals['max_drawdown_usd'], '.0f')} | {_fmt_opt(vals['days_ge_500'], 'd')} | "
-            f"{_fmt_opt(vals['days_gt_1000'], 'd')} |"
+    if report["validation"]["ran"] and freeze_doc is not None:
+        locked = freeze_doc["locked_arm"]
+        lines.extend(
+            [
+                "",
+                f"## Adversarial Stress Suite — Locked Arm `{locked}` (Validation, 1bp/side unless noted)",
+                "",
+                "| Scenario | Trades | $/day Net | Total Net | Sharpe | MDD$ | >=$500 | >$1k |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
         )
+        for scen, vals in report["validation"]["stresses"][locked].items():
+            lines.append(
+                f"| `{scen}` | {vals['trades']} | {_fmt_opt(vals['mean_daily_net_usd'], '+.2f')} | "
+                f"{_fmt_opt(vals['total_net_usd'], '+.2f')} | {_fmt_opt(vals['sharpe'], '+.2f')} | "
+                f"{_fmt_opt(vals['max_drawdown_usd'], '.0f')} | {_fmt_opt(vals['days_ge_500'], 'd')} | "
+                f"{_fmt_opt(vals['days_gt_1000'], 'd')} |"
+            )
 
     lines.extend(
         [
@@ -447,112 +581,171 @@ def run_study(
         disc_results[arm.name] = replay_arm(p, arm)
         disc_stresses[arm.name] = run_arm_adversarial_stresses(p, arm, seed=seed)
 
-    disc_harness = evaluate_family_with_harness(
-        disc_5m.dates,
-        [disc_results[a.name] for a in arms],
-        disc_5m,
-        n_eff=n_eff,
-        trial_daily_sharpe_std=normalized_disc_std,
-        seed=seed,
-    )
     disc_oc = {
         "open_1m": compute_opportunity_ceiling(disc_1m),
         "core_5m": compute_opportunity_ceiling(disc_5m),
     }
-
-    # --- Phase 2: IMMUTABLE CREATE-ONLY FREEZE BEFORE OPENING VALIDATION ---
-    locked_arm, gate_passed, gate_evals = _select_discovery_winner(disc_results, disc_stresses)
+    disc_audit = _build_incomplete_pricing_audit("discovery", disc_5m.dates, disc_results)
     fam_hash = family_sha256(arms)
-    arms_serialized = [asdict(arm) for arm in arms]
-    locked_arm_spec = asdict(next(arm for arm in arms if arm.name == locked_arm))
-    dataset_digests = {"open_1m": panel_1m.sha256, "core_5m": panel_5m.sha256}
-    split_bounds = {"discovery_end": discovery_end, "validation_start": validation_start}
-    study_parameters = {
-        "nav_usd": NAV_USD,
-        "max_slot_weight": MAX_SLOT_WEIGHT,
-        "v50_risk_budget_bps": V50_RISK_BUDGET_BPS,
-        "max_hold_minutes": MAX_HOLD_MINUTES,
-        "min_effective_stop_bps": MIN_EFFECTIVE_STOP_BPS,
-        "n_eff": n_eff,
-        "seed": seed,
-        "discovery_trial_daily_sharpe_std": None
-        if normalized_disc_std is None
-        else {f"{bp:g}": val for bp, val in normalized_disc_std.items()},
-        "harness_reference": "cash",
-        "harness_groups": 10,
-        "harness_purge": 5,
-        "harness_embargo": 5,
-    }
-    disc_harness_deterministic = {k: v for k, v in disc_harness.items() if k != "elapsed_seconds"}
-    disc_payload = {
-        "analysis_kind": analysis_kind,
-        "validation_previously_observed": validation_previously_observed,
-        "dataset_digests": dataset_digests,
-        "split_bounds": split_bounds,
-        "study_parameters": study_parameters,
-        "family_sha256": fam_hash,
-        "arms": {k: v.summary_dict() for k, v in disc_results.items()},
-        "stresses": disc_stresses,
-        "harness": disc_harness_deterministic,
-        "opportunity_ceiling": disc_oc,
-        "selection_evaluations": gate_evals,
-    }
-    disc_hash = hashlib.sha256(canonical(disc_payload)).hexdigest()
     run_generated_at = datetime.now(UTC).isoformat()
-    freeze_doc = {
-        "schema": "bayn.open-microstructure.freeze.v3",
-        "analysis_kind": analysis_kind,
-        "validation_previously_observed": validation_previously_observed,
-        "frozen_at_utc": run_generated_at,
-        "dataset_digests": dataset_digests,
-        "split_bounds": split_bounds,
-        "study_parameters": study_parameters,
-        "family_sha256": fam_hash,
-        "arms": arms_serialized,
-        "discovery_result_sha256": disc_hash,
-        "discovery_range": [disc_5m.dates[0], disc_5m.dates[-1]],
-        "validation_range": [val_5m.dates[0], val_5m.dates[-1]],
-        "locked_arm": locked_arm,
-        "locked_arm_spec": locked_arm_spec,
-        "discovery_gate_passed": gate_passed,
-        "selection_evaluations": gate_evals,
-    }
-    _, freeze_sha, authoritative_freeze_doc, freeze_reused = _write_or_verify_freeze(
-        out_path / "freeze.json", freeze_doc
-    )
 
-    # --- Phase 3: VALIDATION (ZERO RETUNING; labeled if previously observed) ---
+    disc_harness: dict[str, Any] | None = None
+    disc_harness_barred_reason: str | None = None
+    locked_arm: str | None = None
+    gate_passed = False
+    freeze_sha: str | None = None
+    authoritative_freeze_doc: dict[str, Any] | None = None
+    freeze_reused = False
+
     val_results: dict[str, ArmResult] = {}
     val_stresses: dict[str, dict[str, dict[str, float | int | None]]] = {}
-    for arm in arms:
-        p = panel_for(arm, val_1m, val_5m)
-        val_results[arm.name] = replay_arm(p, arm)
-        val_stresses[arm.name] = run_arm_adversarial_stresses(p, arm, seed=seed)
+    val_harness: dict[str, Any] | None = None
+    val_harness_barred_reason: str | None = None
+    val_oc: dict[str, Any] | None = None
+    val_audit: dict[str, Any] | None = None
+    validation_ran = False
 
-    val_harness = evaluate_family_with_harness(
-        val_5m.dates,
-        [val_results[a.name] for a in arms],
-        val_5m,
-        n_eff=n_eff,
-        trial_daily_sharpe_std=disc_harness["trial_daily_sharpe_std_by_tier"],
-        seed=seed,
-    )
-    val_oc = {
-        "open_1m": compute_opportunity_ceiling(val_1m),
-        "core_5m": compute_opportunity_ceiling(val_5m),
-    }
-
-    # --- Phase 3b: SEPARATE UNCONSTRAINED DIAGNOSTICS (never eligible for selection) ---
     unconstrained_disc: dict[str, ArmResult] = {}
     unconstrained_val: dict[str, ArmResult] = {}
-    for arm in unconstrained_diagnostic_arms:
-        unconstrained_disc[arm.name] = replay_arm(panel_for(arm, disc_1m, disc_5m), arm)
-        unconstrained_val[arm.name] = replay_arm(panel_for(arm, val_1m, val_5m), arm)
+
+    if not disc_audit["complete"]:
+        # --- Case A: Discovery incomplete -> DO NOT run inference, DO NOT lock, DO NOT run Validation ---
+        freeze_path = out_path / "freeze.json"
+        if freeze_path.exists():
+            raise FileExistsError(
+                f"existing {freeze_path} cannot coexist with incomplete discovery pricing; refusing to overwrite"
+            )
+        disc_harness_barred_reason = "incomplete_pricing_in_discovery"
+        for arm in unconstrained_diagnostic_arms:
+            unconstrained_disc[arm.name] = replay_arm(panel_for(arm, disc_1m, disc_5m), arm)
+        status = "INCOMPLETE_DISCOVERY"
+        verdict = "NO_PROMOTION_INCOMPLETE_DISCOVERY_PRICING"
+        inference_allowed = False
+        interpretation_prohibited = True
+        active_audit = disc_audit
+    else:
+        # --- Case B: Discovery complete -> run harness inference & immutable freeze ---
+        disc_harness = evaluate_family_with_harness(
+            disc_5m.dates,
+            [disc_results[a.name] for a in arms],
+            disc_5m,
+            n_eff=n_eff,
+            trial_daily_sharpe_std=normalized_disc_std,
+            seed=seed,
+        )
+
+        # --- Phase 2: IMMUTABLE CREATE-ONLY FREEZE BEFORE OPENING VALIDATION ---
+        locked_arm, gate_passed, gate_evals = _select_discovery_winner(disc_results, disc_stresses)
+        arms_serialized = [asdict(arm) for arm in arms]
+        locked_arm_spec = asdict(next(arm for arm in arms if arm.name == locked_arm))
+        dataset_digests = {"open_1m": panel_1m.sha256, "core_5m": panel_5m.sha256}
+        split_bounds = {"discovery_end": discovery_end, "validation_start": validation_start}
+        study_parameters = {
+            "nav_usd": NAV_USD,
+            "max_slot_weight": MAX_SLOT_WEIGHT,
+            "v50_risk_budget_bps": V50_RISK_BUDGET_BPS,
+            "max_hold_minutes": MAX_HOLD_MINUTES,
+            "min_effective_stop_bps": MIN_EFFECTIVE_STOP_BPS,
+            "n_eff": n_eff,
+            "seed": seed,
+            "discovery_trial_daily_sharpe_std": None
+            if normalized_disc_std is None
+            else {f"{bp:g}": val for bp, val in normalized_disc_std.items()},
+            "harness_reference": "cash",
+            "harness_groups": 10,
+            "harness_purge": 5,
+            "harness_embargo": 5,
+        }
+        disc_harness_deterministic = {k: v for k, v in disc_harness.items() if k != "elapsed_seconds"}
+        disc_payload = {
+            "analysis_kind": analysis_kind,
+            "validation_previously_observed": validation_previously_observed,
+            "dataset_digests": dataset_digests,
+            "split_bounds": split_bounds,
+            "study_parameters": study_parameters,
+            "family_sha256": fam_hash,
+            "arms": {k: v.summary_dict() for k, v in disc_results.items()},
+            "stresses": disc_stresses,
+            "harness": disc_harness_deterministic,
+            "opportunity_ceiling": disc_oc,
+            "selection_evaluations": gate_evals,
+        }
+        disc_hash = hashlib.sha256(canonical(disc_payload)).hexdigest()
+        freeze_doc = {
+            "schema": "bayn.open-microstructure.freeze.v3",
+            "analysis_kind": analysis_kind,
+            "validation_previously_observed": validation_previously_observed,
+            "frozen_at_utc": run_generated_at,
+            "dataset_digests": dataset_digests,
+            "split_bounds": split_bounds,
+            "study_parameters": study_parameters,
+            "family_sha256": fam_hash,
+            "arms": arms_serialized,
+            "discovery_result_sha256": disc_hash,
+            "discovery_range": [disc_5m.dates[0], disc_5m.dates[-1]],
+            "validation_range": [val_5m.dates[0], val_5m.dates[-1]],
+            "locked_arm": locked_arm,
+            "locked_arm_spec": locked_arm_spec,
+            "discovery_gate_passed": gate_passed,
+            "selection_evaluations": gate_evals,
+        }
+        _, freeze_sha, authoritative_freeze_doc, freeze_reused = _write_or_verify_freeze(
+            out_path / "freeze.json", freeze_doc
+        )
+
+        # --- Phase 3: VALIDATION (ZERO RETUNING; labeled if previously observed) ---
+        validation_ran = True
+        for arm in arms:
+            p = panel_for(arm, val_1m, val_5m)
+            val_results[arm.name] = replay_arm(p, arm)
+            val_stresses[arm.name] = run_arm_adversarial_stresses(p, arm, seed=seed)
+
+        val_oc = {
+            "open_1m": compute_opportunity_ceiling(val_1m),
+            "core_5m": compute_opportunity_ceiling(val_5m),
+        }
+        val_audit = _build_incomplete_pricing_audit("validation", val_5m.dates, val_results)
+
+        for arm in unconstrained_diagnostic_arms:
+            unconstrained_disc[arm.name] = replay_arm(panel_for(arm, disc_1m, disc_5m), arm)
+            unconstrained_val[arm.name] = replay_arm(panel_for(arm, val_1m, val_5m), arm)
+
+        if not val_audit["complete"]:
+            # --- Case B1: Validation incomplete -> preserve lock, bar Validation inference ---
+            val_harness_barred_reason = "incomplete_pricing_in_validation"
+            status = "INCOMPLETE_VALIDATION"
+            verdict = "NO_PROMOTION_INCOMPLETE_VALIDATION_PRICING"
+            inference_allowed = False
+            interpretation_prohibited = True
+            active_audit = val_audit
+        else:
+            # --- Case B2: Both Discovery and Validation complete ---
+            val_harness = evaluate_family_with_harness(
+                val_5m.dates,
+                [val_results[a.name] for a in arms],
+                val_5m,
+                n_eff=n_eff,
+                trial_daily_sharpe_std=disc_harness["trial_daily_sharpe_std_by_tier"],
+                seed=seed,
+            )
+            status = "COMPLETE"
+            verdict = "COMPLETE_NO_AUTO_PROMOTION"
+            inference_allowed = True
+            interpretation_prohibited = False
+            active_audit = None
 
     # --- Phase 4: CLEAN-ROOM CAUSALITY PROOFS ---
     causality_checks: list[dict[str, Any]] = []
     if verify_causality:
-        if panel_1m.num_sessions > 40 and panel_1m.dates[0] <= "2022-06-01" and panel_1m.dates[-1] >= "2022-07-15":
+        if not validation_ran:
+            # Never open Validation dates when Discovery pricing failed.
+            if disc_1m.num_sessions > 40:
+                c_1m = slice_panel(disc_1m, start_date=disc_1m.dates[-30])
+                c_5m = slice_panel(disc_5m, start_date=disc_5m.dates[-30])
+            else:
+                c_1m = disc_1m
+                c_5m = disc_5m
+        elif panel_1m.num_sessions > 40 and panel_1m.dates[0] <= "2022-06-01" and panel_1m.dates[-1] >= "2022-07-15":
             c_1m = slice_panel(panel_1m, start_date="2022-06-01", end_date="2022-07-15")
             c_5m = slice_panel(panel_5m, start_date="2022-06-01", end_date="2022-07-15")
         else:
@@ -562,13 +755,15 @@ def run_study(
             p_chk = c_1m if arm.panel == "open-1m" else c_5m
             causality_checks.append(verify_strict_causality(p_chk, arm))
 
-    all_complete = all(r.complete_net_available for r in disc_results.values()) and all(
-        r.complete_net_available for r in val_results.values()
-    )
+    all_complete = bool(disc_audit["complete"] and (val_audit is not None and val_audit["complete"]))
     causality_ok = all(c["passed"] for c in causality_checks) if verify_causality else False
 
     report: dict[str, Any] = {
         "schema": "bayn.open-microstructure.study-report.v3",
+        "status": status,
+        "verdict": verdict,
+        "inference_allowed": inference_allowed,
+        "interpretation_prohibited": interpretation_prohibited,
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
         "generated_at_utc": run_generated_at,
@@ -592,28 +787,37 @@ def run_study(
             },
         },
         "freeze": authoritative_freeze_doc,
+        "incomplete_pricing_audit": {
+            "discovery": disc_audit,
+            "validation": val_audit,
+        },
         "discovery": {
             "sessions": disc_5m.num_sessions,
             "start_date": disc_5m.dates[0],
             "end_date": disc_5m.dates[-1],
+            "complete": disc_audit["complete"],
             "arms": {k: v.summary_dict() for k, v in disc_results.items()},
             "harness": disc_harness,
+            "harness_barred_reason": disc_harness_barred_reason,
             "opportunity_ceiling": disc_oc,
             "stresses": disc_stresses,
         },
         "validation": {
+            "ran": validation_ran,
             "sessions": val_5m.num_sessions,
             "start_date": val_5m.dates[0],
             "end_date": val_5m.dates[-1],
-            "arms": {k: v.summary_dict() for k, v in val_results.items()},
+            "complete": None if val_audit is None else val_audit["complete"],
+            "arms": {k: v.summary_dict() for k, v in val_results.items()} if validation_ran else None,
             "harness": val_harness,
+            "harness_barred_reason": val_harness_barred_reason,
             "opportunity_ceiling": val_oc,
-            "stresses": val_stresses,
+            "stresses": val_stresses if validation_ran else None,
         },
         "unconstrained_diagnostics": {
             "label": "DIAGNOSTIC_ONLY_NOT_ELIGIBLE_FOR_SELECTION",
             "discovery": {k: v.summary_dict() for k, v in unconstrained_disc.items()},
-            "validation": {k: v.summary_dict() for k, v in unconstrained_val.items()},
+            "validation": {k: v.summary_dict() for k, v in unconstrained_val.items()} if validation_ran else None,
         },
         "causality_checks": causality_checks,
         "causality_all_passed": causality_ok,
@@ -637,12 +841,21 @@ def run_study(
 
     return {
         "out_dir": str(out_path),
+        "status": status,
+        "verdict": verdict,
+        "inference_allowed": inference_allowed,
+        "interpretation_prohibited": interpretation_prohibited,
+        "validation_ran": validation_ran,
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
         "locked_arm": locked_arm,
         "discovery_gate_passed": gate_passed,
         "causality_all_passed": causality_ok,
         "all_complete_net_available": all_complete,
+        "unpriced_arms": [] if active_audit is None else active_audit["unpriced_arms"],
+        "affected_sessions": [] if active_audit is None else active_audit["affected_sessions"],
+        "affected_symbols": [] if active_audit is None else active_audit["affected_symbols"],
+        "unpriced_causes": {} if active_audit is None else active_audit["causes"],
         "freeze_reused_idempotent": freeze_reused,
         "freeze_sha256": freeze_sha,
         "study_results_sha256": report_sha,
