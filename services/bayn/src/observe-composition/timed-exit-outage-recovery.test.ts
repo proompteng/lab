@@ -12,6 +12,7 @@ import {
 } from '../broker/alpaca/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import {
@@ -1626,6 +1627,42 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     // 3. Even v52 fails closed when an unknown non-universe symbol is held.
     const nonUniverseResult = await runWith(v52Document, 'ZZZ', decodedV52)
     expect(nonUniverseResult._tag).toBe('Failure')
+
+    // 4. recoverBoundExecutionContext matches v52's 240m executionModel (and rejects legacy v50's 5m model)
+    const v52ExecPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
+    if (v52ExecPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+      throw new Error('Expected v3 cycle execution policy')
+    }
+    const v52BoundCycle: AutonomousCycle = {
+      ...f.baseCycle,
+      identity: {
+        ...f.baseCycle.identity,
+        executionPolicy: v52ExecPolicy,
+      },
+    }
+    const v52RecoveryDoc = {
+      ...(f.document as Record<string, unknown>),
+      bindings: { policyHash: Result.getOrThrow(canonicalHashV1Result(policy)) },
+    } as never
+    const legacyMismatch = await Effect.runPromise(
+      Effect.result(executionCycleModule.recoverBoundExecutionContext(policy, v52BoundCycle, v52RecoveryDoc)),
+    )
+    expect(legacyMismatch._tag).toBe('Failure')
+    const v52Recovered = await Effect.runPromise(
+      Effect.result(
+        executionCycleModule.recoverBoundExecutionContext(
+          policy,
+          v52BoundCycle,
+          v52RecoveryDoc,
+          undefined,
+          decodedV52.executionModel,
+        ),
+      ),
+    )
+    expect(v52Recovered._tag).toBe('Success')
+    if (v52Recovered._tag === 'Success') {
+      expect(v52Recovered.success.preparation.executionModel).toEqual(decodedV52.executionModel)
+    }
   })
 
   test('retry after durable cancel acceptance awaits publication without duplicate broker cancel', async () => {

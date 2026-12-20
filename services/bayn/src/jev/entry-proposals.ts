@@ -166,6 +166,11 @@ export const hasRequiredRewardRiskRatio = (
   modeledGainMicros: bigint,
   modeledLossMicros: bigint,
   side: 'long' | 'short' = 'long',
+  geometry?: {
+    readonly referencePriceMicros: bigint
+    readonly stopDistanceMicros: bigint
+    readonly targetDistanceMicros: bigint
+  },
 ): boolean => {
   if (usesTimedAlphaFilter(protocol)) {
     if (market === MarketKind.Crypto) return modeledGainMicros * 5n >= modeledLossMicros * 6n
@@ -176,6 +181,13 @@ export const hasRequiredRewardRiskRatio = (
       ...(filterPolicy.minimumModeledRewardRiskBps === undefined
         ? {}
         : { minimumModeledRewardRiskBps: filterPolicy.minimumModeledRewardRiskBps }),
+      ...(filterPolicy.minimumTargetDistanceBps === undefined
+        ? {}
+        : { minimumTargetDistanceBps: filterPolicy.minimumTargetDistanceBps }),
+      ...(filterPolicy.wideStopMinimumRewardRiskGate === undefined
+        ? {}
+        : { wideStopMinimumRewardRiskGate: filterPolicy.wideStopMinimumRewardRiskGate }),
+      ...(geometry === undefined ? {} : geometry),
       excludedMinInclusiveBps: filterPolicy.excludedModeledRewardRiskMinInclusiveBps,
       excludedMaxExclusiveBps: filterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
     }).admitted
@@ -234,7 +246,11 @@ const fundProposalPrices = (input: ProposalFundingInput) =>
       rrStopValue.conservativeNetMicros <= 0n ||
       rewardRiskModeledLoss <= 0n ||
       modeledGain <= 0n ||
-      !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, rewardRiskModeledLoss)
+      !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, rewardRiskModeledLoss, 'long', {
+        referencePriceMicros: bidMicros,
+        stopDistanceMicros: bidMicros - stop,
+        targetDistanceMicros: target - bidMicros,
+      })
     )
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
     return {
@@ -550,6 +566,8 @@ interface OptInFundingContext {
 
 type OptInStopFundingReady = {
   readonly status: 'READY'
+  readonly plannedEntryMicros: bigint
+  readonly stopPriceMicros: bigint
   readonly maximumEntryPriceMicros: bigint
   readonly maximumQuantityAtoms: bigint
   readonly receivedQuantityAtoms: bigint
@@ -709,6 +727,8 @@ const prepareOptInStopFunding = (
     }
     return {
       status: 'READY',
+      plannedEntryMicros,
+      stopPriceMicros: stop,
       maximumEntryPriceMicros: effectiveEntryMicros,
       maximumQuantityAtoms: quantityAtoms,
       receivedQuantityAtoms,
@@ -732,6 +752,9 @@ const completeOptInTargetFunding = (
     readonly modeledLossMicros: bigint
     readonly plannedTargetQuantityAtoms: bigint
     readonly displayedBidQuantityAtoms: bigint
+    readonly referencePriceMicros?: bigint | undefined
+    readonly stopDistanceMicros?: bigint | undefined
+    readonly targetDistanceMicros?: bigint | undefined
   }) => Result.Result<
     { readonly admitted: boolean; readonly rejectionReasons: readonly IntradayAlphaFilterRejectionReason[] },
     JevContractError
@@ -754,8 +777,10 @@ const completeOptInTargetFunding = (
     }
     const modeledGain = targetNet - stopFunding.acquisitionCostMicros
     if (modeledGain <= 0n) {
-      return { status: 'REJECTED', reason: ProposalRejection.Unfunded, nonPositiveGain: true } as const
+      return { status: 'REJECTED', reason: ProposalRejection.Unfunded, targetTooLow: true } as const
     }
+    const stopDistanceMicros = stopFunding.plannedEntryMicros - stopFunding.stopPriceMicros
+    const targetDistanceMicros = target - stopFunding.plannedEntryMicros
     const crypto = instrumentMarket(symbol) === MarketKind.Crypto
     if (usesTimedAlphaFilter(protocol) && !crypto) {
       const evaluateAlpha =
@@ -776,21 +801,28 @@ const completeOptInTargetFunding = (
         modeledLossMicros: stopFunding.rewardRiskModeledLoss,
         plannedTargetQuantityAtoms: stopFunding.maximumQuantityAtoms,
         displayedBidQuantityAtoms: 0n,
+        referencePriceMicros: stopFunding.plannedEntryMicros,
+        stopDistanceMicros,
+        targetDistanceMicros,
       })
       if (!alphaDecision.admitted) {
         const cooldownRejected =
           alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.PostStopCooldownActive) ||
           alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.InvalidCooldownTimestamp)
+        const targetTooLow =
+          alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.TargetDistanceBelowMinimum) ||
+          alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.WideStopRewardRiskTooLow) ||
+          alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.ModeledRewardRiskBelowMinimum)
         return {
           status: 'REJECTED',
           reason: cooldownRejected ? ProposalRejection.PostStopCooldown : ProposalRejection.Unfunded,
-          nonPositiveGain: false,
+          targetTooLow,
         } as const
       }
     } else if (
       !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, stopFunding.rewardRiskModeledLoss)
     ) {
-      return { status: 'REJECTED', reason: ProposalRejection.Unfunded, nonPositiveGain: false } as const
+      return { status: 'REJECTED', reason: ProposalRejection.Unfunded, targetTooLow: false } as const
     }
     return {
       status: 'FUNDED',
@@ -818,6 +850,9 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
       readonly modeledLossMicros: bigint
       readonly plannedTargetQuantityAtoms: bigint
       readonly displayedBidQuantityAtoms: bigint
+      readonly referencePriceMicros?: bigint | undefined
+      readonly stopDistanceMicros?: bigint | undefined
+      readonly targetDistanceMicros?: bigint | undefined
     }) => Result.Result<
       { readonly admitted: boolean; readonly rejectionReasons: readonly IntradayAlphaFilterRejectionReason[] },
       JevContractError
@@ -1035,7 +1070,7 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
         status: 'REJECTED',
         reason: completed.reason,
         stopRejected: false,
-        targetTooLow: completed.nonPositiveGain,
+        targetTooLow: completed.targetTooLow,
       } as const
     })
 

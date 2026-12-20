@@ -49,7 +49,7 @@ import {
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { makeShortEntryProposals } from './short-entry'
+import { makeShortEntryProposals, mayHaveFundableShortSource } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
 import { makeJevTradingSignalBatch } from './trading-signals'
 import {
@@ -58,6 +58,7 @@ import {
   equityRiskParityMode,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
+  targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
   v47RiskParityPolicy,
   v51CandidateSymbols,
@@ -75,6 +76,7 @@ import {
   v52MaximumSymbolWeight,
   v52PortfolioRiskPolicy,
   v52RiskParityPolicy,
+  v52TargetExtensionMultiplierBps,
   v52TradeAnchoredEntryPolicy,
   MacroContextSchema,
 } from './v47-equity-policy'
@@ -823,16 +825,22 @@ test('v51 keeps a valid 09:30-12:00 ET entry window on 210m early-close sessions
   ).toBe(true)
 })
 
-test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, BE20, IEX stub recovery, 12:00 ET cutoff, 36bp/40% sizing, decoupled 5bp R:R dead-zone filter, reward-weighted ranking, and 20bp stop collar without altering v49/v50/v51 hashes', () => {
+test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (MU retained), BE20, 25bp drift IEX stub recovery, 12:00 ET cutoff, 45bp/50%/150% sizing, 1.5x target extension, generalized >=10bp target + >=75bp wide-stop >=0.50R filter, reward-weighted ranking, and 20bp stop collar without altering v49/v50/v51 hashes', () => {
   const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
   const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
   expect(decodedV52.schemaVersion).toBe('bayn.jev.protocol.v52')
   expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(v52EntryCutoffMinutesBeforeClose)
   expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(240)
   expect(decodedV52.maximumPositions).toBe(v52MaximumPositions)
-  expect(decodedV52.maximumPositions).toBe(3)
+  expect(decodedV52.maximumPositions).toBe(4)
   expect(decodedV52.maximumGrossWeight).toBe(v52MaximumGrossWeight)
+  expect(decodedV52.maximumGrossWeight).toBe(1.5)
   expect(decodedV52.maximumSymbolWeight).toBe(v52MaximumSymbolWeight)
+  expect(decodedV52.maximumSymbolWeight).toBe(0.5)
+  expect(targetExtensionMultiplierBpsForProtocol(decodedV52)).toBe(v52TargetExtensionMultiplierBps)
+  expect(targetExtensionMultiplierBpsForProtocol(decodedV52)).toBe(15_000)
+  expect(targetExtensionMultiplierBpsForProtocol(decodedV51)).toBe(10_000)
+  expect(targetExtensionMultiplierBpsForProtocol(protocol)).toBe(10_000)
   expect(equityRiskParityMode(decodedV52)).toEqual({ mode: 'risk-parity', policy: v52RiskParityPolicy })
   expect(equityRiskParityMode(decodedV51)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
   expect(equityRiskParityMode(protocol)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
@@ -840,11 +848,13 @@ test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, B
   expect(bePolicyForProtocol(decodedV51).ratchet.triggerBps).toBe(30)
   expect(bePolicyForProtocol(protocol).ratchet.triggerBps).toBe(30)
   expect(tradeAnchoredEntryPolicyForProtocol(decodedV52)).toEqual(v52TradeAnchoredEntryPolicy)
+  expect(tradeAnchoredEntryPolicyForProtocol(decodedV52).maximumTradeToBarCloseDriftBps).toBe(25)
   expect(tradeAnchoredEntryPolicyForProtocol(decodedV51).maximumDisplayedIexSpreadBps).toBe(50)
   expect(tradeAnchoredEntryPolicyForProtocol(protocol).maximumDisplayedIexSpreadBps).toBe(50)
-  expect(v52PortfolioRiskPolicy.maxConcurrentPositions).toBe(3)
-  expect(v52PortfolioRiskPolicy.maxSameDirectionPerCluster).toBe(1)
-  expect(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps).toBe(7_000)
+  expect(v52PortfolioRiskPolicy.maxConcurrentPositions).toBe(4)
+  expect(v52PortfolioRiskPolicy.maxSameDirectionPerCluster).toBe(2)
+  expect(v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps).toBe(15_000)
+  expect(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps).toBe(10_000)
   expect(decodedV52.model).toBe('jev-1.16.0')
   expect(decodedV52.maximumEntryLimitSlippageBps).toBe(5)
   expect(protectiveStopLimitSlippageBps(decodedV52)).toBe(v51ProtectiveStopLimitSlippageBps)
@@ -853,8 +863,8 @@ test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, B
   expect(decodedV52.executionModel).toEqual(v52IntradayExecutionModel)
   expect(decodedV52.executionModel.order.submissionCutoffBeforeCloseMs).toBe(240 * 60_000)
   expect(decodedV52.candidateSymbols).toEqual(v52CandidateSymbols)
-  expect(decodedV52.candidateSymbols).toHaveLength(16)
-  expect(decodedV52.candidateSymbols.includes('MU')).toBe(false)
+  expect(decodedV52.candidateSymbols).toHaveLength(17)
+  expect(decodedV52.candidateSymbols).toContain('MU')
   expect(decodedV52.candidateSymbols).toContain('AMD')
   expect(decodedV52.candidateSymbols).toContain('AVGO')
   expect(decodedV52.candidateSymbols).toContain('QQQ')
@@ -908,12 +918,26 @@ test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, B
   expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, false)[0]?.symbol).toBe('AAPL')
   expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, true)[0]?.symbol).toBe('NVDA')
 
+  // v52 generalized structural filter:
+  // 1) Normal stop (<75bp): requires target >= 10bp and excludes [0.25, 0.50) dead-zone (admits 0.16R with 10bp target).
+  // 2) Wide stop (>=75bp): requires RR >= 0.50 (rejects wide-stop penny-picking across all symbols, retains >=0.50R).
   for (const direction of ['long', 'short'] as const) {
     expect(
-      [100n, 499n, 500n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
-        hasRequiredRewardRiskRatio(candidateJevProtocolV52Document, MarketKind.Equity, gain, 10_000n, direction),
+      [
+        { gain: 90_000n, loss: 500_000n, stopDist: 500_000n, targetDist: 90_000n }, // 9bp target -> rejected
+        { gain: 100_000n, loss: 500_000n, stopDist: 500_000n, targetDist: 100_000n }, // 10bp target, 0.20R -> admitted
+        { gain: 150_000n, loss: 500_000n, stopDist: 500_000n, targetDist: 150_000n }, // 0.30R dead-zone -> rejected
+        { gain: 250_000n, loss: 500_000n, stopDist: 500_000n, targetDist: 250_000n }, // 0.50R -> admitted
+        { gain: 240_000n, loss: 1_200_000n, stopDist: 1_200_000n, targetDist: 240_000n }, // 120bp wide stop, 0.20R -> rejected
+        { gain: 600_000n, loss: 1_200_000n, stopDist: 1_200_000n, targetDist: 600_000n }, // 120bp wide stop, 0.50R -> admitted
+      ].map(({ gain, loss, stopDist, targetDist }) =>
+        hasRequiredRewardRiskRatio(candidateJevProtocolV52Document, MarketKind.Equity, gain, loss, direction, {
+          referencePriceMicros: 100_000_000n,
+          stopDistanceMicros: stopDist,
+          targetDistanceMicros: targetDist,
+        }),
       ),
-    ).toEqual([false, false, true, true, false, false, true])
+    ).toEqual([false, true, false, true, false, true])
   }
 
   for (const invalid of [
@@ -927,7 +951,8 @@ test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, B
     { ...candidateJevProtocolV52Document, candidateSymbols: protocol.candidateSymbols },
     { ...candidateJevProtocolV52Document, marketProfiles: protocol.marketProfiles },
     { ...protocol, entryCutoffMinutesBeforeClose: 240 as const },
-    { ...protocol, maximumPositions: 3 as const },
+    { ...protocol, maximumPositions: 4 as const },
+    { ...protocol, maximumGrossWeight: 1.5 },
     { ...protocol, executionModel: v52IntradayExecutionModel },
     { ...protocol, equityPolicyHash: v52EquityPolicyHash },
   ]) {
@@ -1171,8 +1196,8 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
   })
   expect(batchNvdaHeld.candidates.find((c) => c.symbol === 'AAPL')?.status).toBe(JevCandidatePlanStatus.Requested)
 
-  // 3. When 3 disjoint positions are held, all candidates are excluded with ConcurrentPositionOccupied.
-  const threeHeldState = makeHeldBrokerState([
+  // 3. When 4 disjoint positions are held, all candidates are excluded with ConcurrentPositionOccupied.
+  const fourHeldState = makeHeldBrokerState([
     {
       symbol: 'NVDA',
       quantityAtoms: '300000000000',
@@ -1194,15 +1219,22 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
       costBasisMicros: '-30000000000',
       protectionIntentId: '3'.repeat(64),
     },
+    {
+      symbol: 'MU',
+      quantityAtoms: '300000000000',
+      marketValueMicros: '30000000000',
+      costBasisMicros: '30000000000',
+      protectionIntentId: '4'.repeat(64),
+    },
   ])
-  const threeHeldPortfolio = Result.getOrThrow(
+  const fourHeldPortfolio = Result.getOrThrow(
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       concurrentDisjointPositions: true,
-      brokerState: threeHeldState,
+      brokerState: fourHeldState,
     }),
   )
-  const obsFull = Result.getOrThrow(makeJevObservation({ ...source.input, portfolio: threeHeldPortfolio }))
+  const obsFull = Result.getOrThrow(makeJevObservation({ ...source.input, portfolio: fourHeldPortfolio }))
   const batchFull = Result.getOrThrow(
     makeJevTradingSignalBatch({
       observation: obsFull.payload,
@@ -1216,32 +1248,58 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
     ),
   ).toBe(true)
 
-  // 4. Full decideJevEntry on co-held NVDA (SEMICONDUCTORS 40%) selects 1 non-SEMICONDUCTORS symbol capped at <= 30% net headroom.
-  const nvdaHeldEvidence = nativeJevDecisionEvidence({
-    observation: obsWithNvdaHeld,
-    protocol: decodedV52,
-  })
-  const nvdaHeldTarget = Result.getOrThrow(decideJevEntry(nvdaHeldEvidence))
-  expect(nvdaHeldTarget.selectedSymbols).toHaveLength(1)
-  const chosenSymbol = nvdaHeldTarget.selectedSymbols[0]!
-  expect(chosenSymbol).not.toBe('NVDA')
-  expect(portfolioRiskClusterForSymbol(chosenSymbol)).not.toBe('SEMICONDUCTORS')
-  expect(Math.abs(nvdaHeldTarget.targetWeights[chosenSymbol] ?? 0)).toBeLessThanOrEqual(0.300001)
-
-  // 5. LONG AAPL (40%, MEGACAP_TECH) + LONG NVDA (30%, SEMICONDUCTORS) hits 70% LONG net cap -> blocks further LONG entries.
-  const netCappedState = makeHeldBrokerState([
+  // 4. Full decideJevEntry with 2 co-held LONG SEMICONDUCTORS (NVDA 40% + MU 30% = 70% LONG net, saturating c=2)
+  // selects 1 non-SEMICONDUCTORS symbol capped at <= 30% net headroom.
+  const twoSemisHeldState = makeHeldBrokerState([
     {
-      symbol: 'AAPL',
+      symbol: 'NVDA',
       quantityAtoms: '400000000000',
       marketValueMicros: '40000000000',
       costBasisMicros: '40000000000',
       protectionIntentId: '1'.repeat(64),
     },
     {
-      symbol: 'NVDA',
+      symbol: 'MU',
       quantityAtoms: '300000000000',
       marketValueMicros: '30000000000',
       costBasisMicros: '30000000000',
+      protectionIntentId: '2'.repeat(64),
+    },
+  ])
+  const twoSemisHeldPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: twoSemisHeldState,
+    }),
+  )
+  const obsTwoSemisHeld = Result.getOrThrow(makeJevObservation({ ...source.input, portfolio: twoSemisHeldPortfolio }))
+  const twoSemisEvidence = nativeJevDecisionEvidence({
+    observation: obsTwoSemisHeld,
+    protocol: decodedV52,
+  })
+  const twoSemisTarget = Result.getOrThrow(decideJevEntry(twoSemisEvidence))
+  expect(twoSemisTarget.selectedSymbols).toHaveLength(1)
+  const chosenSymbol = twoSemisTarget.selectedSymbols[0]!
+  expect(chosenSymbol).not.toBe('NVDA')
+  expect(chosenSymbol).not.toBe('MU')
+  expect(portfolioRiskClusterForSymbol(chosenSymbol)).not.toBe('SEMICONDUCTORS')
+  expect(Math.abs(twoSemisTarget.targetWeights[chosenSymbol] ?? 0)).toBeLessThanOrEqual(0.300001)
+
+  // 5. LONG AAPL (50%, MEGACAP_TECH) + LONG NVDA (50%, SEMICONDUCTORS) hits 100% LONG net cap -> blocks further LONG entries.
+  const netCappedState = makeHeldBrokerState([
+    {
+      symbol: 'AAPL',
+      quantityAtoms: '500000000000',
+      marketValueMicros: '50000000000',
+      costBasisMicros: '50000000000',
+      protectionIntentId: '1'.repeat(64),
+    },
+    {
+      symbol: 'NVDA',
+      quantityAtoms: '500000000000',
+      marketValueMicros: '50000000000',
+      costBasisMicros: '50000000000',
       protectionIntentId: '2'.repeat(64),
     },
   ])
@@ -1385,4 +1443,73 @@ test('v52 outside-envelope trade-anchored recovery clamps passive quote side so 
   expect(plan.bidPriceMicros['AAPL']).toBe('102060000')
   expect(plan.priceMicros['AAPL']).toBe('102060000')
   expect(BigInt(plan.bidPriceMicros['AAPL']!)).toBeLessThanOrEqual(BigInt(plan.askPriceMicros['AAPL']!))
+
+  // Verify v52 1.5x resting target extension vs original chart proposal (while v50 stays 1.0x)
+  const winningInference = evidence.batchResult.candidates.find((c) => c.symbol === 'AAPL')
+  if (
+    winningInference?.status !== 'RESOLVED' ||
+    winningInference.receipt?.outcome.status !== 'COMPLETED' ||
+    winningInference.receipt.outcome.completion.handoff.disposition.status !== 'READY'
+  ) {
+    throw new Error('Expected completed READY inference for AAPL')
+  }
+  const origProposal = winningInference.receipt.outcome.completion.handoff.disposition.evaluation.proposals[0]!
+  const exitPlan = target.exitPolicy.plans['AAPL']!
+  const entryRef = BigInt(
+    origProposal.schemaVersion === 'bayn.entry-proposal.v1'
+      ? origProposal.maximumEntryPriceMicros
+      : origProposal.minimumEntryPriceMicros,
+  )
+  const origTarget = BigInt(origProposal.profitLimitPriceMicros)
+  const extendedTarget = BigInt(exitPlan.levels.profitLimitPriceMicros)
+  expect(extendedTarget).toBeGreaterThan(origTarget)
+  expect(extendedTarget - entryRef).toBeGreaterThan(((origTarget - entryRef) * 14n) / 10n)
+
+  // Verify per-symbol trade fallback in compileJevEntry when pricingSnapshot.trades only contains another symbol's trade
+  const otherSymbolTrade = {
+    ...trades[0]!,
+    symbol: 'NVDA',
+    price: 150,
+  }
+  const pricingCutWithOnlyOtherSymbolTrade = {
+    ...cut,
+    trades: [otherSymbolTrade],
+  }
+  const planWithPerSymbolFallback = Result.getOrThrow(compileJevEntry(target, cut, pricingCutWithOnlyOtherSymbolTrade))
+  expect(planWithPerSymbolFallback.askPriceMicros['AAPL']).toBe('102060000')
 }, 30_000)
+
+test('short-entry bisection discovers valid <0.25R short target even when farthest target is in [0.25, 0.50) dead-zone and nearest is below floor', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  // Stop at 100.51 (~49bp stop above 100.02 ask -> < 75bp wide-stop threshold); minimumEntryPrice = 99.90.
+  // Targets (cover prices sorted ascending):
+  //   99.66 -> gain $0.24 / loss $0.66 = 0.36R (strict [0.25, 0.50) dead-zone)
+  //   99.79 -> gain $0.11 / loss $0.66 = 0.17R (23bp target >= 10bp, >= 0.05R -> VALID!)
+  //   99.89 -> gain $0.01 / loss $0.66 = 0.015R (< 0.05R on v51 -> below floor)
+  //   99.95 -> above minimumEntryPrice -> unprofitable
+  const bars = [
+    { minuteBeforeWindowEnd: 5, open: 100, high: 100.5, low: 99.65, close: 100, volume: 1000 },
+    { minuteBeforeWindowEnd: 4, open: 100, high: 100.5, low: 99.78, close: 100, volume: 1000 },
+    { minuteBeforeWindowEnd: 3, open: 100, high: 100.5, low: 99.88, close: 100, volume: 1000 },
+    { minuteBeforeWindowEnd: 2, open: 100, high: 100.5, low: 99.94, close: 100, volume: 1000 },
+    { minuteBeforeWindowEnd: 1, open: 100, high: 100.5, low: 99.94, close: 100, volume: 1000 },
+  ]
+  const chart = Result.getOrThrow(
+    makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt: '2026-11-24T15:00:00.000Z', bars }),
+  )
+  for (const proto of [decodedV51, decodedV52]) {
+    expect(
+      Result.getOrThrow(
+        mayHaveFundableShortSource({
+          chart,
+          protocol: proto,
+          bidMicros: 100_000_000n,
+          askMicros: 100_020_000n,
+          capitalMicros: '100000000000',
+          displayedBidQuantityAtoms: 1_000_000_000_000n,
+        }),
+      ),
+    ).toBe(true)
+  }
+})

@@ -589,10 +589,15 @@ export const compileJevEntry = (
         // zero displayed size fails closed through the standard eligibility guard below.
         if (flatExclusion === null || flatExclusion === JevEntryExclusion.DisplayedSize) continue
         let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
-        const candidateTrades = pricingSnapshot.trades.length > 0 ? pricingSnapshot.trades : decisionSnapshot.trades
-        for (const trade of candidateTrades) {
+        for (const trade of pricingSnapshot.trades) {
           if (trade.symbol !== symbol) continue
           if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+        }
+        if (latestTrade === undefined) {
+          for (const trade of decisionSnapshot.trades) {
+            if (trade.symbol !== symbol) continue
+            if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+          }
         }
         if (latestTrade === undefined) {
           return yield* Result.fail(

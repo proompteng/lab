@@ -278,9 +278,18 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       const bars = observedBarsAt(state, symbol, start, end, observedAtMs)
       if (
         request.purpose === IntradaySnapshotPurpose.ProtectionExcursion &&
-        bars.length !== (rangeEndMs - rangeStartMs) / 60_000
+        (request.allowSparseExcursionBars === true
+          ? bars.length === 0
+          : bars.length !== (rangeEndMs - rangeStartMs) / 60_000)
       )
-        return yield* Result.fail(failure('not-ready', 'Protection excursion requires complete post-fill bars'))
+        return yield* Result.fail(
+          failure(
+            'not-ready',
+            request.allowSparseExcursionBars === true
+              ? 'Protection excursion requires at least one completed post-fill bar'
+              : 'Protection excursion requires complete post-fill bars',
+          ),
+        )
       if (request.purpose === IntradaySnapshotPurpose.PositionCheckpoint && bars.length !== 1)
         return yield* Result.fail(failure('not-ready', 'Position checkpoint awaits the completed minute'))
       entries.push(...bars)
