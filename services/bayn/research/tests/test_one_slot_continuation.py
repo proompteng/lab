@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from bayn_research.harness._storage import PREFIX
+from bayn_research.harness.catalog import CATALOG, Entry
+from bayn_research.intraday import one_slot_replay
 from bayn_research.intraday.drift_compression_breakout import (
     DriftCompressionBreakoutRules,
     make_drift_compression_signal,
+)
+from bayn_research.intraday.drift_compression_breakout import (
+    main as dcb_main,
 )
 from bayn_research.intraday.one_slot_replay import (
     META_ISSUER_CUTOVER,
@@ -192,7 +196,7 @@ def test_loader_roundtrips_and_validates_compact_npz(tmp_path: Path) -> None:
     digest = _write_npz(
         npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
     )
-    panel = load_compact_panel(npz, digest)
+    panel = load_compact_panel(npz, digest, allow_synthetic=True)
     assert panel.bar_minutes == 5
     assert panel.full_bars == 78
     assert panel.sha256 == digest
@@ -202,9 +206,9 @@ def test_loader_roundtrips_and_validates_compact_npz(tmp_path: Path) -> None:
     assert np.all(np.isnan(panel.volume[1, :, 42:]))
 
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_compact_panel(npz, "0" * 64)
+        load_compact_panel(npz, "0" * 64, allow_synthetic=True)
     with pytest.raises(ValueError, match="dev_end < oos_start"):
-        load_compact_panel(npz, digest, dev_end="2022-06-09")
+        load_compact_panel(npz, digest, dev_end="2022-06-09", allow_synthetic=True)
 
     # Finite price past max_bars must fail closed.
     bad_rel = np.zeros((2, 2, 78, 5), dtype=np.float16)
@@ -219,7 +223,7 @@ def test_loader_roundtrips_and_validates_compact_npz(tmp_path: Path) -> None:
         log1p_vol=np.zeros((2, 2, 78), dtype=np.float16),
     )
     with pytest.raises(ValueError, match="finite price at or beyond max_bars"):
-        load_compact_panel(bad_npz)
+        load_compact_panel(bad_npz, allow_synthetic=True)
 
     # Inverted OHLC must fail closed.
     inv_prices = prices.copy()
@@ -229,7 +233,7 @@ def test_loader_roundtrips_and_validates_compact_npz(tmp_path: Path) -> None:
         inv_npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=inv_prices, volumes=volumes
     )
     with pytest.raises(ValueError, match="inconsistent reconstructed OHLC"):
-        load_compact_panel(inv_npz)
+        load_compact_panel(inv_npz, allow_synthetic=True)
 
     # Negative volume must fail closed.
     neg_npz = tmp_path / "neg_vol.npz"
@@ -243,7 +247,7 @@ def test_loader_roundtrips_and_validates_compact_npz(tmp_path: Path) -> None:
         log1p_vol=np.full((2, 2, 78), -1.0, dtype=np.float16),
     )
     with pytest.raises(ValueError, match="invalid volume"):
-        load_compact_panel(neg_npz)
+        load_compact_panel(neg_npz, allow_synthetic=True)
 
 
 def test_meta_excluded_strictly_before_2022_06_09(tmp_path: Path) -> None:
@@ -262,7 +266,7 @@ def test_meta_excluded_strictly_before_2022_06_09(tmp_path: Path) -> None:
     digest = _write_npz(
         npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
     )
-    panel = load_compact_panel(npz, digest)
+    panel = load_compact_panel(npz, digest, allow_synthetic=True)
 
     assert not bool(panel.eligible_mask[0, 0])
     assert bool(panel.eligible_mask[1, 0])
@@ -317,7 +321,7 @@ def test_drift_compression_long_short_stress_and_early_close(tmp_path: Path) -> 
     digest = _write_npz(
         npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
     )
-    panel = load_compact_panel(npz, digest)
+    panel = load_compact_panel(npz, digest, allow_synthetic=True)
 
     # Primary LONG-only
     long_rules = DriftCompressionBreakoutRules(allow_shorts=False)
@@ -364,7 +368,7 @@ def test_drift_compression_long_short_stress_and_early_close(tmp_path: Path) -> 
         volumes=climax_vols,
     )
     climax_rep = run_one_slot_replay(
-        load_compact_panel(climax_npz, c_digest),
+        load_compact_panel(climax_npz, c_digest, allow_synthetic=True),
         make_drift_compression_signal(long_rules),
         strategy_name=long_rules.schema_version,
         rules_hash=long_rules.canonical_hash(),
@@ -511,7 +515,11 @@ def test_adverse_collision_gaps_unpriced_exit_and_entry_guards() -> None:
     assert rep_cfg["config"]["fee_schedule_label"] == "alpaca-effective-dated-2026-10-12-proxy"
 
 
-def test_dynamic_1m_panel_and_causality_verifier_and_cli(tmp_path: Path) -> None:
+def test_dynamic_1m_panel_and_causality_verifier_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     # 1m panel with 390 bars (dynamic bar_minutes=1)
     dates = ["2022-06-13", "2022-06-14"]
     symbols = ["AAPL", "SPY"]
@@ -542,7 +550,7 @@ def test_dynamic_1m_panel_and_causality_verifier_and_cli(tmp_path: Path) -> None
     digest = _write_npz(
         npz_1m, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
     )
-    panel = load_compact_panel(npz_1m, digest)
+    panel = load_compact_panel(npz_1m, digest, allow_synthetic=True)
     assert panel.bar_minutes == 1
 
     rules = DriftCompressionBreakoutRules()
@@ -550,25 +558,14 @@ def test_dynamic_1m_panel_and_causality_verifier_and_cli(tmp_path: Path) -> None
     causality = verify_one_slot_causality(panel, signal_fn, cuts=[(0, 35), (0, 100), (1, 35)])
     assert causality["passed"] is True
 
-    # CLI end-to-end invocation
-    research_root = Path(__file__).resolve().parents[1]
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "bayn_research.intraday.drift_compression_breakout",
-            str(npz_1m),
-            "--sha256",
-            digest,
-            "--include-trades",
-            "--verify-causality",
-        ],
-        cwd=research_root,
-        check=True,
-        capture_output=True,
-        text=True,
+    # CLI end-to-end invocation via an unsealed synthetic catalog entry (no CLI bypass flag).
+    monkeypatch.setitem(
+        one_slot_replay._CATALOG_BY_SHA256,
+        digest,
+        ("synthetic-dev-1m", Entry(PREFIX + "test/synthetic_1m.npz", digest, "synthetic", "2022-01-01", "2022-12-31")),
     )
-    payload = json.loads(proc.stdout)
+    dcb_main([str(npz_1m), "--sha256", digest, "--include-trades", "--verify-causality"])
+    payload = json.loads(capsys.readouterr().out)
     assert payload["dataset_sha256"] == digest
     assert payload["causality_check"]["passed"] is True
     assert payload["totals"]["priced_trades_count"] == 1
@@ -713,13 +710,20 @@ def test_causal_breakeven_trailing_stop_eod_hold_and_max_session_trades() -> Non
     assert t_eod["hold_bars"] == 70
 
 
-def test_session_drift_leader_v2_baselines_causality_and_cli(tmp_path: Path) -> None:
+def test_session_drift_leader_v2_baselines_causality_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from datetime import date, timedelta
 
     from bayn_research.intraday.session_drift_leader import (
         SessionDriftLeaderRules,
         default_session_drift_config,
         make_session_drift_leader_signal,
+    )
+    from bayn_research.intraday.session_drift_leader import (
+        main as sdl_main,
     )
 
     # 18 weekday sessions ending 2022-06-13 (includes pre-cutover META dates < 2022-06-09)
@@ -784,9 +788,10 @@ def test_session_drift_leader_v2_baselines_causality_and_cli(tmp_path: Path) -> 
     digest = _write_npz(
         npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
     )
-    panel = load_compact_panel(npz, digest)
+    panel = load_compact_panel(npz, digest, allow_synthetic=True)
     rules = SessionDriftLeaderRules()
     cfg = default_session_drift_config()
+    assert cfg.max_hold_minutes == 45
 
     causality = verify_one_slot_causality(
         panel,
@@ -796,28 +801,131 @@ def test_session_drift_leader_v2_baselines_causality_and_cli(tmp_path: Path) -> 
     )
     assert causality["passed"] is True
 
-    research_root = Path(__file__).resolve().parents[1]
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "bayn_research.intraday.session_drift_leader",
-            str(npz),
-            "--sha256",
-            digest,
-            "--include-trades",
-            "--verify-causality",
-        ],
-        cwd=research_root,
-        check=True,
-        capture_output=True,
-        text=True,
+    monkeypatch.setitem(
+        one_slot_replay._CATALOG_BY_SHA256,
+        digest,
+        ("synthetic-dev-5m", Entry(PREFIX + "test/synthetic_5m.npz", digest, "synthetic", "2022-01-01", "2022-12-31")),
     )
-    payload = json.loads(proc.stdout)
+    sdl_main([str(npz), "--sha256", digest, "--include-trades", "--verify-causality"])
+    payload = json.loads(capsys.readouterr().out)
     assert payload["strategy_name"] == "bayn.intraday.session-drift-leader.v2"
+    assert payload["hold_mode"] == "PAPER_COMPARABLE_45M"
+    assert payload["config"]["max_hold_minutes"] == 45
     assert payload["causality_check"]["passed"] is True
     assert payload["totals"]["priced_trades_count"] == 1
     assert payload["sessions"][-1]["trades"][0]["symbol"] == "AAPL"
     assert payload["sessions"][-1]["trades"][0]["exit_reason"] == "EXIT_TRAILING_STOP"
     assert payload["totals"]["by_exit_reason"]["EXIT_TRAILING_STOP"]["count"] == 1
     assert payload["totals"]["gross_usd"] > 0.0
+
+    # Opt-in EOD diagnostic mode disables the 45m comparable cap and labels output explicitly.
+    sdl_main([str(npz), "--sha256", digest, "--eod-diagnostic"])
+    eod_payload = json.loads(capsys.readouterr().out)
+    assert eod_payload["hold_mode"] == "EOD_DIAGNOSTIC_ONLY"
+    assert eod_payload["config"]["max_hold_minutes"] is None
+
+
+def test_catalog_authority_rejects_unlisted_sealed_and_renamed_before_deserialize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bayn_research.intraday.session_drift_leader import main as sdl_main
+
+    dates = ["2022-06-13"]
+    symbols = ["AAPL", "SPY"]
+    max_bars = [78]
+    open_px = np.full((1, 2), 100.0, dtype=np.float32)
+    prices = np.full((1, 2, 78, 5), np.nan, dtype=np.float32)
+    volumes = np.full((1, 2, 78), np.nan, dtype=np.float32)
+    _fill_base_5m(prices, volumes, 0, 0)
+    _fill_tape_5m(prices, volumes, 0, 1)
+    valid_npz = tmp_path / "unlisted.npz"
+    valid_digest = _write_npz(
+        valid_npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
+    )
+    renamed_file = tmp_path / "renamed_dev.npz"
+    renamed_file.write_bytes(b"not-an-npz-sealed-standin")
+    renamed_digest = hashlib.sha256(renamed_file.read_bytes()).hexdigest()
+    nonexistent = tmp_path / "does_not_exist.npz"
+
+    sealed_names = (
+        "core-5m-2023-2025",
+        "core-5m-2026",
+        "fresh-5m-2019-2024",
+        "core-5m-2017-2018",
+        "w13-parity",
+    )
+
+    def forbid_load(*args: object, **kwargs: object) -> None:
+        raise AssertionError("np.load must not be called before catalog authorization succeeds")
+
+    # Verify positive path first before patching np.load.
+    monkeypatch.setitem(
+        one_slot_replay._CATALOG_BY_SHA256,
+        valid_digest,
+        (
+            "synthetic-dev",
+            Entry(PREFIX + "test/synthetic_dev.npz", valid_digest, "synthetic", "2022-01-01", "2022-12-31"),
+        ),
+    )
+    authorized = load_compact_panel(valid_npz, valid_digest)
+    assert authorized.catalog_name == "synthetic-dev"
+    monkeypatch.delitem(one_slot_replay._CATALOG_BY_SHA256, valid_digest, raising=False)
+
+    monkeypatch.setattr(np, "load", forbid_load)
+
+    # 1) Missing digest on loader and both CLIs.
+    with pytest.raises(PermissionError, match="lowercase 64-hex"):
+        load_compact_panel(valid_npz)
+    with pytest.raises(PermissionError, match="lowercase 64-hex"):
+        load_compact_panel(valid_npz, valid_digest.upper())
+    with pytest.raises(SystemExit):
+        dcb_main([str(valid_npz)])
+    with pytest.raises(SystemExit):
+        sdl_main([str(valid_npz)])
+
+    # 2) Removed/disallowed CLI bypass flags must be rejected.
+    with pytest.raises(SystemExit):
+        dcb_main([str(valid_npz), "--sha256", valid_digest, "--dev-end", "2022-01-01"])
+    with pytest.raises(SystemExit):
+        dcb_main([str(valid_npz), "--sha256", valid_digest, "--allow-synthetic"])
+    with pytest.raises(SystemExit):
+        sdl_main([str(valid_npz), "--sha256", valid_digest, "--dev-end", "2022-01-01"])
+    with pytest.raises(SystemExit):
+        sdl_main([str(valid_npz), "--sha256", valid_digest, "--max-hold-minutes", "120"])
+    with pytest.raises(SystemExit):
+        sdl_main([str(valid_npz), "--sha256", valid_digest, "--allow-synthetic"])
+
+    # 3) Unknown digest matching real NPZ bytes must fail closed.
+    with pytest.raises(PermissionError, match="not registered"):
+        load_compact_panel(valid_npz, valid_digest)
+
+    # 4) Sealed/mixed catalog digests rejected before I/O.
+    for name in sealed_names:
+        entry = CATALOG[name]
+        assert entry.sealed is True
+        with pytest.raises(PermissionError, match="sealed or mixed"):
+            load_compact_panel(nonexistent, entry.sha256)
+        with pytest.raises(PermissionError, match="sealed or mixed"):
+            load_compact_panel(nonexistent, entry.sha256, allow_synthetic=True)
+
+    # 5) dev_end forbidden on catalog discovery loads before I/O.
+    dev_digest = CATALOG["core-5m-2019-2022"].sha256
+    with pytest.raises(PermissionError, match="dev_end"):
+        load_compact_panel(nonexistent, dev_digest, dev_end="2022-01-01")
+
+    # 6) Renamed input claiming unsealed DEV digest fails SHA-256 verification before np.load.
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_compact_panel(renamed_file, dev_digest)
+
+    # 7) Renamed sealed object opened under allow_synthetic=True with expected_sha256=None fails before np.load.
+    monkeypatch.setitem(
+        one_slot_replay._CATALOG_BY_SHA256,
+        renamed_digest,
+        (
+            "synthetic-sealed",
+            Entry(PREFIX + "test/sealed.npz", renamed_digest, "synthetic", "2023-01-01", "2025-12-31"),
+        ),
+    )
+    with pytest.raises(PermissionError, match="sealed or mixed"):
+        load_compact_panel(renamed_file, allow_synthetic=True)

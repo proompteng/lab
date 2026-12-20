@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -57,10 +58,10 @@ class SessionDriftLeaderRules:
 
 def default_session_drift_config(
     *,
-    max_hold_minutes: int | None = None,
+    max_hold_minutes: int | None = 45,
     strict_unpriced_exit: bool = False,
 ) -> OneSlotReplayConfig:
-    """Default replay controls for v2: EOD horizon, 1 trade/session, causal breakeven & trailing stop."""
+    """Default replay controls for v2: comparable 45m max hold, 1 trade/session, causal breakeven & trailing stop."""
     return OneSlotReplayConfig(
         max_hold_minutes=max_hold_minutes,
         max_trades_per_session=1,
@@ -284,13 +285,16 @@ def make_session_drift_leader_signal(
     return signal_fn
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
-    parser.add_argument("--sha256", help="expected dataset SHA-256 hex digest")
-    parser.add_argument("--dev-end", help="enforce all dataset sessions strictly after YYYY-MM-DD")
+    parser.add_argument("--sha256", required=True, help="pinned lowercase 64-hex catalog dataset SHA-256 digest")
     parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
-    parser.add_argument("--max-hold-minutes", type=int, help="override EOD hold with explicit max hold minutes")
+    parser.add_argument(
+        "--eod-diagnostic",
+        action="store_true",
+        help="diagnostic only: disable the comparable 45m max hold and flatten at EOD",
+    )
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
     parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
     parser.add_argument(
@@ -298,17 +302,17 @@ def main() -> None:
         action="store_true",
         help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     rules = SessionDriftLeaderRules()
+    max_hold_minutes = None if args.eod_diagnostic else 45
     config = default_session_drift_config(
-        max_hold_minutes=args.max_hold_minutes,
+        max_hold_minutes=max_hold_minutes,
         strict_unpriced_exit=args.strict_unpriced_exit,
     )
     panel = load_compact_panel(
         args.dataset,
         args.sha256,
-        dev_end=args.dev_end,
         bar_minutes=args.bar_minutes,
     )
     signal_fn = make_session_drift_leader_signal(panel, rules)
@@ -320,6 +324,7 @@ def main() -> None:
         rules_hash=rules.canonical_hash(),
         include_trades=args.include_trades,
     )
+    report["hold_mode"] = "EOD_DIAGNOSTIC_ONLY" if args.eod_diagnostic else "PAPER_COMPARABLE_45M"
     report["rules"] = asdict(rules)
     if args.verify_causality:
         report["causality_check"] = verify_one_slot_causality(

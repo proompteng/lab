@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -304,11 +305,10 @@ def make_drift_compression_signal(rules: DriftCompressionBreakoutRules | None = 
     return signal_fn
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
-    parser.add_argument("--sha256", help="expected dataset SHA-256 hex digest")
-    parser.add_argument("--dev-end", help="enforce all dataset sessions strictly after YYYY-MM-DD")
+    parser.add_argument("--sha256", required=True, help="pinned lowercase 64-hex catalog dataset SHA-256 digest")
     parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
     parser.add_argument("--allow-shorts", action="store_true", help="enable symmetric short ablation control")
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
@@ -318,14 +318,13 @@ def main() -> None:
         action="store_true",
         help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     rules = DriftCompressionBreakoutRules(allow_shorts=args.allow_shorts)
     config = OneSlotReplayConfig(strict_unpriced_exit=args.strict_unpriced_exit)
     panel = load_compact_panel(
         args.dataset,
         args.sha256,
-        dev_end=args.dev_end,
         bar_minutes=args.bar_minutes,
     )
     signal_fn = make_drift_compression_signal(rules)

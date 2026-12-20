@@ -8,6 +8,7 @@ Outputs are offline development diagnostics only and carry no execution authorit
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 import numpy as np
+
+from bayn_research.harness.catalog import CATALOG, Entry
 
 from .dataset import session_date, verified_file
 
@@ -34,6 +37,8 @@ META_ISSUER_CUTOVER = "2022-06-09"
 FULL_SESSION_MINUTES = 390
 _OHLC_TOLERANCE_REL = 1e-5
 _ROUND_EPS = 1e-12
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_CATALOG_BY_SHA256: dict[str, tuple[str, Entry]] = {entry.sha256: (name, entry) for name, entry in CATALOG.items()}
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,7 @@ class CompactPanel:
     eligible_mask: np.ndarray  # (T, N) bool
     bar_minutes: int
     sha256: str
+    catalog_name: str | None = None
 
     @property
     def full_bars(self) -> int:
@@ -204,85 +210,121 @@ def _freeze(array: np.ndarray) -> np.ndarray:
     return array
 
 
+def _authorize_discovery_digest(digest: str | None, *, allow_synthetic: bool) -> str | None:
+    """Authorize a physical object SHA-256 against ``bayn_research.harness.catalog`` before deserialization."""
+    if not allow_synthetic:
+        if digest is None or _SHA256_RE.fullmatch(digest) is None:
+            raise PermissionError("discovery loads require a lowercase 64-hex pinned --sha256 digest")
+        match = _CATALOG_BY_SHA256.get(digest)
+        if match is None:
+            raise PermissionError(f"dataset SHA-256 {digest} is not registered in bayn_research.harness.catalog")
+        name, entry = match
+        if entry.sealed:
+            raise PermissionError(f"catalog entry {name!r} ({digest}) is sealed or mixed and barred from discovery")
+        if not entry.uri.endswith(".npz"):
+            raise PermissionError(f"catalog entry {name!r} ({digest}) is not a compact .npz panel")
+        return name
+
+    if digest is not None:
+        match = _CATALOG_BY_SHA256.get(digest)
+        if match is not None and match[1].sealed:
+            name, _ = match
+            raise PermissionError(
+                f"catalog entry {name!r} ({digest}) is sealed or mixed and cannot be loaded with allow_synthetic=True"
+            )
+    return None
+
+
 def load_compact_panel(
     path: str | Path,
     expected_sha256: str | None = None,
     *,
     dev_end: str | None = None,
     bar_minutes: int | None = None,
+    allow_synthetic: bool = False,
 ) -> CompactPanel:
     """Load and validate a compact NPZ panel using exact ``dataset.py`` float32 reconstruction.
 
+    Enforces ``bayn_research.harness.catalog`` discovery authority strictly before deserialization.
+    Missing, unknown, or sealed/mixed digests are rejected with ``PermissionError``.
     Excludes ``META`` prior to ``2022-06-09`` from ``eligible_mask`` and masks its prices and
     volumes to ``NaN`` on those sessions so no signal or cross-sectional baseline can read them.
     """
-    with verified_file(path, expected_sha256) as (stream, digest), np.load(stream, allow_pickle=False) as pack:
-        if not isinstance(pack, np.lib.npyio.NpzFile):
-            raise ValueError("expected an NPZ compact panel")
-        if len(set(pack.files)) != len(pack.files):
-            raise ValueError("duplicate NPZ member")
-        dates = tuple(map(session_date, _labels(pack["dates"], "dates")))
-        if dates != tuple(sorted(dates)):
-            raise ValueError("dates must be strictly increasing")
-        if dev_end is not None and session_date(dev_end) >= dates[0]:
-            raise ValueError("physical split requires dev_end < oos_start")
-        symbols = _labels(pack["symbols"], "symbols")
-        t_len, n_len = len(dates), len(symbols)
-
-        def array(key: str, dtype: type, shape: tuple[int, ...]) -> np.ndarray:
-            data = pack[key]
-            if data.dtype != dtype or data.shape != shape:
-                raise ValueError(f"expected {key} {shape} {dtype.__name__}")
-            return np.asarray(data)
-
-        max_bars = array("max_bars", np.int16, (t_len,)).astype(np.int32)
-        open_px = array("open_px", np.float32, (t_len, n_len)).copy()
-        rel = pack["rel_ohlcvw"]
-        if rel.dtype != np.float16 or rel.ndim != 4 or rel.shape[:2] != (t_len, n_len) or rel.shape[-1] != 5:
-            raise ValueError("expected rel_ohlcvw (T, N, B, 5) float16")
-        b_len = int(rel.shape[2])
-        inferred_minutes = _infer_bar_minutes(b_len, bar_minutes)
-        if not np.all((max_bars >= 1) & (max_bars <= b_len)):
-            raise ValueError("max_bars outside [1, B]")
-
-        closed = np.arange(b_len)[None, :] >= max_bars[:, None]
-        prices = rel.astype(np.float32)
-        if np.any(np.any(np.isfinite(prices), axis=(1, 3)) & closed):
-            raise ValueError("finite price at or beyond max_bars")
-        if np.any(np.isinf(open_px)) or np.any(open_px <= 0) or np.any(np.isinf(prices)):
-            raise ValueError("invalid open_px or relative price")
-        if np.any(np.any(np.isfinite(prices), axis=(2, 3)) & np.isnan(open_px)):
-            raise ValueError("missing open_px for observed prices")
-
-        prices = (prices + np.float32(1.0)) * open_px[..., None, None]
-        if np.any(np.isinf(prices)) or np.any(prices <= 0):
-            raise ValueError("invalid reconstructed price")
-
-        o_arr, h_arr, l_arr, c_arr = prices[..., 0], prices[..., 1], prices[..., 2], prices[..., 3]
-        finite_ohlc = np.isfinite(o_arr) & np.isfinite(h_arr) & np.isfinite(l_arr) & np.isfinite(c_arr)
-        tol = np.float32(_OHLC_TOLERANCE_REL) * np.maximum(np.abs(h_arr), np.float32(1.0))
-        invalid_ohlc = finite_ohlc & (
-            (l_arr > o_arr + tol)
-            | (l_arr > c_arr + tol)
-            | (h_arr < o_arr - tol)
-            | (h_arr < c_arr - tol)
-            | (l_arr > h_arr + tol)
+    if not allow_synthetic and dev_end is not None:
+        raise PermissionError(
+            "dev_end slicing is forbidden on catalog discovery loads; supply an unsealed DEV catalog entry"
         )
-        if np.any(invalid_ohlc):
-            raise ValueError("inconsistent reconstructed OHLC prices")
+    _authorize_discovery_digest(expected_sha256, allow_synthetic=allow_synthetic)
 
-        log1p_vol = array("log1p_vol", np.float16, (t_len, n_len, b_len))
-        volume = np.expm1(log1p_vol.astype(np.float32))
-        if np.any(np.isinf(volume)) or np.any(volume < 0):
-            raise ValueError("invalid volume")
-        volume = np.where(closed[:, None, :], np.nan, volume).astype(np.float32)
+    with verified_file(path, expected_sha256) as (stream, digest):
+        catalog_name = _authorize_discovery_digest(digest, allow_synthetic=allow_synthetic)
+        with np.load(stream, allow_pickle=False) as pack:
+            if not isinstance(pack, np.lib.npyio.NpzFile):
+                raise ValueError("expected an NPZ compact panel")
+            if len(set(pack.files)) != len(pack.files):
+                raise ValueError("duplicate NPZ member")
+            dates = tuple(map(session_date, _labels(pack["dates"], "dates")))
+            if dates != tuple(sorted(dates)):
+                raise ValueError("dates must be strictly increasing")
+            if dev_end is not None and session_date(dev_end) >= dates[0]:
+                raise ValueError("physical split requires dev_end < oos_start")
+            symbols = _labels(pack["symbols"], "symbols")
+            t_len, n_len = len(dates), len(symbols)
 
-        eligible_mask = _build_eligible_mask(dates, symbols)
-        if not np.all(eligible_mask):
-            ineligible = ~eligible_mask
-            open_px = np.where(ineligible, np.nan, open_px).astype(np.float32)
-            prices = np.where(ineligible[..., None, None], np.nan, prices).astype(np.float32)
-            volume = np.where(ineligible[..., None], np.nan, volume).astype(np.float32)
+            def array(key: str, dtype: type, shape: tuple[int, ...]) -> np.ndarray:
+                data = pack[key]
+                if data.dtype != dtype or data.shape != shape:
+                    raise ValueError(f"expected {key} {shape} {dtype.__name__}")
+                return np.asarray(data)
+
+            max_bars = array("max_bars", np.int16, (t_len,)).astype(np.int32)
+            open_px = array("open_px", np.float32, (t_len, n_len)).copy()
+            rel = pack["rel_ohlcvw"]
+            if rel.dtype != np.float16 or rel.ndim != 4 or rel.shape[:2] != (t_len, n_len) or rel.shape[-1] != 5:
+                raise ValueError("expected rel_ohlcvw (T, N, B, 5) float16")
+            b_len = int(rel.shape[2])
+            inferred_minutes = _infer_bar_minutes(b_len, bar_minutes)
+            if not np.all((max_bars >= 1) & (max_bars <= b_len)):
+                raise ValueError("max_bars outside [1, B]")
+
+            closed = np.arange(b_len)[None, :] >= max_bars[:, None]
+            prices = rel.astype(np.float32)
+            if np.any(np.any(np.isfinite(prices), axis=(1, 3)) & closed):
+                raise ValueError("finite price at or beyond max_bars")
+            if np.any(np.isinf(open_px)) or np.any(open_px <= 0) or np.any(np.isinf(prices)):
+                raise ValueError("invalid open_px or relative price")
+            if np.any(np.any(np.isfinite(prices), axis=(2, 3)) & np.isnan(open_px)):
+                raise ValueError("missing open_px for observed prices")
+
+            prices = (prices + np.float32(1.0)) * open_px[..., None, None]
+            if np.any(np.isinf(prices)) or np.any(prices <= 0):
+                raise ValueError("invalid reconstructed price")
+
+            o_arr, h_arr, l_arr, c_arr = prices[..., 0], prices[..., 1], prices[..., 2], prices[..., 3]
+            finite_ohlc = np.isfinite(o_arr) & np.isfinite(h_arr) & np.isfinite(l_arr) & np.isfinite(c_arr)
+            tol = np.float32(_OHLC_TOLERANCE_REL) * np.maximum(np.abs(h_arr), np.float32(1.0))
+            invalid_ohlc = finite_ohlc & (
+                (l_arr > o_arr + tol)
+                | (l_arr > c_arr + tol)
+                | (h_arr < o_arr - tol)
+                | (h_arr < c_arr - tol)
+                | (l_arr > h_arr + tol)
+            )
+            if np.any(invalid_ohlc):
+                raise ValueError("inconsistent reconstructed OHLC prices")
+
+            log1p_vol = array("log1p_vol", np.float16, (t_len, n_len, b_len))
+            volume = np.expm1(log1p_vol.astype(np.float32))
+            if np.any(np.isinf(volume)) or np.any(volume < 0):
+                raise ValueError("invalid volume")
+            volume = np.where(closed[:, None, :], np.nan, volume).astype(np.float32)
+
+            eligible_mask = _build_eligible_mask(dates, symbols)
+            if not np.all(eligible_mask):
+                ineligible = ~eligible_mask
+                open_px = np.where(ineligible, np.nan, open_px).astype(np.float32)
+                prices = np.where(ineligible[..., None, None], np.nan, prices).astype(np.float32)
+                volume = np.where(ineligible[..., None], np.nan, volume).astype(np.float32)
 
     return CompactPanel(
         dates=dates,
@@ -294,6 +336,7 @@ def load_compact_panel(
         eligible_mask=_freeze(eligible_mask),
         bar_minutes=inferred_minutes,
         sha256=digest,
+        catalog_name=catalog_name,
     )
 
 
