@@ -473,6 +473,70 @@ def test_exit_semantics_stop_before_target_be20_cooldown_and_no_backdate() -> No
     assert out_dl.exit_price_usd == pytest.approx(100.25)
 
 
+def test_short_side_exit_semantics_and_target_gap_calibration() -> None:
+    d = "2026-11-10"
+    p_short = _make_proposal(
+        proposal_id="sh1",
+        session_date=d,
+        symbol="NVDA",
+        direction=-1,
+        setup="RESISTANCE_REJECTION",
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=101.0,
+        target_price=99.0,
+        setup_noul=0.70,
+        stop_noul=0.70,
+    )
+
+    # 1) Short intrabar stop triggers when bar.high >= cur_stop even if bar.low < cur_stop.
+    bars_stop = _flat_bars(100.0)
+    bars_stop[11] = _make_bar(100.0, 101.10, 99.80, 100.20, 5_000.0)
+    out_stop, _ = simulate_proposal_outcome(p_short, bars_stop, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_stop is not None and out_stop.exit_reason == "STOP"
+    assert out_stop.exit_price_usd == pytest.approx(101.0)
+    assert out_stop.is_stop is True
+
+    # 2) Short intrabar target triggers when bar.low <= ext_tgt (98.5) even if bar.high > ext_tgt.
+    bars_tgt = _flat_bars(100.0)
+    bars_tgt[11] = _make_bar(100.0, 100.20, 98.40, 99.50, 5_000.0)
+    out_tgt, _ = simulate_proposal_outcome(p_short, bars_tgt, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_tgt is not None and out_tgt.exit_reason == "TARGET"
+    assert out_tgt.exit_price_usd == pytest.approx(98.5)
+
+    # 3) Short ambiguous bar touching both stop (high >= 101.0) and target (low <= 98.5) -> STOP wins.
+    bars_amb = _flat_bars(100.0)
+    bars_amb[11] = _make_bar(100.0, 101.20, 98.20, 99.00, 5_000.0)
+    out_amb, _ = simulate_proposal_outcome(p_short, bars_amb, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_amb is not None and out_amb.exit_reason == "STOP"
+    assert out_amb.exit_price_usd == pytest.approx(101.0)
+
+    # 4) Short TARGET_GAP settles at resting target and counts as TARGET (tbs10 == 1.0) in calibration diagnostics.
+    bars_tgap = _flat_bars(100.0)
+    bars_tgap[12] = _make_bar(98.0, 99.5, 97.5, 98.2, 5_000.0)
+    out_tgap, _ = simulate_proposal_outcome(p_short, bars_tgap, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_tgap is not None and out_tgap.exit_reason == "TARGET_GAP"
+    assert out_tgap.exit_price_usd == pytest.approx(98.5)
+    diag = compute_calibration_diagnostics({d: [p_short]}, {("NVDA", d): bars_tgap}, slippage_bps_per_side=0.0)
+    stats = diag["bySetup"]["RESISTANCE_REJECTION"]
+    assert stats["nResolved"] == 1
+    assert stats["tbs10"] == pytest.approx(1.0)
+    assert stats["hitTarget10"] == pytest.approx(1.0)
+    assert stats["calError"] == pytest.approx(0.30)
+
+    # 5) Short causal BE20 arms strictly after bar completion and triggers BE_STOP on bar.high >= be_stop next bar.
+    bars_be = _flat_bars(100.0)
+    bars_be[11] = _make_bar(100.0, 100.10, 99.70, 99.90, 5_000.0)  # +30bp favorable arms BE20 after bar 11
+    bars_be[12] = _make_bar(99.90, 100.00, 99.85, 99.92, 5_000.0)  # high hits 99.95 BE stop on bar 12
+    out_be, _ = simulate_proposal_outcome(
+        p_short, bars_be, slippage_bps_per_side=0.0, be_trigger_bps=20.0, be_buffer_bps=5.0
+    )
+    assert out_be is not None and out_be.exit_reason == "BE_STOP"
+    assert out_be.exit_minute == 12
+    assert out_be.is_stop is True
+    assert out_be.exit_price_usd == pytest.approx(99.95)
+
+
 def test_codex_review_regressions_risk_cap_incomplete_funding_and_cal_error() -> None:
     d = "2026-11-10"
     # 1) Risk multiplier > 1.0 MUST NOT push aggregate open risk above max_open_risk_bps ($3,000 on $100k).

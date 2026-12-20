@@ -710,13 +710,13 @@ def simulate_proposal_outcome(
                 exit_reason = "TARGET_GAP"
                 break
         # 3) Intrabar stop checked strictly before target on ambiguous bars.
-        if (d_sign == 1 and bar.low <= cur_stop) or (d_sign == -1 and bar.low >= cur_stop):
+        if (d_sign == 1 and bar.low <= cur_stop) or (d_sign == -1 and bar.high >= cur_stop):
             exit_price = cur_stop * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "BE_STOP" if be_armed else "STOP"
             break
         # 4) Intrabar target touch.
-        if (d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.high <= ext_tgt):
+        if (d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.low <= ext_tgt):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "TARGET"
@@ -843,7 +843,7 @@ def compute_calibration_diagnostics(
             )
             if o10 is None or s10 is not None or o15 is None or s15 is not None:
                 continue
-            hit10 = "STOP" if o10.is_stop else ("TARGET" if o10.exit_reason == "TARGET" else "TIME")
+            hit10 = "STOP" if o10.is_stop else ("TARGET" if o10.exit_reason in ("TARGET", "TARGET_GAP") else "TIME")
             rows.append(
                 {
                     "date": session_date,
