@@ -386,13 +386,13 @@ def test_post_cap_portfolio_limits_and_pending_exit_retry() -> None:
     closes = copy.deepcopy(session.closes)
     opens = copy.deepcopy(session.opens)
     volumes = copy.deepcopy(session.volumes)
-    for m in range(10, 20):
+    for m in range(10, 21):
         closes["AMD"][m] = 98.0
         opens["AMD"][m] = 98.0
-    for m in range(20, 35):
+    for m in range(21, 35):
         closes["NVDA"][m] = 97.0
         opens["NVDA"][m] = 97.0
-    volumes["AMD"][20] = 4.0  # 25% cap = 1 share at fill minute 21 (after min_hold_minutes=10)
+    volumes["AMD"][21] = 4.0  # 25% cap = 1 share at fill minute 22 (min_hold=10 from actual fill at 11)
 
     res = simulate_relative_value_session(
         date=session.date,
@@ -405,29 +405,29 @@ def test_post_cap_portfolio_limits_and_pending_exit_retry() -> None:
         session_length=60,
         slippage_bps_per_side=2.0,
     )
-    pos_21: dict[str, int] = {}
-    for f in res.fills:
-        if f.minute <= 21:
-            pos_21[f.symbol] = pos_21.get(f.symbol, 0) + f.delta_shares
-    gross_21 = sum(abs(sh * opens[sym][21]) for sym, sh in pos_21.items())
-    net_21 = sum(sh * opens[sym][21] for sym, sh in pos_21.items())
-    # AMD drifted up from $89,964 to $91,700 (after -1 share at $100) while short SMH is $90,000,
-    # so gross is already > $180,000 -> headroom gating blocks adding NVDA at minute 21.
-    assert gross_21 == 181_700.0
-    assert abs(net_21) <= policy.max_net_notional_usd + 1e-6
-    assert pos_21.get("NVDA", 0) == 0
-    amd_exit_21 = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 21)
-    assert amd_exit_21.delta_shares == -1
-    # Pending target weights retry at minute 22: finish AMD exit and enter NVDA within limits.
-    amd_retry = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 22 and f.reason == "rebalance")
-    assert amd_retry.delta_shares == -917
     pos_22: dict[str, int] = {}
     for f in res.fills:
         if f.minute <= 22:
             pos_22[f.symbol] = pos_22.get(f.symbol, 0) + f.delta_shares
     gross_22 = sum(abs(sh * opens[sym][22]) for sym, sh in pos_22.items())
-    assert gross_22 <= policy.max_gross_notional_usd + 1e-6
-    assert pos_22.get("NVDA", 0) > 0
+    net_22 = sum(sh * opens[sym][22] for sym, sh in pos_22.items())
+    # At minute 22, AMD exit is participation-capped to -1 share (leaving 917 * $100 = $91,700),
+    # while SMH closes completely because same-bar re-entry of slot 0 is blocked until exit executes.
+    assert gross_22 == 91_700.0
+    assert abs(net_22) <= policy.max_net_notional_usd + 1e-6
+    assert pos_22.get("NVDA", 0) == 0
+    amd_exit_22 = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 22)
+    assert amd_exit_22.delta_shares == -1
+    # Pending target weights retry at minute 23: finish AMD exit within limits.
+    amd_retry = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 23 and f.reason == "rebalance")
+    assert amd_retry.delta_shares == -917
+    pos_23: dict[str, int] = {}
+    for f in res.fills:
+        if f.minute <= 23:
+            pos_23[f.symbol] = pos_23.get(f.symbol, 0) + f.delta_shares
+    gross_23 = sum(abs(sh * opens[sym][23]) for sym, sh in pos_23.items())
+    assert gross_23 <= policy.max_gross_notional_usd + 1e-6
+    assert pos_23.get("AMD", 0) == 0
 
 
 def test_zero_volume_missing_flatten_prices_and_invalid_args() -> None:
@@ -643,7 +643,7 @@ def test_unknown_residual_max_hold_without_signals_and_delayed_fill_clock() -> N
     assert all(f.minute not in (26, 27) for f in miss_res.fills)
     assert next(f for f in miss_res.fills if f.symbol == "AMD" and f.delta_shares < 0).minute == 41
 
-    # 2. Benchmark outage from minute 20 onward still enforces max_hold_minutes=15 (exit at 26).
+    # 2. Benchmark outage from minute 20 onward still enforces max_hold_minutes=15 (filled at 11 -> exit at 27).
     outage_closes = copy.deepcopy(base.closes)
     outage_opens = copy.deepcopy(base.opens)
     for m in range(10, 20):
@@ -664,7 +664,7 @@ def test_unknown_residual_max_hold_without_signals_and_delayed_fill_clock() -> N
         slippage_bps_per_side=2.0,
     )
     outage_exit = next(f for f in outage_res.fills if f.symbol == "AMD" and f.delta_shares < 0)
-    assert outage_exit.minute == 26
+    assert outage_exit.minute == 27
     assert outage_exit.reason == "rebalance"
 
     # 3. Delayed fills (5m) keep inventory open until execution minute 25 so a +30% spike at 22 is marked.
@@ -690,7 +690,62 @@ def test_unknown_residual_max_hold_without_signals_and_delayed_fill_clock() -> N
         slippage_bps_per_side=2.0,
     )
     assert next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares > 0).minute == 15
-    assert next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares < 0).minute == 25
+    assert next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares < 0).minute == 30
     # AMD entered at 98 (918 shares) spikes to 130 ($119,340) while short SMH stays at $90,000 -> gross = $209,340.
     assert delayed_res.max_gross_notional_usd == 209_340.0
     assert delayed_res.max_symbol_notional_usd == 119_340.0
+
+
+def test_max_hold_exit_before_reentry_and_min_hold_starts_at_fill() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    base = _flat_session("2026-10-14", length=60, volume=50_000.0)
+
+    # 1. Persistent AMD lag with max_hold_minutes=15 exits at minute 27 before re-entering.
+    persist_closes = copy.deepcopy(base.closes)
+    persist_opens = copy.deepcopy(base.opens)
+    for m in range(10, 51):
+        persist_closes["AMD"][m] = 98.0
+        persist_opens["AMD"][m] = 98.0
+    persist_policy = RelativeValuePolicy(
+        **{**{f: getattr(policy, f) for f in policy.__slots__}, "max_hold_minutes": 15}
+    )
+    persist_res = simulate_relative_value_session(
+        date="2026-10-14",
+        policy=persist_policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=persist_closes,
+        signal_first_open=base.first_open,
+        exec_opens=persist_opens,
+        exec_volumes=base.volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    first_exit = next(f for f in persist_res.fills if f.symbol == "AMD" and f.delta_shares < 0)
+    assert first_exit.minute == 27
+    assert first_exit.reason == "rebalance"
+
+    # 2. Entry delayed by zero prior-bar volume through minute 23 -> actual fill at 25.
+    # Convergence at minute 25 must hold min_hold_minutes=10 from actual fill (exit at 36).
+    delayed_closes = copy.deepcopy(base.closes)
+    delayed_opens = copy.deepcopy(base.opens)
+    delayed_vols = copy.deepcopy(base.volumes)
+    for m in range(10, 25):
+        delayed_closes["AMD"][m] = 98.0
+        delayed_opens["AMD"][m] = 98.0
+        delayed_vols["AMD"][m] = 0.0
+    delayed_vols["AMD"][24] = 50_000.0
+    delayed_res = simulate_relative_value_session(
+        date="2026-10-15",
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=delayed_closes,
+        signal_first_open=base.first_open,
+        exec_opens=delayed_opens,
+        exec_volumes=delayed_vols,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    amd_entry = next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares > 0)
+    amd_exit = next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares < 0)
+    assert amd_entry.minute == 25
+    assert amd_exit.minute == 36

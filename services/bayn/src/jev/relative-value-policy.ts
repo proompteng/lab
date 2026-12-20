@@ -462,6 +462,8 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   const flattenMinute = Math.max(0, sessionLength - 2)
   const numTranches = policy.entryThresholdsBps.length
   const slots: (RelativeValueSlot | null)[] = Array.from({ length: numTranches }, () => null)
+  const slotFilledMinute: (number | null)[] = Array.from({ length: numTranches }, () => null)
+  const exitingSymbols = new Set<string>()
 
   const shares: Record<string, number> = {}
   for (const sym of allSyms) shares[sym] = 0
@@ -674,6 +676,13 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           const part = Math.abs(delta) / fillVol
           if (part > maxParticipationRate) maxParticipationRate = part
         }
+        if (delta > 0 && reason === 'rebalance') {
+          for (let k = 0; k < numTranches; k++) {
+            if (slots[k]?.symbol === sym && slotFilledMinute[k] === null) {
+              slotFilledMinute[k] = fillMinute
+            }
+          }
+        }
         fills.push({
           minute: fillMinute,
           symbol: sym,
@@ -686,6 +695,12 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
         })
       }
       shares[sym] = pos
+    }
+
+    for (const sym of exitingSymbols) {
+      if ((shares[sym] ?? 0) <= 0) {
+        exitingSymbols.delete(sym)
+      }
     }
 
     if (reason === 'rebalance') {
@@ -748,23 +763,34 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
     for (let k = 0; k < numTranches; k++) {
       const threshold = policy.entryThresholdsBps[k]!
       const cur = slots[k]
+      let exitedThisBar = false
       if (cur != null) {
-        const age = m - cur.entryMinute
+        const filledAt = slotFilledMinute[k]
         const hasLag = Object.hasOwn(lags, cur.symbol)
         const curLag = hasLag ? lags[cur.symbol]! : undefined
-        if (
-          (age >= policy.minHoldMinutes && curLag !== undefined && curLag <= policy.exitThresholdBps) ||
-          age >= policy.maxHoldMinutes
-        ) {
+        const convergenceExit =
+          filledAt !== null &&
+          m - filledAt >= policy.minHoldMinutes &&
+          curLag !== undefined &&
+          curLag <= policy.exitThresholdBps
+        const maxHoldExit =
+          filledAt !== null ? m - filledAt >= policy.maxHoldMinutes : m - cur.entryMinute >= policy.maxHoldMinutes
+        if (convergenceExit || maxHoldExit) {
           slots[k] = null
+          slotFilledMinute[k] = null
           changed = true
+          exitedThisBar = true
+          const stillActiveInOtherSlot = slots.some((s) => s?.symbol === cur.symbol)
+          if (!stillActiveInOtherSlot) {
+            exitingSymbols.add(cur.symbol)
+          }
         }
       }
-      if (allowNewEntries && slots[k] == null && eligibleSyms.length > 0) {
+      if (allowNewEntries && !exitedThisBar && slots[k] == null && eligibleSyms.length > 0) {
         const taken = policy.distinctSymbolsAcrossTranches
           ? new Set(slots.filter((s): s is RelativeValueSlot => s !== null).map((s) => s.symbol))
           : null
-        const candidates = taken === null ? eligibleSyms : eligibleSyms.filter((sym) => !taken.has(sym))
+        const candidates = eligibleSyms.filter((sym) => !exitingSymbols.has(sym) && (taken === null || !taken.has(sym)))
         if (candidates.length === 0) continue
         let bestSym = candidates[0]!
         let bestLag = lags[bestSym]!
@@ -782,6 +808,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
             entryMinute: m,
             beta: input.betas[bestSym] ?? 1,
           }
+          slotFilledMinute[k] = null
           changed = true
           rotations += 1
         }

@@ -374,18 +374,18 @@ describe('Jev relative-value policy', () => {
       firstOpens[sym] = 100
       betas[sym] = 1.0
     }
-    // Minute 10: AMD lags -> enter long AMD / short SMH at minute 11 (minHoldMinutes=10 -> eligible to exit at t=20).
-    for (let m = 10; m < 20; m++) {
+    // Minute 10: AMD lags -> fills at minute 11 (minHoldMinutes=10 from actual fill -> eligible to exit at m=21).
+    for (let m = 10; m < 21; m++) {
       closes['AMD']![m] = 98
       opens['AMD']![m] = 98
     }
-    // Minute 20: AMD recovers and NVDA lags deeply -> rotate AMD -> NVDA at fill minute 21,
-    // but cap AMD exit prior-bar volume (minute 20) to 4 shares (25% cap = 1 share).
-    for (let m = 20; m < 35; m++) {
+    // Minute 21: AMD recovers and NVDA lags deeply -> rotate AMD -> NVDA at fill minute 22,
+    // but cap AMD exit prior-bar volume (minute 21) to 4 shares (25% cap = 1 share).
+    for (let m = 21; m < 35; m++) {
       closes['NVDA']![m] = 97
       opens['NVDA']![m] = 97
     }
-    vols['AMD']![20] = 4
+    vols['AMD']![21] = 4
 
     const res = simulateCausalRelativeValueSession({
       date: '2026-10-05',
@@ -399,43 +399,43 @@ describe('Jev relative-value policy', () => {
       slippageBpsPerSide: 2,
     })
 
-    // Compute exact post-fill portfolio notional at minute 21 (after AMD capped exit + headroom-gated NVDA entry).
-    const posAt21: Record<string, number> = {}
-    for (const f of res.fills) {
-      if (f.minute <= 21) {
-        posAt21[f.symbol] = (posAt21[f.symbol] ?? 0) + f.deltaShares
-      }
-    }
-    let grossAt21 = 0
-    let netAt21 = 0
-    for (const [sym, sh] of Object.entries(posAt21)) {
-      const px = opens[sym]![21]!
-      const nt = sh * px
-      expect(Math.abs(nt)).toBeLessThanOrEqual(policy.maxSymbolNotionalUsd + 1e-6)
-      grossAt21 += Math.abs(nt)
-      netAt21 += nt
-    }
-    // AMD drifted up from $89,964 to $91,700 (after -1 share at $100) while short SMH is $90,000,
-    // so gross is already > $180,000 -> headroom gating MUST block adding any NVDA shares at minute 21!
-    expect(grossAt21).toBe(181_700)
-    expect(Math.abs(netAt21)).toBeLessThanOrEqual(policy.maxNetNotionalUsd + 1e-6)
-    expect(posAt21['NVDA'] ?? 0).toBe(0)
-    const amdExitAt21 = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 21)
-    expect(amdExitAt21?.deltaShares).toBe(-1)
-    // Incomplete exit must be retried on subsequent bars until flat before EOD.
-    const amdNextExit = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 22 && f.reason === 'rebalance')
-    expect(amdNextExit).toBeDefined()
-    expect(amdNextExit!.deltaShares).toBe(-917)
-    // Also verify NVDA enters once AMD frees headroom at minute 22, and gross right after minute 22 fills <= $180k!
+    // Compute exact post-fill portfolio notional at minute 22 (after AMD capped exit + headroom-gated NVDA entry).
     const posAt22: Record<string, number> = {}
     for (const f of res.fills) {
       if (f.minute <= 22) {
         posAt22[f.symbol] = (posAt22[f.symbol] ?? 0) + f.deltaShares
       }
     }
-    const grossAt22 = Object.entries(posAt22).reduce((acc, [sym, sh]) => acc + Math.abs(sh * opens[sym]![22]!), 0)
-    expect(grossAt22).toBeLessThanOrEqual(policy.maxGrossNotionalUsd + 1e-6)
-    expect(posAt22['NVDA'] ?? 0).toBeGreaterThan(0)
+    let grossAt22 = 0
+    let netAt22 = 0
+    for (const [sym, sh] of Object.entries(posAt22)) {
+      const px = opens[sym]![22]!
+      const nt = sh * px
+      expect(Math.abs(nt)).toBeLessThanOrEqual(policy.maxSymbolNotionalUsd + 1e-6)
+      grossAt22 += Math.abs(nt)
+      netAt22 += nt
+    }
+    // At minute 22, AMD exit is participation-capped to -1 share (leaving 917 * $100 = $91,700),
+    // while SMH closes completely (0 shares) because same-bar re-entry of slot 0 is blocked until exit executes.
+    expect(grossAt22).toBe(91_700)
+    expect(Math.abs(netAt22)).toBeLessThanOrEqual(policy.maxNetNotionalUsd + 1e-6)
+    expect(posAt22['NVDA'] ?? 0).toBe(0)
+    const amdExitAt22 = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 22)
+    expect(amdExitAt22?.deltaShares).toBe(-1)
+    // Incomplete exit must be retried on subsequent bars until flat before EOD.
+    const amdNextExit = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 23 && f.reason === 'rebalance')
+    expect(amdNextExit).toBeDefined()
+    expect(amdNextExit!.deltaShares).toBe(-917)
+    // Also verify post-fill gross stays strictly within limits once AMD finishes closing at minute 23.
+    const posAt23: Record<string, number> = {}
+    for (const f of res.fills) {
+      if (f.minute <= 23) {
+        posAt23[f.symbol] = (posAt23[f.symbol] ?? 0) + f.deltaShares
+      }
+    }
+    const grossAt23 = Object.entries(posAt23).reduce((acc, [sym, sh]) => acc + Math.abs(sh * opens[sym]![23]!), 0)
+    expect(grossAt23).toBeLessThanOrEqual(policy.maxGrossNotionalUsd + 1e-6)
+    expect(posAt23['AMD'] ?? 0).toBe(0)
   })
 
   test('treats zero or missing prior-bar volume as zero executable capacity', () => {
@@ -721,7 +721,7 @@ describe('Jev relative-value policy', () => {
     const amdExitMiss = missRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
     expect(amdExitMiss?.minute).toBe(41)
 
-    // 2. Benchmark outage from minute 20 onward MUST still enforce maxHoldMinutes=15 (entry at 10 -> exit signal at 25 -> fill at 26).
+    // 2. Benchmark outage from minute 20 onward MUST still enforce maxHoldMinutes=15 (filled at 11 -> exit signal at 26 -> fill at 27).
     const outage = mkBase()
     for (let m = 10; m < 20; m++) {
       outage.closes['AMD']![m] = 98
@@ -742,7 +742,7 @@ describe('Jev relative-value policy', () => {
       slippageBpsPerSide: 2,
     })
     const amdExitOutage = outageRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
-    expect(amdExitOutage?.minute).toBe(26)
+    expect(amdExitOutage?.minute).toBe(27)
     expect(amdExitOutage?.reason).toBe('rebalance')
 
     // 3. Delayed fills (delay=5m) MUST remain open until execution minute 25 so a +30% spike at minute 22 is marked!
@@ -764,13 +764,80 @@ describe('Jev relative-value policy', () => {
       sessionLength: len,
       slippageBpsPerSide: 2,
     })
-    // Entry signal at 10 -> fills at 15; exit signal at 20 -> fills at 25.
+    // Entry signal at 10 -> fills at 15; minHold=10 starts at fill 15 -> exit signal at 25 -> fills at 30.
     const amdEntryDelay = delayedRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares > 0)
     const amdExitDelay = delayedRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
     expect(amdEntryDelay?.minute).toBe(15)
-    expect(amdExitDelay?.minute).toBe(25)
+    expect(amdExitDelay?.minute).toBe(30)
     // AMD entered at 98 (918 shares) spikes to 130 ($119,340) while short SMH stays at $90,000 -> gross = $209,340!
     expect(delayedRes.maxGrossNotionalUsd).toBe(209_340)
     expect(delayedRes.maxSymbolNotionalUsd).toBe(119_340)
+  })
+
+  test('exits expired maxHold positions before re-entry and starts minHold at actual fill', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 60
+    const mkBase = () => {
+      const closes: Record<string, number[]> = {}
+      const opens: Record<string, number[]> = {}
+      const vols: Record<string, number[]> = {}
+      const firstOpens: Record<string, number> = {}
+      const betas: Record<string, number> = {}
+      for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+        closes[sym] = Array.from({ length: len }, () => 100)
+        opens[sym] = Array.from({ length: len }, () => 100)
+        vols[sym] = Array.from({ length: len }, () => 50_000)
+        firstOpens[sym] = 100
+        betas[sym] = 1.0
+      }
+      return { closes, opens, vols, firstOpens, betas }
+    }
+
+    // 1. Persistent AMD lag with maxHoldMinutes=15 MUST exit AMD at minute 27 before re-entering (not stay continuously held).
+    const persist = mkBase()
+    for (let m = 10; m < 51; m++) {
+      persist.closes['AMD']![m] = 98
+      persist.opens['AMD']![m] = 98
+    }
+    const persistRes = simulateCausalRelativeValueSession({
+      date: '2026-10-14',
+      policy: { ...policy, maxHoldMinutes: 15 },
+      betas: persist.betas,
+      signalCloses: persist.closes,
+      signalFirstOpen: persist.firstOpens,
+      execOpens: persist.opens,
+      execVolumes: persist.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    const firstAmdExit = persistRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    // Entry signal 10 -> fills at 11 -> maxHold 15m fires at m=26 -> exits at m=27!
+    expect(firstAmdExit?.minute).toBe(27)
+    expect(firstAmdExit?.reason).toBe('rebalance')
+
+    // 2. Entry delayed by zero prior-bar volume through minute 23 -> actual fill at minute 25.
+    // Convergence at minute 25 MUST NOT exit at minute 26 (minHoldMinutes=10 starts at minute 25 -> exits at 36).
+    const delayedFill = mkBase()
+    for (let m = 10; m < 25; m++) {
+      delayedFill.closes['AMD']![m] = 98
+      delayedFill.opens['AMD']![m] = 98
+      delayedFill.vols['AMD']![m] = 0
+    }
+    delayedFill.vols['AMD']![24] = 50_000
+    const delayedFillRes = simulateCausalRelativeValueSession({
+      date: '2026-10-15',
+      policy,
+      betas: delayedFill.betas,
+      signalCloses: delayedFill.closes,
+      signalFirstOpen: delayedFill.firstOpens,
+      execOpens: delayedFill.opens,
+      execVolumes: delayedFill.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    const amdEntry = delayedFillRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares > 0)
+    const amdExit = delayedFillRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    expect(amdEntry?.minute).toBe(25)
+    expect(amdExit?.minute).toBe(36)
   })
 })

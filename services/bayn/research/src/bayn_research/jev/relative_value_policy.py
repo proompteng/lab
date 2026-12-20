@@ -558,6 +558,8 @@ def simulate_relative_value_session(
     flatten_minute = max(0, session_length - 2)
     num_tranches = len(policy.entry_thresholds_bps)
     slots: list[tuple[str, int, float] | None] = [None] * num_tranches
+    slot_filled_minute: list[int | None] = [None] * num_tranches
+    exiting_symbols: set[str] = set()
     shares: dict[str, int] = {sym: 0 for sym in all_syms}
 
     gross_cash_flow = 0.0
@@ -763,6 +765,11 @@ def simulate_relative_value_session(
                     part = abs(delta) / fill_vol
                     if part > max_part:
                         max_part = part
+                if delta > 0 and reason == "rebalance":
+                    for k in range(num_tranches):
+                        sk = slots[k]
+                        if sk is not None and sk[0] == sym and slot_filled_minute[k] is None:
+                            slot_filled_minute[k] = fill_minute
                 fills.append(
                     FillRecord(
                         minute=fill_minute,
@@ -776,6 +783,10 @@ def simulate_relative_value_session(
                     )
                 )
             shares[sym] = pos
+
+        for sym in list(exiting_symbols):
+            if shares[sym] <= 0:
+                exiting_symbols.discard(sym)
 
         if reason == "rebalance":
             update_exposure_maxima(shares, prices)
@@ -823,28 +834,43 @@ def simulate_relative_value_session(
         changed = False
         for k, threshold in enumerate(policy.entry_thresholds_bps):
             cur = slots[k]
+            exited_this_bar = False
             if cur is not None:
                 sym_cur, ent_m, _ = cur
-                age = m - ent_m
+                filled_at = slot_filled_minute[k]
                 cur_lag = lags.get(sym_cur)
-                if (
-                    age >= policy.min_hold_minutes and cur_lag is not None and cur_lag <= policy.exit_threshold_bps
-                ) or age >= policy.max_hold_minutes:
+                convergence_exit = (
+                    filled_at is not None
+                    and m - filled_at >= policy.min_hold_minutes
+                    and cur_lag is not None
+                    and cur_lag <= policy.exit_threshold_bps
+                )
+                max_hold_exit = (
+                    (m - filled_at >= policy.max_hold_minutes)
+                    if filled_at is not None
+                    else (m - ent_m >= policy.max_hold_minutes)
+                )
+                if convergence_exit or max_hold_exit:
                     slots[k] = None
+                    slot_filled_minute[k] = None
                     changed = True
+                    exited_this_bar = True
+                    if not any(s is not None and s[0] == sym_cur for s in slots):
+                        exiting_symbols.add(sym_cur)
 
-            if allow_new_entries and slots[k] is None and eligible:
+            if allow_new_entries and not exited_this_bar and slots[k] is None and eligible:
                 if policy.distinct_symbols_across_tranches:
                     taken = {s[0] for s in slots if s is not None}
-                    candidates = [sym for sym in eligible if sym not in taken]
+                    candidates = [sym for sym in eligible if sym not in exiting_symbols and sym not in taken]
                 else:
-                    candidates = eligible
+                    candidates = [sym for sym in eligible if sym not in exiting_symbols]
                 if not candidates:
                     continue
                 # Deterministic tie-break matching TS ascending lexicographical order.
                 best_sym = min(candidates, key=lambda sym: (-lags[sym], sym))
                 if lags[best_sym] >= threshold:
                     slots[k] = (best_sym, m, betas.get(best_sym, 1.0))
+                    slot_filled_minute[k] = None
                     changed = True
                     rotations += 1
 
