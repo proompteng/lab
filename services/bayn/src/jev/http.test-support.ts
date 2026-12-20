@@ -8,7 +8,13 @@ import { HttpClient } from 'effect/http'
 
 import { JevClient, JevClientLive, JevError } from './client'
 import { JevFailure, prepareJevRequest } from './contract'
-import { JevHttpClientLive } from './http'
+import {
+  JevHttpClientLive,
+  jevProxyAgentOptions,
+  jevProxyKeepAliveMaxTimeoutMs,
+  jevProxyKeepAliveTimeoutMs,
+  jevProxyMaxConnections,
+} from './http'
 import { requestFixture, responseFixture } from './test-support'
 
 await test('sends fresh compressed JSON over a reused Node connection without caching answers', async () => {
@@ -169,5 +175,58 @@ await test('retains dispatcher acquisition failure in the typed redacted error c
     assert.equal(failure.failure, JevFailure.Transport)
     assert(failure.cause !== undefined)
     assert.equal(Redacted.value(failure.cause), cause)
+  }
+})
+
+await test('configures warm keep-alive timeouts and caps simultaneous HTTP/1.1 CONNECT tunnels at jevProxyMaxConnections', async () => {
+  const options = jevProxyAgentOptions('http://127.0.0.1:3128')
+  assert.equal(options.keepAliveTimeout, jevProxyKeepAliveTimeoutMs)
+  assert.equal(options.keepAliveMaxTimeout, jevProxyKeepAliveMaxTimeoutMs)
+  assert.equal(options.connections, jevProxyMaxConnections)
+
+  let activeConnects = 0
+  let maxActiveConnects = 0
+  let totalConnects = 0
+  const proxy = createServer()
+  proxy.on('connect', (_request, socket) => {
+    totalConnects += 1
+    activeConnects += 1
+    maxActiveConnects = Math.max(maxActiveConnects, activeConnects)
+    setTimeout(() => {
+      activeConnects -= 1
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    }, 30)
+  })
+  await new Promise<void>((resolve, reject) => {
+    proxy.once('error', reject)
+    proxy.listen(0, '127.0.0.1', resolve)
+  })
+  try {
+    const address = proxy.address()
+    if (address === null || typeof address === 'string') throw new Error('Proxy did not bind a TCP port')
+    const results = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* JevClient
+        return yield* Effect.all(
+          Array.from({ length: jevProxyMaxConnections + 4 }, () =>
+            client.evaluate(requestFixture, 1000).pipe(Effect.result),
+          ),
+          { concurrency: 'unbounded' },
+        )
+      }).pipe(
+        Effect.provide(JevClientLive(Redacted.make('local-test-key'), 1000)),
+        Effect.provide(
+          JevHttpClientLive(`http://127.0.0.1:${address.port}`, {
+            create: (uri) => new Undici.ProxyAgent({ ...jevProxyAgentOptions(uri), allowH2: false }),
+            destroy: (dispatcher) => dispatcher.destroy(),
+          }),
+        ),
+      ),
+    )
+    assert.equal(results.length, jevProxyMaxConnections + 4)
+    assert.equal(totalConnects, jevProxyMaxConnections + 4)
+    assert.equal(maxActiveConnects, jevProxyMaxConnections)
+  } finally {
+    await new Promise<void>((resolve, reject) => proxy.close((error) => (error ? reject(error) : resolve())))
   }
 })
