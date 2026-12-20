@@ -108,6 +108,8 @@ def test_policy_validation_and_preset_hashes() -> None:
     with pytest.raises(ValueError):
         VolatilityExpansionPolicy(max_position_weight=2.0, max_gross_weight=1.5)
     with pytest.raises(ValueError):
+        VolatilityExpansionPolicy(pwr_enabled=True, pwr_leg_weight=0.75, max_position_weight=0.50)
+    with pytest.raises(ValueError):
         VolatilityExpansionPolicy(max_same_direction_per_cluster=5, max_concurrent_positions=4)
     with pytest.raises(ValueError):
         VolatilityExpansionPolicy(pwr_pairs=8)
@@ -502,3 +504,27 @@ def test_mtm_drawdown_halt_preserves_last_mark_on_missing_sip_bar() -> None:
     summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
     assert summary.daily_results[-1].halted is False
     assert sorted(t.symbol for t in summary.trades) == ["AAPL", "MSFT"]
+
+
+def test_pwr_rev_enforces_cluster_limit_with_paired_admission() -> None:
+    days = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    # Both longs (AAPL, MSFT) and both shorts (TSLA, NFLX) are MEGACAP_TECH.
+    # With max_same_direction_per_cluster=1, only 1 pair (AAPL long vs TSLA short) may fill.
+    ov = {
+        "AAPL": {329: (100.0, 100.0, 92.0, 92.0, 100_000.0)},
+        "MSFT": {329: (100.0, 100.0, 94.0, 94.0, 100_000.0)},
+        "TSLA": {329: (100.0, 108.0, 100.0, 108.0, 100_000.0)},
+        "NFLX": {329: (100.0, 106.0, 100.0, 106.0, 100_000.0)},
+    }
+    days.append(_make_day("2026-10-03", base, overrides=ov))
+
+    policy = VolatilityExpansionPolicy(
+        orb_enabled=False,
+        pwr_enabled=True,
+        pwr_pairs=2,
+        max_concurrent_positions=4,
+        max_same_direction_per_cluster=1,
+    )
+    summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+    assert sorted((t.symbol, t.side) for t in summary.trades) == [("AAPL", 1), ("TSLA", -1)]

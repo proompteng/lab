@@ -157,6 +157,8 @@ class VolatilityExpansionPolicy:
             raise ValueError("max_position_weight must be finite and > 0")
         if self.max_position_weight > self.max_gross_weight:
             raise ValueError("max_position_weight cannot exceed max_gross_weight")
+        if self.pwr_enabled and self.pwr_leg_weight > self.max_position_weight:
+            raise ValueError("pwr_leg_weight cannot exceed max_position_weight")
         if (
             self.max_same_direction_per_cluster < 1
             or self.max_same_direction_per_cluster > self.max_concurrent_positions
@@ -241,7 +243,7 @@ REGT_INTRADAY_3X_50CAP_POLICY = VolatilityExpansionPolicy(
 REGT_INTRADAY_3X_2PAIR_POLICY = VolatilityExpansionPolicy(
     orb_risk_budget_bps=120.0,
     max_concurrent_positions=6,
-    max_position_weight=0.50,
+    max_position_weight=0.75,
     max_gross_weight=3.00,
     max_same_direction_per_cluster=4,
     pwr_pairs=2,
@@ -748,14 +750,43 @@ def run_chronological_replay(
                     ready_longs = _ready_pwr_legs(pwr_longs, 1, exec_bars, b)
                     ready_shorts = _ready_pwr_legs(pwr_shorts, -1, exec_bars, b)
                     free_slots = policy.max_concurrent_positions - len(open_positions)
-                    max_pairs = min(len(ready_longs), len(ready_shorts), free_slots // 2)
+                    max_pairs = free_slots // 2
+                    cluster_counts: dict[tuple[str, int], int] = {}
+                    for p in open_positions:
+                        key = (V52_CLUSTERS[p["symbol"]], p["side"])
+                        cluster_counts[key] = cluster_counts.get(key, 0) + 1
                     cur_gross = sum(p["notional"] for p in open_positions)
                     rem_gross = max(0.0, eq0 * policy.max_gross_weight - cur_gross)
-                    for pair_idx in range(max_pairs):
-                        l_leg, l_px, l_cap_sh = ready_longs[pair_idx]
-                        s_leg, s_px, s_cap_sh = ready_shorts[pair_idx]
+                    used_longs: set[str] = set()
+                    used_shorts: set[str] = set()
+                    admitted_pairs = 0
+                    for l_leg, l_px, l_cap_sh in ready_longs:
+                        if admitted_pairs >= max_pairs:
+                            break
+                        l_key = (V52_CLUSTERS[l_leg[2]], 1)
+                        if (
+                            l_leg[2] in used_longs
+                            or cluster_counts.get(l_key, 0) >= policy.max_same_direction_per_cluster
+                        ):
+                            continue
+                        chosen_short: tuple[tuple[int, int, str, int, float, float, int, str], float, int] | None = None
+                        for s_item in ready_shorts:
+                            s_leg, _s_px, _s_cap_sh = s_item
+                            s_key = (V52_CLUSTERS[s_leg[2]], -1)
+                            if (
+                                s_leg[2] in used_shorts
+                                or s_leg[2] == l_leg[2]
+                                or cluster_counts.get(s_key, 0) >= policy.max_same_direction_per_cluster
+                            ):
+                                continue
+                            chosen_short = s_item
+                            break
+                        if chosen_short is None:
+                            continue
+                        s_leg, s_px, s_cap_sh = chosen_short
                         pair_notional = min(
                             eq0 * policy.pwr_leg_weight,
+                            eq0 * policy.max_position_weight,
                             rem_gross / 2.0,
                             l_cap_sh * l_px,
                             s_cap_sh * s_px,
@@ -765,6 +796,12 @@ def run_chronological_replay(
                         if l_sh <= 0 or s_sh <= 0:
                             continue
                         rem_gross = max(0.0, rem_gross - (l_sh * l_px + s_sh * s_px))
+                        used_longs.add(l_leg[2])
+                        used_shorts.add(s_leg[2])
+                        s_key = (V52_CLUSTERS[s_leg[2]], -1)
+                        cluster_counts[l_key] = cluster_counts.get(l_key, 0) + 1
+                        cluster_counts[s_key] = cluster_counts.get(s_key, 0) + 1
+                        admitted_pairs += 1
                         for leg, px, sh in ((l_leg, l_px, l_sh), (s_leg, s_px, s_sh)):
                             _fill_b, decision_b, sym, side, atr_val, _score, hold_m, sleeve = leg
                             stop_bps = min(
