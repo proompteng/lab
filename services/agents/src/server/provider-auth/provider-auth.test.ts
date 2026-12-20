@@ -11,7 +11,9 @@ import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { readNested } from '../primitives'
 import {
   createProviderAdmissionHttpHandler,
+  createProviderAdmissionShutdownController,
   evaluateProviderAdmissionReview,
+  parseShutdownDrainMs,
   type AdmissionReview,
   type AdmissionWebhookDeps,
 } from './admission-webhook'
@@ -1686,5 +1688,150 @@ spec:
     )
     expect(mismatch.response?.allowed).toBe(false)
     expect(mismatch.response?.status?.message).toContain('spec.parameters.model does not match')
+  })
+})
+
+describe('provider admission graceful shutdown draining', () => {
+  it('flips /readyz to 503 during shutdown while /healthz and in-flight /validate complete cleanly', async () => {
+    const { kube } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    let releaseAuth!: () => void
+    const authGate = new Promise<void>((resolve) => {
+      releaseAuth = resolve
+    })
+    let authStarted!: () => void
+    const authStartedPromise = new Promise<void>((resolve) => {
+      authStarted = resolve
+    })
+    let releaseDrain!: () => void
+    const drainGate = new Promise<void>((resolve) => {
+      releaseDrain = resolve
+    })
+
+    const gatedAuthorizer: AgentProviderAuthorizer = {
+      async authorize(request, signal) {
+        if (request.resourceName === 'agy-ultra-inflight-allow') {
+          authStarted()
+          await authGate
+        }
+        return ofz.authorizer.authorize(request, signal)
+      },
+      revoke: ofz.authorizer.revoke,
+      checkReady: async () => {},
+    }
+
+    const stopCalls: Array<boolean | undefined> = []
+    const sleepCalls: number[] = []
+    let stoppedCount = 0
+    const shutdownController = createProviderAdmissionShutdownController({
+      drainGraceMs: 2_000,
+      sleep: async (ms) => {
+        sleepCalls.push(ms)
+        await drainGate
+      },
+      stopServer: async (closeActiveConnections) => {
+        stopCalls.push(closeActiveConnections)
+      },
+      log: () => {},
+      onStopped: () => {
+        stoppedCount += 1
+      },
+    })
+
+    const handler = createProviderAdmissionHttpHandler({
+      kube,
+      authorizer: gatedAuthorizer,
+      checkReady: async () => {},
+      isShuttingDown: shutdownController.isShuttingDown,
+    })
+
+    // Healthy before shutdown
+    expect((await handler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect((await handler(new Request('https://webhook.local/readyz'))).status).toBe(200)
+
+    // Start an in-flight authorized /validate request
+    const inFlightAllowPromise = handler(
+      new Request('https://webhook.local/validate', {
+        method: 'POST',
+        body: JSON.stringify(
+          review({
+            uid: 'shutdown-allow-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'agy-ultra-inflight-allow',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:greg' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'agy-ultra-inflight-allow', namespace: 'agents', uid: 'uid-shutdown-allow' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+        ),
+      }),
+    )
+    await authStartedPromise
+
+    // Trigger shutdown twice (e.g. SIGTERM followed by SIGINT)
+    const firstShutdown = shutdownController.shutdown()
+    const secondShutdown = shutdownController.shutdown()
+    expect(secondShutdown).toBe(firstShutdown)
+
+    // /readyz immediately returns 503 while /healthz remains 200 and stopServer has not run yet
+    const readyDuringDrain = await handler(new Request('https://webhook.local/readyz'))
+    expect(readyDuringDrain.status).toBe(503)
+    expect(await readyDuringDrain.text()).toBe('shutting down')
+    expect((await handler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect(stopCalls).toHaveLength(0)
+
+    // Unauthorized request during drain still fails closed with Ofz denial
+    const deniedResp = await handler(
+      new Request('https://webhook.local/validate', {
+        method: 'POST',
+        body: JSON.stringify(
+          review({
+            uid: 'shutdown-deny-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'agy-ultra-inflight-deny',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: 'oidc:mallory' },
+            object: {
+              apiVersion: 'agents.proompteng.ai/v1alpha1',
+              kind: 'AgentRun',
+              metadata: { name: 'agy-ultra-inflight-deny', namespace: 'agents', uid: 'uid-shutdown-deny' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+        ),
+      }),
+    )
+    expect(deniedResp.status).toBe(200)
+    expect(((await deniedResp.json()) as AdmissionReview).response?.allowed).toBe(false)
+
+    // Release in-flight authorized request and drain grace window
+    releaseAuth()
+    const allowResp = await inFlightAllowPromise
+    expect(allowResp.status).toBe(200)
+    expect(((await allowResp.json()) as AdmissionReview).response?.allowed).toBe(true)
+
+    releaseDrain()
+    await firstShutdown
+
+    expect(sleepCalls).toEqual([2_000])
+    expect(stopCalls).toEqual([false])
+    expect(stoppedCount).toBe(1)
+  })
+
+  it('parses and clamps AGENTS_PROVIDER_ADMISSION_SHUTDOWN_DRAIN_MS safely', () => {
+    expect(parseShutdownDrainMs(undefined)).toBe(2_000)
+    expect(parseShutdownDrainMs('')).toBe(2_000)
+    expect(parseShutdownDrainMs('   ')).toBe(2_000)
+    expect(parseShutdownDrainMs('not-a-number')).toBe(2_000)
+    expect(parseShutdownDrainMs('-100')).toBe(2_000)
+    expect(parseShutdownDrainMs('0')).toBe(0)
+    expect(parseShutdownDrainMs('3500.9')).toBe(3_500)
+    expect(parseShutdownDrainMs('99999')).toBe(15_000)
   })
 })
