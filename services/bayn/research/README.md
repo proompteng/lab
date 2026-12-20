@@ -181,8 +181,11 @@ uv run --directory services/bayn/research python -m bayn_research.intraday.lagge
 ```
 
 Use only a development panel prepared before joining realized outcomes; never load or supply protected historical data.
-The entire panel is rejected before scoring if any session open, close or label-availability timestamp
-reaches the canonical sealed holdout beginning 2024-01-02 UTC. This offline study is separate from
+Before scoring any session, the full panel (session `open`, `close`, and `labels_at`, plus nested decision, signal, and
+training clocks) is validated against both sealed holdout windows: `HOLDOUT_A` (`2017-01-01` UTC through
+`2018-12-31 23:59:59` `America/New_York` / `2019-01-01T05:00:00Z` exclusive) and `HOLDOUT_B` (`2024-01-02T00:00:00Z`
+onward). Mixed panels or panels spanning `HOLDOUT_A` are rejected atomically, and the CLI rejects non-canonical or
+sealed catalog SHA-256 digests before reading or JSON-decoding input bytes. This offline study is separate from
 operational PAPER observation; it must not train on prospective or protected session panels.
 All clocks are integer UTC nanoseconds,
 prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.

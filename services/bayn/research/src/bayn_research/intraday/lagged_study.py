@@ -3,18 +3,106 @@
 import argparse
 import json
 from dataclasses import asdict
-from datetime import date
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from ..data.dev_cube import CANONICAL_HOLDOUT_START, HoldoutLeakageError
+from ..harness._storage import SHA256
+from ..harness.catalog import CATALOG
 from .lagged import SECOND, WINDOW, Gap, Signal, cross_section
 from .lagged_replay import Candidate, Example, forecast, match_rejection, score
 
 _MODELS = ("ridge", "local", "context")
 _CONTEXT = ("SPY", "QQQ")
-_HOLDOUT_START_NS = (date.fromisoformat(CANONICAL_HOLDOUT_START) - date(1970, 1, 1)).days * 86400 * SECOND
+_NY = ZoneInfo("America/New_York")
+_HOLDOUT_A_START_NS = (date(2017, 1, 1) - date(1970, 1, 1)).days * 86400 * SECOND
+# 2019-01-01T00:00:00 EST (2019-01-01T05:00:00Z): keeps 2018-12-31 NY evening clocks inside HOLDOUT_A.
+_HOLDOUT_A_END_EXCLUSIVE_NS = int(datetime(2019, 1, 1, 0, 0, tzinfo=_NY).astimezone(UTC).timestamp()) * SECOND
+_HOLDOUT_B_START_NS = (date.fromisoformat(CANONICAL_HOLDOUT_START) - date(1970, 1, 1)).days * 86400 * SECOND
+_SEALED_CATALOG_SHA256: dict[str, str] = {entry.sha256: name for name, entry in CATALOG.items() if entry.sealed}
+
+
+def _check_clock_holdout(t: int) -> None:
+    if _HOLDOUT_A_START_NS <= t < _HOLDOUT_A_END_EXCLUSIVE_NS:
+        raise HoldoutLeakageError("lagged replay panel enters the sealed holdout (HOLDOUT_A 2017-2018)")
+    if t >= _HOLDOUT_B_START_NS:
+        raise HoldoutLeakageError("lagged replay panel enters the sealed holdout (HOLDOUT_B 2024-01-02 onward)")
+
+
+def _require_int_clock(value: object, *, label: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"expected integer {label} clock")
+    return value
+
+
+def _preflight_panel_clocks(days: list) -> None:
+    """Validate every session and nested clock before scoring any development session."""
+    min_clock: int | None = None
+    max_clock: int | None = None
+
+    def observe(raw: object, label: str) -> int:
+        nonlocal min_clock, max_clock
+        t = _require_int_clock(raw, label=label)
+        _check_clock_holdout(t)
+        if min_clock is None or t < min_clock:
+            min_clock = t
+        if max_clock is None or t > max_clock:
+            max_clock = t
+        return t
+
+    prev_close: int | None = None
+    prior_labels: list[int] = []
+    for i, day in enumerate(days):
+        if not isinstance(day, dict):
+            raise ValueError("expected session mapping")
+        op = observe(day["open"], "session")
+        end = observe(day["close"], "session")
+        labels_at = observe(day["labels_at"], "session")
+        if not 0 < op < end or (prev_close is not None and op <= prev_close):
+            raise ValueError("overlapping or unordered sessions")
+        if i >= 2 and prior_labels[i - 2] >= op:
+            raise ValueError("training labels were not available before fit")
+        prev_close = end
+        prior_labels.append(labels_at)
+
+        decisions = day.get("decisions")
+        if not isinstance(decisions, list):
+            raise ValueError("expected decisions list")
+        for row in decisions:
+            if not isinstance(row, dict):
+                raise ValueError("expected decision mapping")
+            observe(row["cut"], "decision")
+            observe(row["as_of"], "decision")
+            observe(row["created"], "decision")
+            signals = row.get("signals")
+            if not isinstance(signals, dict):
+                raise ValueError("expected signals mapping")
+            for sig in signals.values():
+                if not isinstance(sig, dict):
+                    raise ValueError("expected signal mapping")
+                observe(sig["cut_ns"], "signal")
+
+        training = day.get("training")
+        if not isinstance(training, list):
+            raise ValueError("expected training list")
+        for item in training:
+            if not isinstance(item, (list, tuple)) or len(item) != 2 or not isinstance(item[0], dict):
+                raise ValueError("expected training (attrs, label) pair")
+            attrs = item[0]
+            observe(attrs["open_ns"], "training")
+            observe(attrs["close_ns"], "training")
+            observe(attrs["cut_ns"], "training")
+
+    if (
+        min_clock is not None
+        and max_clock is not None
+        and min_clock < _HOLDOUT_A_END_EXCLUSIVE_NS
+        and max_clock >= _HOLDOUT_A_START_NS
+    ):
+        raise HoldoutLeakageError("lagged replay panel spans the sealed holdout (HOLDOUT_A 2017-2018)")
 
 
 def _candidates(row, universe):
@@ -124,20 +212,18 @@ def _score_day(day, universe, sessions, history):
 
 def walk_forward(panel: dict) -> list[dict]:
     """Forecast chronologically. A full session separates training from scoring."""
+    if not isinstance(panel, dict):
+        raise ValueError("expected panel mapping")
     universe = set(panel["universe"])
     if len(universe) < 5 or len(universe) != len(panel["universe"]) or universe.intersection(_CONTEXT):
         raise ValueError("expected distinct eligible equities excluding context")
     days = panel["sessions"]
-    if not days:
+    if not isinstance(days, list) or not days:
         raise ValueError("empty panel")
-    # Check the entire panel before scoring even the first development session.
+    # Check the entire panel (session and nested clocks, both holdout windows, and span)
+    # before scoring even the first development session.
     # A mixed panel is rejected, never truncated into a selectively scored cohort.
-    for day in days:
-        clocks = (day["open"], day["close"], day["labels_at"])
-        if not all(type(t) is int for t in clocks):
-            raise ValueError("expected integer session clocks")
-        if any(t >= _HOLDOUT_START_NS for t in clocks):
-            raise HoldoutLeakageError("lagged replay panel enters the sealed holdout")
+    _preflight_panel_clocks(days)
     opens = [day["open"] for day in days]
     history, results = [], []
     seen = set()
@@ -189,8 +275,16 @@ def main():
     parser.add_argument("panel", type=Path)
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if SHA256.fullmatch(args.sha256) is None:
+        raise ValueError("expected lowercase 64-hex --sha256 digest")
+    if args.sha256 in _SEALED_CATALOG_SHA256:
+        name = _SEALED_CATALOG_SHA256[args.sha256]
+        raise HoldoutLeakageError(f"refusing sealed catalog dataset {name!r} ({args.sha256})")
     payload = args.panel.read_bytes()
     digest = sha256(payload).hexdigest()
+    if digest in _SEALED_CATALOG_SHA256:
+        name = _SEALED_CATALOG_SHA256[digest]
+        raise HoldoutLeakageError(f"refusing sealed catalog dataset {name!r} ({digest})")
     if digest != args.sha256:
         raise ValueError("input digest mismatch")
     print(
