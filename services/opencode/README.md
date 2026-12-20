@@ -177,3 +177,7 @@ and native gateway tests, rendered manifests and the image's offline server/tool
 verification. Live acceptance additionally requires authenticated Tailscale use,
 Flamingo tool execution, ChatGPT login and inference, a real repository edit/test,
 restart persistence and the retained research migration proof.
+
+## Shared research
+
+The development server includes `orx-research`. Run `orx-research history bayn --query execution` to check prior work, or `orx-research tools` to see the evidence requirements. It uses the internal library even when the persistent checkout is on an older revision. The isolated Bayn worker has no network access to the library.
