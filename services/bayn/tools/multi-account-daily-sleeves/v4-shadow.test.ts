@@ -522,6 +522,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       revision: 'a'.repeat(40),
       lastMinute: 238,
       evaluatedTicks: 1,
+      missedDecisionWindows: 0,
       barExpected: 0,
       barMissing: 0,
       cuts: [],
@@ -635,6 +636,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       revision: 'a'.repeat(40),
       lastMinute: 28,
       evaluatedTicks: 1,
+      missedDecisionWindows: 0,
       barExpected: 0,
       barMissing: 0,
       cuts: [],
@@ -1176,6 +1178,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       revision: 'e'.repeat(40),
       lastMinute: 28,
       evaluatedTicks: 1,
+      missedDecisionWindows: 0,
       barExpected: 20,
       barMissing: 0,
       cuts: [],
@@ -1226,5 +1229,49 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     })
     expect(cut59.exits.some((e) => e.symbol === 'QQQ' && e.reason === 'OPPOSITE_BAND')).toBe(true)
     expect(cut59.entries.some((e) => e.symbol === 'SMH')).toBe(false)
+
+    // 3. Late-session outage recovery (bars fail all day until 15:58 ET / m=387):
+    //    single late catch-up tick skips every entry window -> missedDecisionWindows > 0 ->
+    //    evaluationComplete: false -> measureV4Shadow MUST reject (return null).
+    const flatPanel: Record<string, IntradayBar[]> = Object.fromEntries(
+      v4AllSymbols.map((sym) => [sym, Array.from({ length: 390 }, () => barAt(100))]),
+    )
+    const lateRecoveryMarket: V4ShadowMarket = {
+      revision: 'f'.repeat(40),
+      calendar: async () => calendar,
+      dailyOhlc: async () => equityDaily,
+      noiseHistory: async () => ({ dailyRows: noiseDaily, checkpointRows: noiseCheckpoints }),
+      bars: async (_day, symbols, afterMinute, throughMinute) => {
+        if (throughMinute < 387) throw new Error('Alpaca bars outage until 15:58 ET')
+        return Object.fromEntries(
+          symbols.map((sym) => [sym, flatPanel[sym]!.slice(afterMinute + 1, throughMinute + 1)]),
+        )
+      },
+      shortableAssets: async (symbols) => makeShortableAssets(symbols, utcInstantFromEpochMillis(lateHarness.getNow())),
+      indications: async () => ({}),
+      quotes: async () => ({}),
+      audit: async () => ({}),
+    }
+    const lateHandlers = v4ShadowHandlers(lateRecoveryMarket, [defaultV4ShadowVariant])
+    const lateHarness = createV4RestateHarness(lateHandlers, mondaySession.openMs - 30 * minuteMs)
+    await lateHandlers.ensureScheduled(lateHarness.ctx)
+    await lateHarness.runAllScheduled(closeTime(mondaySession) + 25 * minuteMs, 600)
+    const lateReceipt = await lateHandlers.dayReceipt(lateHarness.ctx, { session: '2026-12-21' })
+    expect(lateReceipt).not.toBeNull()
+    expect(lateReceipt!.evaluatedTicks).toBe(1)
+    expect(lateReceipt!.missedDecisionWindows).toBeGreaterThan(0)
+    expect(lateReceipt!.evaluationComplete).toBe(false)
+    expect(
+      measureV4Shadow(
+        'acct-1',
+        auditSession,
+        { netRealizedMicros: '0', alerts: [] },
+        {
+          strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+          nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
+        },
+        lateReceipt,
+      ),
+    ).toBeNull()
   })
 })

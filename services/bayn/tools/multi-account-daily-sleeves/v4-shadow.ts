@@ -424,6 +424,7 @@ export interface V4ShadowJournal {
   readonly revision: string
   readonly lastMinute: number
   readonly evaluatedTicks: number
+  readonly missedDecisionWindows: number
   readonly barExpected: number
   readonly barMissing: number
   readonly cuts: readonly {
@@ -490,6 +491,7 @@ export interface V4ShadowSessionReceipt {
   readonly revision: string
   readonly warmedUpBeforeOpen: boolean
   readonly evaluatedTicks: number
+  readonly missedDecisionWindows: number
   readonly evaluationComplete: boolean
   readonly auditComplete: boolean
   readonly auditedAt: string
@@ -1710,6 +1712,7 @@ export const finalizeV4ShadowSession = (input: {
   const reachedScheduleEnd = v4NextDueMinute(receiptDay, journal.lastMinute, journal, variants) === null
   const evaluationComplete =
     journal.evaluatedTicks > 0 &&
+    journal.missedDecisionWindows === 0 &&
     journal.barExpected > 0 &&
     journal.barMissing < journal.barExpected &&
     reachedScheduleEnd
@@ -1725,6 +1728,7 @@ export const finalizeV4ShadowSession = (input: {
     revision: journal.revision,
     warmedUpBeforeOpen: journal.warmedUpBeforeOpen,
     evaluatedTicks: journal.evaluatedTicks,
+    missedDecisionWindows: journal.missedDecisionWindows,
     evaluationComplete,
     auditComplete,
     auditedAt,
@@ -1767,6 +1771,7 @@ export const measureV4Shadow = (
       !receipt.warmedUpBeforeOpen ||
       !receipt.evaluationComplete ||
       receipt.evaluatedTicks <= 0 ||
+      receipt.missedDecisionWindows > 0 ||
       receipt.primary.sip.unresolvedExits > 0 ||
       receipt.primary.iex.unresolvedExits > 0 ||
       receipt.variants.some((variant) => variant.sip.unresolvedExits > 0 || variant.iex.unresolvedExits > 0) ||
@@ -2219,6 +2224,7 @@ export const v4ShadowHandlers = (
           revision: market.revision,
           lastMinute: -1,
           evaluatedTicks: 0,
+          missedDecisionWindows: 0,
           barExpected: 0,
           barMissing: 0,
           cuts: [],
@@ -2282,6 +2288,10 @@ export const v4ShadowHandlers = (
       // or the latest completed minute so an outage never stalls behind real time).
       const latestCompleted = Math.min(day.minutes - 2, Math.floor((now - day.openMs - barDelayMs) / minuteMs) - 1)
       const targetMinute = Math.max(nextMinute, latestCompleted)
+      let skippedDecisionWindows = 0
+      for (let m = nextMinute; m < targetMinute; m++) {
+        if (isEntryTickForVariants(day, m, journal, variants)) skippedDecisionWindows += 1
+      }
 
       // 6. Incremental 1-minute IEX bar fetch for all 20 symbols
       stage = 'bars'
@@ -2336,6 +2346,7 @@ export const v4ShadowHandlers = (
 
       journal = {
         ...journal,
+        missedDecisionWindows: journal.missedDecisionWindows + skippedDecisionWindows,
         barExpected: journal.barExpected + cov.expected,
         barMissing: journal.barMissing + cov.missing,
       }
