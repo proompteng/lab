@@ -914,5 +914,156 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     expect(v4TwoPairScaledVariant.sleeve2Turns[0]?.targetPairs).toBe(2)
     expect(v4StaggeredTwoPairVariant.sleeve2Turns).toHaveLength(2)
     expect(v4ShadowPolicy.hash).toMatch(/^[a-f0-9]{64}$/)
+
+    // Codex P2 regression: when an admitted entry has NO SIP exit quote (unresolvedExits = 1),
+    // measureV4Shadow MUST reject the receipt (return null) rather than treating it as $0 P&L.
+    const unresolvedSip = {
+      [sipAuditKey('QQQ', qqq.decidedAt)]: explicitSip[sipAuditKey('QQQ', qqq.decidedAt)]!,
+      [sipAuditKey('QQQ', qqq.exitDecidedAt!)]: null,
+    }
+    const incompleteExitReceipt = finalizeV4ShadowSession({
+      journal,
+      sipQuotes: unresolvedSip,
+      auditComplete: true,
+      nextOpenAt: utcInstantFromEpochMillis(tuesdaySession.openMs),
+      auditedAt: '2026-12-21T21:20:00.000Z',
+      variants: [defaultV4ShadowVariant],
+    })
+    expect(incompleteExitReceipt.primary.sip.filledLegs).toBe(1)
+    expect(incompleteExitReceipt.primary.sip.closedLegs).toBe(0)
+    expect(incompleteExitReceipt.primary.sip.unresolvedExits).toBe(1)
+    const auditSession: AuditSession = {
+      date: '2026-12-21',
+      dayStartAt: '2026-12-21T05:00:00.000Z',
+      asOf: '2026-12-21T21:25:00.000Z',
+      calendar: {
+        openAt: utcInstantFromEpochMillis(mondaySession.openMs),
+        closeAt: utcInstantFromEpochMillis(closeTime(mondaySession)),
+      },
+      expectedSession: null,
+      openingEquityMicros: '93000000000',
+      positionMarks: [],
+      openingPositions: [],
+      reconciliation: null,
+      entries: [],
+      orders: [],
+      fills: [],
+      controller: [],
+      market: { quotes: [], bars: [] },
+      postedFeeDebitMicros: '0',
+      pendingFees: 0,
+      missingFillEvents: 0,
+      unverifiedDecisions: 0,
+    }
+    expect(
+      measureV4Shadow(
+        'acct-1',
+        auditSession,
+        { netRealizedMicros: '0', alerts: [] },
+        {
+          strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+          nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
+        },
+        incompleteExitReceipt,
+      ),
+    ).toBeNull()
+  })
+
+  test('transient indications failure keeps panel and journal cursor aligned so retry continues session cleanly', async () => {
+    const priorSessions = makeTradingSessions(priorFifteenDates.map((date) => ({ date })))
+    const calendar = [...priorSessions, mondaySession, tuesdaySession]
+    const { equityDaily, noiseDaily, noiseCheckpoints } = buildPriorDailyAndNoise(priorSessions)
+    const panel: Record<string, IntradayBar[]> = {}
+    for (const sym of v4AllSymbols) {
+      const base = sym === 'QQQ' ? 500 : sym === 'SMH' ? 250 : sym === 'SPY' ? 600 : 120
+      // QQQ breaks out at 10:30 ET (m=59) after an initial transient indications failure at 10:00 ET (m=29)
+      panel[sym] = Array.from({ length: 390 }, (_, m) => barAt(sym === 'QQQ' && m >= 59 ? 506 : base))
+    }
+
+    let indicationCalls = 0
+    const market: V4ShadowMarket = {
+      revision: 'd'.repeat(40),
+      calendar: async () => calendar,
+      dailyOhlc: async () => equityDaily,
+      noiseHistory: async () => ({ dailyRows: noiseDaily, checkpointRows: noiseCheckpoints }),
+      bars: async (_day, symbols, afterMinute, throughMinute) =>
+        Object.fromEntries(symbols.map((sym) => [sym, panel[sym]!.slice(afterMinute + 1, throughMinute + 1)])),
+      shortableAssets: async (symbols) => makeShortableAssets(symbols, utcInstantFromEpochMillis(harness.getNow())),
+      indications: async (symbols) => {
+        indicationCalls += 1
+        if (indicationCalls === 1) {
+          throw new ShadowQuoteError({ reason: 'transport', message: 'Transient IEX indication timeout' })
+        }
+        return Object.fromEntries(
+          symbols.map((sym) => {
+            const m = Math.max(0, Math.min(389, Math.floor((harness.getNow() - mondaySession.openMs) / minuteMs) - 1))
+            const px = panel[sym]![m]!.close
+            return [
+              sym,
+              {
+                at: utcInstantFromEpochMillis(harness.getNow() - 500),
+                bid: px * 0.9999,
+                ask: px * 1.0001,
+                bidSize: 100,
+                askSize: 100,
+              },
+            ]
+          }),
+        )
+      },
+      quotes: async (symbols, afterMs) =>
+        Object.fromEntries(
+          symbols.map((sym) => {
+            const m = Math.max(0, Math.min(389, Math.floor((afterMs - mondaySession.openMs) / minuteMs) - 1))
+            const px = panel[sym]![m]!.close
+            return [
+              sym,
+              {
+                at: utcInstantFromEpochMillis(afterMs + 400),
+                bid: px * 0.9999,
+                ask: px * 1.0001,
+                bidSize: 100,
+                askSize: 100,
+              },
+            ]
+          }),
+        ),
+      audit: async (symbols, afterMs) =>
+        Object.fromEntries(
+          symbols.map((sym) => {
+            const m = Math.max(0, Math.min(389, Math.floor((afterMs - mondaySession.openMs) / minuteMs) - 1))
+            const px = panel[sym]![m]!.close
+            return [
+              sym,
+              {
+                at: utcInstantFromEpochMillis(afterMs + 200),
+                bid: px * 0.99995,
+                ask: px * 1.00005,
+                bidSize: 300,
+                askSize: 300,
+              },
+            ]
+          }),
+        ),
+    }
+
+    const handlers = v4ShadowHandlers(market, [defaultV4ShadowVariant])
+    const harness = createV4RestateHarness(handlers, mondaySession.openMs - 30 * minuteMs)
+    await handlers.ensureScheduled(harness.ctx)
+    await harness.runAllScheduled(closeTime(mondaySession) + 25 * minuteMs)
+
+    expect(indicationCalls).toBeGreaterThan(1)
+    const receipt = await handlers.dayReceipt(harness.ctx, { session: '2026-12-21' })
+    expect(receipt).not.toBeNull()
+    expect(receipt!.auditComplete).toBe(true)
+    expect(receipt!.primary.sip.closedLegs).toBeGreaterThanOrEqual(1)
+    expect(receipt!.primary.sip.closedLegs).toBe(receipt!.primary.sip.filledLegs)
+    expect(receipt!.primary.sip.unresolvedExits).toBe(0)
+    const journal = (await handlers.results(harness.ctx, { session: '2026-12-21' }))!.journal!
+    const qqq = journal.tickets.find((t) => t.symbol === 'QQQ')
+    expect(qqq).toBeDefined()
+    expect(qqq!.decidedMinute).toBe(59)
+    expect(qqq!.exitReason).toBe('TIMED_FLATTEN')
+    expect(qqq!.exitDecidedMinute).toBe(384)
   })
 })

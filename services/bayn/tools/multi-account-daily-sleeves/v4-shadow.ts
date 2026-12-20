@@ -446,6 +446,7 @@ export interface V4ShadowFeedMetrics {
   readonly proposedLegs: number
   readonly filledLegs: number
   readonly closedLegs: number
+  readonly unresolvedExits: number
   readonly collarMisses: number
   readonly missingQuotes: number
   readonly fillRateBps: number | null
@@ -1625,6 +1626,7 @@ const scoreTicketFeed = (
     proposedLegs,
     filledLegs,
     closedLegs,
+    unresolvedExits: filledLegs - closedLegs,
     collarMisses,
     missingQuotes,
     fillRateBps: proposedLegs === 0 ? null : Math.round((filledLegs * 10_000) / proposedLegs),
@@ -1745,6 +1747,9 @@ export const measureV4Shadow = (
       receipt.policy !== v4ShadowPolicy.hash ||
       !receipt.auditComplete ||
       !receipt.warmedUpBeforeOpen ||
+      receipt.primary.sip.unresolvedExits > 0 ||
+      receipt.primary.iex.unresolvedExits > 0 ||
+      receipt.variants.some((variant) => variant.sip.unresolvedExits > 0 || variant.iex.unresolvedExits > 0) ||
       session.pendingFees !== 0 ||
       session.missingFillEvents !== 0 ||
       session.unverifiedDecisions !== 0 ||
@@ -2273,14 +2278,10 @@ export const v4ShadowHandlers = (
       const packedPanel = await ctx.get<string>(panelKey(day.session))
       const priorPanel = packedPanel === null ? ({} satisfies Panel) : unpack<Panel>(packedPanel)
       const nextPanel = extendPanel(priorPanel, batch, journal.lastMinute + 1, targetMinute + 1)
-      ctx.set(panelKey(day.session), pack(nextPanel))
-      journal = {
-        ...journal,
-        barExpected: journal.barExpected + cov.expected,
-        barMissing: journal.barMissing + cov.missing,
-      }
 
-      // 7. Fetch live shortability + fresh indications ONLY on entry-eligible ticks
+      // 7. Fetch live shortability + fresh indications ONLY on entry-eligible ticks.
+      // Keep nextPanel in memory until all fallible pre-decision reads succeed so a transient
+      // asset/indication failure never leaves panel length ahead of journal.lastMinute.
       const shortSymbols = v4EntryShortCheckSymbols(day, targetMinute, journal, variants)
       let shortableAssets: Readonly<Record<string, V4AssetShortInfo>> = {}
       let indications: Quotes = {}
@@ -2312,10 +2313,18 @@ export const v4ShadowHandlers = (
         variants,
       })
 
-      // 8. If any entry or exit fired, freeze pending cut, sleep 12s, and mark on forward live IEX quotes
+      journal = {
+        ...journal,
+        barExpected: journal.barExpected + cov.expected,
+        barMissing: journal.barMissing + cov.missing,
+      }
+
+      // 8. Persist extended panel atomically with either pending cut or advanced journal cursor.
       const names = v4CutQuoteSymbols(cut)
       if (names.length > 0) {
         stage = 'forward-quotes'
+        ctx.set(panelKey(day.session), pack(nextPanel))
+        ctx.set(journalKey(day.session), journal)
         ctx.set('pending', cut)
         const end = Math.min(cut.at + quoteWindowMs, closeTime(day) - 1)
         const wait = end + 2_000 - (await ctx.date.now())
@@ -2337,6 +2346,7 @@ export const v4ShadowHandlers = (
         journal = settleV4ShadowCut(journal, cut, quotes)
         ctx.clear('pending')
       } else {
+        ctx.set(panelKey(day.session), pack(nextPanel))
         journal = {
           ...journal,
           lastMinute: targetMinute,

@@ -572,6 +572,7 @@ describe('overnight fee refresh', () => {
       proposedLegs: 6,
       filledLegs: 6,
       closedLegs: 6,
+      unresolvedExits: 0,
       collarMisses: 0,
       missingQuotes: 0,
       fillRateBps: 10_000,
