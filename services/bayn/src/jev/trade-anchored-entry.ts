@@ -65,6 +65,7 @@ export const TradeAnchoredEntryPolicySchema = Schema.Struct({
   maximumTradeAgeMs: PositiveSafeAgeMsSchema,
   maximumQuoteAgeMs: PositiveSafeAgeMsSchema,
   baselineFlatSpreadCapBps: Schema.optionalKey(SpreadCeilingBpsSchema),
+  allowTradeOutsideQuoteEnvelope: Schema.optionalKey(Schema.Boolean),
 }).check(
   Schema.makeFilter((policy) =>
     policy.baselineFlatSpreadCapBps === undefined ||
@@ -388,7 +389,7 @@ const evaluatePreBracketAnchor = (
     }
   }
 
-  if (tradePrice < bid || tradePrice > ask) {
+  if (policy.allowTradeOutsideQuoteEnvelope !== true && (tradePrice < bid || tradePrice > ask)) {
     return {
       admitted: false,
       rejectionReason: TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope,
@@ -499,7 +500,7 @@ const evaluateDecoded = (
   if (observation.side === TradeAnchoredEntrySide.Long) {
     const rawLimit = (anchor * (BPS + offsetBps)) / BPS
     const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'UP')
-    if (quantizedLimit > ask) {
+    if (ask >= anchor && quantizedLimit > ask) {
       entryLimit = quantizeInstrumentPriceMicros(observation.symbol, ask, 'DOWN')
       clampedToDisplayedQuote = true
     } else {
@@ -509,7 +510,7 @@ const evaluateDecoded = (
   } else {
     const rawLimit = (anchor * (BPS - offsetBps)) / BPS
     const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'DOWN')
-    if (quantizedLimit < bid) {
+    if (bid <= anchor && quantizedLimit < bid) {
       entryLimit = quantizeInstrumentPriceMicros(observation.symbol, bid, 'UP')
       clampedToDisplayedQuote = true
     } else {

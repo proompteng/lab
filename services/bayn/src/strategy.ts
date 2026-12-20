@@ -5,6 +5,7 @@ import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
 import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, type JevProtocol } from './jev/protocol'
+import { isJevProtocolV52 } from './jev/protocol-features'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
 import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
@@ -59,3 +60,6 @@ export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol =
   const parameters = runtime.definition.parameters
   return 'sharedProtocol' in parameters ? parameters.sharedProtocol : parameters
 }
+
+export const supportsConcurrentDisjointPositions = (runtime: StrategyRuntime): boolean =>
+  isIntradayAlphaRuntime(runtime) || isJevProtocolV52(strategyTradingProtocol(runtime))

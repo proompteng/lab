@@ -1,5 +1,5 @@
 import { hasCompleteObstructionWindow } from './target-obstruction'
-import { equityMacroContext } from './v47-equity-policy'
+import { equityMacroContext, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import { hasEquityShortProtocol, usesTimedAlphaFilter, hasCompositeEntryProtocol } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
@@ -827,6 +827,15 @@ const batchFromObservation = (
     if (manifest.candidateSymbols === undefined || manifest.candidateSymbols.length === 0)
       return yield* unavailable('Jev batch requires the complete recorded candidate universe')
     const index = signalIndexFor(snapshot)
+    const heldSymbols =
+      observation.portfolio.purpose === JevPurpose.Entry && observation.portfolio.concurrentDisjointPositions === true
+        ? new Set(
+            observation.portfolio.brokerState.positions
+              .filter((position) => BigInt(position.quantityAtoms) !== 0n)
+              .map((position) => position.symbol),
+          )
+        : undefined
+    const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -836,6 +845,17 @@ const batchFromObservation = (
           status: JevCandidatePlanStatus.Excluded,
         })
         candidates.push(candidate)
+        continue
+      }
+      if (concurrentCapacityReached || heldSymbols?.has(symbol) === true) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.ConcurrentPositionOccupied,
+          message: concurrentCapacityReached
+            ? 'Concurrent position capacity is already filled'
+            : 'Symbol is already held in an open concurrent position',
+        })
         continue
       }
       if (
@@ -895,7 +915,11 @@ const batchFromObservation = (
         if (quote !== undefined) {
           const entryExclusion =
             usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
-              ? yield* jevTradeAnchoredQuoteExclusion({ snapshot, symbol })
+              ? yield* jevTradeAnchoredQuoteExclusion({
+                  snapshot,
+                  symbol,
+                  policy: tradeAnchoredEntryPolicyForProtocol(protocol),
+                })
               : yield* jevEntryQuoteExclusion(quote)
           if (entryExclusion !== null) {
             candidates.push({
