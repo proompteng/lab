@@ -359,13 +359,14 @@ export const advancePositionProtection = (request: {
         }
       }
       let protection: ProtectionOrderState = { _tag: 'Absent' }
+      const exitRequested = request.closeDue || management._tag === 'Exit'
       if (new Set(open.map(({ intentId }) => intentId)).size > 1) {
         protection = { _tag: 'Overlapping' }
       } else if (open.length > 0) {
         const ownerId = open[0]?.intentId
         const owner =
           ownerId === undefined ? undefined : protective.find((record) => record.intent.intentId === ownerId)
-        let unexpectedBracketChild = false
+        let orphanBracket = false
         if (owner !== undefined && isBracketProtection(owner.intent.protection)) {
           const bracketParent = state.orders.find(
             (order) => order.clientOrderId === owner.intent.clientOrderId && order.parentBrokerOrderId === undefined,
@@ -374,33 +375,102 @@ export const advancePositionProtection = (request: {
             (candidate) => candidate.intentId === owner.intent.intentId && candidate.symbol === symbol,
           )
           const rawParent = rawBracketGroup?.parent.value
-          const rawProfit = rawParent?.legs?.find((leg) => leg.orderType === BrokerOrderType.Limit)
+          const openIds = new Set(open.map((order) => order.brokerOrderId))
+          const rawOpenLegs = (rawParent?.legs ?? []).filter((leg) => openIds.has(leg.brokerOrderId))
+          const rawProfit = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.Limit)
+          const rawStop = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.StopLimit)
           const openProfit = open.find(
             (order) => order.intentId === owner.intent.intentId && order.orderType === OrderType.Limit,
           )
           const bracketParentNotFilled =
             (bracketParent !== undefined && bracketParent.status !== OrderStatus.Filled) ||
             (rawParent !== undefined && rawParent.status !== BrokerOrderStatus.Filled)
-          const bracketProfitHeld =
-            (openProfit !== undefined && openProfit.status === OrderStatus.Pending) ||
-            (rawProfit !== undefined && rawProfit.status === BrokerOrderStatus.Held)
-          const allOpenLegsPending = open.every((order) => order.status === OrderStatus.Pending)
-          if (bracketProfitHeld || (bracketParentNotFilled && allOpenLegsPending)) {
+          const hasRawOpenLegs = rawParent !== undefined && rawOpenLegs.length === open.length
+          const rawProfitHeld = rawProfit?.status === BrokerOrderStatus.Held
+          const rawAllOpenLegsHeld = hasRawOpenLegs && rawOpenLegs.every((leg) => leg.status === BrokerOrderStatus.Held)
+          const rawLegPendingCancel = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingCancel)
+          const rawLegPendingReplace = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingReplace)
+          const rawProfitNonActivePending =
+            rawProfit !== undefined &&
+            !rawProfitHeld &&
+            rawProfit.status !== BrokerOrderStatus.New &&
+            rawProfit.status !== BrokerOrderStatus.PartiallyFilled &&
+            rawProfit.status !== BrokerOrderStatus.Accepted
+          const rawStopNonActivePending =
+            rawStop !== undefined &&
+            rawStop.status !== BrokerOrderStatus.Held &&
+            rawStop.status !== BrokerOrderStatus.New &&
+            rawStop.status !== BrokerOrderStatus.PartiallyFilled &&
+            rawStop.status !== BrokerOrderStatus.Accepted
+          if (rawProfitHeld || (bracketParentNotFilled && rawAllOpenLegsHeld)) {
             yield* Effect.logInfo('Held bracket orders are not active protection coverage').pipe(
               Effect.annotateLogs({
                 cycleId: cycle.identity.cycleId,
                 symbol,
                 intentId: owner.intent.intentId,
-                parentStatus: bracketParent?.status ?? rawParent?.status ?? 'missing',
-                profitStatus: openProfit?.status ?? rawProfit?.status ?? 'missing',
+                parentStatus: rawParent?.status ?? bracketParent?.status ?? 'missing',
+                profitStatus: rawProfit?.status ?? openProfit?.status ?? 'missing',
+                exitRequested,
               }),
             )
-            return wait('PROTECTION_AWAITING_RECONCILIATION')
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
+          } else if (bracketParentNotFilled) {
+            orphanBracket = true
+          } else if (rawLegPendingCancel) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo('Bracket protection leg has cancellation pending').pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  profitStatus: rawProfit?.status ?? 'missing',
+                  stopStatus: rawStop?.status ?? 'missing',
+                }),
+              )
+              return wait('PROTECTION_CANCEL_PENDING')
+            }
+          } else if (rawLegPendingReplace || rawProfitNonActivePending || rawStopNonActivePending) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo('Bracket protection leg has pending broker transition').pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  profitStatus: rawProfit?.status ?? 'missing',
+                  stopStatus: rawStop?.status ?? 'missing',
+                }),
+              )
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
+          } else if (!hasRawOpenLegs && openProfit?.status === OrderStatus.Pending) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo(
+                'Bracket take-profit has normalized Pending status without raw protection group evidence',
+              ).pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  parentStatus: rawParent?.status ?? bracketParent?.status ?? 'missing',
+                  profitStatus: openProfit.status,
+                }),
+              )
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
           }
-          unexpectedBracketChild = bracketParentNotFilled
         }
         const stop = open.find((order) => order.orderType === OrderType.StopLimit)
-        if (unexpectedBracketChild && owner !== undefined) {
+        if (orphanBracket && owner !== undefined) {
           protection = {
             _tag: 'Orphaned',
             intentId: owner.intent.intentId,

@@ -3,7 +3,7 @@ import { Effect, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
-import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { BrokerMutationError, MutationFailure, MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import {
   AssetClass,
@@ -33,6 +33,7 @@ import {
   Authority,
   IntentState,
   KillState,
+  MutationOutcome,
   OrderSide,
   OrderStatus,
   OrderType,
@@ -50,7 +51,9 @@ import type { StoredIntent } from '../execution/intents/domain'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import { canonicalHashV1Result } from '../hash'
 import { JevExitReason } from '../jev/exit'
-import { JevPositionStore } from '../jev/portfolio'
+import { JevPositionStore, JevPurpose, decodeJevPortfolio } from '../jev/portfolio'
+import { decidePositionProtection } from '../execution/position-protection'
+import { isIntradayAlphaExitPlan } from '../strategy/funded-exit-plan'
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
@@ -1388,5 +1391,863 @@ describe('partial-entry recovery, protection and bracket evidence end-to-end', (
       protection,
     )
     expect(Result.isFailure(normalizeFailure)).toBe(true)
+  })
+
+  test('P1: settled entry with held bracket legs cancels on closeDue and reaches Ready only after fresh reconciliation', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const t2 = utcInstantFromEpochMillis(Date.parse(t0) + 6_000)
+
+    const heldFilled = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Held, BrokerOrderStatus.Held],
+      includeFilledAt: true,
+    })
+    const normalizedHeld = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t1, heldFilled, entryIntent, protection),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalizedHeld.positions.positions.map((e) => e.position),
+      normalizedHeld.orderEvents.map((e) => e.order),
+      normalizedHeld.protectionGroups,
+    )
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+    const cancels: string[] = []
+
+    const closeDueOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+                Effect.sync(() => {
+                  cancels.push(`${owner}:${brokerOrderId}`)
+                  return {
+                    _tag: 'Accepted',
+                    phase: 'Fresh',
+                    receipt: {
+                      command: {
+                        intentId: owner,
+                        accountId: f.cycle.identity.accountId,
+                        brokerOrderId,
+                        requestedAt: t1,
+                      },
+                      requestHash: 'a'.repeat(64),
+                      evidence: {
+                        requestId: 'cancel-held-close-due',
+                        status: 204,
+                        contentHash: 'b'.repeat(64),
+                        observedAt: t1,
+                      },
+                    },
+                  } as const
+                }),
+            } as never,
+          },
+          closeDue: true,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must cancel held bracket before committing any close or duplicate OCO'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(cancels).toEqual([`${entryIntent.intentId}:${heldFilled.profit.brokerOrderId}`])
+    expect(closeDueOutcome._tag).toBe('PostMutationReconciliation')
+
+    // After fresh reconciliation confirms both held children are canceled, Ready proceeds to exact residual close.
+    const canceledAfterCloseDue = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t2,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Canceled, BrokerOrderStatus.Canceled],
+      includeFilledAt: true,
+      includeCanceledAt: true,
+    })
+    const normalizedCanceled = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t2, canceledAfterCloseDue, entryIntent, protection),
+    )
+    const freshReconciliation = exactReconciliation(
+      f.reconciliation,
+      t2,
+      normalizedCanceled.positions.positions.map((e) => e.position),
+      normalizedCanceled.orderEvents.map((e) => e.order),
+      normalizedCanceled.protectionGroups,
+    )
+    const readyOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t2))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation: freshReconciliation,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: true,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO on closeDue'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(readyOutcome).toEqual({ _tag: 'Ready' })
+  })
+
+  test('P1: settled entry with held bracket legs cancels on triggered exit and never suppresses IEX stop as Armed', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const t2 = utcInstantFromEpochMillis(Date.parse(t0) + 6_000)
+    const target = f.document.strategyDecision
+    if (target?.schemaVersion !== 'bayn.intraday-alpha-target.v2') {
+      throw new Error('Expected intraday alpha target v2 fixture')
+    }
+    const basePlan = target.exitPolicy.plans[entryIntent.symbol]
+    if (basePlan === undefined || !isIntradayAlphaExitPlan(basePlan)) {
+      throw new Error('Expected intraday alpha exit plan')
+    }
+    const entryPriceMicros = BigInt(entryIntent.limitPriceMicros)
+    const entryPrice = Number(entryPriceMicros) / 1_000_000
+    const { planId: _ignoredPlanId, ...baseLevelMaterial } = basePlan.levels
+    const nextLevelMaterial = {
+      ...baseLevelMaterial,
+      fillAnchored: {
+        stopBps: 200,
+        collarBps: 100,
+        profitBps: 1500 as const,
+        bandMultiplier: 1.4 as const,
+        sessionOpen: entryPrice,
+        previousClose: entryPrice,
+        checkpointSwings: {},
+      },
+    }
+    const fillAnchoredDoc: typeof f.document = {
+      ...f.document,
+      strategyDecision: {
+        ...target,
+        schemaVersion: 'bayn.intraday-alpha-target.v3',
+        exitPolicy: {
+          ...target.exitPolicy,
+          plans: {
+            ...target.exitPolicy.plans,
+            [entryIntent.symbol]: {
+              ...basePlan,
+              levels: {
+                ...nextLevelMaterial,
+                planId: Result.getOrThrow(canonicalHashV1Result(nextLevelMaterial)),
+              },
+            },
+          },
+        },
+      } as unknown as NonNullable<typeof f.document.strategyDecision>,
+    }
+
+    const heldFilled = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Held, BrokerOrderStatus.Held],
+      includeFilledAt: true,
+    })
+    const normalizedHeld = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t1, heldFilled, entryIntent, protection),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalizedHeld.positions.positions.map((e) => e.position),
+      normalizedHeld.orderEvents.map((e) => e.order),
+      normalizedHeld.protectionGroups,
+    )
+    const managedPortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Manage,
+        brokerState: reconciliation.brokerState,
+        entryDecisionHash: fillAnchoredDoc.contentHash,
+        exitPolicy: (fillAnchoredDoc.strategyDecision as typeof target).exitPolicy,
+        protectionIntentIds: [entryIntent.intentId],
+        exitRequestedAt: t1,
+        profitExitRequested: false,
+        entryIntentIds: [entryIntent.intentId],
+        entryFills: [
+          {
+            schemaVersion: 'bayn.fill.v2',
+            accountId: f.cycle.identity.accountId,
+            fillId: 'held-exit-entry-fill',
+            brokerOrderId: heldFilled.parent.brokerOrderId,
+            clientOrderId: entryIntent.clientOrderId,
+            intentId: entryIntent.intentId,
+            symbol: entryIntent.symbol,
+            side: OrderSide.Buy,
+            quantityAtoms: entryIntent.quantityAtoms,
+            priceAtoms: (entryPriceMicros * 1_000n).toString(),
+            feeMicros: '0',
+            occurredAt: t0,
+          },
+        ],
+        entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+        protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+      }),
+    )
+    if (managedPortfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+    const cancels: Array<{ readonly owner: string; readonly brokerOrderId: string; readonly reason?: JevExitReason }> =
+      []
+
+    const exitOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: fillAnchoredDoc.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: fillAnchoredDoc,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              cancelProtectionOrder: (
+                owner: string,
+                brokerOrderId: string,
+                exitTarget?: { readonly reason: JevExitReason },
+              ) =>
+                Effect.sync(() => {
+                  cancels.push({
+                    owner,
+                    brokerOrderId,
+                    ...(exitTarget === undefined ? {} : { reason: exitTarget.reason }),
+                  })
+                  return {
+                    _tag: 'Accepted',
+                    phase: 'Fresh',
+                    receipt: {
+                      command: {
+                        intentId: owner,
+                        accountId: f.cycle.identity.accountId,
+                        brokerOrderId,
+                        requestedAt: t1,
+                      },
+                      requestHash: 'a'.repeat(64),
+                      evidence: {
+                        requestId: 'cancel-held-triggered-exit',
+                        status: 204,
+                        contentHash: 'b'.repeat(64),
+                        observedAt: t1,
+                      },
+                    },
+                  } as const
+                }),
+            } as never,
+          },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO on triggered exit'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(managedPortfolio) }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(cancels).toEqual([
+      {
+        owner: entryIntent.intentId,
+        brokerOrderId: heldFilled.profit.brokerOrderId,
+        reason: JevExitReason.ProtectionReleased,
+      },
+    ])
+    expect(exitOutcome._tag).toBe('PostMutationReconciliation')
+
+    // After fresh reconciliation confirms legs are canceled, returns Ready with the exitTarget.
+    const canceledAfterExit = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t2,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Canceled, BrokerOrderStatus.Canceled],
+      includeFilledAt: true,
+      includeCanceledAt: true,
+    })
+    const normalizedCanceled = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t2, canceledAfterExit, entryIntent, protection),
+    )
+    const freshReconciliation = exactReconciliation(
+      f.reconciliation,
+      t2,
+      normalizedCanceled.positions.positions.map((e) => e.position),
+      normalizedCanceled.orderEvents.map((e) => e.order),
+      normalizedCanceled.protectionGroups,
+    )
+    const freshPortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...managedPortfolio,
+        brokerState: freshReconciliation.brokerState,
+      }),
+    )
+    if (freshPortfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const readyAfterCancel = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t2))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: fillAnchoredDoc.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: fillAnchoredDoc,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation: freshReconciliation,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO after triggered exit cancel'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(freshPortfolio) }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(readyAfterCancel._tag).toBe('Ready')
+    if (readyAfterCancel._tag === 'Ready') {
+      expect(readyAfterCancel.exitTarget?.reason).toBe(JevExitReason.ProtectionReleased)
+    }
+
+    // Even a wide single-sided IEX quote must never suppress cancellation of Orphaned (held) bracket legs.
+    const { plan: longPlan, target: wideIexTarget } = buildLongStopTarget((bid, stopPrice) => ({
+      bidPrice: Math.min(bid, stopPrice - 0.1),
+      askPrice: stopPrice + 0.15,
+    }))
+    expect(
+      decidePositionProtection({
+        plan: longPlan,
+        entry: { _tag: 'Settled' },
+        quantityAtoms: BigInt(longPlan.maximumQuantityAtoms),
+        protection: { _tag: 'Orphaned', intentId: entryIntent.intentId, bracketOwner: true },
+        exitDue: false,
+        exitTarget: wideIexTarget,
+        observedAt: t1,
+      }),
+    ).toEqual({ _tag: 'CancelProtection', intentId: entryIntent.intentId })
+  })
+
+  test('P1 + outage: held bracket cancellation during broker outage waits fail-closed and recovers to Ready', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const t2 = utcInstantFromEpochMillis(Date.parse(t0) + 3_000)
+    const t3 = utcInstantFromEpochMillis(Date.parse(t0) + 6_000)
+
+    const heldFilled = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Held, BrokerOrderStatus.Held],
+      includeFilledAt: true,
+    })
+    const normalizedHeld = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t1, heldFilled, entryIntent, protection),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalizedHeld.positions.positions.map((e) => e.position),
+      normalizedHeld.orderEvents.map((e) => e.order),
+      normalizedHeld.protectionGroups,
+    )
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+
+    const runCloseDue = (
+      at: string,
+      facts: ReconciliationPassResult,
+      capability: Parameters<typeof advancePositionProtection>[0]['capability'],
+    ) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(at))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: f.cycle.identity.accountId,
+              authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: f.strategy,
+            },
+            cycle: f.cycle,
+            document: f.document,
+            protocol: f.policy.sharedProtocol,
+            policy: f.riskPolicy,
+            reconciliation: facts,
+            capability,
+            closeDue: true,
+            closeExpiresAt: f.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+            protectionForCycle: () => Effect.succeed([terminalEntry]),
+            commitClosing: () => Effect.die('must not arm duplicate OCO during outage cancellation'),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: unexpected }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+    // 1. RecoveryOnly capability during outage -> waits without canceling.
+    expect(await runCloseDue(t1, reconciliation, { _tag: 'RecoveryOnly' })).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'PROTECTION_CANCEL_PENDING' },
+    })
+
+    // 2. Ambiguous broker outage on cancelProtectionOrder -> fails closed to PROTECTION_CANCEL_PENDING.
+    expect(
+      await runCloseDue(t1, reconciliation, {
+        _tag: 'Mutation',
+        executionProgram: {
+          cancelProtectionOrder: () =>
+            Effect.fail(
+              new BrokerMutationError({
+                operation: MutationOperation.Cancel,
+                failure: MutationFailure.Unknown,
+                outcome: MutationOutcome.Unknown,
+                message: 'simulated broker outage during held bracket cancel',
+              }),
+            ),
+        } as never,
+      }),
+    ).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'PROTECTION_CANCEL_PENDING' },
+    })
+
+    // 3. Broker reports PendingCancel with durable accepted receipt -> waits for publication.
+    const pendingCancelBracket = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t2,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.PendingCancel, BrokerOrderStatus.Held],
+      includeFilledAt: true,
+    })
+    const normalizedPendingCancel = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t2, pendingCancelBracket, entryIntent, protection),
+    )
+    const pendingCancelRecon = exactReconciliation(
+      f.reconciliation,
+      t2,
+      normalizedPendingCancel.positions.positions.map((e) => e.position),
+      normalizedPendingCancel.orderEvents.map((e) => e.order),
+      normalizedPendingCancel.protectionGroups,
+    )
+    expect(
+      await runCloseDue(t2, pendingCancelRecon, {
+        _tag: 'Mutation',
+        executionProgram: {
+          cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+            Effect.succeed({
+              _tag: 'Accepted',
+              phase: 'Durable',
+              receipt: {
+                command: { intentId: owner, accountId: f.cycle.identity.accountId, brokerOrderId, requestedAt: t2 },
+                requestHash: 'a'.repeat(64),
+                evidence: {
+                  requestId: 'durable-pending-cancel',
+                  status: 204,
+                  contentHash: 'b'.repeat(64),
+                  observedAt: t2,
+                },
+              },
+            } as const),
+        } as never,
+      }),
+    ).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t2, waitReason: 'PROTECTION_PUBLICATION_PENDING' },
+    })
+
+    // 4. Fresh cancel accepted -> PostMutationReconciliation -> fresh Canceled recon -> Ready.
+    const freshCancelOut = await runCloseDue(t2, pendingCancelRecon, {
+      _tag: 'Mutation',
+      executionProgram: {
+        cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+          Effect.succeed({
+            _tag: 'Accepted',
+            phase: 'Fresh',
+            receipt: {
+              command: { intentId: owner, accountId: f.cycle.identity.accountId, brokerOrderId, requestedAt: t2 },
+              requestHash: 'a'.repeat(64),
+              evidence: {
+                requestId: 'fresh-cancel-after-outage',
+                status: 204,
+                contentHash: 'b'.repeat(64),
+                observedAt: t2,
+              },
+            },
+          } as const),
+      } as never,
+    })
+    expect(freshCancelOut._tag).toBe('PostMutationReconciliation')
+
+    const canceledAfterOutage = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t3,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Canceled, BrokerOrderStatus.Canceled],
+      includeFilledAt: true,
+      includeCanceledAt: true,
+    })
+    const normalizedCanceled = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t3, canceledAfterOutage, entryIntent, protection),
+    )
+    const canceledRecon = exactReconciliation(
+      f.reconciliation,
+      t3,
+      normalizedCanceled.positions.positions.map((e) => e.position),
+      normalizedCanceled.orderEvents.map((e) => e.order),
+      normalizedCanceled.protectionGroups,
+    )
+    expect(
+      await runCloseDue(t3, canceledRecon, {
+        _tag: 'Mutation',
+        executionProgram: { cancelProtectionOrder: unexpected } as never,
+      }),
+    ).toEqual({ _tag: 'Ready' })
+
+    // 5. Stale broker observation (>60s) with closeDue: false never cancels or treats held legs as Armed.
+    const staleNow = utcInstantFromEpochMillis(Date.parse(t1) + maxBrokerAgeMs + 1_000)
+    const staleOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(staleNow))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation: {
+            ...reconciliation,
+            brokerState: {
+              ...reconciliation.brokerState,
+              reconciliation: {
+                ...reconciliation.brokerState.reconciliation,
+                status: ReconciliationStatus.Discrepancy,
+              },
+            },
+          },
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO on stale broker observation'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(staleOutcome).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: staleNow, waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+    })
+  })
+
+  test('P2: raw bracket leg status distinguishes Held from Accepted, PendingNew, PendingCancel, PendingReplace, and missing raw group', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+
+    const runCase = async (params: {
+      readonly profitStatus: BrokerOrderStatus
+      readonly stopStatus?: BrokerOrderStatus
+      readonly omitProtectionGroups?: boolean
+      readonly closeDue: boolean
+      readonly cancelCalls: string[]
+    }) => {
+      const fixture = makeBracketFixture({
+        accountId: f.cycle.identity.accountId,
+        intent: entryIntent,
+        protection,
+        createdAt: t0,
+        observedAt: t1,
+        shares: totalShares,
+        filled: totalShares,
+        status: BrokerOrderStatus.Filled,
+        legStatuses: [params.profitStatus, params.stopStatus ?? BrokerOrderStatus.Held],
+        includeFilledAt: true,
+      })
+      const normalized = Result.getOrThrow(
+        normalizeBracketSnapshot(f.cycle.identity.accountId, t1, fixture, entryIntent, protection),
+      )
+      const normalizedProfit = normalized.orderEvents.find(
+        (e) => e.order.brokerOrderId === fixture.profit.brokerOrderId,
+      )
+      expect(normalizedProfit?.order.status).toBe(OrderStatus.Pending)
+      const reconciliation = exactReconciliation(
+        f.reconciliation,
+        t1,
+        normalized.positions.positions.map((e) => e.position),
+        normalized.orderEvents.map((e) => e.order),
+        params.omitProtectionGroups === true ? undefined : normalized.protectionGroups,
+      )
+      const outcome = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t1))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: f.cycle.identity.accountId,
+              authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: f.strategy,
+            },
+            cycle: f.cycle,
+            document: f.document,
+            protocol: f.policy.sharedProtocol,
+            policy: f.riskPolicy,
+            reconciliation,
+            capability: {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+                  Effect.sync(() => {
+                    params.cancelCalls.push(`${owner}:${brokerOrderId}`)
+                    return {
+                      _tag: 'Accepted',
+                      phase: 'Fresh',
+                      receipt: {
+                        command: {
+                          intentId: owner,
+                          accountId: f.cycle.identity.accountId,
+                          brokerOrderId,
+                          requestedAt: t1,
+                        },
+                        requestHash: 'a'.repeat(64),
+                        evidence: {
+                          requestId: `cancel-${params.profitStatus}`,
+                          status: 204,
+                          contentHash: 'b'.repeat(64),
+                          observedAt: t1,
+                        },
+                      },
+                    } as const
+                  }),
+              } as never,
+            },
+            closeDue: params.closeDue,
+            closeExpiresAt: f.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+            protectionForCycle: () => Effect.succeed([terminalEntry]),
+            commitClosing: () => Effect.die('must not arm duplicate OCO'),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: unexpected }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { fixture, outcome }
+    }
+
+    // Accepted (normalized Pending) with filled parent and held stop is valid active Armed coverage.
+    const acceptedCancels: string[] = []
+    const acceptedHold = await runCase({
+      profitStatus: BrokerOrderStatus.Accepted,
+      closeDue: false,
+      cancelCalls: acceptedCancels,
+    })
+    expect(acceptedHold.outcome).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'JEV_POSITION_HELD' },
+    })
+    expect(acceptedCancels).toEqual([])
+    const acceptedClose = await runCase({
+      profitStatus: BrokerOrderStatus.Accepted,
+      closeDue: true,
+      cancelCalls: acceptedCancels,
+    })
+    expect(acceptedClose.outcome._tag).toBe('PostMutationReconciliation')
+    expect(acceptedCancels).toEqual([`${entryIntent.intentId}:${acceptedClose.fixture.profit.brokerOrderId}`])
+
+    // PendingNew, PendingReplace, and missing raw protectionGroups wait when idle and cancel when closeDue.
+    for (const scenario of [
+      { label: 'PendingNew', profitStatus: BrokerOrderStatus.PendingNew, omitProtectionGroups: false },
+      { label: 'PendingReplace', profitStatus: BrokerOrderStatus.PendingReplace, omitProtectionGroups: false },
+      { label: 'missing raw group', profitStatus: BrokerOrderStatus.Accepted, omitProtectionGroups: true },
+    ] as const) {
+      const cancels: string[] = []
+      const idle = await runCase({
+        profitStatus: scenario.profitStatus,
+        omitProtectionGroups: scenario.omitProtectionGroups,
+        closeDue: false,
+        cancelCalls: cancels,
+      })
+      expect(idle.outcome).toEqual({
+        _tag: 'Step',
+        step: { _tag: 'Wait', observedAt: t1, waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+      })
+      expect(cancels).toEqual([])
+      const due = await runCase({
+        profitStatus: scenario.profitStatus,
+        omitProtectionGroups: scenario.omitProtectionGroups,
+        closeDue: true,
+        cancelCalls: cancels,
+      })
+      expect(due.outcome._tag).toBe('PostMutationReconciliation')
+      expect(cancels).toEqual([`${entryIntent.intentId}:${due.fixture.profit.brokerOrderId}`])
+    }
+
+    // PendingCancel reports PROTECTION_CANCEL_PENDING when idle and routes through cancelProtectionOrder when closeDue.
+    const pendingCancelCalls: string[] = []
+    const pendingCancelIdle = await runCase({
+      profitStatus: BrokerOrderStatus.PendingCancel,
+      closeDue: false,
+      cancelCalls: pendingCancelCalls,
+    })
+    expect(pendingCancelIdle.outcome).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'PROTECTION_CANCEL_PENDING' },
+    })
+    expect(pendingCancelCalls).toEqual([])
+    const pendingCancelDue = await runCase({
+      profitStatus: BrokerOrderStatus.PendingCancel,
+      closeDue: true,
+      cancelCalls: pendingCancelCalls,
+    })
+    expect(pendingCancelDue.outcome._tag).toBe('PostMutationReconciliation')
+    expect(pendingCancelCalls).toEqual([`${entryIntent.intentId}:${pendingCancelDue.fixture.profit.brokerOrderId}`])
   })
 })
