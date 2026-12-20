@@ -133,7 +133,11 @@ export const jevObservationQuery = (
         candidates.length === 0 ||
         candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
     observedAt < cycle.window.submissionOpenAt ||
-    observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt)
+    observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt) ||
+    (purpose === JevPurpose.Entry &&
+      !isContinuousMarket(calendar) &&
+      Date.parse(observedAt) >=
+        Date.parse(cycle.window.executionCloseAt) - protocol.entryCutoffMinutesBeforeClose * 60_000)
   )
     return Result.fail(new JevContractError({ message: 'Jev observation is outside its native purpose window' }))
   if (!isContinuousMarket(calendar) && end <= Date.parse(cycle.window.executionOpenAt))
