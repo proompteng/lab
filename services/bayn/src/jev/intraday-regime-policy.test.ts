@@ -398,23 +398,27 @@ describe('intraday breadth regime adaptation policy', () => {
 
   it('property: entry multiplier is monotone in aligned breadth and flip exit implies entry veto', () => {
     fc.assert(
-      fc.property(fc.integer({ min: 0, max: 10_000 }), fc.integer({ min: 0, max: 10_000 }), (b1, b2) => {
-        const lo = Math.min(b1, b2)
-        const hi = Math.max(b1, b2)
-        const snap = (bps: number) => ({
+      fc.property(fc.integer({ min: 0, max: 100 }), fc.integer({ min: 0, max: 100 }), (c1, c2) => {
+        const lo = Math.min(c1, c2)
+        const hi = Math.max(c1, c2)
+        const snap = (bull: number) => ({
           schemaVersion: 'bayn.jev-intraday-breadth-snapshot.v1' as const,
           sessionOpenAt: SESSION_OPEN_AT,
           observedAt: OBSERVED_AT_6M,
           barDurationMs: 60_000,
+          openBreadthWeightBps: 5_000,
+          vwapBreadthWeightBps: 5_000,
+          minimumUniverseSymbols: 10,
+          minimumWarmupMinutes: 5,
           elapsedCompletedMinutes: 6,
-          observedOpenSymbols: 17,
-          observedVwapSymbols: 17,
-          longOpenCount: 0,
-          shortOpenCount: 0,
-          longVwapCount: 0,
-          shortVwapCount: 0,
-          longAlignedBreadthBps: bps,
-          shortAlignedBreadthBps: 10_000 - bps,
+          observedOpenSymbols: 100,
+          observedVwapSymbols: 100,
+          longOpenCount: bull,
+          shortOpenCount: 100 - bull,
+          longVwapCount: bull,
+          shortVwapCount: 100 - bull,
+          longAlignedBreadthBps: bull * 100,
+          shortAlignedBreadthBps: (100 - bull) * 100,
           sufficient: true,
         })
         const eLo = Result.getOrThrow(
@@ -442,9 +446,126 @@ describe('intraday breadth regime adaptation policy', () => {
         if (fLo.shouldExit) {
           expect(eLo.admitted).toBe(false)
         }
-        expect(classifyIntradayMarketRegime(lo, softDampenedBreadthRegimePolicy)).toBe(eLo.regime)
+        expect(classifyIntradayMarketRegime(lo * 100, softDampenedBreadthRegimePolicy)).toBe(eLo.regime)
       }),
     )
+  })
+
+  it('quantizes weighted breadth once at the end, requires session-opening bars, and binds snapshot params to policy', () => {
+    // 1) Exact single-division rounding: 15 symbols with 5 bull on open and 4 bull on VWAP => exact 3000 bps (not 2999).
+    const roundingBars: IntradayRegimeBar[] = []
+    for (let i = 0; i < 15; i += 1) {
+      const sym = `R${String(i).padStart(2, '0')}`
+      if (i < 4) {
+        // Strictly above both session open (100) and cumulative VWAP (~100.25)
+        roundingBars.push(makeBar(sym, 0, 100_000_000n, 100_000_000n, 100_000_000n, 100_000_000n, 1_000n))
+        roundingBars.push(makeBar(sym, 1, 101_000_000n, 101_000_000n, 101_000_000n, 101_000_000n, 1_000n))
+      } else if (i === 4) {
+        // Strictly above session open (100 -> 101) but strictly below cumulative VWAP (heavy high bar at m=0)
+        roundingBars.push(makeBar(sym, 0, 100_000_000n, 105_000_000n, 100_000_000n, 102_000_000n, 10_000n))
+        roundingBars.push(makeBar(sym, 1, 101_000_000n, 101_000_000n, 101_000_000n, 101_000_000n, 100n))
+      } else {
+        // Strictly below both session open and cumulative VWAP
+        roundingBars.push(makeBar(sym, 0, 100_000_000n, 100_000_000n, 100_000_000n, 100_000_000n, 1_000n))
+        roundingBars.push(makeBar(sym, 1, 99_000_000n, 99_000_000n, 99_000_000n, 99_000_000n, 1_000n))
+      }
+    }
+    const exact30Snap = Result.getOrThrow(
+      computeCausalIntradayBreadthSnapshot({
+        bars: roundingBars,
+        sessionOpenAt: SESSION_OPEN_AT,
+        observedAt: OBSERVED_AT_6M,
+        policy: v52BreadthRegimeOverlayPolicy,
+      }),
+    )
+    expect(exact30Snap.observedOpenSymbols).toBe(15)
+    expect(exact30Snap.longOpenCount).toBe(5)
+    expect(exact30Snap.longVwapCount).toBe(4)
+    expect(exact30Snap.longAlignedBreadthBps).toBe(3_000)
+    const exact30Entry = Result.getOrThrow(
+      evaluateIntradayRegimeEntryGate({
+        side: IntradayRegimeSide.Long,
+        snapshot: exact30Snap,
+        policy: v52BreadthRegimeOverlayPolicy,
+      }),
+    )
+    expect(exact30Entry.admitted).toBe(true)
+
+    // 2) Missing authoritative session-opening bar (only 14:35 bars for 14:30 open) yields insufficient evidence.
+    const lateBars: IntradayRegimeBar[] = []
+    for (let i = 0; i < 10; i += 1) {
+      lateBars.push(makeBar(`L${i}`, 5, 100_000_000n, 101_000_000n, 100_000_000n, 101_000_000n, 1_000n))
+    }
+    const lateSnap = Result.getOrThrow(
+      computeCausalIntradayBreadthSnapshot({
+        bars: lateBars,
+        sessionOpenAt: SESSION_OPEN_AT,
+        observedAt: OBSERVED_AT_6M,
+        policy: v52BreadthRegimeOverlayPolicy,
+      }),
+    )
+    expect(lateSnap.observedOpenSymbols).toBe(0)
+    expect(lateSnap.observedVwapSymbols).toBe(0)
+    expect(lateSnap.sufficient).toBe(false)
+    expect(lateSnap.longAlignedBreadthBps).toBeNull()
+
+    // 3) Snapshot computed with different parameters must fail closed against evaluated policy.
+    const relaxedSnap = Result.getOrThrow(
+      computeCausalIntradayBreadthSnapshot({
+        bars: makeUniverseBars(1, 0, 0, 1),
+        sessionOpenAt: SESSION_OPEN_AT,
+        observedAt: '2026-12-01T14:31:00.000Z',
+        minimumUniverseSymbols: 1,
+        minimumWarmupMinutes: 0,
+      }),
+    )
+    expect(relaxedSnap.sufficient).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateIntradayRegimeEntryGate({
+          side: IntradayRegimeSide.Long,
+          snapshot: relaxedSnap,
+          policy: v52BreadthRegimeOverlayPolicy,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateIntradayRegimeFlipExit({
+          side: IntradayRegimeSide.Long,
+          snapshot: relaxedSnap,
+          policy: v52BreadthRegimeOverlayPolicy,
+        }),
+      ),
+    ).toBe(true)
+
+    const openOnlySnap = Result.getOrThrow(
+      computeCausalIntradayBreadthSnapshot({
+        bars: makeUniverseBars(6, 4, 0, 6),
+        sessionOpenAt: SESSION_OPEN_AT,
+        observedAt: OBSERVED_AT_6M,
+        openBreadthWeightBps: 10_000,
+        vwapBreadthWeightBps: 0,
+      }),
+    )
+    expect(
+      Result.isFailure(
+        evaluateIntradayRegimeEntryGate({
+          side: IntradayRegimeSide.Long,
+          snapshot: openOnlySnap,
+          policy: v52BreadthRegimeOverlayPolicy,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateIntradayRegimeFlipExit({
+          side: IntradayRegimeSide.Long,
+          snapshot: openOnlySnap,
+          policy: v52BreadthRegimeOverlayPolicy,
+        }),
+      ),
+    ).toBe(true)
   })
 
   it('leaves the pinned active Jev v52 protocol identity and equity policy hash unchanged', () => {

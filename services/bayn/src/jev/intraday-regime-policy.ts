@@ -132,11 +132,82 @@ export const IntradayRegimePolicySchema = Schema.Struct({
 )
 export type IntradayRegimePolicy = typeof IntradayRegimePolicySchema.Type
 
+const computeWeightedAlignedBreadthBps = (
+  openCount: number,
+  openDen: bigint,
+  vwapCount: number,
+  vwapDen: bigint,
+  openWeightBps: number,
+  vwapWeightBps: number,
+): number => {
+  if (openWeightBps === 0) {
+    return Number((BigInt(vwapCount) * BPS_SCALE) / vwapDen)
+  }
+  if (vwapWeightBps === 0) {
+    return Number((BigInt(openCount) * BPS_SCALE) / openDen)
+  }
+  const numerator =
+    BigInt(openCount) * BigInt(openWeightBps) * vwapDen + BigInt(vwapCount) * BigInt(vwapWeightBps) * openDen
+  return Number(numerator / (openDen * vwapDen))
+}
+
+const isSnapshotConsistentWithParams = (snapshot: {
+  readonly elapsedCompletedMinutes: number
+  readonly observedOpenSymbols: number
+  readonly observedVwapSymbols: number
+  readonly longOpenCount: number
+  readonly shortOpenCount: number
+  readonly longVwapCount: number
+  readonly shortVwapCount: number
+  readonly openBreadthWeightBps: number
+  readonly vwapBreadthWeightBps: number
+  readonly minimumUniverseSymbols: number
+  readonly minimumWarmupMinutes: number
+  readonly longAlignedBreadthBps: number | null
+  readonly shortAlignedBreadthBps: number | null
+  readonly sufficient: boolean
+}): boolean => {
+  if (snapshot.openBreadthWeightBps + snapshot.vwapBreadthWeightBps !== MAX_BPS) return false
+  if (snapshot.longOpenCount + snapshot.shortOpenCount > snapshot.observedOpenSymbols) return false
+  if (snapshot.longVwapCount + snapshot.shortVwapCount > snapshot.observedVwapSymbols) return false
+  const expectedSufficient =
+    snapshot.elapsedCompletedMinutes >= snapshot.minimumWarmupMinutes &&
+    (snapshot.openBreadthWeightBps === 0 || snapshot.observedOpenSymbols >= snapshot.minimumUniverseSymbols) &&
+    (snapshot.vwapBreadthWeightBps === 0 || snapshot.observedVwapSymbols >= snapshot.minimumUniverseSymbols)
+  if (snapshot.sufficient !== expectedSufficient) return false
+  if (!expectedSufficient) {
+    return snapshot.longAlignedBreadthBps === null && snapshot.shortAlignedBreadthBps === null
+  }
+  const openDen = BigInt(snapshot.observedOpenSymbols)
+  const vwapDen = BigInt(snapshot.observedVwapSymbols)
+  const expectedLong = computeWeightedAlignedBreadthBps(
+    snapshot.longOpenCount,
+    openDen,
+    snapshot.longVwapCount,
+    vwapDen,
+    snapshot.openBreadthWeightBps,
+    snapshot.vwapBreadthWeightBps,
+  )
+  const expectedShort = computeWeightedAlignedBreadthBps(
+    snapshot.shortOpenCount,
+    openDen,
+    snapshot.shortVwapCount,
+    vwapDen,
+    snapshot.openBreadthWeightBps,
+    snapshot.vwapBreadthWeightBps,
+  )
+  return snapshot.longAlignedBreadthBps === expectedLong && snapshot.shortAlignedBreadthBps === expectedShort
+}
+
 export const IntradayBreadthSnapshotSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-intraday-breadth-snapshot.v1'),
   sessionOpenAt: UtcSourceTimestampSchema,
   observedAt: UtcSourceTimestampSchema,
   barDurationMs: BarDurationMsSchema,
+  openBreadthWeightBps: BpsSchema,
+  vwapBreadthWeightBps: BpsSchema,
+  minimumUniverseSymbols: UniverseSymbolsSchema,
+  minimumWarmupMinutes: WarmupMinutesSchema,
   elapsedCompletedMinutes: NonNegativeIntegerSchema,
   observedOpenSymbols: NonNegativeIntegerSchema,
   observedVwapSymbols: NonNegativeIntegerSchema,
@@ -147,7 +218,13 @@ export const IntradayBreadthSnapshotSchema = Schema.Struct({
   longAlignedBreadthBps: Schema.NullOr(BpsSchema),
   shortAlignedBreadthBps: Schema.NullOr(BpsSchema),
   sufficient: Schema.Boolean,
-})
+}).check(
+  Schema.makeFilter((snapshot) =>
+    isSnapshotConsistentWithParams(snapshot)
+      ? []
+      : [{ path: [], issue: 'intraday breadth snapshot counts, weights, sufficiency, and aligned bps must agree' }],
+  ),
+)
 export type IntradayBreadthSnapshot = typeof IntradayBreadthSnapshotSchema.Type
 
 const IntradayRegimeEntryDecisionMaterialSchema = Schema.Struct({
@@ -305,6 +382,7 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
   readonly bars: readonly IntradayRegimeBar[]
   readonly sessionOpenAt: string
   readonly observedAt: string
+  readonly policy?: IntradayRegimePolicy
   readonly barDurationMs?: number
   readonly openBreadthWeightBps?: number
   readonly vwapBreadthWeightBps?: number
@@ -312,6 +390,7 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
   readonly minimumWarmupMinutes?: number
 }): Result.Result<IntradayBreadthSnapshot, JevContractError> =>
   Result.gen(function* () {
+    const basePolicy = input.policy ?? v52BreadthRegimeOverlayPolicy
     const sessionOpenAt = yield* Schema.decodeUnknownResult(
       UtcSourceTimestampSchema,
       strictParseOptions,
@@ -325,11 +404,11 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
       Result.mapError((cause) => new JevContractError({ message: 'Invalid observedAt timestamp', cause })),
     )
 
-    const barDurationMs = input.barDurationMs ?? v52BreadthRegimeOverlayPolicy.barDurationMs
-    const openBreadthWeightBps = input.openBreadthWeightBps ?? v52BreadthRegimeOverlayPolicy.openBreadthWeightBps
-    const vwapBreadthWeightBps = input.vwapBreadthWeightBps ?? v52BreadthRegimeOverlayPolicy.vwapBreadthWeightBps
-    const minimumUniverseSymbols = input.minimumUniverseSymbols ?? v52BreadthRegimeOverlayPolicy.minimumUniverseSymbols
-    const minimumWarmupMinutes = input.minimumWarmupMinutes ?? v52BreadthRegimeOverlayPolicy.minimumWarmupMinutes
+    const barDurationMs = input.barDurationMs ?? basePolicy.barDurationMs
+    const openBreadthWeightBps = input.openBreadthWeightBps ?? basePolicy.openBreadthWeightBps
+    const vwapBreadthWeightBps = input.vwapBreadthWeightBps ?? basePolicy.vwapBreadthWeightBps
+    const minimumUniverseSymbols = input.minimumUniverseSymbols ?? basePolicy.minimumUniverseSymbols
+    const minimumWarmupMinutes = input.minimumWarmupMinutes ?? basePolicy.minimumWarmupMinutes
 
     if (
       !Number.isSafeInteger(barDurationMs) ||
@@ -415,6 +494,8 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
       const firstBar = bars[0]
       const lastBar = bars[bars.length - 1]
       if (firstBar === undefined || lastBar === undefined) continue
+      // Require authoritative session-opening evidence; never fabricate open/VWAP from late history.
+      if (firstBar.barStartNanos !== sessionOpenNanos) continue
 
       let cumTypicalPriceVolume3 = 0n
       let cumVolume = 0n
@@ -444,8 +525,8 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
     const elapsedCompletedMinutes = Number((observedNanos - sessionOpenNanos) / NANOS_PER_MINUTE)
     const sufficient =
       elapsedCompletedMinutes >= minimumWarmupMinutes &&
-      observedOpenSymbols >= minimumUniverseSymbols &&
-      observedVwapSymbols >= minimumUniverseSymbols
+      (openBreadthWeightBps === 0 || observedOpenSymbols >= minimumUniverseSymbols) &&
+      (vwapBreadthWeightBps === 0 || observedVwapSymbols >= minimumUniverseSymbols)
 
     if (!sufficient) {
       return {
@@ -453,6 +534,10 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
         sessionOpenAt,
         observedAt,
         barDurationMs,
+        openBreadthWeightBps,
+        vwapBreadthWeightBps,
+        minimumUniverseSymbols,
+        minimumWarmupMinutes,
         elapsedCompletedMinutes,
         observedOpenSymbols,
         observedVwapSymbols,
@@ -468,22 +553,32 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
 
     const openDen = BigInt(observedOpenSymbols)
     const vwapDen = BigInt(observedVwapSymbols)
-    const openWeight = BigInt(openBreadthWeightBps)
-    const vwapWeight = BigInt(vwapBreadthWeightBps)
-
-    const longOpenBps = (BigInt(longOpenCount) * BPS_SCALE) / openDen
-    const shortOpenBps = (BigInt(shortOpenCount) * BPS_SCALE) / openDen
-    const longVwapBps = (BigInt(longVwapCount) * BPS_SCALE) / vwapDen
-    const shortVwapBps = (BigInt(shortVwapCount) * BPS_SCALE) / vwapDen
-
-    const longAlignedBreadthBps = Number((longOpenBps * openWeight + longVwapBps * vwapWeight) / BPS_SCALE)
-    const shortAlignedBreadthBps = Number((shortOpenBps * openWeight + shortVwapBps * vwapWeight) / BPS_SCALE)
+    const longAlignedBreadthBps = computeWeightedAlignedBreadthBps(
+      longOpenCount,
+      openDen,
+      longVwapCount,
+      vwapDen,
+      openBreadthWeightBps,
+      vwapBreadthWeightBps,
+    )
+    const shortAlignedBreadthBps = computeWeightedAlignedBreadthBps(
+      shortOpenCount,
+      openDen,
+      shortVwapCount,
+      vwapDen,
+      openBreadthWeightBps,
+      vwapBreadthWeightBps,
+    )
 
     return {
       schemaVersion: 'bayn.jev-intraday-breadth-snapshot.v1' as const,
       sessionOpenAt,
       observedAt,
       barDurationMs,
+      openBreadthWeightBps,
+      vwapBreadthWeightBps,
+      minimumUniverseSymbols,
+      minimumWarmupMinutes,
       elapsedCompletedMinutes,
       observedOpenSymbols,
       observedVwapSymbols,
@@ -496,6 +591,13 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
       sufficient: true,
     }
   })
+
+const snapshotMatchesPolicy = (snapshot: IntradayBreadthSnapshot, policy: IntradayRegimePolicy): boolean =>
+  snapshot.barDurationMs === policy.barDurationMs &&
+  snapshot.openBreadthWeightBps === policy.openBreadthWeightBps &&
+  snapshot.vwapBreadthWeightBps === policy.vwapBreadthWeightBps &&
+  snapshot.minimumUniverseSymbols === policy.minimumUniverseSymbols &&
+  snapshot.minimumWarmupMinutes === policy.minimumWarmupMinutes
 
 const alignedBreadthForSide = (side: IntradayRegimeSide, snapshot: IntradayBreadthSnapshot): number | null =>
   !snapshot.sufficient
@@ -538,6 +640,13 @@ export const evaluateIntradayRegimeEntryGate = (input: {
     )(input.snapshot).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Invalid intraday breadth snapshot', cause })),
     )
+    if (!snapshotMatchesPolicy(snapshot, policy)) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Intraday breadth snapshot does not match evaluated regime policy parameters',
+        }),
+      )
+    }
 
     const alignedBreadthBps = alignedBreadthForSide(input.side, snapshot)
     const regime = classifyIntradayMarketRegime(alignedBreadthBps, policy)
@@ -611,6 +720,13 @@ export const evaluateIntradayRegimeFlipExit = (input: {
     )(input.snapshot).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Invalid intraday breadth snapshot', cause })),
     )
+    if (!snapshotMatchesPolicy(snapshot, policy)) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Intraday breadth snapshot does not match evaluated regime policy parameters',
+        }),
+      )
+    }
 
     const alignedBreadthBps = alignedBreadthForSide(input.side, snapshot)
     const regime = classifyIntradayMarketRegime(alignedBreadthBps, policy)
