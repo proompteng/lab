@@ -338,6 +338,29 @@ describe('probability-calibration', () => {
     expect(badPolicyDecision.admitted).toBe(false)
     expect(badPolicyDecision.sizeMultiplierBps).toBe(0)
     expect(badPolicyDecision.rejectionReasons).toEqual([JevProbabilityCalibrationRejectionReason.InvalidPolicy])
+
+    // Shallow-frozen policies with mutable parameter arrays must never hit the WeakMap cache.
+    const mutableWeights = [...calOnlyV53OosFoldPolicy.weightsNano]
+    const shallowFrozenPolicy = Object.freeze({
+      ...calOnlyV53OosFoldPolicy,
+      weightsNano: mutableWeights,
+    })
+    const initialHash = Result.getOrThrow(jevProbabilityCalibrationPolicyHash(shallowFrozenPolicy))
+    const initialDecision = evaluateJevProbabilityCalibration(validBaseCandidate, shallowFrozenPolicy)
+    expect(initialDecision.policyHash).toBe(initialHash)
+
+    mutableWeights[0] = 500_000_000
+    const updatedHash = Result.getOrThrow(jevProbabilityCalibrationPolicyHash(shallowFrozenPolicy))
+    const updatedDecision = evaluateJevProbabilityCalibration(validBaseCandidate, shallowFrozenPolicy)
+    expect(updatedHash).not.toBe(initialHash)
+    expect(updatedDecision.policyHash).toBe(updatedHash)
+    expect(updatedDecision.calibratedProbabilityNano).not.toBe(initialDecision.calibratedProbabilityNano)
+
+    mutableWeights[0] = Number.NaN
+    expect(Result.isFailure(jevProbabilityCalibrationPolicyHash(shallowFrozenPolicy))).toBe(true)
+    const mutatedInvalidDecision = evaluateJevProbabilityCalibration(validBaseCandidate, shallowFrozenPolicy)
+    expect(mutatedInvalidDecision.admitted).toBe(false)
+    expect(mutatedInvalidDecision.rejectionReasons).toEqual([JevProbabilityCalibrationRejectionReason.InvalidPolicy])
   })
 
   it('achieves exact bps parity and <1e-8 numeric parity with Python FittedMetaLabelModel across real #17456 fixtures', () => {

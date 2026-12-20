@@ -253,13 +253,32 @@ export const decodeJevProbabilityCalibrationCandidate = (
     ),
   )
 
+const isFrozenDataArray = (value: unknown): boolean => Array.isArray(value) && Object.isFrozen(value)
+
+const isDeeplyFrozenPolicy = (input: unknown): input is object => {
+  if (typeof input !== 'object' || input === null || !Object.isFrozen(input)) {
+    return false
+  }
+  const candidate = input as {
+    readonly meansNano?: unknown
+    readonly stdsNano?: unknown
+    readonly weightsNano?: unknown
+  }
+  return (
+    isFrozenDataArray(candidate.meansNano) &&
+    isFrozenDataArray(candidate.stdsNano) &&
+    isFrozenDataArray(candidate.weightsNano)
+  )
+}
+
 const decodeCachedPolicy = (
   input: unknown,
 ): Result.Result<
   { readonly policy: JevProbabilityCalibrationPolicy; readonly policyHash: string },
   JevContractError
 > => {
-  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+  const canCache = isDeeplyFrozenPolicy(input)
+  if (canCache) {
     const cached = cachedPolicies.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
@@ -271,7 +290,7 @@ const decodeCachedPolicy = (
         ),
         Result.map((policyHash) => {
           const entry = { policy, policyHash }
-          if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+          if (canCache) {
             cachedPolicies.set(input, entry)
           }
           return entry
