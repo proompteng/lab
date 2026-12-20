@@ -72,6 +72,24 @@ afterEach(async () => {
 })
 
 describe('one execution contract', () => {
+  it('keeps the kubectl config in child processes and the server on the in-cluster SDK', async () => {
+    const { client, sessionId } = await connect()
+    vi.stubEnv('KUBECONFIG', undefined)
+    vi.stubEnv('AGENTS_SHELL_CLI_KUBECONFIG', '/tmp/agents-shell-kubeconfig')
+    try {
+      const result = output(
+        await client.callTool({
+          name: 'exec',
+          arguments: { sessionId, requestKey: 'cli-config', command: 'printf %s "$KUBECONFIG"', waitMs: 3000 },
+        }),
+      )
+      expect(result.stdout).toBe('/tmp/agents-shell-kubeconfig')
+      expect(process.env.KUBECONFIG).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it.each(['lab/seed', 'worktrees/lab/victim/result'])(
     'rejects sessionless commands that reach %s from the workspace root',
     async (target) => {
