@@ -130,13 +130,20 @@ record and rerun the same helper; other host records and Pi-hole settings are pr
 
 After the GitOps rollout succeeds, verify the SSH host key against the key read
 through the Kubernetes control channel. Add the concrete alias to the Mac's SSH
-configuration:
+configuration before any wildcard `IdentityAgent` rule. This lets Codex reconnect
+with the authorized local key without prompting through 1Password.
 
 ```sshconfig
-Host codex-turin
+Host codex-turin codex-turin.k8s.proompteng.ai
   HostName codex-turin.k8s.proompteng.ai
   User codex
   IdentityFile ~/.ssh/id_ed25519
+  IdentityAgent none
+  IdentitiesOnly yes
+  BatchMode yes
+  AddressFamily inet
+  StrictHostKeyChecking yes
+  ConnectTimeout 10
 ```
 
 Run the private seed transfer after the owner approves the credential destinations:
