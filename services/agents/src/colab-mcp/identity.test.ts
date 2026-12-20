@@ -2,8 +2,9 @@ import { expect, it, vi } from 'vitest'
 
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP } from '../server/kube-types'
-import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
+import { McpRunIdentityError, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, resolveColabGatewayConfig } from './config'
+import { createColabIdentityVerifier } from './identity'
 
 const gateway = resolveColabGatewayConfig({
   AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS: '{"agents":{"agy-ultra":"agy-ultra"},"private":{"external":"private-runner"}}',
@@ -95,7 +96,7 @@ const fixture = (
     }),
   )
   return {
-    verify: createMcpRunIdentityVerifier(config, { get }, reviewToken),
+    verify: createColabIdentityVerifier(config.runnerBindings, true, { get }, reviewToken),
     reviewToken,
     get,
     run,
@@ -163,4 +164,154 @@ it('rejects a recycled Pod, provider/account mismatch, or revoked projection', a
   job.metadata.labels['agents.proompteng.ai/provider'] = 'agy-ultra'
   provider.spec.workload.additionalServiceAccountTokens = []
   await expect(verify('projected-token')).rejects.toMatchObject({ code: 'identity_denied' })
+})
+
+const research = (enabled = true) => {
+  const account = 'openresearch-colab'
+  const owner = (kind: string, name: string) => ({
+    apiVersion: 'apps/v1',
+    kind,
+    name,
+    uid: name + '-uid',
+    controller: true,
+  })
+  const review: TokenReviewIdentity = {
+    authenticated: true,
+    error: null,
+    audiences: [COLAB_AUDIENCE],
+    username: 'system:serviceaccount:openresearch:openresearch-colab',
+    groups: ['system:serviceaccounts:openresearch'],
+    extra: {
+      'authentication.kubernetes.io/pod-name': ['dashboard'],
+      'authentication.kubernetes.io/pod-uid': ['pod-uid'],
+    },
+  }
+  const pod = {
+    metadata: {
+      uid: 'pod-uid',
+      labels: { 'app.kubernetes.io/name': 'openresearch' },
+      ownerReferences: [owner('ReplicaSet', 'rs')],
+    },
+    spec: { serviceAccountName: account },
+    status: { phase: 'Running' },
+  }
+  const rs = { metadata: { uid: 'rs-uid', ownerReferences: [owner('Deployment', 'openresearch')] } }
+  const deployment = {
+    metadata: { uid: 'openresearch-uid' },
+    spec: { template: { spec: { serviceAccountName: account } } },
+  }
+  const objects: Record<string, Record<string, unknown>> = {
+    'pod/dashboard': pod,
+    'replicasets/rs': rs,
+    'deployment/openresearch': deployment,
+  }
+  const get = vi.fn(async (kind: string, name: string, ns: string) =>
+    ns === 'openresearch' ? (objects[kind + '/' + name] ?? null) : null,
+  )
+  const reviewToken = vi.fn(async () => review)
+  const verify = createColabIdentityVerifier(config.runnerBindings, enabled, { get }, reviewToken)
+  return { verify, review, reviewToken, pod, rs, deployment, get }
+}
+
+it('checks the audience and running Pod, ReplicaSet and Deployment before granting a pod-scoped Colab identity', async () => {
+  const { verify, get, reviewToken } = research()
+  await expect(verify('scoped')).resolves.toEqual({
+    namespace: 'openresearch',
+    serviceAccount: 'openresearch-colab',
+    podName: 'dashboard',
+    podUid: 'pod-uid',
+  })
+  expect(reviewToken).toHaveBeenCalledExactlyOnceWith('scoped', COLAB_AUDIENCE)
+  expect(get.mock.calls).toEqual([
+    ['pod', 'dashboard', 'openresearch'],
+    ['replicasets', 'rs', 'openresearch'],
+    ['deployment', 'openresearch', 'openresearch'],
+  ])
+  expect(resolveColabGatewayConfig({}).allowOpenResearch).toBe(false)
+  await expect(research(false).verify('scoped')).rejects.toMatchObject({ status: 403 })
+})
+
+it.each([
+  [
+    'wrong audience',
+    (x) => {
+      x.review.audiences = ['other']
+    },
+  ],
+  [
+    'unverified',
+    (x) => {
+      x.review.authenticated = false
+    },
+  ],
+  [
+    'unbound',
+    (x) => {
+      x.review.extra = {}
+    },
+  ],
+  [
+    'wrong group',
+    (x) => {
+      x.review.groups = []
+    },
+  ],
+  [
+    'generic service account',
+    (x) => {
+      x.review.username = 'system:serviceaccount:openresearch:default'
+    },
+  ],
+  [
+    'stale pod',
+    (x) => {
+      x.pod.metadata.uid = 'new'
+    },
+  ],
+  [
+    'completed pod',
+    (x) => {
+      x.pod.status.phase = 'Succeeded'
+    },
+  ],
+  [
+    'different account',
+    (x) => {
+      x.pod.spec.serviceAccountName = 'default'
+    },
+  ],
+  [
+    'forged owner',
+    (x) => {
+      x.pod.metadata.ownerReferences[0]!.controller = false
+    },
+  ],
+  [
+    'stale ReplicaSet',
+    (x) => {
+      x.rs.metadata.uid = 'new'
+    },
+  ],
+  [
+    'different deployment',
+    (x) => {
+      x.rs.metadata.ownerReferences[0]!.name = 'unrelated'
+    },
+  ],
+  [
+    'deleting deployment',
+    (x) => {
+      Object.assign(x.deployment.metadata, { deletionTimestamp: 'now' })
+    },
+  ],
+  [
+    'retired service account',
+    (x) => {
+      x.deployment.spec.template.spec.serviceAccountName = 'default'
+    },
+  ],
+] satisfies [string, (x: ReturnType<typeof research>) => void][])('rejects OpenResearch with %s', async (_, mutate) => {
+  const fixture = research()
+  mutate(fixture)
+  await expect(fixture.verify('scoped')).rejects.toBeInstanceOf(McpRunIdentityError)
 })
