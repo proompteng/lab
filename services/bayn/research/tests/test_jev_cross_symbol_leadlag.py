@@ -87,13 +87,70 @@ def test_causal_ffill_never_leaks_across_days() -> None:
 
 
 def test_alpaca_regulatory_fee_and_taf_cap() -> None:
-    small = alpaca_regulatory_fee_usd(100.0, 101.0, 100, 1)
-    expected = (101.0 * 100) * 0.206e-4 + 100 * 0.000195 + 2 * 100 * 0.000003
-    assert small == pytest.approx(expected)
+    small_q3 = alpaca_regulatory_fee_usd(100.0, 101.0, 100, 1, session_date="2026-09-25")
+    expected_q3 = (101.0 * 100) * 0.206e-4 + 100 * 0.000195 + 2 * 100 * 0.000003
+    assert small_q3 == pytest.approx(expected_q3)
 
-    huge = alpaca_regulatory_fee_usd(1.0, 1.0, 1_000_000, 1)
+    small_q4 = alpaca_regulatory_fee_usd(100.0, 101.0, 100, 1, session_date="2026-10-15")
+    expected_q4 = (101.0 * 100) * 0.206e-4 + 2 * 100 * 0.000003
+    assert small_q4 == pytest.approx(expected_q4)
+
+    huge = alpaca_regulatory_fee_usd(1.0, 1.0, 1_000_000, 1, session_date="2026-09-25")
     expected_capped = 1_000_000 * 0.206e-4 + 9.79 + 2 * 1_000_000 * 0.000003
     assert huge == pytest.approx(expected_capped)
+
+
+def test_missing_exit_bar_fails_loud_instead_of_dropping_fill() -> None:
+    panel = _synthetic_panel()
+    idx = panel.symbol_index()
+    panel.c_iex_ff[0, idx["IWM"], 15] = 100.40
+    panel.o_sip[0, idx["AMD"], 46] = np.nan
+    with pytest.raises(ValueError, match="missing exit bar"):
+        replay_cross_symbol_sleeves(panel, CrossSymbolSessionPolicy(), ReplayConfig())
+
+
+def test_overlay_baseline_independent_of_candidate_lookback_and_quote_entry_bar_flag() -> None:
+    panel = _synthetic_panel()
+    idx = panel.symbol_index()
+    # Early proposal at minute 20.5: baseline must trade even when candidate requires 30-bar lookback.
+    q = [500.0, 99.99, 100.00, 500, 500]
+    row = [
+        "2026-11-10",
+        20.5,
+        "NVDA",
+        1,
+        "BASE_BREAKOUT",
+        100.0,
+        99.60,
+        100.40,
+        1.0,
+        0.0,
+        0.8,
+        0.8,
+        "UNKNOWN",
+        1.0,
+        500.0,
+        "v44",
+        100.0,
+        500.0,
+        100_000.0,
+        100_000.0,
+        [q, q, q, q, q],
+    ]
+    # Add stop hit during decision bar 20 to verify conservative entry-bar stress flag differs.
+    panel.l_sip[0, idx["NVDA"], 20] = 99.00
+    ov_30 = replay_jev_signals_overlay(panel, [row], MultiSymbolOverlayPolicy(exhaustion_lookback_bars=30))
+    ov_10 = replay_jev_signals_overlay(panel, [row], MultiSymbolOverlayPolicy(exhaustion_lookback_bars=10))
+    assert ov_30.baseline.trades == 1
+    assert ov_10.baseline.trades == 1
+    assert ov_30.gated.trades == 0
+    assert ov_30.unmonitored_subminute_entries == 1
+
+    ov_cons = replay_jev_signals_overlay(
+        panel, [row], MultiSymbolOverlayPolicy(exhaustion_lookback_bars=30), check_quote_entry_bar=True
+    )
+    assert ov_cons.unmonitored_subminute_entries == 0
+    assert ov_cons.baseline.total_net_usd < ov_30.baseline.total_net_usd
 
 
 def test_sleeve_a_selects_four_most_lagging_semis_and_sleeve_c_fades_late() -> None:

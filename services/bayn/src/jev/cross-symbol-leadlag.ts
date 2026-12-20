@@ -264,13 +264,44 @@ export const crossSymbolSessionLeadLagPolicyHash = (
     ),
   )
 
-const signedReturnBpsTrunc = (startMicros: bigint, endMicros: bigint, side: CrossSymbolLeadLagSide): bigint => {
-  const delta = side === CrossSymbolLeadLagSide.Long ? endMicros - startMicros : startMicros - endMicros
-  return (delta * BPS_SCALE) / startMicros
+interface Rational {
+  readonly num: bigint
+  readonly den: bigint
 }
 
-const rawReturnBpsTrunc = (startMicros: bigint, endMicros: bigint): bigint =>
-  ((endMicros - startMicros) * BPS_SCALE) / startMicros
+const rationalFromReturn = (startMicros: bigint, endMicros: bigint, side: CrossSymbolLeadLagSide): Rational => ({
+  num: (side === CrossSymbolLeadLagSide.Long ? endMicros - startMicros : startMicros - endMicros) * BPS_SCALE,
+  den: startMicros,
+})
+
+const rawRationalFromReturn = (startMicros: bigint, endMicros: bigint): Rational => ({
+  num: (endMicros - startMicros) * BPS_SCALE,
+  den: startMicros,
+})
+
+const rationalMean = (values: readonly Rational[]): Rational | null => {
+  if (values.length === 0) return null
+  let accNum = 0n
+  let accDen = 1n
+  for (const item of values) {
+    accNum = accNum * item.den + item.num * accDen
+    accDen *= item.den
+  }
+  return { num: accNum, den: accDen * BigInt(values.length) }
+}
+
+const rationalSub = (left: Rational, right: Rational): Rational => ({
+  num: left.num * right.den - right.num * left.den,
+  den: left.den * right.den,
+})
+
+const compareRationals = (left: Rational, right: Rational): number => {
+  const lhs = left.num * right.den
+  const rhs = right.num * left.den
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0
+}
+
+const truncateRationalBps = (value: Rational): bigint => value.num / value.den
 
 const completedBarsForSymbol = (
   bars: readonly CrossSymbolCloseBar[],
@@ -379,11 +410,11 @@ export const evaluateMultiSymbolLeadLagOverlay = (
   const data = decodedInput.success
   const barDurationNanos = millisecondsAsNanos(activePolicy.barDurationMs)
 
-  const symbolRet = (sym: string, lookback: number): bigint | null => {
+  const symbolRet = (sym: string, lookback: number): Rational | null => {
     const completed = completedBarsForSymbol(data.bars, sym, data.evaluatedAt, barDurationNanos)
     const pair = exactLookbackPair(completed, lookback, barDurationNanos)
     if (pair === null) return null
-    return signedReturnBpsTrunc(pair.startMicros, pair.endMicros, data.side)
+    return rationalFromReturn(pair.startMicros, pair.endMicros, data.side)
   }
 
   const broadFast = symbolRet(activePolicy.broadRiskLeaderSymbol, activePolicy.fastLookbackBars)
@@ -391,15 +422,14 @@ export const evaluateMultiSymbolLeadLagOverlay = (
   const exhaustion = symbolRet(activePolicy.exhaustionBenchmarkSymbol, activePolicy.exhaustionLookbackBars)
   const ownLag = symbolRet(data.symbol, activePolicy.laggardLookbackBars)
 
-  const peerReturns: bigint[] = []
+  const peerReturns: Rational[] = []
   for (const peer of data.clusterPeerSymbols) {
     if (peer === data.symbol) continue
     const ret = symbolRet(peer, activePolicy.laggardLookbackBars)
     if (ret !== null) peerReturns.push(ret)
   }
-  const clusterLag =
-    peerReturns.length > 0 ? peerReturns.reduce((acc, value) => acc + value, 0n) / BigInt(peerReturns.length) : null
-  const laggardGap = clusterLag !== null && ownLag !== null ? clusterLag - ownLag : null
+  const clusterLag = rationalMean(peerReturns)
+  const laggardGap = clusterLag !== null && ownLag !== null ? rationalSub(clusterLag, ownLag) : null
 
   const reasons: CrossSymbolLeadLagRejectionReason[] = []
   const missingAny = broadFast === null || sectorFast === null || exhaustion === null || laggardGap === null
@@ -408,14 +438,14 @@ export const evaluateMultiSymbolLeadLagOverlay = (
   }
 
   if (activePolicy.rejectDualFastHeadwind && broadFast !== null && sectorFast !== null) {
-    if (broadFast < 0n && sectorFast < 0n) {
+    if (broadFast.num < 0n && sectorFast.num < 0n) {
       reasons.push(CrossSymbolLeadLagRejectionReason.DualFastHeadwind)
     }
   }
-  if (laggardGap !== null && laggardGap < BigInt(activePolicy.minLaggardGapBps)) {
+  if (laggardGap !== null && laggardGap.num < BigInt(activePolicy.minLaggardGapBps) * laggardGap.den) {
     reasons.push(CrossSymbolLeadLagRejectionReason.OverextendedChase)
   }
-  if (exhaustion !== null && exhaustion > BigInt(activePolicy.maxExhaustionRunupBps)) {
+  if (exhaustion !== null && exhaustion.num > BigInt(activePolicy.maxExhaustionRunupBps) * exhaustion.den) {
     reasons.push(CrossSymbolLeadLagRejectionReason.ExhaustionRunup)
   }
 
@@ -424,10 +454,10 @@ export const evaluateMultiSymbolLeadLagOverlay = (
     policyHash,
     admitted: reasons.length === 0,
     rejectionReasons: reasons,
-    signedBroadRiskFastBpsTrunc: broadFast !== null ? broadFast.toString() : null,
-    signedSectorFastBpsTrunc: sectorFast !== null ? sectorFast.toString() : null,
-    signedLaggardGapBpsTrunc: laggardGap !== null ? laggardGap.toString() : null,
-    signedExhaustionRunupBpsTrunc: exhaustion !== null ? exhaustion.toString() : null,
+    signedBroadRiskFastBpsTrunc: broadFast !== null ? truncateRationalBps(broadFast).toString() : null,
+    signedSectorFastBpsTrunc: sectorFast !== null ? truncateRationalBps(sectorFast).toString() : null,
+    signedLaggardGapBpsTrunc: laggardGap !== null ? truncateRationalBps(laggardGap).toString() : null,
+    signedExhaustionRunupBpsTrunc: exhaustion !== null ? truncateRationalBps(exhaustion).toString() : null,
   }
 }
 
@@ -483,14 +513,14 @@ export const evaluateCrossSymbolSessionLeadLag = (
       const iwmEnd = causalCloseAt(seriesMap, activePolicy.broadRiskLeaderSymbol, m)
       const iwmStart = causalCloseAt(seriesMap, activePolicy.broadRiskLeaderSymbol, m - activePolicy.iwmLookbackBars)
       if (iwmStart !== null && iwmEnd !== null) {
-        const iwmRetBps = rawReturnBpsTrunc(iwmStart, iwmEnd)
-        const absIwm = iwmRetBps < 0n ? -iwmRetBps : iwmRetBps
-        if (absIwm >= BigInt(activePolicy.minIwmMoveBps)) {
-          const side = iwmRetBps > 0n ? CrossSymbolLeadLagSide.Long : CrossSymbolLeadLagSide.Short
+        const iwmRet = rawRationalFromReturn(iwmStart, iwmEnd)
+        const absIwmNum = iwmRet.num < 0n ? -iwmRet.num : iwmRet.num
+        if (absIwmNum >= BigInt(activePolicy.minIwmMoveBps) * iwmRet.den) {
+          const side = iwmRet.num > 0n ? CrossSymbolLeadLagSide.Long : CrossSymbolLeadLagSide.Short
           const ranked: {
             readonly symbol: string
-            readonly signedRet: bigint
-            readonly rawRet: bigint
+            readonly signedRet: Rational
+            readonly rawRet: Rational
           }[] = []
           for (const sym of activePolicy.semiconductorCandidates) {
             const symEnd = causalCloseAt(seriesMap, sym, m)
@@ -498,13 +528,13 @@ export const evaluateCrossSymbolSessionLeadLag = (
             if (symStart === null || symEnd === null) continue
             ranked.push({
               symbol: sym,
-              signedRet: signedReturnBpsTrunc(symStart, symEnd, side),
-              rawRet: rawReturnBpsTrunc(symStart, symEnd),
+              signedRet: rationalFromReturn(symStart, symEnd, side),
+              rawRet: rawRationalFromReturn(symStart, symEnd),
             })
           }
           ranked.sort((left, right) => {
-            if (left.signedRet < right.signedRet) return -1
-            if (left.signedRet > right.signedRet) return 1
+            const cmp = compareRationals(left.signedRet, right.signedRet)
+            if (cmp !== 0) return cmp
             return left.symbol.localeCompare(right.symbol)
           })
           return ranked.slice(0, activePolicy.openingMaxPositions).map((item, idx) => ({
@@ -514,8 +544,8 @@ export const evaluateCrossSymbolSessionLeadLag = (
             signalMinute: m,
             holdMinutes: activePolicy.openingHoldMinutes,
             protectiveStopBps: activePolicy.protectiveStopBps,
-            leaderReturnBpsTrunc: iwmRetBps.toString(),
-            symbolReturnBpsTrunc: item.rawRet.toString(),
+            leaderReturnBpsTrunc: truncateRationalBps(iwmRet).toString(),
+            symbolReturnBpsTrunc: truncateRationalBps(item.rawRet).toString(),
             rank: idx + 1,
           }))
         }
@@ -528,14 +558,17 @@ export const evaluateCrossSymbolSessionLeadLag = (
       const smhEnd = causalCloseAt(seriesMap, activePolicy.sectorLeaderSymbol, m)
       const smhStart = causalCloseAt(seriesMap, activePolicy.sectorLeaderSymbol, m - activePolicy.smhLookbackBars)
       if (smhStart !== null && smhEnd !== null) {
-        const smhRetBps = rawReturnBpsTrunc(smhStart, smhEnd)
-        const absSmh = smhRetBps < 0n ? -smhRetBps : smhRetBps
-        if (absSmh >= BigInt(activePolicy.minSmhMoveBps)) {
-          const side = smhRetBps > 0n ? CrossSymbolLeadLagSide.Short : CrossSymbolLeadLagSide.Long
+        const smhRet = rawRationalFromReturn(smhStart, smhEnd)
+        const absSmhNum = smhRet.num < 0n ? -smhRet.num : smhRet.num
+        if (absSmhNum >= BigInt(activePolicy.minSmhMoveBps) * smhRet.den) {
+          const side = smhRet.num > 0n ? CrossSymbolLeadLagSide.Short : CrossSymbolLeadLagSide.Long
           return activePolicy.fadeSymbols.map((sym, idx) => {
             const symEnd = causalCloseAt(seriesMap, sym, m)
             const symStart = causalCloseAt(seriesMap, sym, m - activePolicy.smhLookbackBars)
-            const symRet = symStart !== null && symEnd !== null ? rawReturnBpsTrunc(symStart, symEnd).toString() : null
+            const symRet =
+              symStart !== null && symEnd !== null
+                ? truncateRationalBps(rawRationalFromReturn(symStart, symEnd)).toString()
+                : null
             return {
               sleeve: CrossSymbolLeadLagSleeve.LateSmhOverextensionFade,
               symbol: sym,
@@ -543,7 +576,7 @@ export const evaluateCrossSymbolSessionLeadLag = (
               signalMinute: m,
               holdMinutes: activePolicy.lateHoldMinutes,
               protectiveStopBps: activePolicy.protectiveStopBps,
-              leaderReturnBpsTrunc: smhRetBps.toString(),
+              leaderReturnBpsTrunc: truncateRationalBps(smhRet).toString(),
               symbolReturnBpsTrunc: symRet,
               rank: idx + 1,
             }

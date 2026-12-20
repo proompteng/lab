@@ -76,13 +76,27 @@ def _canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def alpaca_regulatory_fee_usd(entry_price: float, exit_price: float, shares: int, side: int) -> float:
-    """Compute effective-dated Alpaca US equity regulatory fees (SEC sell + TAF sell capped + CAT both sides)."""
+def alpaca_regulatory_fee_usd(
+    entry_price: float,
+    exit_price: float,
+    shares: int,
+    side: int,
+    *,
+    session_date: str | None = None,
+) -> float:
+    """Compute effective-dated Alpaca US equity regulatory fees (SEC sell + TAF sell capped + CAT both sides).
+
+    Per ``services/bayn/src/strategy/execution-model/fees.ts`` (effective-dated 2026-10-12 schedule),
+    Q4 2026 (``2026-10-01 <= session_date < 2027-01-01``) carries a zero TAF rate.
+    """
     if shares <= 0:
         return 0.0
     sell_notional = (exit_price if side > 0 else entry_price) * shares
     sec_fee = sell_notional * (SEC_SELL_BPS * 1e-4)
-    taf_fee = min(TAF_MAX_PER_ORDER_USD, shares * TAF_SELL_PER_SHARE_USD)
+    taf_rate = (
+        0.0 if session_date is not None and "2026-10-01" <= session_date < "2027-01-01" else TAF_SELL_PER_SHARE_USD
+    )
+    taf_fee = min(TAF_MAX_PER_ORDER_USD, shares * taf_rate)
     cat_fee = 2.0 * shares * CAT_PER_SHARE_USD
     return sec_fee + taf_fee + cat_fee
 
@@ -267,6 +281,7 @@ class OverlaySummary:
     delta_bootstrap_p_pos: float
     delta_bootstrap_ci95_usd: tuple[float, float]
     policy_hash: str
+    unmonitored_subminute_entries: int = 0
 
 
 def causal_ffill_within_day(closes: np.ndarray) -> np.ndarray:
@@ -420,9 +435,11 @@ def _simulate_leg(
                 break
 
     if not (math.isfinite(exit_raw) and exit_raw > 0.0):
-        return None
+        raise ValueError(
+            f"missing exit bar for entered position {panel.symbols[si]} on {panel.dates[d]} at minute {exit_m}"
+        )
     ext_price = exit_raw * (1.0 - side * slippage_bps * 1e-4)
-    fees = alpaca_regulatory_fee_usd(ent_price, ext_price, shares, side)
+    fees = alpaca_regulatory_fee_usd(ent_price, ext_price, shares, side, session_date=panel.dates[d])
     net_pnl = side * (ext_price - ent_price) * shares - fees
     return SimulatedLeg(
         date=panel.dates[d],
@@ -724,8 +741,15 @@ def replay_jev_signals_overlay(
     max_participation: float = 0.25,
     max_hold_minutes: int = 45,
     target_extension_mult: float = 1.5,
+    check_quote_entry_bar: bool = False,
 ) -> OverlaySummary:
-    """Compare v52-AM structural baseline vs multi-symbol lead/lag gate on historical Jev ``signals.json``."""
+    """Compare v52-AM structural baseline vs multi-symbol lead/lag gate on historical Jev ``signals.json``.
+
+    When ``use_quotes=True``, entries fill at the post-decision SIP quote inside ``m_dec``. Because
+    1-minute bars cannot separate pre-fill from post-fill ticks inside ``m_dec``, ``check_quote_entry_bar=True``
+    provides a conservative stop-first stress bound over ``m_dec``; otherwise the count of sub-minute
+    unmonitored entries is disclosed explicitly in ``unmonitored_subminute_entries``.
+    """
     pol = policy if policy is not None else MultiSymbolOverlayPolicy()
     sym_idx = panel.symbol_index()
     dt_to_idx = {dt: i for i, dt in enumerate(panel.dates)}
@@ -743,9 +767,10 @@ def replay_jev_signals_overlay(
             policy_hash=pol.canonical_hash(),
         )
 
-    def _run_arm(label: str, apply_gate: bool) -> OverlayArmSummary:
+    def _run_arm(label: str, apply_gate: bool) -> tuple[OverlayArmSummary, int]:
         day_pnl = {dt: 0.0 for dt in sig_dates}
         n_trades = 0
+        unmonitored_subminute = 0
         for row in signals:
             dt = str(row[0])
             if dt not in dt_to_idx:
@@ -781,7 +806,8 @@ def replay_jev_signals_overlay(
             m_dec = math.floor(tmin)
             m_comp = m_dec - 1
             m_ent = m_dec + 1
-            if m_comp < pol.exhaustion_lookback_bars or m_ent >= dlen - 2:
+            # Keep candidate lookback requirements strictly out of the baseline control arm.
+            if m_comp < 0 or m_ent >= dlen - 2:
                 continue
 
             if apply_gate:
@@ -790,10 +816,12 @@ def replay_jev_signals_overlay(
                     continue
 
             ent_raw: float | None = None
+            quote_elapsed_ms = 0.0
             if use_quotes:
                 q = quotes[quote_sample_index] if quote_sample_index < len(quotes) else None
                 if q is not None:
-                    _, qbid, qask, _, _ = q
+                    q_elapsed, qbid, qask, _, _ = q
+                    quote_elapsed_ms = float(q_elapsed)
                     if side > 0 and qask > 0.0 and qask <= lim_p:
                         ent_raw = float(qask)
                     elif side < 0 and qbid > 0.0 and qbid >= lim_p:
@@ -822,9 +850,18 @@ def replay_jev_signals_overlay(
                 continue
 
             tp = ent_p + side * abs(tgt_p - ref_p) * target_extension_mult
-            ex_lim = min(m_ent + max_hold_minutes, dlen - 2)
+            if use_quotes:
+                fill_m = tmin + quote_elapsed_ms / 60_000.0
+                scan_start = math.floor(fill_m) if check_quote_entry_bar else math.floor(fill_m) + 1
+                if not check_quote_entry_bar:
+                    unmonitored_subminute += 1
+                ex_lim = min(math.floor(fill_m) + max_hold_minutes, dlen - 2)
+            else:
+                scan_start = m_ent
+                ex_lim = min(m_ent + max_hold_minutes, dlen - 2)
+
             exit_raw = float(panel.o_sip[d, si, ex_lim])
-            for mm in range(m_ent, ex_lim):
+            for mm in range(scan_start, ex_lim):
                 o = float(panel.o_sip[d, si, mm])
                 hi = float(panel.h_sip[d, si, mm])
                 lo = float(panel.l_sip[d, si, mm])
@@ -852,9 +889,11 @@ def replay_jev_signals_overlay(
                         break
 
             if not (math.isfinite(exit_raw) and exit_raw > 0.0):
-                continue
+                raise ValueError(f"missing exit bar for entered overlay position {sym} on {dt} at minute {ex_lim}")
             ext_p = exit_raw * (1.0 - side * slippage_bps * 1e-4)
-            pnl = side * (ext_p - ent_p) * shares - alpaca_regulatory_fee_usd(ent_p, ext_p, shares, side)
+            pnl = side * (ext_p - ent_p) * shares - alpaca_regulatory_fee_usd(
+                ent_p, ext_p, shares, side, session_date=dt
+            )
             day_pnl[dt] += pnl
             n_trades += 1
 
@@ -862,24 +901,32 @@ def replay_jev_signals_overlay(
         avg = float(arr.mean())
         std = float(arr.std(ddof=1)) if len(arr) > 1 else 0.0
         sharpe = (avg / std) * math.sqrt(252.0) if std > 1e-12 else 0.0
-        return OverlayArmSummary(
-            label=label,
-            dates=len(sig_dates),
-            trades=n_trades,
-            total_net_usd=float(arr.sum()),
-            mean_daily_usd=avg,
-            sharpe_ann=sharpe,
-            win_days=int(np.sum(arr > 0.0)),
-            active_days=int(np.sum(arr != 0.0)),
-            daily_pnl_usd=tuple(float(x) for x in arr),
+        return (
+            OverlayArmSummary(
+                label=label,
+                dates=len(sig_dates),
+                trades=n_trades,
+                total_net_usd=float(arr.sum()),
+                mean_daily_usd=avg,
+                sharpe_ann=sharpe,
+                win_days=int(np.sum(arr > 0.0)),
+                active_days=int(np.sum(arr != 0.0)),
+                daily_pnl_usd=tuple(float(x) for x in arr),
+            ),
+            unmonitored_subminute,
         )
 
-    base = _run_arm("v52_base", apply_gate=False)
-    gated = _run_arm("leadlag_gate", apply_gate=True)
+    base, base_unmon = _run_arm("v52_base", apply_gate=False)
+    gated, gated_unmon = _run_arm("leadlag_gate", apply_gate=True)
     delta_arr = np.asarray(gated.daily_pnl_usd) - np.asarray(base.daily_pnl_usd)
     p_pos, ci = bootstrap_mean_stats(delta_arr)
+    mode_label = (
+        "sip_quote_500ms_conservative_entry_bar"
+        if use_quotes and check_quote_entry_bar
+        else ("sip_quote_500ms" if use_quotes else "next_bar_open")
+    )
     return OverlaySummary(
-        fill_mode="sip_quote_500ms" if use_quotes else "next_bar_open",
+        fill_mode=mode_label,
         baseline=base,
         gated=gated,
         delta_total_usd=float(delta_arr.sum()),
@@ -887,6 +934,7 @@ def replay_jev_signals_overlay(
         delta_bootstrap_p_pos=p_pos,
         delta_bootstrap_ci95_usd=ci,
         policy_hash=pol.canonical_hash(),
+        unmonitored_subminute_entries=max(base_unmon, gated_unmon),
     )
 
 
@@ -1003,6 +1051,9 @@ def main(argv: list[str] | None = None) -> int:
     overlay_results = []
     if signals:
         overlay_results.append(replay_jev_signals_overlay(panel, signals, ov_pol, use_quotes=True))
+        overlay_results.append(
+            replay_jev_signals_overlay(panel, signals, ov_pol, use_quotes=True, check_quote_entry_bar=True)
+        )
         overlay_results.append(replay_jev_signals_overlay(panel, signals, ov_pol, use_quotes=False))
 
     if args.json:
@@ -1026,13 +1077,14 @@ def main(argv: list[str] | None = None) -> int:
     if overlay_results:
         print("\n=== REPLAY: REAL JEV PROPOSALS (signals.json) OVERLAY ===")
         for ov in overlay_results:
+            unmon = f" unmon_submin={ov.unmonitored_subminute_entries}" if ov.unmonitored_subminute_entries else ""
             print(
-                f"  {ov.fill_mode:16s} | base(N={ov.baseline.trades:3d}): ${ov.baseline.total_net_usd:+8,.2f} "
+                f"  {ov.fill_mode:38s} | base(N={ov.baseline.trades:3d}): ${ov.baseline.total_net_usd:+8,.2f} "
                 f"(${ov.baseline.mean_daily_usd:+6,.2f}/d, Sh={ov.baseline.sharpe_ann:+5.2f}) -> "
                 f"gated(N={ov.gated.trades:3d}): ${ov.gated.total_net_usd:+8,.2f} "
                 f"(${ov.gated.mean_daily_usd:+6,.2f}/d, Sh={ov.gated.sharpe_ann:+5.2f}) | "
                 f"delta=${ov.delta_total_usd:+8,.2f} (${ov.delta_mean_daily_usd:+6,.2f}/d, "
-                f"P>0={ov.delta_bootstrap_p_pos * 100:5.1f}%)"
+                f"P>0={ov.delta_bootstrap_p_pos * 100:5.1f}%){unmon}"
             )
     return 0
 

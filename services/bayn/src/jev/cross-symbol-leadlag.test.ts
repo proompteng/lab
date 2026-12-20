@@ -216,6 +216,29 @@ describe('cross-symbol lead-lag policy & overlay', () => {
       expect(shortEx.rejectionReasons).toContain(CrossSymbolLeadLagRejectionReason.ExhaustionRunup)
     })
 
+    it('rejects fractional sub-bps dual headwind (-0.5 bp) and fractional exhaustion (+40.5 bp)', () => {
+      // -0.5 bp on both IWM and SMH truncates to 0 bp if rounded early, so exact rational math must reject.
+      const subBpsDual = evaluateMultiSymbolLeadLagOverlay(
+        buildScenario({
+          iwmEnd: 99_995_000n,
+          smhEnd: 99_995_000n,
+        }),
+      )
+      expect(subBpsDual.admitted).toBe(false)
+      expect(subBpsDual.rejectionReasons).toContain(CrossSymbolLeadLagRejectionReason.DualFastHeadwind)
+      expect(subBpsDual.signedBroadRiskFastBpsTrunc).toBe('0')
+
+      // QQQ +40.5 bp (start = 100_000_000 / 1.00405 ~= 99_596_634) exceeds 40 bp threshold.
+      const fracExhaustion = evaluateMultiSymbolLeadLagOverlay(
+        buildScenario({
+          qqqStart30: 99_596_634n,
+        }),
+      )
+      expect(fracExhaustion.admitted).toBe(false)
+      expect(fracExhaustion.rejectionReasons).toContain(CrossSymbolLeadLagRejectionReason.ExhaustionRunup)
+      expect(fracExhaustion.signedExhaustionRunupBpsTrunc).toBe('40')
+    })
+
     it('honors FAIL_CLOSED vs NEUTRAL_PASSTHROUGH when benchmark bars are missing', () => {
       const sparse = {
         symbol: 'NVDA',
