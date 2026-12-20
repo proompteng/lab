@@ -478,13 +478,15 @@ def test_v1_prior_slice_cache_invalidates_on_metadata_changes() -> None:
 def test_climax_tie_keeps_remaining_residual_ahead_of_confirmation_turnover_in_replay() -> None:
     from bayn_research.intraday.one_slot_replay import run_one_slot_replay
 
-    panel = _make_panel(symbols=("AAPL","MSFT","GOOGL","META","AMZN","NFLX","QQQ"), num_days=14)
+    panel = _make_panel(symbols=("AAPL", "MSFT", "GOOGL", "META", "AMZN", "NFLX", "QQQ"), num_days=14)
     for index, close, volume in [(0, 98.75, 15_000), (1, 98.73, 12_000)]:
-        _inject_climax_long(panel,day=12,sym_idx=index,confirm_bar=16,confirm_vol=volume,confirm_close=close)
-        panel.ohlcvw[12,index,17] = [98.75,98.80,98.68,98.78,98.75]
+        _inject_climax_long(panel, day=12, sym_idx=index, confirm_bar=16, confirm_vol=volume, confirm_close=close)
+        panel.ohlcvw[12, index, 17] = [98.75, 98.80, 98.68, 98.78, 98.75]
     signal = make_residual_reversion_signal(config=V1_CONFIG)
-    first, second = signal(_slice_view(panel,12,16))
+    first, second = signal(_slice_view(panel, 12, 16))
     assert first.score == second.score and first.dollar_volume < second.dollar_volume
     assert panel.symbols[first.symbol_index] == "MSFT"
-    report = run_one_slot_replay(panel,signal,strategy_name=V1_CONFIG.schema_version,rules_hash=V1_RULES_HASH,include_trades=True)
-    assert [(tr["symbol"],tr["entry_bar"]) for day in report["sessions"] for tr in day["trades"]] == [("MSFT",17)]
+    report = run_one_slot_replay(
+        panel, signal, strategy_name=V1_CONFIG.schema_version, rules_hash=V1_RULES_HASH, include_trades=True
+    )
+    assert [(tr["symbol"], tr["entry_bar"]) for day in report["sessions"] for tr in day["trades"]] == [("MSFT", 17)]

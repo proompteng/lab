@@ -807,7 +807,6 @@ def evaluate_view(
     return [replace(proposal, tie_breaker=-float(rank)) for rank, (_, proposal) in enumerate(ranked)]
 
 
-
 def evaluate_shock_view(
     view: SessionView,
     config: ShockReversionConfig = DEFAULT_CONFIG,
