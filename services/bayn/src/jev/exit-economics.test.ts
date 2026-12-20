@@ -488,3 +488,155 @@ describe('simulateCausalBracketExit', () => {
     expect(v51EquityPolicyHash).toMatch(/^[a-f0-9]{64}$/)
   })
 })
+
+describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
+  const ct50 = jevExitEconomicsCandidates.v53CloseTrail50SessionHold.policy
+
+  test('validates CLOSE_TRAIL_BPS bounds and null uncapped target multiplier', () => {
+    expect(decodeJevExitEconomicsPolicy(ct50)).toEqual(ct50)
+    expect(ct50.targetExtensionMultiplierBps).toBeNull()
+    expect(ct50.maximumHoldingMinutes).toBe(385)
+    expect(() =>
+      decodeJevExitEconomicsPolicy({
+        ...ct50,
+        ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 50, trailBps: 51 },
+      }),
+    ).toThrow('trailing distance must not exceed activation trigger')
+    expect(() =>
+      decodeJevExitEconomicsPolicy({
+        ...ct50,
+        ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 0, trailBps: 0 },
+      }),
+    ).toThrow()
+    expect(() =>
+      decodeJevExitEconomicsPolicy({
+        ...ct50,
+        ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 50, trailBps: 10_001 },
+      }),
+    ).toThrow()
+  })
+
+  test('bridges v53CloseTrail50SessionHold to evaluateDynamicExitPolicy with exact LONG/SHORT stop parity', () => {
+    const bridged = toDynamicExitPolicy(ct50)
+    expect(bridged).toEqual({
+      maximumHoldingMinutes: 385,
+      maximumEvidenceAgeMs: 10_000,
+      ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 50, trailBps: 50 },
+      stall: null,
+    })
+    const makeSnap = (side: 'LONG' | 'SHORT', peakCloseMicros: bigint, marketMicros: bigint): DynamicExitSnapshot => ({
+      symbol: 'NVDA',
+      side,
+      asOf: '2026-12-18T15:11:05.000Z',
+      feeSlippageBufferMicros: 50_000n,
+      entry: {
+        filledAt: '2026-12-18T15:10:00.000Z',
+        priceMicros: 100_000_000n,
+        status: OrderStatus.Filled,
+        orderedQuantityAtoms: 100n * quantityScale,
+        filledQuantityAtoms: 100n * quantityScale,
+      },
+      protection: {
+        observedAt: '2026-12-18T15:11:05.000Z',
+        openQuantityAtoms: 100n * quantityScale,
+        stopQuantityAtoms: 100n * quantityScale,
+        stopFilledQuantityAtoms: 0n,
+        stopStatus: OrderStatus.Held,
+        initialStopPriceMicros: side === 'LONG' ? 99_500_000n : 100_500_000n,
+        stopPriceMicros: side === 'LONG' ? 99_500_000n : 100_500_000n,
+        stopLimitPriceMicros: side === 'LONG' ? 99_300_000n : 100_700_000n,
+      },
+      quote: {
+        symbol: 'NVDA',
+        observedAt: '2026-12-18T15:11:05.000Z',
+        bidMicros: marketMicros,
+        askMicros: marketMicros + 10_000n,
+      },
+      completedBarMfe: {
+        throughAt: '2026-12-18T15:11:00.000Z',
+        peakPriceMicros: peakCloseMicros,
+      },
+    })
+    // LONG peak close $101.00 (+100bp >= 50bp): 50bp trail = ceil(101.00 * 0.005) = $0.505 -> $100.495 -> DOWN to $100.49.
+    const longDecision = Result.getOrThrow(
+      evaluateDynamicExitPolicy(bridged, makeSnap('LONG', 101_000_000n, 100_900_000n)),
+    )
+    expect(longDecision).toMatchObject({ kind: 'RATCHET', stopPriceMicros: 100_490_000n })
+
+    // SHORT peak close $99.00 (+100bp >= 50bp): 50bp trail = ceil(99.00 * 0.005) = $0.495 -> $99.495 -> UP to $99.50.
+    const shortDecision = Result.getOrThrow(
+      evaluateDynamicExitPolicy(bridged, makeSnap('SHORT', 99_000_000n, 99_100_000n)),
+    )
+    expect(shortDecision).toMatchObject({ kind: 'RATCHET', stopPriceMicros: 99_500_000n })
+  })
+
+  test('ignores intrabar wicks, captures uncapped upside, and trails monotonically strictly on bar closes', () => {
+    // Bar 10 wicks to 100.80 (+80bp) but closes at 100.40 (+40bp < 50bp) -> must NOT arm trail!
+    // Bar 11 pulls back to 99.90 (would stop out BE20) and closes at 101.00 (+100bp) -> arms trail at $100.49 (LONG DOWN).
+    // Bar 12 rallies to close 102.00 (+200bp) past original target 100.60 -> tightens trail to $101.49.
+    // Bar 13 pulls back to close 101.70 (lower close, peak stays 102.00) -> stop stays at $101.49 (never loosens).
+    // Bar 14 touches 101.49 -> exits TRAIL_STOP at $101.49.
+    const longRes = Result.getOrThrow(
+      simulateCausalBracketExit(
+        {
+          symbol: 'NVDA',
+          side: 'LONG',
+          referencePriceMicros: 100_000_000n,
+          entryPriceMicros: 100_000_000n,
+          initialStopPriceMicros: 99_500_000n,
+          originalTargetPriceMicros: 100_600_000n,
+          quantityAtoms: 100n * quantityScale,
+          entryBarMinute: 10,
+          sessionCloseMinute: 390,
+          slippageBps: 0,
+          regulatoryFeesMicros: 0n,
+          bars: [
+            bar(10, 100.0, 100.8, 99.95, 100.4),
+            bar(11, 100.4, 101.05, 99.9, 101.0),
+            bar(12, 101.0, 102.1, 100.9, 102.0),
+            bar(13, 102.0, 102.05, 101.6, 101.7),
+            bar(14, 101.7, 101.75, 101.48, 101.55),
+          ],
+        },
+        ct50,
+      ),
+    )
+    expect(longRes).toMatchObject({
+      reason: 'TRAIL_STOP',
+      ratcheted: true,
+      extendedTargetPriceMicros: null,
+      exitMinute: 14,
+      finalStopPriceMicros: 101_490_000n,
+      rawExitPriceMicros: 101_490_000n,
+    })
+
+    // SHORT gap exit: bar 10 closes at 99.00 (-100bp -> trail $99.50 UP); bar 11 opens at 99.60 -> TRAIL_STOP_GAP at open.
+    const shortGapRes = Result.getOrThrow(
+      simulateCausalBracketExit(
+        {
+          symbol: 'INTC',
+          side: 'SHORT',
+          referencePriceMicros: 100_000_000n,
+          entryPriceMicros: 100_000_000n,
+          initialStopPriceMicros: 100_500_000n,
+          originalTargetPriceMicros: 99_400_000n,
+          quantityAtoms: 100n * quantityScale,
+          entryBarMinute: 10,
+          sessionCloseMinute: 390,
+          slippageBps: 0,
+          regulatoryFeesMicros: 0n,
+          bars: [bar(10, 100.0, 100.05, 98.9, 99.0), bar(11, 99.6, 99.7, 99.5, 99.65)],
+        },
+        ct50,
+      ),
+    )
+    expect(shortGapRes).toMatchObject({
+      reason: 'TRAIL_STOP_GAP',
+      ratcheted: true,
+      extendedTargetPriceMicros: null,
+      exitMinute: 11,
+      finalStopPriceMicros: 99_500_000n,
+      rawExitPriceMicros: 99_600_000n,
+    })
+  })
+})
