@@ -12,7 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from bayn_research.harness._storage import canonical
-from bayn_research.harness.acquire import Batch, MissingCoverageError, acquire, alpaca_rest, plan_batches
+from bayn_research.harness.acquire import Batch, MissingCoverageError, Session, acquire, alpaca_rest, plan_batches
 
 
 @given(
@@ -714,3 +714,195 @@ def test_pagination_preserves_equal_asof_and_request_identity_across_pages_and_r
     assert saved["plan"]["request"]["asof"] == "2026-12-11"
     assert saved["bars"]["SPY"] == [bar("2024-11-29T14:30:00+00:00", 100)]
     assert saved["bars"]["QQQ"] == [bar("2024-12-02T14:30:00+00:00", 200)]
+
+
+def test_noncanonical_start_end_and_reversed_range_fail_closed(monkeypatch):
+    class SpoofStr(str):
+        pass
+
+    monkeypatch.setattr("bayn_research.harness._storage.client", lambda: pytest.fail("storage must not open"))
+    bad_dates = (
+        "2024-1-2",
+        "2024-11-29T15:00:00Z",
+        date(2024, 11, 29),
+        SpoofStr("2024-11-29"),
+        "2024-02-30",
+        "",
+        None,
+    )
+    for bad in bad_dates:
+        with pytest.raises(ValueError, match="start"):
+            plan_batches(["SPY"], bad, "2024-12-02", feed="sip", symbol_asof="2024-12-02")
+        with pytest.raises(ValueError, match="end"):
+            plan_batches(["SPY"], "2024-11-29", bad, feed="sip", symbol_asof="2024-12-02")
+    with pytest.raises(ValueError, match="start"):
+        plan_batches(["SPY"], "2024-12-02", "2024-11-29", feed="sip", symbol_asof="2024-12-02")
+
+
+def test_alpaca_rest_validates_request_and_symbols_before_transport():
+    class SpoofStr(str):
+        pass
+
+    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="sip", symbol_asof="2024-12-02")
+    base = plan.request()
+    transport_calls = 0
+
+    def fail_transport(_req):
+        nonlocal transport_calls
+        transport_calls += 1
+        pytest.fail("transport must not run on invalid request or symbols")
+
+    with httpx.Client(transport=httpx.MockTransport(fail_transport)) as client:
+        fetch = alpaca_rest(client)
+        for bad_req in ("not-a-dict", [], None):
+            with pytest.raises(ValueError, match="request"):
+                fetch(bad_req)
+        for bad_symbols in (
+            ["SPY,META"],
+            ["META", "META"],
+            ["meta"],
+            ["META "],
+            [SpoofStr("META")],
+            "META",
+            [],
+        ):
+            with pytest.raises(ValueError, match="symbol"):
+                fetch({**base, "symbols": bad_symbols})
+    assert transport_calls == 0
+
+
+def test_acquire_rejects_bool_max_bars_and_non_session_before_storage(monkeypatch):
+    monkeypatch.setattr("bayn_research.harness._storage.client", lambda: pytest.fail("storage must not open"))
+    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-11-29", feed="sip", symbol_asof="2024-11-29")
+    s = plan.sessions[0]
+    bad_bool = replace(plan, sessions=(Session(s.date, s.start, True),))
+    bad_type = replace(plan, sessions=({"date": s.date, "start": s.start, "max_bars": s.max_bars},))
+    for bad in (bad_bool, bad_type):
+        with pytest.raises(ValueError):
+            acquire("r", [bad], lambda _: pytest.fail("must not fetch"))
+
+
+@pytest.mark.parametrize(
+    "bad_bar",
+    [
+        "not-a-dict",
+        {},
+        {"t": 12345, "o": 1, "h": 1, "l": 1, "c": 1, "vw": 1, "v": 1},
+        {"t": "2024-11-29T14:30:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1},  # missing vw
+        {"t": "2024-11-29T14:30:00Z", "o": True, "h": 2, "l": 1, "c": 1, "vw": 1, "v": 1},
+        {"t": "2024-11-29T14:30:00Z", "o": 1, "h": 2, "l": 1, "c": 1, "vw": 1, "v": True},
+    ],
+)
+def test_fresh_fetch_rejects_malformed_bar_elements_with_value_error(s3, bad_bar):
+    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-11-29", feed="sip", symbol_asof="2024-11-29")
+    with pytest.raises(ValueError):
+        acquire("bad-bar", [plan], lambda _: {"bars": {"SPY": [bad_bar]}, "next_page_token": None})
+    assert not s3.objects
+
+
+def _seed_checkpoint(s3, run_id, batch, payload_obj, *, metadata=None):
+    plan_doc = {"request": batch.request(), "sessions": [asdict(s) for s in batch.sessions]}
+    key = f"bayn-research/acquisition/{run_id}/{hashlib.sha256(canonical(plan_doc)).hexdigest()}.json"
+    raw = canonical(payload_obj)
+    sha = hashlib.sha256(raw).hexdigest()
+    meta = {"sha256": sha} if metadata is None else metadata
+    s3.objects[key] = {"Body": raw, "LastModified": datetime.now(UTC), "Metadata": meta}
+    return key, plan_doc
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_symbol_key",
+        "extra_symbol_key",
+        "foreign_symbol_only",
+        "non_dict_bar",
+        "empty_bar_dict",
+        "wrong_date_holdout_bar",
+        "post_early_close_bar",
+        "off_grid_bar",
+        "submicrosecond_bar",
+        "floating_session_count",
+        "naive_timestamp",
+        "duplicate_timestamp",
+        "out_of_order_timestamp",
+        "inverted_ohlc",
+        "nonpositive_open",
+        "negative_volume",
+        "bool_price",
+        "list_payload",
+        "missing_bars_key",
+        "extra_payload_key",
+        "missing_metadata_sha256",
+    ],
+)
+def test_resumed_checkpoint_rejects_malformed_coverage_without_refetch_or_rewrite(s3, case):
+    symbols = ["SPY", "META"] if case == "missing_symbol_key" else ["SPY"]
+    (plan,) = plan_batches(symbols, "2024-11-29", "2024-11-29", feed="sip", symbol_asof="2024-11-29")
+    plan_doc = {"request": plan.request(), "sessions": [asdict(s) for s in plan.sessions]}
+    valid_bar = bar("2024-11-29T14:30:00+00:00", 100)
+    valid_bar_2 = bar("2024-11-29T14:35:00+00:00", 101)
+    metadata = None
+
+    if case == "missing_symbol_key":
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar]}}
+    elif case == "extra_symbol_key":
+        payload = {"plan": plan_doc, "bars": {"SPY": [], "META": [valid_bar]}}
+    elif case == "foreign_symbol_only":
+        payload = {"plan": plan_doc, "bars": {"FAKE": [valid_bar]}}
+    elif case == "non_dict_bar":
+        payload = {"plan": plan_doc, "bars": {"SPY": ["garbage"]}}
+    elif case == "empty_bar_dict":
+        payload = {"plan": plan_doc, "bars": {"SPY": [{}]}}
+    elif case == "wrong_date_holdout_bar":
+        payload = {"plan": plan_doc, "bars": {"SPY": [bar("2018-01-02T14:30:00+00:00", 100)]}}
+    elif case == "post_early_close_bar":
+        payload = {"plan": plan_doc, "bars": {"SPY": [bar("2024-11-29T19:00:00+00:00", 100)]}}
+    elif case == "off_grid_bar":
+        payload = {"plan": plan_doc, "bars": {"SPY": [bar("2024-11-29T14:31:00+00:00", 100)]}}
+    elif case == "submicrosecond_bar":
+        payload = {"plan": plan_doc, "bars": {"SPY": [bar("2024-11-29T14:30:00.000000001Z", 100)]}}
+    elif case == "floating_session_count":
+        plan_doc["sessions"][0]["max_bars"] = float(plan.sessions[0].max_bars)
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar]}}
+    elif case == "naive_timestamp":
+        payload = {"plan": plan_doc, "bars": {"SPY": [bar("2024-11-29T14:30:00", 100)]}}
+    elif case == "duplicate_timestamp":
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar, valid_bar]}}
+    elif case == "out_of_order_timestamp":
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar_2, valid_bar]}}
+    elif case == "inverted_ohlc":
+        payload = {"plan": plan_doc, "bars": {"SPY": [{**valid_bar, "l": 105, "h": 95}]}}
+    elif case == "nonpositive_open":
+        payload = {"plan": plan_doc, "bars": {"SPY": [{**valid_bar, "o": 0}]}}
+    elif case == "negative_volume":
+        payload = {"plan": plan_doc, "bars": {"SPY": [{**valid_bar, "v": -1}]}}
+    elif case == "bool_price":
+        payload = {"plan": plan_doc, "bars": {"SPY": [{**valid_bar, "o": True}]}}
+    elif case == "list_payload":
+        payload = []
+    elif case == "missing_bars_key":
+        payload = {"plan": plan_doc}
+    elif case == "extra_payload_key":
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar]}, "extra": 1}
+    elif case == "missing_metadata_sha256":
+        payload = {"plan": plan_doc, "bars": {"SPY": [valid_bar]}}
+        metadata = {}
+
+    key, _ = _seed_checkpoint(s3, "resume-bad", plan, payload, metadata=metadata)
+    before = dict(s3.objects[key])
+    with pytest.raises(ValueError):
+        acquire("resume-bad", [plan], lambda _: pytest.fail("must not refetch on malformed checkpoint"))
+    assert s3.objects[key] == before
+
+
+def test_resumed_checkpoint_accepts_z_suffix_and_preserves_missing_coverage_error(s3):
+    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-11-29", feed="sip", symbol_asof="2024-11-29")
+    plan_doc = {"request": plan.request(), "sessions": [asdict(s) for s in plan.sessions]}
+    _seed_checkpoint(s3, "resume-z", plan, {"plan": plan_doc, "bars": {"SPY": [bar("2024-11-29T14:30:00Z", 100)]}})
+    (ref,) = acquire("resume-z", [plan], lambda _: pytest.fail("valid Z checkpoint should resume"))
+    assert ref.key.startswith("bayn-research/acquisition/resume-z/")
+
+    _seed_checkpoint(s3, "resume-empty", plan, {"plan": plan_doc, "bars": {"SPY": []}})
+    with pytest.raises(MissingCoverageError, match="missing sip coverage"):
+        acquire("resume-empty", [plan], lambda _: pytest.fail("empty exact-symbol checkpoint must raise"))

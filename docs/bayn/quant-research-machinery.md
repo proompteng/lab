@@ -82,24 +82,23 @@ for approval. Never send archive credentials to a worker.
 
 ## Acquire missing coverage
 
-`acquire.plan_batches(symbols, start, end, feed="sip", symbol_asof="YYYY-MM-DD", minutes=1, opening_minutes=120)` plans
-the open (`feed` must be `"iex"` or `"sip"`; omit `minutes` and `opening_minutes` for full-session five-minute bars). It
-packs up to 12 symbols per array and the longest window of at most 10,000 scheduled bars using
-[XNYS sessions and early closes](https://www.nyse.com/markets/hours-calendars). `symbol_asof` is a required canonical
-`YYYY-MM-DD` date string (no today's-date or `"-"` default) forwarded as Alpaca's `asof` parameter across every request,
-retry, page, and checkpoint plan/key; all batches in one `acquire(...)` run must share one `feed` and one `symbol_asof`,
-and `acquire.alpaca_rest` rejects missing or non-canonical `asof` (including `"-"`).
+Use `acquire.plan_batches(symbols, start, end, feed="sip", symbol_asof="YYYY-MM-DD", minutes=1, opening_minutes=120)`
+for the first two hours. For five-minute bars across the full session, omit `minutes` and `opening_minutes`.
+A batch covers at most 12 symbols and 10,000 bars on the [XNYS calendar](https://www.nyse.com/markets/hours-calendars),
+including early closes. Supply `start`, `end` and `symbol_asof` as `YYYY-MM-DD` strings with `start <= end`.
+Use one feed (`iex` or `sip`) and one symbol date per acquisition. Each request, retry, page and checkpoint
+uses the same date. The REST adapter rejects missing dates, `"-"`, invalid requests and duplicate symbols.
 
-`symbol_asof` must be an externally verified date on which the requested ticker(s) identify the intended entities — it
-is not a guarantee of historical coverage or survivorship-free listings. Per Alpaca's
-[stock bars reference](https://docs.alpaca.markets/us/reference/stockbars), `asof` identifies an entity and its prior
-symbols as of that date, `"-"` bypasses lookup, and a symbol absent on the supplied date can still fall back to literal
-lookup; pre-known universe membership and symbol availability must be independently verified.
+Verify that each ticker identified the intended company on `symbol_asof`. Alpaca uses that date for
+[historical ticker mapping](https://docs.alpaca.markets/us/reference/stockbars) and may fall back to a literal
+ticker match when a symbol is absent. For example, to collect Meta Platforms history under `META`, use a verified
+date after its June 2022 rename from `FB`. Verify historical universe membership and coverage separately.
 
-Only for authorized data collection, call `acquire.acquire(run_id, batches, acquire.alpaca_rest(client))` with an
-authenticated `httpx.Client`. The REST adapter joins symbols only on the wire, follows page tokens across extended
-hours, retries transient errors and keeps only scheduled bars. Missing prints stay missing. Rerun the same plan and ID
-to resume SHA-verified private JSON checkpoints. They are not automatically cataloged or authorized for Dev.
+For authorized data collection, call `acquire.acquire(run_id, batches, acquire.alpaca_rest(client))` with an
+authenticated `httpx.Client`. The adapter retries transient errors, follows page tokens across extended hours
+and retains only scheduled bars. Missing prints stay missing. To resume, supply the same plan and run ID.
+The loader verifies the private checkpoint digest, plan, symbols, timestamps, prices and volumes before reuse.
+Catalog registration and development access require separate decisions.
 
 ## Evaluate and challenge
 
