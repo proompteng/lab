@@ -1,14 +1,23 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
-import { renderAnnotatedChart, type AnnotatedChartOverlay } from '@/src/jev/annotated-chart-renderer'
+import {
+  computeCausalSessionVwapFromHistory,
+  renderAnnotatedChart,
+  type AnnotatedChartOverlay,
+} from '@/src/jev/annotated-chart-renderer'
 import type { VisualBar } from '@/src/jev/chart-evidence'
 import { jevEndpoint } from '@/src/jev/contract'
-import type { StructuralDirection, StructuralSetupKind } from '@/src/jev/structural-candidates'
+import {
+  extractDeterministicStructuralCandidates,
+  type ClosedMinuteBarMicros,
+  type StructuralDirection,
+  type StructuralSetupKind,
+} from '@/src/jev/structural-candidates'
 import {
   buildV55SingleStageRequest,
-  evaluateChoiceOrderInvariance,
+  evaluateAllChoiceOrderInvariance,
   lintV55JevRequest,
   reverseV55ChoiceOptions,
   V55_JEV_MODEL,
@@ -18,12 +27,24 @@ import {
   type V55JevRequest,
 } from '@/src/jev/v55-single-stage-questions'
 import { strictParseOptions } from '@/src/schemas'
-import { Schema } from 'effect'
 
 export const PROMO_COST_NANO_USD_PER_TOKEN = 21n // $0.021 / Mtok
 export const STANDARD_COST_NANO_USD_PER_TOKEN = 42n // $0.042 / Mtok
 export const MAX_ALLOWED_CONFIRM_SPEND_USD = 2.0
 export const IMAGE_TOKENS_PER_640X384_PNG = 768
+
+const MINUTE_MS = 60_000
+const DAY_MS = 86_400_000
+const BPS_SCALE = 10_000n
+const PIVOT_TOUCH_TOLERANCE_BPS = 10n
+
+export interface HistoricalReceiptSource {
+  readonly setup?: string
+  readonly supportBarId?: string
+  readonly resistanceBarId?: string
+  readonly firstBarId?: string
+  readonly lastBarId?: string
+}
 
 export interface HistoricalReceiptRecord {
   readonly rid: string
@@ -33,6 +54,7 @@ export interface HistoricalReceiptRecord {
   readonly proposalId: string
   readonly setup: string
   readonly side: string
+  readonly source?: HistoricalReceiptSource
   readonly stop: number
   readonly target: number
   readonly max_entry: number | null
@@ -53,7 +75,7 @@ export interface HistoricalReceiptRecord {
 
 export interface ProbeCliOptions {
   readonly inputPath: string
-  readonly barsTsvPath?: string
+  readonly barsTsvPaths: readonly string[]
   readonly outPath?: string
   readonly limit: number
   readonly symbols?: readonly string[]
@@ -76,6 +98,13 @@ export interface TokenAndCostEstimate {
   readonly standardCostUsd: number
 }
 
+export type ProbeSkipReason =
+  | 'UNSUPPORTED_SETUP_OR_GEOMETRY'
+  | 'MISSING_HISTORICAL_BARS'
+  | 'UNVERIFIED_STRUCTURAL_ANCHOR'
+
+export type AnchorVerificationSource = 'RECEIPT_SOURCE_BAR_ID' | 'DETERMINISTIC_STRUCTURAL_CANDIDATE'
+
 export interface ProbeRequestBundle {
   readonly rid: string
   readonly proposalId: string
@@ -83,7 +112,13 @@ export interface ProbeRequestBundle {
   readonly protocol: string
   readonly setup: StructuralSetupKind
   readonly direction: StructuralDirection
-  readonly chartSource: 'REAL_BARS_TSV' | 'RECEIPT_GEOMETRY_SYNTHETIC'
+  readonly chartSource: 'REAL_BARS_TSV'
+  readonly anchorVerificationSource: AnchorVerificationSource
+  readonly anchorStartIndex: number
+  readonly anchorEndIndex: number
+  readonly sessionBarCount: number
+  readonly visibleBarCount: number
+  readonly sessionVwapUsd: number
   readonly pngBytes: number
   readonly pngHash: string
   readonly forward: PreparedV55JevRequest
@@ -98,8 +133,15 @@ export interface ProbeExecutionSummary {
   readonly mode: 'DRY_RUN' | 'EXECUTED'
   readonly model: typeof V55_JEV_MODEL
   readonly inputPath: string
+  readonly barsTsvPaths: readonly string[]
   readonly totalReceiptsRead: number
   readonly supportedReceiptsFound: number
+  readonly verifiedReceiptsFound: number
+  readonly skippedReceipts: {
+    readonly unsupportedSetupOrGeometry: number
+    readonly missingHistoricalBars: number
+    readonly unverifiedStructuralAnchor: number
+  }
   readonly sampledReceipts: number
   readonly uniqueSymbols: readonly string[]
   readonly includesMu: boolean
@@ -116,8 +158,11 @@ export interface ProbeExecutionSummary {
   readonly liveHttpCallsExecuted: number
   readonly choiceOrderDriftSummary: {
     readonly evaluatedPairs: number
-    readonly maxObservedDrift: number | null
     readonly passedPairs: number
+    readonly evaluatedQuestions: number
+    readonly passedQuestions: number
+    readonly maxObservedDrift: number | null
+    readonly perQuestionMaxDrift: Readonly<Record<string, number>>
   }
 }
 
@@ -137,7 +182,7 @@ const isSupportedSetup = (value: string): value is StructuralSetupKind =>
 
 export const parseProbeCliArgs = (argv: readonly string[]): ProbeCliOptions => {
   let inputPath = ''
-  let barsTsvPath: string | undefined
+  const barsTsvPaths: string[] = []
   let outPath: string | undefined
   let limit = 150
   let symbols: string[] | undefined
@@ -165,7 +210,10 @@ export const parseProbeCliArgs = (argv: readonly string[]): ProbeCliOptions => {
     } else if (arg === '--bars-tsv') {
       const next = argv[++i]
       if (next === undefined || next.startsWith('--')) throw new Error('--bars-tsv requires a file path')
-      barsTsvPath = next
+      for (const part of next.split(',')) {
+        const trimmed = part.trim()
+        if (trimmed.length > 0) barsTsvPaths.push(trimmed)
+      }
     } else if (arg === '--out') {
       const next = argv[++i]
       if (next === undefined || next.startsWith('--')) throw new Error('--out requires an output file path')
@@ -203,7 +251,7 @@ export const parseProbeCliArgs = (argv: readonly string[]): ProbeCliOptions => {
   const dryRun = !execute
   return {
     inputPath,
-    ...(barsTsvPath === undefined ? {} : { barsTsvPath }),
+    barsTsvPaths,
     ...(outPath === undefined ? {} : { outPath }),
     limit,
     ...(symbols === undefined ? {} : { symbols }),
@@ -288,6 +336,7 @@ export const estimateV55RequestTokensAndCost = (request: V55JevRequest): TokenAn
 }
 
 interface TsvBarRow {
+  readonly id: string
   readonly tsMs: number
   readonly open: number
   readonly high: number
@@ -296,64 +345,114 @@ interface TsvBarRow {
   readonly volume: number
 }
 
-const loadBarsBySymbol = (tsvPath: string): ReadonlyMap<string, readonly TsvBarRow[]> => {
-  const raw = readFileSync(tsvPath, 'utf8')
-  const map = new Map<string, TsvBarRow[]>()
-  for (const line of raw.split('\n')) {
-    if (line.trim().length === 0) continue
-    const cols = line.split('\t')
-    if (cols.length < 7) continue
-    const sym = cols[0]
-    const tsStr = cols[1]
-    if (sym === undefined || tsStr === undefined) continue
-    const tsMs = Date.parse(tsStr)
-    const open = Number(cols[2])
-    const high = Number(cols[3])
-    const low = Number(cols[4])
-    const close = Number(cols[5])
-    const volume = Number(cols[6])
-    if (
-      !Number.isFinite(tsMs) ||
-      !Number.isFinite(open) ||
-      !Number.isFinite(high) ||
-      !Number.isFinite(low) ||
-      !Number.isFinite(close) ||
-      !Number.isFinite(volume) ||
-      open <= 0 ||
-      low <= 0 ||
-      high < Math.max(open, close, low) ||
-      low > Math.min(open, close) ||
-      volume < 0
-    ) {
-      continue
+const loadBarsBySymbol = (tsvPaths: readonly string[]): ReadonlyMap<string, readonly TsvBarRow[]> => {
+  const map = new Map<string, Map<number, TsvBarRow>>()
+  for (const tsvPath of tsvPaths) {
+    const raw = readFileSync(tsvPath, 'utf8')
+    for (const line of raw.split('\n')) {
+      if (line.trim().length === 0) continue
+      const cols = line.split('\t')
+      if (cols.length < 7) continue
+      const sym = cols[0]
+      const tsStr = cols[1]
+      if (sym === undefined || tsStr === undefined) continue
+      const tsMs = Date.parse(tsStr)
+      const open = Number(cols[2])
+      const high = Number(cols[3])
+      const low = Number(cols[4])
+      const close = Number(cols[5])
+      const volume = Number(cols[6])
+      if (
+        !Number.isFinite(tsMs) ||
+        !Number.isFinite(open) ||
+        !Number.isFinite(high) ||
+        !Number.isFinite(low) ||
+        !Number.isFinite(close) ||
+        !Number.isFinite(volume) ||
+        open <= 0 ||
+        low <= 0 ||
+        high < Math.max(open, close, low) ||
+        low > Math.min(open, close) ||
+        volume < 0
+      ) {
+        continue
+      }
+      let byTs = map.get(sym)
+      if (byTs === undefined) {
+        byTs = new Map<number, TsvBarRow>()
+        map.set(sym, byTs)
+      }
+      byTs.set(tsMs, {
+        id: `bar_${new Date(tsMs).toISOString()}`,
+        tsMs,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      })
     }
-    let list = map.get(sym)
-    if (list === undefined) {
-      list = []
-      map.set(sym, list)
-    }
-    list.push({ tsMs, open, high, low, close, volume })
   }
-  for (const list of map.values()) {
-    list.sort((a, b) => a.tsMs - b.tsMs)
+  const result = new Map<string, readonly TsvBarRow[]>()
+  for (const [sym, byTs] of map.entries()) {
+    const list = [...byTs.values()].sort((a, b) => a.tsMs - b.tsMs)
+    result.set(sym, list)
   }
-  return map
+  return result
 }
 
-const lookupCausalVisualBars = (
-  barsMap: ReadonlyMap<string, readonly TsvBarRow[]> | null,
+const priceToMicrosBigInt = (price: number): bigint => BigInt(Math.max(1, Math.round(price * 1_000_000)))
+const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
+
+const tsvRowToClosedMicros = (row: TsvBarRow): ClosedMinuteBarMicros => {
+  const openMicros = priceToMicrosBigInt(row.open)
+  const closeMicros = priceToMicrosBigInt(row.close)
+  const rawHigh = priceToMicrosBigInt(row.high)
+  const rawLow = priceToMicrosBigInt(row.low)
+  const maxOc = openMicros >= closeMicros ? openMicros : closeMicros
+  const minOc = openMicros <= closeMicros ? openMicros : closeMicros
+  return {
+    id: row.id,
+    barStartMs: row.tsMs,
+    barEndMs: row.tsMs + MINUTE_MS,
+    openMicros,
+    highMicros: rawHigh >= maxOc ? rawHigh : maxOc,
+    lowMicros: rawLow <= minOc ? rawLow : minOc,
+    closeMicros,
+    volume: BigInt(Math.max(0, Math.round(row.volume))),
+  }
+}
+
+interface CausalObservedChartWindow {
+  readonly windowEndMs: number
+  readonly sessionBars: readonly TsvBarRow[]
+  readonly windowRows: readonly TsvBarRow[]
+  readonly visualBars: readonly VisualBar[]
+  readonly sessionClosedMicros: readonly ClosedMinuteBarMicros[]
+  readonly windowClosedMicros: readonly ClosedMinuteBarMicros[]
+  /** True cumulative session VWAP series computed from session open BEFORE slicing the trailing 60-bar window. */
+  readonly sessionVwapSeries: readonly number[]
+  readonly latestSessionVwapUsd: number
+}
+
+/**
+ * Looks up observed causal bars for `(symbol, obsIso)` strictly enforcing `bar_end <= windowEndMs`.
+ * Computes true cumulative session VWAP across ALL causal bars from the current session's open
+ * BEFORE slicing the trailing 60-minute visible window. Never fabricates bars.
+ */
+const lookupCausalSessionAndWindowBars = (
+  barsMap: ReadonlyMap<string, readonly TsvBarRow[]>,
   symbol: string,
   obsIso: string,
-): readonly VisualBar[] | null => {
-  if (barsMap === null) return null
+): CausalObservedChartWindow | null => {
   const list = barsMap.get(symbol)
   if (list === undefined || list.length < 5) return null
   const obsMs = Date.parse(obsIso)
   if (!Number.isFinite(obsMs)) return null
-  const windowEndMs = Math.floor(obsMs / 60_000) * 60_000
-  const cutoffStartMs = windowEndMs - 60 * 60_000
+  const windowEndMs = Math.floor(obsMs / MINUTE_MS) * MINUTE_MS
+  const obsUtcDay = Math.floor(windowEndMs / DAY_MS)
 
-  // Binary search rightmost bar strictly before windowEndMs (bar_end = tsMs + 60_000 <= windowEndMs)
+  // Binary search rightmost closed bar strictly satisfying bar_end <= windowEndMs
   let lo = 0
   let hi = list.length - 1
   let rightIdx = -1
@@ -361,7 +460,7 @@ const lookupCausalVisualBars = (
     const mid = (lo + hi) >> 1
     const row = list[mid]
     if (row === undefined) break
-    if (row.tsMs + 60_000 <= windowEndMs) {
+    if (row.tsMs + MINUTE_MS <= windowEndMs) {
       rightIdx = mid
       lo = mid + 1
     } else {
@@ -370,15 +469,30 @@ const lookupCausalVisualBars = (
   }
   if (rightIdx < 4) return null
 
-  const selected: VisualBar[] = []
-  for (let i = Math.max(0, rightIdx - 59); i <= rightIdx; i++) {
-    const row = list[i]
+  // Collect ALL causal bars belonging to the current UTC trading session up to rightIdx
+  let sessionFirstIdx = rightIdx
+  while (sessionFirstIdx > 0) {
+    const prev = list[sessionFirstIdx - 1]
+    if (prev === undefined || Math.floor(prev.tsMs / DAY_MS) !== obsUtcDay) break
+    sessionFirstIdx -= 1
+  }
+  const sessionBars = list.slice(sessionFirstIdx, rightIdx + 1)
+  if (sessionBars.length < 5) return null
+
+  // Visible chart window: trailing bars within the 120-minute chart span (up to 60 bars)
+  const cutoffStartMs = windowEndMs - 120 * MINUTE_MS
+  const windowRows: TsvBarRow[] = []
+  const visualBars: VisualBar[] = []
+  const visibleStart = Math.max(0, sessionBars.length - 60)
+  for (let i = visibleStart; i < sessionBars.length; i++) {
+    const row = sessionBars[i]
     if (row === undefined || row.tsMs < cutoffStartMs) continue
-    const minuteBeforeWindowEnd = Math.round((windowEndMs - row.tsMs) / 60_000)
+    const minuteBeforeWindowEnd = Math.round((windowEndMs - row.tsMs) / MINUTE_MS)
     if (minuteBeforeWindowEnd < 1 || minuteBeforeWindowEnd > 120) continue
-    const prev = selected.at(-1)
+    const prev = visualBars.at(-1)
     if (prev !== undefined && minuteBeforeWindowEnd >= prev.minuteBeforeWindowEnd) continue
-    selected.push({
+    windowRows.push(row)
+    visualBars.push({
       minuteBeforeWindowEnd,
       open: row.open,
       high: row.high,
@@ -387,52 +501,168 @@ const lookupCausalVisualBars = (
       volume: row.volume,
     })
   }
-  return selected.length >= 5 ? selected : null
+  if (visualBars.length < 5) return null
+
+  // Compute full-session cumulative VWAP from sessionBars[0] BEFORE slicing to visualBars.length
+  const sessionVwapSeries = computeCausalSessionVwapFromHistory(sessionBars, visualBars.length)
+  const latestSessionVwapUsd = sessionVwapSeries.at(-1)
+  if (sessionVwapSeries.length !== visualBars.length || latestSessionVwapUsd === undefined) return null
+
+  const sessionClosedMicros = sessionBars.map(tsvRowToClosedMicros)
+  const windowClosedMicros = windowRows.map(tsvRowToClosedMicros)
+
+  return {
+    windowEndMs,
+    sessionBars,
+    windowRows,
+    visualBars,
+    sessionClosedMicros,
+    windowClosedMicros,
+    sessionVwapSeries,
+    latestSessionVwapUsd,
+  }
+}
+
+interface VerifiedStructuralAnchor {
+  readonly source: AnchorVerificationSource
+  readonly startIndex: number
+  readonly endIndex: number
+  readonly pivotIndex: number
+  readonly structureLowUsd: number
+  readonly structureHighUsd: number
+  readonly pivotTouchCount: number
+}
+
+const countObservedPivotTouches = (
+  bars: readonly ClosedMinuteBarMicros[],
+  levelMicros: bigint,
+  side: 'LOW' | 'HIGH',
+): number => {
+  let count = 0
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i]
+    if (bar === undefined) continue
+    const v = side === 'LOW' ? bar.lowMicros : bar.highMicros
+    if (absBigInt(v - levelMicros) * BPS_SCALE <= levelMicros * PIVOT_TOUCH_TOLERANCE_BPS) count += 1
+  }
+  return Math.max(1, count)
 }
 
 /**
- * Deterministic fallback 60-bar visual trajectory anchored strictly to a receipt's exact entry/stop/target
- * prices when a historical bar TSV is not supplied.
+ * Resolves and verifies the receipt's structural anchor strictly from observed causal bars:
+ * 1. If `rec.source` provides bar IDs, resolves their exact indices inside the observed window
+ *    and verifies stop-beyond-structure geometry.
+ * 2. Only when `rec.source` is absent, runs `extractDeterministicStructuralCandidates` on the
+ *    observed full-session bars and requires an exact `(setup, direction)` match.
+ * 3. Fails closed (`null`) if neither yields a verified anchor — NEVER guesses 72% or an arbitrary span.
  */
-const synthesizeReceiptVisualBars = (
-  entryPrice: number,
-  stopPrice: number,
-  targetPrice: number,
+const resolveVerifiedStructuralAnchor = (
+  rec: HistoricalReceiptRecord,
+  setup: StructuralSetupKind,
   direction: StructuralDirection,
-): readonly VisualBar[] => {
-  const span = Math.max(Math.abs(targetPrice - stopPrice), entryPrice * 0.002)
-  const stepAmp = span * 0.12
-  const bars: VisualBar[] = []
-  for (let idx = 0; idx < 60; idx++) {
-    const progress = idx / 59
-    const wave = Math.sin(idx * 0.45) * stepAmp
-    let center: number
-    if (direction === 'LONG') {
-      const anchorLow = stopPrice + span * 0.06
-      center =
-        idx < 42 ? anchorLow + (entryPrice - anchorLow) * (idx / 42) + wave : entryPrice + (progress - 0.7) * stepAmp
-    } else {
-      const anchorHigh = stopPrice - span * 0.06
-      center =
-        idx < 42 ? anchorHigh - (anchorHigh - entryPrice) * (idx / 42) + wave : entryPrice - (progress - 0.7) * stepAmp
+  observed: CausalObservedChartWindow,
+  entryMicros: bigint,
+  stopMicros: bigint,
+): VerifiedStructuralAnchor | null => {
+  const { windowClosedMicros, windowRows, sessionClosedMicros, windowEndMs } = observed
+  const src = rec.source
+
+  if (src !== undefined) {
+    if (setup === 'SUPPORT_RECOVERY') {
+      if (src.supportBarId === undefined) return null
+      const idx = windowClosedMicros.findIndex((b) => b.id === src.supportBarId)
+      const anchor = idx >= 0 ? windowClosedMicros[idx] : undefined
+      const anchorRow = idx >= 0 ? windowRows[idx] : undefined
+      if (anchor === undefined || anchorRow === undefined) return null
+      if (stopMicros >= anchor.lowMicros) return null
+      return {
+        source: 'RECEIPT_SOURCE_BAR_ID',
+        startIndex: idx,
+        endIndex: idx,
+        pivotIndex: idx,
+        structureLowUsd: anchorRow.low,
+        structureHighUsd: anchorRow.high,
+        pivotTouchCount: countObservedPivotTouches(windowClosedMicros, anchor.lowMicros, 'LOW'),
+      }
     }
-    const clampedCenter = Math.max(entryPrice * 0.5, center)
-    const body = stepAmp * 0.35
-    const bullish = idx % 2 === 0 ? direction === 'LONG' : direction === 'SHORT'
-    const open = bullish ? clampedCenter - body * 0.5 : clampedCenter + body * 0.5
-    const close = bullish ? clampedCenter + body * 0.5 : clampedCenter - body * 0.5
-    const high = Math.max(open, close) + stepAmp * 0.25
-    const low = Math.max(0.01, Math.min(open, close) - stepAmp * 0.25)
-    bars.push({
-      minuteBeforeWindowEnd: 60 - idx,
-      open,
-      high,
-      low,
-      close,
-      volume: 10_000 + ((idx * 1_733) % 8_500),
-    })
+
+    if (setup === 'RESISTANCE_REJECTION') {
+      if (src.resistanceBarId === undefined) return null
+      const idx = windowClosedMicros.findIndex((b) => b.id === src.resistanceBarId)
+      const anchor = idx >= 0 ? windowClosedMicros[idx] : undefined
+      const anchorRow = idx >= 0 ? windowRows[idx] : undefined
+      if (anchor === undefined || anchorRow === undefined) return null
+      if (stopMicros <= anchor.highMicros) return null
+      return {
+        source: 'RECEIPT_SOURCE_BAR_ID',
+        startIndex: idx,
+        endIndex: idx,
+        pivotIndex: idx,
+        structureLowUsd: anchorRow.low,
+        structureHighUsd: anchorRow.high,
+        pivotTouchCount: countObservedPivotTouches(windowClosedMicros, anchor.highMicros, 'HIGH'),
+      }
+    }
+
+    // BASE_BREAKOUT
+    if (src.firstBarId === undefined || src.lastBarId === undefined) return null
+    const startIdx = windowClosedMicros.findIndex((b) => b.id === src.firstBarId)
+    const endIdx = windowClosedMicros.findIndex((b) => b.id === src.lastBarId)
+    if (startIdx < 0 || endIdx <= startIdx || endIdx >= windowClosedMicros.length - 1) return null
+    let lowMicros = windowClosedMicros[startIdx]!.lowMicros
+    let highMicros = windowClosedMicros[startIdx]!.highMicros
+    let lowUsd = windowRows[startIdx]!.low
+    let highUsd = windowRows[startIdx]!.high
+    for (let i = startIdx + 1; i <= endIdx; i++) {
+      const b = windowClosedMicros[i]!
+      const r = windowRows[i]!
+      if (b.lowMicros < lowMicros) {
+        lowMicros = b.lowMicros
+        lowUsd = r.low
+      }
+      if (b.highMicros > highMicros) {
+        highMicros = b.highMicros
+        highUsd = r.high
+      }
+    }
+    if (stopMicros >= lowMicros) return null
+    return {
+      source: 'RECEIPT_SOURCE_BAR_ID',
+      startIndex: startIdx,
+      endIndex: endIdx,
+      pivotIndex: endIdx,
+      structureLowUsd: lowUsd,
+      structureHighUsd: highUsd,
+      pivotTouchCount: endIdx - startIdx + 1,
+    }
   }
-  return bars
+
+  // Only when rec.source is absent: derive verified anchor via deterministic structural candidate extraction
+  const extracted = extractDeterministicStructuralCandidates({
+    symbol: rec.sym,
+    decisionTimeMs: windowEndMs,
+    bars: sessionClosedMicros,
+    longReferencePriceMicros: entryMicros,
+    shortReferencePriceMicros: entryMicros,
+    allowShort: true,
+  })
+  if (Result.isFailure(extracted)) return null
+  const match = extracted.success.candidates.find((c) => c.setup === setup && c.direction === direction)
+  if (match === undefined) return null
+  const startIdx = windowClosedMicros.findIndex((b) => b.id === match.anchorStartBarId)
+  const endIdx = windowClosedMicros.findIndex((b) => b.id === match.anchorEndBarId)
+  if (startIdx < 0 || endIdx < startIdx) return null
+  if (direction === 'LONG' && stopMicros >= match.structureLowMicros) return null
+  if (direction === 'SHORT' && stopMicros <= match.structureHighMicros) return null
+  return {
+    source: 'DETERMINISTIC_STRUCTURAL_CANDIDATE',
+    startIndex: startIdx,
+    endIndex: endIdx,
+    pivotIndex: endIdx,
+    structureLowUsd: Number(match.structureLowMicros) / 1e6,
+    structureHighUsd: Number(match.structureHighMicros) / 1e6,
+    pivotTouchCount: match.metrics.pivotTouchCount,
+  }
 }
 
 export const parseHistoricalReceiptsJsonl = (content: string): readonly HistoricalReceiptRecord[] => {
@@ -447,43 +677,41 @@ export const parseHistoricalReceiptsJsonl = (content: string): readonly Historic
   return records
 }
 
+const isReceiptGeometryEligible = (rec: HistoricalReceiptRecord, symbolSet: ReadonlySet<string> | null): boolean => {
+  if (!isSupportedSetup(rec.setup)) return false
+  if (rec.side !== 'LONG' && rec.side !== 'SHORT') return false
+  if (symbolSet !== null && !symbolSet.has(rec.sym)) return false
+  const entry = rec.side === 'LONG' ? rec.max_entry : rec.min_entry
+  if (entry === null || !Number.isFinite(entry) || entry <= 0) return false
+  if (!Number.isFinite(rec.stop) || !Number.isFinite(rec.target) || rec.stop <= 0 || rec.target <= 0) return false
+  if (rec.side === 'LONG' && !(rec.stop < entry && entry < rec.target)) return false
+  if (rec.side === 'SHORT' && !(rec.target < entry && entry < rec.stop)) return false
+  return true
+}
+
 /**
- * Deterministic stratified sampling across setups while retaining all symbols (including MU).
+ * Deterministic stratified sampling across `(setup, symbol)` buckets while retaining all symbols (including MU).
  */
-export const stratifyHistoricalReceipts = (
-  records: readonly HistoricalReceiptRecord[],
+export const stratifyVerifiedItems = <T extends { readonly setup: StructuralSetupKind; readonly symbol: string }>(
+  items: readonly T[],
   limit: number,
-  symbolsFilter?: readonly string[],
-): readonly HistoricalReceiptRecord[] => {
-  const symbolSet = symbolsFilter === undefined ? null : new Set(symbolsFilter)
-  const eligible = records.filter((rec) => {
-    if (!isSupportedSetup(rec.setup)) return false
-    if (rec.side !== 'LONG' && rec.side !== 'SHORT') return false
-    if (symbolSet !== null && !symbolSet.has(rec.sym)) return false
-    const entry = rec.side === 'LONG' ? rec.max_entry : rec.min_entry
-    if (entry === null || !Number.isFinite(entry) || entry <= 0) return false
-    if (!Number.isFinite(rec.stop) || !Number.isFinite(rec.target) || rec.stop <= 0 || rec.target <= 0) return false
-    if (rec.side === 'LONG' && !(rec.stop < entry && entry < rec.target)) return false
-    if (rec.side === 'SHORT' && !(rec.target < entry && entry < rec.stop)) return false
-    return true
-  })
+): readonly T[] => {
+  if (items.length <= limit) return items
 
-  if (eligible.length <= limit) return eligible
-
-  const buckets = new Map<string, HistoricalReceiptRecord[]>()
-  for (const rec of eligible) {
-    const key = `${rec.setup}:${rec.sym}`
+  const buckets = new Map<string, T[]>()
+  for (const item of items) {
+    const key = `${item.setup}:${item.symbol}`
     let list = buckets.get(key)
     if (list === undefined) {
       list = []
       buckets.set(key, list)
     }
-    list.push(rec)
+    list.push(item)
   }
 
   const orderedKeys = [...buckets.keys()].sort()
   const cursors = new Map<string, number>(orderedKeys.map((k) => [k, 0]))
-  const sampled: HistoricalReceiptRecord[] = []
+  const sampled: T[] = []
 
   while (sampled.length < limit) {
     let addedAny = false
@@ -505,42 +733,38 @@ export const stratifyHistoricalReceipts = (
   return sampled
 }
 
-const priceToMicrosBigInt = (price: number): bigint => BigInt(Math.max(1, Math.round(price * 1_000_000)))
+interface VerifiedReceiptCandidate {
+  readonly rec: HistoricalReceiptRecord
+  readonly setup: StructuralSetupKind
+  readonly direction: StructuralDirection
+  readonly symbol: string
+  readonly entryPrice: number
+  readonly observed: CausalObservedChartWindow
+  readonly anchor: VerifiedStructuralAnchor
+}
 
-export const buildProbeBundleFromReceipt = (
-  rec: HistoricalReceiptRecord,
-  barsMap: ReadonlyMap<string, readonly TsvBarRow[]> | null,
+const buildBundleFromVerifiedCandidate = (
+  verified: VerifiedReceiptCandidate,
   includeReversedChoice: boolean,
 ): Result.Result<ProbeRequestBundle, Error> => {
-  if (!isSupportedSetup(rec.setup)) {
-    return Result.fail(new Error(`Unsupported setup: ${rec.setup}`))
-  }
-  const direction: StructuralDirection = rec.side === 'SHORT' ? 'SHORT' : 'LONG'
-  const entryPrice = direction === 'LONG' ? rec.max_entry : rec.min_entry
-  if (entryPrice === null || !Number.isFinite(entryPrice) || entryPrice <= 0) {
-    return Result.fail(new Error(`Missing executable entry price on receipt ${rec.rid}`))
-  }
-
-  const realBars = lookupCausalVisualBars(barsMap, rec.sym, rec.obs)
-  const chartSource = realBars !== null ? 'REAL_BARS_TSV' : 'RECEIPT_GEOMETRY_SYNTHETIC'
-  const bars = realBars ?? synthesizeReceiptVisualBars(entryPrice, rec.stop, rec.target, direction)
-
-  const anchorEndIndex = Math.max(0, Math.min(bars.length - 2, Math.floor(bars.length * 0.72)))
-  const anchorStartIndex = rec.setup === 'BASE_BREAKOUT' ? Math.max(0, anchorEndIndex - 4) : anchorEndIndex
+  const { rec, setup, direction, entryPrice, observed, anchor } = verified
   const overlay: AnnotatedChartOverlay = {
     referencePrice: entryPrice,
+    vwapSeries: observed.sessionVwapSeries,
     proposal: {
-      setup: rec.setup,
+      setup,
       direction,
       stopPrice: rec.stop,
       targetPrice: rec.target,
-      structureStartIndex: anchorStartIndex,
-      structureEndIndex: anchorEndIndex,
-      pivotIndex: anchorEndIndex,
+      structureStartIndex: anchor.startIndex,
+      structureEndIndex: anchor.endIndex,
+      structureLow: anchor.structureLowUsd,
+      structureHigh: anchor.structureHighUsd,
+      pivotIndex: anchor.pivotIndex,
     },
   }
 
-  const renderedResult = renderAnnotatedChart(bars, overlay)
+  const renderedResult = renderAnnotatedChart(observed.visualBars, overlay)
   if (Result.isFailure(renderedResult)) {
     return Result.fail(new Error(renderedResult.failure.message))
   }
@@ -555,33 +779,32 @@ export const buildProbeBundleFromReceipt = (
     return Result.fail(new Error(`Invalid bracket orientation on receipt ${rec.rid}`))
   }
 
-  const stopDistanceBps = (stopDistMicros * 10_000n) / entryMicros
-  const targetDistanceBps = (targetDistMicros * 10_000n) / entryMicros
-  const rewardRiskBps = (targetDistMicros * 10_000n) / stopDistMicros
+  const stopDistanceBps = (stopDistMicros * BPS_SCALE) / entryMicros
+  const targetDistanceBps = (targetDistMicros * BPS_SCALE) / entryMicros
+  const rewardRiskBps = (targetDistMicros * BPS_SCALE) / stopDistMicros
 
-  const rawLoc = rec.facts?.microstructureBuckets?.structureLocation
+  const latestBar = observed.visualBars.at(-1)!
   const latestCloseVsStructure: 'ABOVE' | 'BELOW' | 'INSIDE' =
-    rawLoc === 'ABOVE' || rawLoc === 'BELOW' || rawLoc === 'INSIDE' ? rawLoc : direction === 'LONG' ? 'ABOVE' : 'BELOW'
-
-  const latestBar = bars.at(-1)!
-  const vwapSeries = bars.reduce((acc, b) => acc + ((b.high + b.low + b.close) / 3) * Math.max(1, b.volume), 0)
-  const totalVol = bars.reduce((acc, b) => acc + Math.max(1, b.volume), 0)
-  const vwap = totalVol > 0 ? vwapSeries / totalVol : latestBar.close
+    latestBar.close > anchor.structureHighUsd ? 'ABOVE' : latestBar.close < anchor.structureLowUsd ? 'BELOW' : 'INSIDE'
   const latestCloseVsVwap: 'ABOVE' | 'BELOW' | 'AT' =
-    latestBar.close > vwap ? 'ABOVE' : latestBar.close < vwap ? 'BELOW' : 'AT'
+    latestBar.close > observed.latestSessionVwapUsd
+      ? 'ABOVE'
+      : latestBar.close < observed.latestSessionVwapUsd
+        ? 'BELOW'
+        : 'AT'
 
   const forwardRes = buildV55SingleStageRequest({
     symbol: rec.sym,
     candidates: [
       {
-        setup: rec.setup,
+        setup,
         direction,
         latestCloseVsStructure,
         latestCloseVsVwap,
         stopDistanceBps,
         targetDistanceBps,
         rewardRiskBps,
-        pivotTouchCount: rec.setup === 'BASE_BREAKOUT' ? 4 : 2,
+        pivotTouchCount: anchor.pivotTouchCount,
         pngBase64: rendered.dataBase64,
       },
     ],
@@ -611,9 +834,15 @@ export const buildProbeBundleFromReceipt = (
     proposalId: rec.proposalId,
     symbol: rec.sym,
     protocol: rec.proto ?? 'unknown',
-    setup: rec.setup,
+    setup,
     direction,
-    chartSource,
+    chartSource: 'REAL_BARS_TSV',
+    anchorVerificationSource: anchor.source,
+    anchorStartIndex: anchor.startIndex,
+    anchorEndIndex: anchor.endIndex,
+    sessionBarCount: observed.sessionBars.length,
+    visibleBarCount: observed.visualBars.length,
+    sessionVwapUsd: observed.latestSessionVwapUsd,
     pngBytes: rendered.byteLength,
     pngHash: rendered.pngHash,
     forward,
@@ -635,10 +864,60 @@ export const runReanchorProbe = async (
   if (options.inputPath.trim().length === 0) {
     throw new Error('--input <jsonl-path> is required')
   }
+  if (options.barsTsvPaths.length === 0) {
+    throw new Error(
+      '--bars-tsv <bars-tsv-path> is required: probe refuses to fabricate synthetic candles from bracket prices',
+    )
+  }
+
   const rawJsonl = readFileSync(options.inputPath, 'utf8')
   const allReceipts = parseHistoricalReceiptsJsonl(rawJsonl)
-  const barsMap = options.barsTsvPath !== undefined ? loadBarsBySymbol(options.barsTsvPath) : null
-  const sampled = stratifyHistoricalReceipts(allReceipts, options.limit, options.symbols)
+  const barsMap = loadBarsBySymbol(options.barsTsvPaths)
+  const symbolSet = options.symbols === undefined ? null : new Set(options.symbols)
+
+  let unsupportedSetupOrGeometry = 0
+  let missingHistoricalBars = 0
+  let unverifiedStructuralAnchor = 0
+  const verifiedCandidates: VerifiedReceiptCandidate[] = []
+
+  for (const rec of allReceipts) {
+    if (!isReceiptGeometryEligible(rec, symbolSet)) {
+      unsupportedSetupOrGeometry += 1
+      continue
+    }
+    const setup = rec.setup as StructuralSetupKind
+    const direction: StructuralDirection = rec.side === 'SHORT' ? 'SHORT' : 'LONG'
+    const entryPrice = direction === 'LONG' ? rec.max_entry! : rec.min_entry!
+    const observed = lookupCausalSessionAndWindowBars(barsMap, rec.sym, rec.obs)
+    if (observed === null) {
+      missingHistoricalBars += 1
+      continue
+    }
+    const entryMicros = priceToMicrosBigInt(entryPrice)
+    const stopMicros = priceToMicrosBigInt(rec.stop)
+    const anchor = resolveVerifiedStructuralAnchor(rec, setup, direction, observed, entryMicros, stopMicros)
+    if (anchor === null) {
+      unverifiedStructuralAnchor += 1
+      continue
+    }
+    verifiedCandidates.push({
+      rec,
+      setup,
+      direction,
+      symbol: rec.sym,
+      entryPrice,
+      observed,
+      anchor,
+    })
+  }
+
+  if (verifiedCandidates.length === 0) {
+    throw new Error(
+      `No receipts could be verified against observed historical bars (missingHistoricalBars=${missingHistoricalBars}, unverifiedStructuralAnchor=${unverifiedStructuralAnchor})`,
+    )
+  }
+
+  const sampled = stratifyVerifiedItems(verifiedCandidates, options.limit)
 
   const bundles: ProbeRequestBundle[] = []
   const setupCounts: Record<StructuralSetupKind, number> = {
@@ -654,8 +933,8 @@ export const runReanchorProbe = async (
   let totalStandardCostNanoUsd = 0n
   let totalRequestsPrepared = 0
 
-  for (const rec of sampled) {
-    const built = buildProbeBundleFromReceipt(rec, barsMap, options.includeReversedChoice)
+  for (const verified of sampled) {
+    const built = buildBundleFromVerifiedCandidate(verified, options.includeReversedChoice)
     if (Result.isFailure(built)) {
       throw built.failure
     }
@@ -694,7 +973,10 @@ export const runReanchorProbe = async (
   let liveHttpCallsExecuted = 0
   let evaluatedPairs = 0
   let passedPairs = 0
+  let evaluatedQuestions = 0
+  let passedQuestions = 0
   let maxObservedDrift: number | null = null
+  const perQuestionMaxDrift: Record<string, number> = {}
 
   if (guard.success.mode === 'EXECUTE') {
     const fetchFn: ProbeFetchFn =
@@ -733,12 +1015,22 @@ export const runReanchorProbe = async (
       const fwdResp = await dispatch(bundle.forward)
       if (bundle.reversed !== null) {
         const revResp = await dispatch(bundle.reversed)
-        const drift = evaluateChoiceOrderInvariance(fwdResp, revResp)
-        if (Result.isSuccess(drift)) {
-          evaluatedPairs += 1
-          if (drift.success.passed) passedPairs += 1
-          if (maxObservedDrift === null || drift.success.maxAbsDrift > maxObservedDrift) {
-            maxObservedDrift = drift.success.maxAbsDrift
+        const allDrift = evaluateAllChoiceOrderInvariance(bundle.forward.request, fwdResp, revResp)
+        if (Result.isFailure(allDrift)) {
+          throw new Error(allDrift.failure.message)
+        }
+        const report = allDrift.success
+        evaluatedPairs += 1
+        if (report.allPassed) passedPairs += 1
+        evaluatedQuestions += report.questionCount
+        passedQuestions += report.passedCount
+        if (maxObservedDrift === null || report.maxAbsDrift > maxObservedDrift) {
+          maxObservedDrift = report.maxAbsDrift
+        }
+        for (const qReport of report.perQuestion) {
+          const prevMax = perQuestionMaxDrift[qReport.questionName]
+          if (prevMax === undefined || qReport.maxAbsDrift > prevMax) {
+            perQuestionMaxDrift[qReport.questionName] = qReport.maxAbsDrift
           }
         }
       }
@@ -751,8 +1043,15 @@ export const runReanchorProbe = async (
     mode: guard.success.mode === 'EXECUTE' ? 'EXECUTED' : 'DRY_RUN',
     model: V55_JEV_MODEL,
     inputPath: options.inputPath,
+    barsTsvPaths: options.barsTsvPaths,
     totalReceiptsRead: allReceipts.length,
     supportedReceiptsFound,
+    verifiedReceiptsFound: verifiedCandidates.length,
+    skippedReceipts: {
+      unsupportedSetupOrGeometry,
+      missingHistoricalBars,
+      unverifiedStructuralAnchor,
+    },
     sampledReceipts: bundles.length,
     uniqueSymbols,
     includesMu: uniqueSymbolSet.has('MU'),
@@ -769,8 +1068,11 @@ export const runReanchorProbe = async (
     liveHttpCallsExecuted,
     choiceOrderDriftSummary: {
       evaluatedPairs,
-      maxObservedDrift,
       passedPairs,
+      evaluatedQuestions,
+      passedQuestions,
+      maxObservedDrift,
+      perQuestionMaxDrift,
     },
   }
 
@@ -788,6 +1090,12 @@ export const runReanchorProbe = async (
             setup: b.setup,
             direction: b.direction,
             chartSource: b.chartSource,
+            anchorVerificationSource: b.anchorVerificationSource,
+            anchorStartIndex: b.anchorStartIndex,
+            anchorEndIndex: b.anchorEndIndex,
+            sessionBarCount: b.sessionBarCount,
+            visibleBarCount: b.visibleBarCount,
+            sessionVwapUsd: b.sessionVwapUsd,
             pngBytes: b.pngBytes,
             pngHash: b.pngHash,
             forwardWireOrderHash: b.forward.wireOrderHash,
@@ -810,12 +1118,12 @@ export const runReanchorProbe = async (
 }
 
 export const PROBE_USAGE = [
-  'Usage: bun tools/jev/jev116-reanchor-probe.ts --input <jevcal_props.jsonl> [options]',
+  'Usage: bun tools/jev/jev116-reanchor-probe.ts --input <jevcal_props.jsonl> --bars-tsv <bars.tsv> [options]',
   '',
   'Options:',
   '  --input <path>                 Path to historical JSONL receipts (required)',
-  '  --bars-tsv <path>              Optional 1-minute bars TSV to render real historical candles',
-  '  --limit <1..10000>             Stratified sample cap (default: 150)',
+  '  --bars-tsv <path[,path...]>    Observed 1-minute bars TSV path(s) (required; refuses synthetic fabrication)',
+  '  --limit <1..10000>             Stratified sample cap over verified receipts (default: 150)',
   '  --symbols <SYM1,SYM2>          Optional comma-separated symbol subset (default: all symbols including MU)',
   '  --no-reversed-choice           Skip reversed-Choice order-invariance probe requests',
   '  --out <path>                   Optional JSON output report path (keep outside repo checkout)',

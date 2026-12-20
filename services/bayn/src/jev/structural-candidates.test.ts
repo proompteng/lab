@@ -5,6 +5,8 @@ import fc from 'fast-check'
 import {
   V55_CANDIDATE_SYMBOLS,
   checkDeterministicTargetObstructionMicros,
+  computeCausalSessionVwapSeriesMicros,
+  computeCausalVwapMicros,
   defaultStructuralCandidatePolicy,
   extractDeterministicStructuralCandidates,
   isThreeBarSwingHigh,
@@ -298,4 +300,64 @@ test('median runtime per 60-bar symbol extraction stays strictly below 1ms', () 
   samples.sort((a, b) => a - b)
   const medianMs = samples[Math.floor(samples.length / 2)]!
   expect(medianMs).toBeLessThan(1.0)
+})
+
+test('computes cumulative session VWAP from session open BEFORE slicing the trailing 60-bar chart window', () => {
+  // 90 bars in one UTC trading session: bars 0..29 heavy volume at $90, bars 30..89 light volume around $100
+  const sessionBars: ClosedMinuteBarMicros[] = []
+  for (let i = 0; i < 90; i++) {
+    if (i < 30) {
+      sessionBars.push(makeBar(i, 90.0, 90.3, 89.7, 90.1, 200_000n))
+    } else {
+      const base = 100.0 + ((i % 4) - 1.5) * 0.1
+      sessionBars.push(makeBar(i, base, base + 0.2, base - 0.2, base + 0.05, 5_000n))
+    }
+  }
+  // Make bar 89 close at $99.50 (BELOW trailing 60-bar VWAP ~$100.00, yet ABOVE true 90-bar session VWAP ~$90.50!)
+  sessionBars[89] = makeBar(89, 99.7, 99.8, 99.4, 99.5, 5_000n)
+  // Add a clean unbroken support pivot at bar 65 (window index 35) and resistance target at bar 50 (window index 20)
+  sessionBars[50] = makeBar(50, 100.5, 101.8, 100.4, 101.0, 5_000n)
+  sessionBars[65] = makeBar(65, 99.2, 99.4, 98.4, 99.1, 5_000n)
+
+  const decisionTimeMs = sessionBars.at(-1)!.barEndMs
+  const refMicros = sessionBars.at(-1)!.closeMicros
+  const out = Result.getOrThrow(
+    extractDeterministicStructuralCandidates({
+      symbol: 'MU',
+      decisionTimeMs,
+      bars: sessionBars,
+      longReferencePriceMicros: refMicros,
+      shortReferencePriceMicros: refMicros,
+    }),
+  )
+
+  const fullSessionVwapSeries = computeCausalSessionVwapSeriesMicros(sessionBars)
+  const truncatedWindowVwap = computeCausalVwapMicros(sessionBars.slice(30))
+
+  expect(out.causalBars.length).toBe(60)
+  expect(out.causalVwapSeriesMicros.length).toBe(60)
+  expect(out.causalVwapSeriesMicros).toEqual(fullSessionVwapSeries.slice(30))
+  expect(out.vwapMicros).toBe(fullSessionVwapSeries.at(-1)!)
+  // True session VWAP (~$90.50) is dramatically lower than truncated 60-bar VWAP (~$100.00)
+  expect(out.vwapMicros).toBeLessThan(truncatedWindowVwap - 5_000_000n)
+
+  const support = out.candidates.find((c) => c.setup === 'SUPPORT_RECOVERY')
+  expect(support).toBeDefined()
+  // Close ($99.50) is ABOVE true session VWAP (~$90.50), whereas a 60-bar rolling VWAP would mislabel it BELOW!
+  expect(support!.metrics.latestCloseVsVwap).toBe('ABOVE')
+
+  // Appending future bars 90..99 must still preserve exact causality
+  const futureBars = Array.from({ length: 10 }, (_, k) => makeBar(90 + k, 120, 125, 119, 124, 500_000n))
+  const withFuture = Result.getOrThrow(
+    extractDeterministicStructuralCandidates({
+      symbol: 'MU',
+      decisionTimeMs,
+      bars: [...sessionBars, ...futureBars],
+      longReferencePriceMicros: refMicros,
+      shortReferencePriceMicros: refMicros,
+    }),
+  )
+  expect(withFuture.vwapMicros).toBe(out.vwapMicros)
+  expect(withFuture.causalVwapSeriesMicros).toEqual(out.causalVwapSeriesMicros)
+  expect(withFuture.candidates).toEqual(out.candidates)
 })

@@ -10,6 +10,7 @@ import {
   PaletteIndex,
   computeAnnotatedChartProjection,
   computeCausalSessionVwap,
+  computeCausalSessionVwapFromHistory,
   inspectIndexedPng,
   renderAnnotatedChart,
   renderAnnotatedChartPng,
@@ -219,4 +220,42 @@ test('4-bit indexed annotated PNG shrinks payload substantially vs legacy 32-bit
   // Annotated 4-bit indexed PNG carries rich visual overlays while still cutting bytes by >= 40% vs blind RGBA-32
   expect(annotatedPng.byteLength).toBeLessThan(legacyPng.byteLength * 0.6)
   expect(annotatedPng.byteLength).toBeLessThan(4_000)
+})
+
+test('full-session VWAP history (>60 bars) shifts rendered VWAP series accurately and rejects invalid vwapSeries', () => {
+  // 30 early heavy-volume bars around $90 followed by 60 visible bars around $102
+  const earlySession = Array.from({ length: 30 }, (_, idx) => ({
+    minuteBeforeWindowEnd: 90 - idx,
+    open: 90,
+    high: 90.4,
+    low: 89.6,
+    close: 90.1,
+    volume: 120_000,
+  }))
+  const visible60 = makeIntradayBars(60, 102)
+  const fullSession = [...earlySession, ...visible60]
+
+  const trueSessionVwap = computeCausalSessionVwapFromHistory(fullSession, visible60.length)
+  const truncatedWindowVwap = computeCausalSessionVwap(visible60)
+  expect(trueSessionVwap.length).toBe(60)
+  // Heavy early volume at $90 keeps true cumulative session VWAP well below the truncated 60-bar VWAP (~$102)
+  expect(trueSessionVwap.at(-1)!).toBeLessThan(truncatedWindowVwap.at(-1)! - 4)
+
+  const withTrueSessionVwap = Result.getOrThrow(
+    renderAnnotatedChart(visible60, { referencePrice: visible60.at(-1)!.close, vwapSeries: trueSessionVwap }),
+  )
+  const withWindowOnlyVwap = Result.getOrThrow(
+    renderAnnotatedChart(visible60, { referencePrice: visible60.at(-1)!.close }),
+  )
+  expect(withTrueSessionVwap.pngHash).not.toBe(withWindowOnlyVwap.pngHash)
+  expect(withTrueSessionVwap.projection.minPrice).toBeLessThan(trueSessionVwap[0]!)
+
+  // Non-positive or NaN vwapSeries entries fail closed
+  const badSeries = [...trueSessionVwap]
+  badSeries[10] = Number.NaN
+  expect(
+    Result.isFailure(
+      renderAnnotatedChart(visible60, { referencePrice: visible60.at(-1)!.close, vwapSeries: badSeries }),
+    ),
+  ).toBe(true)
 })

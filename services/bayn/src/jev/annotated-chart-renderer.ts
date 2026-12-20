@@ -196,6 +196,9 @@ const IEND_CHUNK = pngChunk('IEND', Buffer.alloc(0))
 /**
  * Pure causal session VWAP across completed bars: bar `i` uses strictly `bars[0..i]`.
  * Falls back to cumulative mean typical price if all bars up to `i` have zero volume.
+ * When rendering a trailing chart slice after >window bars into a session, prefer
+ * `computeCausalSessionVwapFromHistory(fullSessionBars, visibleBars.length)` and pass
+ * the resulting series in `AnnotatedChartOverlay.vwapSeries`.
  */
 export const computeCausalSessionVwap = (bars: readonly VisualBar[]): readonly number[] => {
   const vwap: number[] = []
@@ -214,6 +217,34 @@ export const computeCausalSessionVwap = (bars: readonly VisualBar[]): readonly n
     vwap.push(cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / (i + 1))
   }
   return vwap
+}
+
+/**
+ * Computes true cumulative session VWAP from full current-session bar history (starting at session open)
+ * before slicing the trailing `visibleBarCount` values aligned to the chart window.
+ */
+export const computeCausalSessionVwapFromHistory = (
+  sessionBars: readonly Pick<VisualBar, 'high' | 'low' | 'close' | 'volume'>[],
+  visibleBarCount: number,
+): readonly number[] => {
+  if (sessionBars.length === 0 || visibleBarCount <= 0) return []
+  const full: number[] = []
+  let cumulativePv = 0
+  let cumulativeVolume = 0
+  let cumulativeTypical = 0
+  for (let i = 0; i < sessionBars.length; i++) {
+    const bar = sessionBars[i]
+    if (bar === undefined) continue
+    const typical = (bar.high + bar.low + bar.close) / 3
+    cumulativeTypical += typical
+    if (bar.volume > 0) {
+      cumulativePv += typical * bar.volume
+      cumulativeVolume += bar.volume
+    }
+    full.push(cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / (i + 1))
+  }
+  const sliceStart = Math.max(0, full.length - visibleBarCount)
+  return full.slice(sliceStart)
 }
 
 const clampY = (y: number, top: number, bottom: number): number => Math.max(top, Math.min(bottom, y))
@@ -632,8 +663,20 @@ export const renderAnnotatedChart = (
     if (!isPositiveFinite(overlay.referencePrice)) {
       return Result.fail(new JevContractError({ message: 'Annotated chart referencePrice must be positive finite' }))
     }
-    if (overlay.vwapSeries !== undefined && overlay.vwapSeries.length !== bars.length) {
-      return Result.fail(new JevContractError({ message: 'Annotated chart vwapSeries length must match bars length' }))
+    if (overlay.vwapSeries !== undefined) {
+      if (overlay.vwapSeries.length !== bars.length) {
+        return Result.fail(
+          new JevContractError({ message: 'Annotated chart vwapSeries length must match bars length' }),
+        )
+      }
+      for (let i = 0; i < overlay.vwapSeries.length; i++) {
+        const val = overlay.vwapSeries[i]
+        if (val === undefined || !isPositiveFinite(val)) {
+          return Result.fail(
+            new JevContractError({ message: 'Annotated chart vwapSeries entries must be positive finite' }),
+          )
+        }
+      }
     }
     if (overlay.proposal !== undefined) {
       const p = overlay.proposal

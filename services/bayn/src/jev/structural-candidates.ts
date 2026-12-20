@@ -10,6 +10,7 @@ import { v52CandidateSymbols } from './v47-equity-policy'
 
 const BPS_SCALE = 10_000n
 const MINUTE_MS = 60_000
+const DAY_MS = 86_400_000
 
 /**
  * Pure intraday Wave 2 (v55) symbol universe: retains all 17 liquid symbols including MU (zero blacklists).
@@ -116,6 +117,8 @@ export interface StructuralExtractionOutput {
   readonly symbol: string
   readonly decisionTimeMs: number
   readonly causalBars: readonly ClosedMinuteBarMicros[]
+  /** True cumulative session VWAP series aligned 1-to-1 with `causalBars` (computed from session open prior to window slicing). */
+  readonly causalVwapSeriesMicros: readonly bigint[]
   readonly atr14Micros: bigint
   readonly vwapMicros: bigint
   readonly candidates: readonly DeterministicStructuralCandidate[]
@@ -191,15 +194,18 @@ export const computeCausalAtr14Micros = (bars: readonly ClosedMinuteBarMicros[])
 }
 
 /**
- * Pure BigInt causal session VWAP over the causal bars window.
+ * Pure BigInt cumulative session VWAP series across full session bar history (`bar[i]` uses strictly `bars[0..i]`).
  */
-export const computeCausalVwapMicros = (bars: readonly ClosedMinuteBarMicros[]): bigint => {
-  if (bars.length === 0) return 0n
+export const computeCausalSessionVwapSeriesMicros = (
+  sessionBars: readonly ClosedMinuteBarMicros[],
+): readonly bigint[] => {
+  if (sessionBars.length === 0) return []
+  const series: bigint[] = []
   let sumPv = 0n
   let sumVol = 0n
   let sumTypical = 0n
-  for (let i = 0; i < bars.length; i++) {
-    const bar = bars[i]
+  for (let i = 0; i < sessionBars.length; i++) {
+    const bar = sessionBars[i]
     if (bar === undefined) continue
     const typical = (bar.highMicros + bar.lowMicros + bar.closeMicros) / 3n
     sumTypical += typical
@@ -207,9 +213,16 @@ export const computeCausalVwapMicros = (bars: readonly ClosedMinuteBarMicros[]):
       sumPv += typical * bar.volume
       sumVol += bar.volume
     }
+    series.push(sumVol > 0n ? sumPv / sumVol : sumTypical / BigInt(i + 1))
   }
-  return sumVol > 0n ? sumPv / sumVol : sumTypical / BigInt(bars.length)
+  return series
 }
+
+/**
+ * Pure BigInt causal session VWAP at the final bar of a session history.
+ */
+export const computeCausalVwapMicros = (bars: readonly ClosedMinuteBarMicros[]): bigint =>
+  computeCausalSessionVwapSeriesMicros(bars).at(-1) ?? 0n
 
 /**
  * Pure BigInt repeated-interior-pivot target obstruction check (mirrors `target-obstruction.ts`).
@@ -394,6 +407,57 @@ const latestCloseRelationToVwap = (latestCloseMicros: bigint, vwapMicros: bigint
  * Precision guarantee: every `SUPPORT_RECOVERY` and `RESISTANCE_REJECTION` anchor is a
  * verified 3-bar local swing extremum with unbroken stop and deterministically unobstructed target.
  */
+const utcDayIndex = (epochMs: number): number => Math.floor(epochMs / DAY_MS)
+
+/**
+ * Computes true cumulative session VWAP for every bar in `allCausal`, resetting cleanly at
+ * UTC session boundaries (or honoring an explicit `sessionStartMs` when supplied), BEFORE
+ * slicing the trailing chart window.
+ */
+const computeAlignedFullSessionVwapMicros = (
+  allCausal: readonly ClosedMinuteBarMicros[],
+  windowStart: number,
+  sessionStartMs?: number,
+): readonly bigint[] => {
+  if (allCausal.length === 0) return []
+  const fullSeries: bigint[] = []
+  let activeDay = -1
+  let sumPv = 0n
+  let sumVol = 0n
+  let sumTypical = 0n
+  let sessionCount = 0n
+
+  for (let i = 0; i < allCausal.length; i++) {
+    const bar = allCausal[i]
+    if (bar === undefined) continue
+    const day = utcDayIndex(bar.barStartMs)
+    const startsNewSession =
+      sessionStartMs !== undefined
+        ? i === 0 ||
+          (allCausal[i - 1] !== undefined &&
+            allCausal[i - 1]!.barStartMs < sessionStartMs &&
+            bar.barStartMs >= sessionStartMs)
+        : day !== activeDay
+    if (startsNewSession) {
+      activeDay = day
+      sumPv = 0n
+      sumVol = 0n
+      sumTypical = 0n
+      sessionCount = 0n
+    }
+    const typical = (bar.highMicros + bar.lowMicros + bar.closeMicros) / 3n
+    sumTypical += typical
+    sessionCount += 1n
+    if (bar.volume > 0n) {
+      sumPv += typical * bar.volume
+      sumVol += bar.volume
+    }
+    fullSeries.push(sumVol > 0n ? sumPv / sumVol : sumTypical / sessionCount)
+  }
+
+  return fullSeries.slice(windowStart)
+}
+
 export const extractDeterministicStructuralCandidates = (input: {
   readonly symbol: string
   readonly decisionTimeMs: number
@@ -401,6 +465,7 @@ export const extractDeterministicStructuralCandidates = (input: {
   readonly longReferencePriceMicros: bigint
   readonly shortReferencePriceMicros?: bigint
   readonly allowShort?: boolean
+  readonly sessionStartMs?: number
   readonly policy?: StructuralCandidatePolicy
 }): Result.Result<StructuralExtractionOutput, JevContractError> =>
   Result.gen(function* () {
@@ -430,12 +495,10 @@ export const extractDeterministicStructuralCandidates = (input: {
       allCausal.push(bar)
     }
 
-    const windowStart = Math.max(0, allCausal.length - policy.windowBars)
-    const causalBars = allCausal.slice(windowStart)
-
+    // Validate all causal bars in ascending order before computing full-session cumulative VWAP.
     let prevEndMs = -1
-    for (let i = 0; i < causalBars.length; i++) {
-      const bar = causalBars[i]
+    for (let i = 0; i < allCausal.length; i++) {
+      const bar = allCausal[i]
       if (
         bar === undefined ||
         bar.barStartMs >= bar.barEndMs ||
@@ -454,9 +517,13 @@ export const extractDeterministicStructuralCandidates = (input: {
       prevEndMs = bar.barEndMs
     }
 
+    const windowStart = Math.max(0, allCausal.length - policy.windowBars)
+    const causalVwapSeriesMicros = computeAlignedFullSessionVwapMicros(allCausal, windowStart, input.sessionStartMs)
+    const causalBars = allCausal.slice(windowStart)
+
     const n = causalBars.length
     const atr14Micros = computeCausalAtr14Micros(causalBars)
-    const vwapMicros = computeCausalVwapMicros(causalBars)
+    const vwapMicros = causalVwapSeriesMicros.at(-1) ?? 0n
 
     let scannedSupportPivots = 0
     let scannedResistancePivots = 0
@@ -470,6 +537,7 @@ export const extractDeterministicStructuralCandidates = (input: {
         symbol: input.symbol,
         decisionTimeMs: input.decisionTimeMs,
         causalBars,
+        causalVwapSeriesMicros,
         atr14Micros,
         vwapMicros,
         candidates: [],
@@ -929,6 +997,7 @@ export const extractDeterministicStructuralCandidates = (input: {
       symbol: input.symbol,
       decisionTimeMs: input.decisionTimeMs,
       causalBars,
+      causalVwapSeriesMicros,
       atr14Micros,
       vwapMicros,
       candidates,

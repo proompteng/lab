@@ -1,13 +1,16 @@
 import { expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
+import { strictParseOptions } from '../schemas'
 import { renderAnnotatedChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import {
   V55_JEV_MODEL,
+  V55JevResponseSchema,
   buildV55SingleStageRequest,
   compareV55RankedCandidates,
   computeRegimeQualityMicros,
+  evaluateAllChoiceOrderInvariance,
   evaluateChoiceOrderInvariance,
   evaluateV55SingleStageProposal,
   lintV55JevRequest,
@@ -386,4 +389,79 @@ test('ranks admitted candidates by exact BigInt EV/risk cross-multiplication and
   const driftFail = Result.getOrThrow(evaluateChoiceOrderInvariance(fwd, unstableRev))
   expect(driftFail.passed).toBe(false)
   expect(driftFail.maxAbsDrift).toBeGreaterThan(0.1)
+})
+
+test('fails closed when any Score probability distribution omits level 0 or any key in 0..4', () => {
+  const names = v55ProposalQuestionNames('SUPPORT_RECOVERY')
+  const missingZero = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [names.momentum]: {
+      type: 'score',
+      score: 3.2,
+      confidence: 0.7,
+      // Missing '0' key: must NEVER default P(0) to 0 risk!
+      probabilities: { '1': 0.1, '2': 0.2, '3': 0.3, '4': 0.4 },
+    },
+  })
+  expect(Result.isFailure(Schema.decodeUnknownResult(V55JevResponseSchema, strictParseOptions)(missingZero))).toBe(true)
+  expect(
+    Result.isFailure(
+      evaluateV55SingleStageProposal({
+        symbol: 'MU',
+        setup: 'SUPPORT_RECOVERY',
+        direction: 'LONG',
+        modeledGainMicros: 150_000_000n,
+        modeledLossMicros: 100_000_000n,
+        response: missingZero,
+      }),
+    ),
+  ).toBe(true)
+
+  const extraKey = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [names.cleanliness]: {
+      type: 'score',
+      score: 3.2,
+      confidence: 0.7,
+      probabilities: { '0': 0.05, '1': 0.05, '2': 0.1, '3': 0.3, '4': 0.4, '5': 0.1 },
+    },
+  })
+  expect(Result.isFailure(Schema.decodeUnknownResult(V55JevResponseSchema, strictParseOptions)(extraKey))).toBe(true)
+  expect(
+    Result.isFailure(
+      evaluateV55SingleStageProposal({
+        symbol: 'MU',
+        setup: 'SUPPORT_RECOVERY',
+        direction: 'LONG',
+        modeledGainMicros: 150_000_000n,
+        modeledLossMicros: 100_000_000n,
+        response: extraKey,
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('evaluateAllChoiceOrderInvariance checks EVERY Choice question including vwap_trend_alignment', () => {
+  const built = Result.getOrThrow(
+    buildV55SingleStageRequest({ symbol: 'MU', candidates: sampleCandidates.slice(0, 1) }),
+  )
+  const fwd = makeHealthyResponse('SUPPORT_RECOVERY')
+  // intraday_regime is identical (0.00 drift), but vwap_trend_alignment drifts by 0.30 (> 0.10)!
+  const revVwapDrifted = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [v55SharedQuestionNames.vwapAlignment]: {
+      type: 'choice',
+      choice: 'pinned_at_vwap',
+      confidence: 0.5,
+      probabilities: {
+        bullish_above_vwap: 0.5,
+        bearish_below_vwap: 0.05,
+        pinned_at_vwap: 0.4,
+        whipsawing_vwap: 0.05,
+      },
+    },
+  })
+
+  const report = Result.getOrThrow(evaluateAllChoiceOrderInvariance(built.request, fwd, revVwapDrifted))
+  expect(report.questionCount).toBe(2)
+  expect(report.passedCount).toBe(1)
+  expect(report.allPassed).toBe(false)
+  expect(report.maxAbsDrift).toBeCloseTo(0.3, 6)
 })

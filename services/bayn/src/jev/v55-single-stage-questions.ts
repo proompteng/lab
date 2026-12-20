@@ -235,6 +235,19 @@ export const V55JevRequestSchema = Schema.Struct({
 })
 export type V55JevRequest = typeof V55JevRequestSchema.Type
 
+export const V55_SCORE_LEVEL_KEYS = Object.freeze(['0', '1', '2', '3', '4'] as const)
+
+export const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<string, number>>): boolean => {
+  const keys = Object.keys(probabilities)
+  if (keys.length !== V55_SCORE_LEVEL_KEYS.length) return false
+  for (const levelKey of V55_SCORE_LEVEL_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(probabilities, levelKey)) return false
+    const p = probabilities[levelKey]
+    if (p === undefined || !Number.isFinite(p) || p < 0 || p > 1) return false
+  }
+  return true
+}
+
 export const V55AnswerSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('noul'),
@@ -250,7 +263,11 @@ export const V55AnswerSchema = Schema.Union([
     type: Schema.Literal('score'),
     score: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: MAX_SCORE_LEVEL })),
     confidence: UnitIntervalSchema,
-    probabilities: Schema.Record(StrictNonEmptyStringSchema, UnitIntervalSchema),
+    probabilities: Schema.Record(StrictNonEmptyStringSchema, UnitIntervalSchema).check(
+      Schema.makeFilter(hasExactScoreProbabilityKeys, {
+        expected: 'exact score level probability keys 0..4',
+      }),
+    ),
     legend: Schema.optionalKey(Schema.Record(StrictNonEmptyStringSchema, Schema.Json)),
   }),
 ])
@@ -822,6 +839,51 @@ export const evaluateChoiceOrderInvariance = (
   })
 }
 
+export interface AllChoiceOrderInvarianceReport {
+  readonly questionCount: number
+  readonly perQuestion: readonly ChoiceOrderInvarianceReport[]
+  readonly maxAbsDrift: number
+  readonly passedCount: number
+  readonly allPassed: boolean
+}
+
+/**
+ * Evaluates forward vs reversed Choice option-order invariance across EVERY Choice question
+ * in `request.questions` (e.g. both `intraday_regime` and `vwap_trend_alignment`).
+ */
+export const evaluateAllChoiceOrderInvariance = (
+  request: V55JevRequest,
+  forwardResponse: V55JevResponse,
+  reversedResponse: V55JevResponse,
+  maxAllowedDrift: number = v55SingleStagePolicy.choiceOrderDriftMaxAllowed,
+): Result.Result<AllChoiceOrderInvarianceReport, JevContractError> =>
+  Result.gen(function* () {
+    const choiceNames = Object.entries(request.questions)
+      .filter(([, q]) => q.type === 'choice')
+      .map(([name]) => name)
+    if (choiceNames.length === 0) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'No choice questions found in request for order-invariance check' }),
+      )
+    }
+    const perQuestion: ChoiceOrderInvarianceReport[] = []
+    let maxAbsDrift = 0
+    let passedCount = 0
+    for (const name of choiceNames) {
+      const report = yield* evaluateChoiceOrderInvariance(forwardResponse, reversedResponse, name, maxAllowedDrift)
+      perQuestion.push(report)
+      if (report.maxAbsDrift > maxAbsDrift) maxAbsDrift = report.maxAbsDrift
+      if (report.passed) passedCount += 1
+    }
+    return {
+      questionCount: perQuestion.length,
+      perQuestion,
+      maxAbsDrift,
+      passedCount,
+      allPassed: passedCount === perQuestion.length,
+    }
+  })
+
 export interface V55JaggednessLintIssue {
   readonly code: string
   readonly path: string
@@ -1257,6 +1319,19 @@ export const evaluateV55SingleStageProposal = (input: {
     return Result.fail(new JevContractError({ message: `Incomplete v55 single-stage answers for ${input.setup}` }))
   }
 
+  if (
+    !hasExactScoreProbabilityKeys(cleanliness.probabilities) ||
+    !hasExactScoreProbabilityKeys(momentum.probabilities) ||
+    !hasExactScoreProbabilityKeys(pathClarity.probabilities) ||
+    !hasExactScoreProbabilityKeys(tapeClarity.probabilities)
+  ) {
+    return Result.fail(
+      new JevContractError({
+        message: `Incomplete score probability distribution for ${input.setup}; exact keys 0..4 are required`,
+      }),
+    )
+  }
+
   const shrunkCleanlinessMicros = shrinkScoreToMicros(cleanliness.score, cleanliness.confidence)
   const shrunkMomentumMicros = shrinkScoreToMicros(momentum.score, momentum.confidence)
   const shrunkPathClarityMicros = shrinkScoreToMicros(pathClarity.score, pathClarity.confidence)
@@ -1280,13 +1355,12 @@ export const evaluateV55SingleStageProposal = (input: {
   // Any-red-flag max aggregation (never averages away a strong red flag).
   const maxRedFlagProb = Math.max(exhaustionTrap.noul)
 
-  // Bimodal lower-tail guard across all Score questions.
-  const maxScoreTailZeroProb = Math.max(
-    cleanliness.probabilities['0'] ?? 0,
-    momentum.probabilities['0'] ?? 0,
-    pathClarity.probabilities['0'] ?? 0,
-    tapeClarity.probabilities['0'] ?? 0,
-  )
+  // Bimodal lower-tail guard across all Score questions (all 0..4 keys verified present above).
+  const cleanlinessP0 = cleanliness.probabilities['0']!
+  const momentumP0 = momentum.probabilities['0']!
+  const pathP0 = pathClarity.probabilities['0']!
+  const tapeP0 = tapeClarity.probabilities['0']!
+  const maxScoreTailZeroProb = Math.max(cleanlinessP0, momentumP0, pathP0, tapeP0)
 
   const exhaustionRegimeProb = regime.probabilities['exhaustion_reversal']
 
