@@ -45,8 +45,10 @@ out-of-sample split, `MU` included throughout) and `12,700` live IEX candidate-m
 
 ## Canonical Identity
 
-Live `v50` PAPER execution and `v51` hashes remain byte-for-byte unchanged; PostgreSQL admission and sealed mandates exclude `v52`
-until a separate authorized PAPER cutover migration and mandate rotation.
+Migration `0253_v52_protocol_cutover` settles the standing clear `v50` PAPER generation to `BLOCKED_STRATEGY_PROTOCOL_CUTOVER`
+OBSERVE after proving flat inventory, terminal orders/cycles, exact reconciliation, and complete accounting, and admits
+`bayn.jev.protocol.v52` as the active Jev strategy (`loadActiveStrategyProtocol()`) while retaining `v50`/`v51` hashes byte-for-byte.
+Same-account PAPER authorization follows via reviewed research mandate rotation after verifying the promoted immutable `v52` image.
 
 - `parameterSchemaVersion`: `bayn.jev.protocol.v52`
 - `behaviorHash`: `76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67`
