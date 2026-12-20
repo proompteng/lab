@@ -963,12 +963,14 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
           )
           if (observation._tag === 'StableOpen') {
+            const partialFillObserved =
+              symbolHasOpenPosition(record.intent.symbol) || BigInt(observation.order.filledQuantityAtoms) > 0n
             if (
               drainOpenOrders ||
               (profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt) ||
               (mutationPhase === 'ENTRY' &&
                 (record.intent.side === OrderSide.Buy || record.intent.protection?._tag === 'EquityShortBracket') &&
-                symbolHasOpenPosition(record.intent.symbol)) ||
+                partialFillObserved) ||
               (allowSubmit &&
                 facts.evaluatedAt >=
                   executionSubmitExpiresAt(submissionCutoffAt, prepared.riskBinding.evaluation.decision.expiresAt))
@@ -989,7 +991,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               mutationPhase === 'ENTRY' &&
               isProtectedEntryTarget(entryTarget) &&
               entryTarget.selectedSymbols.includes(record.intent.symbol) &&
-              !symbolHasOpenPosition(record.intent.symbol) &&
+              !partialFillObserved &&
               input.intradayMarketData !== undefined &&
               document.executionSession !== undefined &&
               state.account.accountId === input.accountId &&

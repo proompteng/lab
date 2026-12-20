@@ -2,8 +2,16 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { getNextSnapshot } from 'xstate'
 
+import { decideJevExit, JevExitReason } from '../jev/exit'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import { jevPricingQuery } from '../jev/runtime'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { quantityScale } from '../quantity'
 import {
   alpacaEntryProtectionMethod,
   decidePositionProtection,
@@ -13,7 +21,6 @@ import {
   resolveEntryBracketProtection,
   type ProtectionOrderState,
 } from './position-protection'
-import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 
 const fixture = nativeJevFixture(JevPurpose.Manage)
 if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected a held position')
@@ -288,4 +295,170 @@ test('resolveEntryBracketProtection preserves static terms when omitted and adap
       }),
     ),
   ).toBeUndefined()
+})
+
+test('whole-share long and short partial residuals arm exact-quantity OCO protection', () => {
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-partial-protection-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+  const longPlan = { ...plan, maximumQuantityAtoms: (300n * quantityScale).toString() }
+  const wideShortPlan = { ...shortPlan, maximumQuantityAtoms: (300n * quantityScale).toString() }
+
+  expect(
+    decidePositionProtection({
+      plan: longPlan,
+      entry: { _tag: 'Settled' },
+      quantityAtoms: 277n * quantityScale,
+      protection: { _tag: 'Absent' },
+      exitDue: false,
+      minimumProtectionQuantityAtoms: quantityScale,
+      fractionalProtectionSupported: false,
+      observedAt,
+    }),
+  ).toEqual({
+    _tag: 'Arm',
+    method: 'OCO',
+    quantityAtoms: 277n * quantityScale,
+  })
+
+  expect(
+    decidePositionProtection({
+      plan: wideShortPlan,
+      entry: { _tag: 'Settled' },
+      quantityAtoms: -297n * quantityScale,
+      protection: { _tag: 'Absent' },
+      exitDue: false,
+      minimumProtectionQuantityAtoms: quantityScale,
+      fractionalProtectionSupported: false,
+      observedAt,
+    }),
+  ).toEqual({
+    _tag: 'Arm',
+    method: 'OCO',
+    quantityAtoms: 297n * quantityScale,
+  })
+})
+
+test('sub-minimum, fractional non-viable, and zero-notional dust residuals liquidate immediately', () => {
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-nonviable-protection-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+
+  // Sub-minimum explicit threshold
+  expect(
+    decidePositionProtection({
+      ...input,
+      quantityAtoms: 500_000_000n,
+      protection: { _tag: 'Absent' },
+      minimumProtectionQuantityAtoms: quantityScale,
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: 500_000_000n })
+
+  // Fractional SHORT equity fails closed even when caller omits fractionalProtectionSupported
+  for (const qty of [500_000_000n, 1_500_000_000n]) {
+    expect(
+      decidePositionProtection({
+        plan: shortPlan,
+        entry: { _tag: 'Settled' },
+        quantityAtoms: -qty,
+        protection: { _tag: 'Absent' },
+        exitDue: false,
+        observedAt,
+      }),
+    ).toEqual({ _tag: 'Liquidate', quantityAtoms: qty })
+  }
+
+  // Fractional LONG equity with fractionalProtectionSupported: false fails closed
+  expect(
+    decidePositionProtection({
+      ...input,
+      quantityAtoms: 1_500_000_000n,
+      protection: { _tag: 'Absent' },
+      fractionalProtectionSupported: false,
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: 1_500_000_000n })
+
+  // Zero-notional dust fill fails closed (cannot satisfy PositiveMicros)
+  expect(
+    decidePositionProtection({
+      ...input,
+      quantityAtoms: 1n,
+      protection: { _tag: 'Absent' },
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: 1n })
+})
+
+test('breach-on-partial exits immediately to LiquidateResidual for long and short absent protection', () => {
+  const held = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
+  if (held.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const heldPlan = Result.getOrThrow(jevManagedExitPlan(held.portfolio))
+  const triggerAt = held.observation.payload.observedAt
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      held.draft,
+      held.protocol,
+      held.snapshot.manifest.calendar,
+      triggerAt,
+      ['AAPL'],
+      IntradaySnapshotPurpose.Liquidation,
+    ),
+  )
+  const raw = makeIntradayMomentumTestSnapshot(held.protocol, { ...query, archiveWatermarks: [] }, { AAPL: -0.02 })
+  const stopPrice = Number(heldPlan.levels.stopPriceMicros) / 1_000_000
+  const iexSingleSided = streamingFixtureFromRaw(
+    {
+      ...raw,
+      quotes: raw.quotes.map((quote) => ({
+        ...quote,
+        feed: 'iex' as const,
+        bidPrice: stopPrice - 0.1,
+        askPrice: stopPrice + 0.1,
+        bidSize: 100,
+        askSize: 100,
+      })),
+    },
+    query,
+  ).snapshot
+  const exitTarget = Result.getOrThrow(
+    decideJevExit({
+      cycleId: held.draft.identity.cycleId,
+      sessionDate: held.snapshot.manifest.sessionDate,
+      protocol: held.protocol,
+      portfolio: held.portfolio,
+      observedAt: triggerAt,
+      trigger: {
+        reason: JevExitReason.ProtectiveStop,
+        manifest: iexSingleSided.manifest,
+        rows: Result.getOrThrow(persistIntradayRecordRows(iexSingleSided)),
+      },
+    }),
+  )
+
+  // Absent protection on a breached partial fill liquidates immediately even for single-sided IEX quote.
+  expect(
+    decidePositionProtection({
+      plan: heldPlan,
+      entry: { _tag: 'Settled' },
+      quantityAtoms: 2n * quantityScale,
+      protection: { _tag: 'Absent' },
+      exitDue: false,
+      exitTarget,
+      observedAt,
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: 2n * quantityScale })
+
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-breach-absent-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+  expect(
+    decidePositionProtection({
+      plan: shortPlan,
+      entry: { _tag: 'Settled' },
+      quantityAtoms: -2n * quantityScale,
+      protection: { _tag: 'Absent' },
+      exitDue: false,
+      exitTarget,
+      observedAt,
+    }),
+  ).toEqual({ _tag: 'Liquidate', quantityAtoms: 2n * quantityScale })
 })
