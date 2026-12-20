@@ -23,6 +23,7 @@ from bayn_research.jev.three_sleeve_twap_portfolio import (
     ExecutionModelConfig,
     SessionTape,
     ThreeSleeveTwapPolicy,
+    _CausalMarketHistory,
     allocate_side_waterfill,
     calculate_regulatory_fees_usd,
     load_jevdata_tapes,
@@ -336,20 +337,118 @@ def test_unavailable_exit_bars_raise_value_error() -> None:
         run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
 
 
-def test_intraday_daily_halt_catches_temporary_adverse_move() -> None:
+def test_contemporaneous_halt_avoids_false_trigger_on_correlated_hedged_wicks() -> None:
     tapes = _make_synthetic_tapes(num_days=8)
     target_tape = tapes[7]
-    # Wide individual stops (500 bps) + temporary 4% adverse move at minute 10 (recovers afterward)
-    new_sip = {}
+    # Correlated flat-open/close wide wicks (O=C, H=+4%, L=-4%) on identical paths must NOT trip 3% halt
+    wick_sip = {}
     for sym, smap in target_tape.sip_bars.items():
         mutated = dict(smap)
         base = smap[2].open
-        mutated[10] = Bar1m(base, base * 1.04, base * 0.96, base, 50_000.0)
-        new_sip[sym] = mutated
-    tapes[7] = replace(target_tape, sip_bars=new_sip)
+        for m in range(2, 118):
+            mutated[m] = Bar1m(base, base * 1.04, base * 0.96, base, 50_000.0)
+        wick_sip[sym] = mutated
+    wick_tapes = [*tapes[:7], replace(target_tape, sip_bars=wick_sip)]
+    wide_stop_pol = replace(V53_THREE_SLEEVE_TWAP5_POLICY, min_stop_bps=500.0, max_stop_bps=500.0)
+    wick_res = run_replay(wick_tapes, wide_stop_pol, ExecutionModelConfig(include_trade_details=True))
+    assert wick_res.daily_results[7].halted is False
 
-    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
-    day = res.daily_results[7]
+    # Discover morning longs/shorts, then apply a genuine contemporaneous -4% long / +4% short close at m=10
+    base_res = run_replay(tapes, wide_stop_pol, ExecutionModelConfig(include_trade_details=True))
+    morn_sides = {t.symbol: t.side for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE}
+    adv_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        base = smap[2].open
+        side = morn_sides.get(sym, 0)
+        if side != 0:
+            adverse_close = base * (1.0 - side * 0.04)
+            mutated[10] = Bar1m(base, max(base, adverse_close), min(base, adverse_close), adverse_close, 50_000.0)
+            mutated[11] = Bar1m(base, base * 1.001, base * 0.999, base, 50_000.0)
+        adv_sip[sym] = mutated
+    adv_tapes = [*tapes[:7], replace(target_tape, sip_bars=adv_sip)]
+    adv_res = run_replay(adv_tapes, wide_stop_pol, ExecutionModelConfig(include_trade_details=True))
+    day = adv_res.daily_results[7]
     assert day.halted is True
     assert {t.sleeve for t in day.trades} == {MORNING_SLEEVE}
     assert all(t.exit_end_minute == 10 for t in day.trades)
+
+
+def test_existing_stop_checked_before_adding_next_entry_slice() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # First slice at $100 (m=2), subsequent bars flat at $98 (long) / $102 (short)
+    # 150bp stop is already breached at m=3 open BEFORE adding slice 2
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(slip_bps=0.0))
+    morn_sides = {t.symbol: t.side for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE}
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        side = morn_sides.get(sym, 0)
+        if side != 0:
+            mutated[2] = Bar1m(100.0, 100.0, 100.0, 100.0, 50_000.0)
+            breach_px = 98.0 if side == 1 else 102.0
+            for m in range(3, 120):
+                mutated[m] = Bar1m(breach_px, breach_px, breach_px, breach_px, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    stop_150_pol = replace(V53_THREE_SLEEVE_TWAP5_POLICY, min_stop_bps=150.0, max_stop_bps=150.0)
+    res = run_replay(
+        tapes,
+        stop_150_pol,
+        ExecutionModelConfig(slip_bps=0.0, stop_slip_bps=0.0, include_trade_details=True),
+    )
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert len(morn_trades) == 4
+    for t in morn_trades:
+        assert t.stopped_out is True
+        assert t.stop_minute == 3
+        assert t.slices_filled == 1
+
+
+def test_delayed_exit_prevents_overlapping_next_sleeve() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # Drop SIP bars 113..120 so morning exit finishes at >= 121, overlapping midday start (120)
+    new_sip = {
+        sym: {m: b for m, b in smap.items() if not (113 <= m <= 120)} for sym, smap in target_tape.sip_bars.items()
+    }
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    sleeves_traded = {t.sleeve for t in res.daily_results[7].trades}
+    assert MORNING_SLEEVE in sleeves_traded
+    assert MIDDAY_SLEEVE not in sleeves_traded
+    assert POWER_HOUR_SLEEVE in sleeves_traded
+
+
+def test_session_opening_equity_used_for_sizing_and_halt() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    tapes[7] = replace(tapes[7], opening_equity_usd=10_000.0)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    day = res.daily_results[7]
+    assert math.isclose(day.opening_equity_usd, 10_000.0, abs_tol=1e-9)
+    morn_gross = sum(t.entry_notional_usd for t in day.trades if t.sleeve == MORNING_SLEEVE)
+    assert 0.0 < morn_gross <= 18_000.0 + 50.0  # slight rounding/slip tolerance on fill notional
+
+
+def test_trailing_liquidity_uses_median_not_mean() -> None:
+    history = _CausalMarketHistory(("NVDA",), atr_lookback=10, atr_floor=0.005)
+    for d_idx in range(10):
+        # 9 sessions at $1M/min DV, 1 outlier session at $1B/min DV
+        vol = 10_000_000.0 if d_idx == 9 else 10_000.0
+        bars = {"NVDA": _make_flat_bars(price=100.0, volume=vol, minutes=10)}
+        history.record_completed_session(
+            SessionTape(
+                date=f"2026-10-{d_idx + 1:02d}",
+                opening_equity_usd=DEFAULT_EQUITY_USD,
+                session_minutes=10,
+                iex_bars=bars,
+                sip_bars=bars,
+            )
+        )
+    med_dv = history.trailing_median_1m_dv("NVDA")
+    assert med_dv is not None
+    assert math.isclose(med_dv, 1_000_000.0, rel_tol=1e-6)

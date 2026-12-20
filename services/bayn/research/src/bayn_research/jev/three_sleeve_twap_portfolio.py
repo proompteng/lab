@@ -585,7 +585,7 @@ class _CausalMarketHistory:
         vals = [d[sym] for d in window if sym in d and d[sym] is not None]
         if not vals:
             return None
-        return sum(vals) / len(vals)
+        return float(statistics.median(vals))
 
     def record_completed_session(self, tape: SessionTape) -> None:
         c_row: dict[str, float | None] = {}
@@ -904,11 +904,49 @@ def _execute_sleeve_twap(
     halted = False
     max_slice_ratio: float | None = None
 
+    def _check_and_handle_halt(minute: int, field: str) -> bool:
+        if not any(leg.pos_shares > 0 for leg in legs):
+            return False
+        mtm_net = realized_day_net_before_fees
+        for leg in legs:
+            mtm_net += leg.gross_pnl_usd - leg.slip_cost_usd
+            if leg.pos_shares > 0:
+                mark_bar = leg.sip_bars.get(minute)
+                if mark_bar is not None and mark_bar.is_valid():
+                    mark_px = mark_bar.open if field == "open" else mark_bar.close
+                elif leg.last_bar is not None:
+                    mark_px = leg.last_bar.close
+                else:
+                    continue
+                raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
+                mtm_net += leg.side * (mark_px - raw_avg_ep) * leg.pos_shares
+        if mtm_net > halt_threshold:
+            return False
+        for leg in legs:
+            if leg.pos_shares <= 0:
+                leg.done = True
+                continue
+            cur_bar = leg.sip_bars.get(minute)
+            if cur_bar is not None and cur_bar.is_valid():
+                liq_px = cur_bar.open if field == "open" else cur_bar.close
+                _close_shares(leg, leg.pos_shares, liq_px, config.stop_slip_bps, minute)
+            else:
+                resolved = _first_valid_sip_bar(leg.sip_bars, minute, session_minutes)
+                if resolved is None:
+                    raise ValueError(
+                        f"Unavailable halt exit bar for {leg.symbol} on {date_str} at/after minute {minute}"
+                    )
+                actual_m, rbar = resolved
+                _close_shares(leg, leg.pos_shares, rbar.open, config.stop_slip_bps, actual_m)
+        return True
+
     for m in range(entry_start_minute, session_minutes):
         if all(leg.done for leg in legs):
             break
 
-        for leg in legs:
+        # Pass 1: refresh bars and check existing position stops at open BEFORE adding new slices
+        active_bars: dict[int, Bar1m] = {}
+        for idx, leg in enumerate(legs):
             if leg.done:
                 continue
             bar = leg.sip_bars.get(m)
@@ -917,6 +955,27 @@ def _execute_sleeve_twap(
                     leg.done = True
                 continue
             leg.last_bar = bar
+            active_bars[idx] = bar
+            op = bar.open
+            if leg.pos_shares > 0:
+                avg_fill_ep = leg.entry_cost_fill / leg.total_entry_filled
+                stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
+                gap_hit = (op <= stop_px) if leg.side == 1 else (op >= stop_px)
+                if gap_hit:
+                    _close_shares(leg, leg.pos_shares, op, config.stop_slip_bps, m)
+                    leg.stopped_out = True
+                    leg.stop_minute = m
+
+        # Contemporaneous portfolio halt check at bar open before adding new entry slices
+        if not halted and _check_and_handle_halt(m, "open"):
+            halted = True
+            break
+
+        # Pass 2: execute scheduled entry/exit TWAP slices and intrabar protective stops
+        for idx, leg in enumerate(legs):
+            if leg.done or idx not in active_bars:
+                continue
+            bar = active_bars[idx]
             op = bar.open
 
             # Scheduled entry TWAP slice
@@ -953,16 +1012,8 @@ def _execute_sleeve_twap(
                 leg.done = True
                 continue
 
-            # Scheduled exit TWAP slice (only if open shares remain and not already stopped at open)
+            # Scheduled exit TWAP slice (existing open-gap stops already checked in Pass 1)
             if leg.pos_shares > 0 and m >= exit_start_minute:
-                avg_fill_ep = leg.entry_cost_fill / leg.total_entry_filled
-                stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
-                gap_hit = (op <= stop_px) if leg.side == 1 else (op >= stop_px)
-                if gap_hit:
-                    _close_shares(leg, leg.pos_shares, op, config.stop_slip_bps, m)
-                    leg.stopped_out = True
-                    leg.stop_minute = m
-                    continue
                 if leg.exit_slices is None:
                     leg.exit_slices = _split_shares(leg.pos_shares, policy.twap_slices)
                 if leg.exit_slice_idx < policy.twap_slices and m >= exit_start_minute + leg.exit_slice_idx:
@@ -990,36 +1041,10 @@ def _execute_sleeve_twap(
                     leg.stopped_out = True
                     leg.stop_minute = m
 
-        # Chronological intraday portfolio equity check for daily loss halt
-        if not halted and any(leg.pos_shares > 0 for leg in legs):
-            mtm_net = realized_day_net_before_fees
-            for leg in legs:
-                mtm_net += leg.gross_pnl_usd - leg.slip_cost_usd
-                if leg.pos_shares > 0:
-                    mark_bar = leg.sip_bars.get(m)
-                    ref_bar = mark_bar if (mark_bar is not None and mark_bar.is_valid()) else leg.last_bar
-                    if ref_bar is not None:
-                        adverse_px = ref_bar.low if leg.side == 1 else ref_bar.high
-                        raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
-                        mtm_net += leg.side * (adverse_px - raw_avg_ep) * leg.pos_shares
-            if mtm_net <= halt_threshold:
-                halted = True
-                for leg in legs:
-                    if leg.pos_shares <= 0:
-                        leg.done = True
-                        continue
-                    cur_bar = leg.sip_bars.get(m)
-                    if cur_bar is not None and cur_bar.is_valid():
-                        _close_shares(leg, leg.pos_shares, cur_bar.close, config.stop_slip_bps, m)
-                    else:
-                        resolved = _first_valid_sip_bar(leg.sip_bars, m, session_minutes)
-                        if resolved is None:
-                            raise ValueError(
-                                f"Unavailable halt exit bar for {leg.symbol} on {date_str} at/after minute {m}"
-                            )
-                        actual_m, rbar = resolved
-                        _close_shares(leg, leg.pos_shares, rbar.open, config.stop_slip_bps, actual_m)
-                break
+        # Contemporaneous portfolio halt check at bar close
+        if not halted and _check_and_handle_halt(m, "close"):
+            halted = True
+            break
 
     # Fail closed if any leg could not exit by session end (never fabricate historical fills)
     for leg in legs:
@@ -1121,7 +1146,7 @@ def run_replay(
     gross_utils: list[float] = []
 
     for tape in tapes:
-        equity = cfg.default_equity_usd
+        equity = tape.opening_equity_usd if _is_finite_pos(tape.opening_equity_usd) else cfg.default_equity_usd
         sess_mins = tape.session_minutes
         day_trades: list[TradeRecord] = []
         sleeve_nets: dict[str, float] = {
@@ -1136,11 +1161,14 @@ def run_replay(
         total_shares_both = 0
         sell_order_shares: list[int] = []
         halted = False
+        next_available_minute = 0
 
         for sleeve_name, md, mx in _sleeve_schedule(sess_mins, history.completed_sessions, policy):
             if halted:
                 break
             entry_start = md + cfg.latency_minutes
+            if md < next_available_minute or entry_start < next_available_minute:
+                continue
             if md < 1 or mx <= entry_start + policy.twap_slices - 1 or mx + policy.twap_slices - 1 >= sess_mins:
                 continue
             if sleeve_name == MORNING_SLEEVE:
@@ -1243,6 +1271,12 @@ def run_replay(
 
             if target_gross > 0.0 and sleeve_gross_deployed > 0.0:
                 gross_utils.append(sleeve_gross_deployed / target_gross)
+
+            if sleeve_trades:
+                next_available_minute = max(
+                    next_available_minute,
+                    max(t.exit_end_minute + 1 for t in sleeve_trades),
+                )
 
             if sleeve_halted or day_net_before_fees <= -equity * (policy.daily_halt_bps / 10_000.0):
                 halted = True
