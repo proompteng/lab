@@ -3,9 +3,10 @@ import { Result } from 'effect'
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { jevBehaviorHash, jevDocumentsByVersion } from '@/src/jev/protocol'
+import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
-const jevProgram = <V extends 49 | 50 | 52>(version: V) => {
+const jevProgram = <V extends 49 | 50 | 51 | 52>(version: V) => {
   const protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const]
   return {
     cohort: `JEV_V${version}` as const,
@@ -21,19 +22,32 @@ const jevProgram = <V extends 49 | 50 | 52>(version: V) => {
     ),
   }
 }
-export const jevPrograms = { JEV_V49: jevProgram(49), JEV_V50: jevProgram(50), JEV_V52: jevProgram(52) }
+export const jevPrograms = {
+  JEV_V49: jevProgram(49),
+  JEV_V50: jevProgram(50),
+  JEV_V51: jevProgram(51),
+  JEV_V52: jevProgram(52),
+}
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
 export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {
   const programs = Object.values(jevPrograms)
-  const observed = programs.filter(({ cohort }) =>
+  const observedPrograms = programs.filter(({ cohort }) =>
     audits.some(
       (audit) =>
         audit.entries.some((entry) => entry.sleeve === cohort) || audit.bySleeve.some((row) => row.sleeve === cohort),
     ),
   )
-  if (observed.length > 1) return 'MIXED' as const
-  return observed.at(0) ?? programs.find((p) => p.strategyProtocol === strategyProtocol)
+  if (observedPrograms.length > 1) return 'MIXED' as const
+  if (audits.length > 1) {
+    const observedJevSleeves = new Set<string>()
+    for (const audit of audits) {
+      for (const entry of audit.entries) if (isJevAuditSleeve(entry.sleeve)) observedJevSleeves.add(entry.sleeve)
+      for (const row of audit.bySleeve) if (isJevAuditSleeve(row.sleeve)) observedJevSleeves.add(row.sleeve)
+    }
+    if (observedJevSleeves.size > 1) return 'MIXED' as const
+  }
+  return observedPrograms.at(0) ?? programs.find((p) => p.strategyProtocol === strategyProtocol)
 }
 
 export const inJevScope = (
