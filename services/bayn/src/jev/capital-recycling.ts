@@ -403,6 +403,7 @@ export interface RecyclingSessionInput {
 export interface RecyclingExecutionParams {
   readonly slippageBpsPerSide: number
   readonly delayBars?: number
+  readonly missingScheduledExitPolicy?: 'FAIL_CLOSED' | 'CARRY_TO_NEXT_BAR'
 }
 
 export interface RecyclingSimulatedTrade {
@@ -501,8 +502,15 @@ export const simulateMultiWaveCapitalRecyclingSession = (
   const { riskEnvelope } = policy
   const delayBars = execParams.delayBars ?? 0
   const slipBps = execParams.slippageBpsPerSide
-  if (!Number.isInteger(slipBps) || slipBps < 0 || !Number.isInteger(delayBars) || delayBars < 0) {
-    throw new RangeError('Invalid slippage or delay parameters')
+  const missingScheduledExitPolicy = execParams.missingScheduledExitPolicy ?? 'FAIL_CLOSED'
+  if (
+    !Number.isInteger(slipBps) ||
+    slipBps < 0 ||
+    !Number.isInteger(delayBars) ||
+    delayBars < 0 ||
+    (missingScheduledExitPolicy !== 'FAIL_CLOSED' && missingScheduledExitPolicy !== 'CARRY_TO_NEXT_BAR')
+  ) {
+    throw new RangeError('Invalid slippage, delay, or missing-exit policy parameters')
   }
   const flatMinute = Math.max(0, session.sessionLengthMinutes - 5)
   const symbolByName = new Map<string, SymbolSessionInput>()
@@ -726,6 +734,11 @@ export const simulateMultiWaveCapitalRecyclingSession = (
       const symInput = symbolByName.get(position.symbol)
       const bar = symInput?.executionBars.get(minute)
       if (bar === undefined || bar.openMicros <= 0n) {
+        if (minute === position.endMinute && minute < flatMinute && missingScheduledExitPolicy === 'FAIL_CLOSED') {
+          throw new RangeError(
+            `Missing scheduled exit bar for ${position.symbol} at minute ${minute} on ${session.sessionDate}`,
+          )
+        }
         stillOpen.push(position)
         continue
       }

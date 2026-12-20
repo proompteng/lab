@@ -500,4 +500,28 @@ describe('Jev capital recycling policy', () => {
     )
     expect(res.trades.map((t) => t.symbol)).toEqual(['AAPL'])
   })
+
+  test('fails closed on missing scheduled time-exit bar unless CARRY_TO_NEXT_BAR is explicitly set', () => {
+    const bars = buildLinearBars(0, 389, 102, 102, 100_000n)
+    bars.delete(75)
+    bars.set(76, makeBar(110, 110.1, 109.9, 110, 100_000n))
+    const policy = {
+      ...v52MorningControlRecyclingPolicy,
+      waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15], holdMinutes: 60 }],
+    }
+    const session: RecyclingSessionInput = {
+      sessionDate: '2026-10-16',
+      sessionLengthMinutes: 390,
+      openingEquityMicros: 93_000n * USD,
+      symbols: [makeSym('AAPL', 100, 103, 100, bars)],
+    }
+    expect(() => simulateMultiWaveCapitalRecyclingSession(policy, session, { slippageBpsPerSide: 0 })).toThrow(
+      RangeError,
+    )
+    const carried = simulateMultiWaveCapitalRecyclingSession(policy, session, {
+      slippageBpsPerSide: 0,
+      missingScheduledExitPolicy: 'CARRY_TO_NEXT_BAR',
+    })
+    expect(carried.trades[0]?.exitMinute).toBe(76)
+  })
 })

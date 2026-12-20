@@ -884,3 +884,29 @@ def test_load_jevdata_sessions_requires_explicit_positive_equity(tmp_path: Path)
     (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [0.0, 0.0]}))
     with pytest.raises(ValueError, match="Invalid opening equity"):
         load_jevdata_sessions(tmp_path)
+
+
+def test_missing_scheduled_time_exit_bar_fails_closed_by_default() -> None:
+    prev = _make_tape("2026-10-14", base_price=100.0)
+    curr = _make_tape("2026-10-15", base_price=100.0)
+    _set_symbol_price(curr, "AAPL", 102.0, volume=100_000.0)
+    idx = SYM_IDX["AAPL"]
+    curr.sip[idx, 75, :] = np.nan
+    curr.sip[idx, 76, :] = [110.0, 110.1, 109.9, 110.0, 100_000.0]
+    policy = CapitalRecyclingPolicy(
+        "bayn.jev-capital-recycling-policy.v1",
+        "missing_time_exit",
+        (WaveSpec("W1", "FOLLOW_MOVE", (15,), 60, 50.0),),
+        RiskEnvelope(),
+        ReplacementPolicy(),
+    )
+    with pytest.raises(ValueError, match="Missing scheduled exit bar"):
+        simulate_session(policy, prev, curr, ExecutionConfig(slip_bps_per_side=0.0))
+
+    carried = simulate_session(
+        policy,
+        prev,
+        curr,
+        ExecutionConfig(slip_bps_per_side=0.0, missing_scheduled_exit_policy="CARRY_TO_NEXT_BAR"),
+    )
+    assert carried.trades[0].exit_minute == 76

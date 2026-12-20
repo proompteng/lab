@@ -168,6 +168,7 @@ class ExecutionConfig:
     slip_bps_per_side: float = 2.0
     delay_bars: int = 0
     exec_feed: ExecFeed = "sip"
+    missing_scheduled_exit_policy: Literal["FAIL_CLOSED", "CARRY_TO_NEXT_BAR"] = "FAIL_CLOSED"
 
     def __post_init__(self) -> None:
         if self.slip_bps_per_side < 0:
@@ -176,6 +177,8 @@ class ExecutionConfig:
             raise ValueError("delay_bars must be non-negative")
         if self.exec_feed not in ("sip", "iex"):
             raise ValueError("exec_feed must be 'sip' or 'iex'")
+        if self.missing_scheduled_exit_policy not in ("FAIL_CLOSED", "CARRY_TO_NEXT_BAR"):
+            raise ValueError("missing_scheduled_exit_policy must be 'FAIL_CLOSED' or 'CARRY_TO_NEXT_BAR'")
 
 
 def policy_hash(policy: CapitalRecyclingPolicy) -> str:
@@ -622,6 +625,8 @@ def simulate_session(
             idx = int(p["i"])
             bo, bh, bl, bc = so[idx, m], sh[idx, m], sl[idx, m], sc[idx, m]
             if not np.isfinite(bo):
+                if m == int(p["end_m"]) and m < flat_m and exec_cfg.missing_scheduled_exit_policy == "FAIL_CLOSED":
+                    raise ValueError(f"Missing scheduled exit bar for {V52_SYMBOLS[idx]} at minute {m} on {tape.date}")
                 still.append(p)
                 continue
             closed = False
