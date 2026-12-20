@@ -196,7 +196,7 @@ export const makeMutationStartPostgres = (
           ),
         ).pipe(
           Effect.flatMap((intent) => {
-            if (!includeOrderBody)
+            if (!includeOrderBody || intent === undefined)
               return Effect.succeed({ intent, orderBody: undefined as SubmitOrderBodyIntent | undefined })
             const row = rows[0]
             return Schema.decodeUnknownEffect(SubmitOrderBodyIntentSchema)({
