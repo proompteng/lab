@@ -20,6 +20,7 @@ import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { numberToMicros } from '../strategy/execution-model/fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import type { JevProtocol } from '../jev/protocol'
+import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import type { IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import {
@@ -349,7 +350,7 @@ export const runControlSession = (input: {
     const sessionDate = yield* Schema.decodeUnknownEffect(IsoDateSchema)(session.date)
     const openMs = Date.parse(session.openAt)
     const closeMs = Date.parse(session.closeAt)
-    const cutoffMs = closeMs - protocol.entryCutoffMinutesBeforeClose * 60_000
+    const cutoffMs = jevEquityEntryCutoffMs(protocol, session)
     const warmupMs = openMs + intradayMinimumCompletedHistoryMs + protocol.decisionDelaySeconds * 1000
     const opportunities = {
       schemaVersion: opportunityAccountingDefinition.schemaVersion,
