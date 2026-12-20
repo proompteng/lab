@@ -974,6 +974,14 @@ export const simulateExitParticipationExecution = (
       const bar = data.bars[index]
       if (bar === undefined) continue
 
+      const elapsedWindowEndMs = (bar.minuteIndex - firstBar.minuteIndex + 1) * 60_000
+      if (elapsedWindowEndMs > policy.maxPassiveWindowMs) {
+        escalatedReason = 'TIMEOUT'
+        stage2StartIndex = index
+        brokeForAbort = true
+        break
+      }
+
       const stopHit =
         stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
       if (stopHit) {
@@ -1038,34 +1046,45 @@ export const simulateExitParticipationExecution = (
       const bar = data.bars[index]
       if (bar === undefined) continue
 
-      const stopHit =
-        stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
-      if (stopHit) {
+      const openGappedThroughStop =
+        stopPrice !== undefined && (isLong ? bar.openPriceMicros <= stopPrice : bar.openPriceMicros >= stopPrice)
+      if (openGappedThroughStop) {
         fillStop(index, bar)
         break
       }
 
-      if (bar.volumeShares <= 0n) continue
-      const barCap = (bar.volumeShares * capBps) / PARTICIPATION_BPS_SCALE
-      if (barCap <= 0n) continue
-      const take = minBigInt(remainingShares, barCap)
-      const fillPrice = adverseExitPriceWithSlippage(
-        bar.openPriceMicros,
-        data.positionSide,
-        policy.marketableSlippageBps,
-      )
-      remainingShares -= take
-      filledShares += take
-      marketableFilledShares += take
-      notionalMicros += take * fillPrice
-      marketableSlicesCount += 1
-      slices.push({
-        source: 'marketable-bar',
-        barIndex: index,
-        minuteIndex: bar.minuteIndex,
-        shares: take.toString(),
-        priceMicros: fillPrice.toString(),
-      })
+      if (bar.volumeShares > 0n) {
+        const barCap = (bar.volumeShares * capBps) / PARTICIPATION_BPS_SCALE
+        if (barCap > 0n) {
+          const take = minBigInt(remainingShares, barCap)
+          const fillPrice = adverseExitPriceWithSlippage(
+            bar.openPriceMicros,
+            data.positionSide,
+            policy.marketableSlippageBps,
+          )
+          remainingShares -= take
+          filledShares += take
+          marketableFilledShares += take
+          notionalMicros += take * fillPrice
+          marketableSlicesCount += 1
+          slices.push({
+            source: 'marketable-bar',
+            barIndex: index,
+            minuteIndex: bar.minuteIndex,
+            shares: take.toString(),
+            priceMicros: fillPrice.toString(),
+          })
+        }
+      }
+
+      if (remainingShares > 0n) {
+        const intrabarStopHit =
+          stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
+        if (intrabarStopHit) {
+          fillStop(index, bar)
+          break
+        }
+      }
     }
   }
 

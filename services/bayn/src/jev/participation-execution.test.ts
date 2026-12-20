@@ -775,4 +775,96 @@ describe('simulateExitParticipationExecution', () => {
     )
     expect(wire.receiptHash).toBe(native.receiptHash)
   })
+
+  test('enforces maxPassiveWindowMs across both short windows and gapped minuteIndex bars', () => {
+    // 60s window with maxPassiveBars=2 must only rest on bar 0 (minute 1) and escalate at bar 1 (minute 2).
+    const shortWindow = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 500n,
+          bars: [
+            bar(1, 100_000_000n, 100_050_000n, 99_980_000n, 100_020_000n, 3_000n),
+            bar(2, 100_020_000n, 100_080_000n, 99_990_000n, 100_040_000n, 3_000n),
+          ],
+        }),
+        { ...passiveFirstEscalatingExitPolicy, maxPassiveWindowMs: 60_000 },
+      ),
+    )
+    expect(shortWindow.passiveFilledShares).toBe('300')
+    expect(shortWindow.marketableFilledShares).toBe('200')
+    expect(shortWindow.escalatedReason).toBe('TIMEOUT')
+    expect(shortWindow.slices[0]?.source).toBe('passive-bar')
+    expect(shortWindow.slices[1]?.source).toBe('marketable-bar')
+
+    // Gapped minuteIndex (minute 1 -> minute 3 = 180s window end) must escalate at bar 1 even with 120s window.
+    const gappedBars = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 500n,
+          bars: [
+            bar(1, 100_000_000n, 100_050_000n, 99_980_000n, 100_020_000n, 3_000n),
+            bar(3, 100_020_000n, 100_080_000n, 99_990_000n, 100_040_000n, 3_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(gappedBars.passiveFilledShares).toBe('300')
+    expect(gappedBars.marketableFilledShares).toBe('200')
+    expect(gappedBars.escalatedReason).toBe('TIMEOUT')
+    expect(gappedBars.slices[1]).toMatchObject({ source: 'marketable-bar', minuteIndex: 3, shares: '200' })
+  })
+
+  test('executes marketable opening slice before later intrabar stops and stops only remaining shares', () => {
+    // Fully covered by bar volume cap at open ($100) before intrabar low ($98) crosses stop ($99).
+    const fullAtOpen = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 300n,
+          protectiveStopPriceMicros: 99_000_000n,
+          bars: [bar(1, 100_000_000n, 100_050_000n, 98_000_000n, 98_500_000n, 5_000n)],
+        }),
+        marketableOneShotExitPolicy,
+      ),
+    )
+    expect(fullAtOpen.stopTriggeredDuringExit).toBe(false)
+    expect(fullAtOpen.slices).toHaveLength(1)
+    expect(fullAtOpen.slices[0]).toMatchObject({ source: 'marketable-bar', shares: '300', priceMicros: '99970000' })
+
+    // Partial at open (200 of 500) + remaining 300 hit intrabar stop ($99).
+    const partialThenStop = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 500n,
+          protectiveStopPriceMicros: 99_000_000n,
+          bars: [bar(1, 100_000_000n, 100_050_000n, 98_000_000n, 98_500_000n, 2_000n)],
+        }),
+        marketableOneShotExitPolicy,
+      ),
+    )
+    expect(partialThenStop.stopTriggeredDuringExit).toBe(true)
+    expect(partialThenStop.escalatedReason).toBe('PROTECTIVE_STOP')
+    expect(partialThenStop.slices).toHaveLength(2)
+    expect(partialThenStop.slices[0]).toMatchObject({
+      source: 'marketable-bar',
+      shares: '200',
+      priceMicros: '99970000',
+    })
+    expect(partialThenStop.slices[1]).toMatchObject({ source: 'stop-bar', shares: '300', priceMicros: '98970300' })
+
+    // Opening gap through stop fills all shares immediately at stop-bar open.
+    const gapAtOpen = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 300n,
+          protectiveStopPriceMicros: 99_000_000n,
+          bars: [bar(1, 98_500_000n, 98_800_000n, 98_000_000n, 98_200_000n, 5_000n)],
+        }),
+        marketableOneShotExitPolicy,
+      ),
+    )
+    expect(gapAtOpen.stopTriggeredDuringExit).toBe(true)
+    expect(gapAtOpen.slices).toHaveLength(1)
+    expect(gapAtOpen.slices[0]).toMatchObject({ source: 'stop-bar', shares: '300', priceMicros: '98470450' })
+  })
 })
