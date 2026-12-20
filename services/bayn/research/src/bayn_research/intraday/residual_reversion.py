@@ -37,7 +37,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -794,7 +794,6 @@ def evaluate_view(
             stop_price=float(stop_price),
             target_price=float(target_price),
             score=float(abs(z_idio)),
-            tie_breaker=float(rvol_climax),
             dollar_volume=float(confirm_dollar_vol),
             max_hold_bars=max_hold_bars,
             tag=f"climax_absorption_long_{basket_kind}",
@@ -803,7 +802,10 @@ def evaluate_view(
         ranked.append((sort_key, proposal))
 
     ranked.sort(key=lambda item: item[0])
-    return [proposal for _, proposal in ranked]
+    # The shared engine sorts equal scores again. Encode the full RVOL,
+    # remaining-residual and symbol order before it compares dollar volume.
+    return [replace(proposal, tie_breaker=-float(rank)) for rank, (_, proposal) in enumerate(ranked)]
+
 
 
 def evaluate_shock_view(
