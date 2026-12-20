@@ -5,6 +5,7 @@ import {
   equityRiskParityMode,
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
+  rewardRiskStopLimitSlippageBps,
 } from './v47-equity-policy'
 import { usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -170,6 +171,9 @@ export const hasRequiredRewardRiskRatio = (
     return evaluateModeledRewardRiskDeadZoneGate({
       modeledGainMicros,
       modeledLossMicros,
+      ...(filterPolicy.minimumModeledRewardRiskBps === undefined
+        ? {}
+        : { minimumModeledRewardRiskBps: filterPolicy.minimumModeledRewardRiskBps }),
       excludedMinInclusiveBps: filterPolicy.excludedModeledRewardRiskMinInclusiveBps,
       excludedMaxExclusiveBps: filterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
     }).admitted
@@ -211,12 +215,24 @@ const fundProposalPrices = (input: ProposalFundingInput) =>
     const targetValue = yield* jevExitLimitValue({ ...liquidation, limitPriceMicros: target })
     const acquisition = BigInt(economics.acquisitionCostMicros)
     const modeledLoss = acquisition - stopValue.conservativeNetMicros
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 - rrSlippageBps) + 9_999n) / 10_000n, 'UP')
+    const rrStopValue =
+      rrStopLimit === stopLimit
+        ? stopValue
+        : yield* jevExitLimitValue({ ...liquidation, limitPriceMicros: rrStopLimit })
+    const rewardRiskModeledLoss = acquisition - rrStopValue.conservativeNetMicros
     const modeledGain = targetValue.conservativeNetMicros - acquisition
     if (
       stopValue.conservativeNetMicros <= 0n ||
       modeledLoss <= 0n ||
+      rrStopValue.conservativeNetMicros <= 0n ||
+      rewardRiskModeledLoss <= 0n ||
       modeledGain <= 0n ||
-      !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, modeledLoss)
+      !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, rewardRiskModeledLoss)
     )
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
     return {
@@ -540,6 +556,7 @@ type OptInStopFundingReady = {
   readonly stopLimit: bigint
   readonly stopNet: bigint
   readonly modeledLoss: bigint
+  readonly rewardRiskModeledLoss: bigint
 }
 
 type OptInStopFundingResult =
@@ -664,7 +681,28 @@ const prepareOptInStopFunding = (
       limitPriceMicros: stopLimit,
     })
     const modeledLoss = acquisitionCostMicros - stopValue.conservativeNetMicros
-    if (stopValue.conservativeNetMicros <= 0n || modeledLoss <= 0n) {
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 - rrSlippageBps) + 9_999n) / 10_000n, 'UP')
+    const rrStopValue =
+      rrStopLimit === stopLimit
+        ? stopValue
+        : yield* jevExitLimitValue({
+            protocol,
+            feeAt: chart.windowEndAt,
+            symbol,
+            quantityAtoms: receivedQuantityAtoms,
+            limitPriceMicros: rrStopLimit,
+          })
+    const rewardRiskModeledLoss = acquisitionCostMicros - rrStopValue.conservativeNetMicros
+    if (
+      stopValue.conservativeNetMicros <= 0n ||
+      modeledLoss <= 0n ||
+      rrStopValue.conservativeNetMicros <= 0n ||
+      rewardRiskModeledLoss <= 0n
+    ) {
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
     }
     return {
@@ -677,6 +715,7 @@ const prepareOptInStopFunding = (
       stopLimit,
       stopNet: stopValue.conservativeNetMicros,
       modeledLoss,
+      rewardRiskModeledLoss,
     } as const
   })
 
@@ -715,7 +754,7 @@ const completeOptInTargetFunding = (
           setup:
             setup === EntrySetup.BaseBreakout ? IntradayAlphaSetup.BaseBreakout : IntradayAlphaSetup.SupportRecovery,
           modeledGainMicros: modeledGain.toString(),
-          modeledLossMicros: stopFunding.modeledLoss.toString(),
+          modeledLossMicros: stopFunding.rewardRiskModeledLoss.toString(),
           plannedTargetQuantityAtoms: stopFunding.maximumQuantityAtoms.toString(),
           displayedBidQuantityAtoms: '0',
           evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
@@ -733,7 +772,9 @@ const completeOptInTargetFunding = (
           nonPositiveGain: false,
         } as const
       }
-    } else if (!hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, stopFunding.modeledLoss)) {
+    } else if (
+      !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, stopFunding.rewardRiskModeledLoss)
+    ) {
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded, nonPositiveGain: false } as const
     }
     return {
