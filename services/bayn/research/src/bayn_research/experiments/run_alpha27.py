@@ -368,7 +368,7 @@ def research_gates(sweep: dict, canonical: dict, discovery: dict) -> dict:
                 row["sharpe"] is not None
                 and row["sharpe"] >= PROMOTION_GATES[f"sharpe_{cost}bp_min"]
                 and abs(row["rho_B0"]) < PROMOTION_GATES["abs_rho_b0_lt"]
-                and abs(row["rho_MacroV3"]) < PROMOTION_GATES["abs_rho_macro_v3_lt"]
+                and abs(row["rho_MacroV3"]) < 0.20
                 and row["mean_log_growth_over_shy"] > 0
             ):
                 return False

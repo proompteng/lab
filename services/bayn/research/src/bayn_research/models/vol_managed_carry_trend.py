@@ -407,7 +407,11 @@ def develop(dates, bars, benchmarks) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path, help="hash-named registered archive dev pack")
-    parser.add_argument("benchmarks", type=Path, help="alpha14-inputs.ts alpha24 output")
+    parser.add_argument(
+        "benchmarks",
+        type=Path,
+        help="precomputed bayn.alpha24.benchmarks.v1 JSON from the archived ALPHA-24 revision",
+    )
     parser.add_argument("output", type=Path, help="new aggregate dev-only JSON receipt")
     args = parser.parse_args()
     pack = open_pack(args.pack.resolve(), args.pack.resolve().name)

@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto'
 import { open, writeFile } from 'node:fs/promises'
 
 import { NodeRuntime } from '@effect/platform-node'
 import { Data, Effect, Schema } from 'effect'
 
-import { loadDevelopment, loadHoldout, sources, withArchive } from '@/tools/noise-area-study-data'
+import { loadDevelopment, sources, withArchive } from '@/tools/noise-area-study-data'
 import { baskets, capital, createReplay, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
 import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
 import { normalizeResearchCalendar, requireAlignedSessions } from '@/tools/research-lib/calendar'
@@ -12,34 +11,7 @@ import { type ArchiveReader, countArchiveLines, type GzipReceipt, withS3Archive 
 import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'
 import { decodeUniverse } from '@/tools/research/factors/clean-factors-data'
 
-const coreEtfRoster = [
-  'SPY',
-  'QQQ',
-  'IWM',
-  'XLK',
-  'XLF',
-  'XLE',
-  'XLV',
-  'XLI',
-  'XLP',
-  'XLU',
-  'XLY',
-  'XLB',
-  'XLC',
-  'XLRE',
-  'TLT',
-  'IEF',
-  'SHY',
-  'HYG',
-  'LQD',
-  'GLD',
-  'SMH',
-  'SLV',
-  'DBC',
-] as const
-
 const devEnd = splits.validation.last
-const holdoutEnd = splits.holdout.last
 const cryptoStart = '2022-01-01'
 const cryptoPrefix = 'bayn-research-datasets/2026-11-27-crypto-3yr/'
 const cryptoManifestHash = '85ad2ae87c8afa8ddd0be70b31ca718a309fa335c6e7f74dbfd8252d6a7a2054'
@@ -123,38 +95,19 @@ const panel = (
     }),
   )
 
-const loadInputs = (
-  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43' | 'alpha54' | 'alpha56',
-  intradayPath?: string,
-) =>
+const loadInputs = (intradayPath: string) =>
   Effect.gen(function* () {
-    const sealed = phase === 'sealed'
-    const playground = phase === 'playground'
-    const withCalendarWitness = phase === 'alpha54' || phase === 'alpha56'
-    const equityResearch = phase === 'alpha28' || phase === 'alpha43' || withCalendarWitness
-    const last = sealed ? holdoutEnd : devEnd
     const { daily, macro } = receipts.datasets
     const intraday = yield* withArchive(async (archive) => {
-      const hash = equityResearch ? createHash('sha256') : undefined
-      let calendarWitness: string | undefined
+      const output = await open(intradayPath, 'wx', 0o600)
+      let pending: string[] = []
+      const flush = () => {
+        const batch = pending
+        pending = []
+        const rows = batch.join('\n') + '\n'
+        return output.writeFile(rows)
+      }
       const dev = await (async () => {
-        if (withCalendarWitness) {
-          return loadDevelopment(archive, (line) => {
-            if (calendarWitness === undefined && line.startsWith(`AAPL\t${devEnd}T`))
-              calendarWitness = line.split('\t', 2)[1]
-            return undefined
-          })
-        }
-        if (intradayPath === undefined) return loadDevelopment(archive)
-        const output = await open(intradayPath, 'wx', 0o600)
-        let pending: string[] = []
-        const flush = () => {
-          const batch = pending
-          pending = []
-          const rows = batch.join('\n') + '\n'
-          hash?.update(rows)
-          return output.writeFile(rows)
-        }
         try {
           const development = await loadDevelopment(archive, (line) => {
             pending.push(line)
@@ -166,37 +119,24 @@ const loadInputs = (
           await output.close()
         }
       })()
-      const recent = sealed ? await loadHoldout(archive) : undefined
-      const [devCalendar, holdoutCalendar] = await Promise.all([
-        archive.json(sources.development.calendar, sources.development.calendarSha256),
-        recent === undefined ? undefined : archive.json(sources.holdout.calendar, sources.holdout.calendarSha256),
-      ])
+      const devCalendar = await archive.json(sources.development.calendar, sources.development.calendarSha256)
       const manifest = await (await archive.open(`${daily.prefix}/MANIFEST.json`)).text()
       return {
         dev,
-        recent,
         devCalendar,
-        holdoutCalendar,
         universe: decodeUniverse(manifest),
-        rthSha256: hash?.digest('hex'),
-        calendarWitness,
       }
     })
     return yield* withS3Archive(async (archive) => {
-      const calendar = [
-        ...normalizeResearchCalendar({
-          query: { start: splits.train.first, end: devEnd },
-          response: intraday.devCalendar,
-        }),
-        ...(sealed ? normalizeResearchCalendar(intraday.holdoutCalendar) : []),
-      ].filter(({ date }) => date <= last)
+      const calendar = normalizeResearchCalendar({
+        query: { start: splits.train.first, end: devEnd },
+        response: intraday.devCalendar,
+      }).filter(({ date }) => date <= devEnd)
       const { sectorByStock, etfs } = intraday.universe
-      // MMC is present in the registered historical roster. ALPHA-14 excludes it to avoid the holdout rename.
-      const includeMmc = playground || equityResearch
-      const stocks = [...sectorByStock.keys(), ...(includeMmc ? ['MMC'] : [])].sort()
+      const stocks = [...sectorByStock.keys(), 'MMC'].sort()
       const equitySymbols = [...stocks, ...etfs].sort()
       await archive.readJson(`${macro.prefix}/MANIFEST.json`, macro.manifestSha256)
-      if (playground) await archive.readJson(tipPrefix + 'MANIFEST.json', tipManifestHash)
+      await archive.readJson(tipPrefix + 'MANIFEST.json', tipManifestHash)
       const [equity, supplement, tip] = await Promise.all([
         dailyBars(
           archive,
@@ -205,8 +145,7 @@ const loadInputs = (
           new Set(equitySymbols),
           equityTimestamp,
           splits.train.first,
-          last,
-          includeMmc ? undefined : 'MMC',
+          devEnd,
         ),
         dailyBars(
           archive,
@@ -215,100 +154,28 @@ const loadInputs = (
           new Set(['DIA', 'UUP']),
           equityTimestamp,
           splits.train.first,
-          last,
+          devEnd,
         ),
-        playground
-          ? dailyBars(archive, tipReceipt, 2_741, new Set(['TIP']), equityTimestamp, splits.train.first, devEnd)
-          : undefined,
+        dailyBars(archive, tipReceipt, 2_741, new Set(['TIP']), equityTimestamp, splits.train.first, devEnd),
       ])
       const equityDates = calendar.map(({ date }) => date)
       requireAlignedSessions(
         calendar,
         [...equity.keys()].sort().map((date) => ({ date })),
       )
-      const b0 = [...prepare([...intraday.dev.days, ...(intraday.recent?.days ?? [])], baskets.B0)].map((day) => ({
+      const b0 = [...prepare(intraday.dev.days, baskets.B0)].map((day) => ({
         date: day.date,
         ...createReplay(day)(base),
       }))
       requireAlignedSessions(calendar, b0)
       verifyBaseline(b0.slice(0, splits.train.count), 'train')
       verifyBaseline(b0.slice(splits.train.count, intraday.dev.days.length), 'validation')
-      if (sealed) verifyBaseline(b0.slice(intraday.dev.days.length), 'holdout')
-
-      if (phase === 'alpha24') {
-        return {
-          schemaVersion: 'bayn.alpha24.benchmarks.v1',
-          dates: equityDates,
-          costs: ([5, 10] as const).map((bps) => ({
-            bps,
-            b0: b0.map((row) => {
-              const net = netAt(row, 2 * bps)
-              if (net === null) throw new Error(`Unresolved B0 exit: ${row.date}`)
-              return net / capital
-            }),
-            macro: [],
-            overlay: [],
-          })),
-        }
-      }
 
       const baseline = b0.map((row, i) => {
         const netB0 = netAt(row, 10) // netAt takes round-trip bps; the baseline is 5 bp per side.
         if (netB0 === null) throw new Error(`Unresolved B0 exit: ${equityDates[i]}`)
-        return [netB0 / capital, 0]
+        return [netB0 / capital]
       })
-      if (withCalendarWitness) {
-        const macroBeta = phase === 'alpha56'
-        const core = coreEtfRoster
-        const etfs = macroBeta ? [...core.filter((symbol) => symbol !== 'SMH' && symbol !== 'SLV'), 'DIA', 'UUP'] : core
-        if (
-          !intraday.calendarWitness ||
-          etfs.length !== 23 ||
-          new Set(etfs).size !== 23 ||
-          core.some((symbol) => !intraday.universe.etfs.includes(symbol))
-        )
-          throw new Error(`Missing ${phase} ETF roster or calendar witness`)
-        const symbols = [...stocks, ...etfs]
-        if (macroBeta) {
-          symbols.sort()
-          for (const [date, rows] of equity) {
-            for (const [symbol, value] of supplement.get(date) ?? []) {
-              if (rows.has(symbol)) throw new Error(`Duplicate daily supplement: ${symbol} ${date}`)
-              rows.set(symbol, value)
-            }
-          }
-        }
-        return {
-          schemaVersion: macroBeta ? 'bayn.alpha56.market.v1' : 'bayn.alpha54.market.v1',
-          dates: equityDates,
-          symbols,
-          ...(macroBeta ? { stocks } : {}),
-          bars: panel(equityDates, symbols, equity),
-          baseline,
-          calendarWitness: intraday.calendarWitness,
-        }
-      }
-      if (equityResearch) {
-        const closes = (symbol: string) =>
-          equityDates.map((date) => {
-            const price = equity.get(date)?.get(symbol)?.close
-            if (price === undefined) throw new Error(`Missing ${symbol} total-return close: ${date}`)
-            return price
-          })
-        const shy = closes('SHY')
-        const market = {
-          schemaVersion: 'bayn.alpha28.market.v1',
-          calendar: calendar.map(({ date, openMs, minutes }) => [date, openMs, minutes / 5]),
-          stocks,
-          bars: panel(equityDates, stocks, equity),
-          baseline,
-          carry: shy.map((price, i) => price / (shy[i - 1] ?? price) - 1),
-          rthSha256: intraday.rthSha256,
-        }
-        return phase === 'alpha43'
-          ? { ...market, schemaVersion: 'bayn.alpha43.market.v1', spyClose: closes('SPY') }
-          : market
-      }
       const { symbols: cryptoSymbols } = cryptoRoster(
         await archive.readJson(cryptoPrefix + 'MANIFEST.json', cryptoManifestHash),
       )
@@ -320,28 +187,26 @@ const loadInputs = (
         new Set(cryptoSymbols),
         cryptoTimestamp,
         cryptoStart,
-        last,
+        devEnd,
       )
       const cryptoDates = [...crypto.keys()].sort()
-      const calendarDays = (Date.parse(last) - Date.parse(cryptoStart)) / 86_400_000 + 1
-      if (cryptoDates[0] !== cryptoStart || cryptoDates.at(-1) !== last || cryptoDates.length !== calendarDays)
+      const calendarDays = (Date.parse(devEnd) - Date.parse(cryptoStart)) / 86_400_000 + 1
+      if (cryptoDates[0] !== cryptoStart || cryptoDates.at(-1) !== devEnd || cryptoDates.length !== calendarDays)
         throw new Error('Incomplete UTC crypto calendar')
-      if (tip !== undefined) {
-        requireAlignedSessions(
-          calendar,
-          [...tip.keys()].sort().map((date) => ({ date })),
-        )
-        for (const [date, bars] of equity) {
-          for (const [symbol, value] of [...(supplement.get(date) ?? []), ...(tip.get(date) ?? [])]) {
-            if (bars.has(symbol)) throw new Error(`Duplicate daily supplement: ${symbol} ${date}`)
-            bars.set(symbol, value)
-          }
+      requireAlignedSessions(
+        calendar,
+        [...tip.keys()].sort().map((date) => ({ date })),
+      )
+      for (const [date, bars] of equity) {
+        for (const [symbol, value] of [...(supplement.get(date) ?? []), ...(tip.get(date) ?? [])]) {
+          if (bars.has(symbol)) throw new Error(`Duplicate daily supplement: ${symbol} ${date}`)
+          bars.set(symbol, value)
         }
-        equitySymbols.push('DIA', 'UUP', 'TIP')
-        equitySymbols.sort()
       }
+      equitySymbols.push('DIA', 'UUP', 'TIP')
+      equitySymbols.sort()
       return {
-        schemaVersion: playground ? 'bayn.playground.inputs.v1' : 'bayn.alpha14.inputs.v1',
+        schemaVersion: 'bayn.playground.inputs.v2',
         crypto: { dates: cryptoDates, symbols: cryptoSymbols, bars: panel(cryptoDates, cryptoSymbols, crypto) },
         equity: { dates: equityDates, symbols: equitySymbols, bars: panel(equityDates, equitySymbols, equity) },
         stocks,
@@ -350,30 +215,27 @@ const loadInputs = (
     })
   })
 
-// The Python scorers invoke the sealed modes only after claiming their one-shot locks.
+const retiredPhases = new Set(['dev', 'sealed', 'alpha24', 'alpha28', 'alpha43', 'alpha54', 'alpha56'])
+
 NodeRuntime.runMain(
   Effect.gen(function* () {
     const [phase, output, intraday, ...extra] = Bun.argv.slice(2)
+    if (phase !== undefined && retiredPhases.has(phase))
+      return yield* new Alpha14InputsError({
+        message: `Export phase '${phase}' required retired Macro V3 replay modules; reproduce archived studies from the git revision cited in their receipts.`,
+      })
     if (
-      (phase !== 'dev' &&
-        phase !== 'sealed' &&
-        phase !== 'playground' &&
-        phase !== 'alpha24' &&
-        phase !== 'alpha28' &&
-        phase !== 'alpha43' &&
-        phase !== 'alpha54' &&
-        phase !== 'alpha56') ||
+      phase !== 'playground' ||
       output === undefined ||
       output.length === 0 ||
-      extra.length > 0 ||
-      (phase === 'playground' || phase === 'alpha28'
-        ? intraday === undefined || intraday.length === 0
-        : intraday !== undefined)
+      intraday === undefined ||
+      intraday.length === 0 ||
+      extra.length > 0
     )
       return yield* new Alpha14InputsError({
-        message: 'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha54|alpha56 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
+        message: 'Usage: alpha14-inputs.ts playground <daily-output> <rth-output>',
       })
-    const inputs = yield* loadInputs(phase, intraday)
+    const inputs = yield* loadInputs(intraday)
     yield* Effect.tryPromise(() => writeFile(output, Bun.gzipSync(JSON.stringify(inputs)), { flag: 'wx', mode: 0o600 }))
   }),
 )

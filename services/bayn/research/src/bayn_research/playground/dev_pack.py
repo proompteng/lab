@@ -19,7 +19,7 @@ from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF, assert_not_holdout
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.research_paths import RESEARCH_ROOT as ROOT
 
-SCHEMA = "bayn.playground.dev-pack.v1"
+SCHEMA = "bayn.playground.dev-pack.v2"
 SHA256 = re.compile(r"[a-f0-9]{64}")
 DAILY_KEYS = {
     "equity_dates",
@@ -91,8 +91,8 @@ def validate_daily(data: dict[str, np.ndarray]) -> str:
     stock_mask, baseline = data["stock_mask"], data["baseline"]
     if stock_mask.dtype != np.bool_ or stock_mask.shape != data["equity_symbols"].shape:
         raise ValueError("stock mask does not match the equity roster")
-    if baseline.shape != (len(data["equity_dates"]), 2) or not np.isfinite(baseline).all() or (baseline <= -1).any():
-        raise ValueError("B0 and Macro V3 returns must match every equity session")
+    if baseline.shape != (len(data["equity_dates"]), 1) or not np.isfinite(baseline).all() or (baseline <= -1).any():
+        raise ValueError("B0 returns must match every equity session")
     return latest
 
 
@@ -136,7 +136,7 @@ def _verify_calendars(path: Path, latest: str, *, has_intraday: bool) -> None:
 def _from_export(path: Path) -> dict[str, np.ndarray]:
     with gzip.open(path, "rt", encoding="utf-8") as stream:
         payload = json.load(stream)
-    if payload["schemaVersion"] != "bayn.playground.inputs.v1":
+    if payload["schemaVersion"] != "bayn.playground.inputs.v2":
         raise ValueError("expected the registered playground dev-only export")
     data = {}
     for name in ("equity", "crypto"):
@@ -220,7 +220,7 @@ def _synthetic_daily() -> dict[str, np.ndarray]:
         "crypto_dates": dates,
         "crypto_symbols": np.asarray(["DEMO/USD"]),
         "crypto_bars": equity[:, :1],
-        "baseline": rng.normal(0, 0.008, (len(dates), 2)),
+        "baseline": rng.normal(0, 0.008, (len(dates), 1)),
         "max_date": np.asarray(dates[-1]),
     }
 
@@ -316,7 +316,7 @@ def build_pack(cache: Path, *, synthetic: bool = False, shared: Path | None = No
                 "etfs_daily": int((~data["stock_mask"]).sum()),
                 "crypto_daily": len(data["crypto_symbols"]),
                 "intraday_5m_rth": intraday,
-                "baselines_5bp": ["B0", "Macro V3"],
+                "baselines_5bp": ["B0"],
             },
             "files": {path.name: sha256_file(path) for path in output.iterdir()},
         }
