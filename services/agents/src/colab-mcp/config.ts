@@ -1,7 +1,5 @@
 import { z } from 'zod'
 
-import { deploymentBindings } from '../server/mcp-deployment-identity'
-
 export const COLAB_AUDIENCE = 'agents.proompteng.ai/colab-mcp'
 export const COLAB_GATEWAY_NAME = 'agents-colab-mcp-gateway'
 export const COLAB_TOOL_TIMEOUT_MS = 630_000
@@ -28,7 +26,7 @@ const gatewayEnv = z.object({
 export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => {
   const config = gatewayEnv.parse(env)
   return {
-    deployments: deploymentBindings(config.MCP_DEPLOYMENT_BINDINGS),
+    deployments: config.MCP_DEPLOYMENT_BINDINGS,
     port: config.COLAB_MCP_PORT,
     namespace: config.COLAB_MCP_NAMESPACE,
     additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,

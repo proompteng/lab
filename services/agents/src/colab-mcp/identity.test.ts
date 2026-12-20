@@ -231,7 +231,7 @@ it('checks the audience and running Pod, ReplicaSet and Deployment before granti
     ['replicasets', 'rs', 'openresearch'],
     ['deployment', 'openresearch', 'openresearch'],
   ])
-  expect(resolveColabGatewayConfig({}).deployments.size).toBe(0)
+  expect(deploymentBindings(resolveColabGatewayConfig({}).deployments).size).toBe(0)
   await expect(research(false).verify('scoped')).rejects.toMatchObject({ status: 403 })
 })
 
