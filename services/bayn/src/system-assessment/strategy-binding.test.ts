@@ -119,11 +119,21 @@ describe('explicit research engine binding', () => {
     const admitted = new Map<JevResearchPolicy, readonly ResearchStrategyEngine[]>([
       [
         JevResearchPolicy.Candidate,
-        [ResearchStrategyEngine.Jev, ResearchStrategyEngine.IntradayAlpha, ResearchStrategyEngine.PureEtf],
+        [
+          ResearchStrategyEngine.Jev,
+          ResearchStrategyEngine.IntradayAlpha,
+          ResearchStrategyEngine.PureEtf,
+          ResearchStrategyEngine.IntradayAlphaV4,
+        ],
       ],
       [
         JevResearchPolicy.Incumbent,
-        [ResearchStrategyEngine.Jev, ResearchStrategyEngine.IntradayAlpha, ResearchStrategyEngine.PureEtf],
+        [
+          ResearchStrategyEngine.Jev,
+          ResearchStrategyEngine.IntradayAlpha,
+          ResearchStrategyEngine.PureEtf,
+          ResearchStrategyEngine.IntradayAlphaV4,
+        ],
       ],
       [JevResearchPolicy.Ablation, [ResearchStrategyEngine.EntryAblation]],
       [JevResearchPolicy.Momentum, [ResearchStrategyEngine.RepeatedMomentum]],

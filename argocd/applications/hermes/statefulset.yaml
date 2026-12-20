@@ -563,7 +563,7 @@ spec:
             pullPolicy: IfNotPresent
         - name: lab-toolchain-image
           image:
-            reference: registry.ide-newton.ts.net/lab/hermes-toolchain@sha256:8ca7f4030ec37ef23c201901ba8039877f3b9e48d8ef134e959319e452f7781c
+            reference: registry.ide-newton.ts.net/lab/hermes-toolchain@sha256:f237ee1a6ddc483f456df1c850f3d792800f5bc16f7bd783286bc7eb629ff689
             pullPolicy: IfNotPresent
         - name: tools
           emptyDir:

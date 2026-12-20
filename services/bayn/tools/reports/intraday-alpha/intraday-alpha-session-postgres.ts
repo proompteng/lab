@@ -292,7 +292,7 @@ export const readAlphaSession = (
     FROM autonomous_cycles c JOIN autonomous_cycle_shadow_decisions d
       ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
     JOIN authority_generations g ON g.account_id = c.account_id AND g.maximum = 'PAPER'
-      AND g.strategy_parameter_schema_version IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
+      AND g.strategy_parameter_schema_version IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4')
       AND coalesce(g.qualification_run_id,g.research_plan_hash) = c.qualification_run_id
       AND coalesce(g.protocol_hash,g.strategy_protocol_hash) = c.strategy_protocol_hash
       AND d.created_at >= g.activated_at
@@ -302,7 +302,7 @@ export const readAlphaSession = (
           AND next.maximum='PAPER' AND next.activated_at<=d.created_at
       )
     WHERE c.account_id=${accountId} AND c.execution_session_date=${sessionDate}::date
-      AND (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
+      AND (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         OR d.document #>> '{strategyDecision,schemaVersion}' IS NULL)
     ORDER BY d.created_at,c.cycle_id COLLATE "C"
   `.pipe(decode(DecisionRow))
