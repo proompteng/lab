@@ -4,7 +4,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { ExecutionStrategyIdentitySchema } from '../execution/authority'
 import { canonicalHashV1Result } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
-import { compositeChartQuestionPolicy } from '../jev/chart-questions'
+import { chartPolicyFor } from '../jev/chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from '../jev/composite-questions'
 import { hasCompositeEntryProtocol, hasVerifiedStopProtocol } from '../jev/protocol-features'
 import { decisionsModel } from '../jev/decisions'
@@ -12,7 +12,6 @@ import { EntryAblationPolicySchema, entryAblationStrategyIdentity } from '../jev
 import { entryJudgmentPolicy } from '../jev/entry-questions'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { JevProtocolSchema, jevBehaviorHash, usesJevOnlyInference, type JevProtocol } from '../jev/protocol'
-import { stagedChartQuestionPolicy } from '../jev/staged-chart-questions'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import {
   IntradayAlphaV2PolicySchema,
@@ -122,7 +121,7 @@ const strategyIdentity = (material: ResearchStrategyMaterial) =>
       )
         return yield* Result.fail(
           new SystemAssessmentError({
-            message: 'This research engine requires its explicit v44, v45, v46, v47, or v49 shared execution protocol',
+            message: 'This research engine requires an explicit v44, v45, v46 or composite-entry Jev protocol',
           }),
         )
     }
@@ -246,10 +245,11 @@ export const researchStrategyInferenceModels = (
 }
 
 export const nativeJevPolicyPrompts = (protocol: JevProtocol, ablation: boolean) => {
-  const chart = hasCompositeEntryProtocol(protocol) ? compositeChartQuestionPolicy : stagedChartQuestionPolicy
+  const chart = chartPolicyFor(protocol)
   if (ablation) return chart
-  if (hasVerifiedStopProtocol(protocol)) return { chart, jev: verifiedStopJudgmentPolicy }
-  return { chart, jev: hasCompositeEntryProtocol(protocol) ? compositeEntryJudgmentPolicy : entryJudgmentPolicy }
+  if (!hasCompositeEntryProtocol(protocol)) return { chart, jev: entryJudgmentPolicy }
+  const judgment = hasVerifiedStopProtocol(protocol) ? verifiedStopJudgmentPolicy : compositeEntryJudgmentPolicy
+  return { chart, jev: { ...judgment, model: protocol.model } }
 }
 
 /** The full alpha wrapper owns its phase exits; legacy native control material remains unchanged. */

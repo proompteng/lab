@@ -18,7 +18,7 @@ import {
   floor50TimedCooldownIntradayAlphaFilterPolicy,
   timedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
-import { hasCompositeEntryProtocol, isJevProtocolV50 } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV51 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
@@ -26,16 +26,16 @@ export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPol
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
-export const v50ProtectiveStopLimitSlippageBps = 20
-export const v50CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
+export const v51ProtectiveStopLimitSlippageBps = 20
+export const v51CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
 
 export const protectiveStopLimitSlippageBps = (protocol: {
   readonly schemaVersion: string
   readonly maximumEntryLimitSlippageBps: number
-}): number => (isJevProtocolV50(protocol) ? v50ProtectiveStopLimitSlippageBps : protocol.maximumEntryLimitSlippageBps)
+}): number => (isJevProtocolV51(protocol) ? v51ProtectiveStopLimitSlippageBps : protocol.maximumEntryLimitSlippageBps)
 
 export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV50(protocol) ? floor50TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
+  isJevProtocolV51(protocol) ? floor50TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
@@ -60,7 +60,7 @@ export const v47EquityPolicyHash = Result.getOrThrow(
   }),
 )
 
-export const v50EquityPolicyHash = Result.getOrThrow(
+export const v51EquityPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
     sizing: v47RiskParityPolicy,
     macro: neutralFallbackCrossAssetLeadLagPolicy,
@@ -69,7 +69,7 @@ export const v50EquityPolicyHash = Result.getOrThrow(
     exit: {
       policy: be30Policy,
       bufferBps: be30BufferBps,
-      limitSlippageBps: v50ProtectiveStopLimitSlippageBps,
+      limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
       evidence: 'contiguous-full-post-fill-bars.v1',
     },
     obstruction: 'two-strict-interior-wick-pivots.v1',

@@ -20,9 +20,10 @@ export enum JevFailure {
   NotDispatched = 'NOT_DISPATCHED',
 }
 
-export const jevModel = 'jev-1.14.0' as const
+export const jevModel = 'jev-1.16.0' as const
+export const retainedJevModelV49 = 'jev-1.14.0' as const
 export const retainedJevModel = 'jev-1.13.0' as const
-const Model = Schema.Literals([jevModel, retainedJevModel])
+const Model = Schema.Literals([jevModel, retainedJevModelV49, retainedJevModel])
 export const jevEndpoint = 'https://api.typesafe.ai/v1/systemone' as const
 
 const QuestionName = StrictNonEmptyStringSchema.check(Schema.isMaxLength(64))
@@ -135,8 +136,8 @@ export const prepareJevRequest = (input: unknown) =>
     Result.mapError((cause) => new JevContractError({ message: 'Jev request violates its contract', cause })),
     Result.flatMap((request) =>
       Object.values(request.questions).some((question) => question.type === 'box') &&
-      (request.model !== jevModel || request.assets === undefined)
-        ? Result.fail(new JevContractError({ message: 'Box questions require Jev 1.14 and a source image' }))
+      (request.model === retainedJevModel || request.assets === undefined)
+        ? Result.fail(new JevContractError({ message: 'Box questions require Jev 1.14 or 1.16 and a source image' }))
         : Result.succeed(request),
     ),
     Result.flatMap((request) =>

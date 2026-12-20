@@ -18,12 +18,13 @@ import { Mode } from '@/tools/macro-canary-runner/contract'
 import { cents, intradayCapCents, microsPerCent, overnightCapCents } from '@/tools/macro-canary-runner/planner'
 import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
 import {
-  hasJevV49,
-  inJevV49Scope,
-  jevV49ProtocolHash,
-  jevV49Slippage,
-  measuredJevV49Trips,
-} from '@/tools/reports/scorecard/jev-v49'
+  inJevScope,
+  jevPrograms,
+  jevSlippage,
+  measuredJevTrips,
+  selectJevProgram,
+  type JevProgram,
+} from '@/tools/reports/scorecard/jev-cohort'
 import {
   AuditAlert,
   AuditReceipt,
@@ -276,7 +277,7 @@ export const intradayLedger = ({ calendar, asOf, evidence, positions }: AuditSes
   return { exactPostClose, settled }
 }
 
-export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, cohort: 'B0' | 'JEV_V49' = 'B0') => {
+export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, jev?: JevProgram) => {
   const { evidence, metrics, slippageGate: slips, positions } = audit
   const atClose = audit.calendar?.closeAt
   const critical: string[] = [...new Set(audit.alerts)]
@@ -325,10 +326,10 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, co
   const ledger = intradayLedger(audit)
   if (!ledger.exactPostClose) missing.push('Exact, activity-bound post-close broker and ledger evidence is incomplete')
   if (positions.some((row) => nonzero(row.openingQuantity))) critical.push('Prior-session intraday inventory carry')
-  const validScope = cohort === 'B0' || inJevV49Scope(audit)
-  if (cohort === 'JEV_V49') {
-    if (!validScope) critical.push('Jev v49 entry terms or fill attribution conflict with the protocol')
-    if (!measuredJevV49Trips(audit)) missing.push('Incomplete Jev v49 round-trip evidence')
+  const validScope = jev === undefined || inJevScope(audit, jev)
+  if (jev !== undefined) {
+    if (!validScope) critical.push(`${jev.label} entry terms or fill attribution conflict with the protocol`)
+    if (!measuredJevTrips(audit)) missing.push(`Incomplete ${jev.label} round-trip evidence`)
   } else if (
     audit.entries.some((row) => !isIntraday(row.symbol) || row.sleeve !== IntradayAlphaPhase.NoiseAreaTrend) ||
     audit.bySleeve.some((row) => row.fills > 0 && row.sleeve !== IntradayAlphaPhase.NoiseAreaTrend) ||
@@ -362,10 +363,10 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, co
     evidence.brokerPositionCount !== positions.filter((row) => nonzero(row.lastBrokerQuantity)).length
   )
     critical.push('Broker position count does not match audited inventory')
-  const samples = cohort === 'B0' ? slips.roundTripBps : undefined
+  const samples = jev === undefined ? slips.roundTripBps : undefined
   const noTrips = metrics.fills === 0 && slips.samples === 0
   if (
-    cohort === 'B0' &&
+    jev === undefined &&
     (slips.unmatchedFilledEntries > 0 ||
       slips.unmeasuredRoundTrips > 0 ||
       (samples === undefined && !noTrips) ||
@@ -388,7 +389,7 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session, co
     missing,
     gap,
     stranded,
-    net: cohort === 'B0' || (validScope && ledger.settled && matchesFees) ? net : null,
+    net: jev === undefined || (validScope && ledger.settled && matchesFees) ? net : null,
     samples: samples ?? [],
   }
 }
@@ -802,10 +803,12 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       ({ date }) => date,
       'intraday audit',
     )
-    const boundJev = daily?.strategyProtocol === jevV49ProtocolHash
-    const jev = receipts.qualification === undefined && (boundJev || [...audits.values()].some(hasJevV49))
-    if (jev && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
-      return yield* fail('Jev v49 protocol must bind one matching audit session', { _tag: 'InvalidDailyScope' })
+    const program = selectJevProgram([...audits.values()], daily?.strategyProtocol)
+    if (program === 'MIXED') return yield* fail('Cannot pool different Jev protocols', { _tag: 'MixedJevProtocols' })
+    const jev = receipts.qualification === undefined ? program : undefined
+    const boundJev = jev !== undefined && daily?.strategyProtocol === jev.strategyProtocol
+    if (jev !== undefined && daily !== undefined && (audits.size !== 1 || !audits.has(daily.date)))
+      return yield* fail(`${jev.label} protocol must bind one matching audit session`, { _tag: 'InvalidDailyScope' })
     const cores = yield* index(macroCore, ({ executionSession }) => executionSession, 'macro ETF core')
     const canaries = yield* index(macroCanary, ({ executionSession }) => executionSession, 'macro canary')
     const v3s = yield* index(macroV3, ({ executionSession }) => executionSession, 'macro V3')
@@ -858,6 +861,7 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
 
     const qualificationSha256 = receipts.qualification === undefined ? null : yield* hash(receipts.qualification)
 
+    const sharedEtf = jev === undefined && daily === undefined
     const rows = dates.map((date) => {
       const session = calendar.get(date)
       const proof = proofs.get(date)
@@ -875,17 +879,17 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         core !== undefined ||
         canary !== undefined ||
         v3?.mode === Mode.PaperSubmit
-      if (!jev && daily === undefined && paperDate && session === undefined)
-        missing.push('No registered PAPER session calendar binding')
-      const intraday = audit === undefined ? null : inspectIntradayAudit(audit, session, jev ? 'JEV_V49' : 'B0')
+      if (sharedEtf && paperDate && session === undefined) missing.push('No registered PAPER session calendar binding')
+      const intraday = audit === undefined ? null : inspectIntradayAudit(audit, session, jev)
       if (intraday === null) {
         if (daily === undefined ? paperDate : date === daily.date) missing.push('Missing intraday audit')
       } else {
         critical.push(...intraday.critical)
         missing.push(...intraday.missing)
-        if (jev) {
-          if (daily !== undefined && !boundJev) critical.push('Missing, mixed or invalid Jev v49 strategy protocol')
-          if (daily === undefined) missing.push('Jev v49 strategy protocol is unverified')
+        if (jev !== undefined) {
+          if (daily !== undefined && !boundJev)
+            critical.push(`Missing, mixed or invalid ${jev.label} strategy protocol`)
+          if (daily === undefined) missing.push(`${jev.label} strategy protocol is unverified`)
         } else if (proof === undefined)
           missing.push('Receipt-bound PAPER v3 scope, peak gross and risk/cost proof is missing')
         else if (!proof.stopEvidenceComplete) missing.push('Stop-limit gap-through observation coverage is incomplete')
@@ -897,13 +901,13 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         if (receipt === undefined) {
           if (daily === undefined && paperDate) missing.push(`Missing ${label} receipt`)
         } else {
-          const checked = validateMacroSession(receipt, label, !jev && daily === undefined, session, previous.get(date))
+          const checked = validateMacroSession(receipt, label, sharedEtf, session, previous.get(date))
           critical.push(...checked.critical)
           missing.push(...checked.missing)
         }
       }
       if (v3 !== undefined && v3.mode === Mode.PaperSubmit) {
-        const checked = validateMacroSession(v3, 'Macro V3', !jev && daily === undefined, session, previous.get(date))
+        const checked = validateMacroSession(v3, 'Macro V3', sharedEtf, session, previous.get(date))
         critical.push(...checked.critical)
         missing.push(...checked.missing)
       }
@@ -976,21 +980,22 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
     const critical = paperRows.flatMap((row) => row.critical.map((reason) => `${row.date}: ${reason}`))
     const missing = paperRows.flatMap((row) => row.missing.map((reason) => `${row.date}: ${reason}`))
     if (daily !== undefined) {
-      if (!jev) missing.push('Daily isolated shadow evidence is not shared-account qualification evidence')
-      if (cores.size === 0 && !(jev && macroV3.some((row) => row.mode === Mode.PaperSubmit)))
+      if (jev === undefined) missing.push('Daily isolated shadow evidence is not shared-account qualification evidence')
+      if (cores.size === 0 && !(jev !== undefined && macroV3.some((row) => row.mode === Mode.PaperSubmit)))
         missing.push('Missing fresh macro ETF core receipt')
       if (canaries.size === 0) missing.push('Missing fresh macro canary receipt')
     }
-    const slippage = jev
-      ? {
-          ...jevV49Slippage([...audits.values()]),
-          cohort: 'JEV_V49' as const,
-          strategyProtocol: boundJev ? jevV49ProtocolHash : null,
-        }
-      : b0Slippage(analyzed.flatMap((row) => row.samples))
+    const slippage =
+      jev !== undefined
+        ? {
+            ...jevSlippage([...audits.values()], jev),
+            cohort: jev.cohort,
+            strategyProtocol: boundJev ? jev.strategyProtocol : null,
+          }
+        : b0Slippage(analyzed.flatMap((row) => row.samples))
     if ('cohort' in slippage) {
       missing.push(
-        'Jev v49 requires a registered forward system assessment covering costs, risk, controls and statistical edge',
+        `${jevPrograms[slippage.cohort].label} requires a registered forward system assessment covering costs, risk, controls and statistical edge`,
       )
     } else {
       if (clean < sessionMinimum) missing.push(`Need ${sessionMinimum} clean PAPER sessions; observed ${clean}`)
@@ -1043,7 +1048,8 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
         netMicros: str(net),
         riskAdjustedNetMicros: str(adjusted),
-        slippage: jev && audits.has(row.date) ? jevV49Slippage([audits.get(row.date)!]) : summary(samples),
+        slippage:
+          jev !== undefined && audits.has(row.date) ? jevSlippage([audits.get(row.date)!], jev) : summary(samples),
       })),
     } as const
   })
@@ -1102,12 +1108,12 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
     '# Bayn multi-horizon daily paper qualification',
     '',
     'cohort' in slips
-      ? `**QUALIFICATION_GATE: ${scorecard.QUALIFICATION_GATE}** · Jev v49 PAPER diagnostics`
+      ? `**QUALIFICATION_GATE: ${scorecard.QUALIFICATION_GATE}** · ${jevPrograms[slips.cohort].label} PAPER diagnostics`
       : `**QUALIFICATION_GATE: ${scorecard.QUALIFICATION_GATE}** · ${scorecard.cleanPaperSessions}/${sessionMinimum} required clean PAPER sessions`,
     '',
     `- Intraday net: ${dollars(intraday.cumulativeNetMicros)} cumulative / ${dollars(intraday.rolling20NetMicros)} last 20 sessions; risk-adjusted cumulative: ${dollars(intraday.cumulativeRiskAdjustedNetMicros)}.`,
     'cohort' in slips
-      ? `- Jev v49 round trips measured ${bp(slips.medianBps)} median and ${bp(slips.meanBps)} mean bp (n=${slips.samples}).`
+      ? `- ${jevPrograms[slips.cohort].label} round trips measured ${bp(slips.medianBps)} median and ${bp(slips.meanBps)} mean bp (n=${slips.samples}).`
       : `- B0 round-trip slippage: ${bp(slips.medianBps)} median / ${bp(slips.meanBps)} mean bp (n=${slips.samples}); median gate ≤ ${slips.promotionBps} bp, research breakeven ${slips.breakevenBps.toFixed(2)} bp (median / mean: ${breakeven(slips.medianBelowBreakeven)} / ${breakeven(slips.meanBelowBreakeven)}).`,
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...macroV3Line,

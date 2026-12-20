@@ -82,6 +82,7 @@ import type {
   PostMutationReconciliation,
   RecoveryFirstCyclePassResult,
   RecoveryFirstRuntime,
+  RecoveryFirstWaitingCycleResult,
 } from './model'
 import { executionDecisionFinalizationHeadroomMs } from './model'
 import {
@@ -1459,7 +1460,7 @@ export const readUnfinishedMutationCycles = (
     ),
   )
 
-const mutationBound = (cycle: AutonomousCycle): boolean =>
+export const mutationBound = (cycle: AutonomousCycle): boolean =>
   cycle.state === CycleState.Active && cycle.bindings.decisionHash !== undefined
 
 export const decideUnboundExecutionCycleTerminalization = (input: {
@@ -1673,27 +1674,51 @@ const recoverBoundMutationCycle = (
     ),
   )
 
-const isPassiveHeldCycleResult = (
-  result: RecoveryFirstCyclePassResult,
-): result is Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> =>
+const isPassiveHeldCycleResult = (result: RecoveryFirstCyclePassResult): result is RecoveryFirstWaitingCycleResult =>
   !isPostMutationReconciliation(result) &&
   result.outcome === 'RECOVERED' &&
   result.action === 'WAITING' &&
   result.waitReason === 'JEV_POSITION_HELD'
 
-const earliestHeldResult = (
-  heldResults: readonly Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>[],
-): Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> | undefined =>
-  heldResults.reduce<
-    Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }> | undefined
-  >((earliest, candidate) => {
+const maximumHoldWakeAt = (result: {
+  readonly maximumHoldDueAt?: string
+  readonly maximumHoldExitAt?: string
+}): string | undefined => result.maximumHoldExitAt ?? result.maximumHoldDueAt
+
+export const earliestHeldResult = (
+  heldResults: readonly RecoveryFirstWaitingCycleResult[],
+): RecoveryFirstWaitingCycleResult | undefined =>
+  heldResults.reduce<RecoveryFirstWaitingCycleResult | undefined>((earliest, candidate) => {
     if (earliest === undefined) return candidate
-    if (candidate.maximumHoldDueAt === undefined) return earliest
-    if (earliest.maximumHoldDueAt === undefined || candidate.maximumHoldDueAt < earliest.maximumHoldDueAt) {
+    const candidateWakeAt = maximumHoldWakeAt(candidate)
+    if (candidateWakeAt === undefined) return earliest
+    const earliestWakeAt = maximumHoldWakeAt(earliest)
+    if (earliestWakeAt === undefined || candidateWakeAt < earliestWakeAt) {
       return candidate
     }
     return earliest
   }, undefined)
+
+export const mergeEarliestHeldTiming = (
+  result: RecoveryFirstWaitingCycleResult,
+  earliestHeld: RecoveryFirstWaitingCycleResult,
+): RecoveryFirstWaitingCycleResult => {
+  const earliestWakeAt = maximumHoldWakeAt(earliestHeld)
+  const resultWakeAt = maximumHoldWakeAt(result)
+  if (earliestWakeAt !== undefined && (resultWakeAt === undefined || earliestWakeAt < resultWakeAt)) {
+    const { maximumHoldExitAt: _previousExitAt, ...waitingResult } = result
+    return {
+      ...waitingResult,
+      maximumHoldCycleId: earliestHeld.maximumHoldCycleId ?? earliestHeld.cycle.identity.cycleId,
+      ...(earliestHeld.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: earliestHeld.maximumHoldDueAt }),
+      ...(earliestHeld.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: earliestHeld.maximumHoldExitAt }),
+      ...(earliestHeld.maximumHoldEvaluatedAt === undefined
+        ? {}
+        : { maximumHoldEvaluatedAt: earliestHeld.maximumHoldEvaluatedAt }),
+    }
+  }
+  return result
+}
 
 export const runRecoveryFirstCyclePass = (
   input: ObserveAutonomousCycleInput,
@@ -1719,7 +1744,7 @@ export const runRecoveryFirstCyclePass = (
     const boundCycles = initialCycles.filter(mutationBound)
     const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
 
-    const heldResults: Extract<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>[] = []
+    const heldResults: RecoveryFirstWaitingCycleResult[] = []
     for (const boundCycle of boundCycles) {
       const boundResult = yield* recoverBoundMutationCycle(
         input,
@@ -1781,22 +1806,8 @@ export const runRecoveryFirstCyclePass = (
         ) {
           return earliestHeld
         }
-        if (
-          result.outcome === 'RECOVERED' &&
-          result.action === 'WAITING' &&
-          earliestHeld.maximumHoldDueAt !== undefined &&
-          (result.maximumHoldDueAt === undefined || earliestHeld.maximumHoldDueAt < result.maximumHoldDueAt)
-        ) {
-          return {
-            ...result,
-            maximumHoldDueAt: earliestHeld.maximumHoldDueAt,
-            ...(earliestHeld.maximumHoldExitAt === undefined
-              ? {}
-              : { maximumHoldExitAt: earliestHeld.maximumHoldExitAt }),
-            ...(earliestHeld.maximumHoldEvaluatedAt === undefined
-              ? {}
-              : { maximumHoldEvaluatedAt: earliestHeld.maximumHoldEvaluatedAt }),
-          }
+        if (result.outcome === 'RECOVERED' && result.action === 'WAITING') {
+          return mergeEarliestHeldTiming(result, earliestHeld)
         }
         return result
       }

@@ -143,4 +143,14 @@ export type PostMutationReconciliation = {
 
 export type BoundExecutionCycleOutcome = BoundMutationCycleOutcome | PostMutationReconciliation
 
-export type RecoveryFirstCyclePassResult = CycleRunResult | PostMutationReconciliation
+export type RecoveryFirstWaitingCycleResult = Extract<
+  CycleRunResult,
+  { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
+> & {
+  readonly maximumHoldCycleId?: string
+}
+
+export type RecoveryFirstCyclePassResult =
+  | Exclude<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>
+  | RecoveryFirstWaitingCycleResult
+  | PostMutationReconciliation

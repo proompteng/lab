@@ -1,4 +1,5 @@
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
@@ -438,13 +439,17 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         )
       }
       const command = input.be30
-      const requiresBe30 = hasCompositeEntryProtocol({ schemaVersion: authority.strategy.parameterSchemaVersion })
+      const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+      const requiresBe30 = hasCompositeEntryProtocol(protocol)
       if (command === undefined && !requiresBe30)
         return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const collar = be30ConfigForProtocol(protocol).limitSlippageBps
       const transmit = dependencies.intentStore.transmitBe30
       if (
         !requiresBe30 ||
         command === undefined ||
+        input.config?.limitSlippageBps !== collar ||
+        (command.limitSlippageBps ?? be30Config.limitSlippageBps) !== collar ||
         authority.strategy.name !== 'jev' ||
         command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
         command.accountId !== authority.brokerIdentity.accountId ||
