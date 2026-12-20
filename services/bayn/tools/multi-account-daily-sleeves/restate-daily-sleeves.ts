@@ -869,12 +869,14 @@ const scorecardReceipts = (
   canary: SleeveReceiptRecord | null,
   v3: SleeveReceiptRecord | null,
   v4Shadow: V4ShadowSessionReceipt | null = null,
+  sip?: unknown,
 ): DailyReceipts => ({
   sessionDate,
   ...(core?.receipt === undefined ? {} : { core: core.receipt }),
   ...(canary?.receipt === undefined ? {} : { canary: canary.receipt }),
   ...(v3?.receipt === undefined ? {} : { v3: v3.receipt }),
   ...(v4Shadow === null ? {} : { v4Shadow }),
+  ...(sip === undefined ? {} : { sip }),
 })
 
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {

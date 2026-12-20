@@ -687,7 +687,8 @@ const readMarket = (
             return yield* new AuditScopeError({ message: `Retained market observations disappeared for ${date}` })
           // Observation payloads are append-only. Read the exact inventory captured with the ledger.
           const bars = yield* sql`
-      SELECT DISTINCT raw->>'symbol' AS symbol,substring(raw->>'event_at',1,23)||'Z' AS at,
+      SELECT DISTINCT raw->>'symbol' AS symbol,
+        to_char((raw->>'event_at')::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
         raw->>'feed' AS feed, round((raw->>'close')::numeric * 1000000)::text AS "closeMicros"
       FROM intraday_candidate_observations o
       CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.payload #> '{rows,bars}','[]'::jsonb)) raw

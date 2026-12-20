@@ -1,6 +1,6 @@
 import { NodeFileSystem } from '@effect/platform-node'
 import { describe, expect, test } from 'bun:test'
-import { Cause, ConfigProvider, Effect, Exit, Fiber, Layer, Result, Sink, Stdio } from 'effect'
+import { Cause, ConfigProvider, Effect, Exit, Fiber, Layer, Result, Schema, Sink, Stdio } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -18,11 +18,16 @@ import {
   renderShadowReport,
   type ShadowParityReport,
 } from '@/tools/market-data/sip-vs-iex-shadow-core'
-import { runShadowVerifier } from '@/tools/market-data/verify-sip-vs-iex-shadow'
+import {
+  readSipShadowParityReport,
+  runShadowVerifier,
+  tryReadSipShadowParityReport,
+} from '@/tools/market-data/verify-sip-vs-iex-shadow'
+import { SipReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 const { Iex, Sip } = EquityCutFeed
 const regular = { date: '2026-07-06', openAt: '2026-07-06T13:30:00Z', closeAt: '2026-07-06T20:00:00Z' }
-const early = { date: '2026-11-27', openAt: '2026-11-27T14:30:00Z', closeAt: '2026-11-27T18:00:00Z' }
+const early = { date: '2026-11-27' as const, openAt: '2026-11-27T14:30:00Z', closeAt: '2026-11-27T18:00:00Z' }
 
 const identity = (symbol: string, feed: EquityCutFeed, kind: keyof typeof iexTopics) => ({
   provider: 'alpaca',
@@ -652,4 +657,48 @@ describe('SIP parity CLI boundary', () => {
       expect(http.output).toEqual([])
     },
   )
+
+  test('ClickHouse queries explicitly format timestamps in UTC and programmatic readers match SipReceipt', async () => {
+    const fixture = qualified(early, 210)
+    const seenQueries: string[] = []
+    const http = harness((url) => {
+      const sql = url.searchParams.get('query') ?? ''
+      seenQueries.push(sql)
+      if (url.searchParams.get('param_sipTopic') === sipTopics.bars) return new Response(jsonl(fixture.bars))
+      return new Response(jsonl(fixture.quotes))
+    })
+    const report = await http.apply(
+      readSipShadowParityReport({ ...early, openAt: '2026-11-27T14:30:00.000Z', closeAt: '2026-11-27T18:00:00.000Z' }),
+    ).pipe(Effect.runPromise)
+    expect(seenQueries).toHaveLength(2)
+    for (const sql of seenQueries) expect(sql).toContain('toString(')
+    expect(seenQueries[0]).toContain("toString(coalesce(event_ts_exact, event_ts), 'UTC')")
+    expect(seenQueries[0]).toContain("toString(coalesce(ingest_ts_exact, ingest_ts), 'UTC')")
+    expect(seenQueries[1]).toContain("toString(event_ts, 'UTC')")
+    expect(seenQueries[1]).toContain("toString(ingest_ts, 'UTC')")
+    expect(report.gate.pass).toBe(true)
+    const decoded = Schema.decodeUnknownResult(SipReceipt)(report)
+    expect(Result.isSuccess(decoded)).toBe(true)
+  })
+
+  test('tryReadSipShadowParityReport makes zero HTTP calls without config, returns report when configured, and fails closed to null on HTTP errors', async () => {
+    const session = { ...early, openAt: '2026-11-27T14:30:00.000Z', closeAt: '2026-11-27T18:00:00.000Z' }
+    const unconfigured = harness(
+      () => {
+        throw new Error('must not contact the network without ClickHouse credentials')
+      },
+      ConfigProvider.layer(ConfigProvider.fromUnknown({})),
+    )
+    expect(await Effect.runPromise(unconfigured.apply(tryReadSipShadowParityReport(session)))).toBeNull()
+    expect(unconfigured.calls).toEqual([])
+
+    const emptyRows = harness(() => new Response(''))
+    const failingReport = await Effect.runPromise(emptyRows.apply(tryReadSipShadowParityReport(session)))
+    expect(failingReport).not.toBeNull()
+    expect(failingReport?.gate.pass).toBe(false)
+    expect(failingReport?.universe.observedCount).toBe(0)
+
+    const erroring = harness(() => new Response('secret-password-marker', { status: 500 }))
+    expect(await Effect.runPromise(erroring.apply(tryReadSipShadowParityReport(session)))).toBeNull()
+  })
 })

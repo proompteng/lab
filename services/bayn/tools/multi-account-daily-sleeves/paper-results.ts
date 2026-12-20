@@ -1,10 +1,11 @@
-import { Effect } from 'effect'
+import { Clock, Effect } from 'effect'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeProfitability,
   paperTouch,
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { tryReadSipShadowParityReport } from '@/tools/market-data/verify-sip-vs-iex-shadow'
 import { measureReentries } from './reentry'
 import { measurePressure } from './pressure'
 import { measureV51Shadow } from './v51-shadow'
@@ -12,6 +13,7 @@ import { measureV52Shadow } from './v52-shadow'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
+import { paperSessionSipBars } from './intraday-shadow/market'
 import { paperFillQuotes } from './intraday-shadow/quotes'
 
 export interface DailyReceipts {
@@ -20,9 +22,61 @@ export interface DailyReceipts {
   readonly canary?: unknown
   readonly v3?: unknown
   readonly v4Shadow?: V4ShadowSessionReceipt | null
+  readonly sip?: unknown
 }
 
 const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
+
+const enrichSessionSipBars = (session: AuditSession) => {
+  if (
+    session.calendar === null ||
+    !session.market.bars.some((bar) => bar.feed === 'iex') ||
+    session.market.bars.some((bar) => bar.feed === 'sip')
+  ) {
+    return Effect.succeed(session)
+  }
+  return paperSessionSipBars(session).pipe(
+    Effect.timeout('30 seconds'),
+    Effect.match({
+      onFailure: () => session,
+      onSuccess: (sipBars) => {
+        if (sipBars.length === 0) return session
+        const seen = new Set(session.market.bars.map((bar) => `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`))
+        const additions = sipBars.filter((bar) => {
+          const key = `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        if (additions.length === 0) return session
+        return {
+          ...session,
+          market: {
+            ...session.market,
+            bars: [...session.market.bars, ...additions],
+          },
+        }
+      },
+    }),
+  )
+}
+
+const resolveSipShadowReceipt = (receipts: DailyReceipts, session: AuditSession) => {
+  if (receipts.sip !== undefined) return Effect.succeed(receipts.sip)
+  if (session.calendar === null) return Effect.succeed(null)
+  const calendar = session.calendar
+  return Clock.currentTimeMillis.pipe(
+    Effect.flatMap((now) =>
+      Date.parse(calendar.closeAt) > now
+        ? Effect.succeed(null)
+        : tryReadSipShadowParityReport({
+            date: session.date,
+            openAt: calendar.openAt,
+            closeAt: calendar.closeAt,
+          }),
+    ),
+  )
+}
 
 export const compareFills = (session: AuditSession) =>
   paperFillQuotes(session.fills).pipe(
@@ -57,8 +111,10 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     session.date !== daily.date
   )
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
+  const enrichedSession = yield* enrichSessionSipBars(session)
+  const sipShadow = yield* resolveSipShadowReceipt(receipts, session)
   const episodes: ClosedEpisode[] = []
-  const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
+  const audit = analyzeProfitability({ ...input, sessions: [enrichedSession] }, (episode) => episodes.push(episode))
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
@@ -67,6 +123,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         macroCore: atMostOne(receipts.core),
         macroCanary: atMostOne(receipts.canary),
         macroV3: atMostOne(receipts.v3),
+        ...(sipShadow === null || sipShadow === undefined ? {} : { sip: [sipShadow] }),
       },
       daily,
     ),
