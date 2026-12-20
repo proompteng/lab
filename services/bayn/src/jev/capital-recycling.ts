@@ -692,14 +692,17 @@ export const simulateMultiWaveCapitalRecyclingSession = (
       }
       tranchePicks += 1
       totalTurnoverMicros += entryNotionalMicros
-      if (entryMinute <= signalMinute) {
-        const updatedGross = currentGross + entryNotionalMicros
-        if (updatedGross > peakGrossNotionalMicros) peakGrossNotionalMicros = updatedGross
-      }
     }
   }
 
   for (let minute = 0; minute <= flatMinute; minute += 1) {
+    // Record live filled gross exposure at bar open before intrabar exits (excludes pending future entries).
+    let liveGross = 0n
+    for (const position of openPositions) {
+      if (position.entryMinute <= minute) liveGross += position.entryNotionalMicros
+    }
+    if (liveGross > peakGrossNotionalMicros) peakGrossNotionalMicros = liveGross
+
     const stillOpen: OpenPosition[] = []
     for (const position of openPositions) {
       if (position.entryMinute > minute) {
@@ -738,13 +741,6 @@ export const simulateMultiWaveCapitalRecyclingSession = (
       if (!closed) stillOpen.push(position)
     }
     openPositions = stillOpen
-
-    // Track live filled gross exposure (excludes cancelled or not-yet-entered pending delayed orders).
-    let liveGross = 0n
-    for (const position of openPositions) {
-      if (position.entryMinute <= minute) liveGross += position.entryNotionalMicros
-    }
-    if (liveGross > peakGrossNotionalMicros) peakGrossNotionalMicros = liveGross
 
     // Mark-to-market drawdown halt check after bar close (exclude pending future-entry positions; preserve last mark).
     let unrealized = 0n

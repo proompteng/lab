@@ -442,5 +442,24 @@ describe('Jev capital recycling policy', () => {
     )
     const totalShares = resPart.trades.reduce((acc, t) => acc + t.shares, 0n)
     expect(totalShares).toBe(25n)
+
+    // 4) Position stopped out on its entry bar still counts toward peakGrossNotionalMicros.
+    const entryStopBars = buildLinearBars(0, 389, 102, 102, 100_000n)
+    entryStopBars.set(15, makeBar(102, 102.5, 95, 96, 100_000n))
+    const resEntryStop = simulateMultiWaveCapitalRecyclingSession(
+      {
+        ...v52MorningControlRecyclingPolicy,
+        waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15], holdMinutes: 60 }],
+      },
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, entryStopBars)],
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    expect(resEntryStop.trades[0]?.exitMinute).toBe(15)
+    expect(resEntryStop.peakGrossNotionalMicros).toBe(resEntryStop.trades[0]!.entryNotionalMicros)
   })
 })

@@ -585,10 +585,12 @@ def simulate_session(
                 cl_cnt[(cl, side_sign)] += 1
             tranche_picks += 1
             turnover += notional
-            if ent_m <= m:
-                peak_gross = max(peak_gross, cur_gross + notional)
 
     for m in range(0, flat_m + 1):
+        # Record live filled gross exposure at bar open before intrabar exits (excludes pending future entries).
+        live_gross = sum(float(p["notional"]) for p in open_pos if int(p["ent_m"]) <= m)
+        peak_gross = max(peak_gross, live_gross)
+
         still: list[dict[str, object]] = []
         for p in open_pos:
             if int(p["ent_m"]) > m:
@@ -623,9 +625,6 @@ def simulate_session(
             if not closed:
                 still.append(p)
         open_pos = still
-
-        live_gross = sum(float(p["notional"]) for p in open_pos if int(p["ent_m"]) <= m)
-        peak_gross = max(peak_gross, live_gross)
 
         unr = 0.0
         for p in open_pos:
@@ -876,6 +875,10 @@ def run_signal_stream_replacement_replay(
                             close_p(p, m, bo * (1.0 - slip_bps / 1e4), "STOP")
                             closed = True
                             break
+                        if bo >= tgt:
+                            close_p(p, m, tgt, "TGT")
+                            closed = True
+                            break
                         if bl <= stop:
                             close_p(p, m, stop * (1.0 - slip_bps / 1e4), "STOP")
                             closed = True
@@ -887,6 +890,10 @@ def run_signal_stream_replacement_replay(
                     else:
                         if bo >= stop:
                             close_p(p, m, bo * (1.0 + slip_bps / 1e4), "STOP")
+                            closed = True
+                            break
+                        if bo <= tgt:
+                            close_p(p, m, tgt, "TGT")
                             closed = True
                             break
                         if bh >= stop:
