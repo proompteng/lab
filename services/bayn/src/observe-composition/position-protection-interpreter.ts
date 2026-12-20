@@ -798,12 +798,16 @@ export const advancePositionProtection = (request: {
 
     const planSymbols = new Set(planEntries.map(([symbol]) => symbol))
     const allowedUniverse = new Set(protocol.universe)
-    const isConcurrentAlphaTarget = isIntradayAlphaTarget(target)
+    const isConcurrentDisjointTarget =
+      isIntradayAlphaTarget(target) ||
+      (target.schemaVersion === 'bayn.jev-entry-target.v7' &&
+        target.evidence?.observation?.protocol.maximumPositions !== undefined &&
+        target.evidence.observation.protocol.maximumPositions > 1)
     if (
       state.positions.some(
         (position) =>
           BigInt(position.quantityAtoms) !== 0n &&
-          (planSymbols.has(position.symbol) || !isConcurrentAlphaTarget || !allowedUniverse.has(position.symbol)),
+          (planSymbols.has(position.symbol) || !isConcurrentDisjointTarget || !allowedUniverse.has(position.symbol)),
       )
     )
       return yield* mutationRunnerError({

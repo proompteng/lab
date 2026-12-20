@@ -6,6 +6,7 @@ import {
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
+  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import { usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -856,6 +857,7 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
+              policy: tradeAnchoredEntryPolicyForProtocol(protocol),
               observation: {
                 symbol,
                 side: TradeAnchoredEntrySide.Long,
