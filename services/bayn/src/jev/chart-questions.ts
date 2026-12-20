@@ -208,7 +208,8 @@ export const chartAssessmentsFromBoxes = (
     }
     const isV52 = isJevProtocolV52OrNewer(source.protocol)
     const anchor = (name: 'support' | 'resistance'): typeof Anchor.Type => {
-      if (presence(name).probability <= entryJudgmentThresholds.negativeAtMost) return absent
+      const evidence = presence(name)
+      if (evidence.probability <= entryJudgmentThresholds.negativeAtMost) return absent
       const { answer, selected } = region(name)
       const allowed = name === 'support' ? candidates.supportBarIds : candidates.resistanceBarIds
       const boxTop = answer.box.top * projection.height - marginY
@@ -234,7 +235,11 @@ export const chartAssessmentsFromBoxes = (
       }, undefined)
       return selectedAnchor === undefined
         ? absent
-        : { status: 'ASSESSED', barId: selectedAnchor.source.id, probability: answer.confidence }
+        : {
+            status: 'ASSESSED',
+            barId: selectedAnchor.source.id,
+            probability: answer.confidence ?? evidence.probability,
+          }
     }
     const base = () => {
       const evidence = presence('base')
@@ -276,10 +281,11 @@ export const chartAssessmentsFromBoxes = (
         })
         .toSorted((a, b) => b.last - b.first - (a.last - a.first) || b.last - a.last)[0]
       if (window === undefined) return { presence: evidence, first: absent, last: absent }
+      const boxProbability = answer.confidence ?? evidence.probability
       return {
         presence: evidence,
-        first: { status: 'ASSESSED' as const, barId: window.firstBarId, probability: answer.confidence },
-        last: { status: 'ASSESSED' as const, barId: window.lastBarId, probability: answer.confidence },
+        first: { status: 'ASSESSED' as const, barId: window.firstBarId, probability: boxProbability },
+        last: { status: 'ASSESSED' as const, barId: window.lastBarId, probability: boxProbability },
       }
     }
     return {
