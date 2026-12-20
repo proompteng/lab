@@ -512,6 +512,14 @@ chart(positionProtectionMachine, {
               observedAt: '2026-09-04T12:30:32.000Z',
             },
           },
+          {
+            ...warmArmed,
+            facts: {
+              ...warmArmed.facts,
+              protection: { _tag: 'Absent' as const },
+              minimumProtectionQuantityAtoms: warmArmed.exposure + 1n,
+            },
+          },
         ]
       : []),
   ],

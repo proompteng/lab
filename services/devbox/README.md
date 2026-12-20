@@ -119,6 +119,45 @@ The old launcher, rootfs image subscription, archive extraction, chroot exec
 wrapper, and root-generation pruning are removed. Rollback uses a previously
 verified Dragonball image through Kargo; the broken old runtime is not a fallback.
 
+## Restore the Codex tools
+
+New devbox images include the pinned pstack skills, working agreement,
+single-agent default and diagnostic commands. The image build checks both
+upstream archive digests before extraction, generates a per-file manifest
+and verifies skill discovery using a disposable Codex home. Boot refreshes
+the managed commands. Existing instructions, configuration and skill
+bundles stay in place. The current persistent disk survives pod replacement.
+
+On another Linux workstation with Python 3.11+, Codex, curl and GNU tar,
+run these commands as the intended user from a reviewed checkout.
+
+```bash
+python3 services/devbox/workstation/install.py
+export PATH="$HOME/.local/bin:$PATH"
+pstack-doctor
+python3 -m unittest discover -s ~/.local/share/pstack/p0 -p checks.py
+```
+
+The installer targets `~/.codex`. It refuses to overwrite a different
+pstack bundle. Back up any previous bundle outside skill discovery before
+switching versions. New homes use `[agents]` with `enabled = false`.
+On an existing home, check the effective setting with `pstack-doctor` and
+compare personal instructions to [agreement.md](workstation/agreement.md).
+The optional `--online` diagnostic checks GitHub, the Agents Shell deployment
+and the upstream release. Use [Agents Shell trajectories](../../docs/agents/agents-shell-activity.md#inspect-trajectories)
+to investigate production failures.
+
+To run the local exercises, use `pstack-eval prepare --seed 7381` and
+complete the generated `brief.md`. Run `pstack-eval grade DIR --seed 7381`
+on that directory. Grade only trusted work. The grader runs the submitted
+Python code as the local user. It checks decisions, file preservation and
+a regression test against both the original and repaired implementation.
+
+The image and installer contain no personal memory, login state, access
+tokens, exercise answers or audit records. Follow the personal seed process
+below separately. To recover from an image regression, promote the prior
+reviewed devbox image through Kargo and retain the persistent disk.
+
 ## Install the personal environment
 
 After merge, copy `dns.py` and `devices/nuc/pihole/pihole.toml` from that committed

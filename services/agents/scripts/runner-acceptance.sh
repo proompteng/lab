@@ -15,6 +15,13 @@ smoke() (
   local pstack=/opt/agents-shell/pstack
   local skills=("$pstack"/skills/*/SKILL.md)
   test "${#skills[@]}" -eq 60
+  local skill
+  for skill in "${skills[@]}"; do
+    if [[ ! -f "$skill" || -L "$skill" ]]; then
+      echo "Codex requires a regular skill file at $skill" >&2
+      exit 1
+    fi
+  done
   grep -Fq '## Running pstack in Codex' "$pstack/skills/poteto-mode/SKILL.md"
   test -x "$pstack/skills/poteto-mode/scripts/watch-pr/watch-pr"
   orx --version
