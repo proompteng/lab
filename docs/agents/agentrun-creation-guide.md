@@ -115,16 +115,18 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use direct Kubernetes authentication for the Ofz-authorized `agy-ultra` Agent in `agents` (shared control-plane API
-submissions via `agents-sa` are denied for Ofz-protected providers). Submit directly with
-`agentctl --kube ... run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in
-without user-supplied model secrets. Arbitrary `AgentRun` names are supported once Ofz provider authorization is active;
+Call `create_agent_run` from the private Agents MCP or Agents Shell with `agentRef.name=agy-ultra`,
+`namespace=agents` and `runtime.type=job`. Use the normal delivery ID and repository policy. The service handles
+provider authorization. A direct Kubernetes command, personal model secret or Swarm is unnecessary.
+If authorization fails, surface the reason and keep the requested provider.
+
+Direct Kubernetes submission also works with the owner's OIDC context. Arbitrary `AgentRun` names are supported and
 owner-authorized native `Swarm` resources may also delegate `agy-ultra` to scoped members via single-assignment Ofz
 leases. See [provider-authorization.md](provider-authorization.md) for the complete Ofz + Kubernetes admission design,
 prerequisites, staged rollout, and rollback procedure.
 
 ```bash
-agentctl --kube --context galactic-tailscale -n agents run submit \
+agentctl --kube --context galactic-oidc -n agents run submit \
   --agent agy-ultra --runtime job --vcs-mode none \
   --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
 ```

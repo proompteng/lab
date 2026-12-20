@@ -23,6 +23,10 @@ The MCP handshake reports `agents-control-plane`. The in-cluster equivalent is
 `http://agents.agents.svc.cluster.local/mcp`. This URL-only setup does not send an operator
 credential. Successful creation or `get_agent_run` does not prove steering access.
 
+For personal Ultra runs, use `create_agent_run` with `agentRef.name` set to `agy-ultra` and `runtime.type` set
+to `job` in `agents`. Use the private Tailscale URL above or the authenticated Agents Shell. Both paths return
+the normal durable run projection. See [provider authorization](provider-authorization.md) for the trust boundary.
+
 ## Authenticated inspection and steering
 
 For a desktop connector that uses OAuth, use the **private Agents Shell** connection

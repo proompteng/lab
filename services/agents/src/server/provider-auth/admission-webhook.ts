@@ -14,6 +14,7 @@ import {
 import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG } from '../../swarm/schema'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, readNested } from '../primitives'
+import { isApiPod, isUltraJob } from './private-submit'
 import {
   AGENTS_CONTROLLER_SA,
   ARGOCD_CONTROLLER_SA,
@@ -769,8 +770,9 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
   }
   const model = resolveEffectiveProviderModel(chain.provider, annotatedModel ?? paramModel)
 
-  if (username === AGENTS_CONTROLLER_SA) {
-    // Shared controller can NEVER create standalone protected AgentRuns; ONLY verified Swarm-owned member runs.
+  const apiSubmission =
+    !swarmOwner && isUltraJob(namespace, agentName, runtimeType, auth) && (await isApiPod(deps.kube, req.userInfo))
+  if (username === AGENTS_CONTROLLER_SA && !apiSubmission) {
     if (!swarmOwner) {
       throw new ProviderAuthorizationError(
         403,
@@ -829,7 +831,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     return
   }
 
-  // Direct/standalone caller: reject spoofed Swarm ownership or lease annotations and non-personal principals.
+  // Standalone submissions cannot claim a Swarm lease.
   if (
     swarmOwner ||
     readNested(targetObj, ['metadata', 'labels', SWARM_LABEL]) ||
@@ -837,7 +839,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
   ) {
     throw new ProviderAuthorizationError(403, 'Direct AgentRun submission cannot assert Swarm ownership or leases')
   }
-  if (!username || isForbiddenPersonalPrincipal(username)) {
+  if (!apiSubmission && (!username || isForbiddenPersonalPrincipal(username))) {
     throw new ProviderAuthorizationError(
       403,
       'Standalone AgentRun creation for Ofz-protected providers requires a verified personal identity',
@@ -854,7 +856,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     providerResourceId: auth.resourceId,
     providerAccount: auth.account,
     model,
-    principal: { issuerNamespace: 'kubernetes', principal: username },
+    principal: { issuerNamespace: apiSubmission ? 'agents-api' : 'kubernetes', principal: username },
     dryRun: req.dryRun === true,
   })
   if (!decision.allowed) {

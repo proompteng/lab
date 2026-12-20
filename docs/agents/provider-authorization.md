@@ -74,7 +74,15 @@ reconciliation, and Swarm operations.
 | `INTERACTIVE_ACCESS` | `agents.admission` | `pods/{attach,exec,portforward,proxy,ephemeralcontainers}` | Resolves live `Pod` (regardless of name) via SA, PVC claims, and `Pod -> Job -> AgentRun -> Agent -> AgentProvider`; verifies `#interactive` (or `#administer` across protected providers for control-plane Pods). |
 | `PROVIDER_ADMIN` | `agents.admission` | `Agent`/`AgentProvider` mutation, direct maintenance Pods, PVC/VolumeSnapshot copies | Verifies GitOps principal (`argocd-application-controller`) for config sync, or live `#administer` for human administrative operations. |
 
-Shared `agents-sa` control-plane APIs (`v1/agent-run-submit`, `v1/typed-resources`, `v1/agents`, `agentctl-grpc`,
+The owner delegates standalone `agents/agy-ultra` job creation to the private Agents API. The API checks the TCP
+peer against the running Agents Shell or agents-tailscale proxy pod. The control-plane MCP calls v1 in process to
+preserve that peer. Admission verifies the API pod UID and ReplicaSet from the API server's bound-token identity.
+Only the admission service can attest the `agents-api` issuer to Ofz. Ofz records the service account as the
+originating principal and requires the registered owner's active Kubernetes binding and both use and delegate
+permissions at admission and launch. Disabling that binding or revoking delegation prevents new launches.
+The service account has no human binding or authority to request interactive, administrative or deployment access.
+
+Other shared `agents-sa` control-plane APIs (`v1/typed-resources`, `v1/agents`, `agentctl-grpc`,
 `supporting-schedule-runner`, `orchestration-controller`) reject submissions and mutations targeting Ofz-authorized
 providers. Workflow runtime reconciliation (`workflow-reconciler.ts`) fails closed with `ProviderRuntimeNotAllowed` for
 providers with `requireJobRuntime: true`.

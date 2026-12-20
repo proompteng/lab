@@ -1,5 +1,5 @@
 import { Effect, pipe } from 'effect'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentsAgentRunGetInput,
@@ -15,11 +15,13 @@ import type {
 
 import {
   AgentRunsMcp,
+  handleMcpRequest,
   handleMcpRequestEffect,
   MemoryNotesMcp,
   type AgentRunsMcpService,
   type MemoryNotesMcpService,
 } from './mcp'
+import { submissionPeer } from './provider-auth/private-submit'
 
 const makeService = (): { service: MemoryNotesMcpService; saved: AgentsMemoryNoteRecord[] } => {
   const saved: AgentsMemoryNoteRecord[] = []
@@ -474,6 +476,47 @@ describe('Agents MCP handler', () => {
         dryRun: null,
       },
     ])
+  })
+
+  it('preserves the socket peer and idempotency key for private Ultra MCP submissions', async () => {
+    const route = await import('../routes/v1/agent-runs')
+    const handler = vi.spyOn(route, 'postAgentRunsHandler').mockImplementation(async (request) => {
+      expect(submissionPeer.getStore()).toBe('10.1.2.3')
+      expect(new URL(request.url).searchParams.get('dryRun')).toBe('true')
+      expect(request.headers.get('idempotency-key')).toBe('ultra-private')
+      expect(await request.json()).toMatchObject({ agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } })
+      return Response.json({ ok: true, dryRun: true })
+    })
+    try {
+      const request = new Request('http://agents.local/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'create_agent_run',
+            arguments: {
+              deliveryId: 'ultra-private',
+              dryRun: true,
+              payload: {
+                agentRef: { name: 'agy-ultra' },
+                runtime: { type: 'job' },
+                implementation: { text: 'Test private submission.' },
+              },
+            },
+          },
+        }),
+      })
+      const response = await submissionPeer.run('10.1.2.3', () => handleMcpRequest(request))
+      expect(await response.json()).toMatchObject({
+        result: { structuredContent: { ok: true, result: { ok: true, dryRun: true } } },
+      })
+      expect(handler).toHaveBeenCalledOnce()
+    } finally {
+      handler.mockRestore()
+    }
   })
 
   it('forwards create_agent_run dryRun to the AgentRun API client layer', async () => {

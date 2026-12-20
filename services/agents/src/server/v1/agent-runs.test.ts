@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
+import { submissionPeer } from '../provider-auth/private-submit'
 
 import type { AgentRunsApiStore } from './agent-run-store'
 import { postAgentRunsHandler } from './agent-runs'
@@ -79,6 +80,52 @@ const buildRequest = (payload: Record<string, unknown>, url = 'http://agents.loc
   })
 
 describe('AgentRun v1 API', () => {
+  it.each([
+    ['agents', 'agents-shell', '10.1.2.3', 201],
+    ['tailscale', 'ts-agents-tailscale-abc12', '::ffff:10.1.2.3', 201],
+    ['agents', 'other', '10.1.2.3', 403],
+    ['agents', 'agents-shell', '10.2.3.4', 403],
+    ['agents', 'agents-shell', '', 403],
+  ] as const)('checks the actual Ultra submission peer %s/%s (%s)', async (ns, sa, peer, status) => {
+    const kube = createKubeMock()
+    const store = createStoreMock()
+    const validatePolicies = vi.fn(async () => {})
+    kube.get = vi.fn(async (kind) => {
+      if (kind === RESOURCE_MAP.Agent) return { spec: { providerRef: { name: 'agy-ultra' } } }
+      if (kind === RESOURCE_MAP.AgentProvider)
+        return {
+          metadata: { name: 'agy-ultra', namespace: 'agents' },
+          spec: {
+            authorization: { mode: 'ofz', account: 'personal-google-ai' },
+            workload: { serviceAccountName: 'agy-ultra' },
+          },
+        }
+      return null
+    })
+    kube.list = vi.fn(async (kind, namespace) => ({
+      items:
+        kind === 'pods' && namespace === ns
+          ? [{ spec: { serviceAccountName: sa }, status: { phase: 'Running', podIP: '10.1.2.3' } }]
+          : [],
+    }))
+    const request = buildRequest({
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Verify the release' },
+      runtime: { type: 'job' },
+    })
+    request.headers.set('x-forwarded-for', '10.1.2.3')
+    const response = await submissionPeer.run(peer, () =>
+      postAgentRunsHandler(request, {
+        storeFactory: () => store,
+        kubeClient: kube,
+        validatePolicies,
+      }),
+    )
+    expect(response.status).toBe(status)
+    expect(kube.createManifest).toHaveBeenCalledTimes(status === 201 ? 1 : 0)
+    expect(validatePolicies).toHaveBeenCalledTimes(status === 201 ? 1 : 0)
+  })
+
   it('creates an AgentRun through injected Agents service dependencies', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()

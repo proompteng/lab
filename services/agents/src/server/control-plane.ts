@@ -2,6 +2,7 @@ import { resolveBooleanFeatureToggle } from './feature-flags'
 import { createAgentsHealthHandler } from './health'
 import { createAgentsHttpRuntime, type AgentsHttpRuntime } from './http-runtime'
 import { createKubernetesClient } from './kube-types'
+import { submissionPeer } from './provider-auth/private-submit'
 import { getLeaderElectionStatus, requireLeaderForMutationHttp } from './leader-election'
 import { recordAgentQueueDepth, renderAgentsPrometheusMetrics } from './metrics'
 import { createPrimitivesStore } from './primitives-store'
@@ -270,7 +271,7 @@ export const startAgentsControllerServer = async () => {
         return upgrade.response
       }
 
-      return runtime.handleHttpRequest(request)
+      return submissionPeer.run(bunServer.requestIP(request)?.address ?? '', () => runtime.handleHttpRequest(request))
     },
   })
 

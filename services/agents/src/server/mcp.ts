@@ -34,6 +34,8 @@ import {
 
 import { createPostgresMemoriesStore, type MemoriesStore, type MemoryRetrievalResult } from './memory-notes-store'
 import { SteeringError } from '../steering/store'
+import { readNested } from './primitives'
+import { submissionPeer } from './provider-auth/private-submit'
 import { invokeSteeringMcp, steeringMcpDefinitions, type SteeringMcpActor } from './v1/steering-mcp'
 
 type JsonRpcId = string | number | null
@@ -148,7 +150,7 @@ const toolsListResult = {
     {
       name: 'create_agent_run',
       description:
-        'Create a run with a stable deliveryId. VCS needs payload.parameters.repository and secretBindingRef.',
+        'Create a run with a stable deliveryId. Use agentRef.name=agy-ultra and runtime.type=job for Ultra through the private Agents MCP or Agents Shell. VCS needs payload.parameters.repository and secretBindingRef.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -960,9 +962,33 @@ export const MemoryNotesMcpLive = Layer.succeed(MemoryNotesMcp, {
   retrieve: (input, signal) => withStore((store) => store.retrieve(input, signal)),
 } satisfies MemoryNotesMcpService)
 
+const submitMcpRun = async (
+  input: AgentsAgentRunSubmitInput,
+): Promise<AgentsServiceJsonResult<Record<string, unknown>>> => {
+  // The remote Shell calls v1 over its own connection. Inside the API preserve
+  // the original peer instead of replacing it with a self-request.
+  if (submissionPeer.getStore() === undefined || readNested(input.payload, ['agentRef', 'name']) !== 'agy-ultra') {
+    return submitAgentRunToAgentsService(input, resolveAgentsMcpEnv())
+  }
+  const { postAgentRunsHandler } = await import('../routes/v1/agent-runs')
+  const url = new URL('/v1/agent-runs', resolveAgentsServiceBaseUrl(resolveAgentsMcpEnv()))
+  if (input.dryRun != null) url.searchParams.set('dryRun', input.dryRun)
+  const response = await postAgentRunsHandler(
+    new Request(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': input.deliveryId },
+      body: JSON.stringify(input.payload),
+      signal: input.signal,
+    }),
+  )
+  const body = (await response.json()) as Record<string, unknown>
+  return response.ok
+    ? { ok: true, status: response.status, body }
+    : { ok: false, status: response.status, body, error: typeof body.error === 'string' ? body.error : null }
+}
+
 export const AgentRunsMcpLive = Layer.succeed(AgentRunsMcp, {
-  create: (input) =>
-    agentsResultEffect('create_agent_run', () => submitAgentRunToAgentsService(input, resolveAgentsMcpEnv())),
+  create: (input) => agentsResultEffect('create_agent_run', () => submitMcpRun(input)),
   list: (input) =>
     agentsResultEffect('list_agent_runs', () => fetchAgentRunsFromAgentsService(input, resolveAgentsMcpEnv())),
   get: (input) =>

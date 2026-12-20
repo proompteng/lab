@@ -42,6 +42,12 @@ spec:
       expression: request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'
     - name: controller
       expression: request.userInfo.username == 'system:serviceaccount:agents:agents-sa'
+    - name: apiPod
+      expression: >-
+        variables.controller && has(request.userInfo.extra) &&
+        'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-name'].exists(p, p.matches('^agents-[a-z0-9]{8,10}-[a-z0-9]{5}$')) &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra
     - name: protectedRun
       expression: >-
         request.resource.resource == 'agentruns' &&
@@ -78,13 +84,14 @@ spec:
         (variables.gitops && variables.protectedConfiguration) ||
         (variables.controller &&
           ((variables.protectedRun && request.operation == 'CREATE' &&
-            variables.swarmOwnedRun && variables.hasProviderLease) ||
+            ((variables.swarmOwnedRun && variables.hasProviderLease) ||
+             (variables.apiPod && !variables.swarmOwnedRun && !variables.hasProviderLease))) ||
           (request.operation == 'UPDATE' && object.spec == oldObject.spec) ||
           (variables.protectedRun && request.operation == 'DELETE' &&
             ((has(dyn(oldObject).status) && has(dyn(oldObject).status.phase) &&
               dyn(oldObject).status.phase in ['Succeeded', 'Failed', 'Cancelled']) ||
               variables.swarmOwnedRun))))
-      message: Protected Ultra configuration and runs require Ofz authorization; the shared controller may only launch Swarm-leased runs.
+      message: Protected Ultra jobs require Ofz authorization through the private Agents API, a personal identity or a Swarm lease.
     - expression: >-
         !variables.protectedRun ||
         (variables.resource.spec.runtime.type == 'job' &&

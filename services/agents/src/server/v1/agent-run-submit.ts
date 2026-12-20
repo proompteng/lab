@@ -15,6 +15,7 @@ import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
 import { parseProviderAuthorization } from '../provider-auth/contract'
+import { isPrivateSubmitter, isUltraJob } from '../provider-auth/private-submit'
 import {
   extractAllowedImplementationSourceProviders,
   extractAllowedServiceAccounts,
@@ -1153,11 +1154,19 @@ const submitAgentRunWithServicesEffect = (
               )
             }
             if (providerAuth) {
-              return yield* Effect.fail(
-                new AgentRunForbiddenError({
-                  message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
-                }),
-              )
+              const authorized =
+                isUltraJob(parsed.namespace, parsed.agentRef.name, parsed.runtime.type, providerAuth) &&
+                (yield* Effect.tryPromise({
+                  try: () => isPrivateSubmitter(kube),
+                  catch: () => new AgentRunForbiddenError({ message: 'Unable to verify private AgentRun submitter' }),
+                }))
+              if (!authorized) {
+                return yield* Effect.fail(
+                  new AgentRunForbiddenError({
+                    message: `provider ${providerAuth.providerName} requires an authorized submission path`,
+                  }),
+                )
+              }
             }
           }
           const allowedServiceAccounts = extractAllowedServiceAccounts(agentSpec)

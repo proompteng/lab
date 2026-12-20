@@ -32,7 +32,7 @@ export type AgentProviderScopeInput = {
 }
 
 export type AgentProviderPrincipalInput = {
-  issuerNamespace: 'kubernetes' | 'oidc'
+  issuerNamespace: 'kubernetes' | 'oidc' | 'agents-api'
   principal: string
 }
 

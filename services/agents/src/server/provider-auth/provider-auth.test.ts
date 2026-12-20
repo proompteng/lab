@@ -487,6 +487,59 @@ describe('provider-auth contract and bundled proto parity', () => {
 })
 
 describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authorization', () => {
+  it('attests only the live API pod for a delegated standalone Ultra job and respects Ofz denial', async () => {
+    const { kube, put } = createFixtureKube()
+    const { authorizer } = createStatefulFakeOfz()
+    const authorize = vi
+      .spyOn(authorizer, 'authorize')
+      .mockResolvedValue({ allowed: true } as AuthorizeAgentProviderResult)
+    const pod = 'agents-789d98cdf9-abcde'
+    put('pods', {
+      metadata: {
+        name: pod,
+        uid: 'bound',
+        ownerReferences: [{ controller: true, kind: 'ReplicaSet', apiVersion: 'apps/v1', name: 'agents-789d98cdf9' }],
+      },
+      spec: { serviceAccountName: 'agents-sa' },
+      status: { phase: 'Running' },
+    })
+    const submit = (name: string, uid: string) =>
+      evaluateProviderAdmissionReview(
+        review({
+          uid: 'review',
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'ultra-job',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: {
+            username: AGENTS_CONTROLLER_SA,
+            extra: {
+              'authentication.kubernetes.io/pod-name': [name],
+              'authentication.kubernetes.io/pod-uid': [uid],
+            },
+          },
+          object: {
+            metadata: { uid: 'test-run', name: 'ultra-job', namespace: 'agents' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+          },
+        }),
+        { kube, authorizer },
+      )
+    expect((await submit(pod, 'stale')).response?.allowed).toBe(false)
+    expect((await submit('agents-controllers-789d98cdf9-abcde', 'bound')).response?.allowed).toBe(false)
+    expect(authorize).not.toHaveBeenCalled()
+    expect((await submit(pod, 'bound')).response?.allowed).toBe(true)
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: AgentProviderStage.RUN_ADMISSION,
+        resourceUid: 'test-run',
+        principal: { issuerNamespace: 'agents-api', principal: AGENTS_CONTROLLER_SA },
+      }),
+    )
+    authorize.mockResolvedValue({ allowed: false, reason: 'revoked' } as AuthorizeAgentProviderResult)
+    expect((await submit(pod, 'bound')).response?.allowed).toBe(false)
+  })
+
   it('authorizes standalone owner AgentRun, Job, and Pod with arbitrary names and denies unauthorized, spoofed, and controller standalone runs', async () => {
     const { kube, put } = createFixtureKube()
     const ofz = createStatefulFakeOfz()
