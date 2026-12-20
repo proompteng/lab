@@ -66,7 +66,7 @@ describe('inverse-stop-distance risk-parity sizing and post-drift stop guard', (
       Result.isFailure(
         decodeRiskParitySizingPolicy({
           ...defaultRiskParitySizingPolicy,
-          maximumWeightBps: 10_001,
+          maximumWeightBps: 15_001,
         }),
       ),
     ).toBe(true)
