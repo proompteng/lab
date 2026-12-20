@@ -372,3 +372,15 @@ def test_continues_liquidating_short_leg_after_long_reaches_zero() -> None:
     assert next(t for t in pair0 if t["side"] == "LONG")["shares"] == "1"
     assert next(t for t in pair0 if t["side"] == "SHORT")["shares"] == "2"
     assert all(t["exitMinute"] == 119 for t in pair0)
+    # At m=118 after closing the sole long share, 1 short share ($49.99) remains open -> maxNetMicros >= $49.99.
+    assert int(res["receipt"]["maxNetMicros"]) >= 49_990_000
+
+
+def test_build_next_prior_close_expires_missing_symbols() -> None:
+    from bayn_research.jev.paired_twap_strategy import build_next_prior_close
+
+    bars = {"AAPL": {0: _make_bar(200.0)}, "NVDA": {}}
+    nxt = build_next_prior_close(bars, ["AAPL", "NVDA", "MSFT"])
+    assert nxt == {"AAPL": 200 * MICROS}
+    assert "NVDA" not in nxt
+    assert "MSFT" not in nxt

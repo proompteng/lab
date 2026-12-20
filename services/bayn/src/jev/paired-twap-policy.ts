@@ -551,6 +551,20 @@ export const simulatePairedTwapSession = (
         }
       }
 
+      const recordActiveExposure = (): void => {
+        let activeGross = 0n
+        let activeNetSigned = 0n
+        for (const p of pairs) {
+          if (!p.done && (p.remLongShares > 0n || p.remShortShares > 0n)) {
+            activeGross += p.remLongCostMicros + p.remShortProceedsMicros
+            activeNetSigned += p.remLongCostMicros - p.remShortProceedsMicros
+          }
+        }
+        if (activeGross > maxGrossMicros) maxGrossMicros = activeGross
+        const activeNetAbs = activeNetSigned < 0n ? -activeNetSigned : activeNetSigned
+        if (activeNetAbs > maxNetMicros) maxNetMicros = activeNetAbs
+      }
+
       const exitStart = effXm - policy.sliceCount + 1
       const entryEndExclusive = em0 + policy.sliceCount
 
@@ -574,6 +588,7 @@ export const simulatePairedTwapSession = (
           const xpS = bs !== undefined ? applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', stopSlipBps) : 0n
           executePairExitSlice(p, p.remLongShares, p.remShortShares, xpL, xpS, m, p.pendingExit)
         }
+        recordActiveExposure()
 
         // 2. Entry slicing during [em0, em0 + sliceCount) while session is active.
         if (!halted && m >= em0 && m < entryEndExclusive) {
@@ -632,17 +647,7 @@ export const simulatePairedTwapSession = (
             }
           }
 
-          let activeGross = 0n
-          let activeNetSigned = 0n
-          for (const p of pairs) {
-            if (!p.done && (p.remLongShares > 0n || p.remShortShares > 0n)) {
-              activeGross += p.remLongCostMicros + p.remShortProceedsMicros
-              activeNetSigned += p.remLongCostMicros - p.remShortProceedsMicros
-            }
-          }
-          if (activeGross > maxGrossMicros) maxGrossMicros = activeGross
-          const activeNetAbs = activeNetSigned < 0n ? -activeNetSigned : activeNetSigned
-          if (activeNetAbs > maxNetMicros) maxNetMicros = activeNetAbs
+          recordActiveExposure()
         }
 
         // 3. Scheduled TWAP exit slicing from exitStart onward for non-stopped pairs.
@@ -661,6 +666,7 @@ export const simulatePairedTwapSession = (
             const xpS = bs !== undefined ? applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', slipBps) : 0n
             executePairExitSlice(p, exL, exS, xpL, xpS, m, 'TWAP_EXIT')
           }
+          recordActiveExposure()
         }
 
         // 4. End of minute m: compute synchronized MTM equity strictly from bar m data FIRST,

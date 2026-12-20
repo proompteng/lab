@@ -454,6 +454,23 @@ def simulate_paired_twap_session(
                 p["pendingExit"] = None
                 emit_pair_trades(p, minute)
 
+        def record_active_exposure(active_list: list[dict[str, Any]]) -> None:
+            nonlocal max_gross_micros, max_net_micros
+            active_gross = sum(
+                p["remLongCostMicros"] + p["remShortProceedsMicros"]
+                for p in active_list
+                if not p["done"] and (p["remLongShares"] > 0 or p["remShortShares"] > 0)
+            )
+            active_net_abs = abs(
+                sum(
+                    p["remLongCostMicros"] - p["remShortProceedsMicros"]
+                    for p in active_list
+                    if not p["done"] and (p["remLongShares"] > 0 or p["remShortShares"] > 0)
+                )
+            )
+            max_gross_micros = max(max_gross_micros, active_gross)
+            max_net_micros = max(max_net_micros, active_net_abs)
+
         exit_start = eff_xm - policy.slice_count + 1
         entry_end_exclusive = em0 + policy.slice_count
 
@@ -476,6 +493,7 @@ def simulate_paired_twap_session(
                 xp_l = apply_adverse_slippage(bl[0], "SELL", policy.stop_slippage_bps) if bl is not None else 0
                 xp_s = apply_adverse_slippage(bs[0], "BUY", policy.stop_slippage_bps) if bs is not None else 0
                 execute_pair_exit_slice(p, p["remLongShares"], p["remShortShares"], xp_l, xp_s, m, p["pendingExit"])
+            record_active_exposure(pairs)
 
             # 2. Entry slicing during [em0, em0 + slice_count) while session is active.
             if not halted and em0 <= m < entry_end_exclusive:
@@ -530,20 +548,7 @@ def simulate_paired_twap_session(
                         total_shares += sl_l + sl_s
                         max_sym_micros = max(max_sym_micros, p["remLongCostMicros"], p["remShortProceedsMicros"])
 
-                active_gross = sum(
-                    p["remLongCostMicros"] + p["remShortProceedsMicros"]
-                    for p in pairs
-                    if not p["done"] and (p["remLongShares"] > 0 or p["remShortShares"] > 0)
-                )
-                active_net_abs = abs(
-                    sum(
-                        p["remLongCostMicros"] - p["remShortProceedsMicros"]
-                        for p in pairs
-                        if not p["done"] and (p["remLongShares"] > 0 or p["remShortShares"] > 0)
-                    )
-                )
-                max_gross_micros = max(max_gross_micros, active_gross)
-                max_net_micros = max(max_net_micros, active_net_abs)
+                record_active_exposure(pairs)
 
             # 3. Scheduled TWAP exit slicing from exit_start onward for non-stopped pairs.
             if m >= exit_start:
@@ -572,6 +577,7 @@ def simulate_paired_twap_session(
                     xp_l = apply_adverse_slippage(bl[0], "SELL", policy.slippage_bps_per_side) if bl is not None else 0
                     xp_s = apply_adverse_slippage(bs[0], "BUY", policy.slippage_bps_per_side) if bs is not None else 0
                     execute_pair_exit_slice(p, ex_l, ex_s, xp_l, xp_s, m, "TWAP_EXIT")
+                record_active_exposure(pairs)
 
             # 4. End of minute m: compute synchronized MTM equity strictly from bar m data FIRST,
             # before queuing any next-minute (m+1) stop or session-halt exits.
@@ -697,6 +703,14 @@ def _parse_bars(raw: dict[str, list[float]]) -> dict[int, tuple[int, int, int, i
     }
 
 
+def build_next_prior_close(
+    iex_bars: dict[str, dict[int, tuple[int, int, int, int, int]]],
+    symbols: list[str],
+) -> dict[str, int]:
+    """Rebuild prior-session close strictly from the immediately preceding session (never carry stale closes)."""
+    return {s: iex_bars[s][max(iex_bars[s])][3] for s in symbols if iex_bars.get(s)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run paired-TWAP Jev strategy on an iex/sip bar bundle")
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -731,9 +745,7 @@ def main() -> int:
             policy=policy,
         )
         daily_net[d] = int(res["receipt"]["netPnlMicros"]) / MICROS
-        for s in symbols:
-            if iex_bars[s]:
-                prev_close[s] = iex_bars[s][max(iex_bars[s])][3]
+        prev_close = build_next_prior_close(iex_bars, symbols)
 
     vals = list(daily_net.values())
     mean = sum(vals) / len(vals) if vals else 0.0

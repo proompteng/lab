@@ -445,6 +445,8 @@ describe('paired-twap-policy', () => {
     expect(pair0.find((t) => t.side === 'SHORT')!.shares).toBe('2')
     expect(pair0.find((t) => t.side === 'LONG')!.exitMinute).toBe(119)
     expect(pair0.find((t) => t.side === 'SHORT')!.exitMinute).toBe(119)
+    // At m=118 after closing the sole long share, 1 short share ($49.99) remains open -> maxNetMicros >= $49.99.
+    expect(BigInt(res.receipt.maxNetMicros)).toBeGreaterThanOrEqual(49_990_000n)
   })
 
   test('fails closed on incomplete risk mark for an open pair', () => {
