@@ -488,3 +488,67 @@ def test_archived_v1_regression_and_decode_compact_panel_fail_closed() -> None:
             },
             bar_minutes=0,
         )
+
+
+def test_v1_lower_wick_measured_from_body_bottom_rejects_bullish_zero_wick() -> None:
+    # Bullish climax candle with open == low (zero lower wick): old (close - low) / range gave 38.9% >= 35%.
+    panel_zero_wick = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(
+        panel_zero_wick,
+        day=12,
+        sym_idx=0,
+        confirm_bar=16,
+        climax_open=98.25,
+        climax_high=99.15,
+        climax_low=98.25,
+        climax_close=98.60,
+    )
+    assert make_residual_reversion_signal(panel_zero_wick, config=V1_CONFIG)(_slice_view(panel_zero_wick, 12, 16)) == []
+
+    # Bearish hammer (min(99.10, 98.60) - 98.25) / 0.90 = 38.9% still passes.
+    panel_bear = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(panel_bear, day=12, sym_idx=0, confirm_bar=16)
+    assert len(make_residual_reversion_signal(panel_bear, config=V1_CONFIG)(_slice_view(panel_bear, 12, 16))) == 1
+
+    # Bullish hammer with real lower wick (min(98.58, 98.60) - 98.25) / 0.90 = 36.7% >= 35% still passes.
+    panel_bull_hammer = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(
+        panel_bull_hammer,
+        day=12,
+        sym_idx=0,
+        confirm_bar=16,
+        climax_open=98.58,
+        climax_high=99.15,
+        climax_low=98.25,
+        climax_close=98.60,
+    )
+    assert (
+        len(make_residual_reversion_signal(panel_bull_hammer, config=V1_CONFIG)(_slice_view(panel_bull_hammer, 12, 16)))
+        == 1
+    )
+
+
+def test_v1_prior_slice_cache_invalidates_on_metadata_changes() -> None:
+    panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
+    view = _slice_view(panel, day=12, bar=16)
+    signal = make_residual_reversion_signal(config=V1_CONFIG)
+
+    assert len(signal(view)) == 1
+
+    # Changing only prior_eligible_mask while sharing price/volume buffers must invalidate cache.
+    masked_view = dataclasses.replace(view, prior_eligible_mask=np.zeros_like(view.prior_eligible_mask, dtype=np.bool_))
+    assert signal(masked_view) == []
+
+    # Re-evaluating original view restores the valid proposal.
+    assert len(signal(view)) == 1
+
+    # Changing only prior_max_bars while sharing price/volume buffers must invalidate cache.
+    short_bars_view = dataclasses.replace(view, prior_max_bars=np.ones_like(view.prior_max_bars))
+    assert signal(short_bars_view) == []
+
+    # Missing prior metadata fails closed.
+    with pytest.raises(ValueError, match="prior_"):
+        signal(dataclasses.replace(view, prior_max_bars=None))
+    with pytest.raises(ValueError, match="prior_"):
+        signal(dataclasses.replace(view, prior_eligible_mask=None))

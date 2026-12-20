@@ -888,7 +888,7 @@ def evaluate_view(
         bar_range = h_ext - l_ext
         if bar_range <= 0.0 or (bar_range / c_ext) < config.min_climax_range_mult * rng_scale:
             continue
-        wick_abs = (c_ext - l_ext) / bar_range
+        wick_abs = (min(o_ext, c_ext) - l_ext) / bar_range
         if wick_abs < config.min_wick_absorption:
             continue
 
@@ -1086,28 +1086,44 @@ def make_residual_reversion_signal(
 
         return _precomputed_signal
 
-    cache_key: tuple[int, str, int, int, tuple[int, ...]] | None = None
-    cache_refs: tuple[np.ndarray, np.ndarray] | None = None
+    cache_key: tuple[Any, ...] | None = None
+    cache_refs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     cached_day: _DayBaselines | None = None
 
     def _prior_slice_signal(view: SessionViewLike) -> list[SignalProposal]:
         nonlocal cache_key, cache_refs, cached_day
-        if view.prior_ohlcvw is None or view.prior_volume is None:
+        if (
+            view.prior_ohlcvw is None
+            or view.prior_volume is None
+            or view.prior_max_bars is None
+            or view.prior_eligible_mask is None
+        ):
             raise ValueError("SessionView must supply prior_* slices for panel-free residual reversion")
         prior_ohlcvw = np.asarray(view.prior_ohlcvw)
         prior_volume = np.asarray(view.prior_volume)
+        prior_max_bars = np.asarray(view.prior_max_bars)
+        prior_eligible_mask = np.asarray(view.prior_eligible_mask)
+        prior_dates = tuple(view.prior_dates)
         key = (
             int(view.day_index),
             view.session_date,
+            prior_dates,
             int(prior_ohlcvw.ctypes.data),
-            int(prior_volume.ctypes.data),
             prior_ohlcvw.shape,
+            int(prior_volume.ctypes.data),
+            prior_volume.shape,
+            int(prior_max_bars.ctypes.data),
+            prior_max_bars.shape,
+            hashlib.blake2b(np.ascontiguousarray(prior_max_bars).tobytes(), digest_size=16).digest(),
+            int(prior_eligible_mask.ctypes.data),
+            prior_eligible_mask.shape,
+            hashlib.blake2b(np.ascontiguousarray(prior_eligible_mask).tobytes(), digest_size=16).digest(),
         )
         if key != cache_key or cached_day is None:
             cached_day = compute_day_baselines_from_prior(view, config=config)
             cache_key = key
             # Retain references for the single cached entry so freed buffer addresses cannot ABA-collide.
-            cache_refs = (prior_ohlcvw, prior_volume)
+            cache_refs = (prior_ohlcvw, prior_volume, prior_max_bars, prior_eligible_mask)
         _ = cache_refs
         return evaluate_view(view, cached_day, config=config)
 
@@ -1166,6 +1182,18 @@ def main() -> None:
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
     parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
     parser.add_argument(
+        "--max-notional-usd",
+        type=float,
+        default=18_000.0,
+        help="maximum position notional USD (default: 18000; pass 18554.60 for v50 20%% of $92,773 NAV)",
+    )
+    parser.add_argument(
+        "--max-stop-risk-usd",
+        type=float,
+        default=65.0,
+        help="maximum planned stop risk USD per trade (default: 65; pass 166.9914 for v50 18bp of $92,773 NAV)",
+    )
+    parser.add_argument(
         "--strict-unpriced-exit",
         action="store_true",
         help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
@@ -1185,7 +1213,11 @@ def main() -> None:
         raise RuntimeError("bayn_research.intraday.one_slot_replay is required to run residual_reversion CLI") from exc
 
     rules: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG if args.candidate == "v2" else V1_CONFIG
-    replay_config = OneSlotReplayConfig(strict_unpriced_exit=args.strict_unpriced_exit)
+    replay_config = OneSlotReplayConfig(
+        max_notional_usd=args.max_notional_usd,
+        max_stop_risk_usd=args.max_stop_risk_usd,
+        strict_unpriced_exit=args.strict_unpriced_exit,
+    )
     panel = load_compact_panel(
         args.dataset,
         verified_sha256,
