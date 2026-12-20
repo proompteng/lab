@@ -122,11 +122,13 @@ describe('Jev relative-value policy', () => {
     const h1 = Result.getOrThrow(relativeValuePolicyHash(v52SemiLaggardConvergencePolicy))
     const h2 = Result.getOrThrow(canonicalHashV1Result(v52SemiLaggardConvergencePolicy))
     const hBroad = Result.getOrThrow(relativeValuePolicyHash(v52SemiLaggardBroadLadderPolicy))
+    const hTwoSlot = Result.getOrThrow(relativeValuePolicyHash(v52SemiLaggardTwoSlotSessionPolicy))
     const hRegT = Result.getOrThrow(relativeValuePolicyHash(regTIntradayMarginSemiLaggardPolicy))
     expect(h1).toBe(h2)
-    expect(h1).not.toBe(hBroad)
-    expect(h1).not.toBe(hRegT)
-    expect(h1).toHaveLength(64)
+    expect(h1).toBe('cb99c8d4792ebd1fe780d67809e45a17336ea8d6ae2571a2251c7eca8ff90329')
+    expect(hBroad).toBe('bed5f1414c243da0003f576003b1b0e5c61066fede0f37fbe458690f7a09a991')
+    expect(hTwoSlot).toBe('2f2e62673b91707f668d75cde69249828e27d29c16560a34380bed24287e9a2a')
+    expect(hRegT).toBe('a41ac194d5e34f34495853ec1e7fdecbe96b4f7aadf6929a22ac06a8444f7586')
   })
 
   test('computes exact Alpaca regulatory fees including TAF cap on sells', () => {
@@ -251,7 +253,10 @@ describe('Jev relative-value policy', () => {
     })
     expect(mutatedRun.fills.filter((f) => f.minute <= 20)).toEqual(baseRun.fills.filter((f) => f.minute <= 20))
     expect(mutatedRun.fills.some((f) => f.reason === 'rebalance' && f.minute === 11)).toBe(true)
-    expect(baseRun.maxGrossNotionalUsd).toBeLessThanOrEqual(policy.maxGrossNotionalUsd)
+    // Entry fill respects gross/symbol/net limits; open-position MTM reaches $181,800 when AMD recovers 98->100.
+    const entryGross = baseRun.fills.filter((f) => f.minute === 11).reduce((acc, f) => acc + f.notionalUsd, 0)
+    expect(entryGross).toBeLessThanOrEqual(policy.maxGrossNotionalUsd)
+    expect(baseRun.maxGrossNotionalUsd).toBe(181_800)
     expect(baseRun.maxSymbolNotionalUsd).toBeLessThanOrEqual(policy.maxSymbolNotionalUsd)
     expect(baseRun.maxNetNotionalUsd).toBeLessThanOrEqual(policy.maxNetNotionalUsd)
   })
@@ -351,5 +356,280 @@ describe('Jev relative-value policy', () => {
     // Print compact summary only when running parity check explicitly (kept deterministic).
     expect(Number.isFinite(r5.netPnlUsd)).toBe(true)
     expect(Number.isFinite(r6.netPnlUsd)).toBe(true)
+  })
+
+  test('enforces post-cap portfolio limits during participation-capped rotation', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 60
+    const mk = (px: number) => Array.from({ length: len }, () => px)
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const betas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = mk(100)
+      opens[sym] = mk(100)
+      vols[sym] = Array.from({ length: len }, () => 50_000)
+      firstOpens[sym] = 100
+      betas[sym] = 1.0
+    }
+    // Minute 10: AMD lags -> enter long AMD / short SMH at minute 11 (minHoldMinutes=10 -> eligible to exit at t=20).
+    for (let m = 10; m < 20; m++) {
+      closes['AMD']![m] = 98
+      opens['AMD']![m] = 98
+    }
+    // Minute 20: AMD recovers and NVDA lags deeply -> rotate AMD -> NVDA at fill minute 21,
+    // but cap AMD exit prior-bar volume (minute 20) to 4 shares (25% cap = 1 share).
+    for (let m = 20; m < 35; m++) {
+      closes['NVDA']![m] = 97
+      opens['NVDA']![m] = 97
+    }
+    vols['AMD']![20] = 4
+
+    const res = simulateCausalRelativeValueSession({
+      date: '2026-10-05',
+      policy,
+      betas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+
+    // Compute exact post-fill portfolio notional at minute 21 (after AMD capped exit + headroom-gated NVDA entry).
+    const posAt21: Record<string, number> = {}
+    for (const f of res.fills) {
+      if (f.minute <= 21) {
+        posAt21[f.symbol] = (posAt21[f.symbol] ?? 0) + f.deltaShares
+      }
+    }
+    let grossAt21 = 0
+    let netAt21 = 0
+    for (const [sym, sh] of Object.entries(posAt21)) {
+      const px = opens[sym]![21]!
+      const nt = sh * px
+      expect(Math.abs(nt)).toBeLessThanOrEqual(policy.maxSymbolNotionalUsd + 1e-6)
+      grossAt21 += Math.abs(nt)
+      netAt21 += nt
+    }
+    // AMD drifted up from $89,964 to $91,700 (after -1 share at $100) while short SMH is $90,000,
+    // so gross is already > $180,000 -> headroom gating MUST block adding any NVDA shares at minute 21!
+    expect(grossAt21).toBe(181_700)
+    expect(Math.abs(netAt21)).toBeLessThanOrEqual(policy.maxNetNotionalUsd + 1e-6)
+    expect(posAt21['NVDA'] ?? 0).toBe(0)
+    const amdExitAt21 = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 21)
+    expect(amdExitAt21?.deltaShares).toBe(-1)
+    // Incomplete exit must be retried on subsequent bars until flat before EOD.
+    const amdNextExit = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 22 && f.reason === 'rebalance')
+    expect(amdNextExit).toBeDefined()
+    expect(amdNextExit!.deltaShares).toBe(-917)
+    // Also verify NVDA enters once AMD frees headroom at minute 22, and gross right after minute 22 fills <= $180k!
+    const posAt22: Record<string, number> = {}
+    for (const f of res.fills) {
+      if (f.minute <= 22) {
+        posAt22[f.symbol] = (posAt22[f.symbol] ?? 0) + f.deltaShares
+      }
+    }
+    const grossAt22 = Object.entries(posAt22).reduce((acc, [sym, sh]) => acc + Math.abs(sh * opens[sym]![22]!), 0)
+    expect(grossAt22).toBeLessThanOrEqual(policy.maxGrossNotionalUsd + 1e-6)
+    expect(posAt22['NVDA'] ?? 0).toBeGreaterThan(0)
+  })
+
+  test('treats zero or missing prior-bar volume as zero executable capacity', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 40
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const betas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = Array.from({ length: len }, () => 100)
+      opens[sym] = Array.from({ length: len }, () => 100)
+      vols[sym] = Array.from({ length: len }, () => 0)
+      firstOpens[sym] = 100
+      betas[sym] = 1.0
+    }
+    for (let m = 10; m < 25; m++) {
+      closes['AMD']![m] = 97.5
+      opens['AMD']![m] = 97.5
+    }
+    // Missing volume series for NVDA too; zero prior volume for AMD at minute 10
+    delete vols['NVDA']
+    const res = simulateCausalRelativeValueSession({
+      date: '2026-10-06',
+      policy,
+      betas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(res.fills).toHaveLength(0)
+    expect(res.netPnlUsd).toBe(0)
+  })
+
+  test('handles missing flatten prices selectively and rejects invalid inputs', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 40
+    const buildBase = () => {
+      const closes: Record<string, number[]> = {}
+      const opens: Record<string, number[]> = {}
+      const vols: Record<string, number[]> = {}
+      const firstOpens: Record<string, number> = {}
+      const betas: Record<string, number> = {}
+      for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+        closes[sym] = Array.from({ length: len }, () => 100)
+        opens[sym] = Array.from({ length: len }, () => 100)
+        vols[sym] = Array.from({ length: len }, () => 50_000)
+        firstOpens[sym] = 100
+        betas[sym] = 1.0
+      }
+      for (let m = 10; m < len; m++) {
+        closes['AMD']![m] = 97.5
+        opens['AMD']![m] = 97.5
+      }
+      return { closes, opens, vols, firstOpens, betas }
+    }
+
+    // Missing price on UNHELD symbol (INTC) at flattenMinute must NOT block flattening AMD/SMH.
+    const unheld = buildBase()
+    unheld.opens['INTC']![len - 2] = Number.NaN
+    const unheldRes = simulateCausalRelativeValueSession({
+      date: '2026-10-07',
+      policy,
+      betas: unheld.betas,
+      signalCloses: unheld.closes,
+      signalFirstOpen: unheld.firstOpens,
+      execOpens: unheld.opens,
+      execVolumes: unheld.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(unheldRes.endingShares['AMD']).toBe(0)
+    expect(unheldRes.endingShares['SMH']).toBe(0)
+
+    // Missing price on HELD symbol (AMD) at flattenMinute MUST throw explicitly.
+    const held = buildBase()
+    held.opens['AMD']![len - 2] = Number.NaN
+    expect(() =>
+      simulateCausalRelativeValueSession({
+        date: '2026-10-07',
+        policy,
+        betas: held.betas,
+        signalCloses: held.closes,
+        signalFirstOpen: held.firstOpens,
+        execOpens: held.opens,
+        execVolumes: held.vols,
+        sessionLength: len,
+        slippageBpsPerSide: 2,
+      }),
+    ).toThrow(/Missing execution price for held symbol AMD/)
+
+    // Reject equal_weight_placebo + hedgeMode='peers'
+    const base = buildBase()
+    expect(() =>
+      simulateCausalRelativeValueSession({
+        date: '2026-10-07',
+        policy,
+        betas: base.betas,
+        signalCloses: base.closes,
+        signalFirstOpen: base.firstOpens,
+        execOpens: base.opens,
+        execVolumes: base.vols,
+        sessionLength: len,
+        slippageBpsPerSide: 2,
+        hedgeMode: 'peers',
+        signalMode: 'equal_weight_placebo',
+      }),
+    ).toThrow(/equal_weight_placebo/)
+
+    // Reject non-positive executionDelayMinutes at simulation boundary
+    expect(() =>
+      simulateCausalRelativeValueSession({
+        date: '2026-10-07',
+        policy: { ...policy, executionDelayMinutes: 0 },
+        betas: base.betas,
+        signalCloses: base.closes,
+        signalFirstOpen: base.firstOpens,
+        execOpens: base.opens,
+        execVolumes: base.vols,
+        sessionLength: len,
+        slippageBpsPerSide: 2,
+      }),
+    ).toThrow(/executionDelayMinutes/)
+  })
+
+  test('skips late fills past flattenMinute and tracks open-position mark-to-market exposure', () => {
+    const policy: typeof v52SemiLaggardConvergencePolicy = {
+      ...v52SemiLaggardConvergencePolicy,
+      entryCutoffMinutesBeforeClose: 1,
+    }
+    const len = 40
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const betas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = Array.from({ length: len }, () => 100)
+      opens[sym] = Array.from({ length: len }, () => 100)
+      vols[sym] = Array.from({ length: len }, () => 50_000)
+      firstOpens[sym] = 100
+      betas[sym] = 1.0
+    }
+    // Signal fires at t=38 (flattenMinute=38, fillMinute=39 >= 38) -> must be skipped, never clamped backward.
+    closes['AMD']![38] = 97
+    opens['AMD']![38] = 97
+    const lateRes = simulateCausalRelativeValueSession({
+      date: '2026-10-08',
+      policy,
+      betas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(lateRes.fills).toHaveLength(0)
+
+    // Open-position mark-to-market test: hold AMD from minute 11, spike AMD +10% at minute 20 with no rebalance.
+    const mtmCloses: Record<string, number[]> = {}
+    const mtmOpens: Record<string, number[]> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      mtmCloses[sym] = Array.from({ length: len }, () => 100)
+      mtmOpens[sym] = Array.from({ length: len }, () => 100)
+    }
+    // Drop AMD at t=10 so long AMD / short SMH enters at minute 11 (~$90k each).
+    for (let m = 10; m < len; m++) {
+      mtmCloses['AMD']![m] = 98
+      mtmOpens['AMD']![m] = 98
+    }
+    // Spike AMD up to 108 (+10.2%) at minute 20 only (stays open since no exit threshold? Wait: exit is <=0 bps,
+    // so keep AMD slightly lagging while both AMD and SMH jump +10% at minute 20!).
+    mtmCloses['AMD']![20] = 107.8
+    mtmOpens['AMD']![20] = 107.8
+    mtmCloses['SMH']![20] = 110
+    mtmOpens['SMH']![20] = 110
+
+    const mtmRes = simulateCausalRelativeValueSession({
+      date: '2026-10-09',
+      policy: v52SemiLaggardConvergencePolicy,
+      betas,
+      signalCloses: mtmCloses,
+      signalFirstOpen: firstOpens,
+      execOpens: mtmOpens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(mtmRes.maxGrossNotionalUsd).toBeGreaterThan(v52SemiLaggardConvergencePolicy.maxGrossNotionalUsd * 1.05)
+    expect(mtmRes.maxSymbolNotionalUsd).toBeGreaterThan(95_000)
   })
 })

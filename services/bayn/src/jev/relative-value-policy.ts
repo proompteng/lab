@@ -451,6 +451,13 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   const { policy, sessionLength, slippageBpsPerSide } = input
   const hedgeMode: HedgeMode = input.hedgeMode ?? 'smh'
   const signalMode: SignalMode = input.signalMode ?? 'laggard'
+  if (signalMode === 'equal_weight_placebo' && hedgeMode !== 'smh') {
+    throw new Error('equal_weight_placebo signal mode only supports hedgeMode="smh"')
+  }
+  const delay = policy.executionDelayMinutes
+  if (!Number.isInteger(delay) || delay < 1) {
+    throw new Error(`executionDelayMinutes must be a positive integer, got ${delay}`)
+  }
   const allSyms = [...policy.universe, policy.hedgeSymbol]
   const flattenMinute = Math.max(0, sessionLength - 2)
   const numTranches = policy.entryThresholdsBps.length
@@ -468,56 +475,192 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   let maxNetNotionalUsd = 0
   let maxSymbolNotionalUsd = 0
   let maxParticipationRate = 0
+  let pendingTargetWeights: Readonly<Record<string, number>> | null = null
   const fills: RelativeValueFill[] = []
+
+  const updateExposureMaximaFromPrices = (
+    positions: Readonly<Record<string, number>>,
+    prices: Readonly<Record<string, number>>,
+  ): void => {
+    let grossNotional = 0
+    let netNotional = 0
+    let symMaxNotional = 0
+    for (const sym of allSyms) {
+      const pos = positions[sym] ?? 0
+      if (pos === 0) continue
+      const px = prices[sym]
+      if (px == null || !Number.isFinite(px) || px <= 0) continue
+      const posNotional = pos * px
+      grossNotional += Math.abs(posNotional)
+      netNotional += posNotional
+      if (Math.abs(posNotional) > symMaxNotional) symMaxNotional = Math.abs(posNotional)
+    }
+    if (grossNotional > maxGrossNotionalUsd) maxGrossNotionalUsd = grossNotional
+    if (Math.abs(netNotional) > maxNetNotionalUsd) maxNetNotionalUsd = Math.abs(netNotional)
+    if (symMaxNotional > maxSymbolNotionalUsd) maxSymbolNotionalUsd = symMaxNotional
+  }
+
+  const markOpenPositionsAtMinute = (minute: number): void => {
+    if (minute < 0 || minute >= sessionLength) return
+    const anyOpen = allSyms.some((sym) => (shares[sym] ?? 0) !== 0)
+    if (!anyOpen) return
+    const prices: Record<string, number> = {}
+    for (const sym of allSyms) {
+      if ((shares[sym] ?? 0) === 0) continue
+      const px = input.execOpens[sym]?.[minute]
+      if (px != null && Number.isFinite(px) && px > 0) prices[sym] = px
+    }
+    updateExposureMaximaFromPrices(shares, prices)
+  }
+
+  const portfolioWithinLimits = (
+    positions: Readonly<Record<string, number>>,
+    prices: Readonly<Record<string, number>>,
+  ): boolean => {
+    let grossNotional = 0
+    let netNotional = 0
+    for (const sym of allSyms) {
+      const pos = positions[sym] ?? 0
+      if (pos === 0) continue
+      const notional = pos * prices[sym]!
+      if (Math.abs(notional) > policy.maxSymbolNotionalUsd + 1e-6) return false
+      grossNotional += Math.abs(notional)
+      netNotional += notional
+    }
+    return (
+      grossNotional <= policy.maxGrossNotionalUsd + 1e-6 && Math.abs(netNotional) <= policy.maxNetNotionalUsd + 1e-6
+    )
+  }
 
   const applyTargetWeights = (
     targetWeights: Readonly<Record<string, number>>,
     fillMinute: number,
     reason: 'rebalance' | 'eod_flatten',
-  ): void => {
+  ): boolean => {
     const prices: Record<string, number> = {}
     for (const sym of allSyms) {
+      const relevant =
+        reason === 'eod_flatten'
+          ? (shares[sym] ?? 0) !== 0
+          : (shares[sym] ?? 0) !== 0 || (targetWeights[sym] ?? 0) !== 0
+      if (!relevant) continue
       const px = input.execOpens[sym]?.[fillMinute]
       if (px == null || !Number.isFinite(px) || px <= 0) {
-        return
+        if (reason === 'eod_flatten') {
+          throw new Error(
+            `Missing execution price for held symbol ${sym} at flatten minute ${fillMinute} on ${input.date}`,
+          )
+        }
+        return false
       }
       prices[sym] = px
     }
 
-    const deltas: Record<string, number> = {}
-    const nextShares: Record<string, number> = {}
-    let anyChange = false
-
-    for (const sym of allSyms) {
-      const px = prices[sym]!
-      const targetShares =
-        reason === 'eod_flatten' ? 0 : Math.trunc(((targetWeights[sym] ?? 0) * policy.maxGrossNotionalUsd) / px)
-      let delta = targetShares - (shares[sym] ?? 0)
-      if (reason === 'rebalance') {
-        const prevVol = input.execVolumes[sym]?.[Math.max(0, fillMinute - 1)] ?? 0
-        if (prevVol > 0) {
-          const cap = Math.floor(policy.maxParticipationRate * prevVol)
-          if (Math.abs(delta) > cap) {
-            delta = Math.sign(delta) * cap
-          }
-        }
-      }
-      deltas[sym] = delta
-      nextShares[sym] = (shares[sym] ?? 0) + delta
-      if (delta !== 0) anyChange = true
+    if (reason === 'eod_flatten') {
+      updateExposureMaximaFromPrices(shares, prices)
     }
 
-    if (!anyChange) return
+    const deltas: Record<string, number> = {}
+    const nextShares: Record<string, number> = {}
+    let fullyReachedTarget = true
+    let anyChange = false
 
-    let grossNotional = 0
-    let netNotional = 0
-    let symMaxNotional = 0
+    if (reason === 'eod_flatten') {
+      for (const sym of allSyms) {
+        const curSh = shares[sym] ?? 0
+        deltas[sym] = -curSh
+        nextShares[sym] = 0
+        if (curSh !== 0) anyChange = true
+      }
+    } else {
+      const desiredShares: Record<string, number> = {}
+      const reduceDeltas: Record<string, number> = {}
+      const openDeltas: Record<string, number> = {}
+      let anyOpen = false
+
+      for (const sym of allSyms) {
+        const curSh = shares[sym] ?? 0
+        const px = prices[sym]
+        if (px == null) {
+          desiredShares[sym] = curSh
+          reduceDeltas[sym] = 0
+          openDeltas[sym] = 0
+          continue
+        }
+        const targetSh = Math.trunc(((targetWeights[sym] ?? 0) * policy.maxGrossNotionalUsd) / px)
+        desiredShares[sym] = targetSh
+        const rawDelta = targetSh - curSh
+        const prevVol = input.execVolumes[sym]?.[Math.max(0, fillMinute - 1)] ?? 0
+        const cap = prevVol > 0 && Number.isFinite(prevVol) ? Math.floor(policy.maxParticipationRate * prevVol) : 0
+        const cappedDelta = Math.abs(rawDelta) > cap ? Math.sign(rawDelta) * cap : rawDelta
+
+        // Split capped delta into risk-reducing portion (always allowed) and risk-increasing portion (headroom-gated).
+        let red = 0
+        let opn = 0
+        if (curSh === 0) {
+          opn = cappedDelta
+        } else if (Math.sign(cappedDelta) === -Math.sign(curSh)) {
+          if (Math.abs(cappedDelta) <= Math.abs(curSh)) {
+            red = cappedDelta
+          } else {
+            red = -curSh
+            opn = cappedDelta + curSh
+          }
+        } else {
+          opn = cappedDelta
+        }
+        reduceDeltas[sym] = red
+        openDeltas[sym] = opn
+        if (opn !== 0) anyOpen = true
+      }
+
+      // Compute reduced-only baseline portfolio.
+      const baseShares: Record<string, number> = {}
+      for (const sym of allSyms) baseShares[sym] = (shares[sym] ?? 0) + reduceDeltas[sym]!
+
+      let alpha = 0
+      if (anyOpen) {
+        const fullShares: Record<string, number> = {}
+        for (const sym of allSyms) fullShares[sym] = baseShares[sym]! + openDeltas[sym]!
+        if (portfolioWithinLimits(fullShares, prices)) {
+          alpha = 1
+        } else if (portfolioWithinLimits(baseShares, prices)) {
+          let lo = 0
+          let hi = 1
+          for (let iter = 0; iter < 32; iter++) {
+            const mid = 0.5 * (lo + hi)
+            const cand: Record<string, number> = {}
+            for (const sym of allSyms) {
+              cand[sym] = baseShares[sym]! + Math.trunc(mid * openDeltas[sym]!)
+            }
+            if (portfolioWithinLimits(cand, prices)) {
+              lo = mid
+            } else {
+              hi = mid
+            }
+          }
+          alpha = lo
+        }
+      }
+
+      for (const sym of allSyms) {
+        const appliedOpen = alpha === 1 ? openDeltas[sym]! : alpha === 0 ? 0 : Math.trunc(alpha * openDeltas[sym]!)
+        const delta = reduceDeltas[sym]! + appliedOpen
+        const nxt = (shares[sym] ?? 0) + delta
+        deltas[sym] = delta
+        nextShares[sym] = nxt
+        if (delta !== 0) anyChange = true
+        if (nxt !== desiredShares[sym]!) fullyReachedTarget = false
+      }
+    }
+
+    if (!anyChange) return fullyReachedTarget
 
     for (const sym of allSyms) {
-      const px = prices[sym]!
       const delta = deltas[sym]!
       const pos = nextShares[sym]!
       if (delta !== 0) {
+        const px = prices[sym]!
         const notional = Math.abs(delta) * px
         const regFee = computeAlpacaRegulatoryFeesUsd(delta, px)
         const slip = notional * (slippageBpsPerSide / 10_000)
@@ -542,19 +685,18 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
         })
       }
       shares[sym] = pos
-      const posNotional = pos * px
-      grossNotional += Math.abs(posNotional)
-      netNotional += posNotional
-      if (Math.abs(posNotional) > symMaxNotional) symMaxNotional = Math.abs(posNotional)
     }
 
-    if (grossNotional > maxGrossNotionalUsd) maxGrossNotionalUsd = grossNotional
-    if (Math.abs(netNotional) > maxNetNotionalUsd) maxNetNotionalUsd = Math.abs(netNotional)
-    if (symMaxNotional > maxSymbolNotionalUsd) maxSymbolNotionalUsd = symMaxNotional
+    if (reason === 'rebalance') {
+      updateExposureMaximaFromPrices(shares, prices)
+    }
+
+    return fullyReachedTarget
   }
 
   const endMinute = sessionLength - policy.entryCutoffMinutesBeforeClose
   for (let t = policy.startMinute; t < endMinute; t += policy.stepMinutes) {
+    markOpenPositionsAtMinute(t)
     const barClose: Record<string, number | null> = {}
     for (const sym of allSyms) {
       barClose[sym] = input.signalCloses[sym]?.[t] ?? null
@@ -563,6 +705,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
     const eligibleSyms = policy.universe.filter((sym) => Object.hasOwn(lags, sym))
     if (eligibleSyms.length === 0) continue
 
+    const fillMinute = t + delay
     let changed = false
     if (signalMode === 'equal_weight_placebo') {
       if (t === policy.startMinute) {
@@ -578,10 +721,16 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           for (const sym of Object.keys(placeboWeights)) {
             placeboWeights[sym] = placeboWeights[sym]! / sumAbs
           }
-          const fillMinute = Math.min(t + policy.executionDelayMinutes, flattenMinute)
-          applyTargetWeights(placeboWeights, fillMinute, 'rebalance')
+          pendingTargetWeights = placeboWeights
           rotations += 1
+          if (fillMinute < flattenMinute) {
+            const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
+            if (done) pendingTargetWeights = null
+          }
         }
+      } else if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
+        const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
+        if (done) pendingTargetWeights = null
       }
       continue
     }
@@ -608,7 +757,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
         for (let i = 1; i < candidates.length; i++) {
           const sym = candidates[i]!
           const symLag = lags[sym]!
-          if (symLag > bestLag || (symLag === bestLag && sym.localeCompare(bestSym) < 0)) {
+          if (symLag > bestLag || (symLag === bestLag && sym < bestSym)) {
             bestSym = sym
             bestLag = symLag
           }
@@ -627,10 +776,17 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
 
     if (changed) {
       const active = slots.filter((s): s is RelativeValueSlot => s !== null)
-      const weights = computeTargetWeights(active, input.betas, policy, hedgeMode)
-      const fillMinute = Math.min(t + policy.executionDelayMinutes, flattenMinute)
-      applyTargetWeights(weights, fillMinute, 'rebalance')
+      pendingTargetWeights = computeTargetWeights(active, input.betas, policy, hedgeMode)
     }
+
+    if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
+      const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
+      if (done) pendingTargetWeights = null
+    }
+  }
+
+  for (let m = Math.max(policy.startMinute, endMinute); m < flattenMinute; m++) {
+    markOpenPositionsAtMinute(m)
   }
 
   applyTargetWeights({}, flattenMinute, 'eod_flatten')

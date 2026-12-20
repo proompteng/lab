@@ -103,8 +103,12 @@ class RelativeValuePolicy:
             raise ValueError("entry_cutoff_minutes_before_close must be in [1, 120]")
         if not (1 <= self.step_minutes <= 60):
             raise ValueError("step_minutes must be in [1, 60]")
-        if not (0 <= self.execution_delay_minutes <= 15):
-            raise ValueError("execution_delay_minutes must be in [0, 15]")
+        if (
+            not isinstance(self.execution_delay_minutes, int)
+            or isinstance(self.execution_delay_minutes, bool)
+            or not (1 <= self.execution_delay_minutes <= 15)
+        ):
+            raise ValueError("execution_delay_minutes must be an integer in [1, 15]")
         if self.max_gross_notional_usd <= 0:
             raise ValueError("max_gross_notional_usd must be positive")
         if not (0 < self.max_symbol_notional_usd <= self.max_gross_notional_usd):
@@ -146,9 +150,27 @@ class RelativeValuePolicy:
         }
 
     def policy_hash(self) -> str:
-        """Compute deterministic SHA-256 over canonical sorted JSON."""
-        payload = json.dumps(self.canonical_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        """Compute deterministic SHA-256 matching TypeScript's ``canonicalHashV1Result``."""
+        normalized = _normalize_canonical_json_numbers(self.canonical_dict())
+        payload = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
+
+
+def _normalize_canonical_json_numbers(value: object) -> object:
+    """Serialize integral floats as ints to match JavaScript ``JSON.stringify`` / ``canonicalHashV1Result``."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float in canonical JSON: {value!r}")
+        if value.is_integer():
+            return int(value)
+        return value
+    if isinstance(value, list):
+        return [_normalize_canonical_json_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _normalize_canonical_json_numbers(v) for k, v in value.items()}
+    return value
 
 
 def _make_v52_semi_policy(
@@ -527,7 +549,11 @@ def simulate_relative_value_session(
     execution_delay_minutes: int | None = None,
 ) -> SessionResult:
     """Simulate one trading session strictly causally on completed 1-minute bars."""
+    if signal_mode == "equal_weight_placebo" and hedge_mode != "smh":
+        raise ValueError('equal_weight_placebo signal mode only supports hedge_mode="smh"')
     delay = policy.execution_delay_minutes if execution_delay_minutes is None else execution_delay_minutes
+    if not isinstance(delay, int) or isinstance(delay, bool) or delay < 1:
+        raise ValueError(f"execution_delay_minutes must be a positive integer, got {delay!r}")
     all_syms = (*policy.universe, policy.hedge_symbol)
     flatten_minute = max(0, session_length - 2)
     num_tranches = len(policy.entry_thresholds_bps)
@@ -543,61 +569,184 @@ def simulate_relative_value_session(
     max_net = 0.0
     max_sym = 0.0
     max_part = 0.0
+    pending_target_weights: dict[str, float] | None = None
     fills: list[FillRecord] = []
+
+    def update_exposure_maxima(positions: Mapping[str, int], prices: Mapping[str, float]) -> None:
+        nonlocal max_gross, max_net, max_sym
+        gross_notional = 0.0
+        net_notional = 0.0
+        sym_max_notional = 0.0
+        for sym in all_syms:
+            pos = positions[sym]
+            if pos == 0:
+                continue
+            px = prices.get(sym)
+            if px is None or not math.isfinite(px) or px <= 0:
+                continue
+            pos_notional = pos * px
+            gross_notional += abs(pos_notional)
+            net_notional += pos_notional
+            if abs(pos_notional) > sym_max_notional:
+                sym_max_notional = abs(pos_notional)
+        max_gross = max(max_gross, gross_notional)
+        max_net = max(max_net, abs(net_notional))
+        max_sym = max(max_sym, sym_max_notional)
+
+    def mark_open_positions(minute: int) -> None:
+        if minute < 0 or minute >= session_length:
+            return
+        if not any(shares[sym] != 0 for sym in all_syms):
+            return
+        prices: dict[str, float] = {}
+        for sym in all_syms:
+            if shares[sym] == 0:
+                continue
+            series = exec_opens.get(sym)
+            px = None if (series is None or minute >= len(series)) else series[minute]
+            if px is not None and math.isfinite(px) and px > 0:
+                prices[sym] = px
+        update_exposure_maxima(shares, prices)
+
+    def portfolio_within_limits(positions: Mapping[str, int], prices: Mapping[str, float]) -> bool:
+        gross_notional = 0.0
+        net_notional = 0.0
+        for sym in all_syms:
+            pos = positions[sym]
+            if pos == 0:
+                continue
+            notional = pos * prices[sym]
+            if abs(notional) > policy.max_symbol_notional_usd + 1e-6:
+                return False
+            gross_notional += abs(notional)
+            net_notional += notional
+        return (
+            gross_notional <= policy.max_gross_notional_usd + 1e-6
+            and abs(net_notional) <= policy.max_net_notional_usd + 1e-6
+        )
 
     def apply_target_weights(
         target_weights: Mapping[str, float],
         fill_minute: int,
         reason: Literal["rebalance", "eod_flatten"],
-    ) -> None:
-        nonlocal gross_cash_flow, slippage_usd, regulatory_fees_usd, turnover_usd
-        nonlocal max_gross, max_net, max_sym, max_part
+    ) -> bool:
+        nonlocal gross_cash_flow, slippage_usd, regulatory_fees_usd, turnover_usd, max_part
 
         prices: dict[str, float] = {}
         for sym in all_syms:
+            relevant = (
+                shares[sym] != 0 if reason == "eod_flatten" else (shares[sym] != 0 or target_weights.get(sym, 0.0) != 0)
+            )
+            if not relevant:
+                continue
             series = exec_opens.get(sym)
             px = None if (series is None or fill_minute >= len(series)) else series[fill_minute]
             if px is None or not math.isfinite(px) or px <= 0:
-                return
+                if reason == "eod_flatten":
+                    raise RuntimeError(
+                        f"Missing execution price for held symbol {sym} at flatten minute {fill_minute} on {date}"
+                    )
+                return False
             prices[sym] = px
+
+        if reason == "eod_flatten":
+            update_exposure_maxima(shares, prices)
 
         deltas: dict[str, int] = {}
         next_shares: dict[str, int] = {}
+        fully_reached_target = True
         any_change = False
 
-        for sym in all_syms:
-            px = prices[sym]
-            target_sh = (
-                0
-                if reason == "eod_flatten"
-                else math.trunc(target_weights.get(sym, 0.0) * policy.max_gross_notional_usd / px)
-            )
-            delta = target_sh - shares[sym]
-            if reason == "rebalance":
+        if reason == "eod_flatten":
+            for sym in all_syms:
+                cur_sh = shares[sym]
+                deltas[sym] = -cur_sh
+                next_shares[sym] = 0
+                if cur_sh != 0:
+                    any_change = True
+        else:
+            desired_shares: dict[str, int] = {}
+            reduce_deltas: dict[str, int] = {}
+            open_deltas: dict[str, int] = {}
+            any_open = False
+
+            for sym in all_syms:
+                cur_sh = shares[sym]
+                px = prices.get(sym)
+                if px is None:
+                    desired_shares[sym] = cur_sh
+                    reduce_deltas[sym] = 0
+                    open_deltas[sym] = 0
+                    continue
+                target_sh = math.trunc(target_weights.get(sym, 0.0) * policy.max_gross_notional_usd / px)
+                desired_shares[sym] = target_sh
+                raw_delta = target_sh - cur_sh
                 prev_idx = max(0, fill_minute - 1)
                 vol_series = exec_volumes.get(sym)
                 prev_vol = vol_series[prev_idx] if (vol_series is not None and prev_idx < len(vol_series)) else 0.0
-                if prev_vol > 0:
-                    cap = math.floor(policy.max_participation_rate * prev_vol)
-                    if abs(delta) > cap:
-                        delta = cap if delta > 0 else -cap
-            deltas[sym] = delta
-            next_shares[sym] = shares[sym] + delta
-            if delta != 0:
-                any_change = True
+                cap = (
+                    math.floor(policy.max_participation_rate * prev_vol)
+                    if (prev_vol > 0 and math.isfinite(prev_vol))
+                    else 0
+                )
+                capped_delta = (cap if raw_delta > 0 else -cap) if abs(raw_delta) > cap else raw_delta
+
+                red = 0
+                opn = 0
+                if cur_sh == 0:
+                    opn = capped_delta
+                elif (capped_delta > 0 and cur_sh < 0) or (capped_delta < 0 and cur_sh > 0):
+                    if abs(capped_delta) <= abs(cur_sh):
+                        red = capped_delta
+                    else:
+                        red = -cur_sh
+                        opn = capped_delta + cur_sh
+                else:
+                    opn = capped_delta
+                reduce_deltas[sym] = red
+                open_deltas[sym] = opn
+                if opn != 0:
+                    any_open = True
+
+            base_shares = {sym: shares[sym] + reduce_deltas[sym] for sym in all_syms}
+            alpha = 0.0
+            if any_open:
+                full_shares = {sym: base_shares[sym] + open_deltas[sym] for sym in all_syms}
+                if portfolio_within_limits(full_shares, prices):
+                    alpha = 1.0
+                elif portfolio_within_limits(base_shares, prices):
+                    lo = 0.0
+                    hi = 1.0
+                    for _ in range(32):
+                        mid = 0.5 * (lo + hi)
+                        cand = {sym: base_shares[sym] + math.trunc(mid * open_deltas[sym]) for sym in all_syms}
+                        if portfolio_within_limits(cand, prices):
+                            lo = mid
+                        else:
+                            hi = mid
+                    alpha = lo
+
+            for sym in all_syms:
+                applied_open = (
+                    open_deltas[sym] if alpha == 1.0 else (0 if alpha == 0.0 else math.trunc(alpha * open_deltas[sym]))
+                )
+                delta = reduce_deltas[sym] + applied_open
+                nxt = shares[sym] + delta
+                deltas[sym] = delta
+                next_shares[sym] = nxt
+                if delta != 0:
+                    any_change = True
+                if nxt != desired_shares[sym]:
+                    fully_reached_target = False
 
         if not any_change:
-            return
-
-        gross_notional = 0.0
-        net_notional = 0.0
-        sym_max_notional = 0.0
+            return fully_reached_target
 
         for sym in all_syms:
-            px = prices[sym]
             delta = deltas[sym]
             pos = next_shares[sym]
             if delta != 0:
+                px = prices[sym]
                 notional = abs(delta) * px
                 reg_fee = alpaca_regulatory_fees_usd(delta, px)
                 slip = notional * (slippage_bps_per_side / 10_000.0)
@@ -626,18 +775,15 @@ def simulate_relative_value_session(
                     )
                 )
             shares[sym] = pos
-            pos_notional = pos * px
-            gross_notional += abs(pos_notional)
-            net_notional += pos_notional
-            if abs(pos_notional) > sym_max_notional:
-                sym_max_notional = abs(pos_notional)
 
-        max_gross = max(max_gross, gross_notional)
-        max_net = max(max_net, abs(net_notional))
-        max_sym = max(max_sym, sym_max_notional)
+        if reason == "rebalance":
+            update_exposure_maxima(shares, prices)
+
+        return fully_reached_target
 
     end_minute = session_length - policy.entry_cutoff_minutes_before_close
     for t in range(policy.start_minute, end_minute, policy.step_minutes):
+        mark_open_positions(t)
         bar_close: dict[str, float | None] = {
             sym: (signal_closes[sym][t] if (sym in signal_closes and t < len(signal_closes[sym])) else None)
             for sym in all_syms
@@ -647,6 +793,7 @@ def simulate_relative_value_session(
         if not eligible:
             continue
 
+        fill_minute = t + delay
         if signal_mode == "equal_weight_placebo":
             if t == policy.start_minute:
                 pw: dict[str, float] = {sym: 0.0 for sym in all_syms}
@@ -656,9 +803,18 @@ def simulate_relative_value_session(
                     pw[policy.hedge_symbol] -= bi / (1.0 + bi)
                 sum_abs = sum(abs(v) for v in pw.values())
                 if sum_abs > 0:
-                    pw = {k: v / sum_abs for k, v in pw.items()}
-                    apply_target_weights(pw, min(t + delay, flatten_minute), "rebalance")
+                    pending_target_weights = {k: v / sum_abs for k, v in pw.items()}
                     rotations += 1
+                    if fill_minute < flatten_minute and apply_target_weights(
+                        pending_target_weights, fill_minute, "rebalance"
+                    ):
+                        pending_target_weights = None
+            elif (
+                pending_target_weights is not None
+                and fill_minute < flatten_minute
+                and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
+            ):
+                pending_target_weights = None
             continue
 
         changed = False
@@ -681,7 +837,7 @@ def simulate_relative_value_session(
                     candidates = eligible
                 if not candidates:
                     continue
-                # Deterministic tie-break matching TS `localeCompare` (ascending lexicographical).
+                # Deterministic tie-break matching TS ascending lexicographical order.
                 best_sym = min(candidates, key=lambda sym: (-lags[sym], sym))
                 if lags[best_sym] >= threshold:
                     slots[k] = (best_sym, t, betas.get(best_sym, 1.0))
@@ -690,8 +846,17 @@ def simulate_relative_value_session(
 
         if changed:
             active = [s for s in slots if s is not None]
-            weights = compute_target_weights(active, betas, policy, hedge_mode)
-            apply_target_weights(weights, min(t + delay, flatten_minute), "rebalance")
+            pending_target_weights = compute_target_weights(active, betas, policy, hedge_mode)
+
+        if (
+            pending_target_weights is not None
+            and fill_minute < flatten_minute
+            and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
+        ):
+            pending_target_weights = None
+
+    for m in range(max(policy.start_minute, end_minute), flatten_minute):
+        mark_open_positions(m)
 
     apply_target_weights({}, flatten_minute, "eod_flatten")
 

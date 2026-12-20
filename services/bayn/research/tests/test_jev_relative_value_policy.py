@@ -73,6 +73,18 @@ def test_policy_validation_and_canonical_hashing() -> None:
         REGT_INTRADAY_MARGIN_SEMI_LAGGARD_POLICY,
     ]
     hashes = {p.policy_hash() for p in presets}
+    assert V52_SEMI_LAGGARD_CONVERGENCE_POLICY.policy_hash() == (
+        "cb99c8d4792ebd1fe780d67809e45a17336ea8d6ae2571a2251c7eca8ff90329"
+    )
+    assert V52_SEMI_LAGGARD_BROAD_LADDER_POLICY.policy_hash() == (
+        "bed5f1414c243da0003f576003b1b0e5c61066fede0f37fbe458690f7a09a991"
+    )
+    assert V52_SEMI_LAGGARD_TWO_SLOT_SESSION_POLICY.policy_hash() == (
+        "2f2e62673b91707f668d75cde69249828e27d29c16560a34380bed24287e9a2a"
+    )
+    assert REGT_INTRADAY_MARGIN_SEMI_LAGGARD_POLICY.policy_hash() == (
+        "a41ac194d5e34f34495853ec1e7fdecbe96b4f7aadf6929a22ac06a8444f7586"
+    )
     assert len(hashes) == len(presets)
     assert all(len(h) == 64 for h in hashes)
 
@@ -220,7 +232,9 @@ def test_residuals_symbol_cap_and_strict_causality() -> None:
         slippage_bps_per_side=2.0,
     )
     assert [f for f in mutated.fills if f.minute <= 20] == [f for f in base.fills if f.minute <= 20]
-    assert base.max_gross_notional_usd <= policy.max_gross_notional_usd
+    entry_gross = sum(f.notional_usd for f in base.fills if f.minute == 11)
+    assert entry_gross <= policy.max_gross_notional_usd
+    assert base.max_gross_notional_usd == 181_800.0
     assert base.max_symbol_notional_usd <= policy.max_symbol_notional_usd
     assert base.max_net_notional_usd <= policy.max_net_notional_usd
 
@@ -364,3 +378,208 @@ def test_clean_loader_never_backfills_bar_zero_from_prior_day(tmp_path: Path) ->
     assert day2.closes["AMD"][0] is None
     assert day2.first_open["AMD"] == 152.0
     assert day2.closes["AMD"][1] == 153.0
+
+
+def test_post_cap_portfolio_limits_and_pending_exit_retry() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    session = _flat_session("2026-10-05", length=60, volume=50_000.0)
+    closes = copy.deepcopy(session.closes)
+    opens = copy.deepcopy(session.opens)
+    volumes = copy.deepcopy(session.volumes)
+    for m in range(10, 20):
+        closes["AMD"][m] = 98.0
+        opens["AMD"][m] = 98.0
+    for m in range(20, 35):
+        closes["NVDA"][m] = 97.0
+        opens["NVDA"][m] = 97.0
+    volumes["AMD"][20] = 4.0  # 25% cap = 1 share at fill minute 21 (after min_hold_minutes=10)
+
+    res = simulate_relative_value_session(
+        date=session.date,
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=closes,
+        signal_first_open=session.first_open,
+        exec_opens=opens,
+        exec_volumes=volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    pos_21: dict[str, int] = {}
+    for f in res.fills:
+        if f.minute <= 21:
+            pos_21[f.symbol] = pos_21.get(f.symbol, 0) + f.delta_shares
+    gross_21 = sum(abs(sh * opens[sym][21]) for sym, sh in pos_21.items())
+    net_21 = sum(sh * opens[sym][21] for sym, sh in pos_21.items())
+    # AMD drifted up from $89,964 to $91,700 (after -1 share at $100) while short SMH is $90,000,
+    # so gross is already > $180,000 -> headroom gating blocks adding NVDA at minute 21.
+    assert gross_21 == 181_700.0
+    assert abs(net_21) <= policy.max_net_notional_usd + 1e-6
+    assert pos_21.get("NVDA", 0) == 0
+    amd_exit_21 = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 21)
+    assert amd_exit_21.delta_shares == -1
+    # Pending target weights retry at minute 22: finish AMD exit and enter NVDA within limits.
+    amd_retry = next(f for f in res.fills if f.symbol == "AMD" and f.minute == 22 and f.reason == "rebalance")
+    assert amd_retry.delta_shares == -917
+    pos_22: dict[str, int] = {}
+    for f in res.fills:
+        if f.minute <= 22:
+            pos_22[f.symbol] = pos_22.get(f.symbol, 0) + f.delta_shares
+    gross_22 = sum(abs(sh * opens[sym][22]) for sym, sh in pos_22.items())
+    assert gross_22 <= policy.max_gross_notional_usd + 1e-6
+    assert pos_22.get("NVDA", 0) > 0
+
+
+def test_zero_volume_missing_flatten_prices_and_invalid_args() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    zero_vol_session = _flat_session("2026-10-06", length=40, volume=0.0)
+    closes = copy.deepcopy(zero_vol_session.closes)
+    opens = copy.deepcopy(zero_vol_session.opens)
+    volumes = copy.deepcopy(zero_vol_session.volumes)
+    for m in range(10, 25):
+        closes["AMD"][m] = 97.5
+        opens["AMD"][m] = 97.5
+    del volumes["NVDA"]
+
+    zero_res = simulate_relative_value_session(
+        date=zero_vol_session.date,
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=closes,
+        signal_first_open=zero_vol_session.first_open,
+        exec_opens=opens,
+        exec_volumes=volumes,
+        session_length=40,
+        slippage_bps_per_side=2.0,
+    )
+    assert zero_res.fills == ()
+    assert zero_res.net_pnl_usd == 0.0
+
+    # Missing price on unheld symbol does NOT block flatten.
+    base = _flat_session("2026-10-07", length=40, volume=50_000.0)
+    base_closes = copy.deepcopy(base.closes)
+    base_opens = copy.deepcopy(base.opens)
+    for m in range(10, 40):
+        base_closes["AMD"][m] = 97.5
+        base_opens["AMD"][m] = 97.5
+    unheld_opens = copy.deepcopy(base_opens)
+    unheld_opens["INTC"][38] = None  # type: ignore[assignment]
+    unheld_res = simulate_relative_value_session(
+        date=base.date,
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=base_closes,
+        signal_first_open=base.first_open,
+        exec_opens=unheld_opens,
+        exec_volumes=base.volumes,
+        session_length=40,
+        slippage_bps_per_side=2.0,
+    )
+    assert unheld_res.ending_shares["AMD"] == 0
+    assert unheld_res.ending_shares["SMH"] == 0
+
+    # Missing price on held symbol raises RuntimeError explicitly.
+    held_opens = copy.deepcopy(base_opens)
+    held_opens["AMD"][38] = None  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="Missing execution price for held symbol AMD"):
+        simulate_relative_value_session(
+            date=base.date,
+            policy=policy,
+            betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+            signal_closes=base_closes,
+            signal_first_open=base.first_open,
+            exec_opens=held_opens,
+            exec_volumes=base.volumes,
+            session_length=40,
+            slippage_bps_per_side=2.0,
+        )
+
+    # Reject placebo + peers
+    with pytest.raises(ValueError, match="equal_weight_placebo"):
+        simulate_relative_value_session(
+            date=base.date,
+            policy=policy,
+            betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+            signal_closes=base_closes,
+            signal_first_open=base.first_open,
+            exec_opens=base_opens,
+            exec_volumes=base.volumes,
+            session_length=40,
+            slippage_bps_per_side=2.0,
+            hedge_mode="peers",
+            signal_mode="equal_weight_placebo",
+        )
+
+    # Reject non-positive / bool execution_delay_minutes in policy & simulator
+    for bad_delay in (0, -1, True):
+        with pytest.raises(ValueError, match="execution_delay_minutes"):
+            RelativeValuePolicy(
+                **{
+                    **{f: getattr(policy, f) for f in policy.__slots__},
+                    "execution_delay_minutes": bad_delay,
+                }
+            )
+        with pytest.raises(ValueError, match="execution_delay_minutes"):
+            simulate_relative_value_session(
+                date=base.date,
+                policy=policy,
+                betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+                signal_closes=base_closes,
+                signal_first_open=base.first_open,
+                exec_opens=base_opens,
+                exec_volumes=base.volumes,
+                session_length=40,
+                slippage_bps_per_side=2.0,
+                execution_delay_minutes=bad_delay,
+            )
+
+
+def test_late_fill_skip_and_open_position_mark_to_market() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    late_policy = RelativeValuePolicy(
+        **{
+            **{f: getattr(policy, f) for f in policy.__slots__},
+            "entry_cutoff_minutes_before_close": 1,
+        }
+    )
+    session = _flat_session("2026-10-08", length=40, volume=50_000.0)
+    closes = copy.deepcopy(session.closes)
+    opens = copy.deepcopy(session.opens)
+    closes["AMD"][38] = 97.0
+    opens["AMD"][38] = 97.0
+    late_res = simulate_relative_value_session(
+        date=session.date,
+        policy=late_policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=closes,
+        signal_first_open=session.first_open,
+        exec_opens=opens,
+        exec_volumes=session.volumes,
+        session_length=40,
+        slippage_bps_per_side=2.0,
+    )
+    assert late_res.fills == ()
+
+    # Open-position mark-to-market tracks intrabar exposure jump without a rebalance.
+    mtm_closes = copy.deepcopy(session.closes)
+    mtm_opens = copy.deepcopy(session.opens)
+    for m in range(10, 40):
+        mtm_closes["AMD"][m] = 98.0
+        mtm_opens["AMD"][m] = 98.0
+    mtm_closes["AMD"][20] = 107.8
+    mtm_opens["AMD"][20] = 107.8
+    mtm_closes["SMH"][20] = 110.0
+    mtm_opens["SMH"][20] = 110.0
+    mtm_res = simulate_relative_value_session(
+        date="2026-10-09",
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=mtm_closes,
+        signal_first_open=session.first_open,
+        exec_opens=mtm_opens,
+        exec_volumes=session.volumes,
+        session_length=40,
+        slippage_bps_per_side=2.0,
+    )
+    assert mtm_res.max_gross_notional_usd > policy.max_gross_notional_usd * 1.05
+    assert mtm_res.max_symbol_notional_usd > 95_000.0
