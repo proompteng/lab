@@ -1157,7 +1157,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     for (const sym of v4AllSymbols) {
       const base = sym === 'QQQ' ? 500 : sym === 'SMH' ? 250 : sym === 'SPY' ? 600 : 120
       panel[sym] = Array.from({ length: 70 }, (_, m) => {
-        if (sym === 'QQQ') return barAt(m <= 40 ? 506 : 494)
+        if (sym === 'QQQ') return barAt(m === 0 ? 500 : m <= 40 ? 506 : 494)
         if (sym === 'SMH') return barAt(m >= 59 ? 254 : 250) // SMH breaks out on exact same tick QQQ exits!
         return barAt(base)
       })
@@ -1165,7 +1165,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     const tightCapVariant = {
       ...defaultV4ShadowVariant,
       id: 'v4-tight-cap',
-      maxGrossNotionalMicros: '35000000000', // Only fits ONE $27.9k ETF position, NOT two!
+      maxGrossNotionalMicros: '28000000000', // Fits one $27.8k QQQ position with < 1 share of SMH headroom left
     }
     let j: V4ShadowJournal = {
       session: '2026-12-21',
