@@ -9,7 +9,7 @@ on:
     branches:
       - main
     paths:
-      - '.github/workflows/opencode-build-push.yml'
+      - 'argocd/applications/agents/openresearch/research.py'
       - 'services/opencode/**'
       - 'services/relay/**'
       - 'packages/platform-client/**'
