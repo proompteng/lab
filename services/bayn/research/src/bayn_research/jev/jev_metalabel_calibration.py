@@ -30,7 +30,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -192,10 +192,16 @@ class JevProposalRecord:
     passes_v53_structural: bool
     joint_confirm_sum: float
     stop_above_half: bool
+    composite_rank: float | None = None
+    modeled_rr: float | None = None
 
     def passes_joint_confirm(self, floor: float = 0.70) -> bool:
         """Exact parity with ``hasJointConfirmation(setup, stop, floor)`` in ``composite-scoring.ts``."""
         return self.stop_above_half and self.joint_confirm_sum >= 2.0 * floor - 1e-12
+
+    def passes_v53_confirmation(self, floor: float = 0.70) -> bool:
+        """Exact parity with ``evaluateSupportedEntryProposals()`` (independent setup floor + joint confirm)."""
+        return self.setup_noul >= floor - 1e-12 and self.passes_joint_confirm(floor)
 
 
 @dataclass(frozen=True)
@@ -443,6 +449,49 @@ def load_iex_bars(
     return rth_bars, dict(pre_bars), prev_rth_close, qqq_cum_vwap
 
 
+def _extract_composite_rank(
+    answers: Mapping[str, Any], setup: str, setup_noul: float, stop_noul: float
+) -> float | None:
+    """Compute normalized compositeRank matching ``services/bayn/src/jev/composite-scoring.ts``."""
+    prefix = f"equity_{setup.lower()}"
+    scores: list[float] = []
+    for suffix in ("setup_cleanliness", "momentum_conviction", "path_clarity"):
+        entry = answers.get(f"{prefix}_{suffix}")
+        val = entry.get("score") if isinstance(entry, Mapping) else None
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+            return None
+        scores.append(float(val))
+    regime = answers.get("intraday_regime")
+    probs = regime.get("probabilities") if isinstance(regime, Mapping) else None
+    exh = probs.get("exhaustion_reversal") if isinstance(probs, Mapping) else None
+    if not isinstance(exh, (int, float)) or isinstance(exh, bool) or not (0.0 <= float(exh) <= 1.0):
+        return None
+    cleanliness, momentum, path = scores
+    return (4.0 * (setup_noul + stop_noul + 1.0 - float(exh)) + cleanliness + momentum + path) / 24.0
+
+
+def _extract_modeled_rr(prop: Mapping[str, Any], direction: int) -> float | None:
+    """Compute modeled reward/risk from receipt funding micros when available."""
+    funding = prop.get("funding")
+    if not isinstance(funding, Mapping):
+        return None
+    try:
+        if direction == 1:
+            acq = int(funding["acquisitionCostMicros"])
+            stop_net = int(funding["estimatedStopNetMicros"])
+            tgt_net = int(funding["estimatedTargetNetMicros"])
+            gain = tgt_net - acq
+            loss = acq - stop_net
+        else:
+            gain = int(funding["estimatedTargetPnlMicros"])
+            loss = -int(funding["estimatedStopPnlMicros"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if gain <= 0 or loss <= 0:
+        return None
+    return gain / loss
+
+
 def _extract_answer_noul(answers: Mapping[str, Any], setup: str, suffix: str) -> float | None:
     setup_l = setup.lower()
     for prefix in (f"equity_{setup_l}", setup_l):
@@ -558,6 +607,8 @@ def load_jev_receipts(
                 if setup_noul is None or stop_noul is None:
                     continue
                 obs_noul = _extract_answer_noul(answers, setup, "target_obstructed")
+                comp_rank = _extract_composite_rank(answers, setup, setup_noul, stop_noul)
+                modeled_rr = _extract_modeled_rr(prop, direction)
 
                 if pm_high is not None and pm_low is not None:
                     if direction == 1:
@@ -607,6 +658,8 @@ def load_jev_receipts(
                         passes_v53_structural=passes_struct,
                         joint_confirm_sum=setup_noul + stop_noul,
                         stop_above_half=stop_noul > 0.50,
+                        composite_rank=comp_rank,
+                        modeled_rr=modeled_rr,
                     )
                 )
 
@@ -1366,8 +1419,13 @@ def replay_v53_portfolio(
                         skip_counts["HALTED_BEFORE_EXEC"] += 1
                         continue
                     bars = rth_bars.get((pe.symbol, _sd))
+                    exec_proposal = (
+                        pe.proposal
+                        if pe.proposal.entry_minute == pe.entry_minute
+                        else replace(pe.proposal, entry_minute=pe.entry_minute)
+                    )
                     outcome, skip_reason = simulate_proposal_outcome(
-                        pe.proposal,
+                        exec_proposal,
                         bars,
                         slippage_bps_per_side=cfg.slippage_bps_per_side,
                         target_extension_multiplier=cfg.target_extension_multiplier,
@@ -1525,11 +1583,21 @@ def replay_v53_portfolio(
                 if last_stop is not None and cur_t - last_stop < cfg.post_stop_cooldown_minutes:
                     skip_counts["POST_STOP_COOLDOWN"] += 1
                     continue
+                delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
+                if delayed_entry_m >= cfg.flatten_minute:
+                    skip_counts["PAST_FLATTEN_CUTOFF"] += 1
+                    continue
                 mult = multiplier_fn(session_date, p)
                 if not math.isfinite(mult) or mult <= 0.0:
                     skip_counts["META_VETO"] += 1
                     continue
-                score = mult * p.p_min2 * min(2.0, p.raw_rr)
+                # Use live compositeRank * capped modeled R:R when composite evidence exists (decision.ts:87-104).
+                if p.composite_rank is not None:
+                    rr_term = min(2.0, p.modeled_rr if p.modeled_rr is not None else p.raw_rr)
+                    base_score = p.composite_rank * rr_term
+                else:
+                    base_score = p.p_min2 * min(2.0, p.raw_rr)
+                score = mult * base_score
                 ranked.append(((score, p.p_min2, -p.stop_bps, p.symbol, p.proposal_id), mult, p))
 
             if not ranked:
@@ -1577,12 +1645,13 @@ def replay_v53_portfolio(
                     skip_counts["PLANNED_SHARES_ZERO"] += 1
                     continue
 
+                delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
                 # Clamp effective pending reservation using the exact scaled risk budget and notional cap.
                 pending_entries.append(
                     _PendingEntry(
                         proposal=p,
                         decision_minute=cur_t,
-                        entry_minute=p.entry_minute,
+                        entry_minute=delayed_entry_m,
                         symbol=p.symbol,
                         direction=p.direction,
                         cluster=p.cluster,
@@ -1882,9 +1951,9 @@ def run_study(
     all_proposals = load_jev_receipts(receipts_path, rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap)
     all_dates = sorted(all_proposals.keys())
 
-    # Exact live v53 admitted morning stream (floor = 0.70).
+    # Exact live v53 admitted morning stream (independent setup floor >= 0.70 + joint confirm).
     v53_proposals: dict[str, list[JevProposalRecord]] = {
-        d: [p for p in all_proposals[d] if p.passes_v53_structural and p.passes_joint_confirm(confirmation_floor)]
+        d: [p for p in all_proposals[d] if p.passes_v53_structural and p.passes_v53_confirmation(confirmation_floor)]
         for d in all_dates
     }
 
@@ -2075,6 +2144,12 @@ def run_study(
     un_ctrl_reg = _regime_split(un_ctrl.daily_pnl)
 
     gates = {
+        "allReplaysComplete": all(
+            g[arm_key].complete
+            for variant_map in results_grid.values()
+            for g in variant_map.values()
+            for arm_key in ("control", "l2_meta", "iso_meta")
+        ),
         "calibrationImproved": (
             primary_fit.raw_brier is not None
             and primary_fit.cal_brier is not None

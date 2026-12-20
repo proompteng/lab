@@ -643,6 +643,60 @@ def test_codex_review_regressions_risk_cap_incomplete_funding_and_cal_error() ->
     assert nvda_stats["calError"] == pytest.approx(0.40)
 
 
+def test_setup_floor_composite_ranking_and_entry_delay() -> None:
+    from dataclasses import replace
+
+    d = "2026-11-10"
+    # 1) Independent setup floor: setup=0.65, stop=0.80 passes joint mean (0.725) but fails live v53 floor (0.70).
+    p_low_setup = _make_proposal(proposal_id="low_s", setup_noul=0.65, stop_noul=0.80)
+    assert p_low_setup.passes_joint_confirm(0.70)
+    assert not p_low_setup.passes_v53_confirmation(0.70)
+    p_ok = _make_proposal(proposal_id="ok_s", setup_noul=0.70, stop_noul=0.72)
+    assert p_ok.passes_v53_confirmation(0.70)
+
+    # 2) Live composite ranking breaks ties/reorders ahead of p_min2 * raw_rr when composite_rank is present.
+    c_high_comp = replace(
+        _make_proposal(proposal_id="hc", symbol="NVDA", decision_minute=10.5, setup_noul=0.72, stop_noul=0.72),
+        composite_rank=0.90,
+        modeled_rr=1.50,
+    )
+    c_low_comp = replace(
+        _make_proposal(proposal_id="lc", symbol="AMD", decision_minute=10.5, setup_noul=0.85, stop_noul=0.85),
+        composite_rank=0.40,
+        modeled_rr=1.50,
+    )
+    bars_rank = {("NVDA", d): _flat_bars(100.0), ("AMD", d): _flat_bars(100.0)}
+    commits: list[str] = []
+    replay_v53_portfolio(
+        {d: [c_low_comp, c_high_comp]},
+        [d],
+        bars_rank,
+        lambda _d, _p: 1.0,
+        V53ReplayConfig(max_concurrent_positions=1, slippage_bps_per_side=0.0),
+        commit_hook=lambda _sd, _t, cs: commits.extend(p.proposal_id for p in cs),
+    )
+    assert commits == ["hc"]
+
+    # 3) cfg.entry_delay_bars moves execution bar from m=11 to m=13 consistently.
+    p_delay = _make_proposal(proposal_id="del", symbol="NVDA", decision_minute=10.5)
+    res_d0 = replay_v53_portfolio(
+        {d: [p_delay]},
+        [d],
+        bars_rank,
+        lambda _d, _p: 1.0,
+        V53ReplayConfig(entry_delay_bars=0, slippage_bps_per_side=0.0),
+    )
+    res_d2 = replay_v53_portfolio(
+        {d: [p_delay]},
+        [d],
+        bars_rank,
+        lambda _d, _p: 1.0,
+        V53ReplayConfig(entry_delay_bars=2, slippage_bps_per_side=0.0),
+    )
+    assert res_d0.trade_count == 1 and res_d0.trades[0].entry_minute == 11
+    assert res_d2.trade_count == 1 and res_d2.trades[0].entry_minute == 13
+
+
 def test_short_collateral_segregation_caps_notional() -> None:
     d = "2026-11-10"
     # With 150% short collateral and $100k equity, max short notional from cash is 100k / 0.5 = 200k;
