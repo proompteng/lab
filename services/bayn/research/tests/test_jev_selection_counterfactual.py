@@ -2324,3 +2324,38 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
             bars,
             universe,
         )
+
+
+def test_cli_rejects_corrupt_saved_evidence_and_input_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decisions, prices, dec_hash, price_hash = _write_synthetic_dataset(tmp_path / "private")
+    report = tmp_path / "result.json"
+    args = [
+        "--decisions",
+        str(decisions),
+        "--decisions-sha256",
+        dec_hash,
+        "--ohlcv",
+        str(prices),
+        "--ohlcv-sha256",
+        price_hash,
+        "--output",
+    ]
+    read = Path.read_bytes
+
+    def damaged(path: Path) -> bytes:
+        data = read(path)
+        return data[:-1] if path == report else data
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", damaged)
+        with pytest.raises(OSError, match="readback"):
+            _main([*args, str(report)])
+    alias = tmp_path / "alias"
+    alias.symlink_to(decisions)
+    for dest in (prices, alias):
+        with pytest.raises(ValueError, match="input"):
+            _main([*args, str(dest)])
+    assert hashlib.sha256(decisions.read_bytes()).hexdigest() == dec_hash
+    assert hashlib.sha256(prices.read_bytes()).hexdigest() == price_hash

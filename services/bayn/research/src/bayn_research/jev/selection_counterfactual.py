@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
-import hashlib
 import itertools
 import json
 import math
@@ -25,6 +24,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+
+from .study_io import read_evidence, write_verified
 
 MICROS_PER_DOLLAR = 1_000_000
 CENT_MICROS = 10_000
@@ -162,14 +163,6 @@ def parse_utc_timestamp(ts: str) -> datetime:
 
 def minute_epoch(dt: datetime) -> int:
     return int(dt.timestamp()) // 60
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -473,10 +466,8 @@ class ObservedTape:
 
 
 def load_ohlcv(path: Path, expected_sha256: str | None = None) -> tuple[str, dict[tuple[str, int], Bar], list[str]]:
-    digest = sha256_file(path)
-    if expected_sha256 is not None and digest != expected_sha256:
-        raise ValueError(f"OHLCV SHA-256 mismatch: expected {expected_sha256}, got {digest}")
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    payload, digest = read_evidence(path, expected_sha256)
+    raw = json.loads(payload)
     if not isinstance(raw, list) or not raw:
         raise ValueError("OHLCV JSON must be a non-empty list of bar objects")
     bars: dict[tuple[str, int], Bar] = {}
@@ -745,16 +736,11 @@ def load_decisions(
     universe: Sequence[str],
     expected_sha256: str | None = None,
 ) -> tuple[str, dict[str, list[Cut]]]:
-    digest = sha256_file(path)
-    if expected_sha256 is not None and digest != expected_sha256:
-        raise ValueError(f"Decisions SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+    payload, digest = read_evidence(path, expected_sha256)
 
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
+    for line in payload.splitlines():
+        if line.strip():
             row = json.loads(line)
             grouped[(str(row["protocol"]), str(row["session"]), str(row["decided"]))].append(row)
 
@@ -1901,11 +1887,9 @@ def load_observed_tape(
     expected_sha256: str | None = None,
 ) -> ObservedTape:
     """Strictly load and cross-verify observed settled round trips against decisions.ndjson."""
-    digest = sha256_file(path)
-    if expected_sha256 is not None and digest != expected_sha256:
-        raise ValueError(f"Observed tape SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+    payload, digest = read_evidence(path, expected_sha256)
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(payload)
     if not isinstance(raw, Mapping):
         raise ValueError("Observed tape JSON must be an object")
     protocol = raw.get("protocol")
@@ -2761,8 +2745,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
         observed_path=args.observed,
         observed_sha256=args.observed_sha256,
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_verified(
+        args.output,
+        (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(),
+        inputs=(args.decisions, args.ohlcv, args.observed),
+    )
     return 0
 
 
