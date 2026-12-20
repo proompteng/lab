@@ -625,12 +625,14 @@ def load_jev_receipts(
                 else:
                     pm_break = None
 
+                # Match intraday-alpha-filter.ts: apply dead-zone and wide-stop gates to modeled net R:R when present.
+                filter_rr = modeled_rr if modeled_rr is not None else raw_rr
                 passes_struct = (
                     dec_min < morning_cutoff_minutes
                     and setup not in EXCLUDED_BREAKDOWN_SETUPS
                     and target_bps >= 10.0
-                    and not (0.25 <= raw_rr < 0.50)
-                    and not (stop_bps >= 75.0 and raw_rr < 0.50)
+                    and not (0.25 <= filter_rr < 0.50)
+                    and not (stop_bps >= 75.0 and filter_rr < 0.50)
                 )
 
                 by_date[session_date].append(
@@ -2004,6 +2006,11 @@ def run_study(
         train_morning_only=True,
     )
     oos_dates = primary_fit.oos_dates
+    if not oos_dates:
+        raise ValueError(
+            "Insufficient resolved two-class training labels to produce any out-of-sample window "
+            f"(warmup_sessions={warmup_sessions}, calendar_sessions={len(all_dates)})"
+        )
     iso_fit = fit_walk_forward_models(
         all_proposals,
         rth_bars,

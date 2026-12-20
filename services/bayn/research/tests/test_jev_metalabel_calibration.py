@@ -767,6 +767,180 @@ def test_structural_evidence_idle_session_pbo_fmt_and_fee_adjusted_labels() -> N
     assert last_m.intercept < 0.25
 
 
+def test_modeled_rr_admission_gate_and_empty_oos_guard(tmp_path: Path) -> None:
+    from bayn_research.jev.jev_metalabel_calibration import run_study
+
+    # 1) Receipt with raw_rr=0.30 (inside dead-zone) but funding modeled_rr=0.20 (below 0.25) MUST be admitted.
+    bars_path = tmp_path / "live-ch" / "iex_1m_bars_20260824_20261218.tsv.gz"
+    rec_path = tmp_path / "live-pg" / "jev_completed_receipts.tsv.gz"
+    bars_path.parent.mkdir(parents=True)
+    rec_path.parent.mkdir(parents=True)
+    bar_hdr = [
+        "universe_id",
+        "feed",
+        "market_session",
+        "symbol",
+        "ts_utc",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "vwap",
+        "trade_count",
+    ]
+    base_ny = datetime(2026, 11, 10, 9, 30, tzinfo=NY_TZ)
+    bar_rows = [
+        [
+            "torghut-core-equity-v3",
+            "iex",
+            "regular",
+            "NVDA",
+            (base_ny + timedelta(minutes=m)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            100.0,
+            100.1,
+            99.9,
+            100.0,
+            5_000.0,
+            100.0,
+            10,
+        ]
+        for m in range(20)
+    ]
+    _write_gz_tsv(bars_path, bar_hdr, bar_rows)
+
+    rec_hdr = [
+        "request_id",
+        "cycle_id",
+        "symbol",
+        "observed_at",
+        "bid_micros",
+        "ask_micros",
+        "capital_micros",
+        "disposition_status",
+        "jev_status",
+        "jev_model",
+        "jev_started_at",
+        "jev_completed_at",
+        "jev_answers_json",
+        "proposals_json",
+    ]
+    obs_ts = datetime(2026, 11, 10, 9, 35, 0, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    comp_ts = datetime(2026, 11, 10, 9, 35, 5, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ans = json.dumps(
+        {
+            "equity_support_recovery_confirmed": {"noul": 0.78, "type": "noul"},
+            "equity_support_recovery_stop_invalidates": {"noul": 0.75, "type": "noul"},
+        }
+    )
+    # stop_bps=50 < 75, target_bps=15 >= 10, raw_rr=0.30 (in [0.25, 0.50)), modeled_rr=0.20 (outside [0.25, 0.50)).
+    prop = json.dumps(
+        [
+            {
+                "proposalId": "mrr1",
+                "source": {"setup": "SUPPORT_RECOVERY"},
+                "stopPriceMicros": "99500000",
+                "profitLimitPriceMicros": "100150000",
+                "funding": {
+                    "acquisitionCostMicros": "10000000",
+                    "estimatedStopNetMicros": "9999000",
+                    "estimatedTargetNetMicros": "10000200",
+                },
+            }
+        ]
+    )
+    _write_gz_tsv(
+        rec_path,
+        rec_hdr,
+        [
+            [
+                "r1",
+                "c1",
+                "NVDA",
+                obs_ts,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.14.0",
+                obs_ts,
+                comp_ts,
+                ans,
+                prop,
+            ],
+        ],
+    )
+    rth, pre, prev, qqq = load_iex_bars(bars_path)
+    loaded = load_jev_receipts(rec_path, rth, pre, prev, qqq)
+    p = loaded["2026-11-10"][0]
+    assert p.raw_rr == pytest.approx(0.30)
+    assert p.modeled_rr == pytest.approx(0.20)
+    assert p.passes_v53_structural is True
+
+    # 2) run_study() raises a clear ValueError when no OOS window can be fitted (insufficient labels).
+    bar_rows_2 = bar_rows + [
+        [
+            "torghut-core-equity-v3",
+            "iex",
+            "regular",
+            "NVDA",
+            (base_ny + timedelta(days=1, minutes=m)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            100.0,
+            100.1,
+            99.9,
+            100.0,
+            5_000.0,
+            100.0,
+            10,
+        ]
+        for m in range(20)
+    ]
+    obs_ts2 = (base_ny + timedelta(days=1, minutes=5)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    comp_ts2 = (base_ny + timedelta(days=1, minutes=5, seconds=5)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_gz_tsv(
+        rec_path,
+        rec_hdr,
+        [
+            [
+                "r1",
+                "c1",
+                "NVDA",
+                obs_ts,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.14.0",
+                obs_ts,
+                comp_ts,
+                ans,
+                prop,
+            ],
+            [
+                "r2",
+                "c2",
+                "NVDA",
+                obs_ts2,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.14.0",
+                obs_ts2,
+                comp_ts2,
+                ans,
+                prop,
+            ],
+        ],
+    )
+    _write_gz_tsv(bars_path, bar_hdr, bar_rows_2)
+    with pytest.raises(ValueError, match="Insufficient resolved two-class training labels"):
+        run_study(tmp_path, warmup_sessions=1, n_permutations=10, n_bootstrap=10)
+
+
 def test_short_collateral_segregation_caps_notional() -> None:
     d = "2026-11-10"
     # With 150% short collateral and $100k equity, max short notional from cash is 100k / 0.5 = 200k;
