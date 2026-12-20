@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, hasCompositeEntryProtocol, usesJev116 } from './protocol-features'
+import { hasEquityShortProtocol, hasCompositeEntryProtocol, isJevProtocolV52, usesJev116 } from './protocol-features'
 import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -198,11 +198,16 @@ export const chartAssessmentsFromBoxes = (
           bar.high <= answer.box.bottom * projection.height + marginY
         )
       })
+      const useHighestResistanceAnchor = isJevProtocolV52(source.protocol)
       const selectedAnchor = matching.reduce<(typeof matching)[number] | undefined>((best, bar) => {
         if (best === undefined) return bar
-        return (name === 'support' ? bar.source.low <= best.source.low : bar.source.high <= best.source.high)
-          ? bar
-          : best
+        const better =
+          name === 'support'
+            ? bar.source.low <= best.source.low
+            : useHighestResistanceAnchor
+              ? bar.source.high >= best.source.high
+              : bar.source.high <= best.source.high
+        return better ? bar : best
       }, undefined)
       return selectedAnchor === undefined
         ? absent

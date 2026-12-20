@@ -1,5 +1,6 @@
 """Verify the upstream dashboard and the only path to its unauthenticated terminal."""
 
+from ipaddress import ip_address
 from pathlib import Path
 
 import yaml
@@ -33,11 +34,9 @@ def test_direct_dashboard():
     volume = next(v for v in pod["volumes"] if v["name"] == workspace["name"])
     assert volume["persistentVolumeClaim"]["claimName"] == storage["metadata"]["name"]
     assert service["spec"]["selector"] == deployment["spec"]["selector"]["matchLabels"]
-    assert service["spec"]["loadBalancerClass"] == "tailscale"
-    assert not service["spec"]["allocateLoadBalancerNodePorts"]
-    assert service["metadata"]["annotations"]["tailscale.com/tags"] == "tag:private"
+    assert service["spec"]["type"] == "ClusterIP"
     (port,) = service["spec"]["ports"]
-    assert port["port"] == 443 and port["protocol"] == "TCP"
+    assert port["port"] == 4791 and port["protocol"] == "TCP"
     assert app["ports"] == [{"name": port["targetPort"], "containerPort": 4791}]
     default, access = yaml.safe_load_all(
         (ROOT / "access/networkpolicy.yaml").read_text()
@@ -49,14 +48,68 @@ def test_direct_dashboard():
     assert access["spec"]["podSelector"] == deployment["spec"]["selector"]
     (rule,) = access["spec"]["ingress"]
     (source,) = rule["from"]
-    assert (
-        source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
-        == "tailscale"
-    )
+    assert source["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": "traefik"
+    }
     assert source["podSelector"]["matchLabels"] == {
-        "tailscale.com/managed": "true",
-        "tailscale.com/parent-resource": service["metadata"]["name"],
-        "tailscale.com/parent-resource-ns": service["metadata"]["namespace"],
-        "tailscale.com/parent-resource-type": "svc",
+        "app.kubernetes.io/name": "traefik",
+        "app.kubernetes.io/instance": "traefik-traefik",
     }
     assert rule["ports"] == [{"port": 4791, "protocol": "TCP"}]
+
+
+def test_private_https_listener():
+    route, middleware, ingress = yaml.safe_load_all((ROOT / "ingress.yaml").read_text())
+    traefik = ROOT.parents[1] / "traefik"
+    policy, service = yaml.safe_load_all((traefik / "openresearch.yaml").read_text())
+    ports = yaml.safe_load((traefik / "values.yaml").read_text())["ports"]
+    host = "openresearch.ide-newton.ts.net"
+    assert ingress["spec"]["ingressClassName"] == "tailscale"
+    assert ingress["metadata"]["annotations"]["tailscale.com/tags"] == "tag:private"
+    assert ingress["spec"]["tls"] == [{"hosts": [host]}]
+    (rule,) = ingress["spec"]["rules"]
+    assert rule["host"] == host
+    (path,) = rule["http"]["paths"]
+    assert path["path"] == "/" and path["pathType"] == "Prefix"
+    (port,) = service["spec"]["ports"]
+    assert path["backend"]["service"] == {
+        "name": service["metadata"]["name"],
+        "port": {"name": port["name"]},
+    }
+    assert (
+        ingress["metadata"]["namespace"]
+        == service["metadata"]["namespace"]
+        == "traefik"
+    )
+    assert service["spec"]["type"] == "ClusterIP"
+    assert route["spec"]["entryPoints"] == [port["targetPort"]] == ["webresearch"]
+    listener = ports["webresearch"]
+    assert not listener["asDefault"] and listener["expose"] == {"default": False}
+    assert listener["port"] == port["port"] == 8084
+    assert policy["spec"]["podSelector"]["matchLabels"] == service["spec"]["selector"]
+    public, private = policy["spec"]["ingress"]
+    assert {p["port"] for p in public["ports"]} == {8000, 8080, 8083, 8443, 9100, 9443}
+    assert private["ports"] == [{"port": port["port"], "protocol": "TCP"}]
+    (peer,) = private["from"]
+    assert peer["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": "tailscale"
+    }
+    assert peer["podSelector"]["matchLabels"] == {
+        "tailscale.com/managed": "true",
+        "tailscale.com/parent-resource": ingress["metadata"]["name"],
+        "tailscale.com/parent-resource-ns": ingress["metadata"]["namespace"],
+        "tailscale.com/parent-resource-type": "ingress",
+    }
+    (router,) = route["spec"]["routes"]
+    assert router["services"] == [{"name": "openresearch", "port": 4791}]
+    assert router["middlewares"] == [{"name": middleware["metadata"]["name"]}]
+    assert f"Host(`{host}`)" in router["match"]
+    assert "Header(`Tailscale-User-Login`, `gregkonush@github`)" in router["match"]
+    assert f"Header(`Origin`, `https://{host}`)" in router["match"]
+    assert "!HeaderRegexp(`Upgrade`, `.+`)" in router["match"]
+    headers = middleware["spec"]["headers"]["customRequestHeaders"]
+    assert headers["Origin"] == "http://" + headers["Host"]
+    address, port = headers["Host"].split(":")
+    assert port == "4791"
+    ip = ip_address(address)
+    assert ip.is_private and not ip.is_loopback and not ip.is_unspecified

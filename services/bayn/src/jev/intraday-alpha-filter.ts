@@ -230,6 +230,47 @@ export const IntradayAlphaFilterDecisionSchema = Schema.Struct({
 )
 export type IntradayAlphaFilterDecision = typeof IntradayAlphaFilterDecisionSchema.Type
 
+const cachedAlphaFilterPolicies = new WeakMap<
+  object,
+  { readonly policy: IntradayAlphaFilterPolicy; readonly policyHash: string }
+>()
+
+const isDeepFrozenAlphaFilterPolicy = (input: unknown): input is object => {
+  if (typeof input !== 'object' || input === null || !Object.isFrozen(input)) return false
+  const excludedSetups = (input as { readonly excludedSetups?: unknown }).excludedSetups
+  if (
+    excludedSetups !== undefined &&
+    (typeof excludedSetups !== 'object' || excludedSetups === null || !Object.isFrozen(excludedSetups))
+  )
+    return false
+  return true
+}
+
+const decodeCachedAlphaFilterPolicy = (
+  input: unknown,
+): Result.Result<{ readonly policy: IntradayAlphaFilterPolicy; readonly policyHash: string }, JevContractError> => {
+  if (isDeepFrozenAlphaFilterPolicy(input)) {
+    const cached = cachedAlphaFilterPolicies.get(input)
+    if (cached !== undefined) return Result.succeed(cached)
+  }
+  return decodeIntradayAlphaFilterPolicy(input).pipe(
+    Result.flatMap((policy) =>
+      canonicalHashV1Result(policy).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash intraday alpha filter policy', cause }),
+        ),
+        Result.map((policyHash) => {
+          const entry = { policy, policyHash }
+          if (isDeepFrozenAlphaFilterPolicy(input)) {
+            cachedAlphaFilterPolicies.set(input, entry)
+          }
+          return entry
+        }),
+      ),
+    ),
+  )
+}
+
 export const decodeIntradayAlphaFilterPolicy = (
   input: unknown,
 ): Result.Result<IntradayAlphaFilterPolicy, JevContractError> =>
@@ -253,14 +294,7 @@ export const decodeIntradayAlphaFilterCandidate = (
 export const intradayAlphaFilterPolicyHash = (
   policy: IntradayAlphaFilterPolicy,
 ): Result.Result<string, JevContractError> =>
-  Result.gen(function* () {
-    const valid = yield* decodeIntradayAlphaFilterPolicy(policy)
-    return yield* canonicalHashV1Result(valid).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Unable to hash intraday alpha filter policy', cause }),
-      ),
-    )
-  })
+  decodeCachedAlphaFilterPolicy(policy).pipe(Result.map(({ policyHash }) => policyHash))
 
 const isValidNonNegativeBps = (value: number, max: number): boolean =>
   Number.isSafeInteger(value) && value >= 0 && value <= max
@@ -433,6 +467,97 @@ export const evaluateTimedPostStopCooldownGate = (input: {
   }
 }
 
+const IntradayAlphaFilterContextSchema = Schema.Struct({
+  symbol: SymbolSchema,
+  side: Schema.Enum(IntradayAlphaSide),
+  setup: Schema.Enum(IntradayAlphaSetup),
+  evaluatedAt: UtcSourceTimestampSchema,
+  lastSameSideStopAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
+})
+
+export interface PreparedIntradayAlphaFilterResult {
+  readonly admitted: boolean
+  readonly rejectionReasons: readonly IntradayAlphaFilterRejectionReason[]
+}
+
+/**
+ * Prepares a per-symbol/setup intraday alpha filter evaluator by validating policy, symbol,
+ * setup eligibility, and timed post-stop cooldown once, avoiding repeated schema decoding
+ * and decision hashing across candidate (gain, loss, quantity) tuples.
+ */
+export const prepareIntradayAlphaFilterEvaluator = (
+  contextInput: {
+    readonly symbol: string
+    readonly side: IntradayAlphaSide
+    readonly setup: IntradayAlphaSetup
+    readonly evaluatedAt: string
+    readonly lastSameSideStopAt?: string | null
+  },
+  policyInput: unknown = defaultIntradayAlphaFilterPolicy,
+): Result.Result<
+  (candidate: {
+    readonly modeledGainMicros: bigint
+    readonly modeledLossMicros: bigint
+    readonly plannedTargetQuantityAtoms: bigint
+    readonly displayedBidQuantityAtoms: bigint
+  }) => Result.Result<PreparedIntradayAlphaFilterResult, JevContractError>,
+  JevContractError
+> =>
+  Result.gen(function* () {
+    const { policy } = yield* decodeCachedAlphaFilterPolicy(policyInput)
+    const context = yield* Schema.decodeUnknownResult(
+      IntradayAlphaFilterContextSchema,
+      strictParseOptions,
+    )(contextInput).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Intraday alpha filter candidate is invalid', cause }),
+      ),
+    )
+    const setupGate = evaluateSetupEligibilityGate({
+      side: context.side,
+      setup: context.setup,
+      excludedSetups: policy.excludedSetups,
+    })
+    const postStopCooldownGate = evaluateTimedPostStopCooldownGate({
+      evaluatedAt: context.evaluatedAt,
+      lastSameSideStopAt: context.lastSameSideStopAt ?? null,
+      cooldownMs: policy.postStopCooldownMs,
+    })
+    const alphaSide = toAlphaGateSide(context.side)
+    return (candidate) => {
+      if (
+        candidate.modeledGainMicros <= 0n ||
+        candidate.modeledLossMicros <= 0n ||
+        candidate.plannedTargetQuantityAtoms <= 0n ||
+        candidate.displayedBidQuantityAtoms < 0n
+      ) {
+        return Result.fail(new JevContractError({ message: 'Intraday alpha filter candidate is invalid' }))
+      }
+      const shortBidDepthGate = evaluateShortDisplayedBidDepthGate({
+        side: alphaSide,
+        plannedTargetQuantityAtoms: candidate.plannedTargetQuantityAtoms,
+        displayedBidQuantityAtoms: candidate.displayedBidQuantityAtoms,
+        minimumShortBidDepthCoverageBps: policy.minimumShortBidDepthCoverageBps,
+      })
+      const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: candidate.modeledGainMicros,
+        modeledLossMicros: candidate.modeledLossMicros,
+        ...(policy.minimumModeledRewardRiskBps === undefined
+          ? {}
+          : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),
+        excludedMinInclusiveBps: policy.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: policy.excludedModeledRewardRiskMaxExclusiveBps,
+      })
+      const rejectionReasons: IntradayAlphaFilterRejectionReason[] = []
+      if (setupGate.rejectionReason !== null) rejectionReasons.push(setupGate.rejectionReason)
+      if (!shortBidDepthGate.admitted)
+        rejectionReasons.push(IntradayAlphaFilterRejectionReason.ShortDisplayedBidDepthInsufficient)
+      if (modeledRewardRiskGate.rejectionReason !== null) rejectionReasons.push(modeledRewardRiskGate.rejectionReason)
+      if (postStopCooldownGate.rejectionReason !== null) rejectionReasons.push(postStopCooldownGate.rejectionReason)
+      return Result.succeed({ admitted: rejectionReasons.length === 0, rejectionReasons })
+    }
+  })
+
 /**
  * Composed, fail-closed, schema-validated evaluator for the empirically verified intraday alpha filter.
  * Produces a deterministic SHA-256 hash-bound decision artifact via `canonicalHashV1Result`.
@@ -442,9 +567,8 @@ export const evaluateIntradayAlphaFilter = (
   policyInput: unknown = defaultIntradayAlphaFilterPolicy,
 ): Result.Result<IntradayAlphaFilterDecision, JevContractError> =>
   Result.gen(function* () {
-    const policy = yield* decodeIntradayAlphaFilterPolicy(policyInput)
+    const { policy, policyHash } = yield* decodeCachedAlphaFilterPolicy(policyInput)
     const candidate = yield* decodeIntradayAlphaFilterCandidate(candidateInput)
-    const policyHash = yield* intradayAlphaFilterPolicyHash(policy)
 
     const setupGate = evaluateSetupEligibilityGate({
       side: candidate.side,

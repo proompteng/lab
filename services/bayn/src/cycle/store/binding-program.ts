@@ -117,6 +117,9 @@ export const makeCycleBindingPrograms = (
       const [input] = yield* sql`
         WITH decision_input AS MATERIALIZED (
           SELECT ${sql.json(decision.document)}::jsonb AS document
+        ), decision_encoded AS MATERIALIZED (
+          SELECT document, convert_to(document::text, 'UTF8') AS utf8_bytes
+          FROM decision_input
         )
         INSERT INTO autonomous_cycle_shadow_decisions (
           cycle_id,
@@ -126,12 +129,18 @@ export const makeCycleBindingPrograms = (
         ) SELECT
           ${decision.cycle.identity.cycleId},
           ${decision.document.schemaVersion},
-          decision_input.document,
+          decision_encoded.document,
           ${decision.document.createdAt}
-        FROM decision_input
-        RETURNING (
-          SELECT encode(sha256(convert_to(document::text, 'UTF8')), 'hex') FROM decision_input
-        ) AS document_digest
+        FROM decision_encoded
+        RETURNING
+          decision_hash,
+          tableoid::text || ':' ||
+          pg_relation_filenode(tableoid)::text || ':' ||
+          ctid::text || ':' ||
+          xmin::text || ':' ||
+          cmin::text AS tuple_version,
+          (SELECT encode(sha256(utf8_bytes), 'hex') FROM decision_encoded) AS document_digest,
+          (SELECT octet_length(utf8_bytes)::integer FROM decision_encoded) AS document_bytes
       `.pipe(Effect.flatMap(decodeDecisionInputDigestRows))
       yield* sql<Record<string, unknown>>`
         UPDATE autonomous_cycles
@@ -154,10 +163,16 @@ export const makeCycleBindingPrograms = (
         RETURNING cycle_id
       `.pipe(Effect.flatMap((rows) => mutations.requireApplied('bind-decision', rows)))
       const cycle = yield* mutations.readLocked('bind-decision', decision.cycle.identity.cycleId)
-      // This is the encoded input digest, not a claim that the transaction committed
-      // or a trigger preserved the row. Every read must still match the actual row
-      // digest and refresh its database guards, even after rollback or interruption.
-      yield* queries.retainDecisionInput(decision.document, input.document_digest)
+      // This is the encoded input digest and inserted tuple version, not a claim
+      // that the transaction committed or a trigger preserved the row. Every read
+      // must still match the live tuple/digest and refresh its database guards; an
+      // aborted insert's xmin is never visible to subsequent reads.
+      yield* queries.retainDecisionInput(decision.document, input.document_digest, {
+        cycleId: decision.cycle.identity.cycleId,
+        decisionHash: input.decision_hash,
+        tupleVersion: input.tuple_version,
+        bytes: input.document_bytes,
+      })
       return { cycle, changed: true }
     })
 

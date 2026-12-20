@@ -4,6 +4,7 @@ transformers:
   - namespace-transformer.yaml
 resources:
   - openresearch/workloads.yaml
+  - openresearch/ingress.yaml
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
   - agents-ci-audit-writer-db-sealedsecret.yaml

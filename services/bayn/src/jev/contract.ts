@@ -2,6 +2,7 @@ import { Data, Result, Schema } from 'effect'
 import type { JevObservationCheck, JevObservationField } from './observation-diagnostics'
 
 import { canonicalJsonWithHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
@@ -128,11 +129,21 @@ export class JevContractError extends Data.TaggedError('JevContractError')<{
   readonly observationField?: JevObservationField
 }> {}
 
-export const prepareJevRequest = (input: unknown) =>
-  Schema.decodeUnknownResult(
-    JevRequestSchema,
-    strictParseOptions,
-  )(input).pipe(
+export interface PreparedJevRequest {
+  readonly request: JevRequest
+  readonly requestHash: string
+  readonly body: string
+}
+
+const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
+const preparedJevRequestsByRequest = new WeakMap<JevRequest, PreparedJevRequest>()
+
+export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
+  if (typeof input === 'object' && input !== null) {
+    const existing = preparedJevRequestsByRequest.get(input as JevRequest)
+    if (existing !== undefined && existing.request === input) return Result.succeed(existing)
+  }
+  return decodeJevRequest(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev request violates its contract', cause })),
     Result.flatMap((request) =>
       Object.values(request.questions).some((question) => question.type === 'box') &&
@@ -143,14 +154,22 @@ export const prepareJevRequest = (input: unknown) =>
     Result.flatMap((request) =>
       canonicalJsonWithHashV1Result(request).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Jev request cannot be serialized', cause })),
-        Result.flatMap(({ hash: requestHash, body }) =>
-          new TextEncoder().encode(body).byteLength > 128_000
-            ? Result.fail(new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }))
-            : Result.succeed({ request, requestHash, body }),
-        ),
+        Result.flatMap(({ hash: requestHash, body }) => {
+          if (Buffer.byteLength(body, 'utf8') > 128_000)
+            return Result.fail(
+              new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }),
+            )
+          // Detach with `structuredClone` rather than parsing canonical `body` so caller key insertion
+          // order is preserved (e.g. permutation probes and retained serialized target snapshots).
+          const frozen = freezeEvidence(structuredClone(request))
+          const prepared: PreparedJevRequest = Object.freeze({ request: frozen, requestHash, body })
+          if (isFrozenEvidence(frozen)) preparedJevRequestsByRequest.set(frozen, prepared)
+          return Result.succeed(prepared)
+        }),
       ),
     ),
   )
+}
 
 const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()

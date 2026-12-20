@@ -8,6 +8,7 @@ import {
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-assessments'
@@ -26,7 +27,12 @@ import {
   type DecisionsError,
   type DecisionsResponse,
 } from './decisions'
-import { deriveEntryDispositionForChart, hasFeasibleEntrySource, type EntryHandoffMaterial } from './entry-inference'
+import {
+  deriveEntryDispositionForChart,
+  hasFeasibleEntrySource,
+  type EntryHandoffMaterial,
+  type EntryInferenceCompletion,
+} from './entry-inference'
 import {
   isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
@@ -424,6 +430,55 @@ export const decodeEntryHandoffForChart = <H extends EntryHandoffMaterial>({
     Result.mapError((cause) => new JevContractError({ message: 'Entry handoff evidence does not reproduce', cause })),
   )
 
+type EntryCompletionBinding = {
+  readonly requestId: string
+  readonly observedAt: string
+  readonly expiresAt: string
+  readonly inputHash: string
+}
+
+const authenticatedCompletions = new WeakMap<
+  EntryInferenceCompletion,
+  EntryCompletionBinding & { readonly completion: EntryInferenceCompletion }
+>()
+
+/**
+ * Registers a verified in-process completion bound to its exact request identity,
+ * observation window, and input hash so receipt sealing can skip redundant full re-decoding.
+ */
+export const authenticateEntryInferenceCompletion = (
+  source: EntryCompletionBinding,
+  completion: EntryInferenceCompletion,
+): EntryInferenceCompletion => {
+  const frozen = freezeEvidence(completion)
+  if (isFrozenEvidence(frozen)) {
+    authenticatedCompletions.set(frozen, {
+      requestId: source.requestId,
+      observedAt: source.observedAt,
+      expiresAt: source.expiresAt,
+      inputHash: source.inputHash,
+      completion: frozen,
+    })
+  }
+  return frozen
+}
+
+export const isAuthenticatedEntryInferenceCompletion = (
+  source: EntryCompletionBinding,
+  value: unknown,
+): value is EntryInferenceCompletion => {
+  if (typeof value !== 'object' || value === null) return false
+  const record = authenticatedCompletions.get(value as EntryInferenceCompletion)
+  return (
+    record !== undefined &&
+    record.completion === value &&
+    record.requestId === source.requestId &&
+    record.observedAt === source.observedAt &&
+    record.expiresAt === source.expiresAt &&
+    record.inputHash === source.inputHash
+  )
+}
+
 const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: PreparedEntryInferenceSource) =>
   Result.gen(function* () {
     const { handoff: rawHandoff, ...completion } = yield* Schema.decodeUnknownResult(
@@ -437,7 +492,16 @@ const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: P
       request.requestHash,
       makeEntryJudgmentRequest,
     )
-    return yield* verifyEntryCompletion(source, completion, handoff)
+    const verified = yield* verifyEntryCompletion(source, completion, handoff)
+    return authenticateEntryInferenceCompletion(
+      {
+        requestId: source.requestId,
+        observedAt: source.observedAt,
+        expiresAt: source.expiresAt,
+        inputHash: request.requestHash,
+      },
+      verified,
+    )
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference completion does not reproduce', cause }),

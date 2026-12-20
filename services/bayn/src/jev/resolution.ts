@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevEvidenceError, type JevEvaluationReceipt, type JevEvaluationRequest } from './evidence'
 
@@ -36,6 +37,23 @@ export interface JevEvaluationEvidence {
   readonly resolution: JevResolution | null
 }
 
+const verifiedResolutions = new WeakMap<
+  JevResolution,
+  { readonly requestId: string; readonly receiptHash: string | null; readonly resolution: JevResolution }
+>()
+
+export const isVerifiedJevResolution = (
+  requestId: string,
+  receipt: Pick<JevEvaluationReceipt, 'requestId' | 'receiptHash'> | null,
+  value: unknown,
+): value is JevResolution => {
+  if (typeof value !== 'object' || value === null) return false
+  const record = verifiedResolutions.get(value as JevResolution)
+  if (record === undefined || record.resolution !== value || record.requestId !== requestId) return false
+  if (receipt !== null && receipt.requestId !== requestId) return false
+  return record.receiptHash === null || (receipt !== null && record.receiptHash === receipt.receiptHash)
+}
+
 export const makeJevResolution = (
   request: Pick<JevEvaluationRequest, 'requestId' | 'expiresAt'>,
   receipt: Pick<JevEvaluationReceipt, 'requestId' | 'receiptHash'> | null,
@@ -60,7 +78,17 @@ export const makeJevResolution = (
         )
       return canonicalHashV1Result(material).pipe(
         Result.mapError(() => new JevEvidenceError({ message: 'Jev resolution cannot be hashed' })),
-        Result.map((resolutionHash) => ({ ...material, resolutionHash })),
+        Result.map((resolutionHash) => {
+          const resolution = freezeEvidence({ ...material, resolutionHash })
+          if (isFrozenEvidence(resolution)) {
+            verifiedResolutions.set(resolution, {
+              requestId: request.requestId,
+              receiptHash: material.status === JevResolutionStatus.Recorded ? material.receiptHash : null,
+              resolution,
+            })
+          }
+          return resolution
+        }),
       )
     }),
   )
@@ -69,8 +97,9 @@ export const decodeJevResolution = (
   request: Pick<JevEvaluationRequest, 'requestId' | 'expiresAt'>,
   receipt: Pick<JevEvaluationReceipt, 'requestId' | 'receiptHash'> | null,
   input: unknown,
-) =>
-  Schema.decodeUnknownResult(
+) => {
+  if (isVerifiedJevResolution(request.requestId, receipt, input)) return Result.succeed(input)
+  return Schema.decodeUnknownResult(
     JevResolutionSchema,
     strictParseOptions,
   )(input).pipe(
@@ -85,3 +114,4 @@ export const decodeJevResolution = (
       ),
     ),
   )
+}
