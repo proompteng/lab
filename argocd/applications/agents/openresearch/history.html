@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Research history</title>
+<style>
+body{font:16px/1.5 system-ui;margin:3rem auto;padding:0 1rem;max-width:60rem;color:#172e32;background:#f7f8f6}
+h1{font-size:2rem;letter-spacing:-.03em} form{display:flex;gap:.6rem;flex-wrap:wrap;align-items:end}
+a{color:#005c56}input,button{font:inherit;padding:.5rem .8rem;border-radius:.35rem;border:1px solid #b1bfbc;background:white}
+button{background:#005c56;color:white;cursor:pointer}label{display:grid;font-size:.9rem;gap:.2rem}
+article{border-top:1px solid #cbd8d5;padding:1rem 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem}
+small{color:#46615e}p{overflow-wrap:anywhere}
+</style>
+<a href="/">← OpenResearch dashboard</a>
+<h1>Research history</h1>
+<form id="filters">
+<label>Project<input id="project" value="bayn" required></label>
+<label>Keyword, family or run ID<input id="term" type="search"></label>
+<button>Search</button>
+</form>
+<p id="status" role="status"></p>
+<main></main>
+<button id="more" hidden>Show more</button>
+<script>
+const el = id => document.getElementById(id)
+const results = document.querySelector('main')
+function add(parent,tag,text) {
+  const node = document.createElement(tag)
+  node.textContent = text
+  parent.append(node)
+  return node
+}
+let offset = 0, search, requestId = 0
+async function load(append) {
+  const id = ++requestId
+  if (!append) {
+    results.replaceChildren()
+    offset = 0
+    search = {project: el('project').value.trim(), query: el('term').value.trim()}
+  }
+  el('more').hidden = true
+  el('status').textContent = 'Searching…'
+  try {
+    const response = await fetch('/mcp', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:'research_history',arguments:{...search,offset}}})})
+    const {result} = await response.json()
+    if (id !== requestId) return
+    if (result.isError) throw Error(result.content[0].text)
+    const data = JSON.parse(result.content[0].text)
+    el('status').textContent = data.history.length ? 'Accepted baseline · ' + (data.baseline || 'none yet') : 'No matching records'
+    for (const {phase,at,event} of data.history) {
+      const card = add(results,'article','')
+      add(card,'small',[event.run,phase.startsWith('legacy-') ? 'Historical' : phase,event.outcome || event.legacy_verdict,event.availability,at+' UTC'].filter(Boolean).join(' · '))
+      add(card,'p',event.hypothesis || event.result || event.next_step || event.availability || 'Baseline review')
+      const details = add(card,'details','')
+      add(details,'summary','Evidence and next steps')
+      add(details,'pre',JSON.stringify(event,null,2))
+    }
+    offset = data.next_offset
+    el('more').hidden = offset === null
+  } catch (error) { if (id === requestId) el('status').textContent = error.message }
+}
+el('filters').onsubmit = e => { e.preventDefault(); load(false) }
+el('more').onclick = () => load(true)
+load(false)
+</script>
+</html>
