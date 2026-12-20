@@ -782,8 +782,11 @@ def simulate_relative_value_session(
         return fully_reached_target
 
     end_minute = session_length - policy.entry_cutoff_minutes_before_close
-    for t in range(policy.start_minute, end_minute, policy.step_minutes):
+    loop_end = max(end_minute, flatten_minute)
+    for t in range(policy.start_minute, loop_end, policy.step_minutes):
         mark_open_positions(t)
+        allow_new_entries = t < end_minute
+        fill_minute = t + delay
         bar_close: dict[str, float | None] = {
             sym: (signal_closes[sym][t] if (sym in signal_closes and t < len(signal_closes[sym])) else None)
             for sym in all_syms
@@ -791,11 +794,16 @@ def simulate_relative_value_session(
         lags = compute_intraday_sector_residuals_bps(bar_close, signal_first_open, betas, policy, signal_mode)
         eligible = [sym for sym in policy.universe if sym in lags]
         if not eligible:
+            if (
+                pending_target_weights is not None
+                and fill_minute < flatten_minute
+                and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
+            ):
+                pending_target_weights = None
             continue
 
-        fill_minute = t + delay
         if signal_mode == "equal_weight_placebo":
-            if t == policy.start_minute:
+            if t == policy.start_minute and allow_new_entries:
                 pw: dict[str, float] = {sym: 0.0 for sym in all_syms}
                 for sym in eligible:
                     bi = betas.get(sym, 1.0)
@@ -829,7 +837,7 @@ def simulate_relative_value_session(
                     slots[k] = None
                     changed = True
 
-            if slots[k] is None:
+            if allow_new_entries and slots[k] is None:
                 if policy.distinct_symbols_across_tranches:
                     taken = {s[0] for s in slots if s is not None}
                     candidates = [sym for sym in eligible if sym not in taken]
@@ -854,9 +862,6 @@ def simulate_relative_value_session(
             and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
         ):
             pending_target_weights = None
-
-    for m in range(max(policy.start_minute, end_minute), flatten_minute):
-        mark_open_positions(m)
 
     apply_target_weights({}, flatten_minute, "eod_flatten")
 

@@ -583,3 +583,36 @@ def test_late_fill_skip_and_open_position_mark_to_market() -> None:
     )
     assert mtm_res.max_gross_notional_usd > policy.max_gross_notional_usd * 1.05
     assert mtm_res.max_symbol_notional_usd > 95_000.0
+
+
+def test_continues_processing_exits_after_entry_cutoff() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    session = _flat_session("2026-10-10", length=60, volume=50_000.0)
+    closes = copy.deepcopy(session.closes)
+    opens = copy.deepcopy(session.opens)
+    # AMD enters at minute 11, converges at minute 51 (inside cutoff [50..57]) -> exits at 52.
+    for m in range(10, 51):
+        closes["AMD"][m] = 98.0
+        opens["AMD"][m] = 98.0
+    # NVDA lags at minute 52 (inside cutoff) -> must NOT open a new position.
+    for m in range(52, 60):
+        closes["NVDA"][m] = 97.0
+        opens["NVDA"][m] = 97.0
+
+    res = simulate_relative_value_session(
+        date=session.date,
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=closes,
+        signal_first_open=session.first_open,
+        exec_opens=opens,
+        exec_volumes=session.volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    amd_exit = next(f for f in res.fills if f.symbol == "AMD" and f.delta_shares < 0)
+    assert amd_exit.minute == 52
+    assert amd_exit.reason == "rebalance"
+    assert all(f.symbol != "NVDA" for f in res.fills)
+    assert res.ending_shares["AMD"] == 0
+    assert res.ending_shares["SMH"] == 0

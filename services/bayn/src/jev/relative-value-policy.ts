@@ -695,20 +695,28 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   }
 
   const endMinute = sessionLength - policy.entryCutoffMinutesBeforeClose
-  for (let t = policy.startMinute; t < endMinute; t += policy.stepMinutes) {
+  const loopEnd = Math.max(endMinute, flattenMinute)
+  for (let t = policy.startMinute; t < loopEnd; t += policy.stepMinutes) {
     markOpenPositionsAtMinute(t)
+    const allowNewEntries = t < endMinute
+    const fillMinute = t + delay
     const barClose: Record<string, number | null> = {}
     for (const sym of allSyms) {
       barClose[sym] = input.signalCloses[sym]?.[t] ?? null
     }
     const lags = computeIntradaySectorResidualsBps(barClose, input.signalFirstOpen, input.betas, policy, signalMode)
     const eligibleSyms = policy.universe.filter((sym) => Object.hasOwn(lags, sym))
-    if (eligibleSyms.length === 0) continue
+    if (eligibleSyms.length === 0) {
+      if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
+        const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
+        if (done) pendingTargetWeights = null
+      }
+      continue
+    }
 
-    const fillMinute = t + delay
     let changed = false
     if (signalMode === 'equal_weight_placebo') {
-      if (t === policy.startMinute) {
+      if (t === policy.startMinute && allowNewEntries) {
         const placeboWeights: Record<string, number> = {}
         for (const sym of allSyms) placeboWeights[sym] = 0
         for (const sym of eligibleSyms) {
@@ -746,7 +754,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           changed = true
         }
       }
-      if (slots[k] == null) {
+      if (allowNewEntries && slots[k] == null) {
         const taken = policy.distinctSymbolsAcrossTranches
           ? new Set(slots.filter((s): s is RelativeValueSlot => s !== null).map((s) => s.symbol))
           : null
@@ -783,10 +791,6 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
       const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
       if (done) pendingTargetWeights = null
     }
-  }
-
-  for (let m = Math.max(policy.startMinute, endMinute); m < flattenMinute; m++) {
-    markOpenPositionsAtMinute(m)
   }
 
   applyTargetWeights({}, flattenMinute, 'eod_flatten')

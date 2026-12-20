@@ -632,4 +632,50 @@ describe('Jev relative-value policy', () => {
     expect(mtmRes.maxGrossNotionalUsd).toBeGreaterThan(v52SemiLaggardConvergencePolicy.maxGrossNotionalUsd * 1.05)
     expect(mtmRes.maxSymbolNotionalUsd).toBeGreaterThan(95_000)
   })
+
+  test('continues processing exits after entry cutoff while blocking new entries', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 60 // endMinute = 50, flattenMinute = 58
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const betas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = Array.from({ length: len }, () => 100)
+      opens[sym] = Array.from({ length: len }, () => 100)
+      vols[sym] = Array.from({ length: len }, () => 50_000)
+      firstOpens[sym] = 100
+      betas[sym] = 1.0
+    }
+    // AMD lags at t=10 -> enters at minute 11, converges at minute 51 (inside entry cutoff [50..57]) -> exits at 52.
+    for (let m = 10; m < 51; m++) {
+      closes['AMD']![m] = 98
+      opens['AMD']![m] = 98
+    }
+    // NVDA lags sharply at minute 52 (inside entry cutoff) -> MUST NOT open a new position.
+    for (let m = 52; m < len; m++) {
+      closes['NVDA']![m] = 97
+      opens['NVDA']![m] = 97
+    }
+
+    const res = simulateCausalRelativeValueSession({
+      date: '2026-10-10',
+      policy,
+      betas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+
+    const amdExit = res.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    expect(amdExit?.minute).toBe(52)
+    expect(amdExit?.reason).toBe('rebalance')
+    expect(res.fills.some((f) => f.symbol === 'NVDA')).toBe(false)
+    expect(res.endingShares['AMD']).toBe(0)
+    expect(res.endingShares['SMH']).toBe(0)
+  })
 })
