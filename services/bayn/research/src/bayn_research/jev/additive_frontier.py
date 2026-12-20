@@ -2032,17 +2032,18 @@ def replay_screen(
                     counters["incumbent_past_entry_cutoff"] += 1
                     continue
 
-                # Apply replay post-stop cooldowns to causal incumbent entries before admitting them.
-                # In strict-retain modes, overlapping/cooling additive stops were already filtered out.
-                if not is_strict_retain and cfg.post_stop_cooldown_minutes > 0:
+                # Apply replay post-stop cooldowns before admitting incumbent entries.
+                # In strict-retain modes, overlapping/cooling additive stops were already filtered out;
+                # incumbent-owned cooldowns still apply in pure-simulation strict-retain mode.
+                if cfg.post_stop_cooldown_minutes > 0:
                     cd = cooldown_until.get((inc_prop.symbol, inc_prop.side))
                     if _is_in_cooldown(cd, inc_prop.decided_min, inc_prop.decided_dt):
                         assert cd is not None
-                        if cd[2] == "ADDITIVE":
+                        if not is_strict_retain and cd[2] == "ADDITIVE":
                             counters["incumbent_displaced_by_additive_cooldown"] += 1
                             _record_displacement(inc_prop, "ADDITIVE_COOLDOWN")
                             continue
-                        if not uses_obs_incumbent:
+                        if cd[2] == "INCUMBENT" and not uses_obs_incumbent:
                             counters["incumbent_blocked_cooldown_by_incumbent"] += 1
                             continue
 
@@ -2194,16 +2195,31 @@ def replay_screen(
 # ---------------------------------------------------------------------------
 
 
-def _solve_wis_1slot(candidates: Sequence[ExecutedTrade], bps_per_side: int) -> list[ExecutedTrade]:
-    """Exact 1-slot weighted interval scheduling DP maximizing net_approx_micros(bps)."""
-    # Keep only strictly positive-net candidates; tie-break deterministically
-    positive = [c for c in candidates if c.net_approx_micros(bps_per_side) > 0]
-    if not positive:
-        return []
-    ordered = sorted(
-        positive,
-        key=lambda c: (c.free_at_min, c.entry_min, c.decided_min, c.symbol, c.side, c.setup, c.origin),
-    )
+def _is_stop_trade(trade: ExecutedTrade) -> bool:
+    return trade.exit_reason in STOP_EXIT_REASONS or trade.exit_reason == "OBSERVED_STOP_INFERRED"
+
+
+def _trade_decided_dt(trade: ExecutedTrade) -> datetime:
+    if trade.decided:
+        return parse_utc_timestamp(trade.decided)
+    return datetime.fromtimestamp(trade.decided_min * 60, tz=UTC)
+
+
+def _trade_stop_cooldown_conflict(prev: ExecutedTrade, cur: ExecutedTrade, cooldown_minutes: int) -> bool:
+    """Return True if a stop exit on ``prev`` places ``cur`` inside its post-stop cooldown window."""
+    if cooldown_minutes <= 0 or not _is_stop_trade(prev):
+        return False
+    if prev.symbol != cur.symbol or prev.side != cur.side:
+        return False
+    if prev.free_at_dt is not None:
+        return prev.free_at_dt <= _trade_decided_dt(cur) < prev.free_at_dt + timedelta(minutes=cooldown_minutes)
+    return prev.free_at_min <= cur.decided_min < prev.free_at_min + cooldown_minutes
+
+
+def _solve_wis_1slot_relaxed(ordered: Sequence[ExecutedTrade], bps_per_side: int) -> tuple[int, list[ExecutedTrade]]:
+    """Exact O(n log n) 1-slot weighted interval scheduling DP (no post-stop cooldown)."""
+    if not ordered:
+        return 0, []
     ends = [c.free_at_min for c in ordered]
     n = len(ordered)
     dp = [0] * (n + 1)
@@ -2228,7 +2244,72 @@ def _solve_wis_1slot(candidates: Sequence[ExecutedTrade], bps_per_side: int) -> 
         else:
             idx -= 1
     chosen.reverse()
-    return chosen
+    return dp[n], chosen
+
+
+def _solve_wis_1slot(
+    candidates: Sequence[ExecutedTrade],
+    bps_per_side: int,
+    *,
+    post_stop_cooldown_minutes: int = 0,
+) -> list[ExecutedTrade]:
+    """Exact 1-slot weighted interval scheduling maximizing net_approx_micros(bps).
+
+    When ``post_stop_cooldown_minutes > 0``, uses exact branch-and-bound over the
+    relaxed WIS DP upper bound to enforce same-symbol same-side post-stop cooldowns.
+    """
+    positive = [c for c in candidates if c.net_approx_micros(bps_per_side) > 0]
+    if not positive:
+        return []
+    ordered = sorted(
+        positive,
+        key=lambda c: (c.free_at_min, c.entry_min, c.decided_min, c.symbol, c.side, c.setup, c.origin),
+    )
+    if post_stop_cooldown_minutes <= 0:
+        _, chosen = _solve_wis_1slot_relaxed(ordered, bps_per_side)
+        return chosen
+
+    best_val = 0
+    best_chosen: list[ExecutedTrade] = []
+
+    def _search(pool: list[ExecutedTrade]) -> None:
+        nonlocal best_val, best_chosen
+        if not pool:
+            return
+        val, picked = _solve_wis_1slot_relaxed(pool, bps_per_side)
+        if val <= best_val:
+            return
+        conflict: tuple[ExecutedTrade, ExecutedTrade] | None = None
+        for i in range(len(picked)):
+            if not _is_stop_trade(picked[i]):
+                continue
+            for j in range(i + 1, len(picked)):
+                if _trade_stop_cooldown_conflict(picked[i], picked[j], post_stop_cooldown_minutes):
+                    conflict = (picked[i], picked[j])
+                    break
+            if conflict is not None:
+                break
+        if conflict is None:
+            best_val = val
+            best_chosen = picked
+            return
+
+        stop_trade = conflict[0]
+        without_stop = [c for c in pool if c is not stop_trade]
+        without_cooled = [
+            c
+            for c in pool
+            if c is stop_trade or not _trade_stop_cooldown_conflict(stop_trade, c, post_stop_cooldown_minutes)
+        ]
+        if len(without_cooled) >= len(without_stop):
+            _search(without_cooled)
+            _search(without_stop)
+        else:
+            _search(without_stop)
+            _search(without_cooled)
+
+    _search(ordered)
+    return best_chosen
 
 
 def compute_hindsight_oracles(
@@ -2285,6 +2366,17 @@ def compute_hindsight_oracles(
             continue
         if r.proposal.minutes_to_close < cfg.additive_entry_cutoff_minutes_before_close:
             continue
+        if cfg.post_stop_cooldown_minutes > 0 and any(
+            obs.session == r.proposal.session
+            and obs.inferred_stop_exit
+            and obs.symbol == r.proposal.symbol
+            and obs.side == r.proposal.side
+            and obs.last_exit_dt
+            <= r.proposal.decided_dt
+            < obs.last_exit_dt + timedelta(minutes=cfg.post_stop_cooldown_minutes)
+            for obs in observed_trips
+        ):
+            continue
         if not _overlaps_incumbent_for_strict_retain(
             r,
             selected_props,
@@ -2323,7 +2415,11 @@ def compute_hindsight_oracles(
             for sess in sessions:
                 if not session_complete.get(sess, True):
                     continue
-                picked = _solve_wis_1slot(by_sess_pool.get(sess, ()), bps)
+                picked = _solve_wis_1slot(
+                    by_sess_pool.get(sess, ()),
+                    bps,
+                    post_stop_cooldown_minutes=cfg.post_stop_cooldown_minutes,
+                )
                 full_sess = sorted(
                     list(by_sess_fixed.get(sess, ())) + picked,
                     key=lambda t: (t.entry_min, t.decided_min, t.symbol),
@@ -2355,6 +2451,8 @@ def compute_hindsight_oracles(
             extra={
                 "description": desc,
                 "fill_model": cfg.fill_model,
+                "post_stop_cooldown_minutes": cfg.post_stop_cooldown_minutes,
+                "cooldown_enforced": True,
                 "pool_size": len(pool),
                 "unpriced_count": sum(unpriced_by_sess.values()),
                 "optimized_at_bps": 1,
@@ -2711,6 +2809,7 @@ def _derive_verdict(
     strict_oracle = oracles.get("oracle_additive_strict_retain_observed_1slot", {})
     combined_oracle = oracles.get("oracle_combined_with_observed_incumbent_1slot", {})
     best_causal: dict[str, Any] | None = None
+    qualifying_screens: list[dict[str, Any]] = []
     for key, arm in primary_arms.items():
         if key.startswith("incumbent_only_sim__"):
             continue
@@ -2723,19 +2822,22 @@ def _derive_verdict(
             continue
         if best_causal is None or v > best_causal["net_micros_by_bps"]["1"]:
             best_causal = arm
+        if (
+            arm["sessions_ge_500_usd_1bp"] is not None
+            and arm["sessions_ge_500_usd_1bp"] >= 1
+            and arm["net_excl_best_session_1bp_micros"] > 0
+            and arm["net_excl_best_trade_1bp_micros"] > 0
+        ):
+            qualifying_screens.append(arm)
 
-    meets_causal_500 = bool(
-        best_causal is not None
-        and best_causal["sessions_ge_500_usd_1bp"] is not None
-        and best_causal["sessions_ge_500_usd_1bp"] >= 1
-        and best_causal["net_excl_best_session_1bp_micros"] > 0
-        and best_causal["net_excl_best_trade_1bp_micros"] > 0
-    )
+    qualifying_screens.sort(key=lambda arm: (-int(arm["net_micros_by_bps"]["1"]), str(arm["screen"])))
+    meets_causal_500 = bool(qualifying_screens)
     return {
         "verdict": "PROMISING_FOR_STAGE2_STUDY" if meets_causal_500 else "NO_PROMOTION",
         "best_causal_hybrid_screen": best_causal["screen"] if best_causal else None,
         "best_causal_hybrid_net1bp_micros": best_causal["net_micros_by_bps"]["1"] if best_causal else None,
         "best_causal_hybrid_ge500_1bp": best_causal["sessions_ge_500_usd_1bp"] if best_causal else None,
+        "qualifying_causal_hybrid_screens": [arm["screen"] for arm in qualifying_screens],
         "oracle_empty_1slot_net1bp_micros": empty_oracle.get("net_micros_by_bps", {}).get("1"),
         "oracle_empty_1slot_ge500_1bp": empty_oracle.get("sessions_ge_500_usd_1bp"),
         "oracle_strict_retain_net1bp_micros": strict_oracle.get("net_micros_by_bps", {}).get("1"),

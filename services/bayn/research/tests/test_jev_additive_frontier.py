@@ -18,7 +18,9 @@ from bayn_research.jev.additive_frontier import (
     ExecutedTrade,
     SimConfig,
     _compute_causal_features,
+    _derive_verdict,
     _solve_wis_1slot,
+    _trade_stop_cooldown_conflict,
     calculate_session_fees_micros,
     compute_hindsight_oracles,
     exact_day_block_bootstrap_delta,
@@ -1322,3 +1324,250 @@ def test_write_and_verify_text_detects_corrupt_readback(tmp_path: Path, monkeypa
         write_and_verify_text(jp, j_content, expect_json=True)
     with pytest.raises(OSError, match="Readback verification failed"):
         write_and_verify_text(mp, m_content)
+
+
+def _brute_force_wis_cooldown(cands: list[ExecutedTrade], bps: int, cooldown_minutes: int) -> int:
+    best = 0
+    for r in range(1, len(cands) + 1):
+        for subset in itertools.combinations(cands, r):
+            ordered = sorted(subset, key=lambda t: (t.entry_min, t.free_at_min, t.decided_min, t.symbol))
+            ok = True
+            for i in range(len(ordered)):
+                for j in range(i + 1, len(ordered)):
+                    if ordered[i].free_at_min > ordered[j].decided_min:
+                        ok = False
+                        break
+                    if _trade_stop_cooldown_conflict(ordered[i], ordered[j], cooldown_minutes):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok:
+                val = sum(t.net_approx_micros(bps) for t in ordered)
+                if val > best:
+                    best = val
+    return best
+
+
+def test_strict_retain_pure_sim_enforces_incumbent_cooldown(tmp_path: Path) -> None:
+    ohlcv = _session_bars(
+        "AAPL",
+        "2026-12-15",
+        base_price=100.0,
+        overrides={
+            "2026-12-15T15:01:00Z": {"open": 100.0, "high": 100.1, "low": 98.5, "close": 98.8, "volume": 5000},
+        },
+    )
+    sel_rows = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:10:05.000Z", symbol="AAPL"),
+    ]
+    _, bars, universe, _ = load_ohlcv(_write_json(tmp_path / "ohlcv.json", ohlcv))
+    _, selected = load_proposals(
+        _write_json(tmp_path / "sel.json", sel_rows),
+        source="SELECTED",
+        label="selected",
+        bars=bars,
+        universe=universe,
+    )
+    cfg = SimConfig(fill_model="realistic_adverse", post_stop_cooldown_minutes=15)
+    sim_cache = {id(p): simulate_proposal(p, bars, cfg) for p in selected}
+    causal = replay_screen(
+        screen=_screen_by_name("incumbent_only_sim"),
+        mode="causal_pure_sim_incumbent",
+        sessions=["2026-12-15"],
+        additive=(),
+        selected=selected,
+        observed_trips=(),
+        sim_cache=sim_cache,
+        bars=bars,
+        cfg=cfg,
+    )
+    strict_ret = replay_screen(
+        screen=_screen_by_name("incumbent_only_sim"),
+        mode="strict_retain_pure_sim_ex_post",
+        sessions=["2026-12-15"],
+        additive=(),
+        selected=selected,
+        observed_trips=(),
+        sim_cache=sim_cache,
+        bars=bars,
+        cfg=cfg,
+    )
+    assert causal["trade_count"] == 1
+    assert strict_ret["trade_count"] == 1
+    assert causal["counters"]["incumbent_blocked_cooldown_by_incumbent"] == 1
+    assert strict_ret["counters"]["incumbent_blocked_cooldown_by_incumbent"] == 1
+    assert strict_ret["net_micros_by_bps"] == causal["net_micros_by_bps"]
+
+
+def test_oracle_enforces_be30_post_stop_cooldown(tmp_path: Path) -> None:
+    base_min = minute_epoch(parse_utc_timestamp("2026-12-15T15:00:00Z"))
+    aapl_be30 = ExecutedTrade(
+        "2026-12-15",
+        "ADDITIVE_SIM",
+        "AAPL",
+        "LONG",
+        "BASE_BREAKOUT",
+        "2026-12-15T15:00:05Z",
+        base_min,
+        base_min + 1,
+        base_min + 3,
+        base_min + 3,
+        100,
+        100_000_000,
+        20_000_000_000,
+        10_000_000_000,
+        20_000,
+        "BE30_STOP_GAP",
+        be30_armed=True,
+    )
+    aapl_reentry = ExecutedTrade(
+        "2026-12-15",
+        "ADDITIVE_SIM",
+        "AAPL",
+        "LONG",
+        "BASE_BREAKOUT",
+        "2026-12-15T15:05:05Z",
+        base_min + 5,
+        base_min + 6,
+        base_min + 10,
+        base_min + 11,
+        100,
+        120_000_000,
+        20_000_000_000,
+        10_000_000_000,
+        20_000,
+        "TARGET",
+    )
+    msft_alt = ExecutedTrade(
+        "2026-12-15",
+        "ADDITIVE_SIM",
+        "MSFT",
+        "LONG",
+        "BASE_BREAKOUT",
+        "2026-12-15T15:05:05Z",
+        base_min + 5,
+        base_min + 6,
+        base_min + 10,
+        base_min + 11,
+        100,
+        50_000_000,
+        20_000_000_000,
+        10_000_000_000,
+        20_000,
+        "TARGET",
+    )
+    aapl_after_cd = ExecutedTrade(
+        "2026-12-15",
+        "ADDITIVE_SIM",
+        "AAPL",
+        "LONG",
+        "BASE_BREAKOUT",
+        "2026-12-15T15:18:05Z",
+        base_min + 18,
+        base_min + 19,
+        base_min + 22,
+        base_min + 22,
+        100,
+        40_000_000,
+        20_000_000_000,
+        10_000_000_000,
+        20_000,
+        "TARGET_OPEN",
+    )
+    cands = [aapl_be30, aapl_reentry, msft_alt, aapl_after_cd]
+
+    # Without cooldown, both AAPL BE30 stop (15:00) and AAPL 15:05 are picked.
+    picked_nocd = _solve_wis_1slot(cands, 1, post_stop_cooldown_minutes=0)
+    assert sum(t.net_approx_micros(1) for t in picked_nocd) == _brute_force_wis_cooldown(cands, 1, 0)
+    assert {t.decided_min for t in picked_nocd if t.symbol == "AAPL"} == {base_min, base_min + 5, base_min + 18}
+
+    # With 15m cooldown, AAPL 15:00 + AAPL 15:05 cannot both be selected; matches exact brute-force.
+    picked_cd = _solve_wis_1slot(cands, 1, post_stop_cooldown_minutes=15)
+    assert sum(t.net_approx_micros(1) for t in picked_cd) == _brute_force_wis_cooldown(cands, 1, 15)
+    assert not (aapl_be30 in picked_cd and aapl_reentry in picked_cd)
+
+    # Strict-retain oracle also excludes an additive AAPL LONG cooled down by a prior observed AAPL LONG stop.
+    ohlcv = _session_bars("AAPL", "2026-12-15", base_price=100.0)
+    sel_rows = [_proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL")]
+    add_rows = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:10:05.000Z", symbol="AAPL"),
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:20:05.000Z", symbol="AAPL"),
+    ]
+    obs_data = {
+        "protocol": PROTOCOL_V49,
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": "2026-12-15T15:00:05.000Z",
+                "placed": "2026-12-15T15:00:06.000Z",
+                "firstFillAt": "2026-12-15T15:00:10.000Z",
+                "lastEntryAt": "2026-12-15T15:00:10.000Z",
+                "firstExitAt": "2026-12-15T15:01:45.000Z",
+                "lastExitAt": "2026-12-15T15:01:45.000Z",
+                "shares": 100,
+                "entryMicros": 10_000_000_000,
+                "exitMicros": 9_900_000_000,
+                "planRewardMicros": 195_000_000,
+                "planRiskMicros": 105_000_000,
+            }
+        ],
+        "feesMicrosByDay": {
+            "2026-12-15": calculate_session_fees_micros(
+                session_date="2026-12-15",
+                sell_notional_micros=9_900_000_000,
+                total_shares_both_sides=200,
+                sell_order_shares=(100,),
+            )["total_micros"]
+        },
+    }
+    _, bars, uni, _ = load_ohlcv(_write_json(tmp_path / "ohlcv.json", ohlcv))
+    _, selected = load_proposals(
+        _write_json(tmp_path / "sel.json", sel_rows), source="SELECTED", label="selected", bars=bars, universe=uni
+    )
+    _, additive = load_proposals(
+        _write_json(tmp_path / "add.json", add_rows), source="ADDITIVE", label="additive", bars=bars, universe=uni
+    )
+    _, obs_trips, _, _ = load_observed(_write_json(tmp_path / "obs.json", obs_data), selected=selected)
+    cfg = SimConfig(fill_model="realistic_adverse", post_stop_cooldown_minutes=15)
+    oracles = compute_hindsight_oracles(
+        sessions=["2026-12-15"],
+        additive_results=[simulate_proposal(p, bars, cfg) for p in additive],
+        selected_cut_keys={p.cut_key for p in selected},
+        selected_props=selected,
+        observed_trips=obs_trips,
+        cfg=cfg,
+    )
+    sr_oracle = oracles["oracle_additive_strict_retain_observed_1slot"]
+    assert sr_oracle["cooldown_enforced"] is True
+    assert sr_oracle["post_stop_cooldown_minutes"] == 15
+    assert sr_oracle["pool_size"] == 1
+
+
+def test_verdict_qualifies_across_all_eligible_causal_screens() -> None:
+    primary_arms = {
+        "screen_a__causal_hybrid_observed_incumbent": {
+            "screen": "screen_a",
+            "mode": "causal_hybrid_observed_incumbent",
+            "complete_net_available": True,
+            "net_micros_by_bps": {"1": 900_000_000},
+            "sessions_ge_500_usd_1bp": 1,
+            "net_excl_best_session_1bp_micros": 100_000_000,
+            "net_excl_best_trade_1bp_micros": 100_000_000,
+        },
+        "screen_b__causal_hybrid_observed_incumbent": {
+            "screen": "screen_b",
+            "mode": "causal_hybrid_observed_incumbent",
+            "complete_net_available": True,
+            "net_micros_by_bps": {"1": 1_000_000_000},
+            "sessions_ge_500_usd_1bp": 1,
+            "net_excl_best_session_1bp_micros": -50_000_000,
+            "net_excl_best_trade_1bp_micros": -50_000_000,
+        },
+    }
+    verdict = _derive_verdict(oracles={}, primary_arms=primary_arms)
+    assert verdict["verdict"] == "PROMISING_FOR_STAGE2_STUDY"
+    assert verdict["best_causal_hybrid_screen"] == "screen_b"
+    assert verdict["qualifying_causal_hybrid_screens"] == ["screen_a"]
