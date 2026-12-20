@@ -147,9 +147,7 @@ class Ledger:
                         ).fetchone(),
                         "Unknown parent",
                     )
-                fingerprint = digest(
-                    {k: " ".join(event[k].lower().split()) for k in PROTOCOL}
-                )
+                fingerprint = digest({k: event[k] for k in PROTOCOL})
                 prior = db.execute(
                     "SELECT run FROM events WHERE project=? AND fingerprint=? AND run<>?",
                     (project, fingerprint, run),

@@ -20,7 +20,7 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
 trap 'exit 0' TERM INT
 python3 - "$project" <<'PY'
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 url = "http://127.0.0.1:4791/api/projects"
 path = sys.argv[1]
 for _ in range(60):
@@ -32,7 +32,7 @@ for _ in range(60):
         time.sleep(1)
 else:
     raise SystemExit("OpenResearch did not start")
-if not any(p["path"] == path for p in projects):
+if not any(os.path.realpath(p["path"]) == os.path.realpath(path) for p in projects):
     body = {"path":path, "name":"Collective research", "runCommand":"python3 verify_gpu.py", "githubSyncEnabled":False}
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type":"application/json"})
     with urllib.request.urlopen(req, timeout=60) as response:

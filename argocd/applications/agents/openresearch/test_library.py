@@ -122,6 +122,19 @@ class TestLibrary(unittest.TestCase):
             self.review("one", "three")
         self.assertIsNone(self.db.history(PROJECT)["baseline"])
 
+    def test_case_sensitive_dataset_and_settings(self):
+        self.add(dict(START, dataset="s3://private/Training.csv"))
+        self.add(dict(START, run="two", dataset="s3://private/training.csv"))
+        self.add(
+            dict(
+                START,
+                run="three",
+                dataset="s3://private/training.csv",
+                settings="8 THREADS",
+            )
+        )
+        self.assertEqual(len(self.db.history(PROJECT)["history"]), 3)
+
     def test_duplicate_active_work(self):
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(
