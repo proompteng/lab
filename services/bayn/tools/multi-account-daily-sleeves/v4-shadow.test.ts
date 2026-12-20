@@ -521,6 +521,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       baselineHash: 'a'.repeat(64),
       revision: 'a'.repeat(40),
       lastMinute: 238,
+      evaluatedTicks: 1,
       barExpected: 0,
       barMissing: 0,
       cuts: [],
@@ -633,6 +634,7 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       baselineHash: 'a'.repeat(64),
       revision: 'a'.repeat(40),
       lastMinute: 28,
+      evaluatedTicks: 1,
       barExpected: 0,
       barMissing: 0,
       cuts: [],
@@ -1065,5 +1067,164 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     expect(qqq!.decidedMinute).toBe(59)
     expect(qqq!.exitReason).toBe('TIMED_FLATTEN')
     expect(qqq!.exitDecidedMinute).toBe(384)
+  })
+
+  test('Codex P2 regressions: retains exposure reservation until exit settles and rejects zero-evaluation outage days from paired evidence', async () => {
+    const priorSessions = makeTradingSessions(priorFifteenDates.map((date) => ({ date })))
+    const calendar = [...priorSessions, mondaySession, tuesdaySession]
+    const { equityDaily, noiseDaily, noiseCheckpoints } = buildPriorDailyAndNoise(priorSessions)
+
+    // 1. Outage day: warmup succeeds before open, then EVERY bar fetch throws -> receipt has
+    //    warmedUpBeforeOpen: true, evaluatedTicks: 0, evaluationComplete: false -> measureV4Shadow MUST return null!
+    const outageMarket: V4ShadowMarket = {
+      revision: 'e'.repeat(40),
+      calendar: async () => calendar,
+      dailyOhlc: async () => equityDaily,
+      noiseHistory: async () => ({ dailyRows: noiseDaily, checkpointRows: noiseCheckpoints }),
+      bars: async () => {
+        throw new Error('Alpaca bars outage all day')
+      },
+      shortableAssets: async (symbols) =>
+        makeShortableAssets(symbols, utcInstantFromEpochMillis(outageHarness.getNow())),
+      indications: async () => ({}),
+      quotes: async () => ({}),
+      audit: async () => ({}),
+    }
+    const outageHandlers = v4ShadowHandlers(outageMarket, [defaultV4ShadowVariant])
+    const outageHarness = createV4RestateHarness(outageHandlers, mondaySession.openMs - 30 * minuteMs)
+    await outageHandlers.ensureScheduled(outageHarness.ctx)
+    await outageHarness.runAllScheduled(closeTime(mondaySession) + 25 * minuteMs, 600)
+
+    const outageReceipt = await outageHandlers.dayReceipt(outageHarness.ctx, { session: '2026-12-21' })
+    expect(outageReceipt).not.toBeNull()
+    expect(outageReceipt!.warmedUpBeforeOpen).toBe(true)
+    expect(outageReceipt!.evaluatedTicks).toBe(0)
+    expect(outageReceipt!.evaluationComplete).toBe(false)
+    const auditSession: AuditSession = {
+      date: '2026-12-21',
+      dayStartAt: '2026-12-21T05:00:00.000Z',
+      asOf: '2026-12-21T21:25:00.000Z',
+      calendar: {
+        openAt: utcInstantFromEpochMillis(mondaySession.openMs),
+        closeAt: utcInstantFromEpochMillis(closeTime(mondaySession)),
+      },
+      expectedSession: null,
+      openingEquityMicros: '93000000000',
+      positionMarks: [],
+      openingPositions: [],
+      reconciliation: null,
+      entries: [],
+      orders: [],
+      fills: [],
+      controller: [],
+      market: { quotes: [], bars: [] },
+      postedFeeDebitMicros: '0',
+      pendingFees: 0,
+      missingFillEvents: 0,
+      unverifiedDecisions: 0,
+    }
+    expect(
+      measureV4Shadow(
+        'acct-1',
+        auditSession,
+        { netRealizedMicros: '0', alerts: [] },
+        {
+          strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+          nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
+        },
+        outageReceipt,
+      ),
+    ).toBeNull()
+
+    // 2. Exposure reservation: when a Sleeve 1 QQQ ticket proposes an exit on m=59 (OppositeBandExit)
+    //    AND its gross capacity fills the variant's maxGrossNotionalMicros, evaluateV4ShadowTick MUST keep
+    //    that ticket's exposure reserved so a concurrent entry on the same tick cannot exceed maxGrossNotionalMicros!
+    const query = makeIntradayAlphaTrailingBaselineQuery(v4ShadowCanonicalPolicy, '2026-12-21' as IsoDate)
+    const baseline = Result.getOrThrow(
+      buildTrailingBaseline({
+        sessionDate: query.sessionDate,
+        symbols: query.symbols,
+        noiseAreaSymbols: query.noiseAreaSymbols,
+        lookbackSessions: query.lookbackSessions,
+        minimumSessions: query.minimumSessions,
+        checkpointMinutesFromOpen: query.checkpointMinutesFromOpen!,
+        includePrev2Close: true,
+        dailyRows: [...equityDaily, ...noiseDaily],
+        checkpointRows: noiseCheckpoints,
+      }),
+    )
+    const panel: Record<string, IntradayBar[]> = {}
+    for (const sym of v4AllSymbols) {
+      const base = sym === 'QQQ' ? 500 : sym === 'SMH' ? 250 : sym === 'SPY' ? 600 : 120
+      panel[sym] = Array.from({ length: 70 }, (_, m) => {
+        if (sym === 'QQQ') return barAt(m <= 40 ? 506 : 494)
+        if (sym === 'SMH') return barAt(m >= 59 ? 254 : 250) // SMH breaks out on exact same tick QQQ exits!
+        return barAt(base)
+      })
+    }
+    const tightCapVariant = {
+      ...defaultV4ShadowVariant,
+      id: 'v4-tight-cap',
+      maxGrossNotionalMicros: '35000000000', // Only fits ONE $27.9k ETF position, NOT two!
+    }
+    let j: V4ShadowJournal = {
+      session: '2026-12-21',
+      minutes: 390,
+      openMs: mondaySession.openMs,
+      warmedUpBeforeOpen: true,
+      baselineHash: 'a'.repeat(64),
+      revision: 'e'.repeat(40),
+      lastMinute: 28,
+      evaluatedTicks: 1,
+      barExpected: 20,
+      barMissing: 0,
+      cuts: [],
+      tickets: [],
+      takenSleeve1ByVariant: {},
+      completedTurnsByVariant: {},
+    }
+    const t29 = v4DueTimeForMinute(mondaySession, 29)
+    const mkInd = (m: number, t: number) =>
+      Object.fromEntries(
+        v4AllSymbols.map((sym) => [
+          sym,
+          {
+            at: utcInstantFromEpochMillis(t - 500),
+            bid: panel[sym]![m]!.close * 0.9999,
+            ask: panel[sym]![m]!.close * 1.0001,
+            bidSize: 200,
+            askSize: 200,
+          },
+        ]),
+      )
+    const cut29 = evaluateV4ShadowTick({
+      day: mondaySession,
+      throughMinute: 29,
+      observedAtMs: t29,
+      panel,
+      baseline,
+      indications: mkInd(29, t29),
+      shortableAssets: makeShortableAssets(v4AllSymbols, utcInstantFromEpochMillis(t29)),
+      journal: j,
+      variants: [tightCapVariant],
+    })
+    expect(cut29.entries.map((e) => e.symbol)).toEqual(['QQQ'])
+    j = settleV4ShadowCut(j, cut29, mkInd(29, t29))
+
+    // At m=59: QQQ triggers OPPOSITE_BAND exit AND SMH breaks out simultaneously -> SMH MUST be blocked while QQQ exit is still unsettled!
+    const t59 = v4DueTimeForMinute(mondaySession, 59)
+    const cut59 = evaluateV4ShadowTick({
+      day: mondaySession,
+      throughMinute: 59,
+      observedAtMs: t59,
+      panel,
+      baseline,
+      indications: mkInd(59, t59),
+      shortableAssets: makeShortableAssets(v4AllSymbols, utcInstantFromEpochMillis(t59)),
+      journal: { ...j, lastMinute: 58 },
+      variants: [tightCapVariant],
+    })
+    expect(cut59.exits.some((e) => e.symbol === 'QQQ' && e.reason === 'OPPOSITE_BAND')).toBe(true)
+    expect(cut59.entries.some((e) => e.symbol === 'SMH')).toBe(false)
   })
 })

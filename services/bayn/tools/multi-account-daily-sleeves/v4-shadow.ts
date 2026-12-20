@@ -423,6 +423,7 @@ export interface V4ShadowJournal {
   readonly baselineHash: string
   readonly revision: string
   readonly lastMinute: number
+  readonly evaluatedTicks: number
   readonly barExpected: number
   readonly barMissing: number
   readonly cuts: readonly {
@@ -488,6 +489,8 @@ export interface V4ShadowSessionReceipt {
   readonly policy: string
   readonly revision: string
   readonly warmedUpBeforeOpen: boolean
+  readonly evaluatedTicks: number
+  readonly evaluationComplete: boolean
   readonly auditComplete: boolean
   readonly auditedAt: string
   readonly baselineHash: string
@@ -1082,9 +1085,9 @@ export const evaluateV4ShadowTick = (input: {
   const baseContext = Result.isSuccess(sessionContextResult) ? sessionContextResult.success : null
 
   for (const variant of variants) {
-    const activeVariantTickets = journal.tickets.filter(
-      (t) => t.variantId === variant.id && t.open && !exitingTicketIds.has(t.ticketId),
-    )
+    // Keep exposure reserved for all currently open tickets — including any proposing an exit
+    // on this same tick — until their forward exit quotes actually settle and close them.
+    const activeVariantTickets = journal.tickets.filter((t) => t.variantId === variant.id && t.open)
     const openBySymbol = new Map<string, bigint>()
     let openGrossMicros = 0n
     for (const t of activeVariantTickets) {
@@ -1520,6 +1523,7 @@ export const settleV4ShadowCut = (
   return {
     ...journal,
     lastMinute: cut.minute,
+    evaluatedTicks: journal.evaluatedTicks + 1,
     cuts: [...journal.cuts, { minute: cut.minute, at: cut.at, entries: cut.entries.length, exits: cut.exits.length }],
     tickets: nextTickets,
     takenSleeve1ByVariant: nextTakenSleeve1,
@@ -1698,6 +1702,18 @@ export const finalizeV4ShadowSession = (input: {
     sipQuotes: sortedSipEntries,
   })
 
+  const receiptDay: ShadowSession = {
+    session: journal.session,
+    openMs: journal.openMs,
+    minutes: journal.minutes,
+  }
+  const reachedScheduleEnd = v4NextDueMinute(receiptDay, journal.lastMinute, journal, variants) === null
+  const evaluationComplete =
+    journal.evaluatedTicks > 0 &&
+    journal.barExpected > 0 &&
+    journal.barMissing < journal.barExpected &&
+    reachedScheduleEnd
+
   return {
     schemaVersion: 'bayn.v4-shadow-session-receipt.v1',
     date: journal.session,
@@ -1708,6 +1724,8 @@ export const finalizeV4ShadowSession = (input: {
     policy: v4ShadowPolicy.hash,
     revision: journal.revision,
     warmedUpBeforeOpen: journal.warmedUpBeforeOpen,
+    evaluatedTicks: journal.evaluatedTicks,
+    evaluationComplete,
     auditComplete,
     auditedAt,
     baselineHash: journal.baselineHash,
@@ -1747,6 +1765,8 @@ export const measureV4Shadow = (
       receipt.policy !== v4ShadowPolicy.hash ||
       !receipt.auditComplete ||
       !receipt.warmedUpBeforeOpen ||
+      !receipt.evaluationComplete ||
+      receipt.evaluatedTicks <= 0 ||
       receipt.primary.sip.unresolvedExits > 0 ||
       receipt.primary.iex.unresolvedExits > 0 ||
       receipt.variants.some((variant) => variant.sip.unresolvedExits > 0 || variant.iex.unresolvedExits > 0) ||
@@ -2198,6 +2218,7 @@ export const v4ShadowHandlers = (
           baselineHash,
           revision: market.revision,
           lastMinute: -1,
+          evaluatedTicks: 0,
           barExpected: 0,
           barMissing: 0,
           cuts: [],
@@ -2350,6 +2371,7 @@ export const v4ShadowHandlers = (
         journal = {
           ...journal,
           lastMinute: targetMinute,
+          evaluatedTicks: journal.evaluatedTicks + 1,
         }
       }
       ctx.set(journalKey(day.session), journal)
