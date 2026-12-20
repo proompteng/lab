@@ -1,0 +1,1702 @@
+"""Causal Jev selection & qualification counterfactual replay engine.
+
+Pure-stdlib, exact integer-microdollar implementation matching Bayn's v47/v49
+qualification, composite ranking, BE30 ratchet, post-stop cooldown, and Q4 2026
+equity regulatory fee arithmetic.
+
+Strictly research/diagnostic only. Never executes orders or reads credentials.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import collections
+import hashlib
+import itertools
+import json
+import math
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+MICROS_PER_DOLLAR = 1_000_000
+CENT_MICROS = 10_000
+ATOMS_PER_SHARE = 1_000_000_000
+BPS_SCALE = 10_000
+SCORE_SCALE = 1_000_000
+
+PROTOCOL_V49 = "bayn.jev.protocol.v49"
+PROTOCOL_V47 = "bayn.jev.protocol.v47"
+LONG_PROPOSAL_SCHEMA = "bayn.entry-proposal.v1"
+SHORT_PROPOSAL_SCHEMA = "bayn.equity-short-entry-proposal.v1"
+FEE_SCHEDULE_LABEL = "alpaca-brokerage-effective-dated-2026-10-12"
+
+FLATTEN_BEFORE_CLOSE_MINUTES = 5
+BE30_TRIGGER_BPS = 30
+BE30_BUFFER_BPS = 5
+BE30_LIMIT_SLIPPAGE_BPS = 5
+DEFAULT_POST_STOP_COOLDOWN_MINUTES = 15
+DEFAULT_STRESS_BPS_PER_SIDE = (0, 1, 2, 5)
+COMPOSITE_SCORE_MAXIMUM = 4
+DEFAULT_CONFIRMATION_FLOOR = Decimal("0.70")
+STOP_SUPPORT_STRICT_ABOVE = Decimal("0.50")
+
+# Exact Q4 2026 fee schedule constants (src/strategy/execution-model/fees.ts)
+SEC_SELL_RATE_MILLI_BPS = 206_000  # 0.206 bps * 1_000_000
+TAF_SELL_PER_SHARE_MICROS_STANDARD = 195
+TAF_MAX_PER_ORDER_MICROS = 9_790_000
+CAT_PER_SHARE_MICROS = 3
+
+DATA_LIMITATIONS = (
+    "Five sessions only (Dec 14-18, 2026): strictly in-sample operational diagnostics, no out-of-sample claims.",
+    "Dec 14, 2026 is a partial v49 session (afternoon only, 18:28-20:54 UTC); Dec 14 morning is segregated under v47.",
+    "Live-hold censorship: no entry decision cuts are recorded while the live Paper account held an open position.",
+    "Four v49 rows pass the composite score gate yet carry UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS from unserialized "
+    "verified-stop or deterministic target-obstruction checks.",
+    "1-minute SIP OHLCV bars cannot resolve sub-minute fill/exit sequencing, queue position, "
+    "or live NBBO spread/depth.",
+    "Stop-limit gap-through events carry unmarketability risk where realized losses can exceed the stop-limit collar.",
+)
+
+
+# ---------------------------------------------------------------------------
+# Exact integer & decimal arithmetic helpers
+# ---------------------------------------------------------------------------
+
+
+def ceil_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be positive")
+    return -((-numerator) // denominator)
+
+
+def ceil_to_cent(micros: int) -> int:
+    return ceil_div(micros, CENT_MICROS) * CENT_MICROS
+
+
+def floor_to_cent(micros: int) -> int:
+    return (micros // CENT_MICROS) * CENT_MICROS
+
+
+def round_half_up_div(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise ValueError("denominator must be positive")
+    if numerator >= 0:
+        return (numerator + denominator // 2) // denominator
+    return -((-numerator + denominator // 2) // denominator)
+
+
+def decimal_to_micros_exact(value: Any, label: str = "price") -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise ValueError(f"Invalid numeric value for {label}: {value!r}")
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"Cannot parse decimal for {label}: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Non-finite {label}: {value!r}")
+    scaled = dec * MICROS_PER_DOLLAR
+    rounded = int(scaled)
+    if scaled != rounded:
+        raise ValueError(f"Sub-microdollar precision in {label}: {value!r}")
+    return rounded
+
+
+def units_half_ceil_6(value: float | int | str | Decimal) -> int:
+    """Scale to 10^6 using half-ceil rounding (towards +inf on exact half ties).
+
+    Matches Effect's ``BigDecimal.round(v, { scale: 6, mode: 'half-ceil' })`` in
+    ``services/bayn/src/jev/composite-scoring.ts``.
+    """
+    dec = Decimal(str(value))
+    if not dec.is_finite():
+        raise ValueError(f"Non-finite score value: {value!r}")
+    scaled = dec * SCORE_SCALE
+    floored = math.floor(scaled)
+    frac = scaled - floored
+    if frac >= Decimal("0.5"):
+        return floored + 1
+    return floored
+
+
+def micros_to_usd(micros: int | None, digits: int = 2) -> float | None:
+    if micros is None:
+        return None
+    return round(micros / MICROS_PER_DOLLAR, digits)
+
+
+def parse_utc_timestamp(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError(f"Timestamp must include timezone: {ts!r}")
+    return dt.astimezone(UTC)
+
+
+def minute_epoch(dt: datetime) -> int:
+    return int(dt.timestamp()) // 60
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Protocol arithmetic (v47 / v49 exact parity)
+# ---------------------------------------------------------------------------
+
+
+def has_joint_confirmation(
+    setup_noul: float | Decimal,
+    stop_noul: float | Decimal,
+    floor: Decimal = DEFAULT_CONFIRMATION_FLOOR,
+) -> bool:
+    """Exact parity with ``hasJointConfirmation`` in ``composite-scoring.ts``."""
+    s = Decimal(str(setup_noul))
+    st = Decimal(str(stop_noul))
+    return s >= floor and st > STOP_SUPPORT_STRICT_ABOVE and (s + st) >= (floor * 2)
+
+
+def v47_confirmed(
+    setup_noul: float | Decimal,
+    stop_noul: float | Decimal,
+    floor: Decimal = DEFAULT_CONFIRMATION_FLOOR,
+) -> bool:
+    s = Decimal(str(setup_noul))
+    st = Decimal(str(stop_noul))
+    return s >= floor and st >= floor
+
+
+def composite_rank(
+    *,
+    setup: float | Decimal,
+    stop: float | Decimal,
+    cleanliness: float | Decimal,
+    momentum: float | Decimal,
+    path: float | Decimal,
+    exhaustion: float | Decimal,
+) -> int:
+    """Exact numerator parity with ``compositeRank`` in ``composite-scoring.ts``."""
+    return (
+        COMPOSITE_SCORE_MAXIMUM
+        * (units_half_ceil_6(setup) + units_half_ceil_6(stop) + SCORE_SCALE - units_half_ceil_6(exhaustion))
+        + units_half_ceil_6(cleanliness)
+        + units_half_ceil_6(momentum)
+        + units_half_ceil_6(path)
+    )
+
+
+def calculate_session_fees_micros(
+    *,
+    session_date: str,
+    sell_notional_micros: int,
+    total_shares_both_sides: int,
+    sell_order_shares: Sequence[int] = (),
+) -> dict[str, int]:
+    """Session-aggregated equity regulatory fees matching ``src/strategy/execution-model/fees.ts``."""
+    if sell_notional_micros < 0 or total_shares_both_sides < 0:
+        raise ValueError("Fee inputs must be non-negative")
+    if session_date < "2026-07-01" or session_date >= "2029-01-01":
+        raise ValueError(f"Unsupported equity fee schedule date: {session_date}")
+    taf_per_share = 0 if "2026-10-01" <= session_date < "2027-01-01" else TAF_SELL_PER_SHARE_MICROS_STANDARD
+
+    sec_den = BPS_SCALE * MICROS_PER_DOLLAR * MICROS_PER_DOLLAR
+    sec_num = sell_notional_micros * SEC_SELL_RATE_MILLI_BPS * MICROS_PER_DOLLAR
+    sec_micros = 0 if sec_num == 0 else ceil_div(sec_num, sec_den * CENT_MICROS) * CENT_MICROS
+
+    if taf_per_share == 0:
+        taf_micros = 0
+    else:
+        taf_num = sum(min(sh * taf_per_share, TAF_MAX_PER_ORDER_MICROS) for sh in sell_order_shares)
+        taf_micros = 0 if taf_num == 0 else ceil_div(taf_num, CENT_MICROS) * CENT_MICROS
+
+    cat_num = total_shares_both_sides * CAT_PER_SHARE_MICROS
+    cat_micros = 0 if cat_num == 0 else ceil_div(cat_num, CENT_MICROS) * CENT_MICROS
+    total = sec_micros + taf_micros + cat_micros
+    return {
+        "commission_micros": 0,
+        "sec_micros": sec_micros,
+        "taf_micros": taf_micros,
+        "cat_micros": cat_micros,
+        "total_micros": total,
+    }
+
+
+def stress_cost_micros(turnover_micros: int, stress_bps_per_side: int) -> int:
+    """Round-half-up extra friction for ``stress_bps_per_side`` applied to both legs (turnover)."""
+    if stress_bps_per_side == 0:
+        return 0
+    return round_half_up_div(turnover_micros * stress_bps_per_side, BPS_SCALE)
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Bar:
+    symbol: str
+    minute: int
+    open_micros: int
+    high_micros: int
+    low_micros: int
+    close_micros: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ProposalScores:
+    setup_noul: float
+    stop_noul: float
+    cleanliness: float
+    momentum: float
+    path: float
+    exhaustion: float
+    regime: str
+    composite_rank: int
+    v49_score_pass: bool
+    v47_score_pass: bool
+
+
+@dataclass(frozen=True)
+class Proposal:
+    protocol: str
+    session: str
+    decided: str
+    decided_min: int
+    entry_min: int
+    closes_min: int
+    flatten_min: int
+    source_end_min: int
+    symbol: str
+    side: str  # "LONG" | "SHORT"
+    setup: str
+    schema_version: str
+    shares: int
+    entry_limit_micros: int
+    stop_micros: int
+    stop_limit_micros: int
+    target_micros: int
+    max_hold_minutes: int
+    modeled_gain_micros: int
+    modeled_loss_micros: int
+    target_bps: float
+    stop_bps: float
+    reward_risk: float
+    selected_row: bool
+    rejection: str | None
+    scores: ProposalScores
+    ew_session_return_bps: float | None
+    ew_15m_return_bps: float | None
+
+    @property
+    def v49_accepted(self) -> bool:
+        return self.rejection is None and self.scores.v49_score_pass
+
+    @property
+    def hidden_gate_rejected(self) -> bool:
+        return self.rejection is not None and self.scores.v49_score_pass
+
+
+@dataclass(frozen=True)
+class Cut:
+    protocol: str
+    session: str
+    decided: str
+    decided_min: int
+    entry_min: int
+    closes_min: int
+    rows: tuple[dict[str, Any], ...]
+    proposals: tuple[Proposal, ...]
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    name: str = "primary"
+    entry_fill_mode: str = "limit_or_better"  # or "strict_trade_through_at_limit"
+    stop_fill_mode: str = "stop_price"  # or "stop_limit_conservative"
+    use_be30: bool = True
+    post_stop_cooldown_minutes: int = DEFAULT_POST_STOP_COOLDOWN_MINUTES
+    stress_bps_per_side: tuple[int, ...] = DEFAULT_STRESS_BPS_PER_SIDE
+
+    def __post_init__(self) -> None:
+        if self.entry_fill_mode not in ("limit_or_better", "strict_trade_through_at_limit"):
+            raise ValueError(f"Unsupported entry_fill_mode: {self.entry_fill_mode}")
+        if self.stop_fill_mode not in ("stop_price", "stop_limit_conservative"):
+            raise ValueError(f"Unsupported stop_fill_mode: {self.stop_fill_mode}")
+        if self.post_stop_cooldown_minutes < 0:
+            raise ValueError("post_stop_cooldown_minutes must be non-negative")
+
+
+@dataclass(frozen=True)
+class TradeResult:
+    status: str  # "FILLED" or unfillable/error reason
+    proposal: Proposal
+    entry_min: int | None = None
+    exit_min: int | None = None
+    fill_price_micros: int | None = None
+    exit_price_micros: int | None = None
+    exit_reason: str | None = None
+    be30_armed: bool = False
+    stop_limit_breached_gap: bool = False
+    gross_micros: int | None = None
+    turnover_micros: int | None = None
+    sell_notional_micros: int | None = None
+    reg_fee_approx_micros: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Loading & validation
+# ---------------------------------------------------------------------------
+
+
+def load_ohlcv(path: Path, expected_sha256: str | None = None) -> tuple[str, dict[tuple[str, int], Bar], list[str]]:
+    digest = sha256_file(path)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError(f"OHLCV SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("OHLCV JSON must be a non-empty list of bar objects")
+    bars: dict[tuple[str, int], Bar] = {}
+    symbols_set: set[str] = set()
+    for row in raw:
+        dt = parse_utc_timestamp(row["at"])
+        epoch_sec = int(dt.timestamp())
+        if epoch_sec % 60 != 0 or dt.microsecond != 0:
+            raise ValueError(f"OHLCV bar not aligned to exact minute: {row['at']}")
+        m = epoch_sec // 60
+        sym = str(row["symbol"])
+        key = (sym, m)
+        if key in bars:
+            raise ValueError(f"Duplicate OHLCV bar for {sym} at {row['at']}")
+        o = decimal_to_micros_exact(row["open"], "open")
+        h = decimal_to_micros_exact(row["high"], "high")
+        lo = decimal_to_micros_exact(row["low"], "low")
+        c = decimal_to_micros_exact(row["close"], "close")
+        vol = int(row["volume"])
+        if min(o, h, lo, c) <= 0 or lo > h or vol < 0:
+            raise ValueError(f"Invalid OHLCV values for {sym} at {row['at']}")
+        bars[key] = Bar(symbol=sym, minute=m, open_micros=o, high_micros=h, low_micros=lo, close_micros=c, volume=vol)
+        symbols_set.add(sym)
+    return digest, bars, sorted(symbols_set)
+
+
+def _compute_causal_tape_features(
+    bars: Mapping[tuple[str, int], Bar],
+    universe: Sequence[str],
+    session: str,
+    last_completed_min: int,
+    decided_min: int,
+    entry_min: int,
+) -> tuple[float | None, float | None]:
+    if not (last_completed_min < decided_min < entry_min):
+        raise ValueError(
+            f"Causality violation: last_completed_min={last_completed_min}, "
+            f"decided_min={decided_min}, entry_min={entry_min}"
+        )
+    # Regular-hours open for Dec 2026 (EST = UTC-5) is 14:30 UTC
+    session_open_dt = parse_utc_timestamp(f"{session}T14:30:00Z")
+    open_min = minute_epoch(session_open_dt)
+    if last_completed_min < open_min:
+        return None, None
+
+    sess_rets: list[float] = []
+    ret15_list: list[float] = []
+    m15 = last_completed_min - 15
+    for sym in universe:
+        b_now = bars.get((sym, last_completed_min))
+        if b_now is None:
+            continue
+        b_open = bars.get((sym, open_min))
+        if b_open is not None and b_open.open_micros > 0:
+            sess_rets.append((b_now.close_micros - b_open.open_micros) / b_open.open_micros * BPS_SCALE)
+        if m15 >= open_min:
+            b_prev = bars.get((sym, m15))
+            if b_prev is not None and b_prev.close_micros > 0:
+                ret15_list.append((b_now.close_micros - b_prev.close_micros) / b_prev.close_micros * BPS_SCALE)
+    ew_sess = (sum(sess_rets) / len(sess_rets)) if sess_rets else None
+    ew_15m = (sum(ret15_list) / len(ret15_list)) if ret15_list else None
+    return ew_sess, ew_15m
+
+
+def _parse_proposal_scores(answers: Mapping[str, Any], setup: str) -> ProposalScores:
+    prefix = f"equity_{setup.lower()}"
+    s = float(answers[f"{prefix}_confirmed"]["noul"])
+    st = float(answers[f"{prefix}_stop_invalidates"]["noul"])
+    cl = float(answers[f"{prefix}_setup_cleanliness"]["score"])
+    mo = float(answers[f"{prefix}_momentum_conviction"]["score"])
+    pa = float(answers[f"{prefix}_path_clarity"]["score"])
+    regime_ans = answers["intraday_regime"]
+    ex = float(regime_ans["probabilities"]["exhaustion_reversal"])
+    regime = str(regime_ans["choice"])
+    cr = composite_rank(setup=s, stop=st, cleanliness=cl, momentum=mo, path=pa, exhaustion=ex)
+    return ProposalScores(
+        setup_noul=s,
+        stop_noul=st,
+        cleanliness=cl,
+        momentum=mo,
+        path=pa,
+        exhaustion=ex,
+        regime=regime,
+        composite_rank=cr,
+        v49_score_pass=has_joint_confirmation(s, st),
+        v47_score_pass=v47_confirmed(s, st),
+    )
+
+
+def _build_proposal(
+    row: Mapping[str, Any],
+    p: Mapping[str, Any],
+    bars: Mapping[tuple[str, int], Bar],
+    universe: Sequence[str],
+    tape_cache: dict[tuple[str, int, int, int], tuple[float | None, float | None]],
+) -> Proposal:
+    schema_version = str(p["schemaVersion"])
+    sym = str(row["symbol"])
+    if str(p["symbol"]) != sym:
+        raise ValueError(f"Proposal symbol {p['symbol']} mismatches row symbol {sym}")
+    funding = p["funding"]
+    qty_atoms = int(funding["maximumQuantityAtoms"])
+    if qty_atoms <= 0 or qty_atoms % ATOMS_PER_SHARE != 0:
+        raise ValueError(f"Expected positive whole equity shares, got {qty_atoms} atoms")
+    shares = qty_atoms // ATOMS_PER_SHARE
+
+    stop_micros = int(p["stopPriceMicros"])
+    stop_limit_micros = int(p["stopLimitPriceMicros"])
+    target_micros = int(p["profitLimitPriceMicros"])
+
+    if schema_version == LONG_PROPOSAL_SCHEMA:
+        side = "LONG"
+        entry_micros = int(p["maximumEntryPriceMicros"])
+        if not (stop_limit_micros <= stop_micros < entry_micros < target_micros):
+            raise ValueError(f"Invalid LONG price ordering on {sym} at {row['decided']}")
+        acq = int(funding["acquisitionCostMicros"])
+        modeled_gain = int(funding["estimatedTargetNetMicros"]) - acq
+        modeled_loss = acq - int(funding["estimatedStopNetMicros"])
+        target_bps = (target_micros - entry_micros) / entry_micros * BPS_SCALE
+        stop_bps = (entry_micros - stop_micros) / entry_micros * BPS_SCALE
+    elif schema_version == SHORT_PROPOSAL_SCHEMA:
+        side = "SHORT"
+        entry_micros = int(p["minimumEntryPriceMicros"])
+        if not (target_micros < entry_micros < stop_micros <= stop_limit_micros):
+            raise ValueError(f"Invalid SHORT price ordering on {sym} at {row['decided']}")
+        modeled_gain = int(funding["estimatedTargetPnlMicros"])
+        modeled_loss = -int(funding["estimatedStopPnlMicros"])
+        target_bps = (entry_micros - target_micros) / entry_micros * BPS_SCALE
+        stop_bps = (stop_micros - entry_micros) / entry_micros * BPS_SCALE
+    else:
+        raise ValueError(f"Unsupported proposal schema: {schema_version}")
+
+    if modeled_gain <= 0 or modeled_loss <= 0:
+        raise ValueError(f"Non-positive modeled gain/loss on {sym} at {row['decided']}")
+
+    dec_dt = parse_utc_timestamp(str(row["decided"]))
+    closes_dt = parse_utc_timestamp(str(row["closes"]))
+    src_end_dt = parse_utc_timestamp(str(p["sourceEndAt"]))
+    dec_min = minute_epoch(dec_dt)
+    # Never trade inside the partial decision candle.
+    entry_min = dec_min + 1
+    closes_min = minute_epoch(closes_dt)
+    flatten_min = closes_min - FLATTEN_BEFORE_CLOSE_MINUTES
+    src_end_min = minute_epoch(src_end_dt)
+    last_completed_min = src_end_min - 1
+    if last_completed_min >= dec_min:
+        # Fallback to strictly prior bar before the decision candle if sourceEndAt aligns to dec_min+1
+        last_completed_min = dec_min - 1
+
+    cache_key = (str(row["session"]), last_completed_min, dec_min, entry_min)
+    if cache_key not in tape_cache:
+        tape_cache[cache_key] = _compute_causal_tape_features(
+            bars, universe, str(row["session"]), last_completed_min, dec_min, entry_min
+        )
+    ew_sess, ew_15m = tape_cache[cache_key]
+
+    setup = str(p["source"]["setup"])
+    answers = row["answers"]
+    if not isinstance(answers, Mapping):
+        raise ValueError(f"Proposal present without Jev answers on {sym} at {row['decided']}")
+    scores = _parse_proposal_scores(answers, setup)
+
+    return Proposal(
+        protocol=str(row["protocol"]),
+        session=str(row["session"]),
+        decided=str(row["decided"]),
+        decided_min=dec_min,
+        entry_min=entry_min,
+        closes_min=closes_min,
+        flatten_min=flatten_min,
+        source_end_min=src_end_min,
+        symbol=sym,
+        side=side,
+        setup=setup,
+        schema_version=schema_version,
+        shares=shares,
+        entry_limit_micros=entry_micros,
+        stop_micros=stop_micros,
+        stop_limit_micros=stop_limit_micros,
+        target_micros=target_micros,
+        max_hold_minutes=int(p["maximumHoldingMinutes"]),
+        modeled_gain_micros=modeled_gain,
+        modeled_loss_micros=modeled_loss,
+        target_bps=target_bps,
+        stop_bps=stop_bps,
+        reward_risk=modeled_gain / modeled_loss,
+        selected_row=bool(row["selected"]),
+        rejection=None if row["rejection"] is None else str(row["rejection"]),
+        scores=scores,
+        ew_session_return_bps=ew_sess,
+        ew_15m_return_bps=ew_15m,
+    )
+
+
+def load_decisions(
+    path: Path,
+    bars: Mapping[tuple[str, int], Bar],
+    universe: Sequence[str],
+    expected_sha256: str | None = None,
+) -> tuple[str, dict[str, list[Cut]]]:
+    digest = sha256_file(path)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError(f"Decisions SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            grouped[(str(row["protocol"]), str(row["session"]), str(row["decided"]))].append(row)
+
+    tape_cache: dict[tuple[str, int, int, int], tuple[float | None, float | None]] = {}
+    by_protocol: dict[str, list[Cut]] = collections.defaultdict(list)
+    for (proto, sess, decided), crows in sorted(grouped.items()):
+        syms = [str(r["symbol"]) for r in crows]
+        if len(syms) != len(set(syms)):
+            raise ValueError(f"Duplicate symbol in cut {proto} {sess} {decided}")
+        if len(syms) != 10:
+            raise ValueError(f"Expected 10 symbols per cut, got {len(syms)} in {proto} {sess} {decided}")
+        if sum(1 for r in crows if r["selected"]) > 1:
+            raise ValueError(f"Multiple selected symbols in cut {proto} {sess} {decided}")
+        dec_dt = parse_utc_timestamp(decided)
+        dec_min = minute_epoch(dec_dt)
+        closes_min = minute_epoch(parse_utc_timestamp(str(crows[0]["closes"])))
+        props: list[Proposal] = []
+        for r in crows:
+            if r["visualStatus"] == "READY" and r["proposals"]:
+                for p in r["proposals"]:
+                    props.append(_build_proposal(r, p, bars, universe, tape_cache))
+        by_protocol[proto].append(
+            Cut(
+                protocol=proto,
+                session=sess,
+                decided=decided,
+                decided_min=dec_min,
+                entry_min=dec_min + 1,
+                closes_min=closes_min,
+                rows=tuple(crows),
+                proposals=tuple(props),
+            )
+        )
+    return digest, dict(by_protocol)
+
+
+# ---------------------------------------------------------------------------
+# Ranking & exact protocol selection reproduction
+# ---------------------------------------------------------------------------
+
+
+def tie_break_key(p: Proposal, primary_desc: float | int) -> tuple[Any, ...]:
+    """Exact tie-break matching ``compareSupportedEntryCandidates`` in ``src/jev/decision.ts``."""
+    structural_support = min(p.scores.setup_noul, p.scores.stop_noul)
+    return (-primary_desc, -structural_support, p.modeled_loss_micros, p.symbol, p.setup)
+
+
+def ev_proxy_score(p: Proposal) -> float:
+    prob = (p.scores.setup_noul + p.scores.stop_noul) / 2.0
+    return prob * p.modeled_gain_micros - (1.0 - prob) * p.modeled_loss_micros
+
+
+def reproduce_selection(cuts: Sequence[Cut], protocol: str) -> dict[str, Any]:
+    matched = 0
+    mismatches: list[dict[str, Any]] = []
+    hidden_gate_rows: list[dict[str, Any]] = []
+    multi_symbol_accepted_cuts = 0
+
+    for cut in cuts:
+        actual = [str(r["symbol"]) for r in cut.rows if r["selected"]]
+        if protocol == PROTOCOL_V49:
+            accepted = [p for p in cut.proposals if p.v49_accepted]
+            for p in cut.proposals:
+                if p.hidden_gate_rejected:
+                    hidden_gate_rows.append(
+                        {
+                            "session": p.session,
+                            "decided": p.decided,
+                            "symbol": p.symbol,
+                            "side": p.side,
+                            "setup": p.setup,
+                            "setup_noul": p.scores.setup_noul,
+                            "stop_noul": p.scores.stop_noul,
+                            "rejection": p.rejection,
+                        }
+                    )
+        else:
+            accepted = [p for p in cut.proposals if p.rejection is None and p.scores.v47_score_pass]
+        distinct_syms = {p.symbol for p in accepted}
+        if len(distinct_syms) >= 2:
+            multi_symbol_accepted_cuts += 1
+        if accepted:
+            best = min(accepted, key=lambda p: tie_break_key(p, p.scores.composite_rank))
+            predicted = [best.symbol]
+        else:
+            predicted = []
+        if predicted == actual:
+            matched += 1
+        else:
+            mismatches.append(
+                {
+                    "session": cut.session,
+                    "decided": cut.decided,
+                    "actual": actual,
+                    "predicted": predicted,
+                }
+            )
+    return {
+        "protocol": protocol,
+        "total_cuts": len(cuts),
+        "matched_cuts": matched,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+        "multi_symbol_accepted_cuts": multi_symbol_accepted_cuts,
+        "hidden_gate_rejected_count": len(hidden_gate_rows),
+        "hidden_gate_rejected_rows": hidden_gate_rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Causal conservative fill & exit simulator (exact integer micros)
+# ---------------------------------------------------------------------------
+
+
+def _be30_update(fill_micros: int, side: str, cur_stop: int, cur_stop_limit: int) -> tuple[int, int, bool]:
+    """Compute BE30 tightened stop/stop-limit matching ``src/execution/be30.ts``."""
+    cost_buffer = ceil_div(fill_micros * BE30_BUFFER_BPS, BPS_SCALE)
+    if side == "LONG":
+        new_stop = ceil_to_cent(fill_micros + cost_buffer)
+        if new_stop > cur_stop:
+            new_stop_limit = floor_to_cent((new_stop * (BPS_SCALE - BE30_LIMIT_SLIPPAGE_BPS)) // BPS_SCALE)
+            return new_stop, min(new_stop_limit, new_stop), True
+    else:
+        new_stop = floor_to_cent(fill_micros - cost_buffer)
+        if new_stop < cur_stop:
+            new_stop_limit = ceil_to_cent(ceil_div(new_stop * (BPS_SCALE + BE30_LIMIT_SLIPPAGE_BPS), BPS_SCALE))
+            return new_stop, max(new_stop_limit, new_stop), True
+    return cur_stop, cur_stop_limit, False
+
+
+def _stop_exit_price(bar: Bar, side: str, cur_stop: int, cur_stop_limit: int, mode: str) -> int:
+    if mode == "stop_price":
+        return cur_stop
+    # stop_limit_conservative: fill at worse price inside [stop_limit, stop] (LONG) / [stop, stop_limit] (SHORT)
+    if side == "LONG":
+        if bar.low_micros <= cur_stop_limit:
+            return cur_stop_limit
+        return min(cur_stop, max(bar.low_micros, cur_stop_limit))
+    if bar.high_micros >= cur_stop_limit:
+        return cur_stop_limit
+    return max(cur_stop, min(bar.high_micros, cur_stop_limit))
+
+
+def simulate_proposal(
+    proposal: Proposal,
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> TradeResult:
+    """Simulate a single proposal conservatively with integer microdollars."""
+    m_entry = proposal.entry_min
+    m_flatten = proposal.flatten_min
+    if m_entry >= m_flatten:
+        return TradeResult(status="PAST_CUTOFF", proposal=proposal)
+    entry_bar = bars.get((proposal.symbol, m_entry))
+    if entry_bar is None:
+        return TradeResult(status="MISSING_ENTRY_BAR", proposal=proposal)
+    if entry_bar.volume < proposal.shares:
+        return TradeResult(status="INSUFFICIENT_VOLUME", proposal=proposal)
+
+    limit = proposal.entry_limit_micros
+    if proposal.side == "LONG":
+        if cfg.entry_fill_mode == "strict_trade_through_at_limit":
+            if entry_bar.low_micros >= limit:
+                return TradeResult(status="UNFILLABLE", proposal=proposal)
+            fill_px = limit
+        else:
+            if entry_bar.low_micros > limit:
+                return TradeResult(status="UNFILLABLE", proposal=proposal)
+            fill_px = min(entry_bar.open_micros, limit)
+    else:
+        if cfg.entry_fill_mode == "strict_trade_through_at_limit":
+            if entry_bar.high_micros <= limit:
+                return TradeResult(status="UNFILLABLE", proposal=proposal)
+            fill_px = limit
+        else:
+            if entry_bar.high_micros < limit:
+                return TradeResult(status="UNFILLABLE", proposal=proposal)
+            fill_px = max(entry_bar.open_micros, limit)
+
+    cur_stop = proposal.stop_micros
+    cur_stop_limit = proposal.stop_limit_micros
+    be30_armed = False
+    gap_through_limit = False
+    m_max_exit = min(m_entry + proposal.max_hold_minutes, m_flatten)
+
+    exit_px: int | None = None
+    exit_min: int | None = None
+    exit_reason: str | None = None
+
+    for m in range(m_entry, m_max_exit + 1):
+        bar = bars.get((proposal.symbol, m))
+        if bar is None:
+            return TradeResult(status="UNPRICED_MISSING_BAR", proposal=proposal)
+        is_entry_bar = m == m_entry
+
+        if m == m_max_exit:
+            exit_px = bar.open_micros
+            exit_min = m
+            exit_reason = "FLATTEN_CLOSE" if m_max_exit == m_flatten else "MAX_HOLD"
+            break
+
+        if proposal.side == "LONG":
+            # 1. Open gap through stop (post-entry bars only)
+            if not is_entry_bar and bar.open_micros <= cur_stop:
+                exit_px = min(bar.open_micros, cur_stop)
+                gap_through_limit = bar.open_micros < cur_stop_limit
+                exit_min = m
+                exit_reason = "BE30_STOP_GAP" if be30_armed else "STOP_GAP"
+                break
+            # 2. Intrabar stop BEFORE target (conservative ambiguous fill; also active on entry bar)
+            if bar.low_micros <= cur_stop:
+                exit_px = _stop_exit_price(bar, "LONG", cur_stop, cur_stop_limit, cfg.stop_fill_mode)
+                exit_min = m
+                exit_reason = "BE30_STOP" if be30_armed else "STOP"
+                break
+            # 3. Target NEVER credited on entry bar
+            if not is_entry_bar and bar.high_micros >= proposal.target_micros:
+                exit_px = max(bar.open_micros, proposal.target_micros)
+                exit_min = m
+                exit_reason = "TARGET"
+                break
+            # 4. Causal BE30 ratchet arms ONLY after a completed full post-fill bar
+            if cfg.use_be30 and not is_entry_bar and not be30_armed:
+                trigger = ceil_div(fill_px * (BPS_SCALE + BE30_TRIGGER_BPS), BPS_SCALE)
+                if bar.high_micros >= trigger:
+                    cur_stop, cur_stop_limit, armed = _be30_update(fill_px, "LONG", cur_stop, cur_stop_limit)
+                    be30_armed = be30_armed or armed
+        else:
+            if not is_entry_bar and bar.open_micros >= cur_stop:
+                exit_px = max(bar.open_micros, cur_stop)
+                gap_through_limit = bar.open_micros > cur_stop_limit
+                exit_min = m
+                exit_reason = "BE30_STOP_GAP" if be30_armed else "STOP_GAP"
+                break
+            if bar.high_micros >= cur_stop:
+                exit_px = _stop_exit_price(bar, "SHORT", cur_stop, cur_stop_limit, cfg.stop_fill_mode)
+                exit_min = m
+                exit_reason = "BE30_STOP" if be30_armed else "STOP"
+                break
+            if not is_entry_bar and bar.low_micros <= proposal.target_micros:
+                exit_px = min(bar.open_micros, proposal.target_micros)
+                exit_min = m
+                exit_reason = "TARGET"
+                break
+            if cfg.use_be30 and not is_entry_bar and not be30_armed:
+                trigger = (fill_px * (BPS_SCALE - BE30_TRIGGER_BPS)) // BPS_SCALE
+                if bar.low_micros <= trigger:
+                    cur_stop, cur_stop_limit, armed = _be30_update(fill_px, "SHORT", cur_stop, cur_stop_limit)
+                    be30_armed = be30_armed or armed
+
+    assert exit_px is not None and exit_min is not None and exit_reason is not None
+    sgn = 1 if proposal.side == "LONG" else -1
+    gross = sgn * (exit_px - fill_px) * proposal.shares
+    turnover = (fill_px + exit_px) * proposal.shares
+    sell_notional = (exit_px if proposal.side == "LONG" else fill_px) * proposal.shares
+    approx_fees = calculate_session_fees_micros(
+        session_date=proposal.session,
+        sell_notional_micros=sell_notional,
+        total_shares_both_sides=2 * proposal.shares,
+        sell_order_shares=(proposal.shares,),
+    )["total_micros"]
+    return TradeResult(
+        status="FILLED",
+        proposal=proposal,
+        entry_min=m_entry,
+        exit_min=exit_min,
+        fill_price_micros=fill_px,
+        exit_price_micros=exit_px,
+        exit_reason=exit_reason,
+        be30_armed=be30_armed,
+        stop_limit_breached_gap=gap_through_limit,
+        gross_micros=gross,
+        turnover_micros=turnover,
+        sell_notional_micros=sell_notional,
+        reg_fee_approx_micros=approx_fees,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Policy replay, session aggregation, bootstrap & LOSO
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PolicySpec:
+    name: str
+    description: str
+    predicate: Callable[[Proposal], bool]
+    rank_key: Callable[[Proposal], tuple[Any, ...]]
+
+
+def build_policies(protocol: str) -> list[PolicySpec]:
+    if protocol == PROTOCOL_V49:
+        accepted_pred = lambda p: p.v49_accepted  # noqa: E731
+        score_pred = lambda p: p.scores.v49_score_pass  # noqa: E731
+    else:
+        accepted_pred = lambda p: p.rejection is None and p.scores.v47_score_pass  # noqa: E731
+        score_pred = lambda p: p.scores.v47_score_pass  # noqa: E731
+
+    cr_key = lambda p: tie_break_key(p, p.scores.composite_rank)  # noqa: E731
+    gain_key = lambda p: tie_break_key(p, p.modeled_gain_micros)  # noqa: E731
+    rr_key = lambda p: tie_break_key(p, p.reward_risk)  # noqa: E731
+    ev_key = lambda p: tie_break_key(p, ev_proxy_score(p))  # noqa: E731
+    worst_cr_key = lambda p: (p.scores.composite_rank, p.symbol, p.setup)  # noqa: E731
+
+    tape_aligned = lambda p: (  # noqa: E731
+        p.ew_session_return_bps is not None
+        and (
+            (p.side == "LONG" and p.ew_session_return_bps >= 0.0)
+            or (p.side == "SHORT" and p.ew_session_return_bps < 0.0)
+        )
+    )
+
+    return [
+        PolicySpec(
+            "actual_recorded",
+            "Recorded selected==True winning qualified proposal",
+            lambda p: p.selected_row and accepted_pred(p),
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_reproduced", "Reproduced rejection==None & score gate + composite_rank", accepted_pred, cr_key
+        ),
+        PolicySpec("accepted_rank_gain_usd", "Accepted pool ranked by modeled gain USD", accepted_pred, gain_key),
+        PolicySpec("accepted_rank_rr", "Accepted pool ranked by modeled reward/risk ratio", accepted_pred, rr_key),
+        PolicySpec("accepted_rank_ev_proxy", "Accepted pool ranked by mean-support EV proxy", accepted_pred, ev_key),
+        PolicySpec(
+            "accepted_rank_worst",
+            "Accepted pool lowest composite_rank (multi-symbol lower bound)",
+            accepted_pred,
+            worst_cr_key,
+        ),
+        PolicySpec(
+            "accepted_long_only",
+            "Accepted pool, LONG proposals only",
+            lambda p: accepted_pred(p) and p.side == "LONG",
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_rr_ge_050",
+            "Accepted pool, R:R >= 0.50 (v51 floor50)",
+            lambda p: accepted_pred(p) and p.reward_risk >= 0.50,
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_long_rr_ge_050",
+            "Accepted pool, LONG & R:R >= 0.50",
+            lambda p: accepted_pred(p) and p.side == "LONG" and p.reward_risk >= 0.50,
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_long_tgt_ge_10bp",
+            "Accepted pool, LONG & target >= 10 bps",
+            lambda p: accepted_pred(p) and p.side == "LONG" and p.target_bps >= 10.0,
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_support_recovery_only",
+            "Accepted pool, SUPPORT_RECOVERY only",
+            lambda p: accepted_pred(p) and p.setup == "SUPPORT_RECOVERY",
+            cr_key,
+        ),
+        PolicySpec(
+            "accepted_tape_aligned",
+            "Accepted pool, causal EW session return aligned",
+            lambda p: accepted_pred(p) and tape_aligned(p),
+            cr_key,
+        ),
+        PolicySpec("score_gate_only", "Score gate without hidden obstruction/stop verification", score_pred, cr_key),
+        PolicySpec(
+            "all_funded_composite_rank", "All funded proposals (no Jev gate), composite_rank", lambda _p: True, cr_key
+        ),
+        PolicySpec(
+            "all_funded_long_composite_rank",
+            "All funded LONG proposals (no Jev gate), composite_rank",
+            lambda p: p.side == "LONG",
+            cr_key,
+        ),
+        PolicySpec(
+            "all_funded_long_rr_ge_100",
+            "All funded LONG proposals with R:R >= 1.00",
+            lambda p: p.side == "LONG" and p.reward_risk >= 1.00,
+            cr_key,
+        ),
+        PolicySpec(
+            "all_funded_tape_aligned_rr_ge_050",
+            "All funded, causal tape aligned & R:R >= 0.50",
+            lambda p: tape_aligned(p) and p.reward_risk >= 0.50,
+            cr_key,
+        ),
+        PolicySpec(
+            "relaxed_jev_65_long",
+            "Relaxed gate (setup>=0.65, stop>0.50, mean>=0.65), LONG only",
+            lambda p: p.side == "LONG"
+            and Decimal(str(p.scores.setup_noul)) >= Decimal("0.65")
+            and Decimal(str(p.scores.stop_noul)) > STOP_SUPPORT_STRICT_ABOVE
+            and (Decimal(str(p.scores.setup_noul)) + Decimal(str(p.scores.stop_noul))) >= Decimal("1.30"),
+            cr_key,
+        ),
+    ]
+
+
+def _max_drawdown_micros(daily_nets: Sequence[int]) -> int:
+    equity = 0
+    peak = 0
+    max_dd = 0
+    for val in daily_nets:
+        equity += val
+        if equity > peak:
+            peak = equity
+        dd = peak - equity
+        if dd > max_dd:
+            max_dd = dd
+    return max_dd
+
+
+def _breakeven_bps(net0_micros: int, turnover_micros: int) -> float | None:
+    if turnover_micros <= 0:
+        return None
+    return round((net0_micros * BPS_SCALE) / turnover_micros, 3)
+
+
+def replay_policy(
+    cuts: Sequence[Cut],
+    sessions: Sequence[str],
+    policy: PolicySpec,
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> dict[str, Any]:
+    """Chronological 1-slot replay across all sessions (preserving zero-trade sessions)."""
+    cuts_by_session: dict[str, list[Cut]] = {s: [] for s in sessions}
+    for cut in cuts:
+        cuts_by_session[cut.session].append(cut)
+
+    stop_reasons = {"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
+    per_session: list[dict[str, Any]] = []
+    all_trades: list[TradeResult] = []
+    unpriced_exits = 0
+    total_slot_occupied = 0
+    total_cooldown_blocked = 0
+    total_unfillable: collections.Counter[str] = collections.Counter()
+    exit_reasons: collections.Counter[str] = collections.Counter()
+
+    for sess in sessions:
+        busy_until = -1
+        cooldown_until: dict[tuple[str, str], int] = {}
+        trades: list[TradeResult] = []
+        sess_slot_occupied = 0
+        sess_cooldown_blocked = 0
+        sess_unfill: collections.Counter[str] = collections.Counter()
+        sess_unpriced = 0
+
+        for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
+            if cut.entry_min <= busy_until:
+                if any(policy.predicate(p) for p in cut.proposals):
+                    sess_slot_occupied += 1
+                continue
+            eligible: list[Proposal] = []
+            blocked_by_cd = False
+            for p in cut.proposals:
+                if not policy.predicate(p):
+                    continue
+                if cfg.post_stop_cooldown_minutes > 0 and cooldown_until.get((p.symbol, p.side), -1) > cut.entry_min:
+                    blocked_by_cd = True
+                    continue
+                eligible.append(p)
+            if not eligible:
+                if blocked_by_cd:
+                    sess_cooldown_blocked += 1
+                continue
+            chosen = min(eligible, key=policy.rank_key)
+            res = simulate_proposal(chosen, bars, cfg)
+            if res.status == "FILLED":
+                trades.append(res)
+                all_trades.append(res)
+                assert res.exit_min is not None and res.exit_reason is not None
+                busy_until = res.exit_min
+                exit_reasons[res.exit_reason] += 1
+                if cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
+                    cooldown_until[(chosen.symbol, chosen.side)] = res.exit_min + cfg.post_stop_cooldown_minutes
+            elif res.status == "UNPRICED_MISSING_BAR":
+                sess_unpriced += 1
+                unpriced_exits += 1
+                sess_unfill[res.status] += 1
+            else:
+                sess_unfill[res.status] += 1
+
+        total_slot_occupied += sess_slot_occupied
+        total_cooldown_blocked += sess_cooldown_blocked
+        total_unfillable.update(sess_unfill)
+
+        gross = sum(t.gross_micros for t in trades if t.gross_micros is not None)
+        turnover = sum(t.turnover_micros for t in trades if t.turnover_micros is not None)
+        sell_notional = sum(t.sell_notional_micros for t in trades if t.sell_notional_micros is not None)
+        sell_shares = [t.proposal.shares for t in trades]
+        fees = calculate_session_fees_micros(
+            session_date=sess,
+            sell_notional_micros=sell_notional,
+            total_shares_both_sides=2 * sum(sell_shares),
+            sell_order_shares=sell_shares,
+        )
+        complete = sess_unpriced == 0
+        net_by_bps = {
+            str(bps): (gross - fees["total_micros"] - stress_cost_micros(turnover, bps)) if complete else None
+            for bps in cfg.stress_bps_per_side
+        }
+        per_session.append(
+            {
+                "session": sess,
+                "trades_filled": len(trades),
+                "wins": sum(1 for t in trades if (t.gross_micros or 0) > 0),
+                "losses": sum(1 for t in trades if (t.gross_micros or 0) < 0),
+                "unfillable_counts": dict(sess_unfill),
+                "slot_occupied_skips": sess_slot_occupied,
+                "cooldown_skips": sess_cooldown_blocked,
+                "stop_limit_gap_through_count": sum(1 for t in trades if t.stop_limit_breached_gap),
+                "gross_micros": gross if complete else None,
+                "gross_usd": micros_to_usd(gross) if complete else None,
+                "reg_fees_micros": fees["total_micros"],
+                "reg_fees_usd": micros_to_usd(fees["total_micros"]),
+                "fee_breakdown_micros": fees,
+                "turnover_micros": turnover,
+                "turnover_usd": micros_to_usd(turnover),
+                "net_micros_by_stress_bps": net_by_bps,
+                "net_usd_by_stress_bps": {k: micros_to_usd(v) for k, v in net_by_bps.items()},
+                "complete_net_available": complete,
+            }
+        )
+
+    complete_all = unpriced_exits == 0
+    n_sessions = len(sessions)
+    active_sessions = sum(1 for s in per_session if s["trades_filled"] > 0)
+    n_trades = len(all_trades)
+    wins = sum(1 for t in all_trades if (t.gross_micros or 0) > 0)
+    losses = sum(1 for t in all_trades if (t.gross_micros or 0) < 0)
+    total_gross = sum(t.gross_micros for t in all_trades if t.gross_micros is not None)
+    total_turnover = sum(t.turnover_micros for t in all_trades if t.turnover_micros is not None)
+    total_reg_fees = sum(s["reg_fees_micros"] for s in per_session)
+
+    # Single-trade approximate net1bp for delete-best-trade concentration check
+    trade_net1_list = [
+        (t.gross_micros or 0) - (t.reg_fee_approx_micros or 0) - stress_cost_micros(t.turnover_micros or 0, 1)
+        for t in all_trades
+    ]
+    best_trade_net1 = max(trade_net1_list) if trade_net1_list else None
+
+    by_stress: dict[str, Any] = {}
+    for bps in cfg.stress_bps_per_side:
+        key = str(bps)
+        if not complete_all:
+            by_stress[key] = {"complete_net_available": False}
+            continue
+        daily = [int(s["net_micros_by_stress_bps"][key]) for s in per_session]
+        total_net = sum(daily)
+        best_sess = max(daily) if daily else 0
+        worst_sess = min(daily) if daily else 0
+        by_stress[key] = {
+            "complete_net_available": True,
+            "total_net_micros": total_net,
+            "total_net_usd": micros_to_usd(total_net),
+            "mean_daily_net_micros": round(total_net / n_sessions) if n_sessions else None,
+            "mean_daily_net_usd": round((total_net / n_sessions) / MICROS_PER_DOLLAR, 2) if n_sessions else None,
+            "positive_sessions": sum(1 for v in daily if v > 0),
+            "sessions_ge_500": sum(1 for v in daily if v >= 500 * MICROS_PER_DOLLAR),
+            "sessions_gt_1000": sum(1 for v in daily if v > 1000 * MICROS_PER_DOLLAR),
+            "best_session_usd": micros_to_usd(best_sess) if daily else None,
+            "worst_session_usd": micros_to_usd(worst_sess) if daily else None,
+            "max_drawdown_usd": micros_to_usd(_max_drawdown_micros(daily)),
+            "delete_best_session_net_usd": micros_to_usd(total_net - best_sess) if n_sessions >= 2 else None,
+            "daily_net_micros": daily,
+        }
+
+    net0_total = by_stress.get("0", {}).get("total_net_micros")
+    delete_best_trade_net1 = (
+        micros_to_usd(by_stress["1"]["total_net_micros"] - best_trade_net1)
+        if complete_all and "1" in by_stress and best_trade_net1 is not None
+        else None
+    )
+
+    return {
+        "name": policy.name,
+        "description": policy.description,
+        "fee_schedule_label": FEE_SCHEDULE_LABEL,
+        "config_name": cfg.name,
+        "complete_net_available": complete_all,
+        "sessions": n_sessions,
+        "active_sessions": active_sessions,
+        "zero_trade_sessions": n_sessions - active_sessions,
+        "trades_filled": n_trades,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / n_trades, 4) if n_trades else None,
+        "unfillable_counts": dict(total_unfillable),
+        "unfillable_total": sum(total_unfillable.values()),
+        "slot_occupied_skips": total_slot_occupied,
+        "cooldown_skips": total_cooldown_blocked,
+        "stop_limit_gap_through_count": sum(1 for t in all_trades if t.stop_limit_breached_gap),
+        "exit_reasons": dict(exit_reasons),
+        "gross_usd": micros_to_usd(total_gross) if complete_all else None,
+        "reg_fees_usd": micros_to_usd(total_reg_fees),
+        "turnover_usd": micros_to_usd(total_turnover),
+        "cost_breakeven_bps_per_side": _breakeven_bps(net0_total, total_turnover) if net0_total is not None else None,
+        "best_trade_net1bp_usd": micros_to_usd(best_trade_net1),
+        "delete_best_trade_net1bp_usd": delete_best_trade_net1,
+        "by_stress_bps": by_stress,
+        "per_session": per_session,
+    }
+
+
+def _quantile_sorted(values: Sequence[float], q: float) -> float:
+    idx = (len(values) - 1) * q
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return values[lo]
+    return values[lo] + (values[hi] - values[lo]) * (idx - lo)
+
+
+def exact_bootstrap_and_loso(
+    policy_daily_micros: Sequence[int],
+    baseline_daily_micros: Sequence[int],
+    sessions: Sequence[str],
+) -> dict[str, Any]:
+    """Exact N^N day-block bootstrap (zero MC noise for small N) and LOSO."""
+    n = len(sessions)
+    if n == 0 or len(policy_daily_micros) != n or len(baseline_daily_micros) != n:
+        raise ValueError("Mismatched session vectors for bootstrap/LOSO")
+
+    deltas = [p - b for p, b in zip(policy_daily_micros, baseline_daily_micros, strict=True)]
+    mean_abs = sum(policy_daily_micros) / n / MICROS_PER_DOLLAR
+    mean_delta = sum(deltas) / n / MICROS_PER_DOLLAR
+
+    if n <= 6:
+        # Exact exhaustive N^N resamples
+        abs_means = sorted(
+            sum(policy_daily_micros[i] for i in idxs) / n / MICROS_PER_DOLLAR
+            for idxs in itertools.product(range(n), repeat=n)
+        )
+        delta_means = sorted(
+            sum(deltas[i] for i in idxs) / n / MICROS_PER_DOLLAR for idxs in itertools.product(range(n), repeat=n)
+        )
+        p_delta_gt_0 = sum(1 for d in delta_means if d > 0) / len(delta_means)
+        p_abs_gt_0 = sum(1 for a in abs_means if a > 0) / len(abs_means)
+        bootstrap = {
+            "method": "exact_exhaustive_day_block",
+            "resamples": len(delta_means),
+            "abs_mean_daily_usd": round(mean_abs, 2),
+            "abs_ci95_usd": [
+                round(_quantile_sorted(abs_means, 0.025), 2),
+                round(_quantile_sorted(abs_means, 0.975), 2),
+            ],
+            "p_abs_gt_0": round(p_abs_gt_0, 4),
+            "delta_mean_daily_usd": round(mean_delta, 2),
+            "delta_ci95_usd": [
+                round(_quantile_sorted(delta_means, 0.025), 2),
+                round(_quantile_sorted(delta_means, 0.975), 2),
+            ],
+            "p_delta_gt_0": round(p_delta_gt_0, 4),
+        }
+    else:
+        bootstrap = {"method": "skipped_large_n", "n": n}
+
+    loso: list[dict[str, Any]] = []
+    if n >= 2:
+        for i, dropped in enumerate(sessions):
+            rem_abs = [policy_daily_micros[j] for j in range(n) if j != i]
+            rem_del = [deltas[j] for j in range(n) if j != i]
+            loso.append(
+                {
+                    "dropped_session": dropped,
+                    "mean_daily_net_usd": round(sum(rem_abs) / (n - 1) / MICROS_PER_DOLLAR, 2),
+                    "mean_daily_delta_usd": round(sum(rem_del) / (n - 1) / MICROS_PER_DOLLAR, 2),
+                }
+            )
+    return {
+        "bootstrap": bootstrap,
+        "loso": loso,
+        "min_loso_daily_net_usd": min((x["mean_daily_net_usd"] for x in loso), default=None),
+        "min_loso_daily_delta_usd": min((x["mean_daily_delta_usd"] for x in loso), default=None),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Exact 1-slot weighted-interval-scheduling hindsight oracle
+# ---------------------------------------------------------------------------
+
+
+def weighted_interval_oracle(
+    proposals: Iterable[Proposal],
+    sessions: Sequence[str],
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> dict[str, Any]:
+    """Exact 1-slot non-overlapping (next.entry_min > prev.exit_min) hindsight oracle.
+
+    Uses per-trade approximate regulatory fees inside the DP because session-level
+    rounding differs by at most ~$0.01/trade (disclosed explicitly).
+    """
+    by_sess: dict[str, list[TradeResult]] = {s: [] for s in sessions}
+    for p in proposals:
+        res = simulate_proposal(p, bars, cfg)
+        if res.status == "FILLED":
+            by_sess[p.session].append(res)
+
+    out_sessions: list[dict[str, Any]] = []
+    for sess in sessions:
+        filled = by_sess[sess]
+        sess_res: dict[str, Any] = {"session": sess, "fillable_proposals": len(filled)}
+        for bps in (0, 1):
+            scored: list[tuple[int, int, int, TradeResult]] = []
+            for t in filled:
+                assert t.entry_min is not None and t.exit_min is not None
+                net = (
+                    (t.gross_micros or 0)
+                    - (t.reg_fee_approx_micros or 0)
+                    - stress_cost_micros(t.turnover_micros or 0, bps)
+                )
+                if net > 0:
+                    scored.append((t.exit_min, t.entry_min, net, t))
+            scored.sort(key=lambda x: (x[0], x[1]))
+            ends = [x[0] for x in scored]
+            dp = [0] * (len(scored) + 1)
+            cnt = [0] * (len(scored) + 1)
+            for i, (_end, start, net, _t) in enumerate(scored, start=1):
+                j = bisect.bisect_left(ends, start)
+                take = dp[j] + net
+                if take > dp[i - 1]:
+                    dp[i] = take
+                    cnt[i] = cnt[j] + 1
+                else:
+                    dp[i] = dp[i - 1]
+                    cnt[i] = cnt[i - 1]
+            sess_res[f"net_{bps}bp_usd"] = micros_to_usd(dp[-1])
+            sess_res[f"net_{bps}bp_trades"] = cnt[-1]
+        out_sessions.append(sess_res)
+
+    tot0 = round(sum(s["net_0bp_usd"] for s in out_sessions), 2)
+    tot1 = round(sum(s["net_1bp_usd"] for s in out_sessions), 2)
+    return {
+        "note": (
+            "Exact non-overlapping 1-slot DP (next.entry_min > prev.exit_min) "
+            "with per-trade regulatory fee approximation."
+        ),
+        "per_session": out_sessions,
+        "total_net_0bp_usd": tot0,
+        "total_net_1bp_usd": tot1,
+        "mean_daily_net_0bp_usd": round(tot0 / len(sessions), 2) if sessions else None,
+        "mean_daily_net_1bp_usd": round(tot1 / len(sessions), 2) if sessions else None,
+        "sessions_ge_500_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] >= 500.0),
+        "sessions_gt_1000_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] > 1000.0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics: score correlations, multi-symbol cuts, censorship audit
+# ---------------------------------------------------------------------------
+
+
+def _average_ranks(vals: Sequence[float]) -> list[float]:
+    n = len(vals)
+    indexed = sorted(enumerate(vals), key=lambda x: x[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg
+        i = j + 1
+    return ranks
+
+
+def spearman_corr(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    if len(xs) < 3 or len(xs) != len(ys):
+        return None
+    rx = _average_ranks(xs)
+    ry = _average_ranks(ys)
+    mx = sum(rx) / len(rx)
+    my = sum(ry) / len(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry, strict=True))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if dx == 0.0 or dy == 0.0:
+        return None
+    return round(num / (dx * dy), 4)
+
+
+def _bucket_summary(items: Sequence[tuple[Proposal, int, int]]) -> dict[str, Any]:
+    if not items:
+        return {"n": 0}
+    n = len(items)
+    wins = sum(1 for _, g, _ in items if g > 0)
+    tot_g = sum(g for _, g, _ in items)
+    tot_n1 = sum(n1 for _, _, n1 in items)
+    return {
+        "n": n,
+        "win_rate": round(wins / n, 4),
+        "gross_usd": micros_to_usd(tot_g),
+        "mean_gross_usd": round(tot_g / n / MICROS_PER_DOLLAR, 2),
+        "net1bp_usd": micros_to_usd(tot_n1),
+        "mean_net1bp_usd": round(tot_n1 / n / MICROS_PER_DOLLAR, 2),
+    }
+
+
+def proposal_census(
+    cuts: Sequence[Cut],
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> dict[str, Any]:
+    status_counts: collections.Counter[str] = collections.Counter()
+    filled: list[tuple[Proposal, int, int]] = []
+    for cut in cuts:
+        for p in cut.proposals:
+            res = simulate_proposal(p, bars, cfg)
+            status_counts[res.status] += 1
+            if res.status == "FILLED":
+                g = res.gross_micros or 0
+                n1 = g - (res.reg_fee_approx_micros or 0) - stress_cost_micros(res.turnover_micros or 0, 1)
+                filled.append((p, g, n1))
+
+    ys = [n1 / MICROS_PER_DOLLAR for _, _, n1 in filled]
+    score_corrs = {
+        "setup_noul": spearman_corr([p.scores.setup_noul for p, _, _ in filled], ys),
+        "stop_noul": spearman_corr([p.scores.stop_noul for p, _, _ in filled], ys),
+        "cleanliness": spearman_corr([p.scores.cleanliness for p, _, _ in filled], ys),
+        "momentum": spearman_corr([p.scores.momentum for p, _, _ in filled], ys),
+        "path": spearman_corr([p.scores.path for p, _, _ in filled], ys),
+        "exhaustion_reversal": spearman_corr([p.scores.exhaustion for p, _, _ in filled], ys),
+        "composite_rank": spearman_corr([float(p.scores.composite_rank) for p, _, _ in filled], ys),
+        "reward_risk": spearman_corr([p.reward_risk for p, _, _ in filled], ys),
+        "target_bps": spearman_corr([p.target_bps for p, _, _ in filled], ys),
+    }
+
+    by_gate = {
+        "v49_accepted": _bucket_summary([x for x in filled if x[0].v49_accepted]),
+        "hidden_gate_rejected": _bucket_summary([x for x in filled if x[0].hidden_gate_rejected]),
+        "score_rejected": _bucket_summary([x for x in filled if not x[0].scores.v49_score_pass]),
+    }
+    by_side = {side: _bucket_summary([x for x in filled if x[0].side == side]) for side in ("LONG", "SHORT")}
+    by_setup = {
+        setup: _bucket_summary([x for x in filled if x[0].setup == setup])
+        for setup in sorted({x[0].setup for x in filled})
+    }
+    by_regime = {
+        reg: _bucket_summary([x for x in filled if x[0].scores.regime == reg])
+        for reg in sorted({x[0].scores.regime for x in filled})
+    }
+    rr_bins = [
+        (0.0, 0.15, "<0.15"),
+        (0.15, 0.25, "0.15-0.25"),
+        (0.25, 0.50, "0.25-0.50"),
+        (0.50, 0.80, "0.50-0.80"),
+        (0.80, 1.20, "0.80-1.20"),
+        (1.20, 1e9, ">=1.20"),
+    ]
+    by_rr_long = {
+        lbl: _bucket_summary([x for x in filled if x[0].side == "LONG" and lo <= x[0].reward_risk < hi])
+        for lo, hi, lbl in rr_bins
+    }
+    by_rr_short = {
+        lbl: _bucket_summary([x for x in filled if x[0].side == "SHORT" and lo <= x[0].reward_risk < hi])
+        for lo, hi, lbl in rr_bins
+    }
+    tgt_bins = [
+        (0.0, 5.0, "<5bp"),
+        (5.0, 10.0, "5-10bp"),
+        (10.0, 20.0, "10-20bp"),
+        (20.0, 40.0, "20-40bp"),
+        (40.0, 1e9, ">=40bp"),
+    ]
+    by_tgt_long = {
+        lbl: _bucket_summary([x for x in filled if x[0].side == "LONG" and lo <= x[0].target_bps < hi])
+        for lo, hi, lbl in tgt_bins
+    }
+
+    return {
+        "status_counts": dict(status_counts),
+        "all_filled": _bucket_summary(filled),
+        "by_gate": by_gate,
+        "by_side": by_side,
+        "by_setup": by_setup,
+        "by_regime": by_regime,
+        "by_rr_long": by_rr_long,
+        "by_rr_short": by_rr_short,
+        "by_target_bps_long": by_tgt_long,
+        "spearman_corr_vs_net1bp": score_corrs,
+    }
+
+
+def multi_symbol_cuts_table(
+    cuts: Sequence[Cut],
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> list[dict[str, Any]]:
+    table: list[dict[str, Any]] = []
+    for cut in cuts:
+        accepted = [p for p in cut.proposals if p.v49_accepted]
+        by_sym: dict[str, list[Proposal]] = collections.defaultdict(list)
+        for p in accepted:
+            by_sym[p.symbol].append(p)
+        if len(by_sym) < 2:
+            continue
+        entries = []
+        for sym in sorted(by_sym):
+            best = min(by_sym[sym], key=lambda p: tie_break_key(p, p.scores.composite_rank))
+            res = simulate_proposal(best, bars, cfg)
+            n1 = (
+                (res.gross_micros or 0)
+                - (res.reg_fee_approx_micros or 0)
+                - stress_cost_micros(res.turnover_micros or 0, 1)
+                if res.status == "FILLED"
+                else None
+            )
+            entries.append(
+                {
+                    "symbol": sym,
+                    "selected": best.selected_row,
+                    "side": best.side,
+                    "setup": best.setup,
+                    "composite_rank": best.scores.composite_rank,
+                    "setup_noul": best.scores.setup_noul,
+                    "stop_noul": best.scores.stop_noul,
+                    "modeled_gain_usd": micros_to_usd(best.modeled_gain_micros),
+                    "modeled_rr": round(best.reward_risk, 3),
+                    "status": res.status,
+                    "exit_reason": res.exit_reason,
+                    "net1bp_usd": micros_to_usd(n1),
+                }
+            )
+        table.append({"session": cut.session, "decided": cut.decided, "candidates": entries})
+    return table
+
+
+def live_hold_censorship_audit(cuts: Sequence[Cut], sessions: Sequence[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sess in sessions:
+        scuts = sorted((c for c in cuts if c.session == sess), key=lambda c: c.decided)
+        gap_sel_count = 0
+        gap_sel_minutes = 0.0
+        gap_nosel_count = 0
+        gap_nosel_minutes = 0.0
+        for a, b in itertools.pairwise(scuts):
+            dt_a = parse_utc_timestamp(a.decided)
+            dt_b = parse_utc_timestamp(b.decided)
+            gap_min = (dt_b - dt_a).total_seconds() / 60.0
+            if gap_min <= 2.5:
+                continue
+            if any(r["selected"] for r in a.rows):
+                gap_sel_count += 1
+                gap_sel_minutes += gap_min
+            else:
+                gap_nosel_count += 1
+                gap_nosel_minutes += gap_min
+        out.append(
+            {
+                "session": sess,
+                "cuts": len(scuts),
+                "first_cut": scuts[0].decided if scuts else None,
+                "last_cut": scuts[-1].decided if scuts else None,
+                "gaps_gt_2_5m_after_selected": gap_sel_count,
+                "minutes_in_gaps_after_selected": round(gap_sel_minutes, 1),
+                "gaps_gt_2_5m_after_unselected": gap_nosel_count,
+                "minutes_in_gaps_after_unselected": round(gap_nosel_minutes, 1),
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cohort runner & report builder
+# ---------------------------------------------------------------------------
+
+
+def evaluate_cohort(
+    protocol: str,
+    cuts: Sequence[Cut],
+    bars: Mapping[tuple[str, int], Bar],
+    primary_cfg: SimConfig,
+    sensitivity_configs: Sequence[SimConfig],
+    sensitivity_policies: Sequence[str],
+) -> dict[str, Any]:
+    sessions = sorted({c.session for c in cuts})
+    repro = reproduce_selection(cuts, protocol)
+    policies = build_policies(protocol)
+    policy_map = {p.name: p for p in policies}
+
+    results: list[dict[str, Any]] = []
+    baseline_daily_1bp: list[int] | None = None
+    for spec in policies:
+        res = replay_policy(cuts, sessions, spec, bars, primary_cfg)
+        if spec.name == "actual_recorded" and res["complete_net_available"]:
+            baseline_daily_1bp = res["by_stress_bps"]["1"]["daily_net_micros"]
+        results.append(res)
+
+    if baseline_daily_1bp is not None:
+        for res in results:
+            if res["complete_net_available"]:
+                res["uncertainty_vs_actual_1bp"] = exact_bootstrap_and_loso(
+                    res["by_stress_bps"]["1"]["daily_net_micros"],
+                    baseline_daily_1bp,
+                    sessions,
+                )
+
+    all_props = [p for c in cuts for p in c.proposals]
+    if protocol == PROTOCOL_V49:
+        accepted_props = [p for p in all_props if p.v49_accepted]
+    else:
+        accepted_props = [p for p in all_props if p.rejection is None and p.scores.v47_score_pass]
+    selected_props = [p for p in accepted_props if p.selected_row]
+
+    oracles = {
+        "oracle_selected_only": weighted_interval_oracle(selected_props, sessions, bars, primary_cfg),
+        "oracle_accepted_ranking_only": weighted_interval_oracle(accepted_props, sessions, bars, primary_cfg),
+        "oracle_all_funded": weighted_interval_oracle(all_props, sessions, bars, primary_cfg),
+    }
+
+    sensitivity: dict[str, dict[str, Any]] = {}
+    for scfg in sensitivity_configs:
+        sens_entry: dict[str, Any] = {}
+        for pname in sensitivity_policies:
+            if pname in policy_map:
+                sens_entry[pname] = replay_policy(cuts, sessions, policy_map[pname], bars, scfg)
+        sensitivity[scfg.name] = sens_entry
+
+    return {
+        "protocol": protocol,
+        "sessions": sessions,
+        "cut_count": len(cuts),
+        "proposal_count": len(all_props),
+        "accepted_proposal_count": len(accepted_props),
+        "reproduction": repro,
+        "policies": results,
+        "oracles": oracles,
+        "sensitivity": sensitivity,
+        "census": proposal_census(cuts, bars, primary_cfg),
+        "multi_symbol_accepted_cuts": multi_symbol_cuts_table(cuts, bars, primary_cfg)
+        if protocol == PROTOCOL_V49
+        else [],
+        "live_hold_censorship": live_hold_censorship_audit(cuts, sessions),
+    }
+
+
+def run_analysis(
+    decisions_path: Path,
+    ohlcv_path: Path,
+    *,
+    decisions_sha256: str | None = None,
+    ohlcv_sha256: str | None = None,
+) -> dict[str, Any]:
+    ohlcv_digest, bars, universe = load_ohlcv(ohlcv_path, expected_sha256=ohlcv_sha256)
+    dec_digest, by_protocol = load_decisions(decisions_path, bars, universe, expected_sha256=decisions_sha256)
+
+    primary_cfg = SimConfig(name="primary")
+    sensitivity_configs = (
+        SimConfig(
+            name="strict_fill_and_stop_limit",
+            entry_fill_mode="strict_trade_through_at_limit",
+            stop_fill_mode="stop_limit_conservative",
+        ),
+        SimConfig(name="no_be30", use_be30=False),
+        SimConfig(name="no_cooldown", post_stop_cooldown_minutes=0),
+    )
+    sensitivity_policies = (
+        "actual_recorded",
+        "accepted_reproduced",
+        "accepted_long_only",
+        "accepted_long_rr_ge_050",
+        "accepted_rank_gain_usd",
+        "all_funded_composite_rank",
+    )
+
+    cohorts: dict[str, Any] = {}
+    for proto in (PROTOCOL_V49, PROTOCOL_V47):
+        if proto in by_protocol:
+            cohorts[proto] = evaluate_cohort(
+                proto,
+                by_protocol[proto],
+                bars,
+                primary_cfg,
+                sensitivity_configs,
+                sensitivity_policies,
+            )
+
+    return {
+        "schema_version": "bayn.jev-selection-counterfactual-report.v1",
+        "fee_schedule_label": FEE_SCHEDULE_LABEL,
+        "inputs": {
+            "decisions_sha256": dec_digest,
+            "ohlcv_sha256": ohlcv_digest,
+            "universe": universe,
+            "bar_count": len(bars),
+            "protocols": {k: len(v) for k, v in sorted(by_protocol.items())},
+        },
+        "primary_config": {**asdict(primary_cfg), "stress_bps_per_side": list(primary_cfg.stress_bps_per_side)},
+        "sensitivity_configs": [
+            {**asdict(c), "stress_bps_per_side": list(c.stress_bps_per_side)} for c in sensitivity_configs
+        ],
+        "limitations": list(DATA_LIMITATIONS),
+        "cohorts": cohorts,
+    }
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Causal Jev selection & qualification counterfactual replay")
+    parser.add_argument("--decisions", type=Path, required=True, help="Path to sanitized decisions.ndjson")
+    parser.add_argument("--decisions-sha256", type=str, default=None, help="Expected SHA-256 of decisions.ndjson")
+    parser.add_argument("--ohlcv", type=Path, required=True, help="Path to ohlcv.json")
+    parser.add_argument("--ohlcv-sha256", type=str, default=None, help="Expected SHA-256 of ohlcv.json")
+    parser.add_argument("--output", type=Path, required=True, help="Destination JSON report path (outside git)")
+    args = parser.parse_args(argv)
+
+    report = run_analysis(
+        args.decisions,
+        args.ohlcv,
+        decisions_sha256=args.decisions_sha256,
+        ohlcv_sha256=args.ohlcv_sha256,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
