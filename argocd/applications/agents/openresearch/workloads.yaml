@@ -29,6 +29,11 @@ spec:
       labels:
         app.kubernetes.io/name: openresearch
     spec:
+      runtimeClassName: nvidia
+      nodeSelector:
+        kubernetes.io/hostname: turin
+        nvidia.com/gpu.present: "true"
+      serviceAccountName: openresearch-colab
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -41,9 +46,13 @@ spec:
       containers:
         - name: dashboard
           image: agents-codex-runner
-          command: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
+          # Turin mounts its driver libraries here. Preserve the runner image's Nix library paths.
+          command: [/bin/bash, -ec, 'export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"; exec "$@"', --]
+          args: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
           workingDir: /workspace
           env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
             - name: HOME
               value: /workspace
             - name: SHELL
@@ -59,8 +68,8 @@ spec:
               port: dashboard
             timeoutSeconds: 5
           resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {cpu: "2", memory: 4Gi}
+            requests: {cpu: 100m, memory: 256Mi, nvidia.com/gpu: "1"}
+            limits: {cpu: "2", memory: 4Gi, nvidia.com/gpu: "1"}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -68,8 +77,22 @@ spec:
               drop: [ALL]
           volumeMounts:
             - {name: workspace, mountPath: /workspace}
+            - {name: colab, mountPath: /var/run/secrets/agents-colab-mcp, readOnly: true}
+            - {name: compute, mountPath: /usr/local/bin/orx-colab, subPath: orx-colab, readOnly: true}
             - {name: tmp, mountPath: /tmp}
       volumes:
+        - name: colab
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: agents.proompteng.ai/colab-mcp
+                  expirationSeconds: 3600
+                  path: token
+        - name: compute
+          configMap:
+            name: openresearch-compute
+            defaultMode: 0555
         - name: workspace
           persistentVolumeClaim:
             claimName: research-workspace

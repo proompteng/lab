@@ -4,14 +4,12 @@ import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps, cryptoTakerFeeBps } from '@/src/broker/crypto-fees'
 import { OrderSide, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
-import {
-  evaluateModeledRewardRiskDeadZoneGate,
-  v51TimedCooldownIntradayAlphaFilterPolicy,
-} from '@/src/jev/intraday-alpha-filter'
+import { evaluateModeledRewardRiskDeadZoneGate } from '@/src/jev/intraday-alpha-filter'
 import { jevExitLimitValue } from '@/src/jev/liquidation-economics'
 import { candidateJevProtocolV52Document, candidateJevProtocolV52Identity } from '@/src/jev/protocol'
 import { shortCoverCostMicros } from '@/src/jev/short-entry'
 import {
+  equityAlphaFilterPolicyForProtocol,
   rewardRiskStopLimitSlippageBps,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
@@ -30,6 +28,7 @@ export type V52ShadowGate = (typeof gates)[number]
 const v52CandidateSet = new Set<string>(v52CandidateSymbols)
 const controlPrograms = [jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
 const rrSlippageBps = rewardRiskStopLimitSlippageBps(candidateJevProtocolV52Document)
+const alphaFilterPolicy = equityAlphaFilterPolicyForProtocol(candidateJevProtocolV52Document)
 
 const rule = {
   version: 'bayn.jev.v52-shadow.v1',
@@ -38,9 +37,11 @@ const rule = {
   candidateParameterHash: candidateJevProtocolV52Identity.parameterHash,
   candidateProtocol: candidateJevProtocolV52Identity.protocolHash,
   gates,
-  minimumRewardRiskBps: v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps ?? 0,
-  excludedRewardRiskMinInclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
-  excludedRewardRiskMaxExclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+  minimumRewardRiskBps: alphaFilterPolicy.minimumModeledRewardRiskBps ?? 0,
+  minimumTargetDistanceBps: alphaFilterPolicy.minimumTargetDistanceBps ?? null,
+  wideStopMinimumRewardRiskGate: alphaFilterPolicy.wideStopMinimumRewardRiskGate ?? null,
+  excludedRewardRiskMinInclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+  excludedRewardRiskMaxExclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
   rewardRiskStopLimitSlippageBps: rrSlippageBps,
   entryCutoffMinutesBeforeClose: v52EntryCutoffMinutesBeforeClose,
   candidateSymbols: v52CandidateSymbols,
@@ -292,11 +293,13 @@ export const measureV52Shadow = (
 
       const entryOrder = orders.find((o) => o.id === first.orderId)
       const entryLimitMicros =
-        entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
-          ? BigInt(entryOrder.limitMicros)
-          : entry.referenceMicros !== null
-            ? BigInt(entry.referenceMicros)
-            : null
+        entry.planEntryLimitMicros !== null && entry.planEntryLimitMicros !== undefined
+          ? BigInt(entry.planEntryLimitMicros)
+          : entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
+            ? BigInt(entryOrder.limitMicros)
+            : entry.referenceMicros !== null
+              ? BigInt(entry.referenceMicros)
+              : null
       const { stopMicros, targetMicros } = initialProtectiveTerms(orders, id, side)
       if (entryLimitMicros !== null && stopMicros !== null && targetMicros !== null) {
         const payoffs = evaluateModeledRewardRiskPayoffs({
@@ -314,11 +317,21 @@ export const measureV52Shadow = (
           !evaluateModeledRewardRiskDeadZoneGate({
             modeledGainMicros: payoffs.modeledGainMicros,
             modeledLossMicros: payoffs.modeledLossMicros,
-            ...(v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps === undefined
+            ...(alphaFilterPolicy.minimumModeledRewardRiskBps === undefined
               ? {}
-              : { minimumModeledRewardRiskBps: v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps }),
-            excludedMinInclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
-            excludedMaxExclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+              : { minimumModeledRewardRiskBps: alphaFilterPolicy.minimumModeledRewardRiskBps }),
+            ...(alphaFilterPolicy.minimumTargetDistanceBps === undefined
+              ? {}
+              : { minimumTargetDistanceBps: alphaFilterPolicy.minimumTargetDistanceBps }),
+            ...(alphaFilterPolicy.wideStopMinimumRewardRiskGate === undefined
+              ? {}
+              : { wideStopMinimumRewardRiskGate: alphaFilterPolicy.wideStopMinimumRewardRiskGate }),
+            referencePriceMicros: entryLimitMicros,
+            stopDistanceMicros: side === OrderSide.Buy ? entryLimitMicros - stopMicros : stopMicros - entryLimitMicros,
+            targetDistanceMicros:
+              side === OrderSide.Buy ? targetMicros - entryLimitMicros : entryLimitMicros - targetMicros,
+            excludedMinInclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
           }).admitted
         ) {
           matchedGates.push('RR_EXCLUDED')

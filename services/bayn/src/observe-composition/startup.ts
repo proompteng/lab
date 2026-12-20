@@ -17,7 +17,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { OperationalError, operationalError } from '../errors'
 import { Authority, type AuthorityState } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { loadSharedJevProtocol, strategyTradingProtocol } from '../strategy'
+import { loadActiveStrategyProtocol, loadSharedJevProtocol, strategyTradingProtocol } from '../strategy'
 import type {
   MutationAutonomousCycleInput,
   MutationCycleExecutionMode,
@@ -86,30 +86,35 @@ export const prepareObserveStartup = (
       }),
     )
   }
-  const sourceProtocolHash = loadSharedJevProtocol().pipe(
-    Result.flatMap((protocol) =>
-      canonicalHashV1Result(
-        alphaV4
-          ? makeIntradayAlphaV4Policy(protocol)
-          : pureEtf
-            ? makePureEtfPolicy(protocol)
-            : alpha
-              ? makeIntradayAlphaPolicy(protocol)
-              : momentum
-                ? makeRepeatedMomentumPolicy(protocol)
-                : ablation
-                  ? makeEntryAblationPolicy(protocol)
-                  : protocol,
-      ),
-    ),
-  )
-  if (Result.isFailure(sourceProtocolHash) || sourceProtocolHash.success !== parameterHash.success) {
+  const sourceProtocolHashes =
+    alphaV4 || pureEtf || alpha || momentum || ablation
+      ? loadSharedJevProtocol().pipe(
+          Result.flatMap((protocol) =>
+            canonicalHashV1Result(
+              alphaV4
+                ? makeIntradayAlphaV4Policy(protocol)
+                : pureEtf
+                  ? makePureEtfPolicy(protocol)
+                  : alpha
+                    ? makeIntradayAlphaPolicy(protocol)
+                    : momentum
+                      ? makeRepeatedMomentumPolicy(protocol)
+                      : makeEntryAblationPolicy(protocol),
+            ),
+          ),
+          Result.map((hash): readonly string[] => [hash]),
+        )
+      : Result.all([
+          loadActiveStrategyProtocol().pipe(Result.flatMap(canonicalHashV1Result)),
+          loadSharedJevProtocol().pipe(Result.flatMap(canonicalHashV1Result)),
+        ]).pipe(Result.map((hashes): readonly string[] => hashes))
+  if (Result.isFailure(sourceProtocolHashes) || !sourceProtocolHashes.success.includes(parameterHash.success)) {
     return Result.fail(
       operationalError({
         component: 'strategy',
         operation: 'cycle-policy',
         message: 'Jev autonomous execution requires the source-controlled protocol',
-        ...(Result.isFailure(sourceProtocolHash) ? { cause: sourceProtocolHash.failure } : {}),
+        ...(Result.isFailure(sourceProtocolHashes) ? { cause: sourceProtocolHashes.failure } : {}),
       }),
     )
   }

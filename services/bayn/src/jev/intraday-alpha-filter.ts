@@ -39,7 +39,10 @@ export enum IntradayAlphaFilterRejectionReason {
   SetupExcluded = 'SETUP_EXCLUDED',
   SideSetupMismatch = 'SIDE_SETUP_MISMATCH',
   ShortDisplayedBidDepthInsufficient = 'SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT',
+  ModeledRewardRiskBelowMinimum = 'MODELED_REWARD_RISK_BELOW_MINIMUM',
   ModeledRewardRiskInDeadZone = 'MODELED_REWARD_RISK_IN_DEAD_ZONE',
+  TargetDistanceBelowMinimum = 'TARGET_DISTANCE_BELOW_MINIMUM',
+  WideStopRewardRiskTooLow = 'WIDE_STOP_REWARD_RISK_TOO_LOW',
   PostStopCooldownActive = 'POST_STOP_COOLDOWN_ACTIVE',
   InvalidCooldownTimestamp = 'INVALID_COOLDOWN_TIMESTAMP',
 }
@@ -70,6 +73,12 @@ const ModeledRrMinBpsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOr
 const ModeledRrMaxBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_MODELED_REWARD_RISK_BPS))
 const CooldownMsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_POST_STOP_COOLDOWN_MS))
 
+export const WideStopMinimumRewardRiskGateSchema = Schema.Struct({
+  stopDistanceAtLeastBps: CoverageBpsSchema,
+  minimumRewardRiskBps: ModeledRrMaxBpsSchema,
+})
+export type WideStopMinimumRewardRiskGate = typeof WideStopMinimumRewardRiskGateSchema.Type
+
 export const IntradayAlphaFilterPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-intraday-alpha-filter-policy.v1'),
   excludedSetups: Schema.Array(Schema.Enum(IntradayAlphaSetup)).check(
@@ -79,6 +88,8 @@ export const IntradayAlphaFilterPolicySchema = Schema.Struct({
   ),
   minimumShortBidDepthCoverageBps: CoverageBpsSchema,
   minimumModeledRewardRiskBps: Schema.optionalKey(ModeledRrMinBpsSchema),
+  minimumTargetDistanceBps: Schema.optionalKey(CoverageBpsSchema),
+  wideStopMinimumRewardRiskGate: Schema.optionalKey(WideStopMinimumRewardRiskGateSchema),
   excludedModeledRewardRiskMinInclusiveBps: ModeledRrMinBpsSchema,
   excludedModeledRewardRiskMaxExclusiveBps: ModeledRrMaxBpsSchema,
   postStopCooldownMs: CooldownMsSchema,
@@ -154,6 +165,26 @@ export const v51TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolic
   minimumModeledRewardRiskBps: 500,
 })
 
+/**
+ * Generalized structural v52 alpha filter policy (zero symbol blacklists):
+ * - Replaces v51's ratio-only 0.05R micro-floor (which rejected profitable 10-15bp targets on wider stops)
+ *   with a friction-aware 10bp absolute target floor (`minimumTargetDistanceBps: 10`), rejecting sub-10bp
+ *   scalps that cannot clear round-trip spread/slippage across all symbols.
+ * - Requires at least 0.50R (`minimumRewardRiskBps: 5000`) whenever the protective stop is >= 75bp wide
+ *   (`wideStopMinimumRewardRiskGate`), eliminating cross-symbol wide-stop penny-picking (NVDA/INTC/MU/META/AMZN)
+ *   while retaining high-R:R wide-stop breakouts and recoveries across all symbols including MU.
+ * - Preserves the empirically validated [0.25R, 0.50R) dead-zone exclusion, breakdown exclusion, 90% short
+ *   displayed bid-depth coverage gate, and 15m same-side post-stop cooldown.
+ */
+export const v52TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...timedCooldownIntradayAlphaFilterPolicy,
+  minimumTargetDistanceBps: 10,
+  wideStopMinimumRewardRiskGate: Object.freeze({
+    stopDistanceAtLeastBps: 75,
+    minimumRewardRiskBps: 5_000,
+  }),
+})
+
 export const defaultIntradayAlphaFilterPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultIntradayAlphaFilterPolicy),
 )
@@ -166,6 +197,9 @@ export const IntradayAlphaFilterCandidateSchema = Schema.Struct({
   modeledLossMicros: PositiveMicrosSchema,
   plannedTargetQuantityAtoms: PositiveMicrosSchema,
   displayedBidQuantityAtoms: UnsignedMicrosSchema,
+  referencePriceMicros: Schema.optionalKey(PositiveMicrosSchema),
+  stopDistanceMicros: Schema.optionalKey(PositiveMicrosSchema),
+  targetDistanceMicros: Schema.optionalKey(PositiveMicrosSchema),
   evaluatedAt: UtcSourceTimestampSchema,
   lastSameSideStopAt: Schema.optionalKey(Schema.NullOr(UtcSourceTimestampSchema)),
 })
@@ -241,6 +275,12 @@ const isDeepFrozenAlphaFilterPolicy = (input: unknown): input is object => {
   if (
     excludedSetups !== undefined &&
     (typeof excludedSetups !== 'object' || excludedSetups === null || !Object.isFrozen(excludedSetups))
+  )
+    return false
+  const wideStopGate = (input as { readonly wideStopMinimumRewardRiskGate?: unknown }).wideStopMinimumRewardRiskGate
+  if (
+    wideStopGate !== undefined &&
+    (typeof wideStopGate !== 'object' || wideStopGate === null || !Object.isFrozen(wideStopGate))
   )
     return false
   return true
@@ -344,10 +384,17 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   readonly modeledGainMicros: bigint
   readonly modeledLossMicros: bigint
   readonly minimumModeledRewardRiskBps?: number | undefined
+  readonly minimumTargetDistanceBps?: number | undefined
+  readonly wideStopMinimumRewardRiskGate?: WideStopMinimumRewardRiskGate | undefined
+  readonly referencePriceMicros?: bigint | undefined
+  readonly stopDistanceMicros?: bigint | undefined
+  readonly targetDistanceMicros?: bigint | undefined
   readonly excludedMinInclusiveBps?: number
   readonly excludedMaxExclusiveBps?: number
 }): ModeledRewardRiskDeadZoneEvaluation => {
   const minFloorBps = input.minimumModeledRewardRiskBps
+  const minTargetBps = input.minimumTargetDistanceBps
+  const wideStopGate = input.wideStopMinimumRewardRiskGate
   const minBps =
     input.excludedMinInclusiveBps ?? defaultIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps
   const maxBps =
@@ -356,6 +403,10 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   if (
     (minFloorBps !== undefined &&
       (!isValidNonNegativeBps(minFloorBps, MAX_MODELED_REWARD_RISK_BPS) || minFloorBps > minBps)) ||
+    (minTargetBps !== undefined && !isValidPositiveBps(minTargetBps, MAX_COVERAGE_BPS)) ||
+    (wideStopGate !== undefined &&
+      (!isValidPositiveBps(wideStopGate.stopDistanceAtLeastBps, MAX_COVERAGE_BPS) ||
+        !isValidPositiveBps(wideStopGate.minimumRewardRiskBps, MAX_MODELED_REWARD_RISK_BPS))) ||
     !isValidNonNegativeBps(minBps, MAX_MODELED_REWARD_RISK_BPS) ||
     !isValidPositiveBps(maxBps, MAX_MODELED_REWARD_RISK_BPS) ||
     minBps >= maxBps
@@ -380,10 +431,67 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   }
   const scaledGain = input.modeledGainMicros * BPS_SCALE
   const modeledRewardRiskBpsFloor = scaledGain / input.modeledLossMicros
-  const belowMinimumFloor = minFloorBps !== undefined && scaledGain < input.modeledLossMicros * BigInt(minFloorBps)
+  if (minTargetBps !== undefined) {
+    const ref = input.referencePriceMicros
+    const targetDist = input.targetDistanceMicros
+    if (ref === undefined || ref <= 0n || targetDist === undefined || targetDist <= 0n) {
+      return {
+        admitted: false,
+        rejectionReason: IntradayAlphaFilterRejectionReason.InvalidCandidate,
+        modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+        ...optionalFloor,
+        excludedMinInclusiveBps: minBps,
+        excludedMaxExclusiveBps: maxBps,
+      }
+    }
+    if (targetDist * BPS_SCALE < ref * BigInt(minTargetBps)) {
+      return {
+        admitted: false,
+        rejectionReason: IntradayAlphaFilterRejectionReason.TargetDistanceBelowMinimum,
+        modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+        ...optionalFloor,
+        excludedMinInclusiveBps: minBps,
+        excludedMaxExclusiveBps: maxBps,
+      }
+    }
+  }
+  if (wideStopGate !== undefined) {
+    const ref = input.referencePriceMicros
+    const stopDist = input.stopDistanceMicros
+    if (ref === undefined || ref <= 0n || stopDist === undefined || stopDist <= 0n) {
+      return {
+        admitted: false,
+        rejectionReason: IntradayAlphaFilterRejectionReason.InvalidCandidate,
+        modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+        ...optionalFloor,
+        excludedMinInclusiveBps: minBps,
+        excludedMaxExclusiveBps: maxBps,
+      }
+    }
+    const isWideStop = stopDist * BPS_SCALE >= ref * BigInt(wideStopGate.stopDistanceAtLeastBps)
+    if (isWideStop && scaledGain < input.modeledLossMicros * BigInt(wideStopGate.minimumRewardRiskBps)) {
+      return {
+        admitted: false,
+        rejectionReason: IntradayAlphaFilterRejectionReason.WideStopRewardRiskTooLow,
+        modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+        ...optionalFloor,
+        excludedMinInclusiveBps: minBps,
+        excludedMaxExclusiveBps: maxBps,
+      }
+    }
+  }
+  if (minFloorBps !== undefined && scaledGain < input.modeledLossMicros * BigInt(minFloorBps)) {
+    return {
+      admitted: false,
+      rejectionReason: IntradayAlphaFilterRejectionReason.ModeledRewardRiskBelowMinimum,
+      modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+      ...optionalFloor,
+      excludedMinInclusiveBps: minBps,
+      excludedMaxExclusiveBps: maxBps,
+    }
+  }
   const inDeadZone =
-    belowMinimumFloor ||
-    (scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps))
+    scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps)
   return {
     admitted: !inDeadZone,
     rejectionReason: inDeadZone ? IntradayAlphaFilterRejectionReason.ModeledRewardRiskInDeadZone : null,
@@ -500,6 +608,9 @@ export const prepareIntradayAlphaFilterEvaluator = (
     readonly modeledLossMicros: bigint
     readonly plannedTargetQuantityAtoms: bigint
     readonly displayedBidQuantityAtoms: bigint
+    readonly referencePriceMicros?: bigint | undefined
+    readonly stopDistanceMicros?: bigint | undefined
+    readonly targetDistanceMicros?: bigint | undefined
   }) => Result.Result<PreparedIntradayAlphaFilterResult, JevContractError>,
   JevContractError
 > =>
@@ -545,6 +656,19 @@ export const prepareIntradayAlphaFilterEvaluator = (
         ...(policy.minimumModeledRewardRiskBps === undefined
           ? {}
           : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),
+        ...(policy.minimumTargetDistanceBps === undefined
+          ? {}
+          : { minimumTargetDistanceBps: policy.minimumTargetDistanceBps }),
+        ...(policy.wideStopMinimumRewardRiskGate === undefined
+          ? {}
+          : { wideStopMinimumRewardRiskGate: policy.wideStopMinimumRewardRiskGate }),
+        ...(candidate.referencePriceMicros === undefined
+          ? {}
+          : { referencePriceMicros: candidate.referencePriceMicros }),
+        ...(candidate.stopDistanceMicros === undefined ? {} : { stopDistanceMicros: candidate.stopDistanceMicros }),
+        ...(candidate.targetDistanceMicros === undefined
+          ? {}
+          : { targetDistanceMicros: candidate.targetDistanceMicros }),
         excludedMinInclusiveBps: policy.excludedModeledRewardRiskMinInclusiveBps,
         excludedMaxExclusiveBps: policy.excludedModeledRewardRiskMaxExclusiveBps,
       })
@@ -589,6 +713,21 @@ export const evaluateIntradayAlphaFilter = (
       ...(policy.minimumModeledRewardRiskBps === undefined
         ? {}
         : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),
+      ...(policy.minimumTargetDistanceBps === undefined
+        ? {}
+        : { minimumTargetDistanceBps: policy.minimumTargetDistanceBps }),
+      ...(policy.wideStopMinimumRewardRiskGate === undefined
+        ? {}
+        : { wideStopMinimumRewardRiskGate: policy.wideStopMinimumRewardRiskGate }),
+      ...(candidate.referencePriceMicros === undefined
+        ? {}
+        : { referencePriceMicros: BigInt(candidate.referencePriceMicros) }),
+      ...(candidate.stopDistanceMicros === undefined
+        ? {}
+        : { stopDistanceMicros: BigInt(candidate.stopDistanceMicros) }),
+      ...(candidate.targetDistanceMicros === undefined
+        ? {}
+        : { targetDistanceMicros: BigInt(candidate.targetDistanceMicros) }),
       excludedMinInclusiveBps: policy.excludedModeledRewardRiskMinInclusiveBps,
       excludedMaxExclusiveBps: policy.excludedModeledRewardRiskMaxExclusiveBps,
     })

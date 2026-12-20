@@ -1,4 +1,4 @@
-import { usesTimedAlphaFilter } from './jev/protocol-features'
+import { isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
 import { equityRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
@@ -94,7 +94,7 @@ import {
 } from './execution/intents/domain'
 import { ExecutionSessionBindingSchema } from './execution-session'
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonWithHashV1Result, sha256 } from './hash'
-import { intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
 import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
   AuthorityStateSchema,
@@ -1144,16 +1144,21 @@ const streamingPricingEvidenceIssues = (
             const expectedPricingBarMs = Date.parse(snapshot.manifest.rangeEndAt) - 60_000
             const rangeEndAt = anchoredTarget.evidence.observation.manifest['rangeEndAt']
             const expectedDecisionBarMs = typeof rangeEndAt === 'string' ? Date.parse(rangeEndAt) - 60_000 : NaN
-            const decisionTrades =
-              snapshot.trades.length > 0
-                ? snapshot.trades
-                : yield* decodeIntradayTradeRows(anchoredTarget.evidence.observation.rows.trades).pipe(
-                    Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))),
-                  )
-            let latestTrade: (typeof decisionTrades)[number] | undefined
-            for (const trade of decisionTrades) {
+            let latestTrade: (typeof snapshot.trades)[number] | undefined
+            for (const trade of snapshot.trades) {
               if (trade.symbol !== symbol) continue
-              if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+              if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+                latestTrade = trade
+            }
+            if (latestTrade === undefined) {
+              const decisionTrades = yield* decodeIntradayTradeRows(
+                anchoredTarget.evidence.observation.rows.trades,
+              ).pipe(Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))))
+              for (const trade of decisionTrades) {
+                if (trade.symbol !== symbol) continue
+                if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+                  latestTrade = trade
+              }
             }
             if (latestTrade === undefined)
               return yield* Result.fail(new JevContractError({ message: `Missing fresh trade for ${symbol}` }))
@@ -1479,8 +1484,14 @@ const reconstructProposedPositionSequence = (
 }
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
+  if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v50'
+  )
+    return false
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(defaultJevProtocolDocument)
+  const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({
@@ -1584,13 +1595,19 @@ const jevEntryEvidenceIssues = (
       !isIntradayAlphaTarget(target) &&
       usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
+    const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52OrNewer(observation.protocol)
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
       askPriceMicros: plannerInput.referencePrices.askPriceMicros,
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
-      ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
+      ...(useRiskParity
+        ? {
+            sizingMode: equityRiskParityMode(observation.protocol),
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
+          }
+        : {}),
     })
     const actualHash = canonicalHashV1Result(plannerInput.executionTerms.maximumBuyQuantityAtoms)
     const expectedHash = Result.flatMap(expected, canonicalHashV1Result)
@@ -1623,7 +1640,12 @@ const jevEntryEvidenceIssues = (
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
               : {}),
-            ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
+            ...(useRiskParity
+              ? {
+                  sizingMode: equityRiskParityMode(observation.protocol),
+                  ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
+                }
+              : {}),
           }),
           equityShortEntries: protectedEntryShortEligibility(target),
         }

@@ -220,6 +220,7 @@ describe('portfolio admissions', () => {
       { ...flat(), positions: [position, position] },
       { ...flat(), positions: [{ ...position, cluster: 'BROAD_INDEX' }] },
       { ...flat(), positions: [{ ...position, stopRiskMicros: '0' }] },
+      { ...flat(), positions: [{ ...position, stopRiskMicros: '-1' }] },
       { ...flat(1n), positions: [{ ...position, side: Short }] },
     ])
       expect(Result.isFailure(allocatePortfolioRisk(book, entry, water()))).toBe(true)
@@ -244,6 +245,75 @@ describe('portfolio admissions', () => {
       expect(Result.isFailure(portfolioRiskPolicyHash(policy))).toBe(true)
       expect(Result.isFailure(allocatePortfolioRisk(flat(), entry, water(), policy))).toBe(true)
     }
+  })
+
+  it('enforces existing per-position breach guard and rejects zero-risk sentinel positions', () => {
+    const driftedPolicy: PortfolioRiskPolicy = {
+      ...defaultPortfolioRiskPolicy,
+      maxConcurrentPositions: 4,
+      maxPortfolioGrossWeightBps: 15_000,
+      maxPortfolioNetDirectionalWeightBps: 10_000,
+      maxAggregateOpenRiskBps: 180,
+      maxPerPositionWeightBps: 5_000,
+      maxSameDirectionPerCluster: 2,
+      riskBudgetBps: 45,
+      hardHaltDrawdownBps: 180,
+    }
+    const driftedBook: PortfolioRiskBook = {
+      cashMicros: '50000000000',
+      buyingPowerMicros: '50000000000',
+      positions: [
+        {
+          symbol: 'NVDA',
+          side: Long,
+          cluster: 'SEMICONDUCTORS',
+          // 50.09% of equity ($100,180,000,000) exceeds maxPerPositionWeightBps (50%)
+          notionalMicros: '50180000000',
+          stopRiskMicros: '120000000',
+        },
+      ],
+    }
+    expect(decide(driftedBook, candidate('INTC', Long, PRICE, 500_000n, 1_000n), driftedPolicy)).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    const zeroRiskBook: PortfolioRiskBook = {
+      ...driftedBook,
+      positions: [{ ...driftedBook.positions[0]!, notionalMicros: '40000000000', stopRiskMicros: '0' }],
+    }
+    expect(Result.isFailure(allocatePortfolioRisk(zeroRiskBook, candidate('INTC'), water(), driftedPolicy))).toBe(true)
+  })
+
+  it('rejects both same-direction and opposite-direction entries when existing net exceeds cap', () => {
+    const netCapBook: PortfolioRiskBook = {
+      cashMicros: '65000000000',
+      buyingPowerMicros: '65000000000',
+      positions: [
+        {
+          symbol: 'NVDA',
+          side: Long,
+          cluster: 'SEMICONDUCTORS',
+          notionalMicros: '18000000000',
+          stopRiskMicros: '120000000',
+        },
+        {
+          symbol: 'MSFT',
+          side: Long,
+          cluster: 'MEGACAP_TECH',
+          notionalMicros: '18000000000',
+          stopRiskMicros: '120000000',
+        },
+      ],
+    }
+    // Equity = $101B micros, net = +$36B (> 30% = $30.3B).
+    expect(decide(netCapBook, candidate('SPY', Long))).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
+    expect(decide(netCapBook, candidate('SPY', Short))).toMatchObject({
+      admitted: false,
+      reason: 'EXISTING_LIMIT_BREACH',
+    })
   })
 })
 
@@ -695,6 +765,41 @@ describe('offline portfolio allocator study', () => {
     expect(() =>
       runPortfolioAllocatorStudy(replaceFrame(1, { quotes: [{ ...quote('NVDA'), askMicros: '1' }] })),
     ).toThrow('duplicate, crossed or non-executable')
+  })
+
+  it('keeps positive stop risk invariant when a stop gaps through in study replay', () => {
+    const report = runPortfolioAllocatorStudy(
+      tapeFor(1, (_, minute) => ({
+        quotes: [quote('NVDA', minute >= 1 ? 98_000_000n : PRICE), quote('SPY')],
+        candidates: minute === 0 ? [studyEntry('NVDA', Long)] : minute === 1 ? [studyEntry('SPY', Long)] : [],
+      })),
+    )
+    const three = scenario(report, 3, 80, 1, 12)
+    expect(three.exits.stop).toBe(1)
+    expect(three.daily[0]?.halted).toBe(false)
+  })
+
+  it('does not inflate open stop risk on winners or double-count unrealized loss in study replay', () => {
+    const report = runPortfolioAllocatorStudy(
+      tapeFor(1, (_, minute) => ({
+        quotes: [
+          quote('NVDA', minute >= 1 ? 100_500_000n : PRICE),
+          quote('MSFT', minute >= 1 ? 99_500_000n : PRICE),
+          quote('SPY'),
+        ],
+        candidates:
+          minute === 0
+            ? [studyEntry('NVDA', Long), studyEntry('MSFT', Long)]
+            : minute === 1
+              ? [studyEntry('SPY', Short)]
+              : [],
+      })),
+    )
+    const three = scenario(report, 3, 80, 1, 12)
+    // Entry risk = 12bp each (24bp total). At m=1 NVDA gained 50bp (remaining risk capped at 12bp, NOT inflated to 17bp),
+    // MSFT lost 50bp (remaining risk = 7bp, NOT double-counted as 12bp). Total open risk = 19bp <= 36bp -> SPY admitted!
+    expect(three.daily[0]?.entries).toBe(3)
+    expect(three.rejectionCounts['NO_WHOLE_SHARE_CAPACITY'] ?? 0).toBe(0)
   })
 
   it('runs the CLI on byte-pinned local input and refuses a mismatched digest', () => {

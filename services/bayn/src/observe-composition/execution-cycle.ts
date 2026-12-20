@@ -115,6 +115,7 @@ export const recoverBoundExecutionContext = (
   cycle: AutonomousCycle,
   document: ExecutionDecisionDocument,
   simulation?: ObserveAutonomousCycleInput['simulation'],
+  executionModel: ObserveStartupPreparation['executionModel'] = defaultJevProtocolDocument.executionModel,
 ): Effect.Effect<RecoveredExecutionContext, CycleRunnerError> =>
   Effect.gen(function* () {
     if (simulation !== undefined && cycle.identity.accountId !== `replay-${simulation.runId}`)
@@ -122,7 +123,6 @@ export const recoverBoundExecutionContext = (
         message: 'Simulated execution requires its exact synthetic account',
         failure: 'contract',
       })
-    const executionModel = defaultJevProtocolDocument.executionModel
     const executionModelHash = canonicalHashV1Result(executionModel)
     if (
       cycle.identity.strategyName !== 'jev' ||
@@ -1272,7 +1272,13 @@ export const executeProtectionReleaseClose = (
         ),
       )
     if (evidence === undefined || evidence.trigger.entryDecisionHash !== entryDocument.contentHash) return undefined
-    const context = yield* recoverBoundExecutionContext(policy, cycle, entryDocument, input.simulation)
+    const context = yield* recoverBoundExecutionContext(
+      policy,
+      cycle,
+      entryDocument,
+      input.simulation,
+      strategyTradingProtocol(input.strategy).executionModel,
+    )
     const observedAt = yield* currentUtcInstant
     const window = yield* closeWindowForCycle(cycle, entryDocument, strategyTradingProtocol(input.strategy), observedAt)
     const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, evidence.trigger.commitDeadlineAt)
@@ -1395,7 +1401,13 @@ export const recoverExpiredEntryBeforeReconciliation = (
       return undefined
     // Older policy/context bindings still belong to ordinary reconciliation and its existing diagnosis.
     // They cannot use the optional cancellation path to skip that reconciliation.
-    const context = yield* recoverBoundExecutionContext(policy, cycle, document, input.simulation).pipe(Effect.result)
+    const context = yield* recoverBoundExecutionContext(
+      policy,
+      cycle,
+      document,
+      input.simulation,
+      strategyTradingProtocol(input.strategy).executionModel,
+    ).pipe(Effect.result)
     if (Result.isFailure(context)) return undefined
     const step = yield* prepareExpiredEntryCancellation(
       { ...input, mutationPhase: 'ENTRY' },
@@ -1662,7 +1674,13 @@ const recoverBoundMutationCycle = (
               failure: 'contract',
             }),
           )
-        : recoverBoundExecutionContext(policy, cycle, document, input.simulation).pipe(
+        : recoverBoundExecutionContext(
+            policy,
+            cycle,
+            document,
+            input.simulation,
+            strategyTradingProtocol(input.strategy).executionModel,
+          ).pipe(
             Effect.flatMap((recovered) =>
               executeBoundExecutionCycle(
                 input,
@@ -1679,7 +1697,9 @@ const recoverBoundMutationCycle = (
     ),
   )
 
-const isPassiveHeldCycleResult = (result: RecoveryFirstCyclePassResult): result is RecoveryFirstWaitingCycleResult =>
+const isPassiveHeldCycleResult = (
+  result: RecoveryFirstCyclePassResult,
+): result is RecoveryFirstWaitingCycleResult & { readonly waitReason: 'JEV_POSITION_HELD' } =>
   !isPostMutationReconciliation(result) &&
   result.outcome === 'RECOVERED' &&
   result.action === 'WAITING' &&
@@ -1750,6 +1770,8 @@ export const runRecoveryFirstCyclePass = (
     const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
 
     const heldResults: RecoveryFirstWaitingCycleResult[] = []
+    let priorityBoundResult: RecoveryFirstCyclePassResult | undefined
+    const concurrentRecovery = supportsConcurrentDisjointPositions(input.strategy) && boundCycles.length > 1
     for (const boundCycle of boundCycles) {
       const boundResult = yield* recoverBoundMutationCycle(
         input,
@@ -1759,11 +1781,35 @@ export const runRecoveryFirstCyclePass = (
         reconciliation,
         capability,
       )
-      if (!isPassiveHeldCycleResult(boundResult)) return boundResult
+      if (!isPassiveHeldCycleResult(boundResult)) {
+        if (!concurrentRecovery) return boundResult
+        if (
+          isPostMutationReconciliation(boundResult) ||
+          boundResult.outcome === 'ALREADY_TERMINAL' ||
+          (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
+        ) {
+          return boundResult
+        }
+        if (priorityBoundResult === undefined) {
+          priorityBoundResult = boundResult
+        }
+        continue
+      }
       heldResults.push(boundResult)
     }
 
     const earliestHeld = earliestHeldResult(heldResults)
+    if (priorityBoundResult !== undefined) {
+      if (
+        earliestHeld !== undefined &&
+        !isPostMutationReconciliation(priorityBoundResult) &&
+        priorityBoundResult.outcome === 'RECOVERED' &&
+        priorityBoundResult.action === 'WAITING'
+      ) {
+        return mergeEarliestHeldTiming(priorityBoundResult, earliestHeld)
+      }
+      return priorityBoundResult
+    }
     const maxConcurrentBound = isIntradayAlphaRuntime(input.strategy)
       ? Number.POSITIVE_INFINITY
       : strategyTradingProtocol(input.strategy).maximumPositions

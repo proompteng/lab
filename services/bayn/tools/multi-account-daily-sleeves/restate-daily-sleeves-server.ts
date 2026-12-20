@@ -46,9 +46,25 @@ import {
   type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
-import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
-import { shadowAuditQuotes, shadowIndications, shadowQuotes } from './intraday-shadow/quotes'
+import {
+  shadowBars,
+  shadowCloses,
+  shadowCalendar,
+  v4ShadowDailyOhlc,
+  v4ShadowNoiseHistory,
+  v4ShadowOneMinBars,
+  v4ShadowShortableAssets,
+} from './intraday-shadow/market'
+import {
+  shadowAuditQuotes,
+  shadowIndications,
+  shadowQuotes,
+  v4ShadowAuditQuotes,
+  v4ShadowIndications,
+  v4ShadowQuotes,
+} from './intraday-shadow/quotes'
 import { makeIntradayShadow } from './intraday-shadow/runtime'
+import { makeV4Shadow } from './v4-shadow'
 import { dailyScorecard } from './paper-results'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -423,8 +439,28 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     },
     telemetry.hooks,
   )
+  const v4Shadow = makeV4Shadow(
+    {
+      revision: config.sourceRevision,
+      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
+      dailyOhlc: (symbols, start, end, signal) =>
+        runWithLayer(v4ShadowDailyOhlc(symbols, start, end), readBudget(signal)),
+      noiseHistory: (priorSessions, signal) => runWithLayer(v4ShadowNoiseHistory(priorSessions), readBudget(signal)),
+      bars: (day, symbols, after, through, signal) =>
+        runWithLayer(v4ShadowOneMinBars(day, symbols, after, through), readBudget(signal)),
+      shortableAssets: (symbols, signal) => runWithLayer(v4ShadowShortableAssets(symbols), readBudget(signal)),
+      indications: (names, signal) => runWithLayer(v4ShadowIndications(names), readBudget(signal)),
+      quotes: (symbols, after, through, signal, use) =>
+        runWithLayer(v4ShadowQuotes(symbols, after, through, use), readBudget(signal)),
+      audit: (symbols, after, through, signal) =>
+        runWithLayer(v4ShadowAuditQuotes(symbols, after, through), readBudget(signal)),
+    },
+    telemetry.hooks,
+  )
   yield* acquireRestateHttp2Server(
-    createServer(restate.createEndpointHandler({ services: [dailySleeves, shadow], identityKeys: [...identityKeys] })),
+    createServer(
+      restate.createEndpointHandler({ services: [dailySleeves, shadow, v4Shadow], identityKeys: [...identityKeys] }),
+    ),
     config.port,
   )
   yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision)

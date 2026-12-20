@@ -25,6 +25,8 @@ import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
 import { v51ShadowPolicy } from './v51-shadow'
+import { v52ShadowPolicy } from './v52-shadow'
+import { v4ShadowPolicy, type V4ShadowDay } from './v4-shadow'
 import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
@@ -345,6 +347,43 @@ describe('overnight fee refresh', () => {
           stressedPnlMicros: '0',
         },
       },
+      v52ShadowDay: {
+        date: sessionDate,
+        accountHash: 'a'.repeat(64),
+        controlCohort: jevPrograms.JEV_V50.cohort,
+        controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+        policy: v52ShadowPolicy.hash,
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        evidenceHash: 'e'.repeat(64),
+        episodes: 0,
+        unpricedProtection: 0,
+        paired: {
+          skipped: 0,
+          controlMicros: '0',
+          shadowMicros: '0',
+          deltaMicros: '0',
+          stressedControlMicros: '0',
+          stressedShadowMicros: '0',
+          stressedDeltaMicros: '0',
+          controlTurnoverMicros: '0',
+          shadowTurnoverMicros: '0',
+          retainedBps: null,
+        },
+        byGate: v52ShadowPolicy.gates.map((gate) => ({
+          gate,
+          count: 0,
+          pnlMicros: '0',
+          units: '0',
+          standaloneDeltaMicros: '0',
+          standaloneStressedDeltaMicros: '0',
+        })),
+        morningWindow: {
+          retainedEntries: 0,
+          pnlMicros: '0',
+          stressedPnlMicros: '0',
+        },
+      },
     }))
     await handlers.ensureScheduled(ctx)
     expect((await handlers.status(ctx)).reentry).toBeNull()
@@ -381,6 +420,16 @@ describe('overnight fee refresh', () => {
     })
     expect(await handlers.v51ShadowResult(ctx, { session: sessionDate })).toEqual(v51Shadow)
     expect(await handlers.v51ShadowResult(ctx, { session: 'invalid' })).toBeNull()
+    const v52Shadow = (await handlers.status(ctx)).v52Shadow
+    expect(v52Shadow).toMatchObject({
+      mode: 'shadow',
+      session: sessionDate,
+      controlCohort: 'JEV_V50',
+      paired: { skipped: 0, deltaMicros: '0' },
+      rolling: { pairedSessions: 1, deltaMicros: '0' },
+    })
+    expect(await handlers.v52ShadowResult(ctx, { session: sessionDate })).toEqual(v52Shadow)
+    expect(await handlers.v52ShadowResult(ctx, { session: 'invalid' })).toBeNull()
   })
 
   test('v51Shadow isolates incompatible shadow inputs and same-day replays without blocking scorecard settlement or sending orders', async () => {
@@ -515,6 +564,90 @@ describe('overnight fee refresh', () => {
       blocked: 'continuity',
     })
     expect(replayHarness.sends.slice(replaySendsBefore)).toHaveLength(0)
+  })
+
+  test('settles v4Shadow day alongside scorecard, isolates corrupted tracks, and exposes v4ShadowResult', async () => {
+    const baseIntraday = emptyDay(sessionDate, due)
+    const emptyFeed = {
+      proposedLegs: 6,
+      filledLegs: 6,
+      closedLegs: 6,
+      unresolvedExits: 0,
+      collarMisses: 0,
+      missingQuotes: 0,
+      fillRateBps: 10_000,
+      turnoverMicros: '180000000000',
+      grossPnlMicros: '125000000',
+      spreadCostMicros: '15000000',
+      feesMicros: '2500000',
+      netPnlMicros: '122500000',
+      displayedNetPnlMicros: '122500000',
+      stressed1bpNetMicros: '113500000',
+      stressed2bpNetMicros: '104500000',
+      stressed5bpNetMicros: '77500000',
+    }
+    const primarySummary = {
+      variantId: 'v4-baseline',
+      kind: 'production-v4' as const,
+      iex: emptyFeed,
+      sip: emptyFeed,
+      sipUncapped: emptyFeed,
+      bySleeve: [
+        { sleeve: 'NOISE_AREA_TREND' as const, iex: emptyFeed, sip: emptyFeed, sipUncapped: emptyFeed },
+        { sleeve: 'MIDDAY_REVERSION' as const, iex: emptyFeed, sip: emptyFeed, sipUncapped: emptyFeed },
+      ],
+    }
+    const validV4Day: V4ShadowDay = {
+      date: sessionDate,
+      accountHash: 'a'.repeat(64),
+      controlCohort: jevPrograms.JEV_V50.cohort,
+      controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+      open: '2026-12-14T14:30:00.000Z',
+      nextOpen: '2026-12-15T14:30:00.000Z',
+      policy: v4ShadowPolicy.hash,
+      baselineHash: 'b'.repeat(64),
+      evidenceHash: 'c'.repeat(64),
+      controlNetMicros: '0',
+      iexDeltaVsControlMicros: '122500000',
+      sipDeltaVsControlMicros: '122500000',
+      primaryVariantId: 'v4-baseline',
+      primary: primarySummary,
+      variants: [primarySummary],
+    }
+    const { ctx, handlers, refresh, state, setNow } = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v4ShadowDay: validV4Day,
+    }))
+    await handlers.ensureScheduled(ctx)
+    setNow(Date.parse(due))
+    expect((await refresh()).error).toBeNull()
+    const status = await handlers.status(ctx)
+    expect(status.v4Shadow).toBeDefined()
+    expect(status.v4Shadow !== null && 'rolling' in status.v4Shadow ? status.v4Shadow.rolling.sipNetMicros : null).toBe(
+      '122500000',
+    )
+    const persisted = await handlers.v4ShadowResult(ctx, { session: sessionDate })
+    expect(persisted).toEqual(status.v4Shadow)
+    expect(state.has('v4Shadow:' + v4ShadowPolicy.hash)).toBe(true)
+
+    // Corrupted v4Shadow track must isolate failure and still settle scorecard
+    const badHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v4ShadowDay: validV4Day,
+    }))
+    await badHarness.handlers.ensureScheduled(badHarness.ctx)
+    badHarness.state.set('v4Shadow:' + v4ShadowPolicy.hash, { corrupted: true })
+    badHarness.setNow(Date.parse(due))
+    expect((await badHarness.refresh()).error).toBeNull()
+    expect((await badHarness.handlers.status(badHarness.ctx)).v4Shadow).toEqual({
+      mode: 'shadow',
+      session: sessionDate,
+      blocked: 'evidence',
+    })
   })
 
   test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
@@ -1184,6 +1317,7 @@ describe('versioned schedule bootstrap', () => {
       expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-canary' }),
       expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-core' }),
       expect.objectContaining({ service: 'BaynIntradayShadow', method: 'ensureScheduled', key: 'iex', parameter: {} }),
+      expect.objectContaining({ service: 'BaynV4Shadow', method: 'ensureScheduled', key: 'iex', parameter: {} }),
     ])
     expect(attempts).toBe(incompatible.length + 1)
   })

@@ -35,7 +35,18 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: openresearch
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-colab-mcp-gateway
+              app.kubernetes.io/instance: agents
+      ports:
+        - {port: 8080, protocol: TCP}
   ingress:
     - from:
         - namespaceSelector:

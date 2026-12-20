@@ -30,6 +30,7 @@ import {
   renderScorecardJson,
   renderScorecardMarkdown,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 
 const digest = 'a'.repeat(64)
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
@@ -415,6 +416,48 @@ test('Jev v50 binds its own protocol and excludes v49 from pooled performance', 
   expect(Result.isFailure(buildScorecard(etf))).toBe(true)
   current.sessions[0].metrics.timedExitBreaches = 1
   expect(scoreJevDay(current, hash50).sessions[0].critical).toContain('MISSED_TIMED_EXIT')
+})
+
+test('Jev v51 and v52 bind their own protocols and reject cross-version and historical-plus-current mixing', () => {
+  const v51Protocol = jevPrograms.JEV_V51.strategyProtocol
+  const v52Protocol = jevPrograms.JEV_V52.strategyProtocol
+  const v50Protocol = jevPrograms.JEV_V50.strategyProtocol
+  const v51Day = report(calendar[0], '14180000', 'JEV_V51', 'AAPL', 45)
+  const v51Card = scoreJevDay(v51Day, v51Protocol)
+  expect(v51Card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(v51Card.intraday.slippage).toEqual({
+    cohort: 'JEV_V51',
+    strategyProtocol: v51Protocol,
+    samples: 1,
+    medianBps: 1,
+    meanBps: 1,
+  })
+  expect(renderScorecardMarkdown(v51Card)).toContain('Jev v51')
+
+  const v52Day = report(calendar[0], '14180000', 'JEV_V52', 'MU', 45)
+  const v52Card = scoreJevDay(v52Day, v52Protocol)
+  expect(v52Card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+  expect(v52Card.intraday.slippage).toEqual({
+    cohort: 'JEV_V52',
+    strategyProtocol: v52Protocol,
+    samples: 1,
+    medianBps: 1,
+    meanBps: 1,
+  })
+  expect(renderScorecardMarkdown(v52Card)).toContain('Jev v52')
+  expect(scoreJevDay(v52Day, v50Protocol).QUALIFICATION_GATE).toBe(Gate.Fail)
+
+  const v50Day = report(calendar[1], '14180000', 'JEV_V50', 'MU', 45)
+  expect(Result.isFailure(buildScorecard({ intraday: [v52Day, v50Day], macroCore: [], macroCanary: [] }))).toBe(true)
+
+  const v44Day = report(calendar[2], '14180000', 'JEV_V44', 'NVDA', 15)
+  expect(Result.isFailure(buildScorecard({ intraday: [v44Day, v50Day], macroCore: [], macroCanary: [] }))).toBe(true)
+  const v44Mismatch = scoreJevDay(report(calendar[0], '14180000', 'JEV_V44', 'NVDA', 15), v50Protocol)
+  expect(v44Mismatch.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(v44Mismatch.sessions[0].critical.join(' ')).toContain('Jev v50')
+
+  const v41Day = report(calendar[3], '14180000', 'JEV_V41', 'NVDA', 15)
+  expect(Result.isFailure(buildScorecard({ intraday: [v41Day, v50Day], macroCore: [], macroCanary: [] }))).toBe(true)
 })
 
 test('Jev v49 still blocks controller, timed exit, unsettled fees and incomplete slippage evidence', () => {

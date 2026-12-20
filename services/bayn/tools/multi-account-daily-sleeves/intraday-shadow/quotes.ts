@@ -4,8 +4,10 @@ import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/
 
 import { redactedHeaders } from '@/src/broker/alpaca/model'
 import { currentEquityMarketProfile, v48EquityMarketProfile } from '@/src/jev/markets'
+import { marketQuoteMaximumAgeMs } from '@/src/market-data/history'
 import { intradayInstantNanos, millisecondsAsNanos } from '@/src/market-data/intraday/time'
 import { StrictNonEmptyStringSchema, UtcSourceTimestampSchema, isUtcInstant } from '@/src/schemas'
+import { intradayAlphaBenchmarkSymbol, intradayAlphaV4CandidateSymbols } from '@/src/strategy/intraday-alpha/constants'
 import { utcInstantFromEpochMillisResult } from '@/src/time'
 
 export type ShadowQuote = {
@@ -43,6 +45,10 @@ const alpacaKeyIdConfig = Config.Redacted('BAYN_MACRO_CORE_ALPACA_KEY_ID')
 const alpacaSecretKeyConfig = Config.Redacted('BAYN_MACRO_CORE_ALPACA_SECRET_KEY')
 
 const allowedUniverseSymbols: ReadonlySet<string> = new Set(v48EquityMarketProfile.universe)
+export const v4AllowedSymbols: ReadonlySet<string> = new Set([
+  ...intradayAlphaV4CandidateSymbols,
+  intradayAlphaBenchmarkSymbol,
+])
 
 // CTA (CQS, Tapes A/B) and UTP (UQDF, Tape C) quote condition codes that explicitly
 // designate closed, non-firm, auction, LRP/gap-slow, imbalance, halt, or indicative quotes.
@@ -139,11 +145,21 @@ const validateWindow = (
   })
 }
 
-const validateSymbols = (symbols: readonly string[]): Result.Result<readonly string[], ShadowQuoteError> => {
+const validateSymbols = (
+  symbols: readonly string[],
+  allowed: ReadonlySet<string> = allowedUniverseSymbols,
+): Result.Result<readonly string[], ShadowQuoteError> => {
   const unique = new Set<string>()
   for (const symbol of symbols) {
-    if (!allowedUniverseSymbols.has(symbol)) {
-      return Result.fail(fail('invalid-input', 'requested symbol is outside v48EquityMarketProfile.universe'))
+    if (!allowed.has(symbol)) {
+      return Result.fail(
+        fail(
+          'invalid-input',
+          allowed === allowedUniverseSymbols
+            ? 'requested symbol is outside v48EquityMarketProfile.universe'
+            : 'requested symbol is outside the allowed v4 shadow universe',
+        ),
+      )
     }
     unique.add(symbol)
   }
@@ -260,32 +276,51 @@ const decodeLatest = Schema.decodeUnknownResult(
   }),
 )
 
+const readLatestIndications = (
+  names: readonly string[],
+  maxAgeMs: number,
+  allowed: ReadonlySet<string>,
+): Effect.Effect<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> =>
+  Effect.gen(function* () {
+    if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0 || maxAgeMs > maxShadowQuoteWindowMs) {
+      return yield* fail('invalid-input', 'maxAgeMs must be a positive integer within maxShadowQuoteWindowMs')
+    }
+    const symbols = yield* Effect.fromResult(validateSymbols(names, allowed))
+    if (symbols.length === 0) return Object.freeze({})
+    const url = new URL(alpacaQuotesEndpoint + '/latest')
+    url.searchParams.set('symbols', symbols.join(','))
+    url.searchParams.set('feed', 'iex')
+    const read = yield* makeQuoteReader(decodeLatest)
+    const latest = yield* read(url)
+    const received = yield* Clock.currentTimeMillis
+    const quotes = latest.quotes
+    if (Object.keys(quotes).some((s) => !symbols.includes(s)))
+      return yield* fail('response', 'Unexpected symbol in latest IEX snapshot')
+    const after = millisecondsAsNanos(received - maxAgeMs),
+      through = millisecondsAsNanos(received)
+    return Object.freeze(
+      Object.fromEntries(
+        symbols.map((symbol) => {
+          const q = quotes[symbol]
+          return [symbol, q == null ? null : toEligibleShadowQuote('iex', q, intradayInstantNanos(q.t), after, through)]
+        }),
+      ),
+    )
+  })
+
 // Historical windows can be empty for several seconds after publication. Freeze the
 // snapshot we can actually read before the decision. Reject future exchange clocks.
 export const shadowIndications = Effect.fn('intraday-shadow.indications')(function* (
   names: readonly string[],
 ): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
-  const symbols = yield* Effect.fromResult(validateSymbols(names))
-  if (symbols.length === 0) return Object.freeze({})
-  const url = new URL(alpacaQuotesEndpoint + '/latest')
-  url.searchParams.set('symbols', symbols.join(','))
-  url.searchParams.set('feed', 'iex')
-  const read = yield* makeQuoteReader(decodeLatest)
-  const latest = yield* read(url)
-  const received = yield* Clock.currentTimeMillis
-  const quotes = latest.quotes
-  if (Object.keys(quotes).some((s) => !symbols.includes(s)))
-    return yield* fail('response', 'Unexpected symbol in latest IEX snapshot')
-  const after = millisecondsAsNanos(received - entryScreen.maxAgeMs),
-    through = millisecondsAsNanos(received)
-  return Object.freeze(
-    Object.fromEntries(
-      symbols.map((symbol) => {
-        const q = quotes[symbol]
-        return [symbol, q == null ? null : toEligibleShadowQuote('iex', q, intradayInstantNanos(q.t), after, through)]
-      }),
-    ),
-  )
+  return yield* readLatestIndications(names, entryScreen.maxAgeMs, allowedUniverseSymbols)
+})
+
+export const v4ShadowIndications = Effect.fn('intraday-shadow.v4Indications')(function* (
+  names: readonly string[],
+  maxAgeMs: number = marketQuoteMaximumAgeMs,
+): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
+  return yield* readLatestIndications(names, maxAgeMs, v4AllowedSymbols)
 })
 
 // Only the exact pre-recorded timestamp may confirm a snapshot. Other updates
@@ -298,9 +333,10 @@ const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
   afterMs: number,
   throughMs: number,
   use: QuoteRead = 'forward',
+  allowed: ReadonlySet<string> = allowedUniverseSymbols,
 ): Effect.fn.Return<Readonly<Record<string, ShadowQuote | null>>, ShadowQuoteError, HttpClient.HttpClient> {
   const window = yield* Effect.fromResult(validateWindow(afterMs, throughMs))
-  const uniqueSymbols = yield* Effect.fromResult(validateSymbols(symbols))
+  const uniqueSymbols = yield* Effect.fromResult(validateSymbols(symbols, allowed))
   if (uniqueSymbols.length === 0) {
     return Object.freeze({})
   }
@@ -397,6 +433,13 @@ export const shadowQuotes = (
   use: QuoteRead = 'forward',
 ) => readQuotes('iex', symbols, afterMs, throughMs, use)
 
+export const v4ShadowQuotes = (
+  symbols: readonly string[],
+  afterMs: number,
+  throughMs: number,
+  use: QuoteRead = 'forward',
+) => readQuotes('iex', symbols, afterMs, throughMs, use, v4AllowedSymbols)
+
 // Historical comparisons use the same times with a separate feed, after the embargo.
 // A busy symbol can span thousands of SIP updates within ten seconds. Read its first page independently.
 export const shadowAuditQuotes = Effect.fn('intraday-shadow.audit')(function* (
@@ -410,6 +453,24 @@ export const shadowAuditQuotes = Effect.fn('intraday-shadow.audit')(function* (
   const books = yield* Effect.forEach(names, (symbol) => readQuotes('sip', [symbol], afterMs, throughMs), {
     concurrency: 2,
   })
+  return Object.fromEntries(books.flatMap((book) => Object.entries(book)))
+})
+
+export const v4ShadowAuditQuotes = Effect.fn('intraday-shadow.v4Audit')(function* (
+  symbols: readonly string[],
+  afterMs: number,
+  throughMs: number,
+) {
+  const now = yield* Clock.currentTimeMillis
+  if (throughMs > now - 16 * 60_000) return yield* fail('invalid-input', 'Consolidated quote window is too recent')
+  const names = yield* Effect.fromResult(validateSymbols(symbols, v4AllowedSymbols))
+  const books = yield* Effect.forEach(
+    names,
+    (symbol) => readQuotes('sip', [symbol], afterMs, throughMs, 'forward', v4AllowedSymbols),
+    {
+      concurrency: 2,
+    },
+  )
   return Object.fromEntries(books.flatMap((book) => Object.entries(book)))
 })
 
