@@ -27,6 +27,7 @@ from bayn_research.jev.quote_entry_calibration import (
     parse_iso_utc_ns,
     run_study,
     sha256_file,
+    write_verified_text,
 )
 
 # 2026-12-15T15:00:00Z (> 2**53 ns so float64 loses exact nanosecond precision)
@@ -536,12 +537,22 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
     # AAPL drift (0ms 199.97 -> 100ms 199.98) * 49 = +$0.49; slip (199.98 -> 199.99) * 49 = +$0.49
     # MSFT drift (0ms 400.02 -> 100ms 400.02) * 25 = $0.00; slip (400.02 -> 400.01) * 25 = +$0.25
     decomp = report["entry_cost_decomposition"]
+    assert decomp["observed_filled_count"] == 2
     assert decomp["paired_valid_0ms_and_100ms_filled_count"] == 2
     assert decomp["decision_0ms_to_100ms_drift_micros"] == 490_000
     assert decomp["arrival_100ms_to_actual_fill_slippage_micros"] == 740_000
     assert decomp["total_0ms_to_actual_fill_cost_micros"] == 1_230_000
+    assert decomp["all_filled_actual_vs_limit_improvement_micros"] == 740_000
     assert decomp["partial_fill_count"] == 1
     assert decomp["partial_fill_unfilled_shares_total"] == 1
+
+    # No hardcoded PR #17394 benchmark or fixed-cohort strings in synthetic report/summary
+    assert "pr17394_ohlc_benchmark" not in report
+    md_text = md1.read_text(encoding="utf-8")
+    for forbidden in ("276.60", "261.53", "17394", "Dec 14", "164.886"):
+        assert forbidden not in md_text
+        assert forbidden not in out1.read_text(encoding="utf-8")
+    assert "3 session(s) in input (2026-12-15..2026-12-17)" in report["limitations"][0]
 
 
 def test_fail_closed_validation(tmp_path: Path):
@@ -657,3 +668,420 @@ def test_fail_closed_validation(tmp_path: Path):
     snip_dup.write_text(f"{line}\n{line}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate snippet"):
         load_quote_snippets(snip_dup, sel)
+
+    # Quote timestamp outside [startNs, endNs)
+    snip_oob = tmp_path / "snip_oob.ndjson"
+    snip_oob.write_text(
+        json.dumps(
+            {
+                "symbol": "AAPL",
+                "decided": d1_iso,
+                "startNs": d1_ns - 10,
+                "endNs": d1_ns + 10,
+                "quotes": [[d1_ns + 10, 199_990_000, 200_000_000, 10, 10, ["R"]]],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="out of bounds"):
+        load_quote_snippets(snip_oob, sel)
+
+    # Observed shares > selected shares & inverted timestamps
+    obs_over = tmp_path / "obs_over.json"
+    obs_over.write_text(
+        json.dumps(
+            {
+                "protocol": "bayn.jev.protocol.v49",
+                "trips": [
+                    {
+                        "symbol": "AAPL",
+                        "side": "LONG",
+                        "decided": d1_iso,
+                        "placed": d1_iso,
+                        "firstFillAt": d1_iso,
+                        "lastEntryAt": d1_iso,
+                        "firstExitAt": d1_iso,
+                        "lastExitAt": d1_iso,
+                        "shares": 11,
+                        "entryMicros": 1_000_000,
+                        "exitMicros": 1_000_000,
+                    }
+                ],
+                "feesMicrosByDay": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exceed selected shares"):
+        load_observed_tape(obs_over, sel)
+
+    obs_time = tmp_path / "obs_time.json"
+    obs_time.write_text(
+        json.dumps(
+            {
+                "protocol": "bayn.jev.protocol.v49",
+                "trips": [
+                    {
+                        "symbol": "AAPL",
+                        "side": "LONG",
+                        "decided": d1_iso,
+                        "placed": "2026-12-15T14:59:59Z",
+                        "firstFillAt": d1_iso,
+                        "lastEntryAt": d1_iso,
+                        "firstExitAt": d1_iso,
+                        "lastExitAt": d1_iso,
+                        "shares": 10,
+                        "entryMicros": 1_000_000,
+                        "exitMicros": 1_000_000,
+                    }
+                ],
+                "feesMicrosByDay": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="placed precedes decided"):
+        load_observed_tape(obs_time, sel)
+
+
+def test_post_arrival_thin_quote_updates_executable_depth_diagnostics():
+    dec = _make_decision(side="LONG", shares=100, limit_micros=200_000_000)
+    arr_ns = BASE_NS + 100 * NS_PER_MS
+    dead_ns = BASE_NS + 5 * NS_PER_SEC
+
+    # Arrival MISSING -> post-arrival marketable quote with 25 then 40 shares (never summed to 65)
+    book_missing = QuoteBook.from_raw_quotes(
+        [
+            (BASE_NS + 200 * NS_PER_MS, 199_980_000, 199_990_000, 200, 25, ("R",)),
+            (BASE_NS + 400 * NS_PER_MS, 199_980_000, 199_995_000, 200, 40, ("R",)),
+        ]
+    )
+    res_miss = match_bounded_search(book_missing, dec, arr_ns, dead_ns)
+    assert res_miss.opportunity_matched is True
+    assert res_miss.executable_matched is False
+    assert res_miss.executable_status == BookStatus.DEPTH
+    assert res_miss.miss_category == "POST_ARRIVAL_OPP_NO_DEPTH"
+    assert res_miss.executable_available_shares == 40
+    assert res_miss.executable_remaining_shares == 40
+
+    # Arrival LIMIT (200 shares above limit) -> post-arrival marketable quote with 30 shares
+    book_limit = QuoteBook.from_raw_quotes(
+        [
+            (BASE_NS, 199_990_000, 200_050_000, 200, 200, ("R",)),
+            (BASE_NS + 300 * NS_PER_MS, 199_980_000, 200_000_000, 200, 30, ("R",)),
+        ]
+    )
+    res_lim = match_bounded_search(book_limit, dec, arr_ns, dead_ns)
+    assert res_lim.opportunity_matched is True
+    assert res_lim.executable_matched is False
+    assert res_lim.executable_status == BookStatus.DEPTH
+    assert res_lim.miss_category == "POST_ARRIVAL_OPP_NO_DEPTH"
+    assert res_lim.executable_available_shares == 30
+    assert res_lim.executable_remaining_shares == 30
+
+    # Arrival STALE -> post-arrival marketable quote with 120 shares reduced by consumed=90 => rem=30
+    q_ts = BASE_NS + 250 * NS_PER_MS
+    book_stale = QuoteBook.from_raw_quotes(
+        [
+            (BASE_NS - 5 * NS_PER_SEC, 199_980_000, 199_990_000, 500, 500, ("R",)),
+            (q_ts, 199_980_000, 199_990_000, 200, 120, ("R",)),
+        ]
+    )
+    res_stale = match_bounded_search(book_stale, dec, arr_ns, dead_ns, consumed_map={(dec.symbol, dec.side, q_ts): 90})
+    assert res_stale.opportunity_matched is True
+    assert res_stale.executable_matched is False
+    assert res_stale.executable_status == BookStatus.DEPTH
+    assert res_stale.miss_category == "POST_ARRIVAL_OPP_NO_DEPTH"
+    assert res_stale.executable_available_shares == 120
+    assert res_stale.executable_remaining_shares == 30
+    assert res_stale.stale_quantity_reuse_blocked is True
+
+
+def test_snippet_deadline_not_expanded_when_arrival_exceeds_coverage(tmp_path: Path):
+    d_iso = "2026-12-15T15:00:00Z"
+    d_ns = parse_iso_utc_ns(d_iso)
+    # Snippet covers [decided - 1s, decided + 50ms) with a marketable quote at decided
+    selected_rows = [
+        {
+            "session": "2026-12-15",
+            "decided": d_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 50,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 200_300_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+    ]
+    observed_obj = {"protocol": "bayn.jev.protocol.v49", "trips": [], "feesMicrosByDay": {}}
+    snippet_rows = [
+        {
+            "symbol": "AAPL",
+            "decided": d_iso,
+            "startNs": d_ns - NS_PER_SEC,
+            "endNs": d_ns + 50 * NS_PER_MS,
+            "quotes": [[d_ns, 199_980_000, 199_990_000, 100, 100, ["R"]]],
+        }
+    ]
+    sel_p, obs_p, snip_p = _write_synthetic_bundle(
+        tmp_path, selected_rows=selected_rows, observed_obj=observed_obj, snippet_rows=snippet_rows, gzip_snippets=False
+    )
+    result = run_study(selected_path=sel_p, observed_path=obs_p, snippets_path=snip_p, run_causality_check=True)
+    rep = result.report
+    assert rep["causality_verification"]["passed"] is True
+    assert rep["causality_verification"]["post_deadline_failures"] == 0
+    # 0ms is inside snippet -> matched
+    assert rep["models"]["arrival_0ms"]["executable_confusion"]["fp"] == 1
+    # 100ms and search_100ms_to_60s fall outside [startNs, endNs) -> must be unmatched OUTSIDE_SNIPPET_WINDOW
+    for model_name in ("arrival_100ms", "arrival_1s", "arrival_5s", "search_100ms_to_60s"):
+        m = rep["models"][model_name]
+        assert m["executable_confusion"]["fp"] == 0
+        assert m["opportunity_confusion"]["fp"] == 0
+        assert m["status_counts"]["unfilled_miss_categories"] == {"OUTSIDE_SNIPPET_WINDOW": 1}
+
+
+def test_delete_best_trade_recomputes_session_fees_and_rounding(tmp_path: Path):
+    d1_iso = "2026-12-15T15:00:00Z"
+    d1_ns = parse_iso_utc_ns(d1_iso)
+    d2_iso = "2026-12-15T16:00:00Z"
+    d2_ns = parse_iso_utc_ns(d2_iso)
+
+    def _run_for(trips: list[ObservedTrip], selected_rows: list[dict], snippet_rows: list[dict], sub: str) -> dict:
+        d = tmp_path / sub
+        d.mkdir()
+        fees = compute_q4_2026_session_fees_micros(trips)
+        obs = {
+            "protocol": "bayn.jev.protocol.v49",
+            "trips": [
+                {
+                    "symbol": t.symbol,
+                    "side": t.side,
+                    "decided": t.decided,
+                    "placed": t.placed,
+                    "firstFillAt": t.first_fill_at,
+                    "lastEntryAt": t.last_entry_at,
+                    "firstExitAt": t.first_exit_at,
+                    "lastExitAt": t.last_exit_at,
+                    "shares": t.shares,
+                    "entryMicros": t.entry_micros,
+                    "exitMicros": t.exit_micros,
+                }
+                for t in trips
+            ],
+            "feesMicrosByDay": fees,
+        }
+        sp, op, qp = _write_synthetic_bundle(
+            d, selected_rows=selected_rows, observed_obj=obs, snippet_rows=snippet_rows, gzip_snippets=False
+        )
+        return run_study(selected_path=sp, observed_path=op, snippets_path=qp, run_causality_check=False).report
+
+    t1 = ObservedTrip(
+        "AAPL",
+        "LONG",
+        d1_iso,
+        d1_ns,
+        d1_iso,
+        d1_ns,
+        d1_iso,
+        d1_ns,
+        d1_iso,
+        d1_ns,
+        d1_iso,
+        d1_ns,
+        d1_iso,
+        d1_ns,
+        50,
+        10_000_000_000,  # $10,000
+        10_050_000_000,  # $10,050 -> sell SEC $0.20703 -> $0.21 + CAT $0.01 = $0.22
+        None,
+        None,
+    )
+    sel1 = [
+        {
+            "session": "2026-12-15",
+            "decided": d1_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 50,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 201_000_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+    ]
+    snip1 = [
+        {
+            "symbol": "AAPL",
+            "decided": d1_iso,
+            "startNs": d1_ns - NS_PER_SEC,
+            "endNs": d1_ns + 60 * NS_PER_SEC,
+            "quotes": [[d1_ns, 199_990_000, 200_000_000, 100, 100, ["R"]]],
+        }
+    ]
+    r_one = _run_for([t1], sel1, snip1, "one_trade")
+    base_one = r_one["screens"]["screens"]["baseline_all_observed"]
+    assert base_one["kept_q4_2026_fees_usd"] == 0.22
+    assert base_one["delete_best_trade_1bp_usd"] == 0.0
+
+    # Two trades same day: deleting t1 leaves only t2 with standalone recomputed session fees.
+    t2 = ObservedTrip(
+        "MSFT",
+        "LONG",
+        d2_iso,
+        d2_ns,
+        d2_iso,
+        d2_ns,
+        d2_iso,
+        d2_ns,
+        d2_iso,
+        d2_ns,
+        d2_iso,
+        d2_ns,
+        d2_iso,
+        d2_ns,
+        25,
+        10_000_000_000,  # $10,000
+        10_010_000_000,  # $10,010 -> gross $10, turnover $20,010, stress@1bp $2.001, fee $0.21+$0.01=$0.22
+        None,
+        None,
+    )
+    sel2 = [
+        *sel1,
+        {
+            "session": "2026-12-15",
+            "decided": d2_iso,
+            "symbol": "MSFT",
+            "side": "LONG",
+            "shares": 25,
+            "limitMicros": 400_000_000,
+            "stopMicros": 398_000_000,
+            "stopLimitMicros": 397_900_000,
+            "targetMicros": 401_000_000,
+            "setup": "SUPPORT_RECOVERY",
+        },
+    ]
+    snip2 = [
+        *snip1,
+        {
+            "symbol": "MSFT",
+            "decided": d2_iso,
+            "startNs": d2_ns - NS_PER_SEC,
+            "endNs": d2_ns + 60 * NS_PER_SEC,
+            "quotes": [[d2_ns, 399_990_000, 400_000_000, 100, 100, ["R"]]],
+        },
+    ]
+    r_two = _run_for([t1, t2], sel2, snip2, "two_trades")
+    base_two = r_two["screens"]["screens"]["baseline_all_observed"]
+    t2_fees = compute_q4_2026_session_fees_micros([t2])["2026-12-15"]
+    expected_t2_net_micros = t2.gross_micros - t2_fees - ((t2.turnover_micros + 5_000) // 10_000)
+    assert base_two["delete_best_trade_1bp_usd"] == pytest.approx(expected_t2_net_micros / 1_000_000)
+
+
+def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    d1_iso = "2026-12-15T15:00:00Z"
+    d1_ns = parse_iso_utc_ns(d1_iso)
+    sel_rows = [
+        {
+            "session": "2026-12-15",
+            "decided": d1_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 10,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 200_300_000,
+            "setup": "SUPPORT_RECOVERY",
+            "proposalId": "prop-1",
+            "decisionId": "dec-1",
+        }
+    ]
+    obs_ok = {
+        "protocol": "bayn.jev.protocol.v49",
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": d1_iso,
+                "placed": d1_iso,
+                "firstFillAt": d1_iso,
+                "lastEntryAt": d1_iso,
+                "firstExitAt": d1_iso,
+                "lastExitAt": d1_iso,
+                "shares": 10,
+                "entryMicros": 2_000_000_000,
+                "exitMicros": 2_001_000_000,
+                "proposalId": "prop-1",
+                "decisionId": "dec-1",
+            }
+        ],
+        "feesMicrosByDay": {"2026-12-15": 60_000},
+    }
+    snip_ok = [
+        {
+            "symbol": "AAPL",
+            "decided": d1_iso,
+            "startNs": d1_ns - NS_PER_SEC,
+            "endNs": d1_ns + 60 * NS_PER_SEC,
+            "quotes": [[d1_ns, 199_990_000, 200_000_000, 100, 100, ["R"]]],
+            "proposalId": "prop-1",
+            "decisionId": "dec-1",
+        }
+    ]
+    sel_p, obs_p, snip_p = _write_synthetic_bundle(
+        tmp_path, selected_rows=sel_rows, observed_obj=obs_ok, snippet_rows=snip_ok, gzip_snippets=False
+    )
+    out_p = tmp_path / "out.json"
+    md_p = tmp_path / "out.md"
+    sums_p = tmp_path / "SHA256SUMS.txt"
+    rc = main(
+        [
+            "--selected",
+            str(sel_p),
+            "--observed",
+            str(obs_p),
+            "--snippets",
+            str(snip_p),
+            "--output",
+            str(out_p),
+            "--summary-md",
+            str(md_p),
+            "--sha256sums",
+            str(sums_p),
+        ]
+    )
+    assert rc == 0
+    sums_lines = sums_p.read_text(encoding="utf-8").strip().splitlines()
+    assert sums_lines == [
+        f"{sha256_file(out_p)}  out.json",
+        f"{sha256_file(md_p)}  out.md",
+    ]
+
+    sel, _ = load_selected_decisions(sel_p)
+    # Mismatched observed proposalId fails closed
+    obs_bad_id = tmp_path / "obs_bad_id.json"
+    obs_bad_obj = json.loads(json.dumps(obs_ok))
+    obs_bad_obj["trips"][0]["proposalId"] = "prop-wrong"
+    obs_bad_id.write_text(json.dumps(obs_bad_obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="proposalId mismatch"):
+        load_observed_tape(obs_bad_id, sel)
+
+    # Mismatched snippet decisionId fails closed
+    snip_bad_id = tmp_path / "snip_bad_id.ndjson"
+    snip_bad_obj = dict(snip_ok[0], decisionId="dec-wrong")
+    snip_bad_id.write_text(json.dumps(snip_bad_obj) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="decisionId mismatch"):
+        load_quote_snippets(snip_bad_id, sel)
+
+    # Simulated readback corruption raises OSError
+    target = tmp_path / "verify_fail.txt"
+    monkeypatch.setattr(
+        "bayn_research.jev.quote_entry_calibration.sha256_file",
+        lambda _p: "0" * 64,
+    )
+    with pytest.raises(OSError, match="readback sha256 mismatch"):
+        write_verified_text(target, "hello\n")

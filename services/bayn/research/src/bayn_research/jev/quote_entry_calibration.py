@@ -32,7 +32,6 @@ __all__ = [
     "BOOK_AGE_PRIMARY_NS",
     "BOOK_AGE_STRICT_NS",
     "MODEL_SPECS",
-    "PR17394_OHLC_BENCHMARK",
     "SCREEN_SPECS",
     "BookStatus",
     "CalibrationResult",
@@ -55,6 +54,7 @@ __all__ = [
     "run_study",
     "sha256_file",
     "verify_causality",
+    "write_verified_text",
 ]
 
 MICROS_PER_USD = 1_000_000
@@ -75,18 +75,7 @@ ENTRY_VALIDITY_MS = 60_000
 INFERENCE_VALIDITY_MS = 10_000
 SCHEMA_VERSION = "bayn.jev.quote-entry-calibration.v1"
 
-# Ground-truth reference figures reported for PR #17394 (board #81/#87).
-PR17394_OHLC_BENCHMARK: dict[str, Any] = {
-    "pr": 17394,
-    "matched_ohlc_count": 52,
-    "ohlc_52_matched_entry_advantage_usd": 276.60,
-    "ohlc_52_matched_entry_advantage_micros": 276_600_000,
-    "observed_62_gross_usd": 154.65,
-    "observed_62_posted_fees_usd": 22.32,
-    "observed_62_stress_1bp_usd": 215.55,
-    "observed_62_net_1bp_usd": -83.22,
-}
-
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_UTC_RE = re.compile(
     r"^(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})T"
     r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})"
@@ -163,12 +152,38 @@ def _micros_to_usd(micros: int) -> float:
     return float(Fraction(micros, MICROS_PER_USD))
 
 
+def _optional_nonempty_str(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    return _require_nonempty_str(value, name)
+
+
+def _validate_iso_date(value: object, name: str) -> str:
+    text = _require_nonempty_str(value, name)
+    if not _ISO_DATE_RE.match(text):
+        raise ValueError(f"{name} must be canonical YYYY-MM-DD, got {text!r}")
+    date.fromisoformat(text)
+    return text
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def write_verified_text(path: Path, text: str) -> str:
+    """Write UTF-8 text and verify the SHA-256 digest on disk readback."""
+    payload = text.encode("utf-8")
+    expected = hashlib.sha256(payload).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    actual = sha256_file(path)
+    if actual != expected:
+        raise OSError(f"readback sha256 mismatch for {path}: expected {expected}, got {actual}")
+    return actual
 
 
 def _verify_optional_sha256(path: Path, expected: str | None, label: str) -> str:
@@ -229,6 +244,8 @@ class SelectedDecision:
     setup: str
     modeled_gain_micros: int | None
     modeled_loss_micros: int | None
+    proposal_id: str | None = None
+    decision_id: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -260,6 +277,8 @@ class ObservedTrip:
     exit_micros: int  # Whole trade notional in microdollars
     plan_reward_micros: int | None
     plan_risk_micros: int | None
+    proposal_id: str | None = None
+    decision_id: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -304,6 +323,8 @@ class QuoteSnippet:
     start_ns: int
     end_ns: int
     quotes: tuple[tuple[int, int, int, int, int, tuple[str, ...]], ...]
+    proposal_id: str | None = None
+    decision_id: str | None = None
 
     @property
     def key(self) -> tuple[str, int]:
@@ -564,7 +585,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         BOOK_AGE_PRIMARY_NS,
         False,
         False,
-        "Realistic 100ms receipt/placement latency book (observed placed-decided p90=105ms)",
+        "Realistic 100ms receipt/placement latency book",
     ),
     ModelSpec("arrival_1s", "arrival", 1_000, None, BOOK_AGE_PRIMARY_NS, False, False, "1s book at arrival"),
     ModelSpec("arrival_5s", "arrival", 5_000, None, BOOK_AGE_PRIMARY_NS, False, False, "5s book at arrival"),
@@ -576,7 +597,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         BOOK_AGE_PRIMARY_NS,
         False,
         True,
-        "Ex-post diagnostic book at actual observed broker placement timestamp (62 filled only)",
+        "Ex-post diagnostic book at actual observed broker placement timestamp (filled subset only)",
     ),
     ModelSpec(
         "search_100ms_to_5s",
@@ -832,10 +853,12 @@ def load_selected_decisions(path: Path, expected_sha256: str | None = None) -> t
         raise ValueError("selected.json must be a non-empty JSON array")
     rows: list[SelectedDecision] = []
     seen_keys: set[tuple[str, int]] = set()
+    seen_proposal_ids: set[str] = set()
+    seen_decision_ids: set[str] = set()
     for idx, item in enumerate(raw):
         if not isinstance(item, Mapping):
             raise ValueError(f"selected[{idx}] must be an object")
-        session = _require_nonempty_str(item.get("session"), f"selected[{idx}].session")
+        session = _validate_iso_date(item.get("session"), f"selected[{idx}].session")
         decided = _require_nonempty_str(item.get("decided"), f"selected[{idx}].decided")
         decided_ns = parse_iso_utc_ns(decided)
         symbol = _require_nonempty_str(item.get("symbol"), f"selected[{idx}].symbol").upper()
@@ -854,9 +877,19 @@ def load_selected_decisions(path: Path, expected_sha256: str | None = None) -> t
         loss_raw = item.get("modeledLossMicros")
         gain = None if gain_raw is None else _require_exact_int(gain_raw, f"selected[{idx}].modeledGainMicros")
         loss = None if loss_raw is None else _require_exact_int(loss_raw, f"selected[{idx}].modeledLossMicros")
+        proposal_id = _optional_nonempty_str(item.get("proposalId"), f"selected[{idx}].proposalId")
+        decision_id = _optional_nonempty_str(item.get("decisionId"), f"selected[{idx}].decisionId")
         key = (symbol, decided_ns)
         if key in seen_keys:
             raise ValueError(f"duplicate selected decision key: {symbol} @ {decided}")
+        if proposal_id is not None:
+            if proposal_id in seen_proposal_ids:
+                raise ValueError(f"duplicate selected proposalId: {proposal_id}")
+            seen_proposal_ids.add(proposal_id)
+        if decision_id is not None:
+            if decision_id in seen_decision_ids:
+                raise ValueError(f"duplicate selected decisionId: {decision_id}")
+            seen_decision_ids.add(decision_id)
         seen_keys.add(key)
         rows.append(
             SelectedDecision(
@@ -873,6 +906,8 @@ def load_selected_decisions(path: Path, expected_sha256: str | None = None) -> t
                 setup=setup,
                 modeled_gain_micros=gain,
                 modeled_loss_micros=loss,
+                proposal_id=proposal_id,
+                decision_id=decision_id,
             )
         )
     rows.sort(key=lambda r: (r.decided_ns, r.symbol))
@@ -898,13 +933,14 @@ def load_observed_tape(
 
     fees_by_day: dict[str, int] = {}
     for day_str, fee_val in raw_fees.items():
-        fees_by_day[_require_nonempty_str(day_str, "feesMicrosByDay key")] = _require_exact_int(
-            fee_val, f"feesMicrosByDay[{day_str}]", minimum=0
-        )
+        day_key = _validate_iso_date(day_str, "feesMicrosByDay key")
+        fees_by_day[day_key] = _require_exact_int(fee_val, f"feesMicrosByDay[{day_key}]", minimum=0)
 
     selected_by_key = {s.key: s for s in selected}
     trips: list[ObservedTrip] = []
     trips_by_key: dict[tuple[str, int], ObservedTrip] = {}
+    seen_proposal_ids: set[str] = set()
+    seen_decision_ids: set[str] = set()
     for idx, item in enumerate(raw_trips):
         if not isinstance(item, Mapping):
             raise ValueError(f"observed.trips[{idx}] must be an object")
@@ -922,12 +958,45 @@ def load_observed_tape(
             raise ValueError(f"observed trip side mismatch for {symbol} @ {decided}: {side} vs {sel.side}")
         if key in trips_by_key:
             raise ValueError(f"duplicate observed trip key: {symbol} @ {decided}")
+        proposal_id = _optional_nonempty_str(item.get("proposalId"), f"trips[{idx}].proposalId")
+        decision_id = _optional_nonempty_str(item.get("decisionId"), f"trips[{idx}].decisionId")
+        if proposal_id is not None:
+            if proposal_id in seen_proposal_ids:
+                raise ValueError(f"duplicate observed proposalId: {proposal_id}")
+            if sel.proposal_id is not None and proposal_id != sel.proposal_id:
+                raise ValueError(
+                    f"observed trip proposalId mismatch for {symbol} @ {decided}: {proposal_id} vs {sel.proposal_id}"
+                )
+            seen_proposal_ids.add(proposal_id)
+        if decision_id is not None:
+            if decision_id in seen_decision_ids:
+                raise ValueError(f"duplicate observed decisionId: {decision_id}")
+            if sel.decision_id is not None and decision_id != sel.decision_id:
+                raise ValueError(
+                    f"observed trip decisionId mismatch for {symbol} @ {decided}: {decision_id} vs {sel.decision_id}"
+                )
+            seen_decision_ids.add(decision_id)
         placed = _require_nonempty_str(item.get("placed"), f"trips[{idx}].placed")
         first_fill_at = _require_nonempty_str(item.get("firstFillAt"), f"trips[{idx}].firstFillAt")
         last_entry_at = _require_nonempty_str(item.get("lastEntryAt"), f"trips[{idx}].lastEntryAt")
         first_exit_at = _require_nonempty_str(item.get("firstExitAt"), f"trips[{idx}].firstExitAt")
         last_exit_at = _require_nonempty_str(item.get("lastExitAt"), f"trips[{idx}].lastExitAt")
+        placed_ns = parse_iso_utc_ns(placed)
+        first_fill_ns = parse_iso_utc_ns(first_fill_at)
+        last_entry_ns = parse_iso_utc_ns(last_entry_at)
+        first_exit_ns = parse_iso_utc_ns(first_exit_at)
+        last_exit_ns = parse_iso_utc_ns(last_exit_at)
+        if placed_ns < decided_ns:
+            raise ValueError(f"observed trip placed precedes decided for {symbol} @ {decided}")
+        if last_entry_ns < first_fill_ns:
+            raise ValueError(f"observed trip lastEntryAt precedes firstFillAt for {symbol} @ {decided}")
+        if last_exit_ns < first_exit_ns:
+            raise ValueError(f"observed trip lastExitAt precedes firstExitAt for {symbol} @ {decided}")
         shares = _require_exact_int(item.get("shares"), f"trips[{idx}].shares", minimum=1)
+        if shares > sel.shares:
+            raise ValueError(
+                f"observed trip shares ({shares}) exceed selected shares ({sel.shares}) for {symbol} @ {decided}"
+            )
         entry_micros = _require_exact_int(item.get("entryMicros"), f"trips[{idx}].entryMicros", minimum=1)
         exit_micros = _require_exact_int(item.get("exitMicros"), f"trips[{idx}].exitMicros", minimum=1)
         pr_raw = item.get("planRewardMicros")
@@ -938,20 +1007,22 @@ def load_observed_tape(
             decided=decided,
             decided_ns=decided_ns,
             placed=placed,
-            placed_ns=parse_iso_utc_ns(placed),
+            placed_ns=placed_ns,
             first_fill_at=first_fill_at,
-            first_fill_ns=parse_iso_utc_ns(first_fill_at),
+            first_fill_ns=first_fill_ns,
             last_entry_at=last_entry_at,
-            last_entry_ns=parse_iso_utc_ns(last_entry_at),
+            last_entry_ns=last_entry_ns,
             first_exit_at=first_exit_at,
-            first_exit_ns=parse_iso_utc_ns(first_exit_at),
+            first_exit_ns=first_exit_ns,
             last_exit_at=last_exit_at,
-            last_exit_ns=parse_iso_utc_ns(last_exit_at),
+            last_exit_ns=last_exit_ns,
             shares=shares,
             entry_micros=entry_micros,
             exit_micros=exit_micros,
             plan_reward_micros=None if pr_raw is None else _require_exact_int(pr_raw, f"trips[{idx}].planRewardMicros"),
             plan_risk_micros=None if pk_raw is None else _require_exact_int(pk_raw, f"trips[{idx}].planRiskMicros"),
+            proposal_id=proposal_id,
+            decision_id=decision_id,
         )
         trips.append(trip)
         trips_by_key[key] = trip
@@ -974,8 +1045,10 @@ def load_quote_snippets(
     expected_sha256: str | None = None,
 ) -> tuple[dict[tuple[str, int], QuoteSnippet], str]:
     digest = _verify_optional_sha256(path, expected_sha256, "snippets")
-    selected_keys = {s.key for s in selected}
+    selected_by_key = {s.key: s for s in selected}
     snippets: dict[tuple[str, int], QuoteSnippet] = {}
+    seen_proposal_ids: set[str] = set()
+    seen_decision_ids: set[str] = set()
     with _open_ndjson_text(path) as handle:
         for line_no, raw_line in enumerate(handle, start=1):
             line = raw_line.strip()
@@ -988,10 +1061,29 @@ def load_quote_snippets(
             decided = _require_nonempty_str(item.get("decided"), f"snippets[{line_no}].decided")
             decided_ns = parse_iso_utc_ns(decided)
             key = (symbol, decided_ns)
-            if key not in selected_keys:
+            sel = selected_by_key.get(key)
+            if sel is None:
                 raise ValueError(f"snippet line {line_no} unmatched in selected.json: {symbol} @ {decided}")
             if key in snippets:
                 raise ValueError(f"duplicate snippet line {line_no} for {symbol} @ {decided}")
+            proposal_id = _optional_nonempty_str(item.get("proposalId"), f"snippets[{line_no}].proposalId")
+            decision_id = _optional_nonempty_str(item.get("decisionId"), f"snippets[{line_no}].decisionId")
+            if proposal_id is not None:
+                if proposal_id in seen_proposal_ids:
+                    raise ValueError(f"duplicate snippet proposalId: {proposal_id}")
+                if sel.proposal_id is not None and proposal_id != sel.proposal_id:
+                    raise ValueError(
+                        f"snippet proposalId mismatch for {symbol} @ {decided}: {proposal_id} vs {sel.proposal_id}"
+                    )
+                seen_proposal_ids.add(proposal_id)
+            if decision_id is not None:
+                if decision_id in seen_decision_ids:
+                    raise ValueError(f"duplicate snippet decisionId: {decision_id}")
+                if sel.decision_id is not None and decision_id != sel.decision_id:
+                    raise ValueError(
+                        f"snippet decisionId mismatch for {symbol} @ {decided}: {decision_id} vs {sel.decision_id}"
+                    )
+                seen_decision_ids.add(decision_id)
             start_ns = _require_exact_int(item.get("startNs"), f"snippets[{line_no}].startNs", minimum=0)
             end_ns = _require_exact_int(item.get("endNs"), f"snippets[{line_no}].endNs", minimum=1)
             if not (start_ns <= decided_ns < end_ns):
@@ -1007,6 +1099,11 @@ def load_quote_snippets(
                 if not isinstance(q_row, list) or len(q_row) != 6:
                     raise ValueError(f"snippets[{line_no}].quotes[{q_idx}] must be a 6-element list")
                 t_ns = _require_exact_int(q_row[0], f"snippets[{line_no}].quotes[{q_idx}][0]", minimum=0)
+                if not (start_ns <= t_ns < end_ns):
+                    raise ValueError(
+                        f"snippet quote timestamp out of bounds for {symbol} @ {decided}: "
+                        f"timeNs={t_ns} not in [{start_ns}, {end_ns})"
+                    )
                 bp = _require_exact_int(q_row[1], f"snippets[{line_no}].quotes[{q_idx}][1]")
                 ap = _require_exact_int(q_row[2], f"snippets[{line_no}].quotes[{q_idx}][2]")
                 bs = _require_exact_int(q_row[3], f"snippets[{line_no}].quotes[{q_idx}][3]")
@@ -1020,8 +1117,10 @@ def load_quote_snippets(
                 start_ns=start_ns,
                 end_ns=end_ns,
                 quotes=tuple(parsed_quotes),
+                proposal_id=proposal_id,
+                decision_id=decision_id,
             )
-    missing = selected_keys - set(snippets)
+    missing = set(selected_by_key) - set(snippets)
     if missing:
         sample = sorted(missing)[:5]
         raise ValueError(f"snippets missing {len(missing)} selected decisions, e.g. {sample}")
@@ -1198,6 +1297,53 @@ def match_at_arrival(
     )
 
 
+def _uncovered_window_result(
+    decision: SelectedDecision,
+    arrival_ns: int,
+    deadline_ns: int,
+) -> EntryMatchResult:
+    """Return an unmatched result when arrival/search falls outside snippet coverage."""
+    return EntryMatchResult(
+        symbol=decision.symbol,
+        decided=decision.decided,
+        decided_ns=decision.decided_ns,
+        side=decision.side,
+        required_shares=decision.shares,
+        limit_micros=decision.limit_micros,
+        arrival_ns=arrival_ns,
+        deadline_ns=deadline_ns,
+        opportunity_status=BookStatus.MISSING,
+        opportunity_matched=False,
+        opportunity_quote_ns=None,
+        opportunity_price_micros=None,
+        opportunity_wait_ns=None,
+        executable_status=BookStatus.MISSING,
+        executable_matched=False,
+        executable_quote_ns=None,
+        executable_price_micros=None,
+        executable_raw_quote_price_micros=None,
+        executable_available_shares=0,
+        executable_remaining_shares=0,
+        executable_wait_ns=None,
+        stale_quantity_reuse_blocked=False,
+        miss_category="OUTSIDE_SNIPPET_WINDOW",
+        arrival_book_status=BookStatus.MISSING,
+        arrival_quote_ns=None,
+        arrival_quote_age_ns=None,
+        arrival_bid_micros=None,
+        arrival_ask_micros=None,
+        arrival_bid_shares=None,
+        arrival_ask_shares=None,
+        arrival_spread_micros=None,
+        arrival_spread_bps=None,
+        arrival_limit_cushion_bps=None,
+        arrival_depth_coverage_ratio=None,
+        arrival_target_minus_touch_micros=None,
+        arrival_target_minus_touch_bps=None,
+        resting_limit_cap_applied=False,
+    )
+
+
 def match_bounded_search(
     book: QuoteBook,
     decision: SelectedDecision,
@@ -1245,6 +1391,7 @@ def match_bounded_search(
     reuse_blocked = arr.stale_quantity_reuse_blocked
     cap_applied = False
     was_resting_limit = arr.opportunity_status == BookStatus.LIMIT
+    post_depth_seen = False
 
     lo = int(np.searchsorted(tob.timestamp_ns, arrival_ns, side="right"))
     hi = int(np.searchsorted(tob.timestamp_ns, deadline_ns, side="right"))
@@ -1284,6 +1431,14 @@ def match_bounded_search(
                 ck = (decision.symbol, decision.side, q_ts)
                 consumed_map[ck] = consumed_map.get(ck, 0) + decision.shares
             break
+        exec_status = BookStatus.DEPTH
+        if not arr.opportunity_matched and not post_depth_seen:
+            exec_avail = sh
+            exec_rem = rem
+            post_depth_seen = True
+        elif rem > exec_rem or (rem == exec_rem and sh > exec_avail):
+            exec_avail = sh
+            exec_rem = rem
         if used > 0 and sh >= decision.shares:
             reuse_blocked = True
 
@@ -1333,6 +1488,53 @@ def match_bounded_search(
     )
 
 
+def _evaluate_single_decision(
+    spec: ModelSpec,
+    dec: SelectedDecision,
+    book: QuoteBook,
+    snip: QuoteSnippet,
+    observed: ObservedTape,
+    consumed_map: dict[tuple[str, str, int], int] | None,
+) -> EntryMatchResult | None:
+    if spec.kind == "arrival_placed":
+        trip = observed.trips_by_key.get(dec.key)
+        if trip is None:
+            return None
+        arrival_ns = trip.placed_ns
+        if arrival_ns < snip.start_ns or arrival_ns >= snip.end_ns:
+            return _uncovered_window_result(dec, arrival_ns, min(arrival_ns, snip.end_ns - 1))
+        return match_at_arrival(book, dec, arrival_ns, max_age_ns=spec.max_age_ns)
+    if spec.kind == "arrival":
+        assert spec.latency_ms is not None
+        arrival_ns = dec.decided_ns + spec.latency_ms * NS_PER_MS
+        if arrival_ns < snip.start_ns or arrival_ns >= snip.end_ns:
+            return _uncovered_window_result(dec, arrival_ns, min(arrival_ns, snip.end_ns - 1))
+        q_idx = book.arrival_index(arrival_ns)
+        q_ns = int(book.top_of_book.timestamp_ns[q_idx]) if q_idx >= 0 else -1
+        used = consumed_map.get((dec.symbol, dec.side, q_ns), 0) if consumed_map is not None and q_ns >= 0 else 0
+        res = match_at_arrival(book, dec, arrival_ns, max_age_ns=spec.max_age_ns, consumed_shares=used)
+        if consumed_map is not None and res.executable_matched and res.executable_quote_ns is not None:
+            ck = (dec.symbol, dec.side, res.executable_quote_ns)
+            consumed_map[ck] = consumed_map.get(ck, 0) + dec.shares
+        return res
+    if spec.kind == "search":
+        assert spec.latency_ms is not None and spec.horizon_ms is not None
+        arrival_ns = dec.decided_ns + spec.latency_ms * NS_PER_MS
+        deadline_ns = min(dec.decided_ns + spec.horizon_ms * NS_PER_MS, snip.end_ns - 1)
+        if arrival_ns < snip.start_ns or arrival_ns >= snip.end_ns or deadline_ns < arrival_ns:
+            return _uncovered_window_result(dec, arrival_ns, deadline_ns)
+        return match_bounded_search(
+            book,
+            dec,
+            arrival_ns,
+            deadline_ns,
+            max_age_ns=spec.max_age_ns,
+            resting_limit_cap=spec.resting_limit_cap,
+            consumed_map=consumed_map,
+        )
+    raise ValueError(f"unknown model kind: {spec.kind}")
+
+
 def _evaluate_model(
     spec: ModelSpec,
     selected: Sequence[SelectedDecision],
@@ -1343,44 +1545,9 @@ def _evaluate_model(
     results: list[EntryMatchResult] = []
     consumed_map: dict[tuple[str, str, int], int] = {}
     for dec in sorted(selected, key=lambda d: (d.decided_ns, d.symbol)):
-        book = books[dec.key]
-        snip = snippets[dec.key]
-        if spec.kind == "arrival_placed":
-            trip = observed.trips_by_key.get(dec.key)
-            if trip is None:
-                continue
-            arrival_ns = trip.placed_ns
-            res = match_at_arrival(book, dec, arrival_ns, max_age_ns=spec.max_age_ns)
+        res = _evaluate_single_decision(spec, dec, books[dec.key], snippets[dec.key], observed, consumed_map)
+        if res is not None:
             results.append(res)
-        elif spec.kind == "arrival":
-            assert spec.latency_ms is not None
-            arrival_ns = dec.decided_ns + spec.latency_ms * NS_PER_MS
-            q_idx = book.arrival_index(arrival_ns)
-            q_ns = int(book.top_of_book.timestamp_ns[q_idx]) if q_idx >= 0 else -1
-            used = consumed_map.get((dec.symbol, dec.side, q_ns), 0) if q_ns >= 0 else 0
-            res = match_at_arrival(book, dec, arrival_ns, max_age_ns=spec.max_age_ns, consumed_shares=used)
-            if res.executable_matched and res.executable_quote_ns is not None:
-                ck = (dec.symbol, dec.side, res.executable_quote_ns)
-                consumed_map[ck] = consumed_map.get(ck, 0) + dec.shares
-            results.append(res)
-        elif spec.kind == "search":
-            assert spec.latency_ms is not None and spec.horizon_ms is not None
-            arrival_ns = dec.decided_ns + spec.latency_ms * NS_PER_MS
-            deadline_ns = min(dec.decided_ns + spec.horizon_ms * NS_PER_MS, snip.end_ns - 1)
-            if deadline_ns < arrival_ns:
-                deadline_ns = arrival_ns
-            res = match_bounded_search(
-                book,
-                dec,
-                arrival_ns,
-                deadline_ns,
-                max_age_ns=spec.max_age_ns,
-                resting_limit_cap=spec.resting_limit_cap,
-                consumed_map=consumed_map,
-            )
-            results.append(res)
-        else:
-            raise ValueError(f"unknown model kind: {spec.kind}")
     return results
 
 
@@ -1457,7 +1624,7 @@ def _spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
 
 
 def _entry_advantage_micros(trip: ObservedTrip, model_px_micros: int) -> int:
-    """Positive means model assumed a better (cheaper) entry price than actual fill (matches PR #17394 sign)."""
+    """Positive means model assumed a better (more favorable) entry price than actual fill."""
     model_notional = model_px_micros * trip.shares
     if trip.side == "LONG":
         return trip.entry_micros - model_notional
@@ -1682,7 +1849,7 @@ def _entry_cost_decomposition(
     total_0_to_actual = 0
     paired_count = 0
 
-    limit_impr_all_62 = 0
+    limit_impr_all_filled = 0
     partial_count = 0
     partial_missing_shares = 0
 
@@ -1690,9 +1857,9 @@ def _entry_cost_decomposition(
         dec = sel_by_key[trip.key]
         # Positive means actual beat limit (saved money relative to limitMicros).
         if trip.side == "LONG":
-            limit_impr_all_62 += dec.limit_micros * trip.shares - trip.entry_micros
+            limit_impr_all_filled += dec.limit_micros * trip.shares - trip.entry_micros
         else:
-            limit_impr_all_62 += trip.entry_micros - dec.limit_micros * trip.shares
+            limit_impr_all_filled += trip.entry_micros - dec.limit_micros * trip.shares
         if trip.shares < dec.shares:
             partial_count += 1
             partial_missing_shares += dec.shares - trip.shares
@@ -1714,6 +1881,7 @@ def _entry_cost_decomposition(
             total_0_to_actual += drift + slip
 
     return {
+        "observed_filled_count": len(observed.trips),
         "paired_valid_0ms_and_100ms_filled_count": paired_count,
         "decision_0ms_to_100ms_drift_micros": drift_0_to_100,
         "decision_0ms_to_100ms_drift_usd": _micros_to_usd(drift_0_to_100),
@@ -1721,8 +1889,8 @@ def _entry_cost_decomposition(
         "arrival_100ms_to_actual_fill_slippage_usd": _micros_to_usd(slip_100_to_actual),
         "total_0ms_to_actual_fill_cost_micros": total_0_to_actual,
         "total_0ms_to_actual_fill_cost_usd": _micros_to_usd(total_0_to_actual),
-        "all_62_actual_fill_vs_limit_improvement_micros": limit_impr_all_62,
-        "all_62_actual_fill_vs_limit_improvement_usd": _micros_to_usd(limit_impr_all_62),
+        "all_filled_actual_vs_limit_improvement_micros": limit_impr_all_filled,
+        "all_filled_actual_vs_limit_improvement_usd": _micros_to_usd(limit_impr_all_filled),
         "partial_fill_count": partial_count,
         "partial_fill_unfilled_shares_total": partial_missing_shares,
         "sign_convention": (
@@ -1798,6 +1966,23 @@ def _exact_day_block_bootstrap_delta(
     }
 
 
+def _portfolio_net_1bp_micros(trips: Sequence[ObservedTrip]) -> int:
+    """Compute portfolio net PnL at 1 bp/side stress with recomputed Q4 2026 session-level fees."""
+    if not trips:
+        return 0
+    fees_by_day = compute_q4_2026_session_fees_micros(trips)
+    by_day: dict[str, list[ObservedTrip]] = defaultdict(list)
+    for trip in trips:
+        by_day[trip.session].append(trip)
+    total = 0
+    for session, day_trips in by_day.items():
+        day_gross = sum(t.gross_micros for t in day_trips)
+        day_turn = sum(t.turnover_micros for t in day_trips)
+        day_stress_1bp = (day_turn + BPS_SCALE // 2) // BPS_SCALE
+        total += day_gross - fees_by_day.get(session, 0) - day_stress_1bp
+    return total
+
+
 def _evaluate_screens(
     selected: Sequence[SelectedDecision],
     observed: ObservedTape,
@@ -1863,8 +2048,12 @@ def _evaluate_screens(
         worst_session_1bp = min(daily_net_1bp_micros) if daily_net_1bp_micros else 0
         total_net_1bp = sum(daily_net_1bp_micros)
         delete_best_session = total_net_1bp - best_session_1bp if len(daily_net_1bp_micros) > 1 else 0
-        per_trade_net_1bp = [t.gross_micros - (t.turnover_micros + BPS_SCALE // 2) // BPS_SCALE for t in kept_trips]
-        delete_best_trade = total_net_1bp - max(per_trade_net_1bp) if per_trade_net_1bp else total_net_1bp
+        if len(kept_trips) <= 1:
+            delete_best_trade = 0
+        else:
+            delete_best_trade = min(
+                _portfolio_net_1bp_micros([*kept_trips[:i], *kept_trips[i + 1 :]]) for i in range(len(kept_trips))
+            )
 
         # Single-session $500 / >$1,000 target checks (strict)
         ge_500 = sum(1 for v in daily_net_1bp_micros if v >= 500 * MICROS_PER_USD)
@@ -1961,23 +2150,37 @@ def verify_causality(
         # 1. Point-in-time arrival invariance against t = arrival_ns + 1 ns
         for lat_ms in (0, 100, 1_000, 5_000):
             arr_ns = dec.decided_ns + lat_ms * NS_PER_MS
-            base = match_at_arrival(book, dec, arr_ns, max_age_ns=max_age_ns)
+            spec_arr = ModelSpec(f"verify_arr_{lat_ms}", "arrival", lat_ms, None, max_age_ns)
+            base = _evaluate_single_decision(spec_arr, dec, book, snip, observed, None)
+            assert base is not None
             poisoned_rows = [*snip.quotes, _favorable_poison_row(dec, arr_ns + 1), _crossed_poison_row(dec, arr_ns + 2)]
             poisoned_book = QuoteBook.from_raw_quotes(poisoned_rows, allowed_conditions=allowed_conditions)
-            mutated = match_at_arrival(poisoned_book, dec, arr_ns, max_age_ns=max_age_ns)
+            mutated = _evaluate_single_decision(spec_arr, dec, poisoned_book, snip, observed, None)
+            assert mutated is not None
             arrival_checks += 1
             if base != mutated:
                 arrival_failures += 1
 
-        # 2. Bounded search post-deadline invariance against t = deadline_ns + 1 ns
+        # 2. Bounded search post-deadline invariance against t = deadline_ns + 1 ns (never expands deadline)
         arr_ns = dec.decided_ns + 100 * NS_PER_MS
         dead_ns = min(dec.decided_ns + ENTRY_VALIDITY_MS * NS_PER_MS, snip.end_ns - 1)
-        if dead_ns < arr_ns:
-            dead_ns = arr_ns
-        base_s = match_bounded_search(book, dec, arr_ns, dead_ns, max_age_ns=max_age_ns)
+        spec_search = ModelSpec("verify_search_60s", "search", 100, ENTRY_VALIDITY_MS, max_age_ns)
+        base_s = _evaluate_single_decision(spec_search, dec, book, snip, observed, None)
+        assert base_s is not None
+        if arr_ns < snip.start_ns or arr_ns >= snip.end_ns or dead_ns < arr_ns:
+            post_deadline_checks += 1
+            if (
+                base_s.executable_matched
+                or base_s.opportunity_matched
+                or base_s.miss_category != "OUTSIDE_SNIPPET_WINDOW"
+                or base_s.deadline_ns != dead_ns
+            ):
+                post_deadline_failures += 1
+            continue
         poisoned_dead = [*snip.quotes, _favorable_poison_row(dec, dead_ns + 1)]
         poisoned_dead_book = QuoteBook.from_raw_quotes(poisoned_dead, allowed_conditions=allowed_conditions)
-        mutated_dead = match_bounded_search(poisoned_dead_book, dec, arr_ns, dead_ns, max_age_ns=max_age_ns)
+        mutated_dead = _evaluate_single_decision(spec_search, dec, poisoned_dead_book, snip, observed, None)
+        assert mutated_dead is not None
         post_deadline_checks += 1
         if base_s != mutated_dead:
             post_deadline_failures += 1
@@ -1989,7 +2192,8 @@ def verify_causality(
             if t_after <= dead_ns:
                 poisoned_pm = [*snip.quotes, _favorable_poison_row(dec, t_after)]
                 poisoned_pm_book = QuoteBook.from_raw_quotes(poisoned_pm, allowed_conditions=allowed_conditions)
-                mutated_pm = match_bounded_search(poisoned_pm_book, dec, arr_ns, dead_ns, max_age_ns=max_age_ns)
+                mutated_pm = _evaluate_single_decision(spec_search, dec, poisoned_pm_book, snip, observed, None)
+                assert mutated_pm is not None
                 post_match_checks += 1
                 if base_s != mutated_pm:
                     post_match_failures += 1
@@ -2074,8 +2278,8 @@ def _render_summary_md(report: Mapping[str, Any]) -> str:
     params = report["parameters"]
     caus = report["causality_verification"]
     caus_str = "not_run" if caus is None else str(caus["passed"])
-    ohlc_adv = PR17394_OHLC_BENCHMARK["ohlc_52_matched_entry_advantage_usd"]
-    obs_net1 = PR17394_OHLC_BENCHMARK["observed_62_net_1bp_usd"]
+    obs_base = report["observed_baseline"]
+    decomp = report["entry_cost_decomposition"]
     lines: list[str] = [
         "# Causal SIP Quote-Based Entry Calibration Study",
         "",
@@ -2093,8 +2297,10 @@ def _render_summary_md(report: Mapping[str, Any]) -> str:
         f"- Fee reconciliation diff (all days): `{report['fee_reconciliation']['all_days_exact_match']}`",
         f"- Causality verification passed: `{caus_str}`",
         (
-            f"- PR #17394 OHLC benchmark: 52 matched entries had **`+${ohlc_adv:.2f}`** "
-            f"fictitious entry advantage vs actual fills; observed 62 net@1bp **`${obs_net1:.2f}`**"
+            f"- Observed filled baseline ({census['observed_filled_count']} fills): "
+            f"gross **`${obs_base['gross_usd']:+.2f}`**, "
+            f"posted fees **`${obs_base['posted_fees_usd']:.2f}`**, "
+            f"net@1bp **`${obs_base['net_1bp_usd']:+.2f}`**"
         ),
         "",
         "## Model Comparison (Opportunity vs Executable Fill)",
@@ -2144,7 +2350,6 @@ def _render_summary_md(report: Mapping[str, Any]) -> str:
             f"{be_str} | {s['sessions_ge_500_net_1bp']} | {s['sessions_gt_1000_net_1bp']} | "
             f"{'n/a' if p_gt is None else f'{p_gt:.4f}'} |"
         )
-    decomp = report["entry_cost_decomposition"]
     lines.extend(
         [
             "",
@@ -2158,8 +2363,8 @@ def _render_summary_md(report: Mapping[str, Any]) -> str:
             ),
             f"- Total 0ms -> actual fill cost: **`${decomp['total_0ms_to_actual_fill_cost_usd']:+.2f}`**",
             (
-                "- All 62 actual fill vs limit improvement: "
-                f"**`${decomp['all_62_actual_fill_vs_limit_improvement_usd']:+.2f}`**"
+                f"- All {decomp['observed_filled_count']} observed fills vs limit improvement: "
+                f"**`${decomp['all_filled_actual_vs_limit_improvement_usd']:+.2f}`**"
             ),
             (
                 f"- Partial fills: `{decomp['partial_fill_count']}` "
@@ -2292,6 +2497,26 @@ def run_study(
             }
         )
 
+    session_list = screens["sessions"]
+    late_tail_count = sum(1 for t in observed.trips if t.last_entry_ns >= snippets[t.key].end_ns)
+    session_span = f"{session_list[0]}..{session_list[-1]}" if session_list else "none"
+    limitations = [
+        (
+            f"{len(session_list)} session(s) in input ({session_span}); "
+            "in-sample diagnostic only, no out-of-sample claims."
+        ),
+        (
+            "SIP top-of-book NBBO does not expose hidden liquidity, odd-lot depth outside NBBO, "
+            "queue position, or broker routing."
+        ),
+        (
+            "Unfilled decisions lack broker execution evidence; "
+            "PnL is strictly never imputed for them or for model-only fills."
+        ),
+    ]
+    if late_tail_count > 0:
+        limitations.append(f"{late_tail_count} observed fill(s) had lastEntryAt at or beyond snippet endNs coverage.")
+
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "protocol": observed.protocol,
@@ -2338,6 +2563,7 @@ def run_study(
                 "last_entry_p90": _quantile(last_entry_lat_ms, 0.9),
                 "last_entry_max": last_entry_lat_ms[-1] if last_entry_lat_ms else None,
                 "last_entry_gt_60s_count": sum(1 for x in last_entry_lat_ms if x > 60_000),
+                "last_entry_outside_snippet_count": late_tail_count,
             },
         },
         "observed_baseline": {
@@ -2355,31 +2581,18 @@ def run_study(
             "diff_micros_by_day": fee_diff_by_day,
             "all_days_exact_match": all(v == 0 for v in fee_diff_by_day.values()),
         },
-        "pr17394_ohlc_benchmark": PR17394_OHLC_BENCHMARK,
         "models": model_reports,
         "entry_cost_decomposition": decomp,
         "screens": screens,
         "unfilled_diagnostics": unfilled_diagnostics,
         "causality_verification": causality,
-        "limitations": [
-            "Five operational sessions only (Dec 14-18, 2026); no out-of-sample claims.",
-            (
-                "SIP top-of-book NBBO does not expose hidden liquidity, odd-lot depth outside NBBO, "
-                "queue position, or broker routing."
-            ),
-            (
-                "Unfilled decisions lack broker execution evidence; "
-                "PnL is strictly never imputed for them or for model-only fills."
-            ),
-            "One observed partial entry tail completed at 164.886s (> 60s snippet window).",
-            "Dec 14 v49 session is partial afternoon only.",
-        ],
+        "limitations": limitations,
     }
     return CalibrationResult(report=report, summary_md=_render_summary_md(report))
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Causal SIP quote-based entry calibration study for Bayn Jev v49.")
+    parser = argparse.ArgumentParser(description="Causal SIP quote-based entry calibration study.")
     parser.add_argument("--selected", type=Path, required=True, help="Path to selected.json")
     parser.add_argument("--observed", type=Path, required=True, help="Path to observed.json")
     parser.add_argument("--snippets", type=Path, required=True, help="Path to snippets.ndjson.gz or .ndjson")
@@ -2388,6 +2601,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--snippets-sha256", default=None, help="Optional expected SHA-256 of snippets file")
     parser.add_argument("--output", type=Path, required=True, help="Output path for canonical JSON report")
     parser.add_argument("--summary-md", type=Path, default=None, help="Optional output path for Markdown summary")
+    parser.add_argument("--sha256sums", type=Path, default=None, help="Optional output path for verified SHA256SUMS")
     parser.add_argument(
         "--max-quote-age-ms", type=int, default=2_000, help="Primary max quote age in ms (default 2000)"
     )
@@ -2409,11 +2623,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_age_ns=args.max_quote_age_ms * NS_PER_MS,
         run_causality_check=bool(args.verify_causality),
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result.report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    saved_digests: list[tuple[str, str]] = []
+    out_sha = write_verified_text(args.output, json.dumps(result.report, sort_keys=True, indent=2) + "\n")
+    saved_digests.append((out_sha, args.output.name))
     if args.summary_md is not None:
-        args.summary_md.parent.mkdir(parents=True, exist_ok=True)
-        args.summary_md.write_text(result.summary_md + "\n", encoding="utf-8")
+        md_sha = write_verified_text(args.summary_md, result.summary_md + "\n")
+        saved_digests.append((md_sha, args.summary_md.name))
+    if args.sha256sums is not None:
+        sums_text = "".join(f"{digest}  {name}\n" for digest, name in saved_digests)
+        write_verified_text(args.sha256sums, sums_text)
     if (
         args.verify_causality
         and result.report["causality_verification"] is not None
