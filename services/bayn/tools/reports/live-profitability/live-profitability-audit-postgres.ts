@@ -97,26 +97,26 @@ const readCut = (sql: PgClient.PgClient, date: string) =>
 const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string, endAt: Date) =>
   sql`
     WITH cycles AS (
-      SELECT cycle_id,decision_hash,state FROM autonomous_cycles
+      SELECT cycle_id,decision_hash,state,strategy_protocol_hash FROM autonomous_cycles
       WHERE account_id=${account} AND execution_session_date=${date}::date
         AND execution_calendar_source='alpaca-v2-calendar'
     ),
     actionable_entries AS (
-      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at,c.strategy_protocol_hash
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state<>'NO_TRADE' AND d.created_at<${endAt}
     ),
-    fallback_entry AS (
-      SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
+    no_trade_protocols AS (
+      SELECT DISTINCT ON (c.strategy_protocol_hash)
+        'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
-        AND NOT EXISTS (SELECT 1 FROM actionable_entries)
-      ORDER BY d.cycle_id
-      LIMIT 1
+        AND c.strategy_protocol_hash NOT IN (SELECT strategy_protocol_hash FROM actionable_entries)
+      ORDER BY c.strategy_protocol_hash, d.cycle_id
     )
     SELECT source,key,cycle_id,decision_hash,created_at FROM actionable_entries
     UNION ALL
-    SELECT source,key,cycle_id,decision_hash,created_at FROM fallback_entry
+    SELECT source,key,cycle_id,decision_hash,created_at FROM no_trade_protocols
     UNION ALL
     SELECT 'closure',d.cycle_id,d.cycle_id,d.close_decision_hash,d.created_at
     FROM cycles c JOIN autonomous_cycle_paper_closures d USING (cycle_id) WHERE d.created_at<${endAt}
