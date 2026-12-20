@@ -1,0 +1,275 @@
+"""Unit and property tests for bayn_research.jev.three_sleeve_twap_portfolio."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from bayn_research.jev.three_sleeve_twap_portfolio import (
+    DEFAULT_EQUITY_USD,
+    LIKE_RISK_1X_POLICY,
+    LIKE_RISK_15X_POLICY,
+    MIDDAY_SLEEVE,
+    MORNING_SLEEVE,
+    ONE_SHOT_TWAP1_CONTROL_POLICY,
+    POWER_HOUR_SLEEVE,
+    V53_SINGLE_NAME_EQUITIES,
+    V53_THREE_SLEEVE_TWAP5_POLICY,
+    Bar1m,
+    ExecutionModelConfig,
+    SessionTape,
+    ThreeSleeveTwapPolicy,
+    allocate_side_waterfill,
+    calculate_regulatory_fees_usd,
+    load_jevdata_tapes,
+    run_full_evaluation,
+    run_replay,
+    select_cluster_capped_pairs,
+    verify_zero_lookahead,
+)
+
+
+def _make_flat_bars(price: float, volume: float = 100_000.0, minutes: int = 390) -> dict[int, Bar1m]:
+    return {m: Bar1m(price, price * 1.002, price * 0.998, price, volume) for m in range(minutes)}
+
+
+def _make_synthetic_tapes(num_days: int = 10, half_day_idx: int | None = None) -> list[SessionTape]:
+    """Create deterministic synthetic multi-day tapes with dispersion across 14 names."""
+    tapes: list[SessionTape] = []
+    # 14 distinct daily return drifts so ranking is strictly non-degenerate
+    base_prices = {s: 100.0 + i * 10.0 for i, s in enumerate(V53_SINGLE_NAME_EQUITIES)}
+    for d_idx in range(num_days):
+        date_str = f"2026-10-{d_idx + 1:02d}"
+        sess_mins = 210 if half_day_idx is not None and d_idx == half_day_idx else 390
+        iex_bars: dict[str, dict[int, Bar1m]] = {}
+        sip_bars: dict[str, dict[int, Bar1m]] = {}
+        for s_idx, sym in enumerate(V53_SINGLE_NAME_EQUITIES):
+            p0 = base_prices[sym]
+            # Alternating cross-sectional drifts to create clean daily ranges & rankings
+            drift = ((s_idx - 6.5) / 1000.0) * (1.0 if d_idx % 2 == 0 else -1.0)
+            imap: dict[int, Bar1m] = {}
+            smap: dict[int, Bar1m] = {}
+            for m in range(sess_mins):
+                px = p0 * (1.0 + drift * (m / 60.0))
+                bar = Bar1m(px, px * 1.003, px * 0.997, px * (1.0 + drift / 200.0), 50_000.0 + s_idx * 5_000.0)
+                imap[m] = bar
+                smap[m] = bar
+            iex_bars[sym] = imap
+            sip_bars[sym] = smap
+            base_prices[sym] = imap[sess_mins - 1].close
+        tapes.append(
+            SessionTape(
+                date=date_str,
+                opening_equity_usd=DEFAULT_EQUITY_USD,
+                session_minutes=sess_mins,
+                iex_bars=iex_bars,
+                sip_bars=sip_bars,
+            )
+        )
+    return tapes
+
+
+def test_policy_validation_and_stable_hashes() -> None:
+    h_base = V53_THREE_SLEEVE_TWAP5_POLICY.policy_hash()
+    assert len(h_base) == 64
+    assert h_base == ThreeSleeveTwapPolicy().policy_hash()
+    assert LIKE_RISK_1X_POLICY.policy_hash() != h_base
+    assert LIKE_RISK_15X_POLICY.policy_hash() != h_base
+    assert ONE_SHOT_TWAP1_CONTROL_POLICY.policy_hash() != h_base
+
+    with pytest.raises(ValueError):
+        ThreeSleeveTwapPolicy(schema_version="wrong")
+    with pytest.raises(ValueError):
+        ThreeSleeveTwapPolicy(gross_multiplier=0.0)
+    with pytest.raises(ValueError):
+        ThreeSleeveTwapPolicy(twap_slices=0)
+    with pytest.raises(ValueError):
+        ThreeSleeveTwapPolicy(power_hour_exit_lead_minutes=3, twap_slices=5)
+    with pytest.raises(ValueError):
+        ThreeSleeveTwapPolicy(min_stop_bps=300.0, max_stop_bps=200.0)
+    with pytest.raises(ValueError):
+        ExecutionModelConfig(depth_stress_mode="invalid")
+
+
+def test_exact_regulatory_fees_q3_vs_q4_2026() -> None:
+    # Pre-Q4 (2026-09-30): SEC + CAT + TAF (capped per order at $9.79)
+    fee_q3 = calculate_regulatory_fees_usd(
+        session_date="2026-09-30",
+        sell_notional_usd=100_000.0,
+        total_shares_both_sides=2_000,
+        sell_order_shares=(1_000,),
+    )
+    # SEC = ceil(100000 * 0.206e-4 * 100)/100 = ceil(206.0)/100 = 2.06
+    # CAT = ceil(2000 * 0.000003 * 100)/100 = ceil(0.6)/100 = 0.01
+    # TAF = ceil(1000 * 0.000195 * 100)/100 = ceil(19.5)/100 = 0.20
+    assert math.isclose(fee_q3, 2.27, abs_tol=1e-9)
+
+    # TAF cap check on huge single sell order (100,000 sh -> $19.50 raw -> capped at $9.79)
+    fee_q3_cap = calculate_regulatory_fees_usd(
+        session_date="2026-09-15",
+        sell_notional_usd=100_000.0,
+        total_shares_both_sides=200_000,
+        sell_order_shares=(100_000,),
+    )
+    # SEC = 2.06, CAT = 0.60, TAF = 9.79 -> 12.45
+    assert math.isclose(fee_q3_cap, 12.45, abs_tol=1e-9)
+
+    # Q4 (2026-10-01 onward): TAF is $0.00
+    fee_q4 = calculate_regulatory_fees_usd(
+        session_date="2026-10-01",
+        sell_notional_usd=100_000.0,
+        total_shares_both_sides=200_000,
+        sell_order_shares=(100_000,),
+    )
+    assert math.isclose(fee_q4, 2.66, abs_tol=1e-9)
+
+
+def test_cluster_caps_and_waterfill_allocator_invariants() -> None:
+    # Top 3 scores are all SEMICONDUCTORS; cap of 2 forces 3rd pick to switch cluster
+    cands = [
+        ("NVDA", 5.0, 100.0, 10_000.0),
+        ("AMD", 4.0, 100.0, 10_000.0),
+        ("MU", 3.0, 100.0, 10_000.0),
+        ("AAPL", 2.0, 100.0, 10_000.0),
+        ("MSFT", -2.0, 100.0, 10_000.0),
+        ("META", -3.0, 100.0, 10_000.0),
+        ("GOOGL", -4.0, 100.0, 10_000.0),
+        ("INTC", -5.0, 100.0, 10_000.0),
+    ]
+    longs, shorts = select_cluster_capped_pairs(cands, pairs_per_side=2, max_same_direction_per_cluster=2)
+    assert [x[0] for x in longs] == ["NVDA", "AMD"]
+    assert [x[0] for x in shorts] == ["INTC", "GOOGL"]
+
+    # Stricter cap=1 forces cross-cluster diversification on both sides
+    longs1, shorts1 = select_cluster_capped_pairs(cands, pairs_per_side=2, max_same_direction_per_cluster=1)
+    assert [x[0] for x in longs1] == ["NVDA", "AAPL"]
+    assert [x[0] for x in shorts1] == ["INTC", "GOOGL"]
+
+    # Waterfill reallocates excess from thin COHR to liquid NVDA without exceeding caps
+    pol = V53_THREE_SLEEVE_TWAP5_POLICY
+    weights = allocate_side_waterfill(
+        symbols=("COHR", "NVDA"),
+        atrs={"COHR": 0.02, "NVDA": 0.02},
+        trailing_dvs={"COHR": 1_000_000.0, "NVDA": 50_000_000.0},
+        side_target_usd=80_000.0,
+        equity_usd=DEFAULT_EQUITY_USD,
+        policy=pol,
+    )
+    # COHR cap = max(4000, 0.001*1M)*5 = 20,000; remaining 60,000 flows to NVDA (cap = 74,324.62)
+    assert math.isclose(weights["COHR"], 20_000.0, abs_tol=1e-6)
+    assert math.isclose(weights["NVDA"], 60_000.0, abs_tol=1e-6)
+    assert math.isclose(sum(weights.values()), 80_000.0, abs_tol=1e-6)
+
+
+def test_stop_during_entry_twap_cancels_remaining_slices() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    # On session index 7, crash every long candidate on minute 3 (2nd slice of morning entry TWAP)
+    target_tape = tapes[7]
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        base = smap[2].open
+        mutated[3] = Bar1m(base, base * 1.15, base * 0.85, base, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert len(morn_trades) == 4
+    for t in morn_trades:
+        assert t.stopped_out is True
+        assert t.stop_minute == 3
+        assert t.slices_filled == 2  # only minutes 2 and 3 filled; 4,5,6 cancelled!
+        assert t.entry_end_minute == 3
+
+
+def test_half_day_skips_midday_and_power_hour() -> None:
+    tapes = _make_synthetic_tapes(num_days=9, half_day_idx=8)
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    last = res.daily_results[8]
+    assert last.session_minutes == 210
+    sleeves_traded = {t.sleeve for t in last.trades}
+    assert MORNING_SLEEVE in sleeves_traded
+    assert MIDDAY_SLEEVE not in sleeves_traded
+    assert POWER_HOUR_SLEEVE not in sleeves_traded
+
+
+def test_missing_exit_bar_walks_forward_without_dropping_trade() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        # Drop exact exit bar minute 113..117; trade must still enter and exit at 118+
+        for m in range(113, 118):
+            mutated.pop(m, None)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert len(morn_trades) == 4
+    for t in morn_trades:
+        assert t.exit_start_minute >= 118
+
+
+def test_daily_loss_halt_blocks_subsequent_sleeves() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    # Trigger a massive gap-through loss on session 7 morning so day_net <= -3% equity
+    target_tape = tapes[7]
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        base = smap[2].open
+        # Gap down 12% and up 12% on bar 3 -> guaranteed stop-through loss > 3%
+        mutated[3] = Bar1m(base * 0.88, base * 1.12, base * 0.85, base, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    # Very tight halt (10 bps) ensures immediate halt regardless of direction
+    tight_policy = replace(V53_THREE_SLEEVE_TWAP5_POLICY, daily_halt_bps=10.0)
+    res = run_replay(tapes, tight_policy, ExecutionModelConfig(include_trade_details=True))
+    day = res.daily_results[7]
+    assert day.halted is True
+    assert {t.sleeve for t in day.trades} == {MORNING_SLEEVE}
+
+
+def test_zero_lookahead_perturbation_invariance() -> None:
+    tapes = _make_synthetic_tapes(num_days=12)
+    check = verify_zero_lookahead(
+        tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True)
+    )
+    assert check["passed"] is True
+    assert check["checked_sessions"] == 3
+
+
+def test_runs_on_fresh_bar_only_directory(tmp_path: Path) -> None:
+    """Prove the engine runs cleanly with only iex/ and sip/ (no sessions/paper/signals)."""
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    tapes = _make_synthetic_tapes(num_days=9)
+    for tape in tapes:
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+
+    loaded = load_jevdata_tapes(tmp_path)
+    assert len(loaded) == 9
+    report = run_full_evaluation(tmp_path, include_trade_details=True, include_stress_suite=False)
+    assert report["data_summary"]["sessions"] == 9
+    assert report["zero_lookahead_check"]["passed"] is True
+    assert len(report["daily_net"]) == 9
+    assert len(report["trades"]) > 0
