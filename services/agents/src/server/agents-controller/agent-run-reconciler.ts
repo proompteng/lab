@@ -389,7 +389,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     cancelManagedRun,
     checkDeliveryReceiptVerification,
   } = deps
-  const transientSubmitFailures = new Map<string, { retries: number; firstFailureAt: number }>()
+  const transientSubmitFailures = new Map<string, { retries: number; firstFailureAt: number; nextRetryAt: number }>()
   const submitRetryKey = (namespace: string, agentRun: Record<string, unknown>) =>
     asString(readNested(agentRun, ['metadata', 'uid'])) ||
     `${namespace}/${asString(readNested(agentRun, ['metadata', 'name'])) ?? 'unknown'}`
@@ -1546,6 +1546,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         return
       }
 
+      if (runtimeType === 'job' && !isManagedRun) {
+        const pendingRetry = transientSubmitFailures.get(submitRetryKey(namespace, agentRun))
+        if (pendingRetry && Date.now() < pendingRetry.nextRetryAt) {
+          return pendingRetry.nextRetryAt
+        }
+      }
+
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt
       const acceptanceSpecHash = hashAgentRunImmutableSpec(agentRun)
@@ -1634,7 +1641,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           })
           return Date.now() + 5_000
         }
-        if (isRetryableKubernetesSubmitError(error)) {
+        if (runtimeType === 'job' && !isManagedRun && isRetryableKubernetesSubmitError(error)) {
           const wallNow = Date.now()
           const existing = transientSubmitFailures.get(runKey)
           const existingBlocked = conditions.find(
@@ -1653,7 +1660,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           const firstFailureAt = existing?.firstFailureAt ?? wallNow
           const windowExhausted = wallNow - firstFailureAt >= MAX_TRANSIENT_SUBMIT_WINDOW_MS || persistedWindowExhausted
           if (!windowExhausted && nextRetries <= MAX_TRANSIENT_SUBMIT_RETRIES) {
-            transientSubmitFailures.set(runKey, { retries: nextRetries, firstFailureAt })
+            const nextRetryAt = wallNow + 5_000
+            transientSubmitFailures.set(runKey, { retries: nextRetries, firstFailureAt, nextRetryAt })
             const reason =
               error instanceof ProviderAuthorizationError ? 'ProviderAuthorizationUnavailable' : 'SubmitTransientError'
             const updated = upsertCondition(baseConditions, {
@@ -1670,7 +1678,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
               vcs: vcsStatus ?? undefined,
               contract: contractStatus,
             })
-            return Date.now() + 5_000
+            return nextRetryAt
           }
           transientSubmitFailures.delete(runKey)
         }

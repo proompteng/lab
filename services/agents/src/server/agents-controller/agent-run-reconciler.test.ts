@@ -2097,54 +2097,71 @@ describe('agents controller agent-run reconciler', () => {
       }),
     })
 
-    // (a) Transient webhook 500 context deadline exceeded stays Pending and succeeds on retry
+    // (a) Transient webhook 500 context deadline exceeded stays Pending, enforces 5s backoff, and succeeds on retry
     {
-      const kube = createKube()
-      const run = createRun('uid-webhook-retry', 'webhook-retry')
-      const setStatus = vi.fn(async () => undefined)
-      let attempt = 0
-      const reconciler = createAgentRunReconciler(
-        createBaseDependencies({
-          setStatus,
-          submitJobRun: vi.fn(async () => {
-            attempt += 1
-            if (attempt === 1) {
-              throw Object.assign(
-                new Error(
-                  'HTTP 500: failed calling webhook "provider-authorization.agents.proompteng.ai": Post "https://agents-provider-admission.agents.svc:443/validate?timeout=10s": context deadline exceeded',
-                ),
-                { code: 500 },
-              )
-            }
-            return { type: 'job', name: 'webhook-retry-job', namespace: 'agents', uid: 'job-uid-1' }
+      let nowMs = Date.parse('2026-05-18T14:00:00.000Z')
+      const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+      try {
+        const kube = createKube()
+        const run = createRun('uid-webhook-retry', 'webhook-retry')
+        const setStatus = vi.fn(async () => undefined)
+        let attempt = 0
+        const submitJobRun = vi.fn(async () => {
+          attempt += 1
+          if (attempt === 1) {
+            throw Object.assign(
+              new Error(
+                'HTTP 500: failed calling webhook "provider-authorization.agents.proompteng.ai": Post "https://agents-provider-admission.agents.svc:443/validate?timeout=10s": context deadline exceeded',
+              ),
+              { code: 500 },
+            )
+          }
+          return { type: 'job', name: 'webhook-retry-job', namespace: 'agents', uid: 'job-uid-1' }
+        })
+        const reconciler = createAgentRunReconciler(
+          createBaseDependencies({
+            setStatus,
+            submitJobRun,
           }),
-        }),
-      )
+        )
 
-      const retryAt = await reconcileRun(reconciler, kube, run)
-      expect(typeof retryAt).toBe('number')
-      expect(retryAt as number).toBeGreaterThan(Date.now())
-      expect(setStatus).toHaveBeenLastCalledWith(
-        kube,
-        run,
-        expect.objectContaining({
-          phase: 'Pending',
-          conditions: expect.arrayContaining([
-            expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'SubmitTransientError' }),
-          ]),
-        }),
-      )
+        const retryAt = await reconcileRun(reconciler, kube, run)
+        expect(retryAt).toBe(nowMs + 5_000)
+        expect(submitJobRun).toHaveBeenCalledTimes(1)
+        expect(setStatus).toHaveBeenLastCalledWith(
+          kube,
+          run,
+          expect.objectContaining({
+            phase: 'Pending',
+            conditions: expect.arrayContaining([
+              expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'SubmitTransientError' }),
+            ]),
+          }),
+        )
 
-      const secondResult = await reconcileRun(reconciler, kube, run)
-      expect(secondResult).toBeUndefined()
-      expect(setStatus).toHaveBeenLastCalledWith(
-        kube,
-        run,
-        expect.objectContaining({
-          phase: 'Running',
-          runtimeRef: expect.objectContaining({ name: 'webhook-retry-job' }),
-        }),
-      )
+        // Immediate watch re-enqueue before backoff expires must NOT re-submit
+        nowMs += 1_000
+        const earlyRetryAt = await reconcileRun(reconciler, kube, run)
+        expect(earlyRetryAt).toBe(retryAt)
+        expect(submitJobRun).toHaveBeenCalledTimes(1)
+        expect(setStatus).toHaveBeenCalledTimes(1)
+
+        // After backoff elapses, retry executes and transitions cleanly to Running
+        nowMs += 4_000
+        const secondResult = await reconcileRun(reconciler, kube, run)
+        expect(secondResult).toBeUndefined()
+        expect(submitJobRun).toHaveBeenCalledTimes(2)
+        expect(setStatus).toHaveBeenLastCalledWith(
+          kube,
+          run,
+          expect.objectContaining({
+            phase: 'Running',
+            runtimeRef: expect.objectContaining({ name: 'webhook-retry-job' }),
+          }),
+        )
+      } finally {
+        dateNowSpy.mockRestore()
+      }
     }
 
     // (b) ProviderAuthorizationError(503) stays Pending and retries cleanly
@@ -2213,43 +2230,87 @@ describe('agents controller agent-run reconciler', () => {
 
     // (d) Exhausted transient retry ceiling (count > 5) and expired 60s window both fail closed to Failed
     {
-      const kube = createKube()
-      const run = createRun('uid-webhook-exhausted', 'webhook-exhausted')
-      const setStatus = vi.fn(async () => undefined)
-      const reconciler = createAgentRunReconciler(
-        createBaseDependencies({
-          setStatus,
-          submitJobRun: vi.fn(async () => {
-            throw Object.assign(
-              new Error(
-                'failed calling webhook "provider-authorization.agents.proompteng.ai": context deadline exceeded',
-              ),
-              { code: 500 },
-            )
+      let nowMs = Date.parse('2026-05-18T14:00:00.000Z')
+      const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+      try {
+        const kube = createKube()
+        const run = createRun('uid-webhook-exhausted', 'webhook-exhausted')
+        const setStatus = vi.fn(async () => undefined)
+        const reconciler = createAgentRunReconciler(
+          createBaseDependencies({
+            setStatus,
+            submitJobRun: vi.fn(async () => {
+              throw Object.assign(
+                new Error(
+                  'failed calling webhook "provider-authorization.agents.proompteng.ai": context deadline exceeded',
+                ),
+                { code: 500 },
+              )
+            }),
           }),
-        }),
-      )
+        )
 
-      for (let i = 1; i <= 5; i += 1) {
-        const retryAt = await reconcileRun(reconciler, kube, run)
-        expect(typeof retryAt).toBe('number')
+        for (let i = 1; i <= 5; i += 1) {
+          const retryAt = await reconcileRun(reconciler, kube, run)
+          expect(retryAt).toBe(nowMs + 5_000)
+          expect(setStatus).toHaveBeenLastCalledWith(
+            kube,
+            run,
+            expect.objectContaining({
+              phase: 'Pending',
+              conditions: expect.arrayContaining([
+                expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'SubmitTransientError' }),
+              ]),
+            }),
+          )
+          nowMs += 5_000
+        }
+
+        const exhaustedResult = await reconcileRun(reconciler, kube, run)
+        expect(exhaustedResult).toBeUndefined()
         expect(setStatus).toHaveBeenLastCalledWith(
           kube,
           run,
           expect.objectContaining({
-            phase: 'Pending',
+            phase: 'Failed',
             conditions: expect.arrayContaining([
-              expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'SubmitTransientError' }),
+              expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SubmitFailed' }),
             ]),
           }),
         )
+      } finally {
+        dateNowSpy.mockRestore()
       }
+    }
 
-      const exhaustedResult = await reconcileRun(reconciler, kube, run)
-      expect(exhaustedResult).toBeUndefined()
+    // (e) Non-Kubernetes custom runtimes are NOT retried on ambiguous network resets
+    {
+      const kube = createKube()
+      const customRun = {
+        ...createRun('uid-custom-econnreset', 'custom-econnreset'),
+        spec: {
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'custom', config: { endpoint: 'https://example.invalid/run' } },
+          implementation: { inline: { text: 'run external task' } },
+        },
+      }
+      const setStatus = vi.fn(async () => undefined)
+      const submitCustomRun = vi.fn(async () => {
+        throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })
+      })
+      const reconciler = createAgentRunReconciler(
+        createBaseDependencies({
+          setStatus,
+          submitCustomRun,
+        }),
+      )
+
+      const result = await reconcileRun(reconciler, kube, customRun)
+      expect(result).toBeUndefined()
+      expect(submitCustomRun).toHaveBeenCalledTimes(1)
       expect(setStatus).toHaveBeenLastCalledWith(
         kube,
-        run,
+        customRun,
         expect.objectContaining({
           phase: 'Failed',
           conditions: expect.arrayContaining([

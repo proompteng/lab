@@ -30,6 +30,7 @@ class ProviderAdmissionChartTest(unittest.TestCase):
                     "enabled": True,
                     "webhook": {
                         "enabled": True,
+                        "certManagerInjectCaFrom": "agents/agents-provider-admission-tls",
                         "namespaces": ["agents"],
                     },
                 },
