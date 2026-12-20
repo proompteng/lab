@@ -457,6 +457,127 @@ def test_exit_semantics_stop_before_target_be20_cooldown_and_no_backdate() -> No
     assert out_miss.exit_minute == 58
     assert out_miss.exit_price_usd == pytest.approx(100.40)
 
+    # 6) Target-through open on post-entry bar settles TARGET_GAP before intrabar stop.
+    bars_tgap = _flat_bars(100.0)
+    bars_tgap[12] = _make_bar(102.0, 102.5, 98.0, 99.0, 5_000.0)
+    out_tgap, _ = simulate_proposal_outcome(p, bars_tgap, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_tgap is not None and out_tgap.exit_reason == "TARGET_GAP"
+    assert out_tgap.exit_price_usd == pytest.approx(101.5)
+
+    # 7) Holding deadline executes at deadline bar OPEN before intrabar stop/target.
+    bars_dl = _flat_bars(100.0)
+    bars_dl[56] = _make_bar(100.25, 100.30, 98.0, 98.5, 5_000.0)
+    out_dl, _ = simulate_proposal_outcome(p, bars_dl, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_dl is not None and out_dl.exit_reason == "TIME"
+    assert out_dl.exit_minute == 56
+    assert out_dl.exit_price_usd == pytest.approx(100.25)
+
+
+def test_codex_review_regressions_risk_cap_incomplete_funding_and_cal_error() -> None:
+    d = "2026-11-10"
+    # 1) Risk multiplier > 1.0 MUST NOT push aggregate open risk above max_open_risk_bps ($3,000 on $100k).
+    p_list = [
+        _make_proposal(
+            proposal_id=f"r{i}",
+            symbol=sym,
+            decision_minute=10.5,
+            entry_proxy=100.0,
+            stop_price=97.0,
+            target_price=106.0,
+            prior_bar_volume=100_000.0,
+        )
+        for i, sym in enumerate(("AAPL", "MSFT", "AMZN"))
+    ]
+    bars_r = {(sym, d): _flat_bars(100.0, volume=100_000.0) for sym in ("AAPL", "MSFT", "AMZN")}
+    cfg_r = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        risk_budget_bps=75.0,
+        max_open_risk_bps=300.0,
+        max_gross_weight=2.0,
+        max_net_weight=2.0,
+        max_position_weight=0.8,
+        max_same_dir_per_cluster=4,
+        slippage_bps_per_side=0.0,
+    )
+    res_r = replay_v53_portfolio({d: p_list}, [d], bars_r, lambda _d, _p: 1.5, cfg_r)
+    assert sum(t.risk_usd for t in res_r.trades) <= 3_000.0 + 1e-6
+
+    # 2) Incomplete-exit long MUST still deduct entry cash so a subsequent short exceeding funding is rejected.
+    inc_long = _make_proposal(
+        proposal_id="inc_l",
+        symbol="AAPL",
+        direction=1,
+        decision_minute=10.5,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=102.0,
+        prior_bar_volume=100_000.0,
+    )
+    later_short = _make_proposal(
+        proposal_id="lat_s",
+        symbol="MSFT",
+        direction=-1,
+        decision_minute=15.5,
+        entry_proxy=100.0,
+        stop_price=101.0,
+        target_price=98.0,
+        prior_bar_volume=100_000.0,
+    )
+    # Only entry bar m=11 exists for AAPL -> incomplete exit after fill.
+    bars_inc = {
+        ("AAPL", d): {0: _make_bar(100.0, 100.1, 99.9, 100.0), 11: _make_bar(100.0, 100.1, 99.9, 100.0)},
+        ("MSFT", d): _flat_bars(100.0, volume=100_000.0),
+    }
+    cfg_inc = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        risk_budget_bps=1_000.0,
+        max_open_risk_bps=2_000.0,
+        max_gross_weight=2.0,
+        max_net_weight=2.0,
+        max_position_weight=0.80,
+        slippage_bps_per_side=0.0,
+        incomplete_exit_policy="mark_incomplete",
+    )
+    res_inc = replay_v53_portfolio({d: [inc_long, later_short]}, [d], bars_inc, lambda _d, _p: 1.0, cfg_inc)
+    assert len(res_inc.incomplete_exits) == 1
+    assert res_inc.incomplete_exits[0].notional_usd == pytest.approx(80_000.0)
+    # Only $20k cash remains -> max short notional at 150% collateral (0.5 margin) is $40k, never $80k.
+    assert sum(t.notional_usd for t in res_inc.trades if t.direction == -1) <= 40_000.0 + 1e-6
+
+    # 3) Calibration error compares TBS10 against resolved-subset predicted mean, not all-proposal mean.
+    p_tgt = _make_proposal(
+        proposal_id="ct",
+        symbol="NVDA",
+        decision_minute=10.5,
+        setup_noul=0.60,
+        stop_noul=0.60,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=101.0,
+    )
+    p_time = _make_proposal(
+        proposal_id="cz",
+        symbol="AMD",
+        decision_minute=10.5,
+        setup_noul=0.90,
+        stop_noul=0.90,
+        entry_proxy=100.0,
+        stop_price=99.0,
+        target_price=101.0,
+    )
+    bars_t = _flat_bars(100.0)
+    bars_t[12] = _make_bar(100.0, 101.5, 99.8, 101.2)
+    diag = compute_calibration_diagnostics(
+        {d: [p_tgt, p_time]},
+        {("NVDA", d): bars_t, ("AMD", d): _flat_bars(100.0)},
+        slippage_bps_per_side=0.0,
+    )
+    nvda_stats = diag["bySetup"]["SUPPORT_RECOVERY"]
+    assert nvda_stats["n"] == 2 and nvda_stats["nResolved"] == 1
+    assert nvda_stats["pHatResolved"] == pytest.approx(0.60)
+    assert nvda_stats["tbs10"] == pytest.approx(1.0)
+    assert nvda_stats["calError"] == pytest.approx(0.40)
+
 
 def test_short_collateral_segregation_caps_notional() -> None:
     d = "2026-11-10"
@@ -569,6 +690,18 @@ def test_walk_forward_model_recovers_planted_alpha_and_is_causal() -> None:
         all_props, mutated_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_gap_qqq"
     )
     assert fit_mut.models_by_date[dates[-1]].canonical_hash() == last_model.canonical_hash()
+
+    # Isotonic OOF calibration uses strictly earlier blocks and remains deterministic.
+    fit_iso = fit_walk_forward_models(
+        all_props,
+        rth_bars,
+        dates,
+        warmup_sessions=6,
+        purge_sessions=1,
+        feature_set="cal_gap_qqq",
+        calibrator="isotonic_logistic",
+    )
+    assert fit_iso.cal_brier is not None and fit_iso.raw_brier is not None and fit_iso.cal_brier < fit_iso.raw_brier
 
     # Calibration diagnostics & anti-overfitting utilities smoke checks.
     diag = compute_calibration_diagnostics(all_props, rth_bars, slippage_bps_per_side=2.0)

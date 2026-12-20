@@ -691,29 +691,35 @@ def simulate_proposal_outcome(
                 interior_missing += 1
             continue
 
-        # 1) Gap-through protective stop at bar open.
-        if (d_sign == 1 and bar.open <= cur_stop) or (d_sign == -1 and bar.open >= cur_stop):
+        # 1) Scheduled holding/flatten exit executes at the deadline bar's open before intrabar range.
+        if m == end_min and m > m_ent:
             exit_price = bar.open * (1.0 - d_sign * slip)
             exit_minute = m
-            exit_reason = "BE_STOP_GAP" if be_armed else "STOP_GAP"
+            exit_reason = "TIME"
             break
-        # 2) Intrabar stop checked strictly before target on ambiguous bars.
+        # 2) Post-entry bar opens: settle gap-through stop or gap-through target before intrabar range.
+        if m > m_ent:
+            if (d_sign == 1 and bar.open <= cur_stop) or (d_sign == -1 and bar.open >= cur_stop):
+                exit_price = bar.open * (1.0 - d_sign * slip)
+                exit_minute = m
+                exit_reason = "BE_STOP_GAP" if be_armed else "STOP_GAP"
+                break
+            if (d_sign == 1 and bar.open >= ext_tgt) or (d_sign == -1 and bar.open <= ext_tgt):
+                exit_price = ext_tgt * (1.0 - d_sign * slip)
+                exit_minute = m
+                exit_reason = "TARGET_GAP"
+                break
+        # 3) Intrabar stop checked strictly before target on ambiguous bars.
         if (d_sign == 1 and bar.low <= cur_stop) or (d_sign == -1 and bar.low >= cur_stop):
             exit_price = cur_stop * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "BE_STOP" if be_armed else "STOP"
             break
-        # 3) Intrabar target touch.
+        # 4) Intrabar target touch.
         if (d_sign == 1 and bar.high >= ext_tgt) or (d_sign == -1 and bar.high <= ext_tgt):
             exit_price = ext_tgt * (1.0 - d_sign * slip)
             exit_minute = m
             exit_reason = "TARGET"
-            break
-        # 4) Scheduled time exit at bar close (only if this bar exists and has nonzero volume).
-        if m == end_min:
-            exit_price = bar.close * (1.0 - d_sign * slip)
-            exit_minute = m
-            exit_reason = "TIME"
             break
         # 5) Causal BE ratchet armed strictly AFTER bar completion (protects m+1 onward only).
         if be_trigger_bps is not None and not be_armed:
@@ -738,7 +744,21 @@ def simulate_proposal_outcome(
                 break
 
     if exit_price is None:
-        return None, "INCOMPLETE_EXIT"
+        # Return entry fill metadata so callers can fund and reserve incomplete-exit positions.
+        return (
+            TradeOutcome(
+                entry_minute=m_ent,
+                exit_minute=m_ent,
+                fill_price_usd=fill_in,
+                exit_price_usd=fill_in,
+                effective_stop_bps=eff_stop_bps,
+                exit_reason="INCOMPLETE_EXIT",
+                is_stop=False,
+                return_bps=0.0,
+                interior_missing_bars=interior_missing,
+            ),
+            "INCOMPLETE_EXIT",
+        )
 
     return_bps = d_sign * (exit_price - fill_in) / fill_in * BPS_SCALE
     return (
@@ -777,11 +797,14 @@ def _summarize_bucket(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     p_hat = float(np.mean([r["p_min2"] for r in rows]))
     hit_t10 = float(np.mean([r["hit10"] == "TARGET" for r in rows]))
     resolved = [r for r in rows if r["hit10"] in ("TARGET", "STOP")]
+    p_hat_resolved = float(np.mean([r["p_min2"] for r in resolved])) if resolved else None
     tbs10 = float(np.mean([r["hit10"] == "TARGET" for r in resolved])) if resolved else None
-    cal_err = (tbs10 - p_hat) if tbs10 is not None else None
+    cal_err = (tbs10 - p_hat_resolved) if (tbs10 is not None and p_hat_resolved is not None) else None
     return {
         "n": n,
+        "nResolved": len(resolved),
         "pHat": round(p_hat, 4),
+        "pHatResolved": round(p_hat_resolved, 4) if p_hat_resolved is not None else None,
         "tbs10": round(tbs10, 4) if tbs10 is not None else None,
         "calError": round(cal_err, 4) if cal_err is not None else None,
         "hitTarget10": round(hit_t10, 4),
@@ -802,7 +825,7 @@ def compute_calibration_diagnostics(
     for session_date in sorted(proposals_by_date):
         for p in proposals_by_date[session_date]:
             bars = rth_bars.get((p.symbol, session_date))
-            o10, _ = simulate_proposal_outcome(
+            o10, s10 = simulate_proposal_outcome(
                 p,
                 bars,
                 slippage_bps_per_side=slippage_bps_per_side,
@@ -810,7 +833,7 @@ def compute_calibration_diagnostics(
                 be_trigger_bps=None,
                 min_effective_stop_bps=0.0,
             )
-            o15, _ = simulate_proposal_outcome(
+            o15, s15 = simulate_proposal_outcome(
                 p,
                 bars,
                 slippage_bps_per_side=slippage_bps_per_side,
@@ -818,7 +841,7 @@ def compute_calibration_diagnostics(
                 be_trigger_bps=None,
                 min_effective_stop_bps=0.0,
             )
-            if o10 is None or o15 is None:
+            if o10 is None or s10 is not None or o15 is None or s15 is not None:
                 continue
             hit10 = "STOP" if o10.is_stop else ("TARGET" if o10.exit_reason == "TARGET" else "TIME")
             rows.append(
@@ -930,26 +953,29 @@ class WalkForwardFitResult:
 
 
 def _fit_isotonic_curve_oof(
-    x_scaled: np.ndarray,
+    x_raw: np.ndarray,
     y_train: np.ndarray,
     train_day_ids: np.ndarray,
     c_reg: float,
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Fit isotonic calibration using strictly chronological block OOF logits inside train only."""
+    """Fit isotonic calibration using strictly earlier-session expanding OOF logits inside train only."""
     unique_days = sorted(set(train_day_ids.tolist()))
     if len(unique_days) < 4:
         return (), ()
     blocks = np.array_split(np.array(unique_days), 4)
     oof_p: list[float] = []
     oof_y: list[int] = []
-    for i in range(4):
-        val_days = set(blocks[i].tolist())
-        val_mask = np.isin(train_day_ids, list(val_days))
-        tr_mask = ~val_mask
+    # Strictly chronological: predict block i only from scaler + logistic fit on blocks 0..i-1.
+    for i in range(1, 4):
+        prior_days = np.concatenate(blocks[:i]).tolist()
+        val_days = blocks[i].tolist()
+        tr_mask = np.isin(train_day_ids, prior_days)
+        val_mask = np.isin(train_day_ids, val_days)
         if not np.any(tr_mask) or not np.any(val_mask) or len(set(y_train[tr_mask].tolist())) < 2:
             continue
-        inner = LogisticRegression(C=c_reg, max_iter=500).fit(x_scaled[tr_mask], y_train[tr_mask])
-        oof_p.extend(inner.predict_proba(x_scaled[val_mask])[:, 1].tolist())
+        inner_scaler = StandardScaler().fit(x_raw[tr_mask])
+        inner = LogisticRegression(C=c_reg, max_iter=500).fit(inner_scaler.transform(x_raw[tr_mask]), y_train[tr_mask])
+        oof_p.extend(inner.predict_proba(inner_scaler.transform(x_raw[val_mask]))[:, 1].tolist())
         oof_y.extend(y_train[val_mask].tolist())
     if len(oof_y) < 30 or len(set(oof_y)) < 2:
         return (), ()
@@ -994,14 +1020,14 @@ def fit_walk_forward_models(
         for p in all_proposals_by_date.get(session_date, ()):
             if train_morning_only and p.decision_minute >= morning_cutoff_minutes:
                 continue
-            outcome, _ = simulate_proposal_outcome(
+            outcome, skip_reason = simulate_proposal_outcome(
                 p,
                 rth_bars.get((p.symbol, session_date)),
                 slippage_bps_per_side=label_slippage_bps,
                 target_extension_multiplier=label_target_extension,
                 be_trigger_bps=label_be_trigger_bps,
             )
-            if outcome is None:
+            if outcome is None or skip_reason is not None:
                 continue
             items.append((p, 1 if outcome.return_bps > 0.0 else 0))
         labeled_by_date[session_date] = items
@@ -1040,7 +1066,7 @@ def fit_walk_forward_models(
         iso_x: tuple[float, ...] = ()
         iso_y: tuple[float, ...] = ()
         if calibrator == "isotonic_logistic":
-            iso_x, iso_y = _fit_isotonic_curve_oof(x_scaled, y_arr, np.asarray(day_ids, dtype=int), c_reg)
+            iso_x, iso_y = _fit_isotonic_curve_oof(x_arr, y_arr, np.asarray(day_ids, dtype=int), c_reg)
 
         model = FittedMetaLabelModel(
             feature_set=feature_set,
@@ -1195,6 +1221,8 @@ def _compute_headroom(
     cash: float,
     day_peak: float,
     cfg: V53ReplayConfig,
+    *,
+    risk_multiplier: float = 1.0,
 ) -> tuple[float, float]:
     held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
     open_net = sum(p.direction * p.notional_usd for p in open_positions)
@@ -1221,14 +1249,15 @@ def _compute_headroom(
 
     dd_bps = (day_peak - eq) / day_peak * BPS_SCALE if day_peak > 0.0 else 0.0
     throttle = max(0.0, 1.0 - dd_bps / cfg.hard_halt_drawdown_bps)
-    unit_risk_budget = min(eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle, rem_risk)
+    # Scale the per-trade risk budget BEFORE clamping to remaining aggregate portfolio risk.
+    trade_risk_budget = min(eq * (cfg.risk_budget_bps / BPS_SCALE) * throttle * risk_multiplier, rem_risk)
     funding_notional = (
         0.0
         if available_cash <= 0.0
         else (available_cash / (cfg.short_collateral_ratio - 1.0) if direction == -1 else available_cash)
     )
     notional_cap = min(eq * cfg.max_position_weight, rem_gross, rem_net, funding_notional)
-    return unit_risk_budget, notional_cap
+    return trade_risk_budget, notional_cap
 
 
 def _settle_positions(
@@ -1349,34 +1378,7 @@ def replay_v53_portfolio(
                         min_effective_stop_bps=cfg.min_effective_stop_bps,
                     )
                     if outcome is None:
-                        reason = skip_reason or "EXEC_SKIPPED"
-                        skip_counts[reason] += 1
-                        if reason == "INCOMPLETE_EXIT":
-                            if cfg.incomplete_exit_policy == "raise":
-                                raise ValueError(f"Incomplete exit for {pe.symbol} on {_sd} entry_m={pe.entry_minute}")
-                            incomplete_exits.append(
-                                IncompleteExit(
-                                    session_date=_sd,
-                                    decision_minute=pe.decision_minute,
-                                    entry_minute=pe.entry_minute,
-                                    symbol=pe.symbol,
-                                    direction=pe.direction,
-                                    shares=pe.planned_shares,
-                                    fill_price_usd=pe.proposal.entry_proxy_usd,
-                                    notional_usd=pe.notional_usd,
-                                )
-                            )
-                            open_positions.append(
-                                _OpenPosition(
-                                    symbol=pe.symbol,
-                                    direction=pe.direction,
-                                    cluster=pe.cluster,
-                                    notional_usd=pe.notional_usd,
-                                    risk_usd=pe.risk_usd,
-                                    release_minute=math.inf,
-                                    trade=None,
-                                )
-                            )
+                        skip_counts[skip_reason or "EXEC_SKIPPED"] += 1
                         continue
 
                     plan_stop_dec = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
@@ -1394,6 +1396,41 @@ def replay_v53_portfolio(
                         continue
 
                     notional_in = shares * outcome.fill_price_usd
+                    sizing_risk_usd = shares * float(sizing_stop_dec)
+                    if skip_reason == "INCOMPLETE_EXIT":
+                        skip_counts["INCOMPLETE_EXIT"] += 1
+                        if cfg.incomplete_exit_policy == "raise":
+                            raise ValueError(f"Incomplete exit for {pe.symbol} on {_sd} entry_m={pe.entry_minute}")
+                        # Apply entry funding and collateral reservation even when eventual exit is unresolved.
+                        if pe.direction == 1:
+                            cash -= notional_in
+                        else:
+                            cash += notional_in
+                        incomplete_exits.append(
+                            IncompleteExit(
+                                session_date=_sd,
+                                decision_minute=pe.decision_minute,
+                                entry_minute=outcome.entry_minute,
+                                symbol=pe.symbol,
+                                direction=pe.direction,
+                                shares=shares,
+                                fill_price_usd=outcome.fill_price_usd,
+                                notional_usd=notional_in,
+                            )
+                        )
+                        open_positions.append(
+                            _OpenPosition(
+                                symbol=pe.symbol,
+                                direction=pe.direction,
+                                cluster=pe.cluster,
+                                notional_usd=notional_in,
+                                risk_usd=sizing_risk_usd,
+                                release_minute=math.inf,
+                                trade=None,
+                            )
+                        )
+                        continue
+
                     notional_out = shares * outcome.exit_price_usd
                     gross_pnl = pe.direction * (outcome.exit_price_usd - outcome.fill_price_usd) * shares
                     fees = calculate_effective_regulatory_fees(
@@ -1409,7 +1446,6 @@ def replay_v53_portfolio(
                     else:
                         cash += notional_in
 
-                    sizing_risk_usd = shares * float(sizing_stop_dec)
                     trade = SimulatedTrade(
                         session_date=_sd,
                         decision_minute=pe.decision_minute,
@@ -1514,7 +1550,7 @@ def replay_v53_portfolio(
                 if cluster_dir_count >= cfg.max_same_dir_per_cluster:
                     continue
 
-                unit_risk_budget, notional_cap = _compute_headroom(
+                trade_risk_budget, notional_cap = _compute_headroom(
                     p.direction,
                     open_positions,
                     pending_entries,
@@ -1522,8 +1558,8 @@ def replay_v53_portfolio(
                     cash,
                     day_peak,
                     cfg,
+                    risk_multiplier=mult,
                 )
-                trade_risk_budget = unit_risk_budget * mult
                 if trade_risk_budget <= 0.0 or notional_cap <= 0.0:
                     skip_counts["NO_HEADROOM"] += 1
                     continue
