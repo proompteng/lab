@@ -126,6 +126,7 @@ spec:
     spec:
       serviceAccountName: {{ $name }}
       enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -191,6 +192,10 @@ spec:
             - name: webhook
               containerPort: {{ $port }}
               protocol: TCP
+          lifecycle:
+            preStop:
+              exec:
+                command: ["bun", "-e", "await Bun.sleep(5000)"]
           livenessProbe:
             httpGet:
               path: /healthz

@@ -10,6 +10,7 @@ import {
   durableJobReference,
   isRetryableRestateDispatchError,
   isStandaloneRestateRun,
+  RestateDispatchError,
   validateExecutionConfig,
 } from '../durable-agent-run/launch'
 import { isManagedRestateRun, type ManagedWorkflowState } from '../durable-agent-run/managed'
@@ -228,6 +229,107 @@ type AgentRunReconcilerDependencies = {
 }
 
 const MAX_SUBMIT_STATUS_CONFLICT_RETRIES = 5
+const MAX_TRANSIENT_SUBMIT_RETRIES = 5
+const MAX_TRANSIENT_SUBMIT_WINDOW_MS = 60_000
+
+const TRANSIENT_SUBMIT_HTTP_STATUS_CODES = new Set([429, 500, 502, 503, 504])
+const PERMANENT_KUBE_STATUS_REASONS = new Set([
+  'BadRequest',
+  'Unauthorized',
+  'Forbidden',
+  'NotFound',
+  'AlreadyExists',
+  'Conflict',
+  'Invalid',
+  'UnprocessableEntity',
+  'MethodNotAllowed',
+])
+const TRANSIENT_KUBE_STATUS_REASONS = new Set([
+  'ServiceUnavailable',
+  'Timeout',
+  'ServerTimeout',
+  'TooManyRequests',
+  'InternalError',
+])
+const TRANSIENT_NETWORK_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN'])
+
+const parseNumericHttpStatus = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) {
+    return value
+  }
+  return null
+}
+
+const parseKubeErrorBody = (rawBody: unknown): Record<string, unknown> | null => {
+  if (typeof rawBody === 'string') {
+    try {
+      return asRecord(JSON.parse(rawBody))
+    } catch {
+      return null
+    }
+  }
+  return asRecord(rawBody)
+}
+
+export const isRetryableKubernetesSubmitError = (error: unknown): boolean => {
+  if (error instanceof ProviderAuthorizationError) {
+    return error.status === 503
+  }
+  if (error instanceof RestateDispatchError) {
+    return false
+  }
+
+  const record = asRecord(error)
+  const parsedBody = parseKubeErrorBody(record?.body)
+  const response = asRecord(record?.response)
+  const message = error instanceof Error ? error.message : String(error)
+
+  const messageStatusMatch = /\bHTTP(?:[- ]Code)?:?\s*(\d{3})\b/i.exec(message)
+  const messageStatus = messageStatusMatch ? parseNumericHttpStatus(Number(messageStatusMatch[1])) : null
+  const statusCode =
+    parseNumericHttpStatus(record?.code) ??
+    parseNumericHttpStatus(record?.statusCode) ??
+    parseNumericHttpStatus(record?.status) ??
+    parseNumericHttpStatus(response?.statusCode) ??
+    parseNumericHttpStatus(response?.status) ??
+    parseNumericHttpStatus(parsedBody?.code) ??
+    messageStatus
+
+  if (statusCode !== null) {
+    return TRANSIENT_SUBMIT_HTTP_STATUS_CODES.has(statusCode)
+  }
+
+  const errorCode = asString(record?.code)
+  const causeCode = asString(asRecord(record?.cause)?.code)
+  if (
+    (errorCode && TRANSIENT_NETWORK_ERROR_CODES.has(errorCode)) ||
+    (causeCode && TRANSIENT_NETWORK_ERROR_CODES.has(causeCode))
+  ) {
+    return true
+  }
+
+  const bodyReason = asString(parsedBody?.reason)
+  if (bodyReason) {
+    if (PERMANENT_KUBE_STATUS_REASONS.has(bodyReason)) return false
+    if (TRANSIENT_KUBE_STATUS_REASONS.has(bodyReason)) return true
+  }
+
+  if (
+    /admission webhook\b.*denied the request/i.test(message) ||
+    /\b(BadRequest|Unauthorized|Forbidden|NotFound|AlreadyExists|Conflict|InvalidSpec|UnprocessableEntity)\b/.test(
+      message,
+    )
+  ) {
+    return false
+  }
+
+  return (
+    /failed calling webhook/i.test(message) ||
+    /context deadline exceeded/i.test(message) ||
+    /\b(ServiceUnavailable|ServerTimeout|TooManyRequests|InternalError|Timeout)\b/.test(message) ||
+    /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/.test(message)
+  )
+}
 
 const isSameRuntimeRef = (left: RuntimeRef, right: RuntimeRef) =>
   asString(left.type) === asString(right.type) &&
@@ -287,6 +389,10 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     cancelManagedRun,
     checkDeliveryReceiptVerification,
   } = deps
+  const transientSubmitFailures = new Map<string, { retries: number; firstFailureAt: number; nextRetryAt: number }>()
+  const submitRetryKey = (namespace: string, agentRun: Record<string, unknown>) =>
+    asString(readNested(agentRun, ['metadata', 'uid'])) ||
+    `${namespace}/${asString(readNested(agentRun, ['metadata', 'name'])) ?? 'unknown'}`
   const attachDeliveryVerificationCondition = async (
     agentRun: Record<string, unknown>,
     baseConditions: Condition[],
@@ -540,6 +646,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     if (deleting) {
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
       if (runtimeRef?.managed === true && cancelManagedRun) {
         try {
           await cancelManagedRun({
@@ -613,6 +720,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     if (isAgentRunTerminalPhase(phase)) {
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
       await recordTerminalIdempotency(namespace, agentRun)
 
       const retention = getAgentRunRetentionDecision(agentRun)
@@ -1438,6 +1546,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         return
       }
 
+      if (runtimeType === 'job' && !isManagedRun) {
+        const pendingRetry = transientSubmitFailures.get(submitRetryKey(namespace, agentRun))
+        if (pendingRetry && Date.now() < pendingRetry.nextRetryAt) {
+          return pendingRetry.nextRetryAt
+        }
+      }
+
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt
       const acceptanceSpecHash = hashAgentRunImmutableSpec(agentRun)
@@ -1504,6 +1619,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         }
       } catch (error) {
         reservation.release()
+        const runKey = submitRetryKey(namespace, agentRun)
         const message = error instanceof Error ? error.message : String(error)
         if (isRetryableRestateDispatchError(error) || isWorkspaceClaimBindingPendingError(error)) {
           const reason = isWorkspaceClaimBindingPendingError(error)
@@ -1525,6 +1641,48 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           })
           return Date.now() + 5_000
         }
+        if (runtimeType === 'job' && !isManagedRun && isRetryableKubernetesSubmitError(error)) {
+          const wallNow = Date.now()
+          const existing = transientSubmitFailures.get(runKey)
+          const existingBlocked = conditions.find(
+            (condition) =>
+              condition.type === 'Blocked' &&
+              condition.status === 'True' &&
+              (condition.reason === 'SubmitTransientError' || condition.reason === 'ProviderAuthorizationUnavailable'),
+          )
+          const nowMs = Date.parse(nowIso())
+          const blockedSinceMs = existingBlocked ? Date.parse(existingBlocked.lastTransitionTime) : Number.NaN
+          const persistedWindowExhausted =
+            Number.isFinite(nowMs) &&
+            Number.isFinite(blockedSinceMs) &&
+            nowMs - blockedSinceMs >= MAX_TRANSIENT_SUBMIT_WINDOW_MS
+          const nextRetries = (existing?.retries ?? 0) + 1
+          const firstFailureAt = existing?.firstFailureAt ?? wallNow
+          const windowExhausted = wallNow - firstFailureAt >= MAX_TRANSIENT_SUBMIT_WINDOW_MS || persistedWindowExhausted
+          if (!windowExhausted && nextRetries <= MAX_TRANSIENT_SUBMIT_RETRIES) {
+            const nextRetryAt = wallNow + 5_000
+            transientSubmitFailures.set(runKey, { retries: nextRetries, firstFailureAt, nextRetryAt })
+            const reason =
+              error instanceof ProviderAuthorizationError ? 'ProviderAuthorizationUnavailable' : 'SubmitTransientError'
+            const updated = upsertCondition(baseConditions, {
+              type: 'Blocked',
+              status: 'True',
+              reason,
+              message,
+            })
+            logBlocked(reason, message)
+            await setStatus(kube, agentRun, {
+              observedGeneration,
+              phase: 'Pending',
+              conditions: updated,
+              vcs: vcsStatus ?? undefined,
+              contract: contractStatus,
+            })
+            return nextRetryAt
+          }
+          transientSubmitFailures.delete(runKey)
+        }
+        transientSubmitFailures.delete(runKey)
         const failedReason = error instanceof ProviderAuthorizationError ? error.reason : 'SubmitFailed'
         const withAuthCondition =
           error instanceof ProviderAuthorizationError
@@ -1552,6 +1710,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         return
       }
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
       // A rejected status write does not undo the start. Reconcile the already-created runtime instead.
       logSubmitted(newRuntimeRef)
       const submittedStatus = {

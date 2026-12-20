@@ -13,6 +13,9 @@ import {
   defaultEntryLimitOptimizerPolicy,
   entryLimitOptimizerPolicyHash,
   optimizeEntryLimit,
+  optimizeSpreadAwareEntryLimit,
+  scoreEntryLimitSpreadQuality,
+  spreadAwareEntryLimitPolicyHash,
   type EntryLimitDecision,
   type EntryLimitObservation,
 } from './entry-limit-optimizer'
@@ -411,6 +414,112 @@ describe('IEX entry limit optimizer', () => {
         },
       ),
       { seed: 6190249, numRuns: 500 },
+    )
+  })
+})
+
+describe('opt-in spread budget', () => {
+  test('scores remaining spread headroom and prices the exact residual, not the rounded score', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const sign = side === 'LONG' ? 1n : -1n
+      for (const [half, quality, premium] of [
+        [5_000n, 8_000n, 0n],
+        [10_000n, 6_000n, 10_000n],
+        [20_000n, 2_000n, 10_000n],
+        [20_001n, 1_999n, 0n],
+        [25_000n, 0n, 0n],
+      ] as const) {
+        const anchor = 100_000_000n
+        const input = atPrices(side, anchor - half, anchor, anchor + half)
+        const score = scoreEntryLimitSpreadQuality(input)
+        expect(score).toEqual({ admitted: true, spreadQualityBps: quality })
+        expect(scoreEntryLimitSpreadQuality({ observedAt: input.observedAt, quote: input.quote })).toEqual(score)
+        const guarded = admitted(optimizeSpreadAwareEntryLimit(input))
+        expect(guarded.entryLimitPriceMicros).toBe(anchor + sign * premium)
+        expect(guarded.policyHash).toBe(spreadAwareEntryLimitPolicyHash)
+        const control = admitted(optimizeEntryLimit(input))
+        expect(guarded.policyHash).not.toBe(control.policyHash)
+        if (half >= 20_000n) expect(control.entryLimitPriceMicros).toBe(anchor + sign * 20_000n)
+      }
+    }
+  })
+
+  test('the quote-only score and priced order reject the same bad evidence before using the trade', () => {
+    const rejectBoth = (
+      input: EntryLimitObservation,
+      reason: Extract<EntryLimitDecision, { admitted: false }>['reason'],
+    ) => {
+      const rejection = { admitted: false, reason } satisfies EntryLimitDecision
+      expect(scoreEntryLimitSpreadQuality(input)).toEqual(rejection)
+      expect(optimizeSpreadAwareEntryLimit({ ...input, trade: null })).toEqual(rejection)
+    }
+    for (const field of ['bidPriceMicros', 'askPriceMicros'] as const)
+      rejectBoth(observation('LONG', { ...quoteAt(0n), [field]: 0n }), 'INVALID_OBSERVATION')
+    for (const field of ['bidQuantityAtoms', 'askQuantityAtoms'] as const)
+      rejectBoth(observation('LONG', { ...quoteAt(0n), [field]: 0n }), 'INSUFFICIENT_DISPLAYED_DEPTH')
+    for (const source of ['ws', 'rest'] as const) {
+      const cap = ENTRY_LIMIT_QUOTE_AGE_CAP_NS[source]
+      expect(scoreEntryLimitSpreadQuality(observation('LONG', quoteAt(cap, source))).admitted).toBe(true)
+      rejectBoth(observation('LONG', { ...quoteAt(cap + 1n, source), ingestedAt: time(0n) }), 'STALE_QUOTE')
+    }
+    rejectBoth(observation('LONG', quoteAt(-1n)), 'INVALID_QUOTE_CLOCK')
+    rejectBoth(observation('LONG', { ...quoteAt(0n), ingestedAt: time(-1n) }), 'INVALID_QUOTE_CLOCK')
+    for (const ask of [99_980_000n, 99_979_999n])
+      rejectBoth(observation('LONG', { ...quoteAt(0n), askPriceMicros: ask }), 'LOCKED_OR_CROSSED_QUOTE')
+    rejectBoth(atPrices('LONG', 99_975_000n, 100_000_000n, 100_025_001n), 'DISPLAYED_SPREAD_TOO_WIDE')
+    for (const half of [250_000n, 500_000n, 1_175_000n])
+      rejectBoth(atPrices('SHORT', 100_000_000n - half, 100_000_000n, 100_000_000n + half), 'DISPLAYED_SPREAD_TOO_WIDE')
+    expect(optimizeSpreadAwareEntryLimit({ ...observation(), trade: null })).toEqual({
+      admitted: false,
+      reason: 'MISSING_TRADE',
+    })
+    const stale = { feed: 'iex', priceMicros: 100_000_000n, eventAt: time(-2n * second - 1n), ingestedAt: time(0n) }
+    expect(optimizeSpreadAwareEntryLimit({ ...observation(), trade: stale })).toEqual({
+      admitted: false,
+      reason: 'STALE_TRADE',
+    })
+  })
+
+  test('a zero premium still permits a passive tick, but not a stop collapse', () => {
+    const input = atPrices('LONG', 99_975_000n, 100_005_000n, 100_025_000n)
+    expect(admitted(optimizeSpreadAwareEntryLimit(input)).entryLimitPriceMicros).toBe(100_000_000n)
+    expect(optimizeSpreadAwareEntryLimit({ ...input, stopPriceMicros: 99_850_001n })).toEqual({
+      admitted: false,
+      reason: 'EFFECTIVE_STOP_BELOW_FLOOR',
+    })
+  })
+
+  test('property: no legal tick spends more than 5 bp across both price bases or widens the original collar', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<Side>('LONG', 'SHORT'),
+        fc.constantFrom<Quote['source']>('ws', 'rest'),
+        fc.bigInt({ min: 1_000_000n, max: 2n ** 55n }),
+        fc.bigInt({ min: 1n, max: 5_100n }),
+        fc.bigInt({ min: 0n, max: 100n }),
+        fc.bigInt({ min: 0n, max: 500n * ms }),
+        (side, source, mid, width, skew, age) => {
+          const half = (mid * width) / 20_000_000n + 1n
+          const anchor = mid - half + (2n * half * skew) / 100n
+          const input = atPrices(side, mid - half, anchor, mid + half, quoteAt(age, source))
+          const result = optimizeSpreadAwareEntryLimit(input)
+          const remaining = mid * 5_000n - 2n * half * 10_000_000n
+          if (remaining < 0n) {
+            expect(result).toEqual({ admitted: false, reason: 'DISPLAYED_SPREAD_TOO_WIDE' })
+            return
+          }
+          if (!result.admitted) {
+            expect(result.reason).toBe('NO_LEGAL_TICK_IN_COLLAR')
+            return
+          }
+          const control = admitted(optimizeEntryLimit(input))
+          const direction = side === 'LONG' ? 1n : -1n
+          const price = result.entryLimitPriceMicros
+          expect(direction * (price - control.entryLimitPriceMicros)).toBeLessThanOrEqual(0n)
+          expect(direction * (price - anchor) * 10_000_000n * mid).toBeLessThanOrEqual(remaining * anchor)
+        },
+      ),
+      { seed: 53_005, numRuns: 500 },
     )
   })
 })

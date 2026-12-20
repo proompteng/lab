@@ -10,7 +10,7 @@ import {
 import { verifyProtectionGroup, type RatchetedStopLineage } from '../broker/alpaca/protection-group'
 import { orderObservation } from '../broker/observations'
 import type { ReconciliationPassResult } from '../reconciler'
-import { isBracketProtection, isEquityShortProtection, OrderStatus, type Order } from './contracts'
+import { isBracketProtection, isEquityShortProtection, isOcoProtection, OrderStatus, type Order } from './contracts'
 
 export interface ReconciledProtectionOrdersOptions {
   /**
@@ -47,7 +47,9 @@ export const reconciledOpenProtectionOrders = (
   for (const group of result.protectionGroups ?? []) {
     const parent = group.parent.value
     const children = parent.legs ?? []
-    if (!children.some((child) => activeIds.has(child.brokerOrderId))) continue
+    if (!activeIds.has(parent.brokerOrderId) && !children.some((child) => activeIds.has(child.brokerOrderId))) continue
+    const bracket = isBracketProtection(group.protection)
+    const oco = isOcoProtection(group.protection)
     const ratchetedStopLineage =
       group.ratchetedStopLineage ??
       options?.ratchetedStopLineages?.get(parent.brokerOrderId) ??
@@ -56,23 +58,38 @@ export const reconciledOpenProtectionOrders = (
       parent,
       ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
     )
+    const structureValid = bracket
+      ? parent.status === BrokerOrderStatus.Filled &&
+        parent.filledQuantityAtoms === group.quantityAtoms &&
+        children.length === 2 &&
+        children.every(
+          (child) =>
+            activeIds.has(child.brokerOrderId) &&
+            (child.orderClass === OrderClass.Simple || child.orderClass === OrderClass.Bracket) &&
+            !(child.orderType === BrokerOrderType.Limit && child.status === BrokerOrderStatus.Held) &&
+            child.legs === undefined,
+        )
+      : oco &&
+        parent.orderClass === OrderClass.OneCancelsOther &&
+        parent.orderType === BrokerOrderType.Limit &&
+        parent.status !== BrokerOrderStatus.Held &&
+        activeIds.has(parent.brokerOrderId) &&
+        children.length === 1 &&
+        children.every(
+          (stop) =>
+            activeIds.has(stop.brokerOrderId) &&
+            stop.orderType === BrokerOrderType.StopLimit &&
+            (stop.orderClass === OrderClass.Simple || stop.orderClass === OrderClass.OneCancelsOther) &&
+            stop.legs === undefined,
+        )
     if (
       Result.isFailure(verified) ||
-      !isBracketProtection(group.protection) ||
+      (!bracket && !oco) ||
       parent.parentBrokerOrderId !== undefined ||
       parent.accountId !== brokerState.account.accountId ||
       parent.symbol !== group.symbol ||
-      parent.status !== BrokerOrderStatus.Filled ||
-      parent.filledQuantityAtoms !== group.quantityAtoms ||
       parents.has(parent.brokerOrderId) ||
-      children.length !== 2 ||
-      children.some(
-        (child) =>
-          !activeIds.has(child.brokerOrderId) ||
-          (child.orderClass !== OrderClass.Simple && child.orderClass !== OrderClass.Bracket) ||
-          (child.orderType === BrokerOrderType.Limit && child.status === BrokerOrderStatus.Held) ||
-          child.legs !== undefined,
-      )
+      !structureValid
     )
       return null
     if (ratchetedStopLineage !== undefined) {
@@ -96,12 +113,19 @@ export const reconciledOpenProtectionOrders = (
       clients.add(order.clientOrderId)
     }
     const residual =
-      BigInt(group.quantityAtoms) - children.reduce((sum, child) => sum + BigInt(child.filledQuantityAtoms), 0n)
+      BigInt(group.quantityAtoms) -
+      (oco ? BigInt(parent.filledQuantityAtoms) : 0n) -
+      children.reduce((sum, child) => sum + BigInt(child.filledQuantityAtoms), 0n)
     if (residual <= 0n) return null
     const signed = isEquityShortProtection(group.protection) ? -residual : residual
     const previous = residualBySymbol.get(group.symbol) ?? 0n
     if (previous !== 0n && previous < 0n !== signed < 0n) return null
     residualBySymbol.set(group.symbol, previous + signed)
+    if (oco) {
+      const { legs: _legs, ...parentLeaf } = parent
+      if (admitted.has(parentLeaf.brokerOrderId)) return null
+      admitted.set(parentLeaf.brokerOrderId, parentLeaf)
+    }
     for (const child of children) {
       if (admitted.has(child.brokerOrderId)) return null
       admitted.set(child.brokerOrderId, child)

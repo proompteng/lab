@@ -66,6 +66,7 @@ const JobIdentityFields = {
   commandHash: Schema.String,
   cwd: Schema.String,
   startedAt: Schema.String,
+  deadlineAt: Schema.String,
   stdoutBytes: NonNegativeNumber,
   stderrBytes: NonNegativeNumber,
   stdoutRetentionStartByte: NonNegativeNumber,

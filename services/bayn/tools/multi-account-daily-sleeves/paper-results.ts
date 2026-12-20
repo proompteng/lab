@@ -1,5 +1,6 @@
 import { Clock, Effect } from 'effect'
 import type { HttpClient } from 'effect/http'
+import { measureV53Ct50Shadow } from '@/src/forward-performance/v53-ct50-shadow'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeProfitability,
@@ -14,7 +15,7 @@ import { measureV52Shadow } from './v52-shadow'
 import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
-import { paperSessionSipBars } from './intraday-shadow/market'
+import { paperSessionSipBars, v53ShadowOneMinBars } from './intraday-shadow/market'
 import { paperFillQuotes } from './intraday-shadow/quotes'
 
 export interface DailyReceipts {
@@ -185,17 +186,31 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     ),
   )
 
-  // Price the separate comparison only after the official scorecard is final.
+  // Price the separate comparisons only after the official scorecard is final.
   const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = audit.sessions[0]!
+  const flatToFlat =
+    evidence.eodEvidence &&
+    positions.every(
+      (row) => row.openingQuantity === '0' && row.lastLedgerQuantity === '0' && row.lastBrokerQuantity === '0',
+    )
+  const { sip, v53Ct50Shadow } = yield* Effect.all(
+    {
+      sip: compareFills(session),
+      v53Ct50Shadow: measureV53Ct50Shadow(
+        daily.intradayAccountId,
+        { ...session, flatToFlat, evidence },
+        episodes,
+        clocks,
+        v53ShadowOneMinBars,
+      ),
+    },
+    { concurrency: 2 },
+  )
   const intraday = {
     date,
     asOf,
     overnightCash,
-    flatToFlat:
-      evidence.eodEvidence &&
-      positions.every(
-        (row) => row.openingQuantity === '0' && row.lastLedgerQuantity === '0' && row.lastBrokerQuantity === '0',
-      ),
+    flatToFlat,
     extraCostSensitivity,
     alerts,
     entries: metrics.entries,
@@ -212,7 +227,8 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       netRealizedMicros,
       tradedNotionalMicros,
     })),
-    sip: yield* compareFills(session),
+    sip,
+    ...(v53Ct50Shadow === null ? {} : { v53Ct50Shadow }),
     ...(enriched.status === 'unavailable'
       ? { sipBars: { status: 'unavailable' as const, reason: enriched.reason } }
       : {}),

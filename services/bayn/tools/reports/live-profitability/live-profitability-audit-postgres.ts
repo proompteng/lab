@@ -7,6 +7,7 @@ import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
 import { verifyPerformanceDecisionJson } from '@/src/forward-performance/postgres/projection'
 import { forwardPerformanceSnapshot } from '@/src/forward-performance/postgres/snapshot'
+import type { V53ExitPlan } from '@/src/forward-performance/v53-ct50-shadow'
 import { decodeIntradayBarRows } from '@/src/market-data/intraday/rows'
 import { normalizeBar } from '@/src/market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
@@ -158,6 +159,7 @@ const readDecisions = (
     const entries: (typeof Entry.Type)[] = []
     const calendars: Calendar[] = []
     const decisions = new Map<string, string>()
+    const v53ExitPlans = new Map<string, V53ExitPlan>()
     const nextOpens = new Set<string>()
     const protocols = new Set<string>()
     const exits = new Map<string, string>()
@@ -247,6 +249,16 @@ const readDecisions = (
           entryBindings.set(key, entryBindings.has(key) ? null : id)
           decisions.set(id, document.createdAt)
           const exitPlan = target.exitPolicy.plans[leg.symbol]
+          // Broker stop orders may already reflect BE20. Keep the verified, pre-fill terms outside the audit.
+          if (sleeve === 'JEV_V53' && exitPlan !== undefined) {
+            const { stopPriceMicros, profitLimitPriceMicros } = exitPlan.levels
+            v53ExitPlans.set(id, {
+              decisionHash: document.contentHash,
+              symbol: leg.symbol,
+              stopPriceMicros,
+              profitLimitPriceMicros,
+            })
+          }
           const planEntryLimitMicros =
             exitPlan === undefined
               ? null
@@ -277,6 +289,7 @@ const readDecisions = (
       unverifiedDecisions,
       entryBindings,
       decisions,
+      v53ExitPlans,
       strategyProtocol: protocols.size === 1 ? [...protocols][0]! : null,
       nextOpen: nextOpens.size === 1 ? [...nextOpens][0]! : null,
     }
@@ -785,6 +798,7 @@ export const readTimedProfitability = (
           clocks: {
             available,
             decisions: decisions.decisions,
+            v53ExitPlans: decisions.v53ExitPlans,
             nextOpen: decisions.nextOpen,
             strategyProtocol: decisions.strategyProtocol,
           },

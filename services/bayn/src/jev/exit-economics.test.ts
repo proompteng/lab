@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { evaluateDynamicExitPolicy, type DynamicExitSnapshot } from '../execution/dynamic-exit-policy'
+import {
+  closeTrail50SessionHoldDynamicExitPolicy,
+  evaluateDynamicExitPolicy,
+  type DynamicExitSnapshot,
+} from '../execution/dynamic-exit-policy'
 import { OrderStatus } from '../broker/alpaca/model'
 import { quantityScale } from '../quantity'
 import {
@@ -518,6 +522,7 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
 
   test('bridges v53CloseTrail50SessionHold to evaluateDynamicExitPolicy with exact LONG/SHORT stop parity', () => {
     const bridged = toDynamicExitPolicy(ct50)
+    expect(bridged).toEqual(closeTrail50SessionHoldDynamicExitPolicy)
     expect(bridged).toEqual({
       maximumHoldingMinutes: 385,
       maximumEvidenceAgeMs: 10_000,
@@ -595,7 +600,7 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
             bar(11, 100.4, 101.05, 99.9, 101.0),
             bar(12, 101.0, 102.1, 100.9, 102.0),
             bar(13, 102.0, 102.05, 101.6, 101.7),
-            bar(14, 101.7, 101.75, 101.48, 101.55),
+            bar(14, 101.7, 110, 101.48, 109),
           ],
         },
         ct50,
@@ -606,6 +611,8 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
       ratcheted: true,
       extendedTargetPriceMicros: null,
       exitMinute: 14,
+      completedBarMfeMicros: 2_100_000n,
+      closeMfeMicros: 2_000_000n,
       finalStopPriceMicros: 101_490_000n,
       rawExitPriceMicros: 101_490_000n,
     })
@@ -635,8 +642,76 @@ describe('CLOSE_TRAIL_BPS and uncapped target exit economics', () => {
       ratcheted: true,
       extendedTargetPriceMicros: null,
       exitMinute: 11,
+      completedBarMfeMicros: 1_100_000n,
+      closeMfeMicros: 1_000_000n,
       finalStopPriceMicros: 99_500_000n,
       rawExitPriceMicros: 99_600_000n,
+    })
+  })
+
+  test.each([390, 210])('exits at the final completed close five minutes before minute %i', (sessionCloseMinute) => {
+    const deadline = sessionCloseMinute - 5
+    const bars = Array.from({ length: deadline }, (_, minute) =>
+      minute === deadline - 1 ? bar(minute, 100, 102, 100, 101) : bar(minute, 100, 100, 100, 100),
+    )
+    const input = {
+      symbol: 'NVDA',
+      side: 'LONG' as const,
+      referencePriceMicros: 100_000_000n,
+      entryPriceMicros: 100_000_000n,
+      initialStopPriceMicros: 99_000_000n,
+      originalTargetPriceMicros: 100_500_000n,
+      quantityAtoms: quantityScale,
+      entryBarMinute: 0,
+      sessionCloseMinute,
+      slippageBps: 0,
+      regulatoryFeesMicros: 0n,
+      bars,
+    }
+    const control = jevExitEconomicsControls.v52Extended45mBe20.policy
+    expect(Result.getOrThrow(simulateCausalBracketExit(input, control))).toMatchObject({
+      exitMinute: 44,
+      reason: 'MAXIMUM_HOLD',
+    })
+    expect(Result.isFailure(simulateCausalBracketExit({ ...input, bars: bars.slice(0, -1) }, ct50))).toBe(true)
+    const result = Result.getOrThrow(simulateCausalBracketExit(input, ct50))
+    expect(result).toMatchObject({
+      exitMinute: deadline - 1,
+      reason: 'SESSION_FLATTEN',
+      rawExitPriceMicros: 101_000_000n,
+      completedBarMfeMicros: 2_000_000n,
+      closeMfeMicros: 1_000_000n,
+      ratcheted: false,
+    })
+    const after = bar(deadline, 90, 120, 90, 120)
+    expect(Result.getOrThrow(simulateCausalBracketExit({ ...input, bars: [...bars, after] }, ct50))).toEqual(result)
+  })
+
+  test('a gap at the first full post-fill open exits before any close can contribute to MFE', () => {
+    const exit = Result.getOrThrow(
+      simulateCausalBracketExit(
+        {
+          symbol: 'NVDA',
+          side: 'SHORT',
+          referencePriceMicros: 100_000_000n,
+          entryPriceMicros: 100_000_000n,
+          initialStopPriceMicros: 100_500_000n,
+          originalTargetPriceMicros: 99_500_000n,
+          quantityAtoms: quantityScale,
+          entryBarMinute: 10,
+          sessionCloseMinute: 390,
+          slippageBps: 0,
+          regulatoryFeesMicros: 0n,
+          bars: [bar(10, 101, 102, 98, 98)],
+        },
+        ct50,
+      ),
+    )
+    expect(exit).toMatchObject({
+      reason: 'STOP_GAP',
+      rawExitPriceMicros: 101_000_000n,
+      completedBarMfeMicros: 0n,
+      closeMfeMicros: 0n,
     })
   })
 })

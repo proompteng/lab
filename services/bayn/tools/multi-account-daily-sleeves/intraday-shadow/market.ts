@@ -1,8 +1,10 @@
-import { Clock, Config, Data, DateTime, Effect, Redacted, Result, Schema } from 'effect'
+import { Clock, Config, Data, DateTime, Effect, Redacted, Result, Schedule, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import { redactedHeaders } from '@/src/broker/alpaca/model'
 import { canonicalHashV1Result } from '@/src/hash'
+import { jevExitEconomicsCandidates } from '@/src/jev/exit-economics'
+import { candidateJevProtocolV53Document } from '@/src/jev/protocol'
 import {
   pureEtfCheckpointMinutes,
   type PriorSessionCheckpointSummary,
@@ -227,14 +229,16 @@ const getJson = <S extends Schema.ConstraintDecoder<unknown, never>>(
     Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders),
   )
 
+type BarsAdjustment = 'raw' | 'split'
+
 const buildBarsUrl = (params: {
   readonly symbols: readonly string[]
   readonly timeframe: '1Day' | '1Min' | '5Min'
   readonly start: string
   readonly end: string
+  readonly adjustment: BarsAdjustment
   readonly pageToken: string | null
   readonly feed?: 'iex' | 'sip'
-  readonly adjustment?: 'split' | 'raw'
 }): URL => {
   const url = new URL('/v2/stocks/bars', dataOrigin)
   url.search = new URLSearchParams({
@@ -242,7 +246,7 @@ const buildBarsUrl = (params: {
     timeframe: params.timeframe,
     start: params.start,
     end: params.end,
-    adjustment: params.adjustment ?? 'split',
+    adjustment: params.adjustment,
     asof: '-',
     feed: params.feed ?? 'iex',
     sort: 'asc',
@@ -269,25 +273,24 @@ const fetchPagedBars = <Bar>(
     readonly start: string
     readonly end: string
     readonly feed?: 'iex' | 'sip'
-    readonly adjustment?: 'split' | 'raw'
   },
   schema: Schema.ConstraintDecoder<BarsPageOf<Bar>, never>,
   onBar: (symbol: string, bar: Bar) => Effect.Effect<void, ShadowMarketError>,
+  adjustment: BarsAdjustment = 'split',
 ) =>
   Effect.gen(function* () {
     const expectedFeed = query.feed ?? 'iex'
-    const expectedAdjustment = query.adjustment ?? 'split'
     const allowedSymbols = new Set(query.symbols)
     const seenTokens = new Set<string>()
     let pageToken: string | null = null
     do {
-      const url = buildBarsUrl({ ...query, pageToken })
+      const url = buildBarsUrl({ ...query, pageToken, adjustment })
       const page = yield* getJson(stage, credentials, url, schema)
       if (page.feed !== undefined && page.feed !== expectedFeed) {
         return yield* failure(stage, `Alpaca bars response feed must be ${expectedFeed}`)
       }
-      if (page.adjustment !== undefined && page.adjustment !== expectedAdjustment) {
-        return yield* failure(stage, `Alpaca bars response adjustment must be ${expectedAdjustment}`)
+      if (page.adjustment !== undefined && page.adjustment !== adjustment) {
+        return yield* failure(stage, `Alpaca bars response adjustment must be ${adjustment}`)
       }
       if (page.timeframe !== undefined && page.timeframe !== query.timeframe) {
         return yield* failure(stage, `Alpaca bars response timeframe must be ${query.timeframe}`)
@@ -440,6 +443,7 @@ const readIncrementalPanel = (
   params: {
     readonly symbols: readonly string[]
     readonly timeframe: '1Min' | '5Min'
+    readonly adjustment?: BarsAdjustment
     readonly stepMinutes: 1 | 5
     readonly startIndex: number
     readonly endExclusive: number
@@ -509,6 +513,7 @@ const readIncrementalPanel = (
         }
         return Effect.void
       },
+      params.adjustment,
     )
     return Object.fromEntries(seriesBySymbol)
   })
@@ -660,6 +665,33 @@ export const v4ShadowOneMinBars = Effect.fn('intraday-shadow.v4OneMinBars')(func
     startIndex: afterMinute + 1,
     endExclusive: throughMinute + 1,
   })
+})
+
+export const v53ShadowOneMinBars = Effect.fn('intraday-shadow.v53OneMinBars')(function* (
+  day: ShadowSession,
+  symbols: readonly string[],
+): Effect.fn.Return<Panel, ShadowMarketError, HttpClient.HttpClient> {
+  yield* validateShadowSession(day)
+  const names = [...new Set(symbols)].sort()
+  const allowed: readonly string[] = candidateJevProtocolV53Document.candidateSymbols
+  if (names.length === 0 || names.some((symbol) => !allowed.includes(symbol))) {
+    return yield* failure('bars', 'Expected filled symbols from the Jev v53 universe')
+  }
+  return yield* readIncrementalPanel(yield* loadCredentials, day, {
+    symbols: names,
+    timeframe: '1Min',
+    adjustment: 'raw',
+    stepMinutes: 1,
+    startIndex: 0,
+    endExclusive: day.minutes - jevExitEconomicsCandidates.v53CloseTrail50SessionHold.policy.flattenBeforeCloseMinutes,
+  }).pipe(
+    Effect.retry({
+      times: 2,
+      schedule: Schedule.exponential('1 second'),
+      while: ({ reason, status }) =>
+        reason === 'TransportError' || status === 408 || status === 429 || (status ?? 0) >= 500,
+    }),
+  )
 })
 
 const noiseHistoryChunkSessions = 5
@@ -899,7 +931,6 @@ export const paperSessionSipBars = Effect.fn('daily-sleeves.paperSessionSipBars'
       start: utcInstantFromEpochMillis(openMs),
       end: utcInstantFromEpochMillis(closeMs - minuteMs),
       feed: 'sip',
-      adjustment: 'raw',
     },
     IntradayBarsPageSchema,
     (symbol, bar) => {
@@ -931,6 +962,7 @@ export const paperSessionSipBars = Effect.fn('daily-sleeves.paperSessionSipBars'
       })
       return Effect.void
     },
+    'raw',
   )
   return bars
 })

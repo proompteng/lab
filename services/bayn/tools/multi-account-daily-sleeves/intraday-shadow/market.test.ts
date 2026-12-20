@@ -24,6 +24,7 @@ import {
   v4ShadowNoiseHistory,
   v4ShadowOneMinBars,
   v4ShadowShortableAssets,
+  v53ShadowOneMinBars,
   type ShadowSession,
 } from './market'
 import { TestClock } from 'effect/testing'
@@ -844,6 +845,62 @@ test('enforces credential, endpoint, method, redirect isolation and leaks no sec
     expect(rendered).not.toContain(coreSecret)
     expect(rendered).not.toContain(bodySecret)
   }
+})
+
+test.each([regularDay, halfDay])('v53 reads unadjusted IEX minutes only through the flatten close', async (day) => {
+  const last = day.minutes - 6
+  const t = utcInstantFromEpochMillis(day.openMs + last * 60_000)
+  const { requests, exit } = await runWithMock(v53ShadowOneMinBars(day, ['NVDA', 'IWM', 'NVDA']), () =>
+    Response.json({ bars: { IWM: [wireBar(t, 100)] }, adjustment: 'raw', feed: 'iex', next_page_token: null }),
+  )
+  expect(requests).toHaveLength(1)
+  const request = requests[0]!
+  expect(request.method).toBe('GET')
+  expect(request.url.pathname).toBe('/v2/stocks/bars')
+  expect(Object.fromEntries(request.url.searchParams)).toMatchObject({
+    symbols: 'IWM,NVDA',
+    adjustment: 'raw',
+    feed: 'iex',
+    timeframe: '1Min',
+    start: utcInstantFromEpochMillis(day.openMs),
+    end: t,
+  })
+  if (!Exit.isSuccess(exit)) throw new Error('Expected v53 bars')
+  expect(exit.value['IWM']).toHaveLength(last + 1)
+  expect(exit.value['IWM']?.[last - 1]).toBeNull()
+  expect(exit.value['IWM']?.[last]).toEqual(toIntradayBar(wireBar(t, 100)))
+})
+
+test('v53 retries a transient read with the same range and without partial pages from the first attempt', async () => {
+  const t = utcInstantFromEpochMillis(regularDay.openMs)
+  let attempt = 0
+  const { requests, exit } = await runWithMock(v53ShadowOneMinBars(regularDay, ['IWM']), (url) => {
+    if (url.searchParams.has('page_token')) return new Response(null, { status: 503 })
+    attempt++
+    return Response.json({
+      bars: { IWM: [wireBar(t, 100 + attempt)] },
+      next_page_token: attempt === 1 ? 'next' : null,
+    })
+  })
+  expect(requests).toHaveLength(3)
+  expect(requests[2]!.url.href).toBe(requests[0]!.url.href)
+  if (!Exit.isSuccess(exit)) throw new Error('Expected v53 retry to succeed')
+  expect(exit.value['IWM']?.[0]).toEqual(toIntradayBar(wireBar(t, 102)))
+})
+
+test('v53 and v4 retain separate symbol lists and adjustment rules', async () => {
+  for (const invalid of [
+    v53ShadowOneMinBars(regularDay, []),
+    v53ShadowOneMinBars(regularDay, ['SPY']),
+    v4ShadowOneMinBars(regularDay, ['IWM'], -1, 0),
+  ]) {
+    expect((await expectFailure(invalid)).requests).toHaveLength(0)
+  }
+  const { error, requests } = await expectFailure(v53ShadowOneMinBars(regularDay, ['NVDA']), () =>
+    Response.json({ bars: {}, adjustment: 'split', next_page_token: null }),
+  )
+  expect(requests).toHaveLength(1)
+  expect(error.stage).toBe('bars')
 })
 
 test('v4ShadowDailyOhlc, v4ShadowOneMinBars, v4ShadowNoiseHistory, and v4ShadowShortableAssets enforce allowlist, half-day scaling, and read-only GETs', async () => {
