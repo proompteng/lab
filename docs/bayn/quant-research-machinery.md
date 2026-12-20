@@ -83,12 +83,14 @@ for approval. Never send archive credentials to a worker.
 ## Acquire missing coverage
 
 `acquire.plan_batches(symbols, start, end, feed="sip", symbol_asof="YYYY-MM-DD", minutes=1, opening_minutes=120)` plans
-the open (`feed` must be `"iex"` or `"sip"`; omit `minutes` and `opening_minutes` for full-session five-minute bars). It
+the open (`feed` must be `"iex"` or `"sip"`; `start`, `end`, and `symbol_asof` must be canonical `YYYY-MM-DD` strings with
+`start <= end`; omit `minutes` and `opening_minutes` for full-session five-minute bars). It
 packs up to 12 symbols per array and the longest window of at most 10,000 scheduled bars using
 [XNYS sessions and early closes](https://www.nyse.com/markets/hours-calendars). `symbol_asof` is a required canonical
 `YYYY-MM-DD` date string (no today's-date or `"-"` default) forwarded as Alpaca's `asof` parameter across every request,
 retry, page, and checkpoint plan/key; all batches in one `acquire(...)` run must share one `feed` and one `symbol_asof`,
-and `acquire.alpaca_rest` rejects missing or non-canonical `asof` (including `"-"`).
+and `acquire.alpaca_rest` rejects missing or non-canonical `asof` (including `"-"`), non-mapping requests, and invalid
+or duplicate symbols.
 
 `symbol_asof` must be an externally verified date on which the requested ticker(s) identify the intended entities — it
 is not a guarantee of historical coverage or survivorship-free listings. Per Alpaca's
@@ -99,7 +101,8 @@ lookup; pre-known universe membership and symbol availability must be independen
 Only for authorized data collection, call `acquire.acquire(run_id, batches, acquire.alpaca_rest(client))` with an
 authenticated `httpx.Client`. The REST adapter joins symbols only on the wire, follows page tokens across extended
 hours, retries transient errors and keeps only scheduled bars. Missing prints stay missing. Rerun the same plan and ID
-to resume SHA-verified private JSON checkpoints. They are not automatically cataloged or authorized for Dev.
+to resume SHA-verified private JSON checkpoints whose payload structure, exact symbol roster, and scheduled on-grid
+OHLCV bars are revalidated before reuse. They are not automatically cataloged or authorized for Dev.
 
 ## Evaluate and challenge
 

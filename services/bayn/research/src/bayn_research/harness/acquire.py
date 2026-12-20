@@ -27,10 +27,37 @@ FEEDS: tuple[Literal["iex", "sip"], ...] = ("iex", "sip")
 Feed = Literal["iex", "sip"]
 FetchPage = Callable[[dict[str, Any]], dict[str, Any]]
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_SYMBOL_RE = re.compile(r"[A-Z][A-Z0-9.-]*")
 
 
 class MissingCoverageError(ValueError):
     """Raised when a batch has zero scheduled bars."""
+
+
+def _validate_iso_date(value: Any, *, field: str) -> str:
+    if type(value) is str and _ISO_DATE.fullmatch(value):
+        try:
+            if date.fromisoformat(value).isoformat() == value:
+                return value
+        except ValueError:
+            pass
+    raise ValueError(f"{field} must be a canonical YYYY-MM-DD date string")
+
+
+def _validate_symbol_asof(value: Any, *, field: str = "symbol_asof") -> str:
+    return _validate_iso_date(value, field=field)
+
+
+def _validate_symbols(symbols: Any) -> tuple[str, ...]:
+    if (
+        isinstance(symbols, str)
+        or not isinstance(symbols, Sequence)
+        or not symbols
+        or any(type(s) is not str or not _SYMBOL_RE.fullmatch(s) for s in symbols)
+        or len(set(symbols)) != len(symbols)
+    ):
+        raise ValueError("expected unique stock symbols")
+    return tuple(symbols)
 
 
 def _require_coverage(batch: Batch, rows: Any, *, raw_bars_seen: int = 0) -> None:
@@ -53,14 +80,64 @@ def _validate_feed(feed: Any) -> Feed:
     raise ValueError("feed must be 'iex' or 'sip'")
 
 
-def _validate_symbol_asof(value: Any, *, field: str = "symbol_asof") -> str:
-    if type(value) is str and _ISO_DATE.fullmatch(value):
-        try:
-            if date.fromisoformat(value).isoformat() == value:
-                return value
-        except ValueError:
-            pass
-    raise ValueError(f"{field} must be a canonical YYYY-MM-DD date string")
+def _validate_and_normalize_bar(
+    batch: Batch,
+    schedule: dict[str, tuple[datetime, int]],
+    bar: Any,
+    prev_stamp: datetime | None,
+    *,
+    allow_out_of_session: bool,
+) -> tuple[dict[str, Any], datetime] | None:
+    if not isinstance(bar, dict):
+        raise ValueError(f"malformed {batch.feed} bar")
+    raw_t = bar.get("t")
+    if type(raw_t) is not str:
+        raise ValueError("bar timestamp must be an ISO-8601 string")
+    stamp = datetime.fromisoformat(raw_t)
+    if stamp.utcoffset() is None:
+        raise ValueError("bar timestamp must be offset-aware")
+    stamp = stamp.astimezone(UTC)
+    session = schedule.get(stamp.date().isoformat())
+    if session is None:
+        if allow_out_of_session:
+            return None
+        raise ValueError(f"out-of-session {batch.feed} bar in checkpoint")
+    start, count = session
+    index, remainder = divmod((stamp - start).total_seconds(), batch.minutes * 60)
+    if not 0 <= index < count:
+        if allow_out_of_session:
+            return None
+        raise ValueError(f"out-of-session {batch.feed} bar in checkpoint")
+    if remainder or (prev_stamp is not None and stamp <= prev_stamp):
+        raise ValueError(f"off-grid, duplicate or out-of-order {batch.feed} bar")
+    for field in ("o", "h", "l", "c", "vw", "v"):
+        if field not in bar:
+            raise ValueError(f"invalid {batch.feed} price or volume")
+    values = [bar[k] for k in ("o", "h", "l", "c", "vw", "v")]
+    if (
+        not all(type(x) in (float, int) and math.isfinite(x) for x in values)
+        or min(values[:-1]) <= 0
+        or bar["v"] < 0
+        or not bar["l"] <= bar["o"] <= bar["h"]
+        or not bar["l"] <= bar["c"] <= bar["h"]
+    ):
+        raise ValueError(f"invalid {batch.feed} price or volume")
+    return {**bar, "t": stamp.isoformat()}, stamp
+
+
+def _validate_checkpoint_bars(batch: Batch, rows: Any) -> None:
+    if not isinstance(rows, dict) or set(rows) != set(batch.symbols):
+        raise ValueError("malformed checkpoint bars")
+    if any(not isinstance(bars, list) for bars in rows.values()):
+        raise ValueError("malformed checkpoint bars")
+    schedule = {s.date: (datetime.fromisoformat(s.start), s.max_bars) for s in batch.sessions}
+    for bars in rows.values():
+        prev_stamp: datetime | None = None
+        for bar in bars:
+            validated = _validate_and_normalize_bar(batch, schedule, bar, prev_stamp, allow_out_of_session=False)
+            assert validated is not None
+            _, prev_stamp = validated
+    _require_coverage(batch, rows)
 
 
 def _copy_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -128,13 +205,11 @@ def plan_batches(
     """
     validated_feed = _validate_feed(feed)
     validated_asof = _validate_symbol_asof(symbol_asof)
-    if (
-        isinstance(symbols, str)
-        or not symbols
-        or len(set(symbols)) != len(symbols)
-        or any(not re.fullmatch(r"[A-Z][A-Z0-9.-]*", s) for s in symbols)
-    ):
-        raise ValueError("expected unique stock symbols")
+    validated_start = _validate_iso_date(start, field="start")
+    validated_end = _validate_iso_date(end, field="end")
+    if validated_start > validated_end:
+        raise ValueError("start must be <= end")
+    symbol_tuple = _validate_symbols(symbols)
     if (
         type(minutes) is not int
         or minutes not in (1, 5)
@@ -147,7 +222,7 @@ def plan_batches(
     ):
         raise ValueError("invalid opening window")
     calendar = xcals.get_calendar("XNYS")
-    dates = calendar.sessions_in_range(start, end)
+    dates = calendar.sessions_in_range(validated_start, validated_end)
     if not len(dates):
         raise ValueError("no XNYS sessions in requested range")
     sessions = []
@@ -158,7 +233,6 @@ def plan_batches(
         sessions.append(
             Session(day.date().isoformat(), row.open.isoformat(), min(length, opening_minutes or 390) // minutes)
         )
-    symbol_tuple = tuple(symbols)
 
     def _batches() -> Iterator[Batch]:
         for i in range(0, len(symbol_tuple), MAX_SYMBOLS):
@@ -179,16 +253,11 @@ def alpaca_rest(client: httpx.Client) -> FetchPage:
     """Use an explicitly authenticated client. Convert JSON arrays to CSV only at the REST boundary."""
 
     def fetch(request: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(request, dict):
+            raise ValueError("request must be a mapping")
         feed = _validate_feed(request.get("feed"))
         asof = _validate_symbol_asof(request.get("asof"), field="asof")
-        symbols = request.get("symbols")
-        if (
-            isinstance(symbols, str)
-            or not isinstance(symbols, Sequence)
-            or not symbols
-            or any(type(s) is not str or not s for s in symbols)
-        ):
-            raise ValueError("expected non-empty stock symbols")
+        symbols = _validate_symbols(request.get("symbols"))
         params = {**request, "feed": feed, "asof": asof, "symbols": ",".join(symbols)}
         response = client.get("https://data.alpaca.markets/v2/stocks/bars", params=params, follow_redirects=False)
         response.raise_for_status()
@@ -219,6 +288,7 @@ def _retry(fetch: FetchPage, request: dict[str, Any]) -> dict[str, Any]:
 def _bars(batch: Batch, fetch: FetchPage) -> dict[str, list[dict]]:
     schedule = {s.date: (datetime.fromisoformat(s.start), s.max_bars) for s in batch.sessions}
     rows: dict[str, list[dict]] = {s: [] for s in batch.symbols}
+    prev_stamps: dict[str, datetime | None] = dict.fromkeys(batch.symbols)
     seen: set[str] = set()
     raw_bars_seen = 0
     base_request = batch.request()
@@ -237,29 +307,18 @@ def _bars(batch: Batch, fetch: FetchPage) -> dict[str, list[dict]]:
                 raise ValueError("unexpected symbol")
             raw_bars_seen += len(bars)
             for bar in bars:
-                stamp = datetime.fromisoformat(bar["t"])
-                if stamp.utcoffset() is None:
-                    raise ValueError("bar timestamp must be offset-aware")
-                stamp = stamp.astimezone(UTC)
-                session = schedule.get(stamp.date().isoformat())
-                if session is None:
+                validated = _validate_and_normalize_bar(
+                    batch,
+                    schedule,
+                    bar,
+                    prev_stamps[symbol],
+                    allow_out_of_session=True,
+                )
+                if validated is None:
                     continue
-                start, count = session
-                index, remainder = divmod((stamp - start).total_seconds(), batch.minutes * 60)
-                if not 0 <= index < count:
-                    continue
-                if remainder or (rows[symbol] and stamp <= datetime.fromisoformat(rows[symbol][-1]["t"])):
-                    raise ValueError(f"off-grid, duplicate or out-of-order {batch.feed} bar")
-                values = [bar[k] for k in ("o", "h", "l", "c", "vw", "v")]
-                if (
-                    not all(type(x) in (float, int) and math.isfinite(x) for x in values)
-                    or min(values[:-1]) <= 0
-                    or bar["v"] < 0
-                    or not bar["l"] <= bar["o"] <= bar["h"]
-                    or not bar["l"] <= bar["c"] <= bar["h"]
-                ):
-                    raise ValueError(f"invalid {batch.feed} price or volume")
-                rows[symbol].append({**bar, "t": stamp.isoformat()})
+                normalized, stamp = validated
+                rows[symbol].append(normalized)
+                prev_stamps[symbol] = stamp
         token = page.get("next_page_token")
         if token is None:
             _require_coverage(batch, rows, raw_bars_seen=raw_bars_seen)
@@ -288,6 +347,13 @@ def acquire(
             raise ValueError("expected Batch instances")
         _validate_feed(batch.feed)
         _validate_symbol_asof(batch.symbol_asof)
+        if type(batch.symbols) is not tuple or type(batch.sessions) is not tuple:
+            raise ValueError("batch symbols and sessions must be tuples")
+        if any(
+            type(s) is not Session or type(s.date) is not str or type(s.start) is not str or type(s.max_bars) is not int
+            for s in batch.sessions
+        ):
+            raise ValueError("batch contains malformed Session entry")
         if (
             not 1 <= len(batch.symbols) <= MAX_SYMBOLS
             or not batch.sessions
@@ -321,12 +387,18 @@ def acquire(
             if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                 raise
         else:
-            ref = Artifact(PREFIX + key, head["Metadata"]["sha256"])
+            metadata = head.get("Metadata") if isinstance(head, dict) else None
+            digest = metadata.get("sha256") if isinstance(metadata, dict) else None
+            if type(digest) is not str:
+                raise ValueError("checkpoint metadata missing sha256")
+            ref = Artifact(PREFIX + key, digest)
             raw, _ = _storage.read(s3, ref, limit=_MAX_BYTES)
             payload = json.loads(raw)
+            if not isinstance(payload, dict) or set(payload) != {"plan", "bars"}:
+                raise ValueError("malformed checkpoint payload")
             if payload["plan"] != plan:
                 raise ValueError("checkpoint request mismatch")
-            _require_coverage(batch, payload["bars"])
+            _validate_checkpoint_bars(batch, payload["bars"])
             return ref
         raw = canonical({"plan": plan, "bars": _bars(batch, fetch_page)})
         if len(raw) > _MAX_BYTES:
