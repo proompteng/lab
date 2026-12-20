@@ -467,19 +467,24 @@ def _compute_headroom(
     cfg: ReplayConfig,
 ) -> tuple[float, float, float]:
     held_gross = sum(p.notional_usd for p in open_positions) + sum(pe.notional_usd for pe in pending_entries)
-    held_net = sum(p.direction * p.notional_usd for p in open_positions) + sum(
-        pe.direction * pe.notional_usd for pe in pending_entries
-    )
+    open_net = sum(p.direction * p.notional_usd for p in open_positions)
+    # Never credit unfilled opposite-side pending reservations as net-exposure offsets.
+    same_dir_pending = sum(pe.notional_usd for pe in pending_entries if pe.direction == direction)
     held_risk = sum(p.risk_usd for p in open_positions) + sum(pe.risk_usd for pe in pending_entries)
-    pending_cash_delta = sum(-pe.notional_usd if pe.direction == 1 else pe.notional_usd for pe in pending_entries)
-    short_collateral = sum(
+    open_short_collateral = sum(
         cfg.short_collateral_ratio * p.notional_usd for p in open_positions if p.direction == -1
-    ) + sum(cfg.short_collateral_ratio * pe.notional_usd for pe in pending_entries if pe.direction == -1)
-    available_cash = cash + pending_cash_delta - short_collateral
+    )
+    pending_funding_used = sum(
+        pe.notional_usd if pe.direction == 1 else (cfg.short_collateral_ratio - 1.0) * pe.notional_usd
+        for pe in pending_entries
+    )
+    available_cash = cash - open_short_collateral - pending_funding_used
 
     rem_gross = max(0.0, eq * cfg.max_gross_weight - held_gross)
     rem_net = (
-        max(0.0, eq * cfg.max_net_weight - held_net) if direction == 1 else max(0.0, eq * cfg.max_net_weight + held_net)
+        max(0.0, eq * cfg.max_net_weight - open_net - same_dir_pending)
+        if direction == 1
+        else max(0.0, eq * cfg.max_net_weight + open_net - same_dir_pending)
     )
     rem_risk = max(0.0, eq * (cfg.max_open_risk_bps / BPS_SCALE) - held_risk)
 

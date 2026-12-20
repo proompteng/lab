@@ -955,3 +955,39 @@ def test_pending_entry_cancelled_when_settlement_triggers_halt() -> None:
     res = replay_tape_chronological(["2026-12-01"], [c1, c2], bars, CUSHION_REGIME_ENTRY_QUALITY_POLICY, cfg)
     assert [t.symbol for t in res.trades] == ["AAPL"]
     assert res.skip_counts["HALTED"] == 1
+
+
+def test_pending_opposite_offset_not_credited_to_net_exposure() -> None:
+    # With max_net_weight=0.5 ($50k), AAPL long (45.1) reserves $50k long.
+    # MSFT short (45.2) is pending and has zero volume on bar 46.
+    # NVDA long (45.3) must NOT credit MSFT's unfilled short reservation as net headroom.
+    aapl_long = _cand(t=45.1, sym="AAPL", direction=1, stop_bps=40.0, tgt_bps=20.0)
+    msft_short = _cand(t=45.2, sym="MSFT", direction=-1, stop_bps=40.0, tgt_bps=20.0, displayed_bid=10_000.0)
+    nvda_long = _cand(t=45.3, sym="NVDA", direction=1, stop_bps=40.0, tgt_bps=20.0)
+    bars = {
+        "2026-12-01_AAPL": {
+            "46": _bar(100.0, 100.1, 99.9, 100.05, 50_000),
+            "91": _bar(100.0, 100.0, 100.0, 100.0, 50_000),
+        },
+        "2026-12-01_MSFT": {"46": _bar(100.0, 100.1, 99.9, 100.05, 0)},
+        "2026-12-01_NVDA": {
+            "46": _bar(100.0, 100.1, 99.9, 100.05, 50_000),
+            "91": _bar(100.0, 100.0, 100.0, 100.0, 50_000),
+        },
+    }
+    cfg = ReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        be_trigger_bps=0.0,
+        max_net_weight=0.50,
+        max_position_weight=0.50,
+        max_gross_weight=1.50,
+        risk_budget_bps=1_000.0,
+        max_open_risk_bps=3_000.0,
+    )
+    res = replay_tape_chronological(
+        ["2026-12-01"], [aapl_long, msft_short, nvda_long], bars, CUSHION_REGIME_ENTRY_QUALITY_POLICY, cfg
+    )
+    assert [t.symbol for t in res.trades] == ["AAPL"]
+    assert res.skip_counts["ZERO_VOLUME_ENTRY_BAR"] == 1
+    assert res.skip_counts["NO_CAPACITY"] == 1
