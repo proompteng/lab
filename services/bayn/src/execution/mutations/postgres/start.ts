@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Option, Result } from 'effect'
+import { Effect, Option, Result, Schema } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
@@ -31,7 +31,7 @@ import {
   decodeIntentSnapshot,
   decodeUnresolved,
 } from '../rows'
-import type { MutationEventPostgres } from './events'
+import { SubmitOrderBodyIntentSchema, type MutationEventPostgres, type SubmitOrderBodyIntent } from './events'
 import { fromDecision } from './shared'
 import type { WriterFenceError, WriterFenceService } from '../../writer-fence'
 import { WriterFence } from '../../writer-fence'
@@ -143,20 +143,8 @@ export const makeMutationStartPostgres = (
       ),
     )
 
-  const readIntent = (operation: MutationOperation, intentId: string) =>
-    sql<{
-      account_id: string
-      authority_generation_hash: string
-      generation_account_id: string | null
-      generation_maximum: string | null
-      generation_risk_policy_hash: string | null
-      generation_strategy_name: string | null
-      policy_hash: string
-      side: string
-      state: string
-      strategy_name: string
-      updated_at: string
-    }>`
+  const readIntent = (operation: MutationOperation, intentId: string, includeOrderBody = false) =>
+    sql<Record<string, unknown>>`
       SELECT
         intent.account_id,
         intent.authority_generation_hash,
@@ -164,6 +152,19 @@ export const makeMutationStartPostgres = (
         intent.side,
         intent.state,
         intent.strategy_name,
+        ${
+          includeOrderBody
+            ? sql`
+        intent.client_order_id,
+        intent.symbol,
+        intent.order_type,
+        intent.time_in_force,
+        intent.quantity_atoms::text AS quantity_atoms,
+        intent.notional_limit_micros::text AS notional_limit_micros,
+        intent.limit_price_micros::text AS limit_price_micros,
+        intent.protection,`
+            : sql``
+        }
         generation.account_id AS generation_account_id,
         generation.maximum AS generation_maximum,
         generation.risk_policy_hash AS generation_risk_policy_hash,
@@ -174,7 +175,55 @@ export const makeMutationStartPostgres = (
         ON generation.generation_hash = intent.authority_generation_hash
       WHERE intent.intent_id = ${intentId}
       FOR UPDATE OF intent
-    `.pipe(Effect.flatMap((rows) => fromDecision(() => decodeIntentSnapshot(operation, rows))))
+    `.pipe(
+      Effect.flatMap((rows) =>
+        fromDecision(() =>
+          decodeIntentSnapshot(
+            operation,
+            rows.map((row) => ({
+              account_id: row['account_id'],
+              authority_generation_hash: row['authority_generation_hash'],
+              generation_account_id: row['generation_account_id'],
+              generation_maximum: row['generation_maximum'],
+              generation_risk_policy_hash: row['generation_risk_policy_hash'],
+              generation_strategy_name: row['generation_strategy_name'],
+              policy_hash: row['policy_hash'],
+              side: row['side'],
+              state: row['state'],
+              strategy_name: row['strategy_name'],
+              updated_at: row['updated_at'],
+            })),
+          ),
+        ).pipe(
+          Effect.flatMap((intent) => {
+            if (!includeOrderBody)
+              return Effect.succeed({ intent, orderBody: undefined as SubmitOrderBodyIntent | undefined })
+            const row = rows[0]
+            return Schema.decodeUnknownEffect(SubmitOrderBodyIntentSchema)({
+              client_order_id: row?.['client_order_id'],
+              symbol: row?.['symbol'],
+              side: row?.['side'],
+              order_type: row?.['order_type'],
+              time_in_force: row?.['time_in_force'],
+              quantity_atoms: row?.['quantity_atoms'],
+              notional_limit_micros: row?.['notional_limit_micros'],
+              limit_price_micros: row?.['limit_price_micros'],
+              protection: row?.['protection'],
+            }).pipe(
+              Effect.mapError((cause) =>
+                storeError({
+                  operation: startStoreOperationFor(operation),
+                  failure: 'decode',
+                  message: 'submit evidence intent is invalid',
+                  cause,
+                }),
+              ),
+              Effect.map((orderBody) => ({ intent, orderBody: orderBody as SubmitOrderBodyIntent | undefined })),
+            )
+          }),
+        ),
+      ),
+    )
 
   const transitionSubmitStart = (input: MutationStartInput, write: MutationIntentWrite) =>
     sql<{ intent_id: string }>`
@@ -249,7 +298,7 @@ export const makeMutationStartPostgres = (
           })
         yield* protectionClose.bind
       }
-      const intent = yield* readIntent(operation, input.intentId)
+      const { intent, orderBody } = yield* readIntent(operation, input.intentId, operation === MutationOperation.Submit)
       const submitted =
         operation === MutationOperation.Cancel
           ? yield* events.readLatest(input.intentId, MutationOperation.Submit)
@@ -297,6 +346,7 @@ export const makeMutationStartPostgres = (
         decision.event,
         operation === MutationOperation.Submit,
         decision.executionBuildAttribution,
+        operation === MutationOperation.Submit ? orderBody : undefined,
       )
       if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
       return { event: decision.event, started: true } satisfies StartReceipt
@@ -342,7 +392,7 @@ export const makeMutationStartPostgres = (
   const authorizeSubmit = (intentId: string, closeOnly = false) =>
     Effect.gen(function* () {
       const authority = yield* readAuthorityBinding(MutationOperation.Submit, closeOnly)
-      const intent = yield* readIntent(MutationOperation.Submit, intentId)
+      const { intent } = yield* readIntent(MutationOperation.Submit, intentId)
       yield* fromDecision(() => decideFinalSubmitAuthorization({ authority, intent }))
     })
 

@@ -83,7 +83,10 @@ export interface ExecutionProgramDependencies {
   readonly entrySubmitExpiresAt?: string
   /** Close-only intents may finish recovery until this separate close lease expires. */
   readonly closeSubmitExpiresAt?: string
-  readonly isCloseOnlyIntent?: (intentId: string) => Effect.Effect<boolean, FinalSubmitAuthorizationFailure>
+  readonly isCloseOnlyIntent?: (
+    intentId: string,
+    knownIntent?: Intent,
+  ) => Effect.Effect<boolean, FinalSubmitAuthorizationFailure>
   readonly readProtectionSubmit?: (
     intentId: string,
     proofId: string,
@@ -270,6 +273,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
   transmit: Effect.Effect<A, E, R>,
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
+  resolvedCloseOnly?: boolean,
 ): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> =>
   Effect.suspend(() => {
     let transmission = initialTransition(submitTransmissionMachine)[0]
@@ -282,9 +286,11 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
       .transaction(
         Effect.gen(function* () {
           const closeOnly =
-            dependencies.isCloseOnlyIntent !== undefined
-              ? yield* dependencies.isCloseOnlyIntent(intent.intentId)
-              : false
+            resolvedCloseOnly !== undefined
+              ? resolvedCloseOnly
+              : dependencies.isCloseOnlyIntent !== undefined
+                ? yield* dependencies.isCloseOnlyIntent(intent.intentId, intent)
+                : false
           yield* dependencies.mutationStore.authorizeSubmit(intent.intentId, closeOnly)
           // The writer-fence transaction owns Bayn's PostgreSQL writer for this interval, so the started intent bytes are
           // stable until commit. Reuse them and re-evaluate only the time-bound risk decision after broker I/O.
@@ -383,6 +389,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
   const coordinatorDependencies = (
     submitExpiresAt?: string,
     protectionProofId?: string,
+    resolvedCloseOnly?: boolean,
   ): ExecutionProgramDependencies => {
     const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
     return {
@@ -390,7 +397,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
         brokerMutation: scoped.brokerMutation,
         finalSubmitAuthorization: (intent, transmit) =>
-          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId),
+          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId, resolvedCloseOnly),
       }),
     }
   }
@@ -405,14 +412,15 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     invalidateBrokerState: dependencies.brokerStateCache.invalidate,
     dryRunSubmit: (intentId: string) =>
       provideCoordinatorDependencies(dryRunSubmit(intentId), defaultCoordinatorDependencies),
-    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string) => {
-      const submissionDependencies = coordinatorDependencies(submitExpiresAt)
-      return isCloseOnlyIntent(intentId).pipe(
+    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string) =>
+      isCloseOnlyIntent(intentId).pipe(
         Effect.flatMap((closeOnly) =>
-          provideCoordinatorDependencies(submit(intentId, consistencyDelayMs, closeOnly), submissionDependencies),
+          provideCoordinatorDependencies(
+            submit(intentId, consistencyDelayMs, closeOnly),
+            coordinatorDependencies(submitExpiresAt, undefined, closeOnly),
+          ),
         ),
-      )
-    },
+      ),
     submitProtectionClose: (prepared: PreparedProtectionClose, consistencyDelayMs: number) =>
       provideCoordinatorDependencies(
         submitProtectionClose(prepared, consistencyDelayMs),
