@@ -22,6 +22,8 @@ export interface RiskParitySizingWiringOptions {
   readonly plannedEntryPriceMicros?: Readonly<Record<string, string>>
   /** Optional remaining gross exposure budget in micros for portfolio-level capping. */
   readonly remainingGrossExposureMicros?: string
+  /** When true (v52 concurrent headroom capping), bound risk-parity notional by targetWeights[symbol] * capitalMicros. */
+  readonly enforceTargetWeightCap?: boolean
 }
 
 export interface FundedSizingEvaluation {
@@ -75,6 +77,36 @@ export const maximumAllocatedBuyQuantities = (input: {
     }
     return Object.freeze(quantities)
   })
+
+const WEIGHT_SCALE = 1_000_000_000n
+
+const effectiveWeightCappedGrossExposureMicros = (
+  capitalMicros: string,
+  weight: number,
+  maxPositionNotionalBps: number,
+  plannedEntryPriceMicros: string,
+  effectiveEntryPriceMicros: string,
+  remainingGrossExposureMicros?: string,
+  enforceTargetWeightCap = false,
+): string | undefined => {
+  if (!enforceTargetWeightCap) return remainingGrossExposureMicros
+  const weightBillionths = BigInt(Math.round(weight * Number(WEIGHT_SCALE)))
+  const rawWeightCap =
+    weightBillionths > 0n && weightBillionths * 10_000n < BigInt(maxPositionNotionalBps) * WEIGHT_SCALE
+      ? (BigInt(capitalMicros) * weightBillionths) / WEIGHT_SCALE
+      : undefined
+  if (rawWeightCap === undefined) return remainingGrossExposureMicros
+  const planned = BigInt(plannedEntryPriceMicros)
+  const effective = BigInt(effectiveEntryPriceMicros)
+  // Preserve the integer share ceiling derived at plannedEntryPrice even when executable price moves lower
+  // (e.g., short bid dropping below minimumEntryPrice must not expand shares past remaining open-risk budget).
+  const sharePreservingCap =
+    planned > 0n && effective > 0n && effective < planned ? (rawWeightCap / planned) * effective : rawWeightCap
+  const capFromWeight = sharePreservingCap < rawWeightCap ? sharePreservingCap : rawWeightCap
+  if (remainingGrossExposureMicros === undefined) return capFromWeight.toString()
+  const existing = BigInt(remainingGrossExposureMicros)
+  return (capFromWeight < existing ? capFromWeight : existing).toString()
+}
 
 export const evaluateFundedBuySizing = (
   input: Parameters<typeof maximumAllocatedBuyQuantities>[0] &
@@ -137,6 +169,15 @@ export const evaluateFundedBuySizing = (
           ? quantityScale.toString()
           : input.precision.quantityIncrementAtoms
 
+      const effectiveRemainingGrossExposureMicros = effectiveWeightCappedGrossExposureMicros(
+        input.capitalMicros,
+        weight,
+        policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
+        input.remainingGrossExposureMicros,
+        input.enforceTargetWeightCap === true,
+      )
       const decision = yield* evaluateRiskParityEntrySizing(
         {
           side: RiskParitySide.Long,
@@ -145,9 +186,9 @@ export const evaluateFundedBuySizing = (
           effectiveEntryPriceMicros,
           stopPriceMicros: plan.levels.stopPriceMicros,
           quantityIncrementAtoms,
-          ...(input.remainingGrossExposureMicros === undefined
+          ...(effectiveRemainingGrossExposureMicros === undefined
             ? {}
-            : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+            : { remainingGrossExposureMicros: effectiveRemainingGrossExposureMicros }),
         },
         policy,
       )
@@ -246,6 +287,15 @@ export const evaluateFundedSellSizing = (
         )
       }
       const plannedEntryPriceMicros = input.plannedEntryPriceMicros?.[symbol] ?? fundedPlanEntryPriceMicros(plan)
+      const effectiveRemainingGrossExposureMicros = effectiveWeightCappedGrossExposureMicros(
+        input.capitalMicros,
+        shortWeight,
+        policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
+        input.remainingGrossExposureMicros,
+        input.enforceTargetWeightCap === true,
+      )
       const baseCandidate = {
         side: RiskParitySide.Short,
         equityMicros: input.capitalMicros,
@@ -253,9 +303,9 @@ export const evaluateFundedSellSizing = (
         effectiveEntryPriceMicros,
         stopPriceMicros: plan.levels.stopPriceMicros,
         quantityIncrementAtoms: quantityScale.toString(),
-        ...(input.remainingGrossExposureMicros === undefined
+        ...(effectiveRemainingGrossExposureMicros === undefined
           ? {}
-          : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+          : { remainingGrossExposureMicros: effectiveRemainingGrossExposureMicros }),
       }
 
       const untruncatedDecision = yield* evaluateRiskParityEntrySizing(baseCandidate, policy)

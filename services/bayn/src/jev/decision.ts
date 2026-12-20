@@ -16,6 +16,7 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
+import { OrderStatus, OrderType } from '../execution/contracts'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
@@ -393,21 +394,49 @@ export const selectJevEntryCandidates = (
     if (v52Concurrent && openPositions >= observation.protocol.maximumPositions) {
       return { entryPlanRejections, selected: [] }
     }
+    const WEIGHT_SCALE = 1_000_000_000n
     const equityMicros =
       v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
         ? BigInt(observation.portfolio.brokerState.account.equityMicros)
         : 0n
-    let heldGrossWeight = 0
-    let heldNetWeight = 0
+    let heldGrossMicros = 0n
+    let heldNetMicros = 0n
+    let heldOpenRiskMicros = 0n
     const heldClusterDirectionCounts = new Map<string, number>()
     if (v52Concurrent && equityMicros > 0n) {
+      const openOrders = observation.portfolio?.brokerState.orders ?? []
       for (const position of heldPositions) {
         const mv = BigInt(position.marketValueMicros)
         const absMv = mv < 0n ? -mv : mv
-        const direction = BigInt(position.quantityAtoms) < 0n ? 'SHORT' : 'LONG'
-        const weight = Number(absMv) / Number(equityMicros)
-        heldGrossWeight += weight
-        heldNetWeight += direction === 'SHORT' ? -weight : weight
+        const qtyAtoms = BigInt(position.quantityAtoms)
+        const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
+        const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
+        heldGrossMicros += absMv
+        heldNetMicros += direction === 'SHORT' ? -absMv : absMv
+        const stopOrder = openOrders.find(
+          (order) =>
+            order.symbol === position.symbol &&
+            order.orderType === OrderType.StopLimit &&
+            (order.status === OrderStatus.New ||
+              order.status === OrderStatus.Pending ||
+              order.status === OrderStatus.PartiallyFilled),
+        )
+        const stopMarkStr = stopOrder?.stopPriceMicros ?? stopOrder?.limitPriceMicros
+        const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
+        if (stopMarkStr !== undefined && stopMarkStr !== null && avgEntryMicros > 0n) {
+          const stopMarkMicros = BigInt(stopMarkStr)
+          const perShareRisk =
+            direction === 'SHORT'
+              ? stopMarkMicros > avgEntryMicros
+                ? stopMarkMicros - avgEntryMicros
+                : 0n
+              : avgEntryMicros > stopMarkMicros
+                ? avgEntryMicros - stopMarkMicros
+                : 0n
+          heldOpenRiskMicros += (absQty * perShareRisk + 999_999_999n) / 1_000_000_000n
+        } else {
+          heldOpenRiskMicros += (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
+        }
         const cluster = portfolioRiskClusterForSymbol(position.symbol)
         if (cluster !== undefined) {
           const key = `${cluster}:${direction}`
@@ -415,16 +444,71 @@ export const selectJevEntryCandidates = (
         }
       }
     }
-    const maxPortfolioGrossWeight = v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps / 10_000
-    const maxPortfolioNetWeight = v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps / 10_000
-    const remainingGrossHeadroom = v52Concurrent ? Math.max(0, maxPortfolioGrossWeight - heldGrossWeight) : 1
-    const headroomForDirection = (direction: 'LONG' | 'SHORT'): number => {
-      if (!v52Concurrent) return 1
-      const netHeadroom =
+    const maxAggregateOpenRiskMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+        : 0n
+    const remainingOpenRiskMicros =
+      v52Concurrent && equityMicros > 0n
+        ? maxAggregateOpenRiskMicros > heldOpenRiskMicros
+          ? maxAggregateOpenRiskMicros - heldOpenRiskMicros
+          : 0n
+        : 0n
+    if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
+      return { entryPlanRejections, selected: [] }
+    }
+    const maxPortfolioGrossMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
+        : 0n
+    const maxPortfolioNetMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
+        : 0n
+    const remainingGrossMicros =
+      v52Concurrent && equityMicros > 0n
+        ? maxPortfolioGrossMicros > heldGrossMicros
+          ? maxPortfolioGrossMicros - heldGrossMicros
+          : 0n
+        : 0n
+    const headroomForCandidate = (
+      direction: 'LONG' | 'SHORT',
+      proposal: (typeof eligible)[number]['proposal'],
+    ): number => {
+      if (!v52Concurrent || equityMicros <= 0n) return 1
+      const netHeadroomMicros =
         direction === 'LONG'
-          ? Math.max(0, maxPortfolioNetWeight - heldNetWeight)
-          : Math.max(0, maxPortfolioNetWeight + heldNetWeight)
-      return Math.min(remainingGrossHeadroom, netHeadroom)
+          ? maxPortfolioNetMicros > heldNetMicros
+            ? maxPortfolioNetMicros - heldNetMicros
+            : 0n
+          : maxPortfolioNetMicros + heldNetMicros > 0n
+            ? maxPortfolioNetMicros + heldNetMicros
+            : 0n
+      const exposureHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+      if (exposureHeadroomMicros <= 0n) return 0
+      const levels = nativeEntryProposalExitPlan(proposal).levels
+      const entryPriceMicros =
+        'minimumEntryPriceMicros' in levels
+          ? BigInt(levels.minimumEntryPriceMicros)
+          : BigInt(levels.maximumEntryPriceMicros)
+      const stopPriceMicros = BigInt(levels.stopPriceMicros)
+      const perShareRiskMicros = isShortEntryProposal(proposal)
+        ? stopPriceMicros - entryPriceMicros
+        : entryPriceMicros - stopPriceMicros
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0
+      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
+      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+      const allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+      if (allowedShares < 1n) return 0
+      const targetNotionalMicros = allowedShares * entryPriceMicros
+      // Ceiling in billionths preserves exact whole-share affordability (including 1-share edge cases)
+      // while guarding strictly below (allowedShares + 1) * entryPriceMicros so rounding never grants an extra share.
+      const ceilBillionths = (targetNotionalMicros * WEIGHT_SCALE + equityMicros - 1n) / equityMicros
+      const floorBillionths = (targetNotionalMicros * WEIGHT_SCALE) / equityMicros
+      const reconstructedCeil = (equityMicros * ceilBillionths) / WEIGHT_SCALE
+      const weightBillionths =
+        reconstructedCeil < (allowedShares + 1n) * entryPriceMicros ? ceilBillionths : floorBillionths
+      return Number(weightBillionths) / Number(WEIGHT_SCALE)
     }
     const filteredEligible = v52Concurrent
       ? eligible.filter((candidate) => {
@@ -435,7 +519,7 @@ export const selectJevEntryCandidates = (
             const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
             if (existingCount >= v52PortfolioRiskPolicy.maxSameDirectionPerCluster) return false
           }
-          return headroomForDirection(direction) > 0
+          return headroomForCandidate(direction, candidate.proposal) > 0
         })
       : eligible
     // In v52 concurrent disjoint mode, each autonomous cycle owns one symbol (enabling native per-cycle
@@ -453,7 +537,9 @@ export const selectJevEntryCandidates = (
           Result.map((exitPlan) => {
             const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
             const rawWeight = proposal.funding.maximumTargetWeight
-            const cappedWeight = v52Concurrent ? Math.min(rawWeight, headroomForDirection(direction)) : rawWeight
+            const cappedWeight = v52Concurrent
+              ? Math.min(rawWeight, headroomForCandidate(direction, proposal))
+              : rawWeight
             return {
               symbol,
               weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),

@@ -1,5 +1,5 @@
 import { equityRiskParityMode, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
-import { hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV52, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -692,6 +692,7 @@ export const compileJevEntry = (
     }
 
     const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
+    const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52(protocol)
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,
@@ -704,6 +705,7 @@ export const compileJevEntry = (
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
     }
@@ -722,6 +724,7 @@ export const compileJevEntry = (
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
     }

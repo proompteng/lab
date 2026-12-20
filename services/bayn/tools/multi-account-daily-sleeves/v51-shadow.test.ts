@@ -771,3 +771,23 @@ test('v51ShadowPolicy and learnV51Shadow report disclose episode-filter-only sco
   expect(learned.report.simulatesReplacementEntries).toBe(false)
   expect(learned.report.simulatesStopCollarFills).toBe(false)
 })
+
+test('measureV51Shadow prefers pre-selection planEntryLimitMicros over post-selection order limit for RR_EXCLUDED', () => {
+  const adjustedSession: AuditSession = {
+    ...baseSession,
+    entries: baseSession.entries.map((entry) =>
+      entry.id === 'e1' ? { ...entry, planEntryLimitMicros: '100000000' } : entry,
+    ),
+    orders: baseSession.orders.map((order) => (order.id === 'o1-in' ? { ...order, limitMicros: '99850000' } : order)),
+  }
+  const day = measureV51Shadow('paper-account-1', adjustedSession, episodesOf(adjustedSession), clocks)
+  expect(day).not.toBeNull()
+  // baseSession already has 1 RR_EXCLUDED episode (e2); e1 stays admitted via planEntryLimitMicros=100.00.
+  expect(day!.byGate.find((g) => g.gate === 'RR_EXCLUDED')?.count).toBe(1)
+  const legacySession: AuditSession = {
+    ...adjustedSession,
+    entries: adjustedSession.entries.map(({ planEntryLimitMicros: _omitted, ...rest }) => rest),
+  }
+  const legacyDay = measureV51Shadow('paper-account-1', legacySession, episodesOf(legacySession), clocks)
+  expect(legacyDay!.byGate.find((g) => g.gate === 'RR_EXCLUDED')?.count).toBe(2)
+})
