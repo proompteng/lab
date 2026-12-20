@@ -581,6 +581,7 @@ describe('overnight fee refresh', () => {
       spreadCostMicros: '15000000',
       feesMicros: '2500000',
       netPnlMicros: '122500000',
+      displayedNetPnlMicros: '122500000',
       stressed1bpNetMicros: '113500000',
       stressed2bpNetMicros: '104500000',
       stressed5bpNetMicros: '77500000',

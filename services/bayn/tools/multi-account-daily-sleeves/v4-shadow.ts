@@ -7,7 +7,7 @@ import type { EquityShortEligibility } from '@/src/execution/equity-short'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { oppositeAlphaBandCrossed } from '@/src/jev/exit'
 import { JevPurpose, type JevPortfolio } from '@/src/jev/portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { candidateJevProtocolV53Document, decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
 import { BarPublicationPolicy } from '@/src/market-data/intraday/bar-publication'
 import {
   buildTrailingBaseline,
@@ -130,6 +130,7 @@ export interface V4ShadowTurnConfig {
 export interface V4ShadowVariantConfig {
   readonly id: string
   readonly kind: 'production-v4' | 'parameterized-v5'
+  readonly equitySymbols: readonly string[]
   readonly shadowEquityMicros: string
   readonly maxSymbolNotionalMicros: string
   readonly maxGrossNotionalMicros: string
@@ -177,6 +178,7 @@ const canonicalRev = v4ShadowCanonicalPolicy.afternoonReversion
 export const defaultV4ShadowVariant: V4ShadowVariantConfig = Object.freeze({
   id: 'v4-baseline',
   kind: 'production-v4',
+  equitySymbols: v4ShadowCanonicalPolicy.equitySymbols,
   shadowEquityMicros: '93000000000',
   maxSymbolNotionalMicros: '40000000000',
   maxGrossNotionalMicros: '180000000000',
@@ -206,6 +208,7 @@ export const defaultV4ShadowVariant: V4ShadowVariantConfig = Object.freeze({
 export const v4TwoPairScaledVariant: V4ShadowVariantConfig = Object.freeze({
   id: 'v4-2pair-130',
   kind: 'parameterized-v5',
+  equitySymbols: v4ShadowCanonicalPolicy.equitySymbols,
   shadowEquityMicros: '93000000000',
   maxSymbolNotionalMicros: '40000000000',
   maxGrossNotionalMicros: '180000000000',
@@ -235,6 +238,7 @@ export const v4TwoPairScaledVariant: V4ShadowVariantConfig = Object.freeze({
 export const v4StaggeredTwoPairVariant: V4ShadowVariantConfig = Object.freeze({
   id: 'v4-staggered-2pair',
   kind: 'parameterized-v5',
+  equitySymbols: v4ShadowCanonicalPolicy.equitySymbols,
   shadowEquityMicros: '93000000000',
   maxSymbolNotionalMicros: '40000000000',
   maxGrossNotionalMicros: '180000000000',
@@ -278,10 +282,42 @@ export const v4StaggeredTwoPairVariant: V4ShadowVariantConfig = Object.freeze({
   ]),
 })
 
+// Isolate the final hour on Jev's single names. One decision after the 14:59 bar,
+// with at most a quarter of the independent shadow balance on each leg.
+export const jevPowerHourVariant: V4ShadowVariantConfig = Object.freeze({
+  ...v4TwoPairScaledVariant,
+  id: 'jev-power-hour-100',
+  equitySymbols: Object.freeze(
+    candidateJevProtocolV53Document.candidateSymbols.filter((s) => v4ShadowCanonicalPolicy.equitySymbols.includes(s)),
+  ),
+  maxGrossNotionalMicros: v4TwoPairScaledVariant.shadowEquityMicros,
+  sleeve1: Object.freeze({ ...canonicalSleeve1Config, enabled: false }),
+  sleeve2Turns: Object.freeze([
+    Object.freeze({
+      turnId: 'afternoon-1500',
+      minimumSessionMinutes: 390,
+      entryStartMinuteFromOpen: 329,
+      entryEndMinuteFromOpen: 329,
+      flattenMinuteFromOpen: 385,
+      minimumSessionBars: canonicalRev.minimumSessionBars,
+      minimumRecent15MinBars: canonicalRev.minimumRecent15MinBars,
+      targetPairs: 2,
+      sideGrossWeight: 0.5,
+      maximumWeightPerLeg: 0.25,
+      weightPrevClose: canonicalRev.weightPrevClose,
+      weightPrev2Close: canonicalRev.weightPrev2Close,
+      weightSessionOpen: canonicalRev.weightSessionOpen,
+      protectiveStopBps: 250,
+      profitTargetBps: canonicalRev.profitTargetBps,
+    }),
+  ]),
+})
+
 export const v4ShadowVariants: readonly V4ShadowVariantConfig[] = Object.freeze([
   defaultV4ShadowVariant,
   v4TwoPairScaledVariant,
   v4StaggeredTwoPairVariant,
+  jevPowerHourVariant,
 ])
 
 const controlPrograms = [jevPrograms.JEV_V53, jevPrograms.JEV_V52, jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
@@ -457,6 +493,7 @@ export interface V4ShadowFeedMetrics {
   readonly spreadCostMicros: string
   readonly feesMicros: string
   readonly netPnlMicros: string
+  readonly displayedNetPnlMicros: string | null
   readonly stressed1bpNetMicros: string
   readonly stressed2bpNetMicros: string
   readonly stressed5bpNetMicros: string
@@ -897,7 +934,7 @@ export const v4EntryShortCheckSymbols = (
         minute >= turn.entryStartMinuteFromOpen &&
         minute <= turn.entryEndMinuteFromOpen
       ) {
-        for (const sym of v4ShadowCanonicalPolicy.equitySymbols) needed.add(sym)
+        for (const sym of variant.equitySymbols) needed.add(sym)
       }
     }
   }
@@ -1337,12 +1374,12 @@ export const evaluateV4ShadowTick = (input: {
             el.easyToBorrow === true
           )
         }
-        // Each staggered turn ranks independently across the 17 equities (only excluding symbols already open in this same turn)
+        // Each turn ranks only its own frozen universe.
         const { longPool, shortPool } = rankV4ReversionCandidates({
           context: turnContext,
           snapshot,
           trailingBaseline: baseline,
-          equitySymbols: v4ShadowCanonicalPolicy.equitySymbols,
+          equitySymbols: variant.equitySymbols,
           minimumBaselineSessions: v4ShadowCanonicalPolicy.trailingBaseline.minimumSessions,
           spyVwapDevBps,
           excluded: new Set(),
@@ -1548,6 +1585,16 @@ const scoreTicketFeed = (
   let grossPnlMicros = 0n
   let spreadCostMicros = 0n
   let feesMicros = 0n
+  let displayed = true
+  // Staggered positions in the same book can share a closing quote.
+  const remaining = new Map<string, bigint>()
+  const covers = (symbol: string, quote: ShadowQuote | null, buy: boolean, shares: bigint) => {
+    if (quote === null) return false
+    const key = `${symbol}:${quote.at}:${buy ? 'ask' : 'bid'}`
+    const available = remaining.get(key) ?? BigInt(buy ? quote.askSize : quote.bidSize)
+    remaining.set(key, available - shares)
+    return shares <= available
+  }
 
   for (const ticket of tickets) {
     proposedLegs += 1
@@ -1589,6 +1636,13 @@ const scoreTicketFeed = (
 
     closedLegs += 1
     const shares = BigInt(ticket.shares)
+    const long = ticket.direction === 'LONG'
+    displayed =
+      displayed &&
+      entryMark.status === 'filled' &&
+      exitMark.stopCollarPass !== false &&
+      covers(ticket.symbol, entryMark.quote, long, shares) &&
+      covers(ticket.symbol, exitMark.quote, !long, shares)
     const qtyAtoms = BigInt(ticket.quantityAtoms)
     const entryPrice = BigInt(entryMark.fillPriceMicros)
     const exitPrice = BigInt(exitMark.fillPriceMicros)
@@ -1622,6 +1676,8 @@ const scoreTicketFeed = (
     )
     if (Result.isSuccess(feeRes)) {
       feesMicros += feeRes.success.cashMicros
+    } else {
+      displayed = false
     }
   }
 
@@ -1641,6 +1697,8 @@ const scoreTicketFeed = (
     spreadCostMicros: spreadCostMicros.toString(),
     feesMicros: feesMicros.toString(),
     netPnlMicros: netPnlMicros.toString(),
+    displayedNetPnlMicros:
+      displayed && missingQuotes === 0 && closedLegs === filledLegs ? netPnlMicros.toString() : null,
     stressed1bpNetMicros: (netPnlMicros - stressCost(1n)).toString(),
     stressed2bpNetMicros: (netPnlMicros - stressCost(2n)).toString(),
     stressed5bpNetMicros: (netPnlMicros - stressCost(5n)).toString(),
@@ -1863,6 +1921,9 @@ const aggregateRolling = (observations: readonly V4ShadowDay[]) => {
       sessions: items.length,
       iexNetMicros: vIexNet.toString(),
       sipNetMicros: vSipNet.toString(),
+      displayedSipNetMicros: items.every((item) => item.sip.displayedNetPnlMicros === item.sip.netPnlMicros)
+        ? vSipNet.toString()
+        : null,
       sipStressed2bpNetMicros: vSip2bp.toString(),
       avgDailySipNetMicros: items.length === 0 ? '0' : (vSipNet / BigInt(items.length)).toString(),
       sipFillRateBps: vProp === 0 ? null : Math.round((vFill * 10_000) / vProp),
