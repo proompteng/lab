@@ -107,7 +107,7 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import { isIntradayAlphaRuntime, strategyTradingProtocol, type StrategyRuntime } from '../strategy'
+import { strategyTradingProtocol, supportsConcurrentDisjointPositions, type StrategyRuntime } from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
 import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
@@ -692,7 +692,7 @@ export const readObserveDecisionFacts = <R>(
         operation: 'current-decision',
         message: 'Unresolved broker mutations prevent Jev entry',
       })
-    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
     const stoppedSides = reconciliation.sessionStoppedSides ?? []
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
@@ -970,7 +970,7 @@ const compileObserveStrategyDecision = <R>(
       loadSnapshot,
     })
     const hasCoHeldPositions =
-      isIntradayAlphaRuntime(input.strategy) &&
+      supportsConcurrentDisjointPositions(input.strategy) &&
       portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
     // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     if (
@@ -992,7 +992,7 @@ const compileObserveStrategyDecision = <R>(
     const reconciliation =
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
-    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
     const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
     yield* Effect.fromResult(
       decodeJevPortfolio({
@@ -1170,7 +1170,7 @@ export const prepareObservePlanner = <R>(
           })
           if (Result.isFailure(boundPrices)) return Result.fail(boundPrices.failure)
           const hasCoHeldPositions =
-            isIntradayAlphaRuntime(input.strategy) &&
+            supportsConcurrentDisjointPositions(input.strategy) &&
             facts.reconciliation.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
@@ -1466,7 +1466,7 @@ export function buildStrategyCycleDecision<R>(
     )
     let allocationCapitalMicros: bigint | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
-      const disjointEntry = isIntradayAlphaRuntime(input.strategy)
+      const disjointEntry = supportsConcurrentDisjointPositions(input.strategy)
       allocationCapitalMicros = hasExternalPosition
         ? 0n
         : yield* Effect.fromResult(
@@ -1921,9 +1921,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const persistedUniverse = isSnapshotExecutionMarketDataBinding(entryMarketData)
       ? entryMarketData.universe
       : undefined
-    const ownedSymbols = isIntradayAlphaTarget(entryDocument.strategyDecision)
-      ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
-      : undefined
+    const ownedSymbols =
+      isIntradayAlphaTarget(entryDocument.strategyDecision) ||
+      (entryDocument.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' &&
+        entryDocument.strategyDecision.evidence.observation.protocol.maximumPositions > 1)
+        ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
+        : undefined
     const requestedLeg =
       entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
         ? request.exitTarget?.symbols

@@ -443,13 +443,18 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       const requiresBe30 = hasCompositeEntryProtocol(protocol)
       if (command === undefined && !requiresBe30)
         return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
-      const collar = be30ConfigForProtocol(protocol).limitSlippageBps
+      const expectedBeConfig = be30ConfigForProtocol(protocol)
+      const collar = expectedBeConfig.limitSlippageBps
+      const expectedTriggerBps = expectedBeConfig.policy.breakevenRatchet.activateFavorableBps
       const transmit = dependencies.intentStore.transmitBe30
       if (
         !requiresBe30 ||
         command === undefined ||
         input.config?.limitSlippageBps !== collar ||
+        input.config.policy.breakevenRatchet.mode !== 'entry_breakeven' ||
+        input.config.policy.breakevenRatchet.activateFavorableBps !== expectedTriggerBps ||
         (command.limitSlippageBps ?? be30Config.limitSlippageBps) !== collar ||
+        (command.triggerBps ?? be30Config.policy.breakevenRatchet.activateFavorableBps) !== expectedTriggerBps ||
         authority.strategy.name !== 'jev' ||
         command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
         command.accountId !== authority.brokerIdentity.accountId ||

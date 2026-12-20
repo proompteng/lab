@@ -65,6 +65,7 @@ import {
   type RetainedVisualJevProtocolSchema,
 } from './jev/protocol'
 import { evaluateTradeAnchoredEntryPrice, TradeAnchoredEntrySide } from './jev/trade-anchored-entry'
+import { tradeAnchoredEntryPolicyForProtocol } from './jev/v47-equity-policy'
 import { jevEntryQuoteExclusion } from './jev/trading-signals'
 import {
   SnapshotCalendarSchema as ExecutionCalendarObservationSchema,
@@ -1171,6 +1172,7 @@ const streamingPricingEvidenceIssues = (
             const anchored = yield* Result.try({
               try: () =>
                 evaluateTradeAnchoredEntryPrice({
+                  policy: tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol),
                   observation: {
                     symbol,
                     side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
@@ -1731,7 +1733,8 @@ const jevEntryEvidenceIssues = (
     })
   const validEntryBook =
     plannerInput.executionTerms.executionPurpose === 'disjoint-entry'
-      ? isIntradayAlphaTarget(target) &&
+      ? (isIntradayAlphaTarget(target) ||
+          (target.schemaVersion === 'bayn.jev-entry-target.v7' && observation.protocol.maximumPositions > 1)) &&
         observation.portfolio.purpose === JevPurpose.Entry &&
         observation.portfolio.concurrentDisjointPositions === true &&
         Result.isSuccess(

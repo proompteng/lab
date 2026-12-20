@@ -1,4 +1,4 @@
-import { equityRiskParityMode } from './v47-equity-policy'
+import { equityRiskParityMode, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import { hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
@@ -624,6 +624,7 @@ export const compileJevEntry = (
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
+              policy: tradeAnchoredEntryPolicyForProtocol(protocol),
               observation: {
                 symbol,
                 side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,

@@ -213,6 +213,7 @@ export const advanceBe30 = (input: {
           completedBarMfe: { throughAt: query.rangeEndAt, peakPriceMicros: peak },
         },
         be30ConfigForProtocol(protocol).limitSlippageBps,
+        be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
       ),
     )
     if (command === null) return
