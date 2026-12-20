@@ -650,7 +650,62 @@ def run_chronological_replay(
         day_signals: list[SignalEvent] = []
 
         for b in range(policy.orb_window_minutes, last_bar + 1):
-            # 0. Fill scheduled pending entries at bar b open on SIP.
+            # 0a. Execute scheduled opening exits and gap-through opening stops BEFORE
+            # checking new entry capacity so non-overlapping positions free slots cleanly.
+            opening_still_open: list[dict[str, Any]] = []
+            for p in open_positions:
+                sym = p["symbol"]
+                bar = exec_bars.get(sym, {}).get(b)
+                if bar is None or not _is_finite_pos(bar[0]):
+                    opening_still_open.append(p)
+                    continue
+                bo = bar[0]
+                side = p["side"]
+                ex_px: float | None = None
+                ex_reason = ""
+                if b >= p["exit_bar"] or b >= last_bar:
+                    ex_px = bo * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
+                    ex_reason = "TIME"
+                elif (
+                    p["stop_price"] is not None
+                    and b > p["entry_bar"]
+                    and ((side == 1 and bo <= p["stop_price"]) or (side == -1 and bo >= p["stop_price"]))
+                ):
+                    ex_px = bo * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
+                    ex_reason = "STOP_GAP"
+
+                if ex_px is not None:
+                    gross = side * (ex_px - p["entry_price"]) * p["shares"]
+                    fees = compute_regulatory_fees(p["shares"], p["entry_price"], ex_px, side, exec_cfg)
+                    net = gross - fees
+                    realized_gross += gross
+                    realized_fees += fees
+                    realized_net += net
+                    day_trades.append(
+                        SimulatedTrade(
+                            date=day.date,
+                            symbol=sym,
+                            side=side,
+                            sleeve=p["sleeve"],
+                            decision_bar=p["decision_bar"],
+                            entry_bar=p["entry_bar"],
+                            exit_bar=b,
+                            shares=p["shares"],
+                            entry_price=p["entry_price"],
+                            exit_price=ex_px,
+                            notional_usd=p["notional"],
+                            gross_pnl_usd=gross,
+                            fees_usd=fees,
+                            net_pnl_usd=net,
+                            return_bps=side * (ex_px / p["entry_price"] - 1.0) * 10_000.0,
+                            exit_reason=ex_reason,
+                        )
+                    )
+                else:
+                    opening_still_open.append(p)
+            open_positions = opening_still_open
+
+            # 0b. Fill scheduled pending entries at bar b open on SIP using completed-bar volume only.
             if pending_entries:
                 due = [e for e in pending_entries if e[0] == b]
                 pending_entries = [e for e in pending_entries if e[0] > b]
@@ -697,7 +752,7 @@ def run_chronological_replay(
                     target_not = min(eq0 * pos_wt, rem_gross)
                     prior_bar = sym_exec.get(b - 1)
                     prior_vol = prior_bar[4] if (prior_bar is not None and prior_bar[4] > 0.0) else 0.0
-                    vol_cap_sh = int(exec_cfg.participation_cap * min(prior_vol, ent_bar[4]))
+                    vol_cap_sh = int(exec_cfg.participation_cap * prior_vol)
                     shares = min(int(target_not // ent_px), vol_cap_sh)
                     if shares <= 0:
                         continue
@@ -742,7 +797,7 @@ def run_chronological_replay(
                             ent_px = ent_bar[0] * (1.0 + side * exec_cfg.slip_bps / 10_000.0)
                             prior_bar = sym_exec.get(bar_idx - 1)
                             prior_vol = prior_bar[4] if (prior_bar is not None and prior_bar[4] > 0.0) else 0.0
-                            cap_sh = int(exec_cfg.participation_cap * min(prior_vol, ent_bar[4]))
+                            cap_sh = int(exec_cfg.participation_cap * prior_vol)
                             if cap_sh > 0:
                                 ready.append((leg, ent_px, cap_sh))
                         return ready
@@ -825,7 +880,7 @@ def run_chronological_replay(
                                 }
                             )
 
-            # 1. Evaluate exits on bar b using SIP.
+            # 1. Evaluate intrabar protective stops on bar b using SIP.
             still_open: list[dict[str, Any]] = []
             for p in open_positions:
                 sym = p["symbol"]
@@ -833,20 +888,14 @@ def run_chronological_replay(
                 if bar is None or not _is_finite_pos(bar[0]):
                     still_open.append(p)
                     continue
-                bo, bh, bl, _bc, _bv = bar
+                _bo, bh, bl, _bc, _bv = bar
                 side = p["side"]
                 ex_px: float | None = None
                 ex_reason = ""
 
-                if b >= p["exit_bar"] or b >= last_bar:
-                    ex_px = bo * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
-                    ex_reason = "TIME"
-                elif p["stop_price"] is not None:
+                if p["stop_price"] is not None:
                     stop_px = p["stop_price"]
-                    if b > p["entry_bar"] and ((side == 1 and bo <= stop_px) or (side == -1 and bo >= stop_px)):
-                        ex_px = bo * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
-                        ex_reason = "STOP_GAP"
-                    elif (side == 1 and bl <= stop_px) or (side == -1 and bh >= stop_px):
+                    if (side == 1 and bl <= stop_px) or (side == -1 and bh >= stop_px):
                         ex_px = stop_px * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
                         ex_reason = "STOP"
 
@@ -1263,7 +1312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--part-cap",
         type=float,
         default=0.25,
-        help="Max participation fraction of min(prior, entry) bar volume.",
+        help="Max participation fraction of completed prior bar volume.",
     )
     parser.add_argument("--sig-source", choices=["iex", "sip"], default="iex", help="Signal bar feed.")
     parser.add_argument(

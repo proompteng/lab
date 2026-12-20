@@ -461,8 +461,8 @@ def test_pwr_rev_coordinates_fills_to_preserve_dollar_neutrality() -> None:
     days2 = _warmup_days(2, base_price=100.0, atr_spread=1.0)
     ov2 = {
         "AAPL": {
-            329: (100.0, 100.0, 92.0, 92.0, 100_000.0),
-            330: (100.0, 100.5, 99.5, 100.0, 400.0),  # caps at 100 shares ($10,000)
+            329: (100.0, 100.0, 92.0, 92.0, 400.0),  # completed prior bar caps at 100 shares ($10,000)
+            330: (100.0, 100.5, 99.5, 100.0, 100_000.0),
         },
         "TSLA": {329: (100.0, 108.0, 100.0, 108.0, 100_000.0)},
     }
@@ -528,3 +528,45 @@ def test_pwr_rev_enforces_cluster_limit_with_paired_admission() -> None:
     )
     summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
     assert sorted((t.symbol, t.side) for t in summary.trades) == [("AAPL", 1), ("TSLA", -1)]
+
+
+def test_opening_fill_uses_only_completed_prior_bar_volume() -> None:
+    days_hi = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    days_lo = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    base["AAPL"] = 101.0
+    ov_hi = {"AAPL": {30: (101.0, 102.0, 101.0, 101.8, 100_000.0), 31: (101.5, 102.0, 101.2, 101.6, 100_000.0)}}
+    ov_lo = {"AAPL": {30: (101.0, 102.0, 101.0, 101.8, 100_000.0), 31: (101.5, 102.0, 101.2, 101.6, 40.0)}}
+    days_hi.append(_make_day("2026-10-03", base, equity=100_000.0, overrides=ov_hi))
+    days_lo.append(_make_day("2026-10-03", base, equity=100_000.0, overrides=ov_lo))
+
+    policy = VolatilityExpansionPolicy(pwr_enabled=False)
+    cfg = ReplayExecutionConfig(slip_bps=0.0, participation_cap=0.25)
+    t_hi = run_chronological_replay(days_hi, policy, cfg).trades[0]
+    t_lo = run_chronological_replay(days_lo, policy, cfg).trades[0]
+    assert t_hi.shares == t_lo.shares
+    assert t_hi.shares == 492
+
+
+def test_scheduled_opening_exit_releases_slot_before_new_entry() -> None:
+    days = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    base["AAPL"] = 101.0
+    base["MSFT"] = 101.0
+    ov = {
+        "AAPL": {30: (101.0, 102.0, 101.0, 101.8, 100_000.0)},  # enters 31, exits 41
+        "MSFT": {40: (101.0, 102.0, 101.0, 101.8, 100_000.0)},  # enters 41
+    }
+    days.append(_make_day("2026-10-03", base, equity=100_000.0, overrides=ov))
+
+    policy = VolatilityExpansionPolicy(
+        pwr_enabled=False,
+        orb_hold_minutes=10,
+        max_concurrent_positions=1,
+        max_same_direction_per_cluster=1,
+    )
+    summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+    assert [(t.symbol, t.entry_bar, t.exit_bar) for t in summary.trades] == [
+        ("AAPL", 31, 41),
+        ("MSFT", 41, 51),
+    ]
