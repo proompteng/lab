@@ -11,16 +11,21 @@ import pytest
 from bayn_research.jev.quote_entry_calibration import (
     ALLOWED_SIP_QUOTE_CONDITIONS,
     BOOK_AGE_PRIMARY_NS,
+    EX_POST_SUBMITTED_MODEL_SPECS,
     NS_PER_MS,
     NS_PER_SEC,
     BookStatus,
     ObservedTrip,
     QuoteBook,
     SelectedDecision,
+    SubmittedModelSpec,
+    SubmittedOrder,
+    _evaluate_submitted_model,
     compute_q4_2026_session_fees_micros,
     load_observed_tape,
     load_quote_snippets,
     load_selected_decisions,
+    load_submitted_orders,
     main,
     match_at_arrival,
     match_bounded_search,
@@ -70,21 +75,75 @@ def _write_synthetic_bundle(
     *,
     selected_rows: list[dict],
     observed_obj: dict,
+    submitted_rows: list[dict],
     snippet_rows: list[dict],
     gzip_snippets: bool = True,
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, Path, Path, Path]:
     sel_path = tmp_path / "selected.json"
     obs_path = tmp_path / "observed.json"
+    sub_path = tmp_path / "submitted.json"
     snip_path = tmp_path / ("snippets.ndjson.gz" if gzip_snippets else "snippets.ndjson")
     sel_path.write_text(json.dumps(selected_rows), encoding="utf-8")
     obs_path.write_text(json.dumps(observed_obj), encoding="utf-8")
+    sub_path.write_text(json.dumps(submitted_rows), encoding="utf-8")
     payload = "\n".join(json.dumps(r) for r in snippet_rows) + "\n"
     if gzip_snippets:
         with gzip.open(snip_path, "wt", encoding="utf-8") as handle:
             handle.write(payload)
     else:
         snip_path.write_text(payload, encoding="utf-8")
-    return sel_path, obs_path, snip_path
+    return sel_path, obs_path, sub_path, snip_path
+
+
+def _write_json(path: Path, obj: object) -> Path:
+    path.write_text(json.dumps(obj), encoding="utf-8")
+    return path
+
+
+def _make_submitted_row(
+    *,
+    session: str = "2026-12-15",
+    decided: str = BASE_ISO,
+    symbol: str = "AAPL",
+    side: str = "LONG",
+    intent_at: str | None = None,
+    submitted_at: str | None = None,
+    accepted_at: str | None = None,
+    cancel_started_at: str | None = None,
+    shares: int = 50,
+    limit_micros: int = 200_000_000,
+    stop_micros: int = 199_000_000,
+    stop_limit_micros: int = 198_900_000,
+    target_micros: int = 200_300_000,
+    filled_shares: int = 50,
+    fill_count: int = 1,
+    outcome: str = "FILLED",
+    proposal_id: str | None = None,
+    decision_id: str | None = None,
+) -> dict:
+    row: dict = {
+        "session": session,
+        "decided": decided,
+        "symbol": symbol,
+        "side": side,
+        "intentAt": intent_at or decided,
+        "submittedAt": submitted_at or decided,
+        "acceptedAt": accepted_at or submitted_at or decided,
+        "cancelStartedAt": cancel_started_at,
+        "shares": shares,
+        "limitMicros": limit_micros,
+        "stopMicros": stop_micros,
+        "stopLimitMicros": stop_limit_micros,
+        "targetMicros": target_micros,
+        "filledShares": filled_shares,
+        "fillCount": fill_count,
+        "outcome": outcome,
+    }
+    if proposal_id is not None:
+        row["proposalId"] = proposal_id
+    if decision_id is not None:
+        row["decisionId"] = decision_id
+    return row
 
 
 def test_parse_iso_utc_ns_exact_precision_and_offsets():
@@ -460,8 +519,48 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
         },
     ]
 
-    sel_path, obs_path, snip_path = _write_synthetic_bundle(
-        tmp_path, selected_rows=selected_rows, observed_obj=observed_obj, snippet_rows=snippet_rows
+    submitted_rows = [
+        # Pre-submit 1-share reduction (50 -> 49), filled IN FULL across 3 split fills -> NOT a partial fill!
+        _make_submitted_row(
+            session="2026-12-15",
+            decided=d1_iso,
+            symbol="AAPL",
+            side="LONG",
+            intent_at="2026-12-15T15:00:00.050Z",
+            submitted_at="2026-12-15T15:00:00.060Z",
+            accepted_at="2026-12-15T15:00:00.070Z",
+            shares=49,
+            limit_micros=200_000_000,
+            filled_shares=49,
+            fill_count=3,
+            outcome="FILLED",
+        ),
+        _make_submitted_row(
+            session="2026-12-16",
+            decided=d2_iso,
+            symbol="MSFT",
+            side="SHORT",
+            intent_at="2026-12-16T15:00:00.080Z",
+            submitted_at="2026-12-16T15:00:00.090Z",
+            accepted_at="2026-12-16T15:00:00.095Z",
+            shares=25,
+            limit_micros=400_000_000,
+            stop_micros=402_000_000,
+            stop_limit_micros=402_200_000,
+            target_micros=399_000_000,
+            filled_shares=25,
+            fill_count=1,
+            outcome="FILLED",
+        ),
+        # NVDA intentionally omitted from submitted_rows => NEVER_SUBMITTED!
+    ]
+
+    sel_path, obs_path, sub_path, snip_path = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=selected_rows,
+        observed_obj=observed_obj,
+        submitted_rows=submitted_rows,
+        snippet_rows=snippet_rows,
     )
     out1 = tmp_path / "r1.json"
     md1 = tmp_path / "r1.md"
@@ -474,12 +573,16 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
             str(sel_path),
             "--observed",
             str(obs_path),
+            "--submitted",
+            str(sub_path),
             "--snippets",
             str(snip_path),
             "--selected-sha256",
             sha256_file(sel_path),
             "--observed-sha256",
             sha256_file(obs_path),
+            "--submitted-sha256",
+            sha256_file(sub_path),
             "--snippets-sha256",
             sha256_file(snip_path),
             "--output",
@@ -495,6 +598,8 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
             str(sel_path),
             "--observed",
             str(obs_path),
+            "--submitted",
+            str(sub_path),
             "--snippets",
             str(snip_path),
             "--output",
@@ -510,8 +615,16 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
     assert md1.read_bytes() == md2.read_bytes()
 
     report = json.loads(out1.read_text(encoding="utf-8"))
+    assert report["schema_version"] == "bayn.jev.quote-entry-calibration.v2"
     assert report["causality_verification"]["passed"] is True
+    assert report["causality_verification"]["proposal_submitted_separation_verified"] is True
+    assert report["causality_verification"]["submitted_outcome_invariance_failures"] == 0
+    assert report["causality_verification"]["submitted_cancel_model_outcome_invariance_failures"] == 0
     assert report["fee_reconciliation"]["all_days_exact_match"] is True
+    assert "arrival_placed_diag" not in report["models"]
+    assert report["ex_post_submitted_calibration"]["submitted_count"] == 2
+    assert report["ex_post_submitted_calibration"]["excluded_never_submitted_count"] == 1
+    assert report["actionability_assessment"]["verdict"] == "NO_PROMOTION"
 
     # Check exact entry advantage signs:
     # LONG AAPL: actual 199.99 * 49, model@100ms 199.98 * 49 -> +$0.49 (model cheaper than actual)
@@ -520,14 +633,18 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
     m100 = report["models"]["arrival_100ms"]
     assert m100["executable_entry_calibration"]["total_model_entry_advantage_micros"] == 740_000
     assert m100["imputed_pnl_count"] == 0
+    assert m100["population"] == "selected"
     assert m100["executable_confusion"]["tp"] == 2
     assert m100["executable_confusion"]["fp"] == 1
+    assert m100["status_counts"]["unfilled_breakdown"] == {"canceled_unfilled": 0, "never_submitted": 1}
 
-    # No-imputation check: NVDA unfilled passes executable_full_depth_100ms but contributes 0 PnL!
+    # No-imputation check: NVDA never-submitted passes executable_full_depth_100ms but contributes 0 PnL!
     scr = report["screens"]["screens"]["executable_full_depth_100ms"]
     assert scr["selected_passed"] == 3
     assert scr["observed_filled_passed"] == 2
     assert scr["unfilled_no_pnl_passed"] == 1
+    assert scr["canceled_no_pnl_passed"] == 0
+    assert scr["never_submitted_no_pnl_passed"] == 1
     assert scr["imputed_pnl_count"] == 0
     assert scr["daily"]["2026-12-17"]["trades"] == 0
     assert scr["daily"]["2026-12-17"]["gross_usd"] == 0.0
@@ -542,9 +659,15 @@ def test_end_to_end_synthetic_study_no_imputation_causality_and_cli_determinism(
     assert decomp["decision_0ms_to_100ms_drift_micros"] == 490_000
     assert decomp["arrival_100ms_to_actual_fill_slippage_micros"] == 740_000
     assert decomp["total_0ms_to_actual_fill_cost_micros"] == 1_230_000
-    assert decomp["all_filled_actual_vs_limit_improvement_micros"] == 740_000
-    assert decomp["partial_fill_count"] == 1
-    assert decomp["partial_fill_unfilled_shares_total"] == 1
+    assert decomp["all_filled_actual_vs_submitted_limit_improvement_micros"] == 740_000
+    assert decomp["all_filled_actual_vs_selected_limit_improvement_micros"] == 740_000
+    assert decomp["genuinely_partially_unfilled_count"] == 0
+    assert decomp["genuinely_partially_unfilled_shares_total"] == 0
+    assert decomp["filled_in_full_single_fill_count"] == 1
+    assert decomp["filled_in_full_multi_fill_count"] == 1
+    assert decomp["order_split_multi_fill_count"] == 1
+    assert decomp["pre_submit_size_reduced_filled_count"] == 1
+    assert decomp["pre_submit_size_reduced_filled_shares_total"] == 1
 
     # No hardcoded PR #17394 benchmark or fixed-cohort strings in synthetic report/summary
     assert "pr17394_ohlc_benchmark" not in report
@@ -573,21 +696,67 @@ def test_fail_closed_validation(tmp_path: Path):
         }
     ]
     obs_ok = {"protocol": "bayn.jev.protocol.v49", "trips": [], "feesMicrosByDay": {}}
+    sub_ok = [
+        _make_submitted_row(
+            decided=d1_iso,
+            shares=10,
+            filled_shares=0,
+            fill_count=0,
+            outcome="CANCELED",
+            cancel_started_at="2026-12-15T15:00:09Z",
+        )
+    ]
     snip_ok = [{"symbol": "AAPL", "decided": d1_iso, "startNs": d1_ns - 1, "endNs": d1_ns + 10, "quotes": []}]
-    sel_p, obs_p, snip_p = _write_synthetic_bundle(
-        tmp_path, selected_rows=sel_rows, observed_obj=obs_ok, snippet_rows=snip_ok, gzip_snippets=False
+    sel_p, obs_p, sub_p, snip_p = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_ok,
+        submitted_rows=sub_ok,
+        snippet_rows=snip_ok,
+        gzip_snippets=False,
     )
 
-    # SHA-256 mismatch
+    # SHA-256 mismatch (selected & submitted)
     with pytest.raises(ValueError, match="sha256 mismatch"):
         run_study(
             selected_path=sel_p,
             observed_path=obs_p,
+            submitted_path=sub_p,
             snippets_path=snip_p,
             selected_sha256="0" * 64,
         )
+    with pytest.raises(ValueError, match=r"submitted\.json sha256 mismatch"):
+        run_study(
+            selected_path=sel_p,
+            observed_path=obs_p,
+            submitted_path=sub_p,
+            snippets_path=snip_p,
+            submitted_sha256="0" * 64,
+        )
+
+    # CLI requires --submitted (no fallback to selected.json)
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--selected",
+                str(sel_p),
+                "--observed",
+                str(obs_p),
+                "--snippets",
+                str(snip_p),
+                "--output",
+                str(tmp_path / "x.json"),
+            ]
+        )
 
     sel, _ = load_selected_decisions(sel_p)
+    _, sub_filled_map, _ = load_submitted_orders(
+        _write_json(
+            tmp_path / "sub_filled.json",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED")],
+        ),
+        sel,
+    )
 
     # Unmatched observed trip
     obs_bad = tmp_path / "obs_bad.json"
@@ -616,7 +785,7 @@ def test_fail_closed_validation(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="unmatched"):
-        load_observed_tape(obs_bad, sel)
+        load_observed_tape(obs_bad, sel, sub_filled_map)
 
     # Side mismatch
     obs_side = tmp_path / "obs_side.json"
@@ -645,7 +814,7 @@ def test_fail_closed_validation(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="side mismatch"):
-        load_observed_tape(obs_side, sel)
+        load_observed_tape(obs_side, sel, sub_filled_map)
 
     # Missing snippet
     snip_empty = tmp_path / "snip_empty.ndjson"
@@ -687,7 +856,7 @@ def test_fail_closed_validation(tmp_path: Path):
     with pytest.raises(ValueError, match="out of bounds"):
         load_quote_snippets(snip_oob, sel)
 
-    # Observed shares > selected shares & inverted timestamps
+    # Observed shares mismatch vs submitted filledShares (never falls back to selected shares!)
     obs_over = tmp_path / "obs_over.json"
     obs_over.write_text(
         json.dumps(
@@ -713,9 +882,18 @@ def test_fail_closed_validation(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="exceed selected shares"):
-        load_observed_tape(obs_over, sel)
+    with pytest.raises(ValueError, match="do not match submitted filledShares"):
+        load_observed_tape(obs_over, sel, sub_filled_map)
 
+    # Observed trip for never-submitted decision fails closed
+    with pytest.raises(ValueError, match=r"unmatched in submitted\.json"):
+        load_observed_tape(obs_over, sel, {})
+
+    # Observed missing a submitted order with filledShares > 0 fails closed
+    with pytest.raises(ValueError, match="missing 1 submitted order"):
+        load_observed_tape(obs_p, sel, sub_filled_map)
+
+    # Inverted observed timestamps
     obs_time = tmp_path / "obs_time.json"
     obs_time.write_text(
         json.dumps(
@@ -742,7 +920,146 @@ def test_fail_closed_validation(tmp_path: Path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="placed precedes decided"):
-        load_observed_tape(obs_time, sel)
+        load_observed_tape(obs_time, sel, sub_filled_map)
+
+    # submitted.json fail-closed invariant suite
+    bad_submitted_cases = [
+        (
+            "unmatched",
+            [
+                _make_submitted_row(
+                    symbol="NVDA", decided=d1_iso, shares=10, filled_shares=0, fill_count=0, outcome="CANCELED"
+                )
+            ],
+            "unmatched in selected",
+        ),
+        (
+            "duplicate",
+            [
+                _make_submitted_row(decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED"),
+                _make_submitted_row(decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED"),
+            ],
+            "duplicate submitted order",
+        ),
+        (
+            "session mismatch",
+            [
+                _make_submitted_row(
+                    session="2026-12-16", decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED"
+                )
+            ],
+            "session mismatch",
+        ),
+        (
+            "side mismatch",
+            [
+                _make_submitted_row(
+                    side="SHORT", decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED"
+                )
+            ],
+            "side mismatch",
+        ),
+        (
+            "intent before decided",
+            [
+                _make_submitted_row(
+                    decided=d1_iso,
+                    intent_at="2026-12-15T14:59:59Z",
+                    shares=10,
+                    filled_shares=10,
+                    fill_count=1,
+                    outcome="FILLED",
+                )
+            ],
+            "intentAt precedes decided",
+        ),
+        (
+            "submitted before intent",
+            [
+                _make_submitted_row(
+                    decided=d1_iso,
+                    intent_at="2026-12-15T15:00:01Z",
+                    submitted_at="2026-12-15T15:00:00.500Z",
+                    accepted_at="2026-12-15T15:00:02Z",
+                    shares=10,
+                    filled_shares=10,
+                    fill_count=1,
+                    outcome="FILLED",
+                )
+            ],
+            "submittedAt precedes intentAt",
+        ),
+        (
+            "accepted before submitted",
+            [
+                _make_submitted_row(
+                    decided=d1_iso,
+                    submitted_at="2026-12-15T15:00:02Z",
+                    accepted_at="2026-12-15T15:00:01Z",
+                    shares=10,
+                    filled_shares=10,
+                    fill_count=1,
+                    outcome="FILLED",
+                )
+            ],
+            "acceptedAt precedes submittedAt",
+        ),
+        (
+            "cancel before submitted",
+            [
+                _make_submitted_row(
+                    decided=d1_iso,
+                    submitted_at="2026-12-15T15:00:02Z",
+                    accepted_at="2026-12-15T15:00:03Z",
+                    cancel_started_at="2026-12-15T15:00:01Z",
+                    shares=10,
+                    filled_shares=0,
+                    fill_count=0,
+                    outcome="CANCELED",
+                )
+            ],
+            "cancelStartedAt precedes submittedAt",
+        ),
+        (
+            "bad outcome",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="REJECTED")],
+            "outcome invalid",
+        ),
+        (
+            "filled zero shares",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=0, fill_count=0, outcome="FILLED")],
+            "outcome FILLED requires filledShares >= 1",
+        ),
+        (
+            "canceled full fill",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=10, fill_count=1, outcome="CANCELED")],
+            "outcome CANCELED cannot have filledShares",
+        ),
+        (
+            "filled exceeds shares",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=11, fill_count=1, outcome="FILLED")],
+            "exceed shares",
+        ),
+        (
+            "fillCount zero with fills",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=5, fill_count=0, outcome="FILLED")],
+            "inconsistent with filledShares",
+        ),
+        (
+            "fillCount exceeds filledShares",
+            [_make_submitted_row(decided=d1_iso, shares=10, filled_shares=2, fill_count=3, outcome="FILLED")],
+            "exceeds filledShares",
+        ),
+        (
+            "bool shares",
+            [_make_submitted_row(decided=d1_iso, shares=True, filled_shares=1, fill_count=1, outcome="FILLED")],
+            "exact integer",
+        ),
+    ]
+    for label, payload, pat in bad_submitted_cases:
+        bp = _write_json(tmp_path / f"sub_bad_{label.replace(' ', '_')}.json", payload)
+        with pytest.raises(ValueError, match=pat):
+            load_submitted_orders(bp, sel)
 
 
 def test_post_arrival_thin_quote_updates_executable_depth_diagnostics():
@@ -817,6 +1134,16 @@ def test_snippet_deadline_not_expanded_when_arrival_exceeds_coverage(tmp_path: P
         }
     ]
     observed_obj = {"protocol": "bayn.jev.protocol.v49", "trips": [], "feesMicrosByDay": {}}
+    submitted_rows = [
+        _make_submitted_row(
+            decided=d_iso,
+            shares=50,
+            filled_shares=0,
+            fill_count=0,
+            outcome="CANCELED",
+            cancel_started_at="2026-12-15T15:00:00.010Z",
+        )
+    ]
     snippet_rows = [
         {
             "symbol": "AAPL",
@@ -826,10 +1153,21 @@ def test_snippet_deadline_not_expanded_when_arrival_exceeds_coverage(tmp_path: P
             "quotes": [[d_ns, 199_980_000, 199_990_000, 100, 100, ["R"]]],
         }
     ]
-    sel_p, obs_p, snip_p = _write_synthetic_bundle(
-        tmp_path, selected_rows=selected_rows, observed_obj=observed_obj, snippet_rows=snippet_rows, gzip_snippets=False
+    sel_p, obs_p, sub_p, snip_p = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=selected_rows,
+        observed_obj=observed_obj,
+        submitted_rows=submitted_rows,
+        snippet_rows=snippet_rows,
+        gzip_snippets=False,
     )
-    result = run_study(selected_path=sel_p, observed_path=obs_p, snippets_path=snip_p, run_causality_check=True)
+    result = run_study(
+        selected_path=sel_p,
+        observed_path=obs_p,
+        submitted_path=sub_p,
+        snippets_path=snip_p,
+        run_causality_check=True,
+    )
     rep = result.report
     assert rep["causality_verification"]["passed"] is True
     assert rep["causality_verification"]["post_deadline_failures"] == 0
@@ -873,10 +1211,38 @@ def test_delete_best_trade_recomputes_session_fees_and_rounding(tmp_path: Path):
             ],
             "feesMicrosByDay": fees,
         }
-        sp, op, qp = _write_synthetic_bundle(
-            d, selected_rows=selected_rows, observed_obj=obs, snippet_rows=snippet_rows, gzip_snippets=False
+        subs = [
+            _make_submitted_row(
+                session=t.session,
+                decided=t.decided,
+                symbol=t.symbol,
+                side=t.side,
+                shares=t.shares,
+                limit_micros=200_000_000 if t.symbol == "AAPL" else 400_000_000,
+                stop_micros=199_000_000 if t.symbol == "AAPL" else 398_000_000,
+                stop_limit_micros=198_900_000 if t.symbol == "AAPL" else 397_900_000,
+                target_micros=201_000_000 if t.symbol == "AAPL" else 401_000_000,
+                filled_shares=t.shares,
+                fill_count=1,
+                outcome="FILLED",
+            )
+            for t in trips
+        ]
+        sp, op, subp, qp = _write_synthetic_bundle(
+            d,
+            selected_rows=selected_rows,
+            observed_obj=obs,
+            submitted_rows=subs,
+            snippet_rows=snippet_rows,
+            gzip_snippets=False,
         )
-        return run_study(selected_path=sp, observed_path=op, snippets_path=qp, run_causality_check=False).report
+        return run_study(
+            selected_path=sp,
+            observed_path=op,
+            submitted_path=subp,
+            snippets_path=qp,
+            run_causality_check=False,
+        ).report
 
     t1 = ObservedTrip(
         "AAPL",
@@ -1021,6 +1387,17 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
         ],
         "feesMicrosByDay": {"2026-12-15": 60_000},
     }
+    sub_ok = [
+        _make_submitted_row(
+            decided=d1_iso,
+            shares=10,
+            filled_shares=10,
+            fill_count=1,
+            outcome="FILLED",
+            proposal_id="prop-1",
+            decision_id="dec-1",
+        )
+    ]
     snip_ok = [
         {
             "symbol": "AAPL",
@@ -1032,8 +1409,13 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
             "decisionId": "dec-1",
         }
     ]
-    sel_p, obs_p, snip_p = _write_synthetic_bundle(
-        tmp_path, selected_rows=sel_rows, observed_obj=obs_ok, snippet_rows=snip_ok, gzip_snippets=False
+    sel_p, obs_p, sub_p, snip_p = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_ok,
+        submitted_rows=sub_ok,
+        snippet_rows=snip_ok,
+        gzip_snippets=False,
     )
     out_p = tmp_path / "out.json"
     md_p = tmp_path / "out.md"
@@ -1044,6 +1426,8 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
             str(sel_p),
             "--observed",
             str(obs_p),
+            "--submitted",
+            str(sub_p),
             "--snippets",
             str(snip_p),
             "--output",
@@ -1062,13 +1446,23 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
     ]
 
     sel, _ = load_selected_decisions(sel_p)
+    _, sub_map, _ = load_submitted_orders(sub_p, sel)
+
+    # Mismatched submitted proposalId fails closed
+    sub_bad_id = tmp_path / "sub_bad_id.json"
+    sub_bad_obj = json.loads(json.dumps(sub_ok))
+    sub_bad_obj[0]["proposalId"] = "prop-wrong"
+    sub_bad_id.write_text(json.dumps(sub_bad_obj), encoding="utf-8")
+    with pytest.raises(ValueError, match="proposalId mismatch"):
+        load_submitted_orders(sub_bad_id, sel)
+
     # Mismatched observed proposalId fails closed
     obs_bad_id = tmp_path / "obs_bad_id.json"
     obs_bad_obj = json.loads(json.dumps(obs_ok))
     obs_bad_obj["trips"][0]["proposalId"] = "prop-wrong"
     obs_bad_id.write_text(json.dumps(obs_bad_obj), encoding="utf-8")
     with pytest.raises(ValueError, match="proposalId mismatch"):
-        load_observed_tape(obs_bad_id, sel)
+        load_observed_tape(obs_bad_id, sel, sub_map)
 
     # Mismatched snippet decisionId fails closed
     snip_bad_id = tmp_path / "snip_bad_id.ndjson"
@@ -1085,3 +1479,504 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
     )
     with pytest.raises(OSError, match="readback sha256 mismatch"):
         write_verified_text(target, "hello\n")
+
+
+def test_order_lifecycle_split_fills_vs_genuine_partial_fills_vs_pre_submit_reduction(tmp_path: Path):
+    # 1) AAPL: proposal=50, submitted=49, filled=49, fillCount=4 -> filled IN FULL (multi-fill split), NOT partial!
+    # 2) MSFT: proposal=30, submitted=35 (increased), filled=20, fillCount=2, FILLED -> genuine partial (15 unfilled)
+    # 3) NVDA: proposal=40, submitted=40, filled=12, fillCount=1, CANCELED -> genuine partial (28 unfilled)!
+    # 4) META: proposal=25, NOT in submitted.json -> NEVER_SUBMITTED, excluded from ex_post_submitted_calibration!
+    times = [
+        ("2026-12-15", "2026-12-15T15:00:00Z", "AAPL", "LONG", 50, 200_000_000),
+        ("2026-12-15", "2026-12-15T16:00:00Z", "MSFT", "LONG", 30, 300_000_000),
+        ("2026-12-16", "2026-12-16T15:00:00Z", "NVDA", "LONG", 40, 150_000_000),
+        ("2026-12-16", "2026-12-16T16:00:00Z", "META", "LONG", 25, 500_000_000),
+    ]
+    sel_rows = [
+        {
+            "session": sess,
+            "decided": iso,
+            "symbol": sym,
+            "side": side,
+            "shares": sh,
+            "limitMicros": lim,
+            "stopMicros": lim - 1_000_000,
+            "stopLimitMicros": lim - 1_100_000,
+            "targetMicros": lim + 500_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+        for sess, iso, sym, side, sh, lim in times
+    ]
+    sub_rows = [
+        _make_submitted_row(
+            session="2026-12-15",
+            decided=times[0][1],
+            symbol="AAPL",
+            shares=49,
+            limit_micros=199_950_000,
+            filled_shares=49,
+            fill_count=4,
+            outcome="FILLED",
+        ),
+        _make_submitted_row(
+            session="2026-12-15",
+            decided=times[1][1],
+            symbol="MSFT",
+            shares=35,
+            limit_micros=300_000_000,
+            stop_micros=299_000_000,
+            stop_limit_micros=298_900_000,
+            target_micros=300_500_000,
+            filled_shares=20,
+            fill_count=2,
+            outcome="FILLED",
+        ),
+        _make_submitted_row(
+            session="2026-12-16",
+            decided=times[2][1],
+            symbol="NVDA",
+            shares=40,
+            limit_micros=150_000_000,
+            stop_micros=149_000_000,
+            stop_limit_micros=148_900_000,
+            target_micros=150_500_000,
+            cancel_started_at="2026-12-16T15:00:09Z",
+            filled_shares=12,
+            fill_count=1,
+            outcome="CANCELED",
+        ),
+    ]
+    trips = [
+        ObservedTrip(
+            "AAPL",
+            "LONG",
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            times[0][1],
+            parse_iso_utc_ns(times[0][1]),
+            49,
+            49 * 199_940_000,
+            49 * 200_100_000,
+            None,
+            None,
+        ),
+        ObservedTrip(
+            "MSFT",
+            "LONG",
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            times[1][1],
+            parse_iso_utc_ns(times[1][1]),
+            20,
+            20 * 299_990_000,
+            20 * 300_200_000,
+            None,
+            None,
+        ),
+        ObservedTrip(
+            "NVDA",
+            "LONG",
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            times[2][1],
+            parse_iso_utc_ns(times[2][1]),
+            12,
+            12 * 149_990_000,
+            12 * 150_100_000,
+            None,
+            None,
+        ),
+    ]
+    obs_obj = {
+        "protocol": "bayn.jev.protocol.v49",
+        "trips": [
+            {
+                "symbol": t.symbol,
+                "side": t.side,
+                "decided": t.decided,
+                "placed": t.placed,
+                "firstFillAt": t.first_fill_at,
+                "lastEntryAt": t.last_entry_at,
+                "firstExitAt": t.first_exit_at,
+                "lastExitAt": t.last_exit_at,
+                "shares": t.shares,
+                "entryMicros": t.entry_micros,
+                "exitMicros": t.exit_micros,
+            }
+            for t in trips
+        ],
+        "feesMicrosByDay": compute_q4_2026_session_fees_micros(trips),
+    }
+    snip_rows = [
+        {
+            "symbol": sym,
+            "decided": iso,
+            "startNs": parse_iso_utc_ns(iso) - NS_PER_SEC,
+            "endNs": parse_iso_utc_ns(iso) + 60 * NS_PER_SEC,
+            "quotes": [[parse_iso_utc_ns(iso), lim - 60_000, lim - 50_000, 500, 500, ["R"]]],
+        }
+        for _sess, iso, sym, _side, _sh, lim in times
+    ]
+    sp, op, subp, qp = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_obj,
+        submitted_rows=sub_rows,
+        snippet_rows=snip_rows,
+        gzip_snippets=False,
+    )
+    rep = run_study(
+        selected_path=sp,
+        observed_path=op,
+        submitted_path=subp,
+        snippets_path=qp,
+        run_causality_check=True,
+    ).report
+
+    assert rep["causality_verification"]["passed"] is True
+    lc = rep["census"]["order_lifecycle"]
+    assert lc["selected_count"] == 4
+    assert lc["submitted_count"] == 3
+    assert lc["never_submitted_count"] == 1
+    assert lc["filled_in_full_count"] == 1
+    assert lc["filled_in_full_multi_fill_count"] == 1
+    assert lc["filled_in_full_single_fill_count"] == 0
+    assert lc["genuinely_partially_unfilled_count"] == 2
+    assert lc["genuinely_partially_unfilled_shares_total"] == 43  # (35-20) + (40-12)
+    assert lc["genuinely_partially_unfilled_by_outcome"] == {"CANCELED": 1, "FILLED": 1}
+    assert lc["multi_fill_order_count"] == 2
+    assert lc["total_broker_fill_events"] == 7
+
+    mods = rep["census"]["pre_submit_modifications"]
+    assert mods["limit_changed_count"] == 1
+    assert mods["limit_less_aggressive_count"] == 1
+    assert mods["shares_changed_count"] == 2
+    assert mods["shares_reduced_count"] == 1
+    assert mods["shares_increased_count"] == 1
+
+    # Population separation: causal proposal models see all 4; ex-post submitted models see 3.
+    assert rep["models"]["arrival_100ms"]["evaluated_count"] == 4
+    assert rep["ex_post_submitted_calibration"]["submitted_count"] == 3
+    assert rep["ex_post_submitted_calibration"]["excluded_never_submitted_count"] == 1
+    assert rep["ex_post_submitted_calibration"]["models"]["submitted_arrival_0ms"]["evaluated_count"] == 3
+
+    # Actual vs submitted vs selected limit improvement on filled orders:
+    # AAPL: vs selected (200.00 - 199.94)*49 = +$2.94; vs submitted (199.95 - 199.94)*49 = +$0.49; tightening = +$2.45
+    # MSFT: vs both 0.01*20 = +$0.20; NVDA: vs both 0.01*12 = +$0.12
+    decomp = rep["entry_cost_decomposition"]
+    assert decomp["all_filled_actual_vs_submitted_limit_improvement_micros"] == 810_000
+    assert decomp["all_filled_actual_vs_selected_limit_improvement_micros"] == 3_260_000
+    assert decomp["all_filled_pre_submit_limit_tightening_micros"] == 2_450_000
+
+
+def test_submitted_latency_reprice_false_positive_attribution_and_deadlines(tmp_path: Path):
+    base = parse_iso_utc_ns("2026-12-15T15:00:00Z")
+    cases = [
+        # 0) PRE_SUBMIT_LATENCY_DRIFT: marketable at dec+100ms, moved above limit by submittedAt (+2s), never returns
+        (
+            "AAA",
+            "2026-12-15T15:00:00Z",
+            50,
+            100_000_000,
+            100_000_000,
+            "2026-12-15T15:00:02Z",
+            "2026-12-15T15:00:09Z",
+            [
+                [base, 99_980_000, 99_990_000, 100, 100, ["R"]],
+                [base + 1_500 * NS_PER_MS, 100_050_000, 100_060_000, 100, 100, ["R"]],
+            ],
+        ),
+        # 1) PRE_SUBMIT_REPRICE_AND_UNFILLED_AT_LIMIT_TOUCH: proposal ok at sub, repriced lower, exact limit touch only
+        (
+            "BBB",
+            "2026-12-15T15:05:00Z",
+            50,
+            100_000_000,
+            99_950_000,
+            "2026-12-15T15:05:02Z",
+            "2026-12-15T15:05:09Z",
+            [
+                [parse_iso_utc_ns("2026-12-15T15:05:00Z"), 100_050_000, 100_060_000, 100, 200, ["R"]],
+                [parse_iso_utc_ns("2026-12-15T15:05:00Z") + 1_000 * NS_PER_MS, 99_940_000, 99_960_000, 100, 200, ["R"]],
+                [parse_iso_utc_ns("2026-12-15T15:05:00Z") + 2_500 * NS_PER_MS, 99_940_000, 99_960_000, 100, 200, ["R"]],
+                [parse_iso_utc_ns("2026-12-15T15:05:00Z") + 4_000 * NS_PER_MS, 99_940_000, 99_950_000, 100, 200, ["R"]],
+            ],
+        ),
+        # 2) EXPIRED_WINDOW_60S_VS_CANCEL: above limit until +20s (after cancel at +9s, inside 60s)
+        (
+            "CCC",
+            "2026-12-15T15:10:00Z",
+            50,
+            100_000_000,
+            100_000_000,
+            "2026-12-15T15:10:02Z",
+            "2026-12-15T15:10:09Z",
+            [
+                [parse_iso_utc_ns("2026-12-15T15:10:00Z"), 100_050_000, 100_060_000, 100, 100, ["R"]],
+                [
+                    parse_iso_utc_ns("2026-12-15T15:10:00Z") + 20_000 * NS_PER_MS,
+                    99_980_000,
+                    99_990_000,
+                    100,
+                    100,
+                    ["R"],
+                ],
+            ],
+        ),
+        # 3) CANCEL_RACE_LATE_TOUCH: above limit until 200ms before cancelStartedAt
+        (
+            "DDD",
+            "2026-12-15T15:15:00Z",
+            50,
+            100_000_000,
+            100_000_000,
+            "2026-12-15T15:15:02Z",
+            "2026-12-15T15:15:09Z",
+            [
+                [parse_iso_utc_ns("2026-12-15T15:15:00Z"), 100_050_000, 100_060_000, 100, 100, ["R"]],
+                [parse_iso_utc_ns("2026-12-15T15:15:00Z") + 8_800 * NS_PER_MS, 99_980_000, 99_990_000, 100, 100, ["R"]],
+            ],
+        ),
+        # 4) CANCELED_BEFORE_ARRIVAL edge on submitted_search_500ms_to_cancel_or_60s (cancel at sub+200ms)
+        (
+            "EEE",
+            "2026-12-15T15:20:00Z",
+            50,
+            100_000_000,
+            100_000_000,
+            "2026-12-15T15:20:02Z",
+            "2026-12-15T15:20:02.200Z",
+            [
+                [parse_iso_utc_ns("2026-12-15T15:20:00Z"), 100_050_000, 100_060_000, 100, 100, ["R"]],
+                [
+                    parse_iso_utc_ns("2026-12-15T15:20:00Z") + 2_000 * NS_PER_MS,
+                    100_050_000,
+                    100_060_000,
+                    100,
+                    100,
+                    ["R"],
+                ],
+            ],
+        ),
+    ]
+    sel_rows = []
+    sub_rows = []
+    snip_rows = []
+    for sym, iso, sh, sel_lim, sub_lim, sub_at, canc_at, quotes in cases:
+        ns = parse_iso_utc_ns(iso)
+        sel_rows.append(
+            {
+                "session": "2026-12-15",
+                "decided": iso,
+                "symbol": sym,
+                "side": "LONG",
+                "shares": sh,
+                "limitMicros": sel_lim,
+                "stopMicros": sel_lim - 1_000_000,
+                "stopLimitMicros": sel_lim - 1_100_000,
+                "targetMicros": sel_lim + 500_000,
+                "setup": "SUPPORT_RECOVERY",
+            }
+        )
+        sub_rows.append(
+            _make_submitted_row(
+                session="2026-12-15",
+                decided=iso,
+                symbol=sym,
+                shares=sh,
+                limit_micros=sub_lim,
+                stop_micros=sel_lim - 1_000_000,
+                stop_limit_micros=sel_lim - 1_100_000,
+                target_micros=sel_lim + 500_000,
+                submitted_at=sub_at,
+                accepted_at=sub_at,
+                cancel_started_at=canc_at,
+                filled_shares=0,
+                fill_count=0,
+                outcome="CANCELED",
+            )
+        )
+        snip_rows.append(
+            {
+                "symbol": sym,
+                "decided": iso,
+                "startNs": ns - NS_PER_SEC,
+                "endNs": ns + 60 * NS_PER_SEC,
+                "quotes": quotes,
+            }
+        )
+
+    sp, op, subp, qp = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj={"protocol": "bayn.jev.protocol.v49", "trips": [], "feesMicrosByDay": {}},
+        submitted_rows=sub_rows,
+        snippet_rows=snip_rows,
+        gzip_snippets=False,
+    )
+    rep = run_study(
+        selected_path=sp,
+        observed_path=op,
+        submitted_path=subp,
+        snippets_path=qp,
+        run_causality_check=True,
+    ).report
+
+    assert rep["causality_verification"]["passed"] is True
+    by_sym = {row["symbol"]: row for row in rep["unfilled_diagnostics"]}
+    assert by_sym["AAA"]["primary_fp_driver"] == "PRE_SUBMIT_LATENCY_DRIFT"
+    assert by_sym["BBB"]["primary_fp_driver"] == "PRE_SUBMIT_REPRICE_AND_UNFILLED_AT_LIMIT_TOUCH"
+    assert by_sym["BBB"]["strict_trade_through_tick_count_before_cancel"] == 0
+    assert by_sym["CCC"]["primary_fp_driver"] == "EXPIRED_WINDOW_60S_VS_CANCEL"
+    assert by_sym["DDD"]["primary_fp_driver"] == "CANCEL_RACE_LATE_TOUCH"
+
+    # EEE canceled at sub+200ms -> submitted_search_500ms_to_cancel_or_60s must classify CANCELED_BEFORE_ARRIVAL.
+    s500 = rep["ex_post_submitted_calibration"]["models"]["submitted_search_500ms_to_cancel_or_60s"]
+    assert s500["status_counts"]["canceled_unfilled_miss_categories"].get("CANCELED_BEFORE_ARRIVAL", 0) == 1
+
+    # Attribution table checks pure latency/reprice FP deltas on the same submitted population.
+    # AAA: prop@dec+100ms=MATCHED -> prop@sub=LIMIT (fp_delta=-1)
+    # BBB: prop@dec+100ms=LIMIT -> prop@sub=MATCHED (fp_delta=+1) -> reprice cancels it (fp_delta=-1)
+    attr = {a["effect"]: a for a in rep["ex_post_submitted_calibration"]["latency_vs_reprice_attribution"]}
+    assert attr["pure_pre_submit_latency"]["fp_delta"] == 0
+    assert attr["pure_limit_reprice_at_submitted"]["fp_delta"] == -1
+    assert attr["combined_reprice_and_resize_at_submitted"]["fp_delta"] == -1
+
+
+def test_submitted_arrival_order_consumption_uses_submitted_shares_not_filled_shares():
+    # Two orders for the same symbol/quote:
+    # - D1 decided FIRST (15:00:00Z) but submitted LATER (15:00:02Z), shares=60, outcome=FILLED
+    # - D2 decided SECOND (15:00:01Z) but submitted FIRST (15:00:01.100Z), shares=60, filledShares=0 (CANCELED)
+    # Single quote at 15:00:00Z with 100 ask shares.
+    # D2 arrives FIRST and consumes submitted.shares=60 (NOT filledShares=0!), so D1 gets rem=40 (<60) -> DEPTH.
+    d1_iso = "2026-12-15T15:00:00Z"
+    d2_iso = "2026-12-15T15:00:01Z"
+    d1_ns = parse_iso_utc_ns(d1_iso)
+    d2_ns = parse_iso_utc_ns(d2_iso)
+
+    s1 = SelectedDecision(
+        "2026-12-15",
+        d1_iso,
+        d1_ns,
+        "AAPL",
+        "LONG",
+        60,
+        200_000_000,
+        199_000_000,
+        198_900_000,
+        200_500_000,
+        "S",
+        None,
+        None,
+    )
+    s2 = SelectedDecision(
+        "2026-12-15",
+        d2_iso,
+        d2_ns,
+        "AAPL",
+        "LONG",
+        60,
+        200_000_000,
+        199_000_000,
+        198_900_000,
+        200_500_000,
+        "S",
+        None,
+        None,
+    )
+
+    sub1 = SubmittedOrder(
+        "2026-12-15",
+        d1_iso,
+        d1_ns,
+        "AAPL",
+        "LONG",
+        d1_iso,
+        d1_ns,
+        "2026-12-15T15:00:02Z",
+        d1_ns + 2 * NS_PER_SEC,
+        "2026-12-15T15:00:02.100Z",
+        d1_ns + 2_100 * NS_PER_MS,
+        None,
+        None,
+        60,
+        200_000_000,
+        199_000_000,
+        198_900_000,
+        200_500_000,
+        60,
+        1,
+        "FILLED",
+    )
+    sub2 = SubmittedOrder(
+        "2026-12-15",
+        d2_iso,
+        d2_ns,
+        "AAPL",
+        "LONG",
+        d2_iso,
+        d2_ns,
+        "2026-12-15T15:00:01.100Z",
+        d2_ns + 100 * NS_PER_MS,
+        "2026-12-15T15:00:01.200Z",
+        d2_ns + 200 * NS_PER_MS,
+        "2026-12-15T15:00:09Z",
+        d2_ns + 9 * NS_PER_SEC,
+        60,
+        200_000_000,
+        199_000_000,
+        198_900_000,
+        200_500_000,
+        0,
+        0,
+        "CANCELED",
+    )
+
+    from bayn_research.jev.quote_entry_calibration import QuoteSnippet
+
+    shared_q = ((d1_ns + 1_050 * NS_PER_MS, 199_980_000, 200_000_000, 100, 100, ("R",)),)
+    shared_book = QuoteBook.from_raw_quotes(shared_q)
+    snip1 = QuoteSnippet("AAPL", d1_iso, d1_ns, d1_ns - NS_PER_SEC, d1_ns + 60 * NS_PER_SEC, shared_q)
+    snip2 = QuoteSnippet("AAPL", d2_iso, d2_ns, d2_ns - NS_PER_SEC, d2_ns + 60 * NS_PER_SEC, shared_q)
+
+    spec = next(s for s in EX_POST_SUBMITTED_MODEL_SPECS if s.name == "submitted_arrival_0ms")
+    assert isinstance(spec, SubmittedModelSpec)
+    results = _evaluate_submitted_model(
+        spec,
+        [s1, s2],
+        [sub1, sub2],
+        {s1.key: shared_book, s2.key: shared_book},
+        {s1.key: snip1, s2.key: snip2},
+    )
+    by_key = {(r.symbol, r.decided_ns): r for r in results}
+    # D2 arrived first (15:00:01.100Z) and matched, consuming 60 submitted shares even though filledShares=0.
+    assert by_key[s2.key].executable_matched is True
+    # D1 arrived second (15:00:02.000Z) and was blocked by anti-reuse with 40 remaining shares.
+    assert by_key[s1.key].executable_matched is False
+    assert by_key[s1.key].executable_status == BookStatus.DEPTH
+    assert by_key[s1.key].stale_quantity_reuse_blocked is True
+    assert by_key[s1.key].executable_remaining_shares == 40
