@@ -4,7 +4,7 @@ import { Result } from 'effect'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import { buildChartJevRequest, chartAssessmentsFromBoxes } from './chart-questions'
-import { decodeJevProtocol, defaultJevProtocolDocument } from './protocol'
+import { candidateJevProtocolV52Document, decodeJevProtocol, defaultJevProtocolDocument } from './protocol'
 import { jevModel } from './contract'
 
 const chart = Result.getOrThrow(
@@ -112,4 +112,21 @@ test('a partial boundary candle cannot extend the fully enclosed consolidation',
   const assessed = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, raw))
   expect(assessed.base.first).toEqual({ status: 'ASSESSED', barId: chart.bars[2]?.id, probability: 0.94 })
   expect(assessed.base.last).toEqual({ status: 'ASSESSED', barId: chart.bars[3]?.id, probability: 0.94 })
+})
+
+test('v52 selects the highest resistance high inside a multi-candle resistance box while legacy v50 preserves lowest high', () => {
+  const raw = response()
+  // Bars 0 (high 112) and 1 (high 106) are both above bid 105 and eligible resistance candidates.
+  raw.answers.resistance_region.box = boxFor(0, 1)
+
+  const legacyAssessed = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, raw))
+  expect(legacyAssessed.resistance.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[1]?.id, probability: 0.93 })
+
+  const v52Source = {
+    ...source,
+    protocol: Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document)),
+  }
+  const v52Prepared = Result.getOrThrow(buildChartJevRequest(v52Source))
+  const v52Assessed = Result.getOrThrow(chartAssessmentsFromBoxes(v52Source, v52Prepared, raw))
+  expect(v52Assessed.resistance.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[0]?.id, probability: 0.93 })
 })
