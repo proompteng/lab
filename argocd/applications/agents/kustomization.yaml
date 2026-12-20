@@ -3,6 +3,7 @@ kind: Kustomization
 transformers:
   - namespace-transformer.yaml
 resources:
+  - openresearch/colab.yaml
   - openresearch/workloads.yaml
   - openresearch/ingress.yaml
   - postgres-upgrade-backup.yaml
@@ -123,6 +124,22 @@ replacements:
 patches:
   - target:
       kind: Deployment
+      name: agents-colab-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-colab-mcp-gateway
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: COLAB_OPENRESEARCH_ENABLED
+                    value: "true"
+  - target:
+      kind: Deployment
       name: agents-memory-mcp-gateway
     patch: |
       apiVersion: apps/v1
@@ -213,6 +230,10 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: openresearch-compute
+    namespace: openresearch
+    files:
+      - orx-colab=openresearch/orx_colab.py
   - name: agents-observability-query
     files:
       - nginx.conf=observability-query.nginx.conf
