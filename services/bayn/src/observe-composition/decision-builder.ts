@@ -1019,9 +1019,14 @@ const compileObserveStrategyDecision = <R>(
       const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
         ? undefined
         : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
+      // signal window's inference interval; executionAdvanceDeadline already schedules the
+      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
       const availableAt =
-        nextWindowDueMs !== undefined && nextWindowDueMs > Date.parse(decision.decidedAt)
-          ? utcInstantFromEpochMillis(nextWindowDueMs)
+        nextWindowDueMs !== undefined &&
+        nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
+        admissionExpiresAt > Date.parse(decision.decidedAt)
+          ? utcInstantFromEpochMillis(admissionExpiresAt)
           : undefined
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
