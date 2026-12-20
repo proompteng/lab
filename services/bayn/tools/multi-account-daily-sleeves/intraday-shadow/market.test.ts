@@ -14,7 +14,17 @@ import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeve
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { nyTime } from '@/tools/macro-canary-runner/market'
 
-import { ShadowMarketError, shadowBars, shadowCalendar, shadowCloses, type ShadowSession } from './market'
+import {
+  ShadowMarketError,
+  shadowBars,
+  shadowCalendar,
+  shadowCloses,
+  v4ShadowDailyOhlc,
+  v4ShadowNoiseHistory,
+  v4ShadowOneMinBars,
+  v4ShadowShortableAssets,
+  type ShadowSession,
+} from './market'
 
 const coreKey = 'SENTINEL_CORE_KEY_ID_9f82c'
 const coreSecret = 'SENTINEL_CORE_SECRET_7b31a'
@@ -832,4 +842,102 @@ test('enforces credential, endpoint, method, redirect isolation and leaks no sec
     expect(rendered).not.toContain(coreSecret)
     expect(rendered).not.toContain(bodySecret)
   }
+})
+
+test('v4ShadowDailyOhlc, v4ShadowOneMinBars, v4ShadowNoiseHistory, and v4ShadowShortableAssets enforce allowlist, half-day scaling, and read-only GETs', async () => {
+  // 1. v4ShadowDailyOhlc accepts v4-only symbols and returns sorted PriorSessionDailySummary rows
+  const daily = await runWithMock(v4ShadowDailyOhlc(['COHR', 'AAPL'], '2026-03-09', '2026-03-10'), (url) => {
+    expect(url.pathname).toBe('/v2/stocks/bars')
+    expect(url.searchParams.get('timeframe')).toBe('1Day')
+    expect(url.searchParams.get('symbols')).toBe('AAPL,COHR')
+    return Response.json({
+      bars: {
+        AAPL: [
+          { t: '2026-03-09T04:00:00Z', o: 220, h: 225, l: 219, c: 224, v: 100000 },
+          { t: '2026-03-10T04:00:00Z', o: 224, h: 226, l: 222, c: 225, v: 120000 },
+        ],
+        COHR: [{ t: '2026-03-09T04:00:00Z', o: 90, h: 93, l: 89, c: 92, v: 50000 }],
+      },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(daily.exit)).toBe(true)
+  if (Exit.isSuccess(daily.exit)) {
+    expect(daily.exit.value).toHaveLength(3)
+    expect(daily.exit.value[0]).toEqual({
+      symbol: 'AAPL',
+      sessionDate: '2026-03-09',
+      open: 220,
+      high: 225,
+      low: 219,
+      close: 224,
+    })
+  }
+
+  // 2. v4ShadowOneMinBars fetches afternoon minutes > 120 without any opening-window truncation
+  const afternoonBars = await runWithMock(v4ShadowOneMinBars(regularDay, ['COHR', 'QQQ'], 238, 239), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('1Min')
+    expect(url.searchParams.get('symbols')).toBe('COHR,QQQ')
+    const barTime = utcInstantFromEpochMillis(regularDay.openMs + 239 * 60_000)
+    return Response.json({
+      bars: {
+        COHR: [wireBar(barTime, 105)],
+        QQQ: [wireBar(barTime, 500)],
+      },
+      next_page_token: null,
+    })
+  })
+  expect(Exit.isSuccess(afternoonBars.exit)).toBe(true)
+  if (Exit.isSuccess(afternoonBars.exit)) {
+    expect(afternoonBars.exit.value['COHR']?.length).toBe(1)
+    expect(afternoonBars.exit.value['COHR']?.[0]?.close).toBe(106)
+  }
+
+  // 3. v4ShadowNoiseHistory handles 210m half-day proportional bar threshold (107 bars) and emits only checkpoints <= 210
+  const christmasEveHalfDay: ShadowSession = {
+    session: '2026-12-24',
+    openMs: nyTime('2026-12-24', '09:30'),
+    minutes: 210,
+  }
+  const noiseHalf = await runWithMock(v4ShadowNoiseHistory([christmasEveHalfDay]), () => {
+    const qqqBars = Array.from({ length: 120 }, (_, i) => {
+      const m = i === 0 ? 0 : i
+      return wireBar(utcInstantFromEpochMillis(christmasEveHalfDay.openMs + m * 60_000), 500 + m * 0.1)
+    })
+    const smhBars = Array.from({ length: 120 }, (_, i) =>
+      wireBar(utcInstantFromEpochMillis(christmasEveHalfDay.openMs + i * 60_000), 240 + i * 0.05),
+    )
+    return Response.json({ bars: { QQQ: qqqBars, SMH: smhBars }, next_page_token: null })
+  })
+  expect(Exit.isSuccess(noiseHalf.exit)).toBe(true)
+  if (Exit.isSuccess(noiseHalf.exit)) {
+    expect(noiseHalf.exit.value.dailyRows).toHaveLength(2)
+    expect(noiseHalf.exit.value.checkpointRows.every((row) => row.minuteFromOpen <= 210)).toBe(true)
+    expect(noiseHalf.exit.value.checkpointRows.some((row) => row.minuteFromOpen === 180)).toBe(true)
+  }
+
+  // 4. v4ShadowShortableAssets reads /v2/assets/{symbol} strictly via GET and rejects unknown symbols before HTTP
+  const assets = await runWithMock(v4ShadowShortableAssets(['COHR', 'QQQ']), (url) => {
+    expect(url.origin).toBe('https://paper-api.alpaca.markets')
+    const sym = url.pathname.split('/').at(-1)!
+    return Response.json({
+      symbol: sym,
+      status: 'active',
+      class: 'us_equity',
+      tradable: true,
+      marginable: true,
+      shortable: true,
+      easy_to_borrow: sym === 'QQQ',
+    })
+  })
+  expect(Exit.isSuccess(assets.exit)).toBe(true)
+  if (Exit.isSuccess(assets.exit)) {
+    expect(assets.exit.value['QQQ']?.easyToBorrow).toBe(true)
+    expect(assets.exit.value['COHR']?.easyToBorrow).toBe(false)
+    expect(assets.exit.value['QQQ']?.assetHash).toMatch(/^[a-f0-9]{64}$/)
+  }
+
+  const rejectedAsset = await expectFailure(v4ShadowShortableAssets(['XOM']))
+  expect(rejectedAsset.error.stage).toBe('assets')
+  expect(rejectedAsset.requests).toHaveLength(0)
 })
