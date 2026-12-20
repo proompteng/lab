@@ -131,6 +131,7 @@ describe('classifyAgentsImageMode', () => {
       'services/agents/src/linear-mcp/bridge-auth.ts',
       'services/agents/src/linear-mcp/config.ts',
       'services/agents/src/linear-mcp/contract.ts',
+      'services/agents/src/server/projected-mcp-bridge.ts',
     ]) {
       expect(classifyAgentsImageMode([path]).imageTargets).toEqual(['control-plane', 'controller', 'runner'])
     }
