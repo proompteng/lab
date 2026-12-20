@@ -28,20 +28,24 @@ performance require new forward observations. The LIVE qualification gate stays 
 
 ## Separate v51 research candidate
 
-[PR #17381](https://github.com/proompteng/lab/pull/17381) staged a second strategy using the v50 name before
-either change had execution authority. The candidate now uses its own v51 identity and the same Jev 1.16.0 model
-as v50. It compounds six intraday profitability and execution improvements:
+[PR #17381](https://github.com/proompteng/lab/pull/17381) separated the experimental strategy from v50.
+It uses Jev 1.16.0 under its own v51 identity. The December 14–18 PAPER observations informed the design.
+Those five sessions cannot establish whether any of these changes improve future results.
 
-- Require modeled reward of at least 0.50 per unit of planned loss (`floor50TimedCooldownIntradayAlphaFilterPolicy`).
-- Restrict new entries to the `09:30–12:00 ET` morning institutional liquidity drive (`entryCutoffMinutesBeforeClose: 240`, bound to `v51IntradayExecutionModel` `submissionCutoffBeforeCloseMs: 14_400_000`), cutting both the `12:00–15:15 ET` midday chop bleed and `15:15–16:00 ET` closing giveback while keeping position management active through `16:00 ET`.
-- Double cash-equity sizing on qualifying setups (`v51RiskParityPolicy` `riskBudgetBps: 36`, `maximumWeightBps: 4_000`, `maximumGrossWeight: 0.40`, `maximumSymbolWeight: 0.40`) within the existing `$40,000` order/symbol risk-policy cap with zero margin debt.
-- Rank qualifying candidates by reward-weighted composite conviction (`compositeRank * min(modeledGain, 2 * modeledLoss) / modeledLoss`) so asymmetric `1.5R+` setups outrank marginal `0.51R` targets.
+- Require modeled gain of at least 0.50 times planned loss. Multiply composite rank by the gain-to-loss
+  ratio capped at 2. Score candidates with a positive gain and loss ahead of those without a usable ratio.
+- End new entries 240 minutes before the close. That gives a noon ET cutoff on a regular session and
+  no entries in a 210-minute session. Position management continues through the execution window.
+- Stress larger sizing in research only. The 36 basis point risk budget and 40% weight exceed the v50
+  limits. At equity above $100,000, a 40% weight alone also exceeds $40,000. The experiment grants
+  no authority to raise limits or place orders.
 - Model a 20 basis point protective limit offset for initial and BE30 replacement stops.
-- Exclude MU from entries.
+- Exclude MU from entry candidates.
 
-The v50 trading protocol retains the five basis point protective limit offset, full candidate set, original
-reward and risk filter, 20% gross cap, and original entry cutoff. Its PostgreSQL admission and sealed mandate exclude the v51
-candidate. Evaluate on new sessions with fees and stressed costs before rotating a separate mandate:
+The v50 PAPER protocol retains the 18 basis point risk budget, 20% gross cap, five basis point protective
+limit offset, full candidate set, original reward and risk filter, and five-minute entry cutoff. Its
+PostgreSQL admission and sealed mandate exclude v51. Evaluate new sessions after fees and stressed costs
+before considering any separate authorization. The following hashes identify the research candidate.
 
 - `parameterSchemaVersion`: `bayn.jev.protocol.v51`
 - `equityPolicyHash`: `0854d73be74cec8760a0ac721eadab19a3ecaaf1f1d92d38f727c3e16dd0077d`
