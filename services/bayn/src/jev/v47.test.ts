@@ -16,11 +16,13 @@ import { makeJevStrategyRuntime, supportsConcurrentDisjointPositions } from '../
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import { verifyJevBatchAdmission } from './batch-admission.test-support'
+import { candleProjection } from './chart-projection'
 import { buildChartJevRequest } from './chart-questions'
 import { makeCompositeEntryJudgmentRequest } from './composite-questions'
 import { compositeEvidenceVersion, compositeQuestionNames } from './composite-scoring'
 import { decodeJevResponse, type JevResponse } from './contract'
 import { decideJevEntry, selectJevEntryCandidatesFromSupported } from './decision'
+import { deriveEntryHandoffDisposition } from './entry-inference'
 import { decodeEntryHandoff } from './entry-inference-evidence'
 import {
   entryCompletionFixture,
@@ -44,6 +46,8 @@ import {
   candidateJevProtocolV52Identity,
   candidateJevProtocolV53Document,
   candidateJevProtocolV53Identity,
+  candidateJevProtocolV54Document,
+  candidateJevProtocolV54Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -58,6 +62,7 @@ import { obstructionFixture } from './target-obstruction.test-support'
 import { makeJevTradingSignalBatch } from './trading-signals'
 import {
   bePolicyForProtocol,
+  equityAlphaFilterPolicyForProtocol,
   equityMacroContext,
   equityRiskParityMode,
   protectiveStopLimitSlippageBps,
@@ -91,6 +96,12 @@ import {
   v53MaximumSymbolWeight,
   v53PortfolioRiskPolicy,
   v53RiskParityPolicy,
+  v54EquityPolicyHash,
+  v54MaximumGrossWeight,
+  v54MaximumPositions,
+  v54MaximumSymbolWeight,
+  v54PortfolioRiskPolicy,
+  v54RiskParityPolicy,
   jevEquityEntryCutoffMs,
   portfolioRiskPolicyForProtocol,
   MacroContextSchema,
@@ -2339,4 +2350,136 @@ test('v53 W2 protocol preserves locked v52 identity, fixes Christmas Eve half-da
   if (Option.isSome(pmReadiness)) {
     expect(pmReadiness.value.availableAt).toBe('2026-12-21T20:55:00.000Z')
   }
+})
+
+test('v54 W4 protocol preserves locked v53 identity, applies W4 + wideStop90 + DZ20, and prunes DOA proposals before Stage-2 Jev', () => {
+  // v53 identity must stay byte-for-byte immutable.
+  expect(candidateJevProtocolV53Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v53',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    parameterHash: '85b795f8ee857e5177ec03cf40cdbb60774a99b20276dc28a9a41f196385c5cd',
+    equityPolicyHash: '4f8dc13a1fa5d0aeaa57d5dcfd4a631c11fc93c955d489a506516aa8724435f6',
+    protocolHash: 'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1',
+  })
+
+  // v54 W4 identity, risk-parity/portfolio sizing limits, and generalized alpha filter (MU retained).
+  const decodedV54 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV54Document))
+  expect(candidateJevProtocolV54Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v54',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    parameterHash: '7fa032a0658688842b6784cb7630353ed252ae7a793296cee9f0e357be054e29',
+    equityPolicyHash: v54EquityPolicyHash,
+    protocolHash: 'c26a9e552267c4461ba84dbe2f6839d4b808ee271b39f20b5b1ca93adc06f6dd',
+  })
+  expect(decodedV54.maximumPositions).toBe(v54MaximumPositions)
+  expect(decodedV54.maximumGrossWeight).toBe(v54MaximumGrossWeight)
+  expect(decodedV54.maximumSymbolWeight).toBe(v54MaximumSymbolWeight)
+  expect(decodedV54.entryCutoffMinutesBeforeClose).toBe(v53EntryCutoffMinutesBeforeClose)
+  expect(decodedV54.entryMaxMinutesFromOpen).toBe(v53EntryMaxMinutesFromOpen)
+  expect(decodedV54.executionModel).toEqual(v53IntradayExecutionModel)
+  expect(decodedV54.candidateSymbols).toContain('MU')
+  expect(decodedV54.candidateSymbols).toHaveLength(17)
+  expect(equityRiskParityMode(decodedV54)).toEqual({ mode: 'risk-parity', policy: v54RiskParityPolicy })
+  expect(portfolioRiskPolicyForProtocol(decodedV54)).toEqual(v54PortfolioRiskPolicy)
+  expect(equityAlphaFilterPolicyForProtocol(decodedV54).excludedModeledRewardRiskMinInclusiveBps).toBe(2_000)
+  expect(equityAlphaFilterPolicyForProtocol(decodedV54).wideStopMinimumRewardRiskGate?.stopDistanceAtLeastBps).toBe(90)
+  expect(bePolicyForProtocol(decodedV54)).toEqual(v52Be20Policy)
+  expect(protectiveStopLimitSlippageBps(decodedV54)).toBe(v51ProtectiveStopLimitSlippageBps)
+  expect(targetExtensionMultiplierBpsForProtocol(decodedV54)).toBe(v52TargetExtensionMultiplierBps)
+  expect(tradeAnchoredEntryPolicyForProtocol(decodedV54)).toEqual(v52TradeAnchoredEntryPolicy)
+
+  // Pre-Stage-2 DOA proposal pruning: a stop-touched setup skips Stage-2 Jev in v54 (NO_FUNDED_PROPOSALS)
+  // while v53 preserves its existing pre-v54 Stage-2 dispatch behavior.
+  const touchedBars = [
+    [101, 102, 99.5, 101],
+    [101, 101.8, 99.0, 100.8], // support bar (low 99.0 -> stop below 99.0; bar 2 touches low 98.5!)
+    [100.5, 101.0, 98.5, 100.6],
+    [100.6, 102.0, 100.4, 101.5],
+    [101.5, 103.5, 101.2, 101.6], // resistance bar (high 103.5)
+    [101.6, 102.0, 101.0, 101.8],
+  ].map(([open, high, low, close], index) => ({
+    minuteBeforeWindowEnd: 6 - index,
+    open: open!,
+    high: high!,
+    low: low!,
+    close: close!,
+    volume: 10_000,
+  }))
+  const touchedChart = Result.getOrThrow(
+    makeNativeChartEvidence({
+      symbol: 'AAPL',
+      windowEndAt: '2026-12-21T15:00:00.000Z',
+      bars: touchedBars,
+    }),
+  )
+  const touchedProjection = candleProjection(touchedChart.bars)
+  const boxForIdx = (idx: number) => {
+    const bar = touchedProjection.bars[idx]!
+    return {
+      top: Math.max(0, (bar.high - 2) / touchedProjection.height),
+      bottom: Math.min(1, (bar.low + 2) / touchedProjection.height),
+      left: Math.max(0, (bar.x - 2) / touchedProjection.width),
+      right: Math.min(1, (bar.x + 2) / touchedProjection.width),
+    }
+  }
+  const makeTouchedHandoff = (
+    proto: typeof candidateJevProtocolV53Document | typeof candidateJevProtocolV54Document,
+  ) => {
+    const input = {
+      schemaVersion: 'bayn.entry-inference-input.v8' as const,
+      numericalState: {
+        schemaVersion: proto.inputDefinition,
+        webullContext: null,
+        entryEconomics: { maximumEntryQuoteDriftBps: 5, maximumEntryLimitSlippageBps: 5 },
+        task: { decisionPurpose: 'ENTRY' },
+        candidate: {
+          symbol: 'AAPL',
+          bars1m: touchedBars,
+          priceWindow: { expectedBarCount: 60 },
+        },
+        benchmark: { symbol: 'SPY' },
+        relativeSignals: {},
+        session: { completedBarWindowEndsAt: '2026-12-21T15:00:00.000Z', observedAt: '2026-12-21T15:00:02.000Z' },
+        macro: {
+          long: { regime: 'NEUTRAL', multiplierBps: 10_000 },
+          short: { regime: 'NEUTRAL', multiplierBps: 10_000 },
+        },
+      },
+      chartSource: { symbol: 'AAPL', windowEndAt: '2026-12-21T15:00:00.000Z', bars: touchedBars },
+      protocol: proto,
+      funding: {
+        bidMicros: '101800000',
+        askMicros: '101820000',
+        capitalMicros: '100000000000',
+        cryptoFeeTier: null,
+      },
+    }
+    const visualRequest = Result.getOrThrow(
+      buildChartJevRequest({ chart: touchedChart, protocol: proto, funding: input.funding }),
+    )
+    const rawVisual: JevResponse = {
+      model: proto.model,
+      answers: {
+        support_present: { type: 'noul', noul: 0.9 },
+        support_region: { type: 'box', box: boxForIdx(1), confidence: 0.9 },
+        resistance_present: { type: 'noul', noul: 0.9 },
+        resistance_region: { type: 'box', box: boxForIdx(4), confidence: 0.9 },
+        base_present: { type: 'noul', noul: 0.1 },
+        base_region: { type: 'box', box: boxForIdx(0), confidence: 0.1 },
+      },
+      usage: { input_tokens: 1200, output_tokens: 0 },
+    }
+    const visual = {
+      requestHash: visualRequest.requestHash,
+      responseHash: hash(rawVisual),
+      startedAt: '2026-12-21T15:00:02.000Z',
+      completedAt: '2026-12-21T15:00:02.200Z',
+      response: rawVisual,
+    }
+    return Result.getOrThrow(deriveEntryHandoffDisposition({ input, chart: touchedChart, visualRequest }, visual))
+  }
+  const v53Disp = makeTouchedHandoff(candidateJevProtocolV53Document)
+  const v54Disp = makeTouchedHandoff(candidateJevProtocolV54Document)
+  expect(v53Disp.status).toBe('READY')
+  expect(v54Disp.status).toBe('NO_FUNDED_PROPOSALS')
 })
