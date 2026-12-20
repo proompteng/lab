@@ -733,6 +733,8 @@ def allocate_side_waterfill(
     side_target_usd: float,
     equity_usd: float,
     policy: ThreeSleeveTwapPolicy,
+    *,
+    extra_caps_usd: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Inverse-ATR risk-parity allocation with causal liquidity-depth waterfilling."""
     if not symbols or side_target_usd <= 0.0:
@@ -749,7 +751,10 @@ def allocate_side_waterfill(
             if tdv is not None and math.isfinite(tdv)
             else max(policy.min_depth_floor_usd, 10_000.0)
         )
-        caps[s] = min(single_cap, base_dv_cap * policy.twap_slices)
+        sym_cap = min(single_cap, base_dv_cap * policy.twap_slices)
+        if extra_caps_usd is not None and s in extra_caps_usd:
+            sym_cap = min(sym_cap, max(0.0, extra_caps_usd[s]))
+        caps[s] = sym_cap
 
     for _ in range(5):
         over = [s for s in symbols if weights[s] > caps[s]]
@@ -777,190 +782,289 @@ def _first_valid_sip_bar(
     start_minute: int,
     session_minutes: int,
 ) -> tuple[int, Bar1m] | None:
-    """Return first valid SIP bar from ``start_minute`` through ``session_minutes - 1``."""
+    """Return first valid SIP bar at or after ``start_minute`` through session end."""
     for m in range(start_minute, session_minutes):
-        bar = bars.get(m)
-        if bar is not None and bar.is_valid():
-            return m, bar
-    for m in range(min(start_minute, session_minutes - 1), -1, -1):
         bar = bars.get(m)
         if bar is not None and bar.is_valid():
             return m, bar
     return None
 
 
-def _execute_leg_twap(
+@dataclass(slots=True)
+class _ActiveLegState:
+    symbol: str
+    side: int
+    ref_price: float
+    prior_5m_vol: float
+    stop_dist: float
+    slice_shares: list[int]
+    sip_bars: Mapping[int, Bar1m]
+    exit_slices: list[int] | None = None
+    exit_slice_idx: int = 0
+    pos_shares: int = 0
+    total_entry_filled: int = 0
+    entry_cost_raw: float = 0.0
+    entry_cost_fill: float = 0.0
+    exit_cost_fill: float = 0.0
+    slices_filled: int = 0
+    entry_end_minute: int = 0
+    exit_start_actual: int = 0
+    exit_end_actual: int = 0
+    first_exit_set: bool = False
+    stopped_out: bool = False
+    stop_minute: int | None = None
+    gross_pnl_usd: float = 0.0
+    slip_cost_usd: float = 0.0
+    sell_notional_usd: float = 0.0
+    total_shares_both: int = 0
+    sell_order_shares: list[int] | None = None
+    max_slice_ratio: float | None = None
+    last_bar: Bar1m | None = None
+    done: bool = False
+
+
+def _execute_sleeve_twap(
     *,
     date_str: str,
     sleeve_name: str,
-    symbol: str,
-    side: int,
+    leg_specs: Sequence[tuple[int, str, float, float, float, float, Mapping[int, Bar1m]]],
     decision_minute: int,
     entry_start_minute: int,
     exit_start_minute: int,
     session_minutes: int,
-    target_notional_usd: float,
-    ref_price: float,
-    prior_5m_vol: float,
-    atr_value: float,
-    sip_bars: Mapping[int, Bar1m],
+    realized_day_net_before_fees: float,
     equity_usd: float,
     policy: ThreeSleeveTwapPolicy,
     config: ExecutionModelConfig,
-    depth_table: Mapping[str, float] | None,
     walk_ref_depth_table: Mapping[str, float] | None,
-) -> tuple[TradeRecord | None, float, int, list[int], float | None]:
-    """Simulate a single TWAP leg minute-by-minute with zero lookahead."""
-    cap_n = min(target_notional_usd, policy.max_sandbox_single_usd, equity_usd * policy.max_symbol_weight)
-    if config.depth_stress_mode in ("p50", "p25") and depth_table and symbol in depth_table:
-        cap_n = min(cap_n, depth_table[symbol] * policy.twap_slices)
+) -> tuple[list[TradeRecord], float, int, list[int], float | None, bool]:
+    """Simulate all legs of a sleeve synchronously minute-by-minute.
 
-    max_vol_shares = int(config.participation_cap * prior_5m_vol * (policy.twap_slices / 5.0))
-    total_target_shares = min(int(cap_n // ref_price), max_vol_shares)
-    if total_target_shares <= 0:
-        return None, 0.0, 0, [], None
+    Each entry in ``leg_specs`` is
+    ``(side, symbol, target_notional_usd, ref_price, prior_5m_vol, atr_value, sip_bars)``.
+    Participation and optional depth caps must already be applied to
+    ``target_notional_usd`` prior to long/short dollar-neutral matching.
+    """
+    legs: list[_ActiveLegState] = []
+    for side, sym, target_n, ref_px, pv, atr_val, sip_bars in leg_specs:
+        max_vol_shares = int(config.participation_cap * pv * (policy.twap_slices / 5.0))
+        total_target_shares = min(int(target_n // ref_px), max_vol_shares)
+        if total_target_shares <= 0:
+            continue
+        stop_dist = min(
+            policy.max_stop_bps / 10_000.0,
+            max(policy.min_stop_bps / 10_000.0, policy.stop_atr_mult * atr_val),
+        )
+        legs.append(
+            _ActiveLegState(
+                symbol=sym,
+                side=side,
+                ref_price=ref_px,
+                prior_5m_vol=pv,
+                stop_dist=stop_dist,
+                slice_shares=_split_shares(total_target_shares, policy.twap_slices),
+                sip_bars=sip_bars,
+                entry_end_minute=entry_start_minute,
+                exit_start_actual=exit_start_minute,
+                exit_end_actual=exit_start_minute,
+                sell_order_shares=[],
+            )
+        )
+    if not legs:
+        return [], 0.0, 0, [], None, False
 
-    slice_shares = _split_shares(total_target_shares, policy.twap_slices)
-    stop_dist = min(
-        policy.max_stop_bps / 10_000.0,
-        max(policy.min_stop_bps / 10_000.0, policy.stop_atr_mult * atr_value),
-    )
-
-    pos_shares = 0
-    total_entry_filled = 0
-    entry_cost_raw = 0.0
-    entry_cost_fill = 0.0
-    slices_filled = 0
-    entry_end_minute = entry_start_minute
-    exit_start_actual = exit_start_minute
-    exit_end_actual = exit_start_minute
-    stopped_out = False
-    stop_minute: int | None = None
-    gross_pnl_usd = 0.0
-    slip_cost_usd = 0.0
-    sell_notional_usd = 0.0
-    total_shares_both = 0
-    sell_order_shares: list[int] = []
-    max_slice_ratio: float | None = None
-
-    def _effective_slip(notional_slice: float) -> float:
-        if config.depth_stress_mode == "walk" and walk_ref_depth_table and symbol in walk_ref_depth_table:
-            ref_d = walk_ref_depth_table[symbol]
+    def _effective_slip(sym: str, notional_slice: float) -> float:
+        if config.depth_stress_mode == "walk" and walk_ref_depth_table and sym in walk_ref_depth_table:
+            ref_d = walk_ref_depth_table[sym]
             if ref_d > 0.0:
                 excess = max(0.0, notional_slice / ref_d - 1.0)
                 return config.slip_bps + config.walk_impact_bps_per_excess_depth * excess
         return config.slip_bps
 
-    # Entry TWAP + intrabar stop monitoring through exit_start_minute - 1
-    for m in range(entry_start_minute, exit_start_minute):
-        bar = sip_bars.get(m)
-        if bar is None or not bar.is_valid():
-            continue
-        op = bar.open
-        if not stopped_out and (m - entry_start_minute) < policy.twap_slices:
-            add_sh = slice_shares[m - entry_start_minute]
-            if add_sh > 0:
-                slice_notional = add_sh * op
-                if walk_ref_depth_table and symbol in walk_ref_depth_table and walk_ref_depth_table[symbol] > 0.0:
-                    ratio = slice_notional / walk_ref_depth_table[symbol]
-                    max_slice_ratio = ratio if max_slice_ratio is None else max(max_slice_ratio, ratio)
-                eff_slip = _effective_slip(slice_notional)
-                fill_px = op * (1.0 + side * eff_slip / 10_000.0)
-                entry_cost_raw += op * add_sh
-                entry_cost_fill += fill_px * add_sh
-                slip_cost_usd += abs(fill_px - op) * add_sh
-                pos_shares += add_sh
-                total_entry_filled += add_sh
-                slices_filled += 1
-                entry_end_minute = m
-                if side == -1:
-                    sell_notional_usd += fill_px * add_sh
-                    sell_order_shares.append(add_sh)
-                total_shares_both += add_sh
+    def _close_shares(leg: _ActiveLegState, sh_out: int, raw_px: float, slip_bps: float, minute: int) -> None:
+        raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
+        fill_exit = raw_px * (1.0 - leg.side * slip_bps / 10_000.0)
+        leg.gross_pnl_usd += leg.side * (raw_px - raw_avg_ep) * sh_out
+        leg.slip_cost_usd += abs(raw_px - fill_exit) * sh_out
+        leg.exit_cost_fill += fill_exit * sh_out
+        if not leg.first_exit_set:
+            leg.exit_start_actual = minute
+            leg.first_exit_set = True
+        leg.exit_end_actual = minute
+        if leg.side == 1:
+            leg.sell_notional_usd += fill_exit * sh_out
+            assert leg.sell_order_shares is not None
+            leg.sell_order_shares.append(sh_out)
+        leg.total_shares_both += sh_out
+        leg.pos_shares -= sh_out
+        if leg.pos_shares == 0:
+            leg.done = True
 
-        if pos_shares > 0:
-            avg_fill_ep = entry_cost_fill / pos_shares
-            stop_px = avg_fill_ep * (1.0 - side * stop_dist)
-            hit = (bar.low <= stop_px) if side == 1 else (bar.high >= stop_px)
-            if hit:
-                raw_exit = min(stop_px, op) if side == 1 else max(stop_px, op)
-                fill_exit = raw_exit * (1.0 - side * config.stop_slip_bps / 10_000.0)
-                raw_avg_ep = entry_cost_raw / pos_shares
-                gross_pnl_usd += side * (raw_exit - raw_avg_ep) * pos_shares
-                slip_cost_usd += abs(raw_exit - fill_exit) * pos_shares
-                if side == 1:
-                    sell_notional_usd += fill_exit * pos_shares
-                    sell_order_shares.append(pos_shares)
-                total_shares_both += pos_shares
-                stopped_out = True
-                stop_minute = m
-                exit_start_actual = m
-                exit_end_actual = m
-                exit_cost_fill = fill_exit * pos_shares
-                pos_shares = 0
+    halt_threshold = -equity_usd * (policy.daily_halt_bps / 10_000.0)
+    halted = False
+    max_slice_ratio: float | None = None
+
+    for m in range(entry_start_minute, session_minutes):
+        if all(leg.done for leg in legs):
+            break
+
+        for leg in legs:
+            if leg.done:
+                continue
+            bar = leg.sip_bars.get(m)
+            if bar is None or not bar.is_valid():
+                if m == entry_start_minute + policy.twap_slices - 1 and leg.total_entry_filled == 0:
+                    leg.done = True
+                continue
+            leg.last_bar = bar
+            op = bar.open
+
+            # Scheduled entry TWAP slice
+            if (
+                not halted
+                and not leg.stopped_out
+                and (m - entry_start_minute) < policy.twap_slices
+                and m < exit_start_minute
+            ):
+                add_sh = leg.slice_shares[m - entry_start_minute]
+                if add_sh > 0:
+                    slice_notional = add_sh * op
+                    if walk_ref_depth_table and leg.symbol in walk_ref_depth_table:
+                        ref_d = walk_ref_depth_table[leg.symbol]
+                        if ref_d > 0.0:
+                            ratio = slice_notional / ref_d
+                            max_slice_ratio = ratio if max_slice_ratio is None else max(max_slice_ratio, ratio)
+                    eff_slip = _effective_slip(leg.symbol, slice_notional)
+                    fill_px = op * (1.0 + leg.side * eff_slip / 10_000.0)
+                    leg.entry_cost_raw += op * add_sh
+                    leg.entry_cost_fill += fill_px * add_sh
+                    leg.slip_cost_usd += abs(fill_px - op) * add_sh
+                    leg.pos_shares += add_sh
+                    leg.total_entry_filled += add_sh
+                    leg.slices_filled += 1
+                    leg.entry_end_minute = m
+                    if leg.side == -1:
+                        leg.sell_notional_usd += fill_px * add_sh
+                        assert leg.sell_order_shares is not None
+                        leg.sell_order_shares.append(add_sh)
+                    leg.total_shares_both += add_sh
+
+            if leg.total_entry_filled == 0 and m >= entry_start_minute + policy.twap_slices - 1:
+                leg.done = True
+                continue
+
+            # Scheduled exit TWAP slice (only if open shares remain and not already stopped at open)
+            if leg.pos_shares > 0 and m >= exit_start_minute:
+                avg_fill_ep = leg.entry_cost_fill / leg.total_entry_filled
+                stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
+                gap_hit = (op <= stop_px) if leg.side == 1 else (op >= stop_px)
+                if gap_hit:
+                    _close_shares(leg, leg.pos_shares, op, config.stop_slip_bps, m)
+                    leg.stopped_out = True
+                    leg.stop_minute = m
+                    continue
+                if leg.exit_slices is None:
+                    leg.exit_slices = _split_shares(leg.pos_shares, policy.twap_slices)
+                if leg.exit_slice_idx < policy.twap_slices and m >= exit_start_minute + leg.exit_slice_idx:
+                    sh_out = min(leg.pos_shares, leg.exit_slices[leg.exit_slice_idx])
+                    leg.exit_slice_idx += 1
+                    # Drain any zero-share slices cleanly
+                    while leg.exit_slice_idx < policy.twap_slices and leg.exit_slices[leg.exit_slice_idx] == 0:
+                        leg.exit_slice_idx += 1
+                    if sh_out > 0:
+                        eff_slip = _effective_slip(leg.symbol, sh_out * op)
+                        _close_shares(leg, sh_out, op, eff_slip, m)
+                    # If final scheduled slice was reached, ensure no rounding dust remains
+                    if leg.exit_slice_idx >= policy.twap_slices and leg.pos_shares > 0:
+                        eff_slip = _effective_slip(leg.symbol, leg.pos_shares * op)
+                        _close_shares(leg, leg.pos_shares, op, eff_slip, m)
+
+            # Intrabar protective stop remains active on ALL remaining shares through the final exit slice
+            if leg.pos_shares > 0:
+                avg_fill_ep = leg.entry_cost_fill / leg.total_entry_filled
+                stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
+                hit = (bar.low <= stop_px) if leg.side == 1 else (bar.high >= stop_px)
+                if hit:
+                    raw_exit = min(stop_px, op) if leg.side == 1 else max(stop_px, op)
+                    _close_shares(leg, leg.pos_shares, raw_exit, config.stop_slip_bps, m)
+                    leg.stopped_out = True
+                    leg.stop_minute = m
+
+        # Chronological intraday portfolio equity check for daily loss halt
+        if not halted and any(leg.pos_shares > 0 for leg in legs):
+            mtm_net = realized_day_net_before_fees
+            for leg in legs:
+                mtm_net += leg.gross_pnl_usd - leg.slip_cost_usd
+                if leg.pos_shares > 0:
+                    mark_bar = leg.sip_bars.get(m)
+                    ref_bar = mark_bar if (mark_bar is not None and mark_bar.is_valid()) else leg.last_bar
+                    if ref_bar is not None:
+                        adverse_px = ref_bar.low if leg.side == 1 else ref_bar.high
+                        raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
+                        mtm_net += leg.side * (adverse_px - raw_avg_ep) * leg.pos_shares
+            if mtm_net <= halt_threshold:
+                halted = True
+                for leg in legs:
+                    if leg.pos_shares <= 0:
+                        leg.done = True
+                        continue
+                    cur_bar = leg.sip_bars.get(m)
+                    if cur_bar is not None and cur_bar.is_valid():
+                        _close_shares(leg, leg.pos_shares, cur_bar.close, config.stop_slip_bps, m)
+                    else:
+                        resolved = _first_valid_sip_bar(leg.sip_bars, m, session_minutes)
+                        if resolved is None:
+                            raise ValueError(
+                                f"Unavailable halt exit bar for {leg.symbol} on {date_str} at/after minute {m}"
+                            )
+                        actual_m, rbar = resolved
+                        _close_shares(leg, leg.pos_shares, rbar.open, config.stop_slip_bps, actual_m)
                 break
 
-    if total_entry_filled == 0:
-        return None, 0.0, 0, [], max_slice_ratio
+    # Fail closed if any leg could not exit by session end (never fabricate historical fills)
+    for leg in legs:
+        if leg.pos_shares > 0:
+            raise ValueError(f"Unavailable exit bar for {leg.symbol} on {date_str} at/after minute {exit_start_minute}")
 
-    # Exit TWAP slices for remaining open shares
-    if pos_shares > 0:
-        exit_slices = _split_shares(pos_shares, policy.twap_slices)
-        raw_avg_ep = entry_cost_raw / total_entry_filled
-        exit_cost_fill = 0.0
-        first_exit_set = False
-        for s_idx, sh_out in enumerate(exit_slices):
-            if sh_out <= 0:
-                continue
-            target_m = exit_start_minute + s_idx
-            resolved = _first_valid_sip_bar(sip_bars, target_m, session_minutes)
-            if resolved is None:
-                continue
-            actual_m, bar = resolved
-            op = bar.open
-            slice_notional = sh_out * op
-            eff_slip = _effective_slip(slice_notional)
-            fill_exit = op * (1.0 - side * eff_slip / 10_000.0)
-            gross_pnl_usd += side * (op - raw_avg_ep) * sh_out
-            slip_cost_usd += abs(op - fill_exit) * sh_out
-            exit_cost_fill += fill_exit * sh_out
-            if not first_exit_set:
-                exit_start_actual = actual_m
-                first_exit_set = True
-            exit_end_actual = actual_m
-            if side == 1:
-                sell_notional_usd += fill_exit * sh_out
-                sell_order_shares.append(sh_out)
-            total_shares_both += sh_out
-            pos_shares -= sh_out
-
-    net_before_fees_usd = gross_pnl_usd - slip_cost_usd
-    avg_entry_price = entry_cost_fill / total_entry_filled
-    avg_exit_price = exit_cost_fill / total_entry_filled
-
-    trade = TradeRecord(
-        date=date_str,
-        sleeve=sleeve_name,
-        symbol=symbol,
-        side=side,
-        decision_minute=decision_minute,
-        entry_start_minute=entry_start_minute,
-        entry_end_minute=entry_end_minute,
-        exit_start_minute=exit_start_actual,
-        exit_end_minute=exit_end_actual,
-        slices_filled=slices_filled,
-        shares=total_entry_filled,
-        avg_entry_price=round(avg_entry_price, 6),
-        avg_exit_price=round(avg_exit_price, 6),
-        entry_notional_usd=round(entry_cost_fill, 2),
-        stop_distance_bps=round(stop_dist * 10_000.0, 2),
-        stopped_out=stopped_out,
-        stop_minute=stop_minute,
-        gross_pnl_usd=round(gross_pnl_usd, 4),
-        slip_cost_usd=round(slip_cost_usd, 4),
-        net_before_fees_usd=round(net_before_fees_usd, 4),
-    )
-    return trade, sell_notional_usd, total_shares_both, sell_order_shares, max_slice_ratio
+    trades: list[TradeRecord] = []
+    sell_notional_total = 0.0
+    total_shares_both = 0
+    sell_order_shares: list[int] = []
+    for leg in legs:
+        if leg.total_entry_filled == 0:
+            continue
+        net_before_fees = leg.gross_pnl_usd - leg.slip_cost_usd
+        avg_entry_price = leg.entry_cost_fill / leg.total_entry_filled
+        avg_exit_price = leg.exit_cost_fill / leg.total_entry_filled
+        trades.append(
+            TradeRecord(
+                date=date_str,
+                sleeve=sleeve_name,
+                symbol=leg.symbol,
+                side=leg.side,
+                decision_minute=decision_minute,
+                entry_start_minute=entry_start_minute,
+                entry_end_minute=leg.entry_end_minute,
+                exit_start_minute=leg.exit_start_actual,
+                exit_end_minute=leg.exit_end_actual,
+                slices_filled=leg.slices_filled,
+                shares=leg.total_entry_filled,
+                avg_entry_price=round(avg_entry_price, 6),
+                avg_exit_price=round(avg_exit_price, 6),
+                entry_notional_usd=round(leg.entry_cost_fill, 2),
+                stop_distance_bps=round(leg.stop_dist * 10_000.0, 2),
+                stopped_out=leg.stopped_out,
+                stop_minute=leg.stop_minute,
+                gross_pnl_usd=round(leg.gross_pnl_usd, 4),
+                slip_cost_usd=round(leg.slip_cost_usd, 4),
+                net_before_fees_usd=round(net_before_fees, 4),
+            )
+        )
+        sell_notional_total += leg.sell_notional_usd
+        total_shares_both += leg.total_shares_both
+        assert leg.sell_order_shares is not None
+        sell_order_shares.extend(leg.sell_order_shares)
+    return trades, sell_notional_total, total_shares_both, sell_order_shares, max_slice_ratio, halted
 
 
 def _sleeve_schedule(
@@ -1068,8 +1172,31 @@ def run_replay(
             half_gross = target_gross / 2.0
             atrs_map = {sym: history.atr(sym) or policy.atr_floor for sym in universe}
             dvs_map = {sym: history.trailing_median_1m_dv(sym) for sym in universe}
-            wl = allocate_side_waterfill([x[0] for x in longs], atrs_map, dvs_map, half_gross, equity, policy)
-            ws = allocate_side_waterfill([x[0] for x in shorts], atrs_map, dvs_map, half_gross, equity, policy)
+            extra_caps: dict[str, float] = {}
+            for sym, _, ref_px, pv in (*longs, *shorts):
+                part_cap_sh = int(cfg.participation_cap * pv * (policy.twap_slices / 5.0))
+                sym_extra = part_cap_sh * ref_px
+                if cfg.depth_stress_mode in ("p50", "p25") and active_depth_table and sym in active_depth_table:
+                    sym_extra = min(sym_extra, active_depth_table[sym] * policy.twap_slices)
+                extra_caps[sym] = sym_extra
+            wl = allocate_side_waterfill(
+                [x[0] for x in longs],
+                atrs_map,
+                dvs_map,
+                half_gross,
+                equity,
+                policy,
+                extra_caps_usd=extra_caps,
+            )
+            ws = allocate_side_waterfill(
+                [x[0] for x in shorts],
+                atrs_map,
+                dvs_map,
+                half_gross,
+                equity,
+                policy,
+                extra_caps_usd=extra_caps,
+            )
             sum_l = sum(wl.values())
             sum_s = sum(ws.values())
             matched_side = min(sum_l, sum_s)
@@ -1078,50 +1205,46 @@ def run_replay(
             wl = {s: v * (matched_side / sum_l) for s, v in wl.items()}
             ws = {s: v * (matched_side / sum_s) for s, v in ws.items()}
 
-            sleeve_gross_deployed = 0.0
+            leg_specs: list[tuple[int, str, float, float, float, float, Mapping[int, Bar1m]]] = []
             for side, items, weights in ((1, longs, wl), (-1, shorts, ws)):
                 for sym, _, ref_px, pv in items:
-                    trade, sn_usd, sh_both, s_orders, s_ratio = _execute_leg_twap(
-                        date_str=tape.date,
-                        sleeve_name=sleeve_name,
-                        symbol=sym,
-                        side=side,
-                        decision_minute=md,
-                        entry_start_minute=entry_start,
-                        exit_start_minute=mx,
-                        session_minutes=sess_mins,
-                        target_notional_usd=weights[sym],
-                        ref_price=ref_px,
-                        prior_5m_vol=pv,
-                        atr_value=atrs_map[sym],
-                        sip_bars=tape.sip_bars.get(sym, {}),
-                        equity_usd=equity,
-                        policy=policy,
-                        config=cfg,
-                        depth_table=active_depth_table,
-                        walk_ref_depth_table=p50_depth_table,
-                    )
-                    if s_ratio is not None:
-                        max_slice_ratio = s_ratio if max_slice_ratio is None else max(max_slice_ratio, s_ratio)
-                    if trade is None:
-                        continue
-                    day_trades.append(trade)
-                    total_trades += 1
-                    if trade.stopped_out:
-                        stopped_trades += 1
-                    sleeve_gross_deployed += trade.entry_notional_usd
-                    day_gross += trade.gross_pnl_usd
-                    day_slip += trade.slip_cost_usd
-                    day_net_before_fees += trade.net_before_fees_usd
-                    sleeve_nets[sleeve_name] += trade.net_before_fees_usd
-                    sell_notional += sn_usd
-                    total_shares_both += sh_both
-                    sell_order_shares.extend(s_orders)
+                    leg_specs.append((side, sym, weights[sym], ref_px, pv, atrs_map[sym], tape.sip_bars.get(sym, {})))
+
+            sleeve_trades, sn_usd, sh_both, s_orders, s_ratio, sleeve_halted = _execute_sleeve_twap(
+                date_str=tape.date,
+                sleeve_name=sleeve_name,
+                leg_specs=leg_specs,
+                decision_minute=md,
+                entry_start_minute=entry_start,
+                exit_start_minute=mx,
+                session_minutes=sess_mins,
+                realized_day_net_before_fees=day_net_before_fees,
+                equity_usd=equity,
+                policy=policy,
+                config=cfg,
+                walk_ref_depth_table=p50_depth_table,
+            )
+            if s_ratio is not None:
+                max_slice_ratio = s_ratio if max_slice_ratio is None else max(max_slice_ratio, s_ratio)
+            sleeve_gross_deployed = 0.0
+            for trade in sleeve_trades:
+                day_trades.append(trade)
+                total_trades += 1
+                if trade.stopped_out:
+                    stopped_trades += 1
+                sleeve_gross_deployed += trade.entry_notional_usd
+                day_gross += trade.gross_pnl_usd
+                day_slip += trade.slip_cost_usd
+                day_net_before_fees += trade.net_before_fees_usd
+                sleeve_nets[sleeve_name] += trade.net_before_fees_usd
+            sell_notional += sn_usd
+            total_shares_both += sh_both
+            sell_order_shares.extend(s_orders)
 
             if target_gross > 0.0 and sleeve_gross_deployed > 0.0:
                 gross_utils.append(sleeve_gross_deployed / target_gross)
 
-            if day_net_before_fees <= -equity * (policy.daily_halt_bps / 10_000.0):
+            if sleeve_halted or day_net_before_fees <= -equity * (policy.daily_halt_bps / 10_000.0):
                 halted = True
                 halted_days += 1
 
@@ -1444,14 +1567,25 @@ def run_full_evaluation(
             "1.5x": _row(LIKE_RISK_15X_POLICY, fast_cfg),
             "1.8x": _row(V53_THREE_SLEEVE_TWAP5_POLICY, fast_cfg),
         }
-        depth_stress = {
-            "twap5_none": _row(policy, fast_cfg),
-            "twap5_p50_cap": _row(policy, replace(fast_cfg, depth_stress_mode="p50")),
-            "twap5_p25_cap": _row(policy, replace(fast_cfg, depth_stress_mode="p25")),
-            "twap5_walk_book": _row(policy, replace(fast_cfg, depth_stress_mode="walk")),
-            "oneshot_twap1_none": _row(ONE_SHOT_TWAP1_CONTROL_POLICY, fast_cfg),
-            "oneshot_twap1_p50_cap": _row(ONE_SHOT_TWAP1_CONTROL_POLICY, replace(fast_cfg, depth_stress_mode="p50")),
-        }
+        if p50_depth and p25_depth:
+            depth_stress: dict[str, Any] = {
+                "status": "available",
+                "twap5_none": _row(policy, fast_cfg),
+                "twap5_p50_cap": _row(policy, replace(fast_cfg, depth_stress_mode="p50")),
+                "twap5_p25_cap": _row(policy, replace(fast_cfg, depth_stress_mode="p25")),
+                "twap5_walk_book": _row(policy, replace(fast_cfg, depth_stress_mode="walk")),
+                "oneshot_twap1_none": _row(ONE_SHOT_TWAP1_CONTROL_POLICY, fast_cfg),
+                "oneshot_twap1_p50_cap": _row(
+                    ONE_SHOT_TWAP1_CONTROL_POLICY, replace(fast_cfg, depth_stress_mode="p50")
+                ),
+            }
+        else:
+            depth_stress = {
+                "status": "unavailable",
+                "reason": "signals.json quote depth data absent",
+                "twap5_none": _row(policy, fast_cfg),
+                "oneshot_twap1_none": _row(ONE_SHOT_TWAP1_CONTROL_POLICY, fast_cfg),
+            }
         slippage_stress = {
             f"{bp}bp_side": _row(policy, replace(fast_cfg, slip_bps=float(bp))) for bp in (0, 2, 3, 5, 8)
         }

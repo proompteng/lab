@@ -268,8 +268,88 @@ def test_runs_on_fresh_bar_only_directory(tmp_path: Path) -> None:
 
     loaded = load_jevdata_tapes(tmp_path)
     assert len(loaded) == 9
-    report = run_full_evaluation(tmp_path, include_trade_details=True, include_stress_suite=False)
+    report = run_full_evaluation(tmp_path, include_trade_details=True, include_stress_suite=True)
     assert report["data_summary"]["sessions"] == 9
     assert report["zero_lookahead_check"]["passed"] is True
     assert len(report["daily_net"]) == 9
     assert len(report["trades"]) > 0
+    assert report["stress_suite"]["depth_stress"]["status"] == "unavailable"
+    assert "twap5_p50_cap" not in report["stress_suite"]["depth_stress"]
+
+
+def test_stop_remains_active_during_exit_twap() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        base = smap[113].open
+        # First exit bar opens flat, drops -10% / +10% intrabar, closes flat; later exit opens stay flat
+        mutated[113] = Bar1m(base, base * 1.10, base * 0.90, base, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert len(morn_trades) == 4
+    for t in morn_trades:
+        assert t.stopped_out is True
+        assert t.stop_minute == 113
+
+
+def test_participation_caps_match_long_and_short_notionals() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # First discover which morning symbols are selected as longs on session 7
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_longs = {t.symbol for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE and t.side == 1}
+    assert len(morn_longs) == 2
+
+    # Drastically shrink prior 5m volume on long candidates only
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        if sym in morn_longs:
+            for m in (0, 1):
+                b = mutated[m]
+                mutated[m] = Bar1m(b.open, b.high, b.low, b.close, 1_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    long_n = sum(t.entry_notional_usd for t in morn_trades if t.side == 1)
+    short_n = sum(t.entry_notional_usd for t in morn_trades if t.side == -1)
+    assert long_n > 0.0 and short_n > 0.0
+    # Matched before execution, so sides stay dollar-neutral within rounding of whole shares
+    assert abs(long_n - short_n) / max(long_n, short_n) < 0.03
+
+
+def test_unavailable_exit_bars_raise_value_error() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # Drop all SIP bars from minute 113 onward so no valid exit exists
+    new_sip = {sym: {m: b for m, b in smap.items() if m < 113} for sym, smap in target_tape.sip_bars.items()}
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    with pytest.raises(ValueError, match="Unavailable exit bar"):
+        run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+
+
+def test_intraday_daily_halt_catches_temporary_adverse_move() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # Wide individual stops (500 bps) + temporary 4% adverse move at minute 10 (recovers afterward)
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        base = smap[2].open
+        mutated[10] = Bar1m(base, base * 1.04, base * 0.96, base, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    day = res.daily_results[7]
+    assert day.halted is True
+    assert {t.sleeve for t in day.trades} == {MORNING_SLEEVE}
+    assert all(t.exit_end_minute == 10 for t in day.trades)
