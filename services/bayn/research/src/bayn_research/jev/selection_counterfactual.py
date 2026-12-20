@@ -1293,6 +1293,9 @@ def _replay_session(
                 "BE30_STOP_GAP",
             }:
                 cooldown_until[chosen.symbol, chosen.side] = slot_free_min + cfg.post_stop_cooldown_minutes
+        elif result.status in {"UNFILLABLE", "INSUFFICIENT_VOLUME"}:
+            # Both outcomes depend on the full next bar's range or volume.
+            slot_free_min = chosen.entry_min + 1
         elif result.status in INCOMPLETE_PRICING_STATUSES:
             unknown = True
         yield result

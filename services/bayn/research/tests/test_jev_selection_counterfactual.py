@@ -442,6 +442,30 @@ def test_causal_be30_arms_only_after_full_post_fill_bar() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("low", "volume", "status"), [(100.01, 200, "UNFILLABLE"), (99.99, 90, "INSUFFICIENT_VOLUME")])
+def test_unfilled_attempt_reserves_slot_through_entry_bar(low: float, volume: int, status: str) -> None:
+    from bayn_research.jev.selection_counterfactual import PolicySpec
+
+    session = "2026-12-16"
+    attempts = [
+        _make_proposal(decided=f"{session}T15:{clock}.000Z", symbol=symbol)
+        for clock, symbol in (("00:05", "AAPL"), ("00:30", "NVDA"), ("01:59", "MSFT"), ("02:00", "MU"))
+    ]
+    cuts = [Cut(PROTOCOL_V49, session, p.decided, p.decided_min, p.entry_min, p.closes_min, (), (p,)) for p in attempts]
+    entry = attempts[0].entry_min
+    bars = {
+        ("AAPL", entry): _make_bar("AAPL", entry, 100.10, 100.20, low, 100.10, volume),
+        ("MU", entry + 2): _make_bar("MU", entry + 2, 100.00, 100.10, 99.95, 100.00),
+        ("MU", entry + 3): _make_bar("MU", entry + 3, 100.00, 100.80, 99.95, 100.65),
+    }
+    policy = PolicySpec("all", "all", lambda _x: True, lambda p: tie_break_key(p, p.scores.composite_rank))
+    result = replay_policy(cuts, [session], policy, bars, SimConfig())
+    assert result["slot_occupied_skips"] == 2
+    assert result["per_session"][0]["unfillable_counts"] == {status: 1}
+    assert result["complete_net_available"]
+    assert result["trades_filled"] == 1
+
+
 def test_one_slot_overlap_and_post_stop_cooldown() -> None:
     from bayn_research.jev.selection_counterfactual import PolicySpec
 
