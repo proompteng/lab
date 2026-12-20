@@ -1,6 +1,6 @@
 import { Result, Schema, SchemaTransformation } from 'effect'
 
-import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { alpacaLimitPriceIncrementMicros, quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
 import { InstrumentSymbolSchema } from '../instruments'
 import {
@@ -668,6 +668,462 @@ export const simulateParticipationExecution = (
       abortedAdverseReversal,
       abortReason,
       sameBarStopTriggered,
+      slices,
+    }),
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Spread-regime entry routing & passive-first escalating exit participation  */
+/* (Strictly additive; leaves all existing v1 entry policy hashes unchanged.) */
+/* -------------------------------------------------------------------------- */
+
+export const SpreadRegimeEntryModeSchema = Schema.Literals(['ADAPTIVE_MULTI_SLICE', 'PASSIVE_FIRST_MIDPOINT'])
+export type SpreadRegimeEntryMode = typeof SpreadRegimeEntryModeSchema.Type
+
+/** Full displayed spread threshold (6 bps = 3 bps half-spread) validated on 35d receipts. */
+export const DEFAULT_WIDE_SPREAD_ROUTING_THRESHOLD_BPS = 6
+
+/**
+ * Routes tight-spread stocks (< thresholdBps full spread) to immediate adaptive multi-slice
+ * participation to avoid adverse selection, and wide-spread stocks (>= thresholdBps) to
+ * passive-first midpoint participation to capture the spread savings.
+ */
+export const selectSpreadRegimeEntryMode = (
+  displayedSpreadBps: number,
+  thresholdBps: number = DEFAULT_WIDE_SPREAD_ROUTING_THRESHOLD_BPS,
+): Result.Result<SpreadRegimeEntryMode, 'INVALID_SPREAD_INPUT'> => {
+  if (
+    !Number.isSafeInteger(displayedSpreadBps) ||
+    displayedSpreadBps < 0 ||
+    !Number.isSafeInteger(thresholdBps) ||
+    thresholdBps < 0
+  ) {
+    return Result.fail('INVALID_SPREAD_INPUT')
+  }
+  return Result.succeed(displayedSpreadBps >= thresholdBps ? 'PASSIVE_FIRST_MIDPOINT' : 'ADAPTIVE_MULTI_SLICE')
+}
+
+export const JevExitParticipationModeSchema = Schema.Literals([
+  'marketable-one-shot',
+  'passive-first-escalating',
+  'emergency-multi-slice',
+])
+export type JevExitParticipationMode = typeof JevExitParticipationModeSchema.Type
+
+export const JevExitParticipationPolicySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-exit-participation-policy.v1'),
+  mode: JevExitParticipationModeSchema,
+  /** Hard-capped at 2 bars (<= 120s) per sqrt(tau) drift-vs-spread scaling proof on 11y SIP. */
+  maxPassiveBars: IntRange(0, 2),
+  maxPassiveWindowMs: IntRange(0, 120_000),
+  adverseAbortBps: IntRange(0, 100),
+  requireStrictTradeThrough: Schema.Boolean,
+  barParticipationCapBps: IntRange(1, 2_500),
+  marketableSlippageBps: IntRange(0, 50),
+}).check(
+  Schema.makeFilter((policy) => {
+    const issues: Schema.FilterIssue[] = []
+    if (policy.mode !== 'passive-first-escalating' && policy.maxPassiveBars > 0) {
+      issues.push({
+        path: ['maxPassiveBars'],
+        issue: 'only passive-first-escalating mode may rest passive exit bars',
+      })
+    }
+    if (policy.maxPassiveBars === 0 && policy.maxPassiveWindowMs !== 0) {
+      issues.push({
+        path: ['maxPassiveWindowMs'],
+        issue: 'maxPassiveWindowMs must be 0 when maxPassiveBars is 0',
+      })
+    }
+    if (policy.maxPassiveBars > 0 && policy.maxPassiveWindowMs === 0) {
+      issues.push({
+        path: ['maxPassiveWindowMs'],
+        issue: 'maxPassiveWindowMs must be positive when maxPassiveBars > 0',
+      })
+    }
+    return issues
+  }),
+)
+export type JevExitParticipationPolicy = typeof JevExitParticipationPolicySchema.Type
+
+const encodeExitParticipationPolicy = Schema.encodeSync(JevExitParticipationPolicySchema, strictParseOptions)
+export const exitParticipationPolicyHash = (policy: JevExitParticipationPolicy): string =>
+  Result.getOrThrow(canonicalHashV1Result(encodeExitParticipationPolicy(policy)))
+
+export const marketableOneShotExitPolicy: JevExitParticipationPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-exit-participation-policy.v1',
+  mode: 'marketable-one-shot',
+  maxPassiveBars: 0,
+  maxPassiveWindowMs: 0,
+  adverseAbortBps: 8,
+  requireStrictTradeThrough: true,
+  barParticipationCapBps: 1_000,
+  marketableSlippageBps: 3,
+})
+
+export const passiveFirstEscalatingExitPolicy: JevExitParticipationPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-exit-participation-policy.v1',
+  mode: 'passive-first-escalating',
+  maxPassiveBars: 2,
+  maxPassiveWindowMs: 120_000,
+  adverseAbortBps: 8,
+  requireStrictTradeThrough: true,
+  barParticipationCapBps: 1_000,
+  marketableSlippageBps: 3,
+})
+
+export const emergencyMarketableExitPolicy: JevExitParticipationPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-exit-participation-policy.v1',
+  mode: 'emergency-multi-slice',
+  maxPassiveBars: 0,
+  maxPassiveWindowMs: 0,
+  adverseAbortBps: 0,
+  requireStrictTradeThrough: true,
+  barParticipationCapBps: 1_000,
+  marketableSlippageBps: 3,
+})
+
+export const ExitParticipationExecutionInputSchema = Schema.Struct({
+  symbol: InstrumentSymbolSchema.check(Schema.makeFilter((symbol) => !symbol.includes('/'))),
+  positionSide: JevParticipationSideSchema,
+  targetShares: PositiveBigIntSchema,
+  protectiveStopPriceMicros: Schema.optionalKey(PositiveBigIntSchema),
+  bars: Schema.Array(ParticipationChildBarSchema),
+})
+export type ExitParticipationExecutionInput = typeof ExitParticipationExecutionInputSchema.Type
+
+export const ExitParticipationRejectionReasonSchema = Schema.Literals([
+  'INVALID_POLICY',
+  'INVALID_INPUT',
+  'NO_BARS',
+  'INVALID_BAR',
+  'NON_MONOTONIC_BAR_CLOCK',
+])
+export type ExitParticipationRejectionReason = typeof ExitParticipationRejectionReasonSchema.Type
+
+export const ExitParticipationEscalationReasonSchema = Schema.Literals([
+  'NONE',
+  'TIMEOUT',
+  'ADVERSE_REVERSAL',
+  'PROTECTIVE_STOP',
+  'IMMEDIATE',
+])
+export type ExitParticipationEscalationReason = typeof ExitParticipationEscalationReasonSchema.Type
+
+export const ExitParticipationFillSourceSchema = Schema.Literals(['passive-bar', 'marketable-bar', 'stop-bar'])
+export type ExitParticipationFillSource = typeof ExitParticipationFillSourceSchema.Type
+
+export const ExitParticipationFillSliceSchema = Schema.Struct({
+  source: ExitParticipationFillSourceSchema,
+  barIndex: NonNegativeIntegerSchema,
+  minuteIndex: NonNegativeIntegerSchema,
+  shares: PositiveMicrosSchema,
+  priceMicros: PositiveMicrosSchema,
+})
+export type ExitParticipationFillSlice = typeof ExitParticipationFillSliceSchema.Type
+
+const ExitParticipationExecutionMaterialSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-exit-participation-result.v1'),
+  policyHash: Sha256Schema,
+  mode: JevExitParticipationModeSchema,
+  symbol: InstrumentSymbolSchema,
+  positionSide: JevParticipationSideSchema,
+  targetShares: PositiveMicrosSchema,
+  filledShares: UnsignedMicrosSchema,
+  remainingShares: UnsignedMicrosSchema,
+  passiveFilledShares: UnsignedMicrosSchema,
+  marketableFilledShares: UnsignedMicrosSchema,
+  vwapPriceMicros: Schema.NullOr(PositiveMicrosSchema),
+  participationRateBps: IntRange(0, 10_000),
+  passiveSlicesCount: NonNegativeIntegerSchema,
+  marketableSlicesCount: NonNegativeIntegerSchema,
+  escalatedReason: ExitParticipationEscalationReasonSchema,
+  stopTriggeredDuringExit: Schema.Boolean,
+  slices: Schema.Array(ExitParticipationFillSliceSchema),
+})
+
+export const ExitParticipationExecutionResultSchema = Schema.Struct({
+  ...ExitParticipationExecutionMaterialSchema.fields,
+  receiptHash: Sha256Schema,
+})
+export type ExitParticipationExecutionResult = typeof ExitParticipationExecutionResultSchema.Type
+
+export type ExitParticipationExecutionOutcome =
+  | { readonly ok: false; readonly reason: ExitParticipationRejectionReason }
+  | { readonly ok: true; readonly result: ExitParticipationExecutionResult }
+
+const decodeExitParticipationPolicy = Schema.decodeUnknownResult(
+  Schema.toType(JevExitParticipationPolicySchema),
+  strictParseOptions,
+)
+const decodeExitParticipationInput = Schema.decodeUnknownResult(
+  Schema.toType(ExitParticipationExecutionInputSchema),
+  strictParseOptions,
+)
+const decodeExitParticipationWireInput = Schema.decodeUnknownResult(
+  ExitParticipationExecutionInputSchema,
+  strictParseOptions,
+)
+
+const adverseExitPriceWithSlippage = (
+  priceMicros: bigint,
+  positionSide: JevParticipationSide,
+  slippageBps: number,
+): bigint => {
+  const slip = BigInt(slippageBps)
+  if (slip === 0n) return priceMicros
+  if (positionSide === 'LONG') {
+    // Selling: adverse move is down (floor).
+    return (priceMicros * (PARTICIPATION_BPS_SCALE - slip)) / PARTICIPATION_BPS_SCALE
+  }
+  // Buying to cover: adverse move is up (ceil).
+  return (priceMicros * (PARTICIPATION_BPS_SCALE + slip) + PARTICIPATION_BPS_SCALE - 1n) / PARTICIPATION_BPS_SCALE
+}
+
+const finalizeExitExecutionResult = (
+  material: typeof ExitParticipationExecutionMaterialSchema.Type,
+): ExitParticipationExecutionResult => ({
+  ...material,
+  receiptHash: Result.getOrThrow(canonicalHashV1Result(material)),
+})
+
+/**
+ * Pure, deterministic, exact-BigInt simulator for Jev exit participation execution.
+ * - Enforces strictly increasing bar clocks and valid OHLC bars.
+ * - In `passive-first-escalating` mode, checks protective stop precedence BEFORE passive fills,
+ *   enforces strict trade-through (`high >= lim + tick` for LONG exit, `low <= lim - tick` for
+ *   SHORT exit), aborts immediately to marketable completion on adverse move > `adverseAbortBps`,
+ *   and respects `barParticipationCapBps` of bar volume.
+ * - Rounds VWAP adversely (floor for LONG SELL, ceiling for SHORT BUY-to-cover).
+ */
+export const simulateExitParticipationExecution = (
+  input: unknown,
+  policyInput: unknown = passiveFirstEscalatingExitPolicy,
+): ExitParticipationExecutionOutcome => {
+  const decodedPolicy = decodeExitParticipationPolicy(policyInput)
+  if (Result.isFailure(decodedPolicy)) return { ok: false, reason: 'INVALID_POLICY' }
+  const decodedInput = decodeExitParticipationInput(input)
+  const resolvedInput = Result.isSuccess(decodedInput) ? decodedInput : decodeExitParticipationWireInput(input)
+  if (Result.isFailure(resolvedInput)) return { ok: false, reason: 'INVALID_INPUT' }
+
+  const policy = decodedPolicy.success
+  const data = resolvedInput.success
+  const firstBar = data.bars[0]
+  if (firstBar === undefined) return { ok: false, reason: 'NO_BARS' }
+
+  for (let index = 0; index < data.bars.length; index += 1) {
+    const bar = data.bars[index]
+    if (bar === undefined || !isValidChildBar(bar)) {
+      return { ok: false, reason: 'INVALID_BAR' }
+    }
+    if (index > 0) {
+      const previous = data.bars[index - 1]
+      if (previous !== undefined && bar.minuteIndex <= previous.minuteIndex) {
+        return { ok: false, reason: 'NON_MONOTONIC_BAR_CLOCK' }
+      }
+    }
+  }
+
+  const isLong = data.positionSide === 'LONG'
+  const capBps = BigInt(policy.barParticipationCapBps)
+  const abortBps = BigInt(policy.adverseAbortBps)
+  const stopPrice = data.protectiveStopPriceMicros
+
+  let remainingShares = data.targetShares
+  let filledShares = 0n
+  let passiveFilledShares = 0n
+  let marketableFilledShares = 0n
+  let notionalMicros = 0n
+  let passiveSlicesCount = 0
+  let marketableSlicesCount = 0
+  let escalatedReason: ExitParticipationEscalationReason = 'NONE'
+  let stopTriggeredDuringExit = false
+  const slices: ExitParticipationFillSlice[] = []
+
+  const fillStop = (barIndex: number, bar: ParticipationChildBar) => {
+    if (stopPrice === undefined || remainingShares <= 0n) return
+    const rawStopPx = isLong ? minBigInt(bar.openPriceMicros, stopPrice) : maxBigInt(bar.openPriceMicros, stopPrice)
+    const slippedStopPx = adverseExitPriceWithSlippage(rawStopPx, data.positionSide, policy.marketableSlippageBps)
+    const take = remainingShares
+    remainingShares -= take
+    filledShares += take
+    marketableFilledShares += take
+    notionalMicros += take * slippedStopPx
+    marketableSlicesCount += 1
+    stopTriggeredDuringExit = true
+    escalatedReason = 'PROTECTIVE_STOP'
+    slices.push({
+      source: 'stop-bar',
+      barIndex,
+      minuteIndex: bar.minuteIndex,
+      shares: take.toString(),
+      priceMicros: slippedStopPx.toString(),
+    })
+  }
+
+  let stage2StartIndex = 0
+
+  if (policy.mode === 'passive-first-escalating') {
+    const anchorOpenMicros = firstBar.openPriceMicros
+    const passiveLimitCount = Math.min(policy.maxPassiveBars, data.bars.length)
+    let brokeForAbort = false
+
+    for (let index = 0; index < passiveLimitCount; index += 1) {
+      if (remainingShares <= 0n) break
+      const bar = data.bars[index]
+      if (bar === undefined) continue
+
+      const elapsedWindowEndMs = (bar.minuteIndex - firstBar.minuteIndex + 1) * 60_000
+      if (elapsedWindowEndMs > policy.maxPassiveWindowMs) {
+        escalatedReason = 'TIMEOUT'
+        stage2StartIndex = index
+        brokeForAbort = true
+        break
+      }
+
+      const openGappedThroughStop =
+        stopPrice !== undefined && (isLong ? bar.openPriceMicros <= stopPrice : bar.openPriceMicros >= stopPrice)
+      if (openGappedThroughStop) {
+        fillStop(index, bar)
+        stage2StartIndex = data.bars.length
+        brokeForAbort = true
+        break
+      }
+
+      if (index > 0) {
+        const adverseMove = isLong ? anchorOpenMicros - bar.openPriceMicros : bar.openPriceMicros - anchorOpenMicros
+        if (adverseMove > 0n && adverseMove * PARTICIPATION_BPS_SCALE > abortBps * anchorOpenMicros) {
+          escalatedReason = 'ADVERSE_REVERSAL'
+          stage2StartIndex = index
+          brokeForAbort = true
+          break
+        }
+      }
+
+      const intrabarStopHit =
+        stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
+      if (intrabarStopHit) {
+        fillStop(index, bar)
+        stage2StartIndex = data.bars.length
+        brokeForAbort = true
+        break
+      }
+
+      const passiveLimit = quantizeInstrumentPriceMicros(data.symbol, bar.openPriceMicros, isLong ? 'UP' : 'DOWN')
+      const tick = alpacaLimitPriceIncrementMicros(passiveLimit)
+      const tradedThrough = policy.requireStrictTradeThrough
+        ? isLong
+          ? bar.highPriceMicros >= passiveLimit + tick
+          : bar.lowPriceMicros <= passiveLimit - tick
+        : isLong
+          ? bar.highPriceMicros >= passiveLimit
+          : bar.lowPriceMicros <= passiveLimit
+
+      if (tradedThrough && bar.volumeShares > 0n) {
+        const barCap = (bar.volumeShares * capBps) / PARTICIPATION_BPS_SCALE
+        if (barCap > 0n) {
+          const take = minBigInt(remainingShares, barCap)
+          remainingShares -= take
+          filledShares += take
+          passiveFilledShares += take
+          notionalMicros += take * passiveLimit
+          passiveSlicesCount += 1
+          slices.push({
+            source: 'passive-bar',
+            barIndex: index,
+            minuteIndex: bar.minuteIndex,
+            shares: take.toString(),
+            priceMicros: passiveLimit.toString(),
+          })
+        }
+      }
+      stage2StartIndex = index + 1
+    }
+
+    if (!brokeForAbort && remainingShares > 0n) {
+      escalatedReason = 'TIMEOUT'
+    }
+  } else {
+    escalatedReason = 'IMMEDIATE'
+  }
+
+  if (!stopTriggeredDuringExit && remainingShares > 0n && stage2StartIndex < data.bars.length) {
+    const endIndex = policy.mode === 'marketable-one-shot' ? stage2StartIndex + 1 : data.bars.length
+    for (let index = stage2StartIndex; index < Math.min(endIndex, data.bars.length); index += 1) {
+      if (remainingShares <= 0n) break
+      const bar = data.bars[index]
+      if (bar === undefined) continue
+
+      const openGappedThroughStop =
+        stopPrice !== undefined && (isLong ? bar.openPriceMicros <= stopPrice : bar.openPriceMicros >= stopPrice)
+      if (openGappedThroughStop) {
+        fillStop(index, bar)
+        break
+      }
+
+      if (bar.volumeShares > 0n) {
+        const barCap = (bar.volumeShares * capBps) / PARTICIPATION_BPS_SCALE
+        if (barCap > 0n) {
+          const take = minBigInt(remainingShares, barCap)
+          const fillPrice = adverseExitPriceWithSlippage(
+            bar.openPriceMicros,
+            data.positionSide,
+            policy.marketableSlippageBps,
+          )
+          remainingShares -= take
+          filledShares += take
+          marketableFilledShares += take
+          notionalMicros += take * fillPrice
+          marketableSlicesCount += 1
+          slices.push({
+            source: 'marketable-bar',
+            barIndex: index,
+            minuteIndex: bar.minuteIndex,
+            shares: take.toString(),
+            priceMicros: fillPrice.toString(),
+          })
+        }
+      }
+
+      if (remainingShares > 0n) {
+        const intrabarStopHit =
+          stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
+        if (intrabarStopHit) {
+          fillStop(index, bar)
+          break
+        }
+      }
+    }
+  }
+
+  // Adverse VWAP rounding: floor for LONG SELL, ceiling for SHORT BUY-to-cover.
+  const vwapPriceMicros =
+    filledShares === 0n
+      ? null
+      : (isLong ? notionalMicros / filledShares : (notionalMicros + filledShares - 1n) / filledShares).toString()
+
+  const participationRateBps = Number((filledShares * PARTICIPATION_BPS_SCALE) / data.targetShares)
+
+  return {
+    ok: true,
+    result: finalizeExitExecutionResult({
+      schemaVersion: 'bayn.jev-exit-participation-result.v1',
+      policyHash: exitParticipationPolicyHash(policy),
+      mode: policy.mode,
+      symbol: data.symbol,
+      positionSide: data.positionSide,
+      targetShares: data.targetShares.toString(),
+      filledShares: filledShares.toString(),
+      remainingShares: remainingShares.toString(),
+      passiveFilledShares: passiveFilledShares.toString(),
+      marketableFilledShares: marketableFilledShares.toString(),
+      vwapPriceMicros,
+      participationRateBps,
+      passiveSlicesCount,
+      marketableSlicesCount,
+      escalatedReason,
+      stopTriggeredDuringExit,
       slices,
     }),
   }
