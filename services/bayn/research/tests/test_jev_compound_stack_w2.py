@@ -15,6 +15,7 @@ from bayn_research.jev.compound_stack_w2 import (
     V54_CANDIDATE_SYMBOLS,
     CompoundReplayConfig,
     _run_compound_loso,
+    _run_compound_permutation,
     compute_adaptive_stop_collar_bps,
     evaluate_flow_exhaustion_gate,
     filter_v54_proposals,
@@ -399,6 +400,41 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert not loso_inc["allComplete"]
     assert "NVDA" in loso_inc["incompleteSymbols"]
+
+    # 8) P2: Deferred BE20 arming retains cumulative peak favorable excursion.
+    bars_def = _flat_bars(100.0)
+    bars_def[11] = _bar(100.0, 100.25, 99.98, 100.04)  # crosses +20bp trigger, closes below $100.05 candidate
+    bars_def[12] = _bar(100.04, 100.15, 100.03, 100.10)  # never recrosses +20bp, closes above $100.05 -> arms!
+    bars_def[13] = _bar(100.08, 100.10, 100.00, 100.02)  # triggers BE_STOP at $100.05
+    p_def = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=102.0)
+    out_def, skip_def = simulate_compound_outcome(
+        p_def, bars_def, CompoundReplayConfig(exit_mode="v54_be20_45m", slippage_bps_per_side=0.0)
+    )
+    assert skip_def is None and out_def is not None
+    assert out_def.exit_reason == "BE_STOP"
+    assert out_def.exit_minute == 13
+    assert out_def.exit_price_usd == pytest.approx(100.05)
+
+    # 9) P2: Incomplete permutation audit marks allComplete=False and pValue=1.0.
+    perm_inc = _run_compound_permutation(
+        {
+            d_inc: [
+                _proposal(proposal_id="n1", symbol="NVDA", decision_minute=10.5, stop_price=99.5, target_price=105.0),
+                _proposal(proposal_id="a1", symbol="AMD", decision_minute=10.5, stop_price=99.5, target_price=105.0),
+            ]
+        },
+        [d_inc],
+        {("NVDA", d_inc): b_ok, ("AMD", d_inc): b_inc},
+        lambda _d, p: 1.0 if p.symbol == "NVDA" else 0.0,
+        CompoundReplayConfig(exit_mode="v54_be20_45m", max_holding_minutes=45, enable_passive_timed_exit=True),
+        flow_admitted=None,
+        breadth_map=None,
+        n_draws=10,
+        seed=42,
+    )
+    assert not perm_inc["allComplete"]
+    assert perm_inc["incompleteDraws"] > 0
+    assert perm_inc["pValue"] == 1.0
 
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"

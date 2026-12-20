@@ -681,6 +681,7 @@ def simulate_compound_outcome(
 
     cur_stop = proposal.stop_price_usd
     ratcheted = False
+    peak_fav = fill_in
     peak_close = fill_in
     ratcheted_reason = "TRAIL_STOP" if cfg.exit_mode == "close_trail_uncapped" else "BE_STOP"
     ratcheted_gap_reason = "TRAIL_STOP_GAP" if cfg.exit_mode == "close_trail_uncapped" else "BE_STOP_GAP"
@@ -791,12 +792,11 @@ def simulate_compound_outcome(
             break
 
         # 6) Causal end-of-bar ratchet update (protects m+1 onward only).
+        bar_fav = bar.high if d_sign == 1 else bar.low
+        if (d_sign == 1 and bar_fav > peak_fav) or (d_sign == -1 and bar_fav < peak_fav):
+            peak_fav = bar_fav
         if cfg.exit_mode == "v54_be20_45m" and not ratcheted:
-            fav_bps = (
-                ((bar.high - fill_in) / fill_in * BPS_SCALE)
-                if d_sign == 1
-                else ((fill_in - bar.low) / fill_in * BPS_SCALE)
-            )
+            fav_bps = d_sign * (peak_fav - fill_in) / fill_in * BPS_SCALE
             if fav_bps >= cfg.be_trigger_bps:
                 be_stop = _quantize_penny(
                     fill_in * (1.0 + d_sign * cfg.be_buffer_bps / BPS_SCALE),
@@ -1658,9 +1658,9 @@ def _run_compound_permutation(
     session_close_minutes_by_date: Mapping[str, int] | None = None,
     n_draws: int = 1_000,
     seed: int = 42,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
-    obs = replay_compound_portfolio(
+    obs_res = replay_compound_portfolio(
         proposals_by_date,
         eval_dates,
         rth_bars,
@@ -1670,11 +1670,13 @@ def _run_compound_permutation(
         breadth_by_date_minute=breadth_map,
         session_close_minutes_by_date=session_close_minutes_by_date,
         outcome_cache=cache,
-    ).replay.total_pnl_usd
+    ).replay
+    obs = obs_res.total_pnl_usd
 
     base_mults: dict[str, list[float]] = {d: [cand_mfn(d, p) for p in proposals_by_date.get(d, ())] for d in eval_dates}
     rng = np.random.default_rng(seed)
     perm_totals = np.empty(n_draws, dtype=float)
+    incomplete_draws = 0
     for draw in range(n_draws):
         lookup: dict[int, float] = {}
         for d in eval_dates:
@@ -1683,7 +1685,7 @@ def _run_compound_permutation(
             rng.shuffle(arr)
             for p, val in zip(props, arr, strict=True):
                 lookup[id(p)] = val
-        perm_totals[draw] = replay_compound_portfolio(
+        draw_res = replay_compound_portfolio(
             proposals_by_date,
             eval_dates,
             rth_bars,
@@ -1693,10 +1695,16 @@ def _run_compound_permutation(
             breadth_by_date_minute=breadth_map,
             session_close_minutes_by_date=session_close_minutes_by_date,
             outcome_cache=cache,
-        ).replay.total_pnl_usd
+        ).replay
+        if not draw_res.complete:
+            incomplete_draws += 1
+        perm_totals[draw] = draw_res.total_pnl_usd
 
-    p_value = float((np.sum(perm_totals >= obs) + 1) / (n_draws + 1))
+    all_complete = bool(obs_res.complete and incomplete_draws == 0)
+    p_value = float((np.sum(perm_totals >= obs) + 1) / (n_draws + 1)) if all_complete else 1.0
     return {
+        "allComplete": all_complete,
+        "incompleteDraws": incomplete_draws,
         "observedTotalUsd": round(float(obs), 2),
         "permMeanUsd": round(float(np.mean(perm_totals)), 2),
         "permStdUsd": round(float(np.std(perm_totals)), 2),
@@ -2266,7 +2274,9 @@ def run_w2_fullstack_study(
             and float(loso_best["minTotalUsd"]) > 0.0
             and cand_2.replay.ex_best_day_total_usd > 0.0
         ),
-        "bootstrapAndPermStrong": (boot_best["pPositive"] > 0.95 and perm_best["pValue"] < 0.05),
+        "bootstrapAndPermStrong": (
+            boot_best["pPositive"] > 0.95 and bool(perm_best.get("allComplete", True)) and perm_best["pValue"] < 0.05
+        ),
         "twoArmCscvLow": (cscv_2arm_s10["pbo"] is not None and float(cscv_2arm_s10["pbo"]) <= 0.15),
     }
 
