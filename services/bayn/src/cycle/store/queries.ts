@@ -31,10 +31,18 @@ import {
   decodeStoredDecisionDocumentRows,
 } from './rows'
 
+export interface RetainedDecisionInputTuple {
+  readonly cycleId: string
+  readonly decisionHash: string | null
+  readonly tupleVersion: string
+  readonly bytes?: number
+}
+
 export interface CycleQueries {
   readonly retainDecisionInput: (
     document: CycleDecisionDocument,
     inputDigest: string,
+    retainedTuple?: RetainedDecisionInputTuple,
   ) => Effect.Effect<void, CycleStoreInternalError>
   readonly selectCycle: (
     cycleId: string,
@@ -141,13 +149,27 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       }
     | undefined
 
-  const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest) =>
+  const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest, retainedTuple) =>
     Effect.gen(function* () {
       // Binding supplies its decoded, private graph. Unknown objects still cross
       // the full boundary; only the decoder's owned frozen receipt can be reused.
       const document = yield* Effect.fromResult(decodeCycleDecisionDocument(input))
-      const bytes = Buffer.byteLength(JSON.stringify(document), 'utf8')
-      retainedDecision = bytes <= 8 * 1024 * 1024 ? { document, digest: inputDigest, bytes } : undefined
+      const bytes = retainedTuple?.bytes ?? Buffer.byteLength(JSON.stringify(document), 'utf8')
+      retainedDecision =
+        bytes <= 8 * 1024 * 1024
+          ? {
+              document,
+              digest: inputDigest,
+              bytes,
+              ...(retainedTuple === undefined
+                ? {}
+                : {
+                    cycleId: retainedTuple.cycleId,
+                    decisionHash: retainedTuple.decisionHash,
+                    tupleVersion: retainedTuple.tupleVersion,
+                  }),
+            }
+          : undefined
     })
 
   const selectCycle: CycleQueries['selectCycle'] = (cycleId, locked) => {
@@ -337,27 +359,21 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       WITH cycle_candidates AS (
         SELECT
           cycle.*,
-          decision.document IS NOT NULL AS is_planned_execution,
+          decision.ordered_intent_ids IS NOT NULL AS is_planned_execution,
           CASE
-            WHEN decision.document IS NULL THEN false
+            WHEN decision.ordered_intent_ids IS NULL THEN false
             ELSE paper_cycle_generation_is_superseded(cycle.cycle_id, cycle.decision_hash)
           END AS generation_is_superseded,
           CASE
-            WHEN decision.document IS NULL THEN false
+            WHEN decision.ordered_intent_ids IS NULL THEN false
             ELSE EXISTS (
               SELECT 1
-              FROM jsonb_array_elements_text(
-                CASE
-                  WHEN jsonb_typeof(decision.document -> 'orderedIntentIds') = 'array'
-                    THEN decision.document -> 'orderedIntentIds'
-                  ELSE '[]'::jsonb
-                END
-              ) AS planned(intent_id)
+              FROM jsonb_array_elements_text(decision.ordered_intent_ids) AS planned(intent_id)
               JOIN intents AS intent
                 ON intent.intent_id = planned.intent_id
                 AND intent.account_id = cycle.account_id
                 AND intent.cycle_id = cycle.cycle_id
-                AND intent.decision_hash = decision.document #>> '{bindings,strategyDecisionHash}'
+                AND intent.decision_hash = decision.strategy_decision_hash
               JOIN LATERAL (
                 SELECT
                   event.operation,
@@ -401,15 +417,51 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             )
           END AS has_mutation_work
         FROM autonomous_cycles AS cycle
+        LEFT JOIN execution_shadow_decision_metadata AS decision_meta
+          ON decision_meta.cycle_id = cycle.cycle_id
+          AND decision_meta.decision_hash = cycle.decision_hash
         LEFT JOIN LATERAL (
-          SELECT stored.document
-          FROM autonomous_cycle_shadow_decisions AS stored
-          WHERE stored.cycle_id = cycle.cycle_id
-            AND stored.decision_hash = cycle.decision_hash
-            AND stored.document ->> 'schemaVersion' = 'bayn.paper-cycle-decision.v2'
-            AND stored.document ->> 'mode' = 'PAPER'
-            AND stored.document #>> '{targetPlan,status}' = 'PLANNED'
-          LIMIT 1
+          SELECT
+            CASE
+              WHEN decision_meta.cycle_id IS NOT NULL THEN
+                CASE
+                  WHEN decision_meta.schema_version = 'bayn.paper-cycle-decision.v2'
+                    AND decision_meta.mode = 'PAPER'
+                    AND decision_meta.target_plan_status = 'PLANNED'
+                    THEN decision_meta.ordered_intent_ids
+                  ELSE NULL::jsonb
+                END
+              ELSE fallback.ordered_intent_ids
+            END AS ordered_intent_ids,
+            CASE
+              WHEN decision_meta.cycle_id IS NOT NULL THEN
+                CASE
+                  WHEN decision_meta.schema_version = 'bayn.paper-cycle-decision.v2'
+                    AND decision_meta.mode = 'PAPER'
+                    AND decision_meta.target_plan_status = 'PLANNED'
+                    THEN decision_meta.strategy_decision_hash
+                  ELSE NULL::text
+                END
+              ELSE fallback.strategy_decision_hash
+            END AS strategy_decision_hash
+          FROM (SELECT 1) AS _gate
+          LEFT JOIN LATERAL (
+            SELECT
+              CASE
+                WHEN jsonb_typeof(stored.document -> 'orderedIntentIds') = 'array'
+                  THEN stored.document -> 'orderedIntentIds'
+                ELSE '[]'::jsonb
+              END AS ordered_intent_ids,
+              stored.document #>> '{bindings,strategyDecisionHash}' AS strategy_decision_hash
+            FROM autonomous_cycle_shadow_decisions AS stored
+            WHERE decision_meta.cycle_id IS NULL
+              AND stored.cycle_id = cycle.cycle_id
+              AND stored.decision_hash = cycle.decision_hash
+              AND stored.document ->> 'schemaVersion' = 'bayn.paper-cycle-decision.v2'
+              AND stored.document ->> 'mode' = 'PAPER'
+              AND stored.document #>> '{targetPlan,status}' = 'PLANNED'
+            OFFSET 0
+          ) AS fallback ON decision_meta.cycle_id IS NULL
         ) AS decision ON true
         WHERE cycle.account_id = ${scope.accountId}
           AND cycle.state IN (${CycleState.Pending}, ${CycleState.Active})
