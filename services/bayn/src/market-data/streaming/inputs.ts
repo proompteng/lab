@@ -273,6 +273,10 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
         request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion
       ) {
         if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
+        if (request.purpose === IntradaySnapshotPurpose.EntryPricing) {
+          const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
+          if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
+        }
         continue
       }
       const bars = observedBarsAt(state, symbol, start, end, observedAtMs)
