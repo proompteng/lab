@@ -43,6 +43,7 @@ __all__ = [
     "MAX_HOLD_MINUTES",
     "MAX_SLOT_WEIGHT",
     "META_CUTOVER_DATE",
+    "MIN_EFFECTIVE_STOP_BPS",
     "NAV_USD",
     "OPEN_1M_SHA256",
     "PER_SIDE_STRESS_BPS",
@@ -173,6 +174,25 @@ def validate_selection_eligible_arm(arm: ArmSpec) -> None:
         raise ValueError(
             f"arm {arm.name!r} exceeds v50 max hold ({MAX_HOLD_MINUTES}m): "
             f"bar0_hold_min={arm.bar0_hold_min}, max_hold_min={arm.max_hold_min}"
+        )
+    if not (math.isfinite(arm.stop_bps) and arm.stop_bps > 0.0):
+        raise ValueError(f"arm {arm.name!r} requires finite stop_bps > 0, got {arm.stop_bps!r}")
+    if arm.max_trades_day < 1:
+        raise ValueError(f"arm {arm.name!r} requires max_trades_day >= 1, got {arm.max_trades_day!r}")
+    if arm.cooldown_min < 0:
+        raise ValueError(f"arm {arm.name!r} requires cooldown_min >= 0, got {arm.cooldown_min!r}")
+    if arm.min_dec_bar < 0:
+        raise ValueError(f"arm {arm.name!r} requires min_dec_bar >= 0, got {arm.min_dec_bar!r}")
+    if arm.max_dec_bar is not None and arm.max_dec_bar < arm.min_dec_bar:
+        raise ValueError(
+            f"arm {arm.name!r} requires max_dec_bar >= min_dec_bar, "
+            f"got max_dec_bar={arm.max_dec_bar!r} < min_dec_bar={arm.min_dec_bar!r}"
+        )
+    if arm.target_price_offset_bps is not None and not (
+        math.isfinite(arm.target_price_offset_bps) and arm.target_price_offset_bps > 0.0
+    ):
+        raise ValueError(
+            f"arm {arm.name!r} requires finite target_price_offset_bps > 0, got {arm.target_price_offset_bps!r}"
         )
 
 
@@ -710,6 +730,7 @@ class ArmResult:
     filled_at_ns: np.ndarray
     peak_active_symbols: int
     trades: tuple[TradeRecord, ...]
+    decision_events: tuple[tuple[str, str, int, int, int, float, float], ...]
     entry_events: tuple[tuple[str, str, int, int, int, int, float, float], ...]
     skipped_early_closes: int
     unpriced_exit_count: int
@@ -717,10 +738,10 @@ class ArmResult:
     complete_net_available: bool
     execution_gaps: dict[str, int]
     by_exit_reason: dict[str, int]
-    by_symbol: dict[str, dict[str, float | int]]
-    by_year: dict[str, dict[str, float | int | None]]
-    long_summary: dict[str, float | int]
-    short_summary: dict[str, float | int]
+    by_symbol: dict[str, dict[str, float | int | bool | None]]
+    by_year: dict[str, dict[str, float | int | bool | None]]
+    long_summary: dict[str, float | int | bool | None]
+    short_summary: dict[str, float | int | bool | None]
     tier_metrics: dict[str, dict[str, float | int | bool | None]]
 
     def summary_dict(self, *, include_trades: bool = False) -> dict[str, Any]:
@@ -738,9 +759,9 @@ class ArmResult:
             "unpriced_exit_count": self.unpriced_exit_count,
             "complete_net_available": complete,
             "total_gross_usd": None if gross_total is None else round(gross_total, 4),
-            "total_fees_usd_2026_proxy": round(float(self.daily_fees_usd.sum()), 4),
-            "total_fees_usd_taf2023_sens": round(float(self.daily_fees_taf2023_usd.sum()), 4),
-            "total_turnover_usd": round(float(self.daily_turnover_usd.sum()), 2),
+            "total_fees_usd_2026_proxy": None if not complete else round(float(self.daily_fees_usd.sum()), 4),
+            "total_fees_usd_taf2023_sens": None if not complete else round(float(self.daily_fees_taf2023_usd.sum()), 4),
+            "total_turnover_usd": None if not complete else round(float(self.daily_turnover_usd.sum()), 2),
             "gross_bps_per_rt": None
             if gross_total is None
             else _safe_bps(gross_total, float(self.daily_turnover_usd.sum())),
@@ -856,15 +877,68 @@ def _tier_summary(
     }
 
 
-def _side_summary(trades: list[TradeRecord], side: int) -> dict[str, float | int]:
+_OHLC_TOLERANCE_REL = 1e-5
+
+
+def _is_valid_bar(open_p: float, high_p: float, low_p: float, close_p: float, vol: float) -> bool:
+    if not (
+        math.isfinite(open_p)
+        and math.isfinite(high_p)
+        and math.isfinite(low_p)
+        and math.isfinite(close_p)
+        and math.isfinite(vol)
+        and open_p > 0.0
+        and high_p > 0.0
+        and low_p > 0.0
+        and close_p > 0.0
+        and vol > 0.0
+    ):
+        return False
+    tol = _OHLC_TOLERANCE_REL * max(abs(high_p), 1.0)
+    return not (
+        low_p > open_p + tol
+        or low_p > close_p + tol
+        or high_p < open_p - tol
+        or high_p < close_p - tol
+        or low_p > high_p + tol
+    )
+
+
+def _side_summary(
+    trades: list[TradeRecord],
+    side: int,
+    *,
+    unpriced_records: Sequence[dict[str, Any]] = (),
+) -> dict[str, float | int | bool | None]:
     sub = [t for t in trades if t.side == side]
+    unp_count = sum(1 for rec in unpriced_records if rec["side"] == side)
+    if unp_count > 0:
+        return {
+            "trades": len(sub),
+            "unpriced_exits": unp_count,
+            "complete_net_available": False,
+            "gross_usd": None,
+            "turnover_usd": None,
+            "win_rate_pct": None,
+            "gross_bps_per_rt": None,
+        }
     if not sub:
-        return {"trades": 0, "gross_usd": 0.0, "turnover_usd": 0.0, "win_rate_pct": 0.0, "gross_bps_per_rt": 0.0}
+        return {
+            "trades": 0,
+            "unpriced_exits": 0,
+            "complete_net_available": True,
+            "gross_usd": 0.0,
+            "turnover_usd": 0.0,
+            "win_rate_pct": 0.0,
+            "gross_bps_per_rt": 0.0,
+        }
     gross = sum(t.gross_usd for t in sub)
     turn = sum(t.turnover_usd for t in sub)
     wins = sum(1 for t in sub if t.gross_usd > 0.0)
     return {
         "trades": len(sub),
+        "unpriced_exits": 0,
+        "complete_net_available": True,
         "gross_usd": round(gross, 2),
         "turnover_usd": round(turn, 2),
         "win_rate_pct": round(100.0 * wins / len(sub), 2),
@@ -891,10 +965,11 @@ def _replay_session_bars(
     thr_scale: float,
 ) -> tuple[
     list[TradeRecord],
+    list[tuple[str, str, int, int, int, float, float]],
     list[tuple[str, str, int, int, int, int, float, float]],
     list[tuple[int, int, int]],
     dict[str, int],
-    int,
+    list[dict[str, Any]],
     np.ndarray,
     dict[str, float],
 ]:
@@ -923,144 +998,226 @@ def _replay_session_bars(
 
     gaps: dict[str, int] = {
         "missed_entry_bars": 0,
+        "invalid_or_zero_vol_entry_bars": 0,
         "adverse_entry_gap_abort": 0,
         "effective_stop_floor_abort": 0,
         "zero_share_skip": 0,
         "short_borrow_denied": 0,
         "missing_obs_skip": 0,
+        "invalid_obs_skip": 0,
         "hold_missing_bar_gap": 0,
         "gap_stop_exits": 0,
         "same_bar_stop_target_collision": 0,
         "unpriced_missing_exit": 0,
+        "unpriced_missing_hold_bar": 0,
+        "unknown_slot_occupancy_after_hold_gap": 0,
     }
     trades: list[TradeRecord] = []
+    decision_events: list[tuple[str, str, int, int, int, float, float]] = []
     entry_events: list[tuple[str, str, int, int, int, int, float, float]] = []
     timestamps: list[tuple[int, int, int]] = []
+    unpriced_records: list[dict[str, Any]] = []
     exposures = np.zeros(n_syms, dtype=np.float64)
-    unpriced = 0
     sell_notional = 0.0
     total_shares_both_legs = 0.0
     taf2023_fee = 0.0
 
+    pending: dict[str, Any] | None = None
     pos: dict[str, Any] | None = None
+    slot_state_unknown = False
     cooldown_until = {si: -1 for si in elig_indices}
     n_day = 0
 
-    for b in range(max_bars):
-        # Update causal cumulative VWAP with bar b observation (respecting missing_day mask)
-        for si in range(n_syms):
-            if missing_day is not None and missing_day[si, b]:
-                continue
-            wb = vwaps[si, b]
-            vb = vol_day[si, b]
-            if math.isfinite(wb) and math.isfinite(vb) and wb > 0.0 and vb > 0.0:
-                cum_pv[si] += wb * vb
-                cum_v[si] += vb
+    def _close_trade(closed_pos: dict[str, Any], exit_bar: int, ex_px: float, reason: str) -> None:
+        nonlocal sell_notional, total_shares_both_legs, taf2023_fee
+        if exit_bar < closed_pos["entry_bar"]:
+            raise RuntimeError(f"exit before entry: entry_bar={closed_pos['entry_bar']} exit_bar={exit_bar}")
+        sh = closed_pos["shares"]
+        en_px = closed_pos["entry_px"]
+        side_p = closed_pos["side"]
+        si_p = closed_pos["si"]
+        gross = side_p * sh * (ex_px - en_px)
+        turn = sh * (en_px + ex_px)
+        sell_not = sh * (ex_px if side_p == 1 else en_px)
+        sell_notional += sell_not
+        total_shares_both_legs += 2.0 * sh
+        taf2023_fee += min(
+            _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
+            TAF_2023_MAX_PER_ORDER_USD,
+        )
+        trades.append(
+            TradeRecord(
+                session_date=session_day,
+                symbol=symbols[si_p],
+                side=side_p,
+                shares=sh,
+                decision_bar=closed_pos["decision_bar"],
+                entry_bar=closed_pos["entry_bar"],
+                exit_bar=exit_bar,
+                entry_px=en_px,
+                exit_px=ex_px,
+                stop_px=closed_pos["stop_px"],
+                gross_usd=gross,
+                turnover_usd=turn,
+                exit_reason=reason,
+                entry_trigger=closed_pos["trigger"],
+            )
+        )
+        cooldown_until[si_p] = exit_bar + cd_bars
 
-        # 1. Manage open position on bar b (never before delayed entry_bar fills)
-        if pos is not None:
-            if b < pos["entry_bar"]:
+    for b in range(max_bars):
+        # 1. Update causal cumulative VWAP with bar b observation (respecting missing_day and validity)
+        for si in range(n_syms):
+            if missing_day is not None and bool(missing_day[si, b]):
                 continue
+            o_s, h_s, l_s, c_s, w_s = opens[si, b], highs[si, b], lows[si, b], closes[si, b], vwaps[si, b]
+            v_s = vol_day[si, b]
+            if _is_valid_bar(o_s, h_s, l_s, c_s, v_s) and math.isfinite(w_s) and w_s > 0.0:
+                cum_pv[si] += w_s * v_s
+                cum_v[si] += v_s
+
+        was_occupied = pos is not None
+
+        # 2. Resolve pending order ONLY when loop reaches b == pending["entry_bar"]
+        if pending is not None and b == pending["entry_bar"]:
+            order = pending
+            pending = None
+            si = order["si"]
+            side = order["side"]
+            stop_px = order["stop_px"]
+            planned_stop_dist = order["planned_stop_dist"]
+            bar_hidden = missing_day is not None and bool(missing_day[si, b])
+            o_b, h_b, l_b, c_b = opens[si, b], highs[si, b], lows[si, b], closes[si, b]
+            v_b = vol_day[si, b]
+            if bar_hidden or not _is_valid_bar(o_b, h_b, l_b, c_b, v_b):
+                gaps["missed_entry_bars"] += 1
+                if (
+                    (not bar_hidden)
+                    and math.isfinite(o_b)
+                    and math.isfinite(h_b)
+                    and math.isfinite(l_b)
+                    and math.isfinite(c_b)
+                ):
+                    gaps["invalid_or_zero_vol_entry_bars"] += 1
+            elif (side == 1 and o_b <= stop_px) or (side == -1 and o_b >= stop_px):
+                gaps["adverse_entry_gap_abort"] += 1
+            else:
+                eff_stop_dist = abs(o_b - stop_px)
+                if eff_stop_dist / o_b < MIN_EFFECTIVE_STOP_BPS / 1e4:
+                    gaps["effective_stop_floor_abort"] += 1
+                else:
+                    slot_shares = int(slot_cap_usd // o_b)
+                    if arm.risk_budget_bps is not None:
+                        budget_usd = nav_usd * (arm.risk_budget_bps / 1e4)
+                        risk_shares = int(budget_usd // max(planned_stop_dist, eff_stop_dist))
+                        shares = min(slot_shares, risk_shares)
+                    else:
+                        shares = slot_shares
+
+                    if shares <= 0:
+                        gaps["zero_share_skip"] += 1
+                    else:
+                        was_occupied = True
+                        n_day += 1
+                        exposures[si] = max(exposures[si], (shares * o_b) / nav_usd)
+                        dec_bar = order["decision_bar"]
+                        dec_ns = _bar_open_utc_ns(session_day, dec_bar, bar_minutes) + bar_ns - 1_000
+                        obs_ns = dec_ns
+                        fill_ns = _bar_open_utc_ns(session_day, b, bar_minutes)
+                        timestamps.append((obs_ns, dec_ns, fill_ns))
+                        entry_events.append((session_day, symbols[si], side, shares, dec_bar, b, o_b, stop_px))
+
+                        targ_px: float | None = None
+                        if arm.target_price_offset_bps is not None:
+                            targ_px = o_b * (1.0 + side * arm.target_price_offset_bps / 1e4)
+
+                        hold_bars = max(1, order["hold_min"] // bar_minutes)
+                        filled_pos: dict[str, Any] = {
+                            "si": si,
+                            "side": side,
+                            "shares": shares,
+                            "decision_bar": dec_bar,
+                            "entry_bar": b,
+                            "entry_px": o_b,
+                            "stop_px": stop_px,
+                            "target_px": targ_px,
+                            "deadline_bar": min(b + hold_bars, last_exit_bar),
+                            "trigger": order["trigger"],
+                            "missing_bars_during_hold": 0,
+                            "first_missing_hold_bar": None,
+                            "resumed_after_missing_hold_bar": False,
+                        }
+
+                        # Conservative entry bar (matching #17391): stop can trigger; favorable target cannot.
+                        entry_stop_hit = l_b <= stop_px if side == 1 else h_b >= stop_px
+                        entry_target_hit = targ_px is not None and (h_b >= targ_px if side == 1 else l_b <= targ_px)
+                        if entry_stop_hit:
+                            if entry_target_hit:
+                                gaps["same_bar_stop_target_collision"] += 1
+                            _close_trade(filled_pos, b, stop_px, "STOP")
+                        else:
+                            pos = filled_pos
+        elif pos is not None:
+            # 3. Manage open position on post-entry bar (b > entry_bar)
             si = pos["si"]
             side = pos["side"]
+            bar_hidden = missing_day is not None and bool(missing_day[si, b])
             o_b, h_b, l_b, c_b = opens[si, b], highs[si, b], lows[si, b], closes[si, b]
-            bar_ok = (
-                math.isfinite(o_b) and math.isfinite(h_b) and math.isfinite(l_b) and math.isfinite(c_b) and o_b > 0.0
-            )
+            v_b = vol_day[si, b]
+            bar_ok = (not bar_hidden) and _is_valid_bar(o_b, h_b, l_b, c_b, v_b)
             if not bar_ok:
-                if b >= last_exit_bar:
-                    # Retain entry-leg turnover and fees so the unpriced trade is never treated as zero-cost.
-                    sh = pos["shares"]
-                    en_px = pos["entry_px"]
-                    total_shares_both_legs += float(sh)
-                    if side == -1:
-                        sell_notional += sh * en_px
-                        taf2023_fee += min(
-                            _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
-                            TAF_2023_MAX_PER_ORDER_USD,
-                        )
-                    gaps["unpriced_missing_exit"] += 1
-                    unpriced += 1
-                    pos = None
-                else:
-                    gaps["hold_missing_bar_gap"] += 1
-                continue
-
-            ex_px: float | None = None
-            reason: str | None = None
-            is_entry_bar = b == pos["entry_bar"]
-            stop = pos["stop_px"]
-            targ = pos["target_px"]
-
-            if b >= pos["deadline_bar"] or b >= last_exit_bar:
-                ex_px = o_b
-                reason = "TIME" if b >= pos["deadline_bar"] and b < last_exit_bar else "EOD_FLAT"
+                pos["missing_bars_during_hold"] += 1
+                if pos["first_missing_hold_bar"] is None:
+                    pos["first_missing_hold_bar"] = b
+                gaps["hold_missing_bar_gap"] += 1
+                slot_state_unknown = True
+            elif slot_state_unknown:
+                # Valid prices resumed after an unobserved hold bar: exit execution and slot
+                # occupancy during the gap are unknown; never fabricate a fill or release the slot.
+                pos["resumed_after_missing_hold_bar"] = True
             else:
-                if side == 1:
-                    hit_gap_stop = (not is_entry_bar) and o_b <= stop
-                    hit_stop = l_b <= stop
-                    hit_targ = (not is_entry_bar) and targ is not None and h_b >= targ
-                    if hit_gap_stop:
-                        ex_px, reason = o_b, "GAP_STOP"
-                        gaps["gap_stop_exits"] += 1
-                    elif hit_stop:
-                        ex_px, reason = stop, "STOP"
-                        if hit_targ:
-                            gaps["same_bar_stop_target_collision"] += 1
-                    elif hit_targ and targ is not None:
-                        ex_px, reason = targ, "TARGET"
+                ex_px: float | None = None
+                reason: str | None = None
+                stop = pos["stop_px"]
+                targ = pos["target_px"]
+
+                # 3a) Observable open-of-bar chronology (checked before deadline and intrabar collisions).
+                #     Check stop before target so any degenerate stop>=target configuration stays conservative.
+                open_stop_gap = o_b < stop if side == 1 else o_b > stop
+                open_target_hit = targ is not None and (o_b >= targ if side == 1 else o_b <= targ)
+                if open_stop_gap:
+                    ex_px, reason = o_b, "GAP_STOP"
+                    gaps["gap_stop_exits"] += 1
+                elif o_b == stop:
+                    ex_px, reason = o_b, "STOP"
+                elif open_target_hit and targ is not None:
+                    ex_px, reason = targ, "TARGET"
+                # 3b) Deadline / EOD flatten at bar open (o_b strictly inside bracket).
+                elif b >= pos["deadline_bar"] or b >= last_exit_bar:
+                    ex_px = o_b
+                    reason = "TIME" if pos["deadline_bar"] < last_exit_bar else "EOD_FLAT"
+                # 3c) Intrabar checks (o_b strictly inside bracket; simultaneous touches are adverse-first).
                 else:
-                    hit_gap_stop = (not is_entry_bar) and o_b >= stop
-                    hit_stop = h_b >= stop
-                    hit_targ = (not is_entry_bar) and targ is not None and l_b <= targ
-                    if hit_gap_stop:
-                        ex_px, reason = o_b, "GAP_STOP"
-                        gaps["gap_stop_exits"] += 1
-                    elif hit_stop:
+                    stop_hit = l_b <= stop if side == 1 else h_b >= stop
+                    target_hit = targ is not None and (h_b >= targ if side == 1 else l_b <= targ)
+                    if stop_hit:
                         ex_px, reason = stop, "STOP"
-                        if hit_targ:
+                        if target_hit:
                             gaps["same_bar_stop_target_collision"] += 1
-                    elif hit_targ and targ is not None:
+                    elif target_hit and targ is not None:
                         ex_px, reason = targ, "TARGET"
 
-            if ex_px is not None and reason is not None:
-                if b < pos["entry_bar"]:
-                    raise RuntimeError(f"exit before entry: entry_bar={pos['entry_bar']} exit_bar={b}")
-                sh = pos["shares"]
-                en_px = pos["entry_px"]
-                gross = side * sh * (ex_px - en_px)
-                turn = sh * (en_px + ex_px)
-                sell_not = sh * (ex_px if side == 1 else en_px)
-                sell_notional += sell_not
-                total_shares_both_legs += 2.0 * sh
-                taf2023_fee += min(
-                    _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
-                    TAF_2023_MAX_PER_ORDER_USD,
-                )
-                trades.append(
-                    TradeRecord(
-                        session_date=session_day,
-                        symbol=symbols[si],
-                        side=side,
-                        shares=sh,
-                        decision_bar=pos["decision_bar"],
-                        entry_bar=pos["entry_bar"],
-                        exit_bar=b,
-                        entry_px=en_px,
-                        exit_px=ex_px,
-                        stop_px=stop,
-                        gross_usd=gross,
-                        turnover_usd=turn,
-                        exit_reason=reason,
-                        entry_trigger=pos["trigger"],
-                    )
-                )
-                cooldown_until[si] = b + cd_bars
-                pos = None
-                continue
+                if ex_px is not None and reason is not None:
+                    _close_trade(pos, b, ex_px, reason)
+                    pos = None
 
-        # 2. Evaluate new entry at close of bar b -> fills at open of entry_b = b + 1 + extra_delay_bars
-        if pos is None and n_day < arm.max_trades_day and b <= last_dec_bar:
+        # 4. Evaluate new entry at close of bar b (strictly causal: zero reads of future entry_b)
+        can_decide = (
+            ((pending is None and (not was_occupied) and pos is None) or slot_state_unknown)
+            and n_day < arm.max_trades_day
+            and b <= last_dec_bar
+        )
+        if can_decide:
             entry_b = b + 1 + extra_delay_bars
             if entry_b >= last_exit_bar:
                 continue
@@ -1071,10 +1228,11 @@ def _replay_session_bars(
                 arm.mode in ("idio_vwap", "hybrid")
                 and b >= arm.min_dec_bar
                 and bench_idx is not None
-                and (missing_day is None or not missing_day[bench_idx, b])
+                and (missing_day is None or not bool(missing_day[bench_idx, b]))
             ):
-                bc = closes[bench_idx, b]
-                if cum_v[bench_idx] > 0.0 and math.isfinite(bc) and bc > 0.0:
+                bo, bh, bl, bc = opens[bench_idx, b], highs[bench_idx, b], lows[bench_idx, b], closes[bench_idx, b]
+                bv = vol_day[bench_idx, b]
+                if cum_v[bench_idx] > 0.0 and _is_valid_bar(bo, bh, bl, bc, bv):
                     bvw = cum_pv[bench_idx] / cum_v[bench_idx]
                     if bvw > 0.0:
                         bench_vdist = bc / bvw - 1.0
@@ -1083,20 +1241,14 @@ def _replay_session_bars(
             for si in elig_indices:
                 if b < cooldown_until[si]:
                     continue
-                if missing_day is not None and missing_day[si, b]:
+                if missing_day is not None and bool(missing_day[si, b]):
                     gaps["missing_obs_skip"] += 1
                     continue
-                o_b = opens[si, b]
-                c_b = closes[si, b]
+                o_b, h_b, l_b, c_b = opens[si, b], highs[si, b], lows[si, b], closes[si, b]
                 v_b = vol_day[si, b]
-                if not (
-                    math.isfinite(o_b)
-                    and math.isfinite(c_b)
-                    and math.isfinite(v_b)
-                    and o_b > 0.0
-                    and c_b > 0.0
-                    and v_b > 0.0
-                ):
+                if not _is_valid_bar(o_b, h_b, l_b, c_b, v_b):
+                    if math.isfinite(o_b) and math.isfinite(h_b) and math.isfinite(l_b) and math.isfinite(c_b):
+                        gaps["invalid_obs_skip"] += 1
                     continue
                 if c_b * v_b < arm.min_dollar_volume_usd:
                     continue
@@ -1148,69 +1300,65 @@ def _replay_session_bars(
             cands.sort(key=lambda item: (-item[0], item[1]))
             _, _, si, side, ref_px, hold_min, trigger = cands[0]
 
-            if side == -1 and short_denied_day is not None and bool(short_denied_day[si]):
-                gaps["short_borrow_denied"] += 1
+            if slot_state_unknown:
+                gaps["unknown_slot_occupancy_after_hold_gap"] += 1
                 continue
 
-            en_px = opens[si, entry_b]
-            if not (math.isfinite(en_px) and en_px > 0.0):
-                gaps["missed_entry_bars"] += 1
+            if side == -1 and short_denied_day is not None and bool(short_denied_day[si]):
+                gaps["short_borrow_denied"] += 1
                 continue
 
             stop_bps = arm.stop_bps * stop_scale
             planned_stop_dist = ref_px * (stop_bps / 1e4)
             stop_px = ref_px - side * planned_stop_dist
-
-            # Reject if entry gapped past stop
-            if (side == 1 and en_px <= stop_px) or (side == -1 and en_px >= stop_px):
-                gaps["adverse_entry_gap_abort"] += 1
-                continue
-
-            eff_stop_dist = abs(en_px - stop_px)
-            if eff_stop_dist / en_px < MIN_EFFECTIVE_STOP_BPS / 1e4:
-                gaps["effective_stop_floor_abort"] += 1
-                continue
-
-            slot_shares = int(slot_cap_usd // en_px)
-            if arm.risk_budget_bps is not None:
-                budget_usd = nav_usd * (arm.risk_budget_bps / 1e4)
-                risk_shares = int(budget_usd // max(planned_stop_dist, eff_stop_dist))
-                shares = min(slot_shares, risk_shares)
-            else:
-                shares = slot_shares
-
-            if shares <= 0:
-                gaps["zero_share_skip"] += 1
-                continue
-
-            targ_px: float | None = None
-            if arm.target_price_offset_bps is not None:
-                targ_px = en_px * (1.0 + side * arm.target_price_offset_bps / 1e4)
-
-            hold_bars = max(1, hold_min // bar_minutes)
-            pos = {
+            decision_events.append((session_day, symbols[si], side, b, entry_b, ref_px, stop_px))
+            pending = {
                 "si": si,
                 "side": side,
-                "shares": shares,
                 "decision_bar": b,
                 "entry_bar": entry_b,
-                "entry_px": en_px,
+                "ref_px": ref_px,
                 "stop_px": stop_px,
-                "target_px": targ_px,
-                "deadline_bar": min(entry_b + hold_bars, last_exit_bar),
+                "planned_stop_dist": planned_stop_dist,
+                "hold_min": hold_min,
                 "trigger": trigger,
             }
-            n_day += 1
-            exposures[si] = max(exposures[si], (shares * en_px) / nav_usd)
 
-            dec_ns = _bar_open_utc_ns(session_day, b, bar_minutes) + bar_ns - 1_000
-            obs_ns = dec_ns
-            fill_ns = _bar_open_utc_ns(session_day, entry_b, bar_minutes)
-            timestamps.append((obs_ns, dec_ns, fill_ns))
-            entry_events.append((session_day, symbols[si], side, shares, b, entry_b, en_px, stop_px))
-
-            # NOTE: Because we just entered pos at future bar entry_b >= b + 1,
-            # the loop checks bar entry_b when b reaches it (never double-processes).
+    if pos is not None:
+        # Retain entry-leg turnover and fees so the unpriced trade is never treated as zero-cost.
+        sh = pos["shares"]
+        en_px = pos["entry_px"]
+        side_p = pos["side"]
+        si_p = pos["si"]
+        total_shares_both_legs += float(sh)
+        if side_p == -1:
+            sell_notional += sh * en_px
+            taf2023_fee += min(
+                _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
+                TAF_2023_MAX_PER_ORDER_USD,
+            )
+        if pos["resumed_after_missing_hold_bar"]:
+            unpriced_reason = "UNPRICED_MISSING_HOLD_BAR"
+            gaps["unpriced_missing_hold_bar"] += 1
+        else:
+            unpriced_reason = "UNPRICED_MISSING_EXIT"
+            gaps["unpriced_missing_exit"] += 1
+        unpriced_records.append(
+            {
+                "session_date": session_day,
+                "symbol": symbols[si_p],
+                "side": side_p,
+                "shares": sh,
+                "decision_bar": pos["decision_bar"],
+                "entry_bar": pos["entry_bar"],
+                "entry_px": en_px,
+                "stop_px": pos["stop_px"],
+                "reason": unpriced_reason,
+                "missing_bars_during_hold": pos["missing_bars_during_hold"],
+                "first_missing_hold_bar": pos["first_missing_hold_bar"],
+            }
+        )
+        pos = None
 
     fee_2026 = _ceil_cent(sell_notional * (SEC_SELL_BPS / 1e4)) + _ceil_cent(total_shares_both_legs * CAT_PER_SHARE_USD)
     if TAF_2026_SELL_PER_SHARE_USD > 0.0:
@@ -1218,10 +1366,11 @@ def _replay_session_bars(
     fee_taf2023_total = fee_2026 + taf2023_fee
     return (
         trades,
+        decision_events,
         entry_events,
         timestamps,
         gaps,
-        unpriced,
+        unpriced_records,
         exposures,
         {"fee_2026": fee_2026, "fee_taf2023": fee_taf2023_total},
     )
@@ -1259,13 +1408,16 @@ def replay_arm(
     daily_exposures = np.zeros((t_count, len(jev_out_symbols)), dtype=np.float64)
 
     all_trades: list[TradeRecord] = []
+    all_decision_events: list[tuple[str, str, int, int, int, float, float]] = []
     all_entry_events: list[tuple[str, str, int, int, int, int, float, float]] = []
+    all_unpriced: list[dict[str, Any]] = []
     obs_list: list[int] = []
     dec_list: list[int] = []
     fill_list: list[int] = []
     agg_gaps: dict[str, int] = {}
     exit_counts: dict[str, int] = {}
     unpriced_session_mask = np.zeros(t_count, dtype=bool)
+    unpriced_per_session = np.zeros(t_count, dtype=np.int64)
     skipped_early = 0
     unpriced_total = 0
 
@@ -1283,33 +1435,35 @@ def replay_arm(
         if not elig:
             continue
 
-        day_trades, day_entries, day_ts, day_gaps, day_unpriced, day_exp, day_fees = _replay_session_bars(
-            session_day=dstr,
-            bar_minutes=panel.bar_minutes,
-            max_bars=b_t,
-            symbols=panel.symbols,
-            elig_indices=elig,
-            bench_idx=bench_idx,
-            ohlcvw_day=panel.ohlcvw[t],
-            vol_day=panel.volume[t],
-            arm=arm,
-            nav_usd=nav_usd,
-            extra_delay_bars=extra_delay_bars,
-            missing_day=None if missing_mask is None else missing_mask[t],
-            short_denied_day=None if short_denied_mask is None else short_denied_mask[t],
-            stop_scale=stop_scale,
-            thr_scale=thr_scale,
+        day_trades, day_decisions, day_entries, day_ts, day_gaps, day_unpriced_recs, day_exp, day_fees = (
+            _replay_session_bars(
+                session_day=dstr,
+                bar_minutes=panel.bar_minutes,
+                max_bars=b_t,
+                symbols=panel.symbols,
+                elig_indices=elig,
+                bench_idx=bench_idx,
+                ohlcvw_day=panel.ohlcvw[t],
+                vol_day=panel.volume[t],
+                arm=arm,
+                nav_usd=nav_usd,
+                extra_delay_bars=extra_delay_bars,
+                missing_day=None if missing_mask is None else missing_mask[t],
+                short_denied_day=None if short_denied_mask is None else short_denied_mask[t],
+                stop_scale=stop_scale,
+                thr_scale=thr_scale,
+            )
         )
 
+        day_unpriced = len(day_unpriced_recs)
         unpriced_total += day_unpriced
+        unpriced_per_session[t] = day_unpriced
         if day_unpriced > 0:
             unpriced_session_mask[t] = True
-            for ev in day_entries:
-                # Account for entry-leg notional on unpriced trade if not already in completed trades
-                if not any(
-                    tr.symbol == ev[1] and tr.entry_bar == ev[5] and tr.decision_bar == ev[4] for tr in day_trades
-                ):
-                    daily_turn[t] += ev[3] * ev[6]
+            for rec in day_unpriced_recs:
+                # Account for entry-leg notional on unpriced trade
+                daily_turn[t] += rec["shares"] * rec["entry_px"]
+            all_unpriced.extend(day_unpriced_recs)
         for k, v in day_gaps.items():
             agg_gaps[k] = agg_gaps.get(k, 0) + v
         for tr in day_trades:
@@ -1322,6 +1476,7 @@ def replay_arm(
         daily_fees_taf2023[t] = day_fees["fee_taf2023"]
         for si in elig:
             daily_exposures[t, jev_col_map[panel.symbols[si]]] = day_exp[si]
+        all_decision_events.extend(day_decisions)
         all_entry_events.extend(day_entries)
         for o_ns, d_ns, f_ns in day_ts:
             obs_list.append(o_ns)
@@ -1340,14 +1495,29 @@ def replay_arm(
         for bp in PER_SIDE_STRESS_BPS
     }
 
-    by_symbol: dict[str, dict[str, float | int]] = {}
-    for sym in sorted({tr.symbol for tr in all_trades}):
+    by_symbol: dict[str, dict[str, float | int | bool | None]] = {}
+    all_symbols = sorted({tr.symbol for tr in all_trades} | {str(rec["symbol"]) for rec in all_unpriced})
+    for sym in all_symbols:
         sub = [tr for tr in all_trades if tr.symbol == sym]
+        sym_unp = sum(1 for rec in all_unpriced if rec["symbol"] == sym)
+        if sym_unp > 0:
+            by_symbol[sym] = {
+                "trades": len(sub),
+                "unpriced_exits": sym_unp,
+                "complete_net_available": False,
+                "gross_usd": None,
+                "turnover_usd": None,
+                "win_rate_pct": None,
+                "gross_bps_per_rt": None,
+            }
+            continue
         g = sum(tr.gross_usd for tr in sub)
         tu = sum(tr.turnover_usd for tr in sub)
         wins = sum(1 for tr in sub if tr.gross_usd > 0.0)
         by_symbol[sym] = {
             "trades": len(sub),
+            "unpriced_exits": 0,
+            "complete_net_available": True,
             "gross_usd": round(g, 2),
             "turnover_usd": round(tu, 2),
             "win_rate_pct": round(100.0 * wins / len(sub), 2),
@@ -1355,9 +1525,10 @@ def replay_arm(
         }
 
     years = sorted({d[:4] for d in panel.dates})
-    by_year: dict[str, dict[str, float | int | None]] = {}
+    by_year: dict[str, dict[str, float | int | bool | None]] = {}
     for yr in years:
         ymask = np.asarray([d.startswith(yr) for d in panel.dates], dtype=bool)
+        yr_unp = int(unpriced_per_session[ymask].sum())
         yr_incomplete = bool(unpriced_session_mask[ymask].any())
         yr_net1 = daily_net_by_side[1.0][ymask]
         yr_net2 = daily_net_by_side[2.0][ymask]
@@ -1365,6 +1536,8 @@ def replay_arm(
         by_year[yr] = {
             "sessions": int(ymask.sum()),
             "trades": int(daily_trades[ymask].sum()),
+            "unpriced_exits": yr_unp,
+            "complete_net_available": not yr_incomplete,
             "gross_usd": None if yr_incomplete else round(float(daily_gross[ymask].sum()), 2),
             "mean_daily_net_1bp_usd": None if yr_incomplete else round(float(yr_net1.mean()), 4),
             "mean_daily_net_2bp_usd": None if yr_incomplete else round(float(yr_net2.mean()), 4),
@@ -1390,6 +1563,7 @@ def replay_arm(
         filled_at_ns=np.asarray(fill_list, dtype=np.int64),
         peak_active_symbols=1 if len(all_trades) > 0 or unpriced_total > 0 else 0,
         trades=tuple(all_trades),
+        decision_events=tuple(all_decision_events),
         entry_events=tuple(all_entry_events),
         skipped_early_closes=skipped_early,
         unpriced_exit_count=unpriced_total,
@@ -1399,8 +1573,8 @@ def replay_arm(
         by_exit_reason=exit_counts,
         by_symbol=by_symbol,
         by_year=by_year,
-        long_summary=_side_summary(all_trades, 1),
-        short_summary=_side_summary(all_trades, -1),
+        long_summary=_side_summary(all_trades, 1, unpriced_records=all_unpriced),
+        short_summary=_side_summary(all_trades, -1, unpriced_records=all_unpriced),
         tier_metrics=tier_metrics,
     )
 
@@ -1410,9 +1584,10 @@ def verify_strict_causality(
     arm: ArmSpec,
     *,
     sample_cuts: Sequence[tuple[int, int]] | None = None,
+    extra_delay_bars: int = 0,
 ) -> dict[str, Any]:
-    """Verify zero lookahead via future-bar shock + NaN dropout mutation and ExecutionAudit."""
-    baseline = replay_arm(panel, arm)
+    """Verify zero lookahead via future-bar shock, NaN dropout, zero-volume mutations and ExecutionAudit."""
+    baseline = replay_arm(panel, arm, extra_delay_bars=extra_delay_bars)
     audit = ExecutionAudit(
         overnight_positions=0,
         crypto_exposure=0.0,
@@ -1432,8 +1607,8 @@ def verify_strict_causality(
 
     checked = 0
     for t_cut, b_cut in cuts:
-        # Both extreme multiplicative shock and NaN future-dropout (closes W18 BUG-1/BUG-5 classes)
-        for mutation in ("shock", "nan"):
+        # Extreme multiplicative shock, NaN dropout, and zero-volume mutations on strictly future bars
+        for mutation in ("shock", "nan", "zero_vol"):
             ohlcvw = panel.ohlcvw.copy()
             vol = panel.volume.copy()
             if mutation == "shock":
@@ -1442,12 +1617,16 @@ def verify_strict_causality(
                 if t_cut + 1 < panel.num_sessions:
                     ohlcvw[t_cut + 1 :, :, :, :] *= 0.63
                     vol[t_cut + 1 :, :, :] *= 3.0
-            else:
+            elif mutation == "nan":
                 ohlcvw[t_cut, :, b_cut + 1 :, :] = np.nan
                 vol[t_cut, :, b_cut + 1 :] = np.nan
                 if t_cut + 1 < panel.num_sessions:
                     ohlcvw[t_cut + 1 :, :, :, :] = np.nan
                     vol[t_cut + 1 :, :, :] = np.nan
+            else:
+                vol[t_cut, :, b_cut + 1 :] = 0.0
+                if t_cut + 1 < panel.num_sessions:
+                    vol[t_cut + 1 :, :, :] = 0.0
 
             mutated = DevPanel(
                 dates=panel.dates,
@@ -1462,17 +1641,31 @@ def verify_strict_causality(
                 sha256=panel.sha256,
                 meta_masked_sessions=panel.meta_masked_sessions,
             )
-            alt = replay_arm(mutated, arm)
+            alt = replay_arm(mutated, arm, extra_delay_bars=extra_delay_bars)
 
-            # Prior sessions < t_cut must be bit-identical
+            # Prior sessions < t_cut must be bit-identical (NaN-safe for incomplete sessions)
             if t_cut > 0:
-                np.testing.assert_array_equal(alt.daily_gross_usd[:t_cut], baseline.daily_gross_usd[:t_cut])
+                if not np.array_equal(alt.daily_gross_usd[:t_cut], baseline.daily_gross_usd[:t_cut], equal_nan=True):
+                    raise AssertionError(
+                        f"Prior session gross mismatch in {arm.name} at cut=({t_cut}, {b_cut}) mutation={mutation}"
+                    )
                 np.testing.assert_array_equal(alt.daily_turnover_usd[:t_cut], baseline.daily_turnover_usd[:t_cut])
                 np.testing.assert_array_equal(alt.daily_trades[:t_cut], baseline.daily_trades[:t_cut])
+                np.testing.assert_array_equal(alt.unpriced_session_mask[:t_cut], baseline.unpriced_session_mask[:t_cut])
+
+            dstr = panel.dates[t_cut]
+            # Decision events made at decision_bar <= b_cut must be bit-identical even when
+            # their delayed entry_bar > b_cut (proves zero future-entry open leakage into decisions).
+            base_dec = [ev for ev in baseline.decision_events if ev[0] == dstr and ev[3] <= b_cut]
+            alt_dec = [ev for ev in alt.decision_events if ev[0] == dstr and ev[3] <= b_cut]
+            if base_dec != alt_dec:
+                raise AssertionError(
+                    f"Decision causality violation in {arm.name} at cut=({t_cut}, {b_cut}) mutation={mutation}: "
+                    f"{base_dec!r} != {alt_dec!r}"
+                )
 
             # Entry events whose fill bar (entry_bar <= b_cut) lies strictly inside the unmutated
-            # prefix must be bit-identical even if future bars vanish to NaN before exit.
-            dstr = panel.dates[t_cut]
+            # prefix must be bit-identical even if future bars vanish or lose volume before exit.
             base_pre = [ev for ev in baseline.entry_events if ev[0] == dstr and ev[5] <= b_cut]
             alt_pre = [ev for ev in alt.entry_events if ev[0] == dstr and ev[5] <= b_cut]
             if base_pre != alt_pre:

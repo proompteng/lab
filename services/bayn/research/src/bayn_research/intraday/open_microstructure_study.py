@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,9 @@ from bayn_research.intraday.dataset import session_date
 
 from .open_microstructure import (
     DISCOVERY_END_DATE,
+    MAX_HOLD_MINUTES,
+    MAX_SLOT_WEIGHT,
+    MIN_EFFECTIVE_STOP_BPS,
     NAV_USD,
     UNCONSTRAINED_DIAGNOSTIC_ARMS,
     V50_ELIGIBLE_ARMS,
@@ -50,11 +54,16 @@ _FREEZE_SEMANTIC_KEYS = (
     "schema",
     "analysis_kind",
     "validation_previously_observed",
+    "dataset_digests",
+    "split_bounds",
+    "study_parameters",
     "family_sha256",
+    "arms",
     "discovery_result_sha256",
     "discovery_range",
     "validation_range",
     "locked_arm",
+    "locked_arm_spec",
     "discovery_gate_passed",
     "selection_evaluations",
 )
@@ -133,10 +142,11 @@ def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tu
         existing_sem = {k: existing_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
         new_sem = {k: freeze_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
         if existing_sem != new_sem:
+            diff_keys = sorted(k for k in _FREEZE_SEMANTIC_KEYS if existing_sem[k] != new_sem[k])
             raise FileExistsError(
                 f"existing {freeze_path} binds a different decision "
-                f"(locked_arm={existing_doc.get('locked_arm')!r} vs {freeze_doc.get('locked_arm')!r}); "
-                "refusing to overwrite"
+                f"(locked_arm={existing_doc.get('locked_arm')!r} vs {freeze_doc.get('locked_arm')!r}; "
+                f"differing_fields={diff_keys}); refusing to overwrite"
             )
         return existing_bytes, True
 
@@ -337,6 +347,14 @@ def run_study(
         )
     if not arms:
         raise ValueError("require at least one selection-eligible arm")
+    if n_eff < len(arms):
+        raise ValueError(f"n_eff ({n_eff}) must be >= number of selection-eligible arms ({len(arms)})")
+    arm_names = [arm.name for arm in arms]
+    if len(set(arm_names)) != len(arm_names):
+        raise ValueError("selection-eligible arm names must be unique")
+    diag_names = [arm.name for arm in unconstrained_diagnostic_arms]
+    if len(set(diag_names)) != len(diag_names):
+        raise ValueError("unconstrained diagnostic arm names must be unique")
     for arm in arms:
         validate_selection_eligible_arm(arm)
     if any(arm.eligible_for_selection for arm in unconstrained_diagnostic_arms):
@@ -384,12 +402,33 @@ def run_study(
     # --- Phase 2: IMMUTABLE CREATE-ONLY FREEZE BEFORE OPENING VALIDATION ---
     locked_arm, gate_passed, gate_evals = _select_discovery_winner(disc_results, disc_stresses)
     fam_hash = family_sha256(arms)
+    arms_serialized = [asdict(arm) for arm in arms]
+    locked_arm_spec = asdict(next(arm for arm in arms if arm.name == locked_arm))
+    dataset_digests = {"open_1m": panel_1m.sha256, "core_5m": panel_5m.sha256}
+    split_bounds = {"discovery_end": discovery_end, "validation_start": validation_start}
+    study_parameters = {
+        "nav_usd": NAV_USD,
+        "max_slot_weight": MAX_SLOT_WEIGHT,
+        "v50_risk_budget_bps": V50_RISK_BUDGET_BPS,
+        "max_hold_minutes": MAX_HOLD_MINUTES,
+        "min_effective_stop_bps": MIN_EFFECTIVE_STOP_BPS,
+        "n_eff": n_eff,
+        "seed": seed,
+        "harness_reference": "cash",
+        "harness_groups": 10,
+        "harness_purge": 5,
+        "harness_embargo": 5,
+    }
     disc_harness_deterministic = {k: v for k, v in disc_harness.items() if k != "elapsed_seconds"}
     disc_payload = {
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
+        "dataset_digests": dataset_digests,
+        "split_bounds": split_bounds,
+        "study_parameters": study_parameters,
         "family_sha256": fam_hash,
         "arms": {k: v.summary_dict() for k, v in disc_results.items()},
+        "stresses": disc_stresses,
         "harness": disc_harness_deterministic,
         "opportunity_ceiling": disc_oc,
         "selection_evaluations": gate_evals,
@@ -397,15 +436,20 @@ def run_study(
     disc_hash = hashlib.sha256(canonical(disc_payload)).hexdigest()
     frozen_at = datetime.now(UTC).isoformat()
     freeze_doc = {
-        "schema": "bayn.open-microstructure.freeze.v2",
+        "schema": "bayn.open-microstructure.freeze.v3",
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
         "frozen_at_utc": frozen_at,
+        "dataset_digests": dataset_digests,
+        "split_bounds": split_bounds,
+        "study_parameters": study_parameters,
         "family_sha256": fam_hash,
+        "arms": arms_serialized,
         "discovery_result_sha256": disc_hash,
         "discovery_range": [disc_5m.dates[0], disc_5m.dates[-1]],
         "validation_range": [val_5m.dates[0], val_5m.dates[-1]],
         "locked_arm": locked_arm,
+        "locked_arm_spec": locked_arm_spec,
         "discovery_gate_passed": gate_passed,
         "selection_evaluations": gate_evals,
     }
@@ -458,7 +502,7 @@ def run_study(
     causality_ok = all(c["passed"] for c in causality_checks) if verify_causality else False
 
     report: dict[str, Any] = {
-        "schema": "bayn.open-microstructure.study-report.v2",
+        "schema": "bayn.open-microstructure.study-report.v3",
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
         "generated_at_utc": frozen_at,

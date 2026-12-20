@@ -510,3 +510,367 @@ def test_run_study_rejects_overlapping_dates_and_enforces_immutable_freeze(tmp_p
     assert report["analysis_kind"] == "post_review_v50_sizing_reanalysis"
     assert report["validation_previously_observed"] is True
     assert "ohlcvw" not in json.dumps(report)
+
+
+def test_missing_or_zero_volume_hold_bar_resuming_invalidates_totals_and_blocks_reentry() -> None:
+    symbols = ("NVDA", "AMZN", "QQQ")
+    arm = ArmSpec(
+        name="HOLD_GAP_CHECK",
+        panel="open-1m",
+        mode="hybrid",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=10,
+        vwap_thr_bps=150.0,
+        stop_bps=150.0,
+        max_hold_min=10,
+        min_dec_bar=5,
+        max_dec_bar=20,
+        max_trades_day=3,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+    )
+
+    for mode in ("nan", "zero_vol", "invalid_ohlc"):
+        panel = _make_panel(("2022-06-10", "2022-06-13"), symbols, num_bars=25, bar_minutes=1)
+        # Day 0: NVDA triggers LONG bar0 fade -> fills bar 1 at 98.5. Bar 2 is missing/zero-vol/invalid.
+        # Bars 3..24 resume at profitable prices (102.0). Later AMZN triggers a competing VWAP signal.
+        panel.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+        panel.ohlcvw[0, 0, 1, :] = [98.5, 98.8, 98.2, 98.6, 98.5]
+        if mode == "nan":
+            panel.ohlcvw[0, 0, 2, :] = np.nan
+            panel.volume[0, 0, 2] = np.nan
+        elif mode == "zero_vol":
+            panel.ohlcvw[0, 0, 2, :] = [98.6, 98.9, 98.3, 98.7, 98.6]
+            panel.volume[0, 0, 2] = 0.0
+        else:
+            panel.ohlcvw[0, 0, 2, :] = [98.6, 98.0, 99.0, 98.7, 98.6]  # invalid: high < low
+        panel.ohlcvw[0, 0, 3:, :] = [102.0, 102.5, 101.8, 102.2, 102.0]
+        # Competing AMZN VWAP dislocation after prices resumed on Day 0
+        panel.ohlcvw[0, 1, 6:10, :] = [97.0, 97.4, 96.8, 97.1, 97.1]
+
+        # Day 1: clean profitable NVDA trade (session isolation check)
+        panel.ohlcvw[1, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+        panel.ohlcvw[1, 0, 1:11, :] = [98.5, 98.8, 98.2, 98.6, 98.5]
+        panel.ohlcvw[1, 0, 11:, :] = [100.0, 100.2, 99.8, 100.0, 100.0]
+
+        res = replay_arm(panel, arm)
+        assert res.complete_net_available is False
+        assert res.unpriced_exit_count == 1
+        assert bool(res.unpriced_session_mask[0]) is True
+        assert bool(res.unpriced_session_mask[1]) is False
+        assert res.daily_trades[0] == 0
+        assert res.daily_trades[1] == 1
+        assert np.isnan(res.daily_gross_usd[0])
+        assert res.daily_gross_usd[1] > 0.0
+        assert res.execution_gaps["hold_missing_bar_gap"] == 1
+        assert res.execution_gaps["unpriced_missing_hold_bar"] == 1
+        assert res.execution_gaps["unknown_slot_occupancy_after_hold_gap"] >= 1
+        assert res.tier_metrics["1"]["total_net_usd"] is None
+        assert res.tier_metrics["1"]["sharpe"] is None
+        summary = res.summary_dict()
+        assert summary["total_gross_usd"] is None
+        assert summary["total_turnover_usd"] is None
+        assert summary["total_fees_usd_2026_proxy"] is None
+        assert res.by_year["2022"]["complete_net_available"] is False
+        assert res.by_year["2022"]["gross_usd"] is None
+        assert res.by_symbol["NVDA"]["complete_net_available"] is False
+        assert res.by_symbol["NVDA"]["gross_usd"] is None
+        assert res.long_summary["complete_net_available"] is False
+        assert res.long_summary["gross_usd"] is None
+        assert res.short_summary["complete_net_available"] is True
+        with pytest.raises(ValueError, match="unpriced exit"):
+            evaluate_family_with_harness(panel.dates, [res], panel, n_eff=2, groups=2, purge=0, embargo=0)
+
+
+def test_rejects_zero_volume_and_invalid_ohlc_on_decision_and_entry_bars() -> None:
+    symbols = ("NVDA", "QQQ")
+    arm = ArmSpec(
+        name="VALIDITY_CHECK",
+        panel="open-1m",
+        mode="bar0",
+        bar0_thr_bps=100.0,
+        stop_bps=150.0,
+        max_hold_min=10,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+    )
+
+    # Zero-volume entry bar rejected
+    p_zv_en = _make_panel(("2022-06-10",), symbols, num_bars=20, bar_minutes=1)
+    p_zv_en.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+    p_zv_en.ohlcvw[0, 0, 1, :] = [98.5, 98.8, 98.2, 98.6, 98.5]
+    p_zv_en.volume[0, 0, 1] = 0.0
+    r_zv_en = replay_arm(p_zv_en, arm)
+    assert len(r_zv_en.trades) == 0
+    assert r_zv_en.execution_gaps["missed_entry_bars"] == 1
+    assert r_zv_en.execution_gaps["invalid_or_zero_vol_entry_bars"] == 1
+
+    # Invalid OHLC entry bar (high < low and open > high) rejected
+    for bad_bar in ([98.5, 98.2, 98.8, 98.4, 98.5], [99.5, 98.8, 98.2, 98.6, 98.5]):
+        p_bad_en = _make_panel(("2022-06-10",), symbols, num_bars=20, bar_minutes=1)
+        p_bad_en.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+        p_bad_en.ohlcvw[0, 0, 1, :] = bad_bar
+        r_bad_en = replay_arm(p_bad_en, arm)
+        assert len(r_bad_en.trades) == 0
+        assert r_bad_en.execution_gaps["missed_entry_bars"] == 1
+        assert r_bad_en.execution_gaps["invalid_or_zero_vol_entry_bars"] == 1
+
+    # Zero-volume decision bar rejected
+    p_zv_dec = _make_panel(("2022-06-10",), symbols, num_bars=20, bar_minutes=1)
+    p_zv_dec.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+    p_zv_dec.volume[0, 0, 0] = 0.0
+    r_zv_dec = replay_arm(p_zv_dec, arm)
+    assert len(r_zv_dec.trades) == 0
+    assert r_zv_dec.execution_gaps["invalid_obs_skip"] >= 1
+
+    # Invalid OHLC decision bar rejected
+    p_bad_dec = _make_panel(("2022-06-10",), symbols, num_bars=20, bar_minutes=1)
+    p_bad_dec.ohlcvw[0, 0, 0, :] = [100.0, 99.0, 99.5, 98.5, 99.0]
+    r_bad_dec = replay_arm(p_bad_dec, arm)
+    assert len(r_bad_dec.trades) == 0
+    assert r_bad_dec.execution_gaps["invalid_obs_skip"] >= 1
+
+
+def test_exit_chronology_matches_17391_long_short_and_short_deadlines() -> None:
+    symbols = ("NVDA", "QQQ")
+
+    def run_case(
+        *,
+        side: int,
+        bar_minutes: int,
+        max_hold_min: int,
+        exit_bar_ohlc: list[float],
+        entry_bar_ohlc: list[float] | None = None,
+        exit_bar: int = 2,
+    ):
+        num_bars = 20
+        panel = _make_panel(("2022-06-10",), symbols, num_bars=num_bars, bar_minutes=bar_minutes)
+        if side == 1:
+            # Bar 0 drops -> LONG fade at bar 1 open = 100.0, ref_px = 100.0, stop = 99.0, target = 102.0
+            panel.ohlcvw[0, 0, 0, :] = [102.0, 102.2, 99.8, 100.0, 101.0]
+            en_ohlc = [100.0, 100.4, 99.6, 100.2, 100.0] if entry_bar_ohlc is None else entry_bar_ohlc
+        else:
+            # Bar 0 jumps -> SHORT fade at bar 1 open = 100.0, ref_px = 100.0, stop = 101.0, target = 98.0
+            panel.ohlcvw[0, 0, 0, :] = [98.0, 100.2, 97.8, 100.0, 99.0]
+            en_ohlc = [100.0, 100.4, 99.6, 99.8, 100.0] if entry_bar_ohlc is None else entry_bar_ohlc
+        panel.ohlcvw[0, 0, 1, :] = en_ohlc
+        panel.ohlcvw[0, 0, exit_bar, :] = [*exit_bar_ohlc, exit_bar_ohlc[3]]
+
+        arm = ArmSpec(
+            name="CHRONO_CHECK",
+            panel="open-1m" if bar_minutes == 1 else "core-5m",
+            mode="bar0",
+            bar0_thr_bps=100.0,
+            bar0_hold_min=max_hold_min,
+            stop_bps=100.0,
+            max_hold_min=max_hold_min,
+            target_price_offset_bps=200.0,
+            risk_budget_bps=V50_RISK_BUDGET_BPS,
+        )
+        res = replay_arm(panel, arm)
+        assert res.complete_net_available is True
+        assert len(res.trades) == 1
+        return res, res.trades[0]
+
+    # 1) LONG & SHORT open through target + intrabar stop touch -> TARGET at resting limit price
+    r, tr = run_case(side=1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[103.0, 104.0, 98.0, 100.0])
+    assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(102.0))
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 0
+    r, tr = run_case(side=-1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[97.0, 102.0, 96.0, 100.0])
+    assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(98.0))
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 0
+
+    # 2) Exact-touch target at open + intrabar stop touch (LONG & SHORT)
+    r, tr = run_case(side=1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[102.0, 103.0, 98.0, 99.0])
+    assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(102.0))
+    r, tr = run_case(side=-1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[98.0, 102.0, 97.0, 101.0])
+    assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(98.0))
+
+    # 3) Stop gap at open + intrabar target touch -> GAP_STOP at open (LONG & SHORT)
+    r, tr = run_case(side=1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[98.0, 104.0, 97.0, 103.0])
+    assert (tr.exit_reason, tr.exit_px) == ("GAP_STOP", pytest.approx(98.0))
+    assert r.execution_gaps["gap_stop_exits"] == 1
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 0
+    r, tr = run_case(side=-1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[102.0, 103.0, 97.0, 98.0])
+    assert (tr.exit_reason, tr.exit_px) == ("GAP_STOP", pytest.approx(102.0))
+    assert r.execution_gaps["gap_stop_exits"] == 1
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 0
+
+    # 4) Exact-touch stop at open + intrabar target touch -> STOP at stop (not GAP_STOP)
+    r, tr = run_case(side=1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[99.0, 104.0, 98.0, 103.0])
+    assert (tr.exit_reason, tr.exit_px) == ("STOP", pytest.approx(99.0))
+    assert r.execution_gaps["gap_stop_exits"] == 0
+    r, tr = run_case(side=-1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[101.0, 102.0, 97.0, 98.0])
+    assert (tr.exit_reason, tr.exit_px) == ("STOP", pytest.approx(101.0))
+    assert r.execution_gaps["gap_stop_exits"] == 0
+
+    # 5) Open strictly inside bracket + both stop & target touched -> adverse-first STOP
+    r, tr = run_case(side=1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[100.5, 103.0, 98.5, 101.0])
+    assert (tr.exit_reason, tr.exit_px) == ("STOP", pytest.approx(99.0))
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 1
+    r, tr = run_case(side=-1, bar_minutes=1, max_hold_min=10, exit_bar_ohlc=[99.5, 102.0, 97.0, 99.0])
+    assert (tr.exit_reason, tr.exit_px) == ("STOP", pytest.approx(101.0))
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 1
+
+    # 6) Short 1-bar deadline (1m & 5m): open chronology beats deadline; inside bracket -> TIME at open
+    for bar_min, hold_min in ((1, 1), (5, 5)):
+        _, tr = run_case(side=1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[103.0, 104.0, 98.0, 100.0])
+        assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(102.0))
+        _, tr = run_case(side=1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[98.0, 103.0, 97.5, 101.0])
+        assert (tr.exit_reason, tr.exit_px) == ("GAP_STOP", pytest.approx(98.0))
+        _, tr = run_case(side=1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[100.5, 103.0, 98.0, 101.0])
+        assert (tr.exit_reason, tr.exit_px) == ("TIME", pytest.approx(100.5))
+        _, tr = run_case(side=-1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[97.0, 102.0, 96.0, 100.0])
+        assert (tr.exit_reason, tr.exit_px) == ("TARGET", pytest.approx(98.0))
+        _, tr = run_case(side=-1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[102.0, 102.5, 97.0, 99.0])
+        assert (tr.exit_reason, tr.exit_px) == ("GAP_STOP", pytest.approx(102.0))
+        _, tr = run_case(side=-1, bar_minutes=bar_min, max_hold_min=hold_min, exit_bar_ohlc=[99.5, 102.0, 97.0, 99.0])
+        assert (tr.exit_reason, tr.exit_px) == ("TIME", pytest.approx(99.5))
+
+    # 7) Entry bar suppresses favorable target fill; entry-bar stop still closes at STOP
+    _, tr = run_case(
+        side=1,
+        bar_minutes=1,
+        max_hold_min=1,
+        entry_bar_ohlc=[100.0, 105.0, 99.5, 104.0, 102.0],
+        exit_bar_ohlc=[100.5, 101.0, 100.0, 100.5],
+    )
+    assert (tr.exit_bar, tr.exit_reason, tr.exit_px) == (2, "TIME", pytest.approx(100.5))
+    r, tr = run_case(
+        side=1,
+        bar_minutes=1,
+        max_hold_min=10,
+        entry_bar_ohlc=[100.0, 105.0, 98.5, 104.0, 102.0],
+        exit_bar_ohlc=[100.5, 101.0, 100.0, 100.5],
+    )
+    assert (tr.exit_bar, tr.exit_reason, tr.exit_px) == (1, "STOP", pytest.approx(99.0))
+    assert r.execution_gaps["same_bar_stop_target_collision"] == 1
+
+
+def test_pending_entry_prevents_future_open_leakage_under_delay() -> None:
+    symbols = ("NVDA", "AMZN", "QQQ")
+    arm = ArmSpec(
+        name="PENDING_CAUSAL",
+        panel="open-1m",
+        mode="hybrid",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=10,
+        vwap_thr_bps=150.0,
+        stop_bps=150.0,
+        max_hold_min=10,
+        min_dec_bar=1,
+        max_dec_bar=15,
+        max_trades_day=3,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+    )
+
+    def build_panel(*, bar2_mutation: str) -> DevPanel:
+        panel = _make_panel(("2022-06-10",), symbols, num_bars=25, bar_minutes=1)
+        # Bar 0: NVDA triggers BAR0_FADE -> pending order for entry_bar=2 under extra_delay_bars=1
+        panel.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]
+        # Bar 1: AMZN also has a qualifying IDIO_VWAP_FADE signal while NVDA's bar-0 order is still pending
+        panel.ohlcvw[0, 1, 1, :] = [97.0, 97.2, 96.8, 97.0, 97.0]
+        panel.ohlcvw[0, 1, 2:10, :] = [97.1, 98.0, 97.0, 97.8, 97.5]
+        # Mutate NVDA's future entry bar 2
+        if bar2_mutation == "valid":
+            panel.ohlcvw[0, 0, 2:15, :] = [98.5, 99.0, 98.2, 98.8, 98.6]
+        elif bar2_mutation == "nan":
+            panel.ohlcvw[0, 0, 2, :] = np.nan
+            panel.volume[0, 0, 2] = np.nan
+        elif bar2_mutation == "gap_past_stop":
+            panel.ohlcvw[0, 0, 2, :] = [95.0, 95.5, 94.5, 95.2, 95.0]
+        return panel
+
+    base = replay_arm(build_panel(bar2_mutation="valid"), arm, extra_delay_bars=1)
+    assert [ev[:5] for ev in base.decision_events if ev[3] <= 1] == [("2022-06-10", "NVDA", 1, 0, 2)]
+
+    for mut in ("nan", "gap_past_stop"):
+        alt = replay_arm(build_panel(bar2_mutation=mut), arm, extra_delay_bars=1)
+        # Bar 0 decision is bit-identical and bar 1 MUST NOT sneak in a competing AMZN order
+        # based on future knowledge of NVDA's bar-2 open.
+        assert [ev[:5] for ev in alt.decision_events if ev[3] <= 1] == [
+            ev[:5] for ev in base.decision_events if ev[3] <= 1
+        ]
+        assert not any(ev[1] == "AMZN" and ev[3] == 1 for ev in alt.decision_events)
+        assert not any(ev[1] == "NVDA" and ev[5] == 2 for ev in alt.entry_events)
+
+    chk = verify_strict_causality(
+        build_panel(bar2_mutation="valid"), arm, sample_cuts=[(0, 0), (0, 1), (0, 2)], extra_delay_bars=1
+    )
+    assert chk["passed"] is True and chk["execution_audit_passed"] is True
+
+
+def test_freeze_rejects_mismatched_committed_parameters(tmp_path: Path) -> None:
+    p1, p5, digests = _synthetic_year_files(tmp_path)
+
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    out_dir = tmp_path / "freeze_params"
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        seed=49,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    freeze_path = out_dir / "freeze.json"
+    original_bytes = freeze_path.read_bytes()
+    freeze_doc = json.loads(original_bytes)
+    assert freeze_doc["schema"] == "bayn.open-microstructure.freeze.v3"
+    assert freeze_doc["dataset_digests"] == {
+        "open_1m": digests["open-1m-2019-2022"],
+        "core_5m": digests["core-5m-2019-2022"],
+    }
+    assert freeze_doc["split_bounds"] == {"discovery_end": "2021-06-30", "validation_start": "2021-07-01"}
+    assert freeze_doc["study_parameters"]["seed"] == 49
+    assert freeze_doc["study_parameters"]["n_eff"] == 8
+    assert len(freeze_doc["arms"]) == 2
+    assert freeze_doc["locked_arm_spec"]["name"] == freeze_doc["locked_arm"]
+
+    # Changing seed, n_eff, or split_bounds against existing freeze.json must fail closed
+    for overrides in (
+        {"seed": 50},
+        {"n_eff": 16},
+        {"validation_start": "2021-07-02"},
+    ):
+        with pytest.raises(FileExistsError, match="different decision"):
+            run_study(
+                open_1m_path=p1,
+                core_5m_path=p5,
+                out_dir=out_dir,
+                discovery_end=overrides.get("discovery_end", "2021-06-30"),
+                validation_start=overrides.get("validation_start", "2021-07-01"),
+                n_eff=overrides.get("n_eff", 8),
+                seed=overrides.get("seed", 49),
+                verify_causality=False,
+                arms=subset,
+                unconstrained_diagnostic_arms=(),
+                panel_loader=synth_loader,
+            )
+        assert freeze_path.read_bytes() == original_bytes
+
+    # Corrupted/downgraded freeze schema on disk must fail closed
+    downgraded = dict(freeze_doc)
+    downgraded["schema"] = "bayn.open-microstructure.freeze.v2"
+    freeze_path.write_text(json.dumps(downgraded))
+    with pytest.raises(FileExistsError, match="different decision"):
+        run_study(
+            open_1m_path=p1,
+            core_5m_path=p5,
+            out_dir=out_dir,
+            discovery_end="2021-06-30",
+            validation_start="2021-07-01",
+            n_eff=8,
+            seed=49,
+            verify_causality=False,
+            arms=subset,
+            unconstrained_diagnostic_arms=(),
+            panel_loader=synth_loader,
+        )
