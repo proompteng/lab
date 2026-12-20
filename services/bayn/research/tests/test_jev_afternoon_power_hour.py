@@ -223,23 +223,33 @@ def test_execution_price_notional_cap_enforced_when_sip_exceeds_iex() -> None:
     assert all(leg.notional <= min(session.opening_equity * 0.50, 117_000.0) for leg in res.legs)
 
 
-def test_missing_flatten_bar_never_backdates_exit() -> None:
+@pytest.mark.parametrize("minute", [335, 384])
+@pytest.mark.parametrize("missing", [True, False])
+def test_incomplete_stop_evidence_invalidates_replay(minute: int, missing: bool) -> None:
     session = _make_divergent_session(volume=50_000.0)
     history = _uniform_history()
-    sip_copy = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
-    # Remove scheduled flatten bar 384 -> must fill forward at 385 (TIME_DELAYED), never backdate to 383.
-    for sym in _SYMS:
-        del sip_copy[sym][384]
-    res = simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
-    assert len(res.legs) == 4
-    assert all(leg.exit_minute == 385 and leg.exit_reason == "TIME_DELAYED" for leg in res.legs)
+    policy = replace(POWER_HOUR_V6_SCALE_POLICY, protective_stop_bps=250.0)
+    symbol = select_power_hour_targets(session, history, 330, policy)[0].symbol
+    sip = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
+    if missing:
+        del sip[symbol][minute]
+    else:
+        sip[symbol][minute] = replace(sip[symbol][minute], low=float("nan"))
+    sip[symbol][385] = replace(sip[symbol][385], open=90.0, low=89.0)
+    with pytest.raises(ValueError, match=f"Incomplete stop evidence for {symbol} .* minute {minute}"):
+        simulate_session(replace(session, sip_bars=sip), history, policy)
 
-    # Remove all bars from 384 through close -> fail loudly rather than backdating.
+
+def test_missing_flatten_bar_never_substitutes_a_later_close() -> None:
+    session = _make_divergent_session(volume=50_000.0)
+    history = _uniform_history()
+    sip = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
     for sym in _SYMS:
-        for m in range(385, 390):
-            sip_copy[sym].pop(m, None)
+        del sip[sym][384]
     with pytest.raises(ValueError, match="Missing flatten bar"):
-        simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
+        simulate_session(
+            replace(session, sip_bars=sip), history, replace(POWER_HOUR_V6_SCALE_POLICY, protective_stop_bps=None)
+        )
 
 
 def test_scheduled_session_minutes_ignores_missing_final_bar(tmp_path: Path) -> None:

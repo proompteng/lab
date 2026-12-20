@@ -580,8 +580,8 @@ def simulate_session(
             stop_price = entry_price * (1.0 - side * policy.protective_stop_bps / _BPS_SCALE)
             for m in range(exec_entry_minute, exit_minute + 1):
                 bar = bars.get(m)
-                if bar is None or not math.isfinite(bar.open):
-                    continue
+                if bar is None or not (0.0 < bar.low <= bar.open <= bar.high < math.inf):
+                    raise ValueError(f"Incomplete stop evidence for {target.symbol} on {session.date} at minute {m}")
                 if (side == 1 and bar.open <= stop_price) or (side == -1 and bar.open >= stop_price):
                     exit_price = bar.open * (1.0 - side * slip)
                     actual_exit_minute = m
@@ -594,18 +594,11 @@ def simulate_session(
                     break
 
         if exit_price is None:
-            # Causal flatten: try scheduled exit_minute, else strictly forward up to session close (never backdate).
-            for xm in range(exit_minute, session.session_minutes):
-                bar = bars.get(xm)
-                if bar is not None and math.isfinite(bar.close) and bar.close > 0.0:
-                    exit_price = bar.close * (1.0 - side * slip)
-                    actual_exit_minute = xm
-                    exit_reason = "TIME" if xm == exit_minute else "TIME_DELAYED"
-                    break
-            if exit_price is None:
-                raise ValueError(
-                    f"Missing flatten bar for {target.symbol} on {session.date} at/after minute {exit_minute}"
-                )
+            # A later close cannot establish the scheduled fill or uninterrupted stop coverage.
+            flatten = bars.get(exit_minute)
+            if flatten is None or not math.isfinite(flatten.close) or flatten.close <= 0.0:
+                raise ValueError(f"Missing flatten bar for {target.symbol} on {session.date} at minute {exit_minute}")
+            exit_price = flatten.close * (1.0 - side * slip)
 
         gross_pnl = side * (exit_price - entry_price) * shares
         sell_notional = (entry_price if side == -1 else exit_price) * shares
