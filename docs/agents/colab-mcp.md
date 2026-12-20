@@ -88,3 +88,12 @@ runtime creators. The cap cannot coordinate with writers outside this process.
 Kube-router NetworkPolicy matches ports and selectors, not Google hostnames. The gateway pins the
 Google OAuth and Colab HTTPS endpoints and rejects redirects. The existing Agents rollout allow-all
 policy remains in place; TokenReview and owner checks enforce access regardless of that policy.
+
+## OpenResearch
+
+The private dashboard opts in through `COLAB_OPENRESEARCH_ENABLED` on the Colab gateway.
+A dedicated service account projects only the Colab audience. The gateway checks the running Pod UID,
+its ReplicaSet and the live `openresearch/openresearch` Deployment before accepting a call. It uses a
+Pod-specific runtime prefix. All projects on that private machine share this identity. The gateway can
+read the owner chain but cannot list workloads or mount dashboard data. Existing AgentRun ownership
+checks and other MCP gateways are unchanged. See [GPU compute](../../argocd/applications/agents/openresearch/README.md#gpu-compute).

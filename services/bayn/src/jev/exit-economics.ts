@@ -30,14 +30,25 @@ export const JevExitEconomicsRatchetSchema = Schema.Union([
       (ratchet) => ratchet.bufferBps <= ratchet.triggerBps || 'breakeven buffer must not exceed trigger',
     ),
   ),
+  Schema.Struct({
+    kind: Schema.Literal('CLOSE_TRAIL_BPS'),
+    triggerBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+    trailBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  }).check(
+    Schema.makeFilter(
+      (ratchet) => ratchet.trailBps <= ratchet.triggerBps || 'trailing distance must not exceed activation trigger',
+    ),
+  ),
 ])
 export type JevExitEconomicsRatchet = typeof JevExitEconomicsRatchetSchema.Type
 
 export const JevExitEconomicsPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-exit-economics-policy.v1'),
-  targetExtensionMultiplierBps: PositiveIntegerSchema.check(
-    Schema.isGreaterThanOrEqualTo(MIN_TARGET_EXTENSION_BPS),
-    Schema.isLessThanOrEqualTo(MAX_TARGET_EXTENSION_BPS),
+  targetExtensionMultiplierBps: Schema.NullOr(
+    PositiveIntegerSchema.check(
+      Schema.isGreaterThanOrEqualTo(MIN_TARGET_EXTENSION_BPS),
+      Schema.isLessThanOrEqualTo(MAX_TARGET_EXTENSION_BPS),
+    ),
   ),
   maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   flattenBeforeCloseMinutes: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
@@ -167,7 +178,13 @@ export const toDynamicExitPolicy = (
     ratchet:
       decoded.ratchet.kind === 'DISABLED'
         ? { kind: 'DISABLED' }
-        : { kind: 'FIXED_BPS', triggerBps: decoded.ratchet.triggerBps },
+        : decoded.ratchet.kind === 'CLOSE_TRAIL_BPS'
+          ? {
+              kind: 'CLOSE_TRAIL_BPS',
+              triggerBps: decoded.ratchet.triggerBps,
+              trailBps: decoded.ratchet.trailBps,
+            }
+          : { kind: 'FIXED_BPS', triggerBps: decoded.ratchet.triggerBps },
     stall: null,
   }
 }
@@ -201,6 +218,8 @@ export type CausalBracketExitReason =
   | 'STOP_GAP'
   | 'BE_STOP'
   | 'BE_STOP_GAP'
+  | 'TRAIL_STOP'
+  | 'TRAIL_STOP_GAP'
   | 'TARGET'
   | 'TARGET_GAP'
   | 'MAXIMUM_HOLD'
@@ -210,7 +229,7 @@ export interface CausalBracketSimulationResult {
   readonly exitMinute: number
   readonly rawExitPriceMicros: bigint
   readonly slippedExitPriceMicros: bigint
-  readonly extendedTargetPriceMicros: bigint
+  readonly extendedTargetPriceMicros: bigint | null
   readonly finalStopPriceMicros: bigint
   readonly reason: CausalBracketExitReason
   readonly ratcheted: boolean
@@ -314,15 +333,18 @@ export const simulateCausalBracketExit = (
       return yield* fail('Bars must begin with the nonzero-volume entryBarMinute bar')
     }
 
-    const candidateExtended = yield* computeExtendedTargetPriceMicros({
-      symbol,
-      side,
-      referencePriceMicros,
-      originalTargetPriceMicros,
-      multiplierBps: policy.targetExtensionMultiplierBps,
-    })
-    const extendedTargetPriceMicros =
-      direction * (candidateExtended - entryPriceMicros) > 0n ? candidateExtended : originalTargetPriceMicros
+    let extendedTargetPriceMicros: bigint | null = null
+    if (policy.targetExtensionMultiplierBps !== null) {
+      const candidateExtended = yield* computeExtendedTargetPriceMicros({
+        symbol,
+        side,
+        referencePriceMicros,
+        originalTargetPriceMicros,
+        multiplierBps: policy.targetExtensionMultiplierBps,
+      })
+      extendedTargetPriceMicros =
+        direction * (candidateExtended - entryPriceMicros) > 0n ? candidateExtended : originalTargetPriceMicros
+    }
 
     const holdDeadlineMinute = entryBarMinute + policy.maximumHoldingMinutes
     const deadlineMinute = Math.min(holdDeadlineMinute, flattenMinute)
@@ -331,7 +353,12 @@ export const simulateCausalBracketExit = (
 
     let activeStopMicros = initialStopPriceMicros
     let peakFavorableMicros = entryPriceMicros
+    let peakCloseMicros = entryPriceMicros
     let ratcheted = false
+    const ratchetedReason: CausalBracketExitReason =
+      policy.ratchet.kind === 'CLOSE_TRAIL_BPS' ? 'TRAIL_STOP' : 'BE_STOP'
+    const ratchetedGapReason: CausalBracketExitReason =
+      policy.ratchet.kind === 'CLOSE_TRAIL_BPS' ? 'TRAIL_STOP_GAP' : 'BE_STOP_GAP'
 
     const finalize = (
       exitMinute: number,
@@ -369,9 +396,9 @@ export const simulateCausalBracketExit = (
       // 1. Open-of-bar chronology on subsequent bars
       if (bar.minute > entryBarMinute) {
         if (direction * (bar.openMicros - activeStopMicros) <= 0n) {
-          return yield* finalize(bar.minute, bar.openMicros, ratcheted ? 'BE_STOP_GAP' : 'STOP_GAP')
+          return yield* finalize(bar.minute, bar.openMicros, ratcheted ? ratchetedGapReason : 'STOP_GAP')
         }
-        if (direction * (bar.openMicros - extendedTargetPriceMicros) >= 0n) {
+        if (extendedTargetPriceMicros !== null && direction * (bar.openMicros - extendedTargetPriceMicros) >= 0n) {
           return yield* finalize(bar.minute, extendedTargetPriceMicros, 'TARGET_GAP')
         }
         if (bar.minute >= deadlineMinute) {
@@ -382,9 +409,13 @@ export const simulateCausalBracketExit = (
       // 2. Intrabar collision: protective stop takes priority over target
       if (direction * (adverse - activeStopMicros) <= 0n) {
         const gapped = direction * (bar.openMicros - activeStopMicros) <= 0n
-        return yield* finalize(bar.minute, gapped ? bar.openMicros : activeStopMicros, ratcheted ? 'BE_STOP' : 'STOP')
+        return yield* finalize(
+          bar.minute,
+          gapped ? bar.openMicros : activeStopMicros,
+          ratcheted ? ratchetedReason : 'STOP',
+        )
       }
-      if (direction * (favorable - extendedTargetPriceMicros) >= 0n) {
+      if (extendedTargetPriceMicros !== null && direction * (favorable - extendedTargetPriceMicros) >= 0n) {
         return yield* finalize(bar.minute, extendedTargetPriceMicros, 'TARGET')
       }
 
@@ -399,6 +430,9 @@ export const simulateCausalBracketExit = (
       // 4. Causal end-of-bar ratchet update (applies strictly from the next bar onward)
       if (direction * (favorable - peakFavorableMicros) > 0n) {
         peakFavorableMicros = favorable
+      }
+      if (direction * (bar.closeMicros - peakCloseMicros) > 0n) {
+        peakCloseMicros = bar.closeMicros
       }
       if (policy.ratchet.kind === 'FIXED_BPS') {
         const mfe = direction * (peakFavorableMicros - entryPriceMicros)
@@ -415,7 +449,27 @@ export const simulateCausalBracketExit = (
             quantizedCandidate > 0n &&
             direction * (quantizedCandidate - activeStopMicros) > 0n &&
             direction * (bar.closeMicros - quantizedCandidate) > 0n &&
-            direction * (extendedTargetPriceMicros - quantizedCandidate) > 0n
+            (extendedTargetPriceMicros === null || direction * (extendedTargetPriceMicros - quantizedCandidate) > 0n)
+          ) {
+            activeStopMicros = quantizedCandidate
+            ratcheted = true
+          }
+        }
+      } else if (policy.ratchet.kind === 'CLOSE_TRAIL_BPS') {
+        const mfeClose = direction * (peakCloseMicros - entryPriceMicros)
+        if (mfeClose * BPS_SCALE >= entryPriceMicros * BigInt(policy.ratchet.triggerBps)) {
+          const trailOffset = (peakCloseMicros * BigInt(policy.ratchet.trailBps) + BPS_SCALE - 1n) / BPS_SCALE
+          const rawCandidate = peakCloseMicros - direction * trailOffset
+          // Quantize conservatively (LONG DOWN, SHORT UP) so trail distance is never tighter than trailBps.
+          const quantizedCandidate =
+            rawCandidate > 0n
+              ? quantizeInstrumentPriceMicros(symbol, rawCandidate, side === 'LONG' ? 'DOWN' : 'UP')
+              : 0n
+          if (
+            quantizedCandidate > 0n &&
+            direction * (quantizedCandidate - activeStopMicros) > 0n &&
+            direction * (bar.closeMicros - quantizedCandidate) > 0n &&
+            (extendedTargetPriceMicros === null || direction * (extendedTargetPriceMicros - quantizedCandidate) > 0n)
           ) {
             activeStopMicros = quantizedCandidate
             ratcheted = true
@@ -467,5 +521,12 @@ export const jevExitEconomicsCandidates = Object.freeze({
     maximumHoldingMinutes: 385,
     flattenBeforeCloseMinutes: 5,
     ratchet: { kind: 'DISABLED' },
+  }),
+  v53CloseTrail50SessionHold: describeJevExitEconomicsPolicy('v53-close-trail-50bp-session-hold', {
+    schemaVersion,
+    targetExtensionMultiplierBps: null,
+    maximumHoldingMinutes: 385,
+    flattenBeforeCloseMinutes: 5,
+    ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 50, trailBps: 50 },
   }),
 })
