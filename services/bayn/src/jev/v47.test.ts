@@ -9,7 +9,7 @@ import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
-import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
+import { nextEntryWindowReadiness, nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
 import { quantityScale } from '../quantity'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { makeJevStrategyRuntime, supportsConcurrentDisjointPositions } from '../strategy'
@@ -42,6 +42,8 @@ import {
   candidateJevProtocolV51Identity,
   candidateJevProtocolV52Document,
   candidateJevProtocolV52Identity,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV53Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -80,6 +82,17 @@ import {
   v52RiskParityPolicy,
   v52TargetExtensionMultiplierBps,
   v52TradeAnchoredEntryPolicy,
+  v53EntryCutoffMinutesBeforeClose,
+  v53EntryMaxMinutesFromOpen,
+  v53EquityPolicyHash,
+  v53IntradayExecutionModel,
+  v53MaximumGrossWeight,
+  v53MaximumPositions,
+  v53MaximumSymbolWeight,
+  v53PortfolioRiskPolicy,
+  v53RiskParityPolicy,
+  jevEquityEntryCutoffMs,
+  portfolioRiskPolicyForProtocol,
   MacroContextSchema,
 } from './v47-equity-policy'
 
@@ -1838,4 +1851,207 @@ test('v52 concurrent open-risk headroom preserves exact 1-share affordability ac
   const zeroShareEv = nativeJevDecisionEvidence({ observation: zeroShareObs, protocol: decodedV52 })
   const zeroShareTarget = Result.getOrThrow(decideJevEntry(zeroShareEv))
   expect(zeroShareTarget.selectedSymbols).toEqual([])
+})
+
+test('v53 W2 protocol preserves locked v52 identity, fixes Christmas Eve half-day CycleWindow and post-noon management, and halts post-noon entry inference', () => {
+  // v52 remains byte-for-byte immutable after live PAPER activation.
+  expect(candidateJevProtocolV52Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v52',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    equityPolicyHash: '25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f',
+    parameterHash: 'b85d4ed5a22e21c76a984ee5de151c73b2debabd56c67c42de7200e8026cbfee',
+    protocolHash: 'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40',
+  })
+
+  // v53 W2 identity and risk-parity/portfolio sizing limits.
+  const decodedV53 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV53Document))
+  expect(candidateJevProtocolV53Identity).toEqual({
+    schemaVersion: 'bayn.jev.protocol.v53',
+    behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+    equityPolicyHash: v53EquityPolicyHash,
+    parameterHash: '85b795f8ee857e5177ec03cf40cdbb60774a99b20276dc28a9a41f196385c5cd',
+    protocolHash: 'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1',
+  })
+  expect(decodedV53.maximumPositions).toBe(v53MaximumPositions)
+  expect(decodedV53.maximumGrossWeight).toBe(v53MaximumGrossWeight)
+  expect(decodedV53.maximumSymbolWeight).toBe(v53MaximumSymbolWeight)
+  expect(decodedV53.entryCutoffMinutesBeforeClose).toBe(v53EntryCutoffMinutesBeforeClose)
+  expect(decodedV53.entryMaxMinutesFromOpen).toBe(v53EntryMaxMinutesFromOpen)
+  expect(decodedV53.executionModel).toEqual(v53IntradayExecutionModel)
+  expect(decodedV53.candidateSymbols).toContain('MU')
+  expect(decodedV53.candidateSymbols).toHaveLength(17)
+  expect(equityRiskParityMode(decodedV53)).toEqual({ mode: 'risk-parity', policy: v53RiskParityPolicy })
+  expect(portfolioRiskPolicyForProtocol(decodedV53)).toEqual(v53PortfolioRiskPolicy)
+  expect(bePolicyForProtocol(decodedV53)).toEqual(v52Be20Policy)
+  expect(protectiveStopLimitSlippageBps(decodedV53)).toBe(v51ProtectiveStopLimitSlippageBps)
+  expect(targetExtensionMultiplierBpsForProtocol(decodedV53)).toBe(v52TargetExtensionMultiplierBps)
+  expect(tradeAnchoredEntryPolicyForProtocol(decodedV53)).toEqual(v52TradeAnchoredEntryPolicy)
+
+  // Schema rejects mismatched entryMaxMinutesFromOpen on v53 or extraneous field on v52.
+  expect(
+    Result.isFailure(decodeJevProtocol({ ...candidateJevProtocolV53Document, entryMaxMinutesFromOpen: undefined })),
+  ).toBe(true)
+  expect(
+    Result.isFailure(decodeJevProtocol({ ...candidateJevProtocolV52Document, entryMaxMinutesFromOpen: 150 })),
+  ).toBe(true)
+
+  // Christmas Eve 2026-12-24 210-minute early-close session (09:30–13:00 ET = 14:30–18:00 UTC):
+  // v53 builds a valid CycleWindow (submissionCutoffAt = 12:55 ET) whereas v52's 240m close-anchored cutoff precedes openAt.
+  const baseCalendar = nativeJevFixture(
+    JevPurpose.Entry,
+    '2026-09-04T14:35:02.000Z',
+    undefined,
+    candidateJevProtocolV53Document,
+  ).snapshot.manifest.calendar
+  if (baseCalendar.schemaVersion !== 'bayn.alpaca-market-calendar-observation.v2') {
+    throw new Error('Expected equity calendar fixture')
+  }
+  const christmasEveCalendar = {
+    ...baseCalendar,
+    sessions: [
+      {
+        date: '2026-12-24' as const,
+        openAt: '2026-12-24T14:30:00.000Z',
+        closeAt: '2026-12-24T18:00:00.000Z',
+      },
+    ],
+    providerSessions: [
+      {
+        date: '2026-12-24' as const,
+        regularOpenAt: '2026-12-24T14:30:00.000Z',
+        regularCloseAt: '2026-12-24T18:00:00.000Z',
+        sessionOpenAt: '2026-12-24T13:00:00.000Z',
+        sessionCloseAt: '2026-12-24T18:00:00.000Z',
+      },
+    ],
+  }
+  const halfDaySession = christmasEveCalendar.sessions[0]!
+  expect(jevEquityEntryCutoffMs(decodedV53, halfDaySession)).toBe(Date.parse('2026-12-24T17:00:00.000Z'))
+  const v53Policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV53.executionModel))
+  const v53HalfDayDraft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: 'b'.repeat(64),
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV53Identity.protocolHash,
+        accountId: 'test-account',
+        executionPolicy: v53Policy,
+      },
+      christmasEveCalendar,
+      halfDaySession,
+    ),
+  )
+  const v53HalfDayCycle = {
+    schemaVersion: 'bayn.autonomous-cycle.v4' as const,
+    identity: v53HalfDayDraft.identity,
+    window: v53HalfDayDraft.window,
+  }
+  expect(v53HalfDayCycle.window.submissionCutoffAt).toBe('2026-12-24T17:55:00.000Z')
+
+  // 11:59:02 ET Entry admitted on Christmas Eve; 12:00:00 ET Entry held until 12:55 ET; 12:30:02 ET Manage admitted!
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(
+        v53HalfDayCycle,
+        decodedV53,
+        christmasEveCalendar,
+        '2026-12-24T16:59:02.000Z',
+        JevPurpose.Entry,
+      ),
+    ),
+  ).toBe(true)
+  const noonEntry = jevObservationQuery(
+    v53HalfDayCycle,
+    decodedV53,
+    christmasEveCalendar,
+    '2026-12-24T17:00:00.000Z',
+    JevPurpose.Entry,
+  )
+  expect(Result.isFailure(noonEntry)).toBe(true)
+  if (Result.isFailure(noonEntry)) {
+    expect(noonEntry.failure._tag).toBe('JevAwaitingEvidence')
+    expect('availableAt' in noonEntry.failure ? noonEntry.failure.availableAt : undefined).toBe(
+      '2026-12-24T17:55:00.000Z',
+    )
+  }
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(
+        v53HalfDayCycle,
+        decodedV53,
+        christmasEveCalendar,
+        '2026-12-24T17:30:02.000Z',
+        JevPurpose.Manage,
+      ),
+    ),
+  ).toBe(true)
+
+  // Extended-hours envelope (08:00 ET openAt vs 09:30 ET regularOpenAt) still anchors 150m strictly on 09:30 ET (= 12:00 ET, not 10:30 ET!).
+  const extendedRegularCalendar = {
+    ...baseCalendar,
+    sessions: [
+      {
+        date: '2026-12-21' as const,
+        openAt: '2026-12-21T13:00:00.000Z',
+        closeAt: '2026-12-21T21:00:00.000Z',
+      },
+    ],
+    providerSessions: [
+      {
+        date: '2026-12-21' as const,
+        regularOpenAt: '2026-12-21T14:30:00.000Z',
+        regularCloseAt: '2026-12-21T21:00:00.000Z',
+        sessionOpenAt: '2026-12-21T13:00:00.000Z',
+        sessionCloseAt: '2026-12-21T21:00:00.000Z',
+      },
+    ],
+  }
+  const extendedSession = extendedRegularCalendar.sessions[0]!
+  const extendedDraft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: 'c'.repeat(64),
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV53Identity.protocolHash,
+        accountId: 'test-account',
+        executionPolicy: v53Policy,
+      },
+      extendedRegularCalendar,
+      extendedSession,
+    ),
+  )
+  const extendedCycle = {
+    schemaVersion: 'bayn.autonomous-cycle.v4' as const,
+    identity: extendedDraft.identity,
+    window: extendedDraft.window,
+  }
+  // 11:00 ET (16:00 UTC) must STILL be admitted for Entry (would be wrongly blocked if anchored on 08:00 ET + 150m = 10:30 ET!).
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(
+        extendedCycle,
+        decodedV53,
+        extendedRegularCalendar,
+        '2026-12-21T16:00:02.000Z',
+        JevPurpose.Entry,
+      ),
+    ),
+  ).toBe(true)
+  // 12:00 ET (17:00 UTC) nextEntryWindowReadiness holds until close - 5m (20:55 UTC) without post-noon cycle churn.
+  const pmReadiness = Effect.runSync(
+    nextEntryWindowReadiness(extendedCycle.identity.cycleId, decodedV53, {
+      sessionDate: '2026-12-21',
+      calendar: extendedRegularCalendar,
+      observedAt: '2026-12-21T17:00:00.000Z',
+    }).pipe(
+      Effect.provideService(CandidateObservationStore, {
+        record: () => Effect.die('unused'),
+        latestJevWindowEnd: () => Effect.succeed(Option.none()),
+      }),
+    ),
+  )
+  expect(Option.isSome(pmReadiness)).toBe(true)
+  if (Option.isSome(pmReadiness)) {
+    expect(pmReadiness.value.availableAt).toBe('2026-12-21T20:55:00.000Z')
+  }
 })

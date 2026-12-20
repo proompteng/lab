@@ -1,4 +1,4 @@
-import { isJevProtocolV52, usesTimedAlphaFilter } from './jev/protocol-features'
+import { isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
 import { equityRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
@@ -1484,7 +1484,11 @@ const reconstructProposedPositionSequence = (
 }
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
-  if (protocol.schemaVersion !== 'bayn.jev.protocol.v52' && protocol.schemaVersion !== 'bayn.jev.protocol.v50')
+  if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
+    protocol.schemaVersion !== 'bayn.jev.protocol.v50'
+  )
     return false
   const parameters = canonicalHashV1Result(protocol)
   const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
@@ -1591,7 +1595,7 @@ const jevEntryEvidenceIssues = (
       !isIntradayAlphaTarget(target) &&
       usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
-    const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52(observation.protocol)
+    const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52OrNewer(observation.protocol)
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
       askPriceMicros: plannerInput.referencePrices.askPriceMicros,
