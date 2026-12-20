@@ -29,6 +29,7 @@ import {
 import {
   intradayAlphaStrategyIdentity,
   makeIntradayAlphaPolicy,
+  makeIntradayAlphaV4Policy,
   makePureEtfPolicy,
   type IntradayAlphaPolicyMaterial,
 } from './strategy/intraday-alpha/policy'
@@ -1829,6 +1830,10 @@ const jevExitEvidenceIssues = (
         ) ||
         intradayAlphaProtocolIdentityMatches(
           makePureEtfPolicy(evidence.protocol),
+          document.bindings.strategyProtocolHash,
+        ) ||
+        intradayAlphaProtocolIdentityMatches(
+          makeIntradayAlphaV4Policy(evidence.protocol),
           document.bindings.strategyProtocolHash,
         )) ||
     target.cycleId !== document.bindings.cycleId ||

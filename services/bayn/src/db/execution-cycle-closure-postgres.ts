@@ -5,6 +5,7 @@ import { executionCloseRecoveryExpiry, isContinuousMarket, regularEquitySessions
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { currentUtcInstant } from '../time'
+import { intradayAlphaV4Definition } from '../strategy/intraday-alpha/policy'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
 import {
@@ -133,12 +134,31 @@ const makeStore = Effect.gen(function* () {
             ? undefined
             : regularEquitySessions(session.calendar).find(({ date }) => date === originalTarget.sessionDate)
         const predecessor = Option.getOrElse(yield* readLatestReplanByCycleId(sql, closure.cycleId), () => original)
+        const [entry] = yield* Schema.decodeUnknownEffect(
+          Schema.Array(
+            Schema.Struct({
+              schemaVersion: Schema.NullOr(Schema.String),
+              phase: Schema.NullOr(Schema.String),
+            }),
+          ),
+        )(
+          yield* sql`
+            SELECT document #>> '{strategyDecision,schemaVersion}' AS "schemaVersion",
+              document #>> '{strategyDecision,phase}' AS phase
+            FROM autonomous_cycle_shadow_decisions
+            WHERE cycle_id = ${closure.cycleId} AND decision_hash = ${closure.entryDecisionHash}
+          `,
+        )
+        const flattenLeadMs =
+          entry?.schemaVersion === 'bayn.intraday-alpha-target.v4' && entry.phase === 'NOISE_AREA_TREND'
+            ? intradayAlphaV4Definition.noiseArea.flattenBeforeCloseMinutes * 60_000
+            : 120_000
         if (
           target?.schemaVersion !== 'bayn.execution-flat-target.v1' ||
           originalTarget.evidence.portfolio.purpose !== 'MANAGE' ||
           originalTarget.evidence.portfolio.managedSymbol === undefined ||
           regular === undefined ||
-          Date.parse(closure.createdAt) < Date.parse(regular.closeAt) - 120_000 ||
+          Date.parse(closure.createdAt) < Date.parse(regular.closeAt) - flattenLeadMs ||
           closure.entryDecisionHash !== original.entryDecisionHash ||
           closure.document.replanGenerationHash !== predecessor.contentHash ||
           closure.createdAt <= predecessor.createdAt

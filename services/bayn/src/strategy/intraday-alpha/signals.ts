@@ -499,7 +499,8 @@ export const extractIntradayAlphaCandidates = (input: {
         )
         if (
           stats === null ||
-          (pureEtf && Date.parse(stats.bars[0]?.eventAt ?? '') !== initialContext.sessionOpenMs) ||
+          ((pureEtf || isIntradayAlphaV4Policy(input.policy)) &&
+            Date.parse(stats.bars[0]?.eventAt ?? '') !== initialContext.sessionOpenMs) ||
           countRecentBars(stats.bars, initialContext.rangeEndMs, 15) < input.policy.noiseArea.minimumRecent15MinBars
         )
           continue
@@ -517,8 +518,9 @@ export const extractIntradayAlphaCandidates = (input: {
           input.policy.noiseArea.maximumStopBps,
         )
         const relVwapDevBps = stats.vwapDevBps - spy.vwapDevBps
+        const requirePositiveSwing = pureEtf || isIntradayAlphaV4Policy(input.policy)
 
-        if ((!pureEtf || avgSwing > 0) && close > upperBand && (pureEtf || close > stats.sessionVwap)) {
+        if ((!requirePositiveSwing || avgSwing > 0) && close > upperBand && (pureEtf || close > stats.sessionVwap)) {
           longPool.push({
             symbol,
             setup: IntradayAlphaSetup.NoiseAreaLong,
@@ -537,7 +539,7 @@ export const extractIntradayAlphaCandidates = (input: {
           })
         } else if (
           canShort(symbol) &&
-          (!pureEtf || avgSwing > 0) &&
+          (!requirePositiveSwing || avgSwing > 0) &&
           close < lowerBand &&
           (pureEtf || close < stats.sessionVwap)
         ) {
@@ -669,6 +671,7 @@ const extractEquityAlphaCandidates = (input: {
       )
       if (
         stats === null ||
+        Date.parse(stats.bars[0]?.eventAt ?? '') !== context.sessionOpenMs ||
         stats.sessionOpenPrice <= 0 ||
         stats.bars.length < rev.minimumSessionBars ||
         countRecentBars(stats.bars, context.rangeEndMs, 15) < rev.minimumRecent15MinBars

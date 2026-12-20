@@ -11,7 +11,7 @@ import { EntryInferenceJournal } from '../jev/entry-inference'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
-import { loadPureEtfPolicy } from '../strategy'
+import { loadIntradayAlphaV4Policy, loadPureEtfPolicy } from '../strategy'
 import { makeIntradayAlphaRuntime } from './strategy'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio } from '../strategy/intraday-alpha/test-support'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
@@ -42,34 +42,48 @@ const run = async (
     readonly failRelease?: boolean
     readonly preparedBaseline?: 'early' | 'late-before-admission'
     readonly pureEtf?: boolean
+    readonly alphaV4?: boolean
   } = {},
 ) => {
   const retained = alphaReplayBaselineFixture()
-  const binding = options.pureEtf
+  const binding = options.alphaV4
     ? Result.getOrThrow(
         makeResearchStrategyBinding({
-          engine: ResearchStrategyEngine.PureEtf,
-          parameters: Result.getOrThrow(loadPureEtfPolicy()),
+          engine: ResearchStrategyEngine.IntradayAlphaV4,
+          parameters: Result.getOrThrow(loadIntradayAlphaV4Policy()),
         }),
       )
-    : retained.binding
+    : options.pureEtf
+      ? Result.getOrThrow(
+          makeResearchStrategyBinding({
+            engine: ResearchStrategyEngine.PureEtf,
+            parameters: Result.getOrThrow(loadPureEtfPolicy()),
+          }),
+        )
+      : retained.binding
   if (!isAlphaBinding(binding)) throw new Error('Missing alpha policy')
   const input = makeAlphaStreamingSnapshot(
-    options.pureEtf
+    options.alphaV4
       ? {
-          pureEtf: true,
+          policy: binding.parameters,
           minutesFromOpen: 30,
           profiles: { QQQ: { basePrice: 500, endReturnBps: 200 }, SMH: { basePrice: 250, endReturnBps: 180 } },
         }
-      : {
-          minutesFromOpen: 121,
-          profiles: {
-            COHR: { basePrice: 100, endReturnBps: -350 },
-            LITE: { basePrice: 90, endReturnBps: -280 },
-            MU: { basePrice: 80, endReturnBps: 250 },
-            SNDK: { basePrice: 60, endReturnBps: 340 },
+      : options.pureEtf
+        ? {
+            pureEtf: true,
+            minutesFromOpen: 30,
+            profiles: { QQQ: { basePrice: 500, endReturnBps: 200 }, SMH: { basePrice: 250, endReturnBps: 180 } },
+          }
+        : {
+            minutesFromOpen: 121,
+            profiles: {
+              COHR: { basePrice: 100, endReturnBps: -350 },
+              LITE: { basePrice: 90, endReturnBps: -280 },
+              MU: { basePrice: 80, endReturnBps: 250 },
+              SNDK: { basePrice: 60, endReturnBps: 340 },
+            },
           },
-        },
   )
   const runId = 'f'.repeat(64)
   const portfolio = makeFlatAlphaPortfolio(input.observedAt, '100000000000', '100000000000', `replay-${runId}`)
@@ -247,6 +261,36 @@ test('Pure ETF replay selects the half-hour baseline and verifies the resulting 
   const commandIssuedAt = replay.baselineCuts[0]
   if (preparation === undefined || observed === undefined || use === undefined || commandIssuedAt === undefined)
     throw new Error('Missing replay baseline evidence')
+  const row = Schema.decodeUnknownSync(PreparedReplayAlphaObservationSchema)({
+    contentHash: observed.contentHash,
+    payload: observed.payload,
+    baselineUse: { ...use, commandIssuedAt },
+  })
+  const evidence = {
+    binding: replay.binding,
+    preparations: [preparation],
+    observations: [row],
+    baselineGaps: [],
+    decisions: [],
+    runId: replay.runId,
+  }
+  expect(Result.getOrThrow(verifyPreparedReplayAlphaEvidence(evidence))).toHaveLength(1)
+  const late = { ...preparation, availableAt: new Date(Date.parse(commandIssuedAt) + 1).toISOString() }
+  expect(Result.isFailure(verifyPreparedReplayAlphaEvidence({ ...evidence, preparations: [late] }))).toBe(true)
+})
+
+test('IntradayAlphaV4 replay selects prepared baseline, emits v4 target, and rejects late baseline', async () => {
+  const replay = await run({ alphaV4: true, preparedBaseline: 'early' })
+  const decision = Result.getOrThrow(replay.result).decision
+  if (decision.schemaVersion !== 'bayn.intraday-alpha-target.v4') throw new Error('Missing v4 decision')
+  expect(decision.selectedSymbols).toEqual(['QQQ', 'SMH'])
+  const preparation = replay.preparation?.source
+  const observed = replay.recorded[0]
+  const use = replay.uses[0]
+  const commandIssuedAt = replay.baselineCuts[0]
+  if (preparation === undefined || observed === undefined || use === undefined || commandIssuedAt === undefined)
+    throw new Error('Missing v4 replay baseline evidence')
+  expect(observed.payload.schemaVersion).toBe('bayn.intraday-alpha-observation.v4')
   const row = Schema.decodeUnknownSync(PreparedReplayAlphaObservationSchema)({
     contentHash: observed.contentHash,
     payload: observed.payload,

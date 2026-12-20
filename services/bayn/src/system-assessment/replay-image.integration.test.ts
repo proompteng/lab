@@ -38,6 +38,8 @@ test.each([
   [JevResearchPolicy.Incumbent, ResearchStrategyEngine.IntradayAlpha],
   [JevResearchPolicy.Candidate, ResearchStrategyEngine.PureEtf],
   [JevResearchPolicy.Incumbent, ResearchStrategyEngine.PureEtf],
+  [JevResearchPolicy.Candidate, ResearchStrategyEngine.IntradayAlphaV4],
+  [JevResearchPolicy.Incumbent, ResearchStrategyEngine.IntradayAlphaV4],
 ] as const)('explicit alpha %s / %s binds its complete engine independently from a legacy Jev role', (role, engine) => {
   const entries = Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayStrategyManifest))
   const alpha = entries.find((entry) => entry.engine === engine)
@@ -104,6 +106,68 @@ test.each([
     nativeReplayPolicies: Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayPolicyManifest)),
   })
   expect(Result.isFailure(bindReplayImagePolicy(oldReceipt, labels, policy))).toBe(true)
+})
+
+test('legacy 5-engine dependency receipt without v4 remains valid while a 5-engine receipt containing v4 fails closed', () => {
+  const entries = Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayStrategyManifest))
+  const pureEtf = entries.find((entry) => entry.engine === ResearchStrategyEngine.PureEtf)
+  const alphaV4 = entries.find((entry) => entry.engine === ResearchStrategyEngine.IntradayAlphaV4)
+  const registered = nativeRegistrationFixture(registrationFixture()).policies.find(
+    (entry) => entry.policy === JevResearchPolicy.Candidate,
+  )
+  if (pureEtf === undefined || alphaV4 === undefined || registered === undefined)
+    throw new Error('Missing native fixture')
+  const legacyEntries = entries.filter((entry) => entry.engine !== ResearchStrategyEngine.IntradayAlphaV4)
+  const legacyReceipt = Schema.decodeUnknownSync(JevCompilerDependencyReceiptV5Schema)({
+    schemaVersion: 'bayn.jev-compiler-dependencies.v5',
+    sourceRevision: registered.sourceRevision,
+    bunVersion: '1.4.2',
+    files: {},
+    controlFiles: {},
+    compilerFiles: {},
+    applicationStrategyBinding: pureEtf,
+    compiledReplayStrategies: legacyEntries,
+  })
+  const v3Labels = {
+    'proompteng.ai/bayn.strategy-behavior-hash': pureEtf.strategy.behaviorHash,
+    'proompteng.ai/bayn.strategy-parameter-hash': pureEtf.strategy.parameterHash,
+    'proompteng.ai/bayn.strategy-protocol-hash': pureEtf.protocolHash,
+  }
+  const v3Policy = {
+    ...registered,
+    strategyBinding: pureEtf,
+    strategyHash: pureEtf.strategy.behaviorHash,
+    parametersHash: pureEtf.strategy.parameterHash,
+    protocolHash: pureEtf.protocolHash,
+  }
+  expect(legacyEntries).toHaveLength(5)
+  expect(Result.isSuccess(bindReplayImagePolicy(legacyReceipt, v3Labels, v3Policy))).toBe(true)
+
+  const truncatedV4Entries = entries.filter((entry) => entry.engine !== ResearchStrategyEngine.RepeatedMomentum)
+  expect(truncatedV4Entries).toHaveLength(5)
+  const truncatedV4Receipt = Schema.decodeUnknownSync(JevCompilerDependencyReceiptV5Schema)({
+    schemaVersion: 'bayn.jev-compiler-dependencies.v5',
+    sourceRevision: registered.sourceRevision,
+    bunVersion: '1.4.2',
+    files: {},
+    controlFiles: {},
+    compilerFiles: {},
+    applicationStrategyBinding: alphaV4,
+    compiledReplayStrategies: truncatedV4Entries,
+  })
+  const v4Labels = {
+    'proompteng.ai/bayn.strategy-behavior-hash': alphaV4.strategy.behaviorHash,
+    'proompteng.ai/bayn.strategy-parameter-hash': alphaV4.strategy.parameterHash,
+    'proompteng.ai/bayn.strategy-protocol-hash': alphaV4.protocolHash,
+  }
+  const v4Policy = {
+    ...registered,
+    strategyBinding: alphaV4,
+    strategyHash: alphaV4.strategy.behaviorHash,
+    parametersHash: alphaV4.strategy.parameterHash,
+    protocolHash: alphaV4.protocolHash,
+  }
+  expect(Result.isFailure(bindReplayImagePolicy(truncatedV4Receipt, v4Labels, v4Policy))).toBe(true)
 })
 
 test('the rebuilt frozen control binds its own compiler, original source tree and all registered policy material', () => {
