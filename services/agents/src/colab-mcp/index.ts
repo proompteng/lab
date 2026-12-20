@@ -15,7 +15,7 @@ const reaper = createColabRuntimeReaper(upstream, kube)
 const handle = createColabGatewayHandler({
   verify: createColabIdentityVerifier(
     resolveMcpRunnerBindings(config.namespace, config.serviceAccountsByProvider, config.additionalRunnerBindings),
-    config.allowOpenResearch,
+    config.deployments,
     kube,
   ),
   rememberOwner: reaper.rememberOwner,

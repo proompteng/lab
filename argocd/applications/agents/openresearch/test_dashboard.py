@@ -27,12 +27,16 @@ def test_direct_dashboard():
     assert app["command"][:2] == ["/bin/bash", "-ec"]
     assert app["command"][2].splitlines() == [
         'export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"',
-        "agy mcp add agents-shell /usr/local/bin/agents-shell-mcp-bridge",
-        "codex mcp add agents-shell -- /usr/local/bin/agents-shell-mcp-bridge",
+        "bridge=(/usr/local/bin/agents-shell-mcp-bridge http://agents-shell.agents.svc.cluster.local/mcp /var/run/secrets/agents-shell/token)",
+        'agy mcp add agents-shell "${bridge[@]}"',
+        'codex mcp add agents-shell -- "${bridge[@]}"',
         'exec "$@"',
     ]
     assert app["command"][3:] == ["--"]
-    assert app["readinessProbe"]["httpGet"] == {"path": "/api/health", "port": "dashboard"}
+    assert app["readinessProbe"]["httpGet"] == {
+        "path": "/api/health",
+        "port": "dashboard",
+    }
     assert app["readinessProbe"]["timeoutSeconds"] == 12
     assert app["resources"]["limits"]["cpu"] == "8"
     assert app["resources"]["requests"]["memory"] == "4Gi"
@@ -155,16 +159,25 @@ def test_scoped_compute_and_shell_projections_and_network():
             "name": "agents-colab-mcp-gateway",
         }
     ]
-    projections = {v["name"]: v["projected"] for v in pod["volumes"] if "projected" in v}
+    projections = {
+        v["name"]: v["projected"] for v in pod["volumes"] if "projected" in v
+    }
     assert set(projections) == {"colab", "agents-shell"}
-    for name, target in [("colab", "agents-colab-mcp"), ("agents-shell", "agents-shell")]:
-        audience = "colab-mcp" if name == "colab" else name
+    for name, target in [
+        ("colab", "agents-colab-mcp"),
+        ("agents-shell", "agents-shell"),
+    ]:
+        audience = (
+            "agents.proompteng.ai/colab-mcp"
+            if name == "colab"
+            else "https://agents-shell.proompteng.ai"
+        )
         assert projections[name] == {
             "defaultMode": 0o440,
             "sources": [
                 {
                     "serviceAccountToken": {
-                        "audience": f"agents.proompteng.ai/{audience}",
+                        "audience": audience,
                         "expirationSeconds": 3600,
                         "path": "token",
                     }
@@ -188,7 +201,10 @@ def test_scoped_compute_and_shell_projections_and_network():
     shell, _ = yaml.safe_load_all(
         (ROOT.parent / "agents-shell-openwebui-networkpolicy.yaml").read_text()
     )
-    assert shell["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "agents-shell"
+    assert (
+        shell["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"]
+        == "agents-shell"
+    )
 
     def peer(name, destination):
         return {
