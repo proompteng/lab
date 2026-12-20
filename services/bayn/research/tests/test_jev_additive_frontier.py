@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from bayn_research.jev.additive_frontier import (
     FROZEN_SCREENS,
     MICROS_PER_DOLLAR,
