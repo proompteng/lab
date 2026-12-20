@@ -2,12 +2,8 @@ import { createHash } from 'node:crypto'
 import { open, writeFile } from 'node:fs/promises'
 
 import { NodeRuntime } from '@effect/platform-node'
-import { Config, Data, Effect, Result, Schema } from 'effect'
+import { Data, Effect, Schema } from 'effect'
 
-import { Profile, universe as macroUniverse } from '@/src/strategy/macro-etf-core/policy'
-import { replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
-import { start } from '@/tools/multi-account-daily-sleeves/walk-forward'
-import { replayCashV3 } from '@/tools/multi-account-daily-sleeves/walk-forward-v3'
 import { loadDevelopment, loadHoldout, sources, withArchive } from '@/tools/noise-area-study-data'
 import { baskets, capital, createReplay, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
 import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
@@ -15,7 +11,32 @@ import { normalizeResearchCalendar, requireAlignedSessions } from '@/tools/resea
 import { type ArchiveReader, countArchiveLines, type GzipReceipt, withS3Archive } from '@/tools/research-lib/s3-archive'
 import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'
 import { decodeUniverse } from '@/tools/research/factors/clean-factors-data'
-import { closeEvidence, type DailyFrame } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
+
+const coreEtfRoster = [
+  'SPY',
+  'QQQ',
+  'IWM',
+  'XLK',
+  'XLF',
+  'XLE',
+  'XLV',
+  'XLI',
+  'XLP',
+  'XLU',
+  'XLY',
+  'XLB',
+  'XLC',
+  'XLRE',
+  'TLT',
+  'IEF',
+  'SHY',
+  'HYG',
+  'LQD',
+  'GLD',
+  'SMH',
+  'SLV',
+  'DBC',
+] as const
 
 const devEnd = splits.validation.last
 const holdoutEnd = splits.holdout.last
@@ -30,7 +51,6 @@ const cryptoReceipt = {
 } satisfies GzipReceipt
 
 type Bar = { open: number; high: number; low: number; close: number; volume: number; vwap: number }
-const macroSet: ReadonlySet<string> = new Set(macroUniverse)
 const equityTimestamp = /^\d{4}-\d{2}-\d{2}T0[45]:00:00Z$/u
 const cryptoTimestamp = /^\d{4}-\d{2}-\d{2}T00:00:00Z$/u
 const cryptoRoster = Schema.decodeUnknownSync(Schema.Struct({ symbols: Schema.Array(Schema.String) }))
@@ -44,13 +64,6 @@ const tipReceipt = {
 } satisfies GzipReceipt
 
 class Alpha14InputsError extends Data.TaggedError('Alpha14InputsError')<{ readonly message: string }> {}
-
-const requireGalactic = Effect.gen(function* () {
-  if (
-    (yield* Config.NonEmptyString('AGENTS_ARTIFACTS_ENDPOINT')) !== 'http://rook-ceph-rgw-objectstore.rook-ceph.svc:80'
-  )
-    return yield* new Alpha14InputsError({ message: 'ALPHA-58 holdout export is restricted to Galactic' })
-})
 
 async function dailyBars(
   archive: ArchiveReader,
@@ -111,22 +124,11 @@ const panel = (
   )
 
 const loadInputs = (
-  phase:
-    | 'dev'
-    | 'sealed'
-    | 'playground'
-    | 'alpha24'
-    | 'alpha28'
-    | 'alpha43'
-    | 'alpha54'
-    | 'alpha56'
-    | 'alpha58-holdout',
+  phase: 'dev' | 'sealed' | 'playground' | 'alpha24' | 'alpha28' | 'alpha43' | 'alpha54' | 'alpha56',
   intradayPath?: string,
 ) =>
   Effect.gen(function* () {
-    const alpha58Holdout = phase === 'alpha58-holdout'
-    const sealed = phase === 'sealed' || alpha58Holdout
-    if (alpha58Holdout) yield* requireGalactic
+    const sealed = phase === 'sealed'
     const playground = phase === 'playground'
     const withCalendarWitness = phase === 'alpha54' || phase === 'alpha56'
     const equityResearch = phase === 'alpha28' || phase === 'alpha43' || withCalendarWitness
@@ -190,7 +192,7 @@ const loadInputs = (
       ].filter(({ date }) => date <= last)
       const { sectorByStock, etfs } = intraday.universe
       // MMC is present in the registered historical roster. ALPHA-14 excludes it to avoid the holdout rename.
-      const includeMmc = playground || equityResearch || alpha58Holdout
+      const includeMmc = playground || equityResearch
       const stocks = [...sectorByStock.keys(), ...(includeMmc ? ['MMC'] : [])].sort()
       const equitySymbols = [...stocks, ...etfs].sort()
       await archive.readJson(`${macro.prefix}/MANIFEST.json`, macro.manifestSha256)
@@ -224,90 +226,40 @@ const loadInputs = (
         calendar,
         [...equity.keys()].sort().map((date) => ({ date })),
       )
-      const frames: DailyFrame[] = calendar.map(({ date, openMs, minutes }) => {
-        const rows = new Map([...(equity.get(date) ?? []), ...(supplement.get(date) ?? [])])
-        const bars = new Map(
-          macroUniverse.flatMap((symbol) => {
-            const bar = rows.get(symbol)
-            const knownGap =
-              (symbol === 'XLC' && date < '2018-06-19') ||
-              (symbol === 'XLRE' && (date === '2016-01-25' || date === '2016-02-16'))
-            if ((bar === undefined) !== knownGap) throw new Error(`Unexpected Macro V3 coverage: ${symbol} ${date}`)
-            return bar === undefined
-              ? []
-              : [[symbol, { open: bar.open, high: bar.high, low: bar.low, close: bar.close }]]
-          }),
-        )
-        if (bars.size !== [...rows.keys()].filter((symbol) => macroSet.has(symbol)).length)
-          throw new Error(`Duplicate Macro V3 inputs: ${date}`)
-        return { date, openAt: openMs, closeAt: openMs + minutes * 60_000, bars }
-      })
-
-      const f4 = new Map(
-        Result.getOrThrow(
-          replayMacroEtfCoreSignals(
-            { schema: 'bayn.macro-etf-core-policy.v1', profile: Profile.F4 },
-            closeEvidence(frames),
-          ),
-        ).map(({ executionDate, weights }) => [executionDate, weights]),
-      )
-      const frozen = frames.map(({ date, bars }) => ({ date, bars, f4: f4.get(date), o1: undefined }))
       const b0 = [...prepare([...intraday.dev.days, ...(intraday.recent?.days ?? [])], baskets.B0)].map((day) => ({
         date: day.date,
         ...createReplay(day)(base),
       }))
-      requireAlignedSessions(frames, b0)
+      requireAlignedSessions(calendar, b0)
       verifyBaseline(b0.slice(0, splits.train.count), 'train')
       verifyBaseline(b0.slice(splits.train.count, intraday.dev.days.length), 'validation')
       if (sealed) verifyBaseline(b0.slice(intraday.dev.days.length), 'holdout')
 
       if (phase === 'alpha24') {
-        const macroRows = (path: ReturnType<typeof replayCashV3>) =>
-          path.map(({ f4, o1, tradedUsd }, i) => {
-            const previous = path[i - 1] ?? start
-            const nav = previous.f4 + previous.o1
-            return [(f4 + o1) / nav - 1, tradedUsd / (2 * nav)]
-          })
         return {
           schemaVersion: 'bayn.alpha24.benchmarks.v1',
           dates: equityDates,
-          costs: ([5, 10] as const).map((bps) => {
-            return {
-              bps,
-              b0: b0.map((row) => {
-                const net = netAt(row, 2 * bps)
-                if (net === null) throw new Error(`Unresolved B0 exit: ${row.date}`)
-                return net / capital
-              }),
-              macro: macroRows(replayCashV3(frames, frozen, bps)),
-              overlay: macroRows(replayCashV3(frames, frozen, bps, { volManaged: true })),
-            }
-          }),
+          costs: ([5, 10] as const).map((bps) => ({
+            bps,
+            b0: b0.map((row) => {
+              const net = netAt(row, 2 * bps)
+              if (net === null) throw new Error(`Unresolved B0 exit: ${row.date}`)
+              return net / capital
+            }),
+            macro: [],
+            overlay: [],
+          })),
         }
       }
 
-      const macroPath = replayCashV3(frames, frozen, 5)
-      const baseline = macroPath.map(({ f4, o1 }, i) => {
-        const prior = macroPath[i - 1] ?? start
-        const netB0 = netAt(b0[i], 10) // netAt takes round-trip bps; the baseline is 5 bp per side.
+      const baseline = b0.map((row, i) => {
+        const netB0 = netAt(row, 10) // netAt takes round-trip bps; the baseline is 5 bp per side.
         if (netB0 === null) throw new Error(`Unresolved B0 exit: ${equityDates[i]}`)
-        return [netB0 / capital, (f4 + o1) / (prior.f4 + prior.o1) - 1]
+        return [netB0 / capital, 0]
       })
-      if (alpha58Holdout) {
-        const symbols = [...stocks, 'SPY', 'SHY']
-        return {
-          schemaVersion: 'bayn.alpha58.holdout-market.v1',
-          dates: equityDates,
-          symbols,
-          bars: panel(equityDates, symbols, equity),
-          baseline,
-        }
-      }
       if (withCalendarWitness) {
         const macroBeta = phase === 'alpha56'
-        // Use the registered cash/rates/sector basket, replacing the two unused
-        // specialty references with the checked DIA and UUP supplements for ALPHA-56.
-        const core = macroUniverse.slice(0, 23)
+        const core = coreEtfRoster
         const etfs = macroBeta ? [...core.filter((symbol) => symbol !== 'SMH' && symbol !== 'SLV'), 'DIA', 'UUP'] : core
         if (
           !intraday.calendarWitness ||
@@ -402,7 +354,6 @@ const loadInputs = (
 NodeRuntime.runMain(
   Effect.gen(function* () {
     const [phase, output, intraday, ...extra] = Bun.argv.slice(2)
-    if (phase === 'alpha58-preflight' && output === undefined) return yield* requireGalactic
     if (
       (phase !== 'dev' &&
         phase !== 'sealed' &&
@@ -411,8 +362,7 @@ NodeRuntime.runMain(
         phase !== 'alpha28' &&
         phase !== 'alpha43' &&
         phase !== 'alpha54' &&
-        phase !== 'alpha56' &&
-        phase !== 'alpha58-holdout') ||
+        phase !== 'alpha56') ||
       output === undefined ||
       output.length === 0 ||
       extra.length > 0 ||
@@ -421,8 +371,7 @@ NodeRuntime.runMain(
         : intraday !== undefined)
     )
       return yield* new Alpha14InputsError({
-        message:
-          'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha54|alpha56|alpha58-holdout <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
+        message: 'Usage: alpha14-inputs.ts dev|sealed|alpha24|alpha43|alpha54|alpha56 <daily-output> OR playground|alpha28 <daily-output> <rth-output>',
       })
     const inputs = yield* loadInputs(phase, intraday)
     yield* Effect.tryPromise(() => writeFile(output, Bun.gzipSync(JSON.stringify(inputs)), { flag: 'wx', mode: 0o600 }))

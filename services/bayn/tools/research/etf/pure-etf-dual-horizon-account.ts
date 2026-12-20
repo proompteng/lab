@@ -1,9 +1,10 @@
 import { elapsedDays } from '@/tools/research-lib/calendar'
-import { borrow, etfs as canaryEtfs, mix, sellFee } from '@/tools/etf-canary-macro-protocol'
-import { executionRule } from '@/tools/etf-canary-macro-signals'
-import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
 import { etfs, type DailyFrame } from '@/tools/research/etf/pure-etf-dual-horizon-data'
 import { noiseRosters, type NoiseId, type NoiseOrder } from '@/tools/research/etf/pure-etf-dual-horizon-noise'
+import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+
+const sellFee = 0.21 / 10_000
+const borrow = 0.015
 
 export const initialEquity = 100_000
 export const costs = [1, 2, 5, 10] as const
@@ -12,14 +13,11 @@ export const carries = ['SHY', 'zero'] as const
 export type Mode = (typeof modes)[number]
 export type Carry = (typeof carries)[number]
 export type Cost = (typeof costs)[number]
-export type Mix = { O1: number; O2: number; noise?: NoiseId; intraday: number }
+export type Mix = { O2: number; noise?: NoiseId; intraday: number }
 export const mixes = {
-  M1: { O1: 1, O2: 0, intraday: 0 },
-  M2: { O1: 0, O2: 0, noise: 'I1', intraday: 1 },
-  M3: { O1: 0, O2: 0, noise: 'I2', intraday: 1 },
-  M4: { O1: 1, O2: 0, noise: 'I1', intraday: 0.5 },
-  M5: { O1: 1, O2: 0, noise: 'I1', intraday: 1 },
-  M6: { O1: 0.5, O2: 0.5, noise: 'I2', intraday: 0.5 },
+  M2: { O2: 0, noise: 'I1', intraday: 1 },
+  M3: { O2: 0, noise: 'I2', intraday: 1 },
+  M6: { O2: 0.5, noise: 'I2', intraday: 0.5 },
 } as const satisfies Record<string, Mix>
 
 const overnightUsd = 150_000
@@ -29,17 +27,15 @@ const weightEpsilon = 1e-12
 const rate = 0.065
 const halfSpread = (bp: Cost) => bp / 20_000
 const worstEntryMultiplier = 1 + halfSpread(10)
-const canaryIndex = etfs.map((symbol) => canaryEtfs.findIndex((name) => name === symbol))
 const premiaIndex = etfs.map((symbol) => premiaEtfs.findIndex((name) => name === symbol))
 const shy = etfs.indexOf('SHY')
 const flat = () => new Float64Array(etfs.length)
 const gross = (values: Float64Array) => values.reduce((sum, v) => sum + Math.abs(v), 0)
 
-type Positions = { o1: Float64Array; o2: Float64Array; shy: number }
-const empty = (): Positions => ({ o1: flat(), o2: flat(), shy: 0 })
-const net = (p: Positions) => p.o1.map((v, i) => v + p.o2[i] + (i === shy ? p.shy : 0))
-const scale = ({ o1, o2, shy }: Positions, fraction: number): Positions => ({
-  o1: o1.map((v) => v * fraction),
+type Positions = { o2: Float64Array; shy: number }
+const empty = (): Positions => ({ o2: flat(), shy: 0 })
+const net = (p: Positions) => p.o2.map((v, i) => v + (i === shy ? p.shy : 0))
+const scale = ({ o2, shy }: Positions, fraction: number): Positions => ({
   o2: o2.map((v) => v * fraction),
   shy: shy * fraction,
 })
@@ -58,7 +54,6 @@ const barPrice = (frame: DailyFrame, symbol: string, mark: 'open' | 'close') => 
   return p
 }
 const mark = (p: Positions, ratio: (symbol: string) => number): Positions => ({
-  o1: p.o1.map((v, i) => (v === 0 ? 0 : v * ratio(etfs[i]))),
   o2: p.o2.map((v, i) => (v === 0 ? 0 : v * ratio(etfs[i]))),
   shy: p.shy === 0 ? 0 : p.shy * ratio('SHY'),
 })
@@ -171,7 +166,7 @@ export const tradeNoise = (
   return { trades, missingEntries, conflicts, trims, peakReserved }
 }
 
-type Targets = { O1: readonly Float64Array[]; O2: readonly (readonly number[])[] }
+type Targets = { O2: readonly (readonly number[])[] }
 type LedgerOptions = { mix: Mix; mode: Mode; carry: Carry; bp: Cost }
 
 export const replayAccount = (
@@ -199,39 +194,23 @@ export const replayAccount = (
         ? prior
         : mark(prior, (symbol) => barPrice(day, symbol, 'open') / barPrice(last, symbol, 'close'))
     const openedNet = net(opened)
-    const o1Gap = difference(opened.o1, prior.o1)
     const o2Gap = difference(opened.o2, prior.o2)
     const shyGap = opened.shy - prior.shy
-    const openEquity = before + o1Gap + o2Gap + shyGap - overnightFinancing.borrow - overnightFinancing.debit
+    const openEquity = before + o2Gap + shyGap - overnightFinancing.borrow - overnightFinancing.debit
     if (!(openEquity > 0)) throw new Error(`Nonpositive opening equity: ${day.date}`)
 
     const previousIndex = i - 1
-    const o1Target = targets.O1[previousIndex]
     const o2Target = targets.O2[previousIndex]
     const o2Previous = targets.O2[previousIndex - 1]
-    const { review, band } = executionRule(mix, previousIndex)
-    const changedO1 = canaryIndex.map((j, k) => {
-      if (allocation.O1 === 0 || !review || j < 0) return false
-      const drift = Math.abs(o1Target[j] - prior.o1[k] / (risk(before) * allocation.O1))
-      return drift > weightEpsilon && drift >= band
-    })
     const changedO2 = premiaIndex.map(
       (j) => allocation.O2 > 0 && j >= 0 && Math.abs((o2Target?.[j] ?? 0) - (o2Previous?.[j] ?? 0)) > weightEpsilon,
     )
-    const rebalance = changedO1.some(Boolean) || changedO2.some(Boolean)
+    const rebalance = changedO2.some(Boolean)
     const sizeOpening = (nav: number) => {
-      const keptO1 = opened.o1.reduce((sum, v, k) => sum + (changedO1[k] ? 0 : Math.abs(v)), 0)
-      const plannedO1 = changedO1.reduce(
-        (sum, changed, k) => sum + (changed ? Math.abs(o1Target[canaryIndex[k]]) : 0),
-        0,
-      )
-      const budget = risk(nav) * allocation.O1
-      const scaleO1 = plannedO1 === 0 ? 0 : Math.min(budget, Math.max(0, budget - keptO1) / plannedO1)
-      const o1 = opened.o1.map((v, k) => (changedO1[k] ? o1Target[canaryIndex[k]] * scaleO1 : v))
       const o2 = opened.o2.map((v, k) => (changedO2[k] ? o2Target[premiaIndex[k]] * risk(nav) * allocation.O2 : v))
-      const available = Math.max(0, Math.min(nav, risk(nav)) - gross(o1.map((v, k) => v + o2[k])))
+      const available = Math.max(0, Math.min(nav, risk(nav)) - gross(o2))
       const sweep = carry === 'SHY' ? (rebalance || i === 0 ? available : Math.min(available, opened.shy)) : 0
-      const desired = { o1, o2, shy: sweep }
+      const desired = { o2, shy: sweep }
       const exposure = gross(net(desired))
       const limit = overnightLimit(nav)
       return { positions: exposure > limit ? scale(desired, limit / exposure) : desired, trim: exposure > limit }
@@ -271,20 +250,15 @@ export const replayAccount = (
     // The overnight book is reserved at the daily open, not marked along an unobserved synchronized quote path.
     const closing = mark(opening.positions, (symbol) => barPrice(day, symbol, 'close') / barPrice(day, symbol, 'open'))
     const closingNet = net(closing)
-    const o1Pnl = o1Gap + difference(closing.o1, opening.positions.o1)
     const o2Pnl = o2Gap + difference(closing.o2, opening.positions.o2)
     const shyPnl = shyGap + closing.shy - opening.positions.shy
     const noisePnl = overlay.trades.reduce((sum, leg) => sum + leg.pnl, 0)
     const intradaySlippage = overlay.trades.reduce((sum, leg) => sum + leg.slippage, 0)
     const intradayFee = overlay.trades.reduce((sum, leg) => sum + leg.fee, 0)
-    const closeBeforeFees =
-      opening.equity + o1Pnl - o1Gap + o2Pnl - o2Gap + shyPnl - shyGap + noisePnl - intradaySlippage - intradayFee
+    const closeBeforeFees = opening.equity + o2Pnl - o2Gap + shyPnl - shyGap + noisePnl - intradaySlippage - intradayFee
     const close = settle(closingNet, closeBeforeFees, (nav) => {
       // Intraday-only books sweep deployable cash overnight; mixed books sweep at their strategy rebalance.
-      const wanted =
-        carry === 'SHY' && allocation.O1 === 0 && allocation.O2 === 0
-          ? { ...closing, shy: Math.min(risk(nav), nav) }
-          : closing
+      const wanted = carry === 'SHY' && allocation.O2 === 0 ? { ...closing, shy: Math.min(risk(nav), nav) } : closing
       const exposure = gross(net(wanted))
       const limit = overnightLimit(nav)
       return { positions: exposure > limit ? scale(wanted, limit / exposure) : wanted, trim: exposure > limit }
@@ -304,15 +278,13 @@ export const replayAccount = (
     const slippage = opening.trade.slippage + close.trade.slippage + intradaySlippage
     const fee = opening.trade.fee + close.trade.fee + intradayFee
     const pnl = equity - before
-    const reconciled =
-      o1Pnl + o2Pnl + shyPnl + noisePnl - slippage - fee - overnightFinancing.borrow - overnightFinancing.debit
+    const reconciled = o2Pnl + shyPnl + noisePnl - slippage - fee - overnightFinancing.borrow - overnightFinancing.debit
     if (Math.abs(pnl - reconciled) > epsilon) throw new Error(`P&L does not reconcile on ${day.date}`)
     return {
       date: day.date,
       equity,
       pnl,
       return: pnl / (mode === 'fixed' ? initialEquity : before),
-      o1Pnl,
       o2Pnl,
       shyPnl,
       noisePnl,
@@ -334,7 +306,6 @@ export const replayAccount = (
         etfs.flatMap((symbol, k) => (closeNet[k] === 0 ? [] : [[symbol, closeNet[k]]])),
       ),
       openPositions: {
-        O1: Array.from(opening.positions.o1),
         O2: Array.from(opening.positions.o2),
         SHY: opening.positions.shy,
       },

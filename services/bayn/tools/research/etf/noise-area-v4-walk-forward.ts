@@ -18,7 +18,7 @@ import { pearson } from '@/tools/research-orb-zab-statistics'
 
 type Arm = readonly Enhancement[]
 type Tape = readonly SessionReplay[]
-const correlationControls = ['B0', 'F4', 'O1'] as const
+const correlationControls = ['B0', 'SPY'] as const
 type FactorRow = {
   readonly date: string
   readonly returns: Readonly<Record<(typeof correlationControls)[number], number>>

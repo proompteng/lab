@@ -16,13 +16,8 @@ import { paperFillQuotes } from './intraday-shadow/quotes'
 
 export interface DailyReceipts {
   readonly sessionDate: string
-  readonly core?: unknown
-  readonly canary?: unknown
-  readonly v3?: unknown
   readonly v4Shadow?: V4ShadowSessionReceipt | null
 }
-
-const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
 
 export const compareFills = (session: AuditSession) =>
   paperFillQuotes(session.fills).pipe(
@@ -59,18 +54,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
   const episodes: ClosedEpisode[] = []
   const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
-  const scorecard = yield* Effect.fromResult(
-    buildScorecard(
-      {
-        intraday: [audit],
-        executionQuality,
-        macroCore: atMostOne(receipts.core),
-        macroCanary: atMostOne(receipts.canary),
-        macroV3: atMostOne(receipts.v3),
-      },
-      daily,
-    ),
-  )
+  const scorecard = yield* Effect.fromResult(buildScorecard({ intraday: [audit], executionQuality }, daily))
 
   // Price the separate comparison only after the official scorecard is final.
   const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = audit.sessions[0]!

@@ -182,19 +182,11 @@ def stream_sip(
 # later session; it authenticates the original mixed-date daily objects without scoring their sealed slice.
 _REPLAY = r"""
 import { createInterface } from 'node:readline'
-import { Effect, Result } from 'effect'
-import { Profile, universe } from '@/src/strategy/macro-etf-core/policy'
-import { replayMacroEtfCoreSignals } from '@/src/strategy/macro-etf-core/signals'
-import { start } from '@/tools/multi-account-daily-sleeves/walk-forward'
-import { replayCashV3 } from '@/tools/multi-account-daily-sleeves/walk-forward-v3'
 import { baskets, capital, createReplay, prepare, splits } from '@/tools/noise-area-study-replay'
 import { base, verifyBaseline } from '@/tools/research-10yr-qqq-smh-conditioning'
 import { normalizeResearchCalendar } from '@/tools/research-lib/calendar'
-import { countArchiveLines, withS3Archive } from '@/tools/research-lib/s3-archive'
-import { receipts, tapeReceipt } from '@/tools/research/etf/pure-etf-dual-horizon-data'
-import { closeEvidence } from '@/tools/research/macro-etf-core/macro-etf-core-dual-horizon-data'
 
-const [, calendarFile, costJson] = process.argv
+const [, calendarFile] = process.argv
 const first = splits.train.first, last = splits.validation.last
 const calendar = normalizeResearchCalendar({
   query: { start: first, end: last },
@@ -235,49 +227,7 @@ const cents = [
   verifyBaseline(baseline.slice(0, splits.train.count), 'train'),
   verifyBaseline(baseline.slice(splits.train.count), 'validation'),
 ]
-const macro = await Effect.runPromise(withS3Archive(async archive => {
-  const symbols = new Set(universe)
-  const frames = calendar.map(({date, openMs, minutes}) =>
-    ({date, openAt: openMs, closeAt: openMs + minutes*60000, bars: new Map()}))
-  const byDate = new Map(frames.map(f => [f.date, f.bars]))
-  for (const schema of [receipts.datasets.daily, receipts.datasets.macro]) {
-    await archive.readJson(schema.prefix + '/MANIFEST.json', schema.manifestSha256)
-    const count = await archive.readGzip(tapeReceipt(schema), countArchiveLines(line => {
-      const tab = line.indexOf('\t')
-      const name = line.slice(0, tab)
-      const date = line.slice(tab + 1, tab + 11)
-      if (!symbols.has(name) || date > last) return
-      const bars = byDate.get(date)
-      const [, stamp, o, h, l, c, v, vw, extra] = line.split('\t')
-      if (!bars || bars.has(name) || !/^\d{4}-\d{2}-\d{2}T0[45]:00:00Z$/.test(stamp) ||
-          extra !== undefined || ![o, h, l, c, v, vw].every(x => Number.isFinite(+x) && +x > 0) ||
-          +h < Math.max(+o, +c) || +l > Math.min(+o, +c) ||
-          (schema === receipts.datasets.macro) !== (name === 'DIA' || name === 'UUP'))
-        throw new Error('Invalid Macro V3 row: ' + name + ' ' + date)
-      bars.set(name, {open: +o, high: +h, low: +l, close: +c})
-    }))
-    if (count !== schema.rows) throw new Error('Daily archive row count mismatch')
-  }
-  for (const {bars, date} of frames) {
-    for (const name of universe) {
-      const missing = (name === 'XLC' && date < '2018-06-19') ||
-        (name === 'XLRE' && ['2016-01-25', '2016-02-16'].includes(date))
-      if (bars.has(name) === missing) throw new Error('Unexpected Macro V3 coverage: ' + name + ' ' + date)
-    }
-  }
-  const f4 = new Map(Result.getOrThrow(replayMacroEtfCoreSignals({
-    schema: 'bayn.macro-etf-core-policy.v1', profile: Profile.F4,
-  }, closeEvidence(frames))).map(x => [x.executionDate, x.weights]))
-  const frozen = frames.map(({date, bars}) => ({date, bars, f4: f4.get(date), o1: undefined}))
-  return JSON.parse(costJson).map(bp => {
-    const path = replayCashV3(frames, frozen, bp)
-    return path.map(({f4, o1, tradedUsd}, i) => {
-      const prior = path[i-1] ?? start
-      return [(f4 + o1) / (prior.f4 + prior.o1) - 1, tradedUsd / (prior.f4 + prior.o1)]
-    })
-  })
-}).pipe(Effect.timeout('2 minutes')))
-console.log(JSON.stringify({ dates: calendar.map(s => s.date), legs, baseline, cents, macro }))
+console.log(JSON.stringify({ dates: calendar.map(s => s.date), legs, baseline, cents, macro: [] }))
 """
 
 
