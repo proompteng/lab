@@ -10,6 +10,7 @@ No network, broker, database, or deployment client code lives here.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import math
@@ -348,19 +349,37 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return min(hi, max(lo, value))
 
 
+def scheduled_us_equity_session_length_minutes(date_str: str) -> int:
+    """Return scheduled NYSE equity session length (210m on scheduled early-close dates, else 390m)."""
+    dt = datetime.date.fromisoformat(date_str)
+    if dt.month == 11 and dt.weekday() == 4:
+        first_thu = 1 + ((3 - datetime.date(dt.year, 11, 1).weekday()) % 7)
+        if dt.day == first_thu + 22:
+            return 210
+    if dt.month == 12 and dt.day == 24 and dt.weekday() < 5:
+        return 210
+    if dt.month == 7 and dt.day == 3 and dt.weekday() < 4:
+        return 210
+    return 390
+
+
 def load_clean_feed_sessions(
     data_dir: Path,
     feed: FeedName,
     symbols: Sequence[str],
     *,
     dates: Sequence[str] | None = None,
+    session_lengths: Mapping[str, int] | None = None,
 ) -> list[CleanFeedSession]:
     """Load raw 1m bar JSON files with strictly causal within-day signal close forward fill.
 
-    Bar 0 is never backfilled from prior sessions. Missing bar opens stay ``None`` so execution
-    never fabricates fill prices on unobserved bars, while closes forward-fill within-session
-    after the first observed bar. Each symbol's ``first_open`` is the open price of the first
-    observed bar in that session.
+    Scheduled session length is determined from ``session_lengths`` (when provided for a date) or
+    ``scheduled_us_equity_session_length_minutes(date)`` rather than inferred from observed bars,
+    so truncated captures preserve missing trailing bars instead of silently masquerading as early
+    closes. Bar 0 is never backfilled from prior sessions. Missing bar opens stay ``None`` so
+    execution never fabricates fill prices on unobserved bars, while closes forward-fill
+    within-session after the first observed bar. Each symbol's ``first_open`` is the open price of
+    the first observed bar in that session.
     """
     sip_dir = data_dir / "sip"
     feed_dir = data_dir / feed
@@ -370,7 +389,21 @@ def load_clean_feed_sessions(
     for date in all_dates:
         sip_raw = json.loads((sip_dir / f"{date}.json").read_text(encoding="utf-8"))
         feed_raw = sip_raw if feed == "sip" else json.loads((feed_dir / f"{date}.json").read_text(encoding="utf-8"))
-        session_length = max(int(k) for sym in sip_raw for k in sip_raw[sym]) + 1
+        session_length = (
+            session_lengths[date]
+            if (session_lengths is not None and date in session_lengths)
+            else scheduled_us_equity_session_length_minutes(date)
+        )
+        if session_length < 2:
+            raise ValueError(f"Scheduled session_length must be >= 2 for {date}, got {session_length}")
+        for source_name, raw_map in (("sip", sip_raw), (feed, feed_raw)):
+            for sym_key, sym_bars in raw_map.items():
+                for k_str in sym_bars:
+                    idx = int(k_str)
+                    if idx < 0 or idx >= session_length:
+                        raise ValueError(
+                            f"Bar index {idx} for {sym_key} on {date} ({source_name}) outside [0, {session_length - 1}]"
+                        )
 
         opens: dict[str, list[float | None]] = {}
         closes: dict[str, list[float | None]] = {}
@@ -383,10 +416,9 @@ def load_clean_feed_sessions(
             v_arr: list[float] = [0.0] * session_length
             for k_str, bar in feed_raw.get(sym, {}).items():
                 m = int(k_str)
-                if 0 <= m < session_length:
-                    o_arr[m] = float(bar[0])
-                    c_arr[m] = float(bar[3])
-                    v_arr[m] = float(bar[4])
+                o_arr[m] = float(bar[0])
+                c_arr[m] = float(bar[3])
+                v_arr[m] = float(bar[4])
 
             seen = False
             f_open: float | None = None

@@ -27,6 +27,7 @@ from bayn_research.jev.relative_value_policy import (
     estimate_causal_sector_betas,
     load_clean_feed_sessions,
     run_loso_audit,
+    scheduled_us_equity_session_length_minutes,
     simulate_relative_value_backtest,
     simulate_relative_value_session,
     summarize_backtest,
@@ -372,7 +373,12 @@ def test_clean_loader_never_backfills_bar_zero_from_prior_day(tmp_path: Path) ->
     (tmp_path / "sip" / "2026-10-02.json").write_text(json.dumps(sip_d2))
     (tmp_path / "iex" / "2026-10-02.json").write_text(json.dumps(iex_d2))
 
-    loaded = load_clean_feed_sessions(tmp_path, "iex", ("AMD", "SMH"))
+    loaded = load_clean_feed_sessions(
+        tmp_path,
+        "iex",
+        ("AMD", "SMH"),
+        session_lengths={"2026-10-01": 2, "2026-10-02": 2},
+    )
     day2 = loaded[1]
     assert day2.opens["AMD"][0] is None
     assert day2.closes["AMD"][0] is None
@@ -392,7 +398,12 @@ def test_clean_loader_preserves_missing_execution_opens(tmp_path: Path) -> None:
             sip[sym][str(m)] = [px, px, px, px, 50_000.0]
     (tmp_path / "sip" / "2026-10-01.json").write_text(json.dumps(sip))
 
-    loaded = load_clean_feed_sessions(tmp_path, "sip", (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL))
+    loaded = load_clean_feed_sessions(
+        tmp_path,
+        "sip",
+        (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL),
+        session_lengths={"2026-10-01": 30},
+    )
     day = loaded[0]
     assert day.opens["AMD"][11] is None
     assert day.closes["AMD"][11] == 98.0
@@ -414,6 +425,41 @@ def test_clean_loader_preserves_missing_execution_opens(tmp_path: Path) -> None:
     assert all(f.minute != 12 for f in res.fills if f.symbol == "AMD")
     amd_entry = next(f for f in res.fills if f.symbol == "AMD" and f.delta_shares > 0)
     assert amd_entry.minute == 13
+
+
+def test_clean_loader_uses_scheduled_session_length_and_detects_truncation(tmp_path: Path) -> None:
+    assert scheduled_us_equity_session_length_minutes("2026-11-27") == 210
+    assert scheduled_us_equity_session_length_minutes("2026-12-24") == 210
+    assert scheduled_us_equity_session_length_minutes("2026-10-01") == 390
+    assert scheduled_us_equity_session_length_minutes("2026-07-03") == 390  # observed holiday, not early close
+
+    # Truncated regular-day SIP file (bars 0..299 only) must retain scheduled 390m length
+    # and fail closed at flatten minute 388 instead of silently liquidating at minute 298.
+    (tmp_path / "sip").mkdir()
+    sip: dict[str, dict[str, list[float]]] = {sym: {} for sym in (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL)}
+    for m in range(300):
+        for sym in sip:
+            px = 98.0 if (sym == "AMD" and m >= 10) else 100.0
+            sip[sym][str(m)] = [px, px, px, px, 50_000.0]
+    (tmp_path / "sip" / "2026-10-01.json").write_text(json.dumps(sip))
+
+    loaded = load_clean_feed_sessions(tmp_path, "sip", (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL))
+    day = loaded[0]
+    assert day.session_length == 390
+    assert day.opens["AMD"][388] is None
+
+    with pytest.raises(RuntimeError, match="Missing execution price for held symbol"):
+        simulate_relative_value_session(
+            date=day.date,
+            policy=V52_SEMI_LAGGARD_CONVERGENCE_POLICY,
+            betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+            signal_closes=day.closes,
+            signal_first_open=day.first_open,
+            exec_opens=day.opens,
+            exec_volumes=day.volumes,
+            session_length=day.session_length,
+            slippage_bps_per_side=2.0,
+        )
 
 
 def test_post_cap_portfolio_limits_and_pending_exit_retry() -> None:
