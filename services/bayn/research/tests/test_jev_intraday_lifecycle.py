@@ -24,6 +24,7 @@ from bayn_research.jev.intraday_lifecycle import (
     main,
     run_causality_perturbation_check,
     run_lifecycle_replay,
+    run_stress_and_robustness_suite,
 )
 
 
@@ -442,3 +443,65 @@ def test_causality_check_handles_nonzero_entry_delay() -> None:
         )
         assert res["passed"] is True
         assert res["mismatches"] == 0
+
+
+def test_causality_check_low_equity_affordability() -> None:
+    sessions = [
+        _build_synthetic_session(
+            f"2026-10-0{i + 1}",
+            intraday_drift={s: ((idx + i * 3) % 14 - 7) * 0.003 for idx, s in enumerate(SINGLE_NAME_SYMBOLS)},
+        )
+        for i in range(4)
+    ]
+    res = run_causality_perturbation_check(
+        sessions, IntradayLifecyclePolicy(), LifecycleExecutionConfig(fixed_equity_usd=500.0)
+    )
+    assert res["passed"] is True
+    assert res["mismatches"] == 0
+
+
+def test_loso_preserves_baseline_excluded_symbols() -> None:
+    d0 = _build_synthetic_session("2026-10-01")
+    d1_drift = {s: 0.0 for s in SINGLE_NAME_SYMBOLS}
+    d1_drift["AAPL"] = -0.05
+    d1_drift["AMD"] = -0.04
+    d1_drift["COHR"] = 0.05
+    d1_drift["MU"] = 0.04
+    d1 = _build_synthetic_session("2026-10-02", intraday_drift=d1_drift)
+    d2 = _build_synthetic_session("2026-10-05")
+    # Inject a huge AAPL gap-stop; with AAPL excluded in base_cfg, dropping AMD must NOT reintroduce AAPL.
+    aapl_sip = dict(d2.sip_bars["AAPL"])
+    aapl_sip[10] = Bar1m(open=50.0, high=51.0, low=49.0, close=50.0, volume=50_000.0)
+    d2_mod = BarSession(
+        date=d2.date,
+        session_minutes=d2.session_minutes,
+        iex_bars=d2.iex_bars,
+        sip_bars={**d2.sip_bars, "AAPL": aapl_sip},
+    )
+    pol = IntradayLifecyclePolicy(mid_morning_enabled=False, power_hour_enabled=False)
+    base_cfg = LifecycleExecutionConfig(excluded_symbols=("AAPL",))
+    suite = run_stress_and_robustness_suite([d0, d1, d2_mod], pol, base_config=base_cfg)
+    loso_map = {item["dropped_symbol"]: item["mean_daily_usd"] for item in suite["loso"]}
+    assert "AAPL" not in loso_map
+    assert len(loso_map) == len(SINGLE_NAME_SYMBOLS) - 1
+    expected_drop_amd = run_lifecycle_replay(
+        [d0, d1, d2_mod], pol, LifecycleExecutionConfig(excluded_symbols=("AAPL", "AMD"))
+    )
+    assert loso_map["AMD"] == expected_drop_amd.mean_daily_usd
+
+
+def test_build_json_payload_serializes_full_execution_config(tmp_path: Path) -> None:
+    sessions = [_build_synthetic_session(f"2026-10-0{i + 1}") for i in range(4)]
+    data_dir = tmp_path / "full_cfg"
+    _write_bar_only_dir(data_dir, sessions)
+    cfg = LifecycleExecutionConfig(
+        fixed_equity_usd=50_000.0,
+        symbol_slippage_bps=(("COHR", 6.0), ("MRVL", 4.0)),
+        side_filter=1,
+        excluded_symbols=("TSLA",),
+    )
+    payload = build_json_payload(data_dir, config=cfg, skip_stress=True)
+    ec = payload["execution_config"]
+    assert ec["symbol_slippage_bps"] == {"COHR": 6.0, "MRVL": 4.0}
+    assert ec["side_filter"] == 1
+    assert ec["excluded_symbols"] == ["TSLA"]

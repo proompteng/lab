@@ -733,6 +733,71 @@ def _trailing_volatility(
     return max(sum(vals) / len(vals), policy.vol_floor)
 
 
+def _select_sleeve_pairs(
+    sleeve_name: str,
+    day_idx: int,
+    sig_bars_map: Mapping[str, Mapping[int, Bar1m]],
+    active_symbols: Sequence[str],
+    daily_open: Sequence[Mapping[str, float]],
+    daily_close: Sequence[Mapping[str, float]],
+    daily_range: Sequence[Mapping[str, float]],
+    policy: IntradayLifecyclePolicy,
+) -> tuple[list[str], list[str]] | None:
+    if day_idx < policy.warmup_sessions:
+        return None
+    prev1_o = daily_open[day_idx - 1]
+    prev1_c = daily_close[day_idx - 1]
+    prev2_c = daily_close[day_idx - 2]
+    scores: list[tuple[float, str]] = []
+
+    if sleeve_name == SLEEVE_OPENING:
+        reversion = True
+        for sym in active_symbols:
+            if sym in prev1_o and sym in prev1_c and prev1_o[sym] > 0.0:
+                vol = _trailing_volatility(daily_range, day_idx, sym, policy)
+                scores.append(((prev1_c[sym] / prev1_o[sym] - 1.0) / vol, sym))
+    elif sleeve_name == SLEEVE_MID_MORNING:
+        reversion = False
+        sig_m2 = policy.mid_morning_entry_minute - 1
+        for sym in active_symbols:
+            if sym not in prev1_o or sym not in prev1_c or sym not in prev2_c:
+                continue
+            c_now = _causal_close_at(sig_bars_map.get(sym, {}), sig_m2)
+            if c_now is None or prev1_o[sym] <= 0.0 or prev2_c[sym] <= 0.0:
+                continue
+            vol = _trailing_volatility(daily_range, day_idx, sym, policy)
+            blend = 0.5 * (prev1_c[sym] / prev1_o[sym] - 1.0) + 0.5 * (c_now / prev2_c[sym] - 1.0)
+            scores.append((blend / vol, sym))
+    elif sleeve_name == SLEEVE_POWER_HOUR:
+        reversion = True
+        sig_m3 = policy.power_hour_entry_minute - 1
+        for sym in active_symbols:
+            if sym not in prev1_c or sym not in prev2_c:
+                continue
+            sym_sig = sig_bars_map.get(sym, {})
+            c_now = _causal_close_at(sym_sig, sig_m3)
+            open_bar = sym_sig.get(0)
+            open0 = open_bar.open if open_bar is not None else None
+            if c_now is None or open0 is None or open0 <= 0.0 or prev1_c[sym] <= 0.0 or prev2_c[sym] <= 0.0:
+                continue
+            vol = _trailing_volatility(daily_range, day_idx, sym, policy)
+            ext = (
+                policy.power_hour_weight_prev_close * (c_now / prev1_c[sym] - 1.0)
+                + policy.power_hour_weight_prev2_close * (c_now / prev2_c[sym] - 1.0)
+                + policy.power_hour_weight_session_open * (c_now / open0 - 1.0)
+            )
+            scores.append((ext / vol, sym))
+    else:
+        raise ValueError(f"Unknown sleeve: {sleeve_name!r}")
+
+    return _select_dollar_neutral_pairs(
+        scores,
+        policy.pairs_per_side,
+        reversion=reversion,
+        max_same_dir_per_cluster=policy.max_same_dir_per_cluster,
+    )
+
+
 def run_lifecycle_replay(
     sessions: Sequence[BarSession],
     policy: IntradayLifecyclePolicy | None = None,
@@ -880,23 +945,18 @@ def run_lifecycle_replay(
             return b_pnl_net
 
         if d_idx >= pol.warmup_sessions:
-            prev1_o = daily_open[d_idx - 1]
-            prev1_c = daily_close[d_idx - 1]
-            prev2_c = daily_close[d_idx - 2]
-
             # Sleeve 1: Opening prior-day intraday inventory reversion
             s1_exit = pol.opening_entry_minute + pol.opening_hold_minutes
             if pol.opening_enabled and s1_exit <= end_m + 1:
-                scores_1: list[tuple[float, str]] = []
-                for sym in active_symbols:
-                    if sym in prev1_o and sym in prev1_c and prev1_o[sym] > 0.0:
-                        vol = _trailing_volatility(daily_range, d_idx, sym, pol)
-                        scores_1.append(((prev1_c[sym] / prev1_o[sym] - 1.0) / vol, sym))
-                sel_1 = _select_dollar_neutral_pairs(
-                    scores_1,
-                    pol.pairs_per_side,
-                    reversion=True,
-                    max_same_dir_per_cluster=pol.max_same_dir_per_cluster,
+                sel_1 = _select_sleeve_pairs(
+                    SLEEVE_OPENING,
+                    d_idx,
+                    sig_bars_map,
+                    active_symbols,
+                    daily_open,
+                    daily_close,
+                    daily_range,
+                    pol,
                 )
                 if sel_1 is not None:
                     s1_net = _execute_basket(
@@ -915,21 +975,15 @@ def run_lifecycle_replay(
             s2_exit = pol.mid_morning_entry_minute + pol.mid_morning_hold_minutes
             if not halted and pol.mid_morning_enabled and s2_exit <= end_m + 1:
                 sig_m2 = pol.mid_morning_entry_minute - 1
-                scores_2: list[tuple[float, str]] = []
-                for sym in active_symbols:
-                    if sym not in prev1_o or sym not in prev1_c or sym not in prev2_c:
-                        continue
-                    c_now = _causal_close_at(sig_bars_map.get(sym, {}), sig_m2)
-                    if c_now is None or prev1_o[sym] <= 0.0 or prev2_c[sym] <= 0.0:
-                        continue
-                    vol = _trailing_volatility(daily_range, d_idx, sym, pol)
-                    blend = 0.5 * (prev1_c[sym] / prev1_o[sym] - 1.0) + 0.5 * (c_now / prev2_c[sym] - 1.0)
-                    scores_2.append((blend / vol, sym))
-                sel_2 = _select_dollar_neutral_pairs(
-                    scores_2,
-                    pol.pairs_per_side,
-                    reversion=False,
-                    max_same_dir_per_cluster=pol.max_same_dir_per_cluster,
+                sel_2 = _select_sleeve_pairs(
+                    SLEEVE_MID_MORNING,
+                    d_idx,
+                    sig_bars_map,
+                    active_symbols,
+                    daily_open,
+                    daily_close,
+                    daily_range,
+                    pol,
                 )
                 if sel_2 is not None:
                     s2_net = _execute_basket(
@@ -947,28 +1001,15 @@ def run_lifecycle_replay(
             # Sleeve 3: Power-hour closing rebalance reversion (regular sessions only)
             if not halted and pol.power_hour_enabled and session.session_minutes >= pol.power_hour_min_session_minutes:
                 sig_m3 = pol.power_hour_entry_minute - 1
-                scores_3: list[tuple[float, str]] = []
-                for sym in active_symbols:
-                    if sym not in prev1_c or sym not in prev2_c:
-                        continue
-                    sym_sig = sig_bars_map.get(sym, {})
-                    c_now = _causal_close_at(sym_sig, sig_m3)
-                    open_bar = sym_sig.get(0)
-                    open0 = open_bar.open if open_bar is not None else None
-                    if c_now is None or open0 is None or open0 <= 0.0 or prev1_c[sym] <= 0.0 or prev2_c[sym] <= 0.0:
-                        continue
-                    vol = _trailing_volatility(daily_range, d_idx, sym, pol)
-                    ext = (
-                        pol.power_hour_weight_prev_close * (c_now / prev1_c[sym] - 1.0)
-                        + pol.power_hour_weight_prev2_close * (c_now / prev2_c[sym] - 1.0)
-                        + pol.power_hour_weight_session_open * (c_now / open0 - 1.0)
-                    )
-                    scores_3.append((ext / vol, sym))
-                sel_3 = _select_dollar_neutral_pairs(
-                    scores_3,
-                    pol.pairs_per_side,
-                    reversion=True,
-                    max_same_dir_per_cluster=pol.max_same_dir_per_cluster,
+                sel_3 = _select_sleeve_pairs(
+                    SLEEVE_POWER_HOUR,
+                    d_idx,
+                    sig_bars_map,
+                    active_symbols,
+                    daily_open,
+                    daily_close,
+                    daily_range,
+                    pol,
                 )
                 if sel_3 is not None:
                     s3_net = _execute_basket(
@@ -1092,12 +1133,33 @@ def run_causality_perturbation_check(
     policy: IntradayLifecyclePolicy,
     config: LifecycleExecutionConfig,
 ) -> dict[str, Any]:
-    """Verify future bar/volume mutations cause zero change in entry symbols, sides, or shares."""
+    """Verify future bar/volume mutations cause zero change in signal selections or shares."""
     if len(sessions) <= policy.warmup_sessions:
         return {"passed": True, "checked_sleeves": 0, "mismatches": 0}
-    base = run_lifecycle_replay(sessions, policy, config)
     target_idx = min(len(sessions) - 1, max(policy.warmup_sessions + 5, len(sessions) // 2))
-    target_date = sessions[target_idx].date
+    target_session = sessions[target_idx]
+    target_date = target_session.date
+    sig_key = "iex_bars" if config.signal_feed == "iex" else "sip_bars"
+    excluded = set(config.excluded_symbols)
+    active_symbols = [sym for sym in policy.universe_symbols if sym not in excluded]
+
+    daily_open: list[dict[str, float]] = []
+    daily_close: list[dict[str, float]] = []
+    daily_range: list[dict[str, float]] = []
+    for sess in sessions[:target_idx]:
+        s_map: Mapping[str, Mapping[int, Bar1m]] = getattr(sess, sig_key)
+        co: dict[str, float] = {}
+        cc: dict[str, float] = {}
+        cr: dict[str, float] = {}
+        for sym in policy.universe_symbols:
+            ohlc = _daily_ohlc_range(s_map.get(sym, {}))
+            if ohlc is not None:
+                co[sym], cc[sym], cr[sym] = ohlc
+        daily_open.append(co)
+        daily_close.append(cc)
+        daily_range.append(cr)
+
+    base_sig_map: Mapping[str, Mapping[int, Bar1m]] = getattr(target_session, sig_key)
     mismatches = 0
     checked = 0
 
@@ -1106,32 +1168,38 @@ def run_causality_perturbation_check(
         (SLEEVE_MID_MORNING, policy.mid_morning_entry_minute),
         (SLEEVE_POWER_HOUR, policy.power_hour_entry_minute),
     ):
-        base_legs = sorted(
-            (t.symbol, t.side, t.shares, t.entry_minute)
-            for t in base.trades
-            if t.date == target_date and t.sleeve == sleeve_name
+        # Signal invariance: compare pre-execution pair selections directly so fill affordability
+        # (e.g. 1-share rounding under low equity) or cross-sleeve halts never mask or invent leaks.
+        base_sel = _select_sleeve_pairs(
+            sleeve_name, target_idx, base_sig_map, active_symbols, daily_open, daily_close, daily_range, policy
         )
-        # Signal invariance: mutate prices from nominal entry_m onward while preserving volume so
-        # delayed entries still observe legitimate prior-bar volume.
-        perturbed_sessions = list(sessions)
-        perturbed_sessions[target_idx] = _mutate_future_session(sessions[target_idx], entry_m, volume_scale=1.0)
-        pert_sig = run_lifecycle_replay(perturbed_sessions, policy, config)
-        pert_legs_sig = sorted(
-            (t.symbol, t.side, t.entry_minute)
-            for t in pert_sig.trades
-            if t.date == target_date and t.sleeve == sleeve_name
+        pert_target = _mutate_future_session(target_session, entry_m, scale=1.75, volume_scale=0.01)
+        pert_sig_map: Mapping[str, Mapping[int, Bar1m]] = getattr(pert_target, sig_key)
+        pert_sel = _select_sleeve_pairs(
+            sleeve_name, target_idx, pert_sig_map, active_symbols, daily_open, daily_close, daily_range, policy
         )
-        base_sig = [(s, sd, em) for s, sd, _, em in base_legs]
-        if pert_legs_sig != base_sig:
+        if pert_sel != base_sel:
             mismatches += 1
 
-        # Share invariance: mutate both prices and volumes strictly after the actual delayed entry bar.
+        # Share invariance: isolate the sleeve and mutate prices/volumes strictly after actual entry.
+        iso_pol = replace(
+            policy,
+            opening_enabled=(sleeve_name == SLEEVE_OPENING and policy.opening_enabled),
+            mid_morning_enabled=(sleeve_name == SLEEVE_MID_MORNING and policy.mid_morning_enabled),
+            power_hour_enabled=(sleeve_name == SLEEVE_POWER_HOUR and policy.power_hour_enabled),
+        )
+        base_iso = run_lifecycle_replay(sessions, iso_pol, config)
+        base_legs = sorted(
+            (t.symbol, t.side, t.shares, t.entry_minute)
+            for t in base_iso.trades
+            if t.date == target_date and t.sleeve == sleeve_name
+        )
         actual_entry_m = entry_m + config.entry_delay_minutes
         perturbed_after_open = list(sessions)
         perturbed_after_open[target_idx] = _mutate_future_session(
-            sessions[target_idx], actual_entry_m + 1, volume_scale=0.01
+            target_session, actual_entry_m + 1, scale=1.75, volume_scale=0.01
         )
-        pert_sh = run_lifecycle_replay(perturbed_after_open, policy, config)
+        pert_sh = run_lifecycle_replay(perturbed_after_open, iso_pol, config)
         pert_legs_sh = sorted(
             (t.symbol, t.side, t.shares, t.entry_minute)
             for t in pert_sh.trades
@@ -1310,12 +1378,15 @@ def run_stress_and_robustness_suite(
         SLEEVE_POWER_HOUR: asdict(_compute_period_stats(SLEEVE_POWER_HOUR, s3_vals)),
     }
 
+    base_excluded = set(base_cfg.excluded_symbols)
     loso: list[dict[str, Any]] = []
     for sym in policy.universe_symbols:
+        if sym in base_excluded:
+            continue
         rep_drop = run_lifecycle_replay(
             sessions,
             policy,
-            replace(base_cfg, excluded_symbols=(sym,)),
+            replace(base_cfg, excluded_symbols=tuple(sorted(base_excluded | {sym}))),
             recent14_dates=recent14_dates,
         )
         loso.append({"dropped_symbol": sym, "mean_daily_usd": rep_drop.mean_daily_usd})
@@ -1392,9 +1463,12 @@ def build_json_payload(
             "fixed_equity_usd": cfg.fixed_equity_usd,
             "signal_feed": cfg.signal_feed,
             "slippage_bps_per_side": cfg.slippage_bps_per_side,
+            "symbol_slippage_bps": {sym: slip for sym, slip in cfg.symbol_slippage_bps},
             "entry_delay_minutes": cfg.entry_delay_minutes,
             "prior_1m_participation_cap": cfg.prior_1m_participation_cap,
             "prior_5m_participation_cap": cfg.prior_5m_participation_cap,
+            "side_filter": cfg.side_filter,
+            "excluded_symbols": list(cfg.excluded_symbols),
         },
         "benchmark_target": {
             "recent_14_paper_total_usd": RECENT_14_PAPER_NET_USD,
