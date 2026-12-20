@@ -7,13 +7,13 @@ let
       browserUrl = "https://storage.googleapis.com/chrome-for-testing-public/147.0.7727.15/linux64/chrome-headless-shell-linux64.zip";
       browserHash = "sha256-z3ec1UhvP8Whi+pKxgYCahZnrhbvruFa9RvTrTrgEJI=";
       spicedbArch = "amd64";
-      spicedbHash = "sha256-LczggUm0MkSP5NAJPmMMNgE0womsgko0swI6y+KPTGE=";
+      spicedbHash = "sha256-JHJ7OF68ZyQviqBKRxQ3N+skgNhKUEtwiHEqhJbyeDs=";
     };
     aarch64-linux = {
       browserUrl = "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1217/chromium-headless-shell-linux-arm64.zip";
       browserHash = "sha256-bbcEHYonMJO48senM4dmxtEquwbNAlP8kf7rtx7NRjU=";
       spicedbArch = "arm64";
-      spicedbHash = "sha256-2mGu7yVp03I2USzl6C76x5bpEogog4NHJoc7cN+xQOY=";
+      spicedbHash = "sha256-pwFU5sXSO7aVHVNbwmG4Nq7k3nhIBNM9/Beb7u99uZI=";
     };
   }.${pkgs.stdenv.hostPlatform.system};
 
@@ -55,7 +55,7 @@ let
 
   spicedb = pkgs.stdenvNoCC.mkDerivation rec {
     pname = "agentrun-spicedb";
-    version = "1.57.1";
+    version = "1.58.0";
     src = pkgs.fetchurl {
       url = "https://github.com/authzed/spicedb/releases/download/v${version}/spicedb_${version}_linux_${platform.spicedbArch}.tar.gz";
       hash = platform.spicedbHash;

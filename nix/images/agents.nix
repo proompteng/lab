@@ -13,6 +13,7 @@ let
   pythonPackages = pkgs.python312Packages;
   antigravityCli = import ./antigravity-cli.nix { inherit pkgs; };
   openaiCodexCli = import ./openai-codex-cli.nix { inherit pkgs; };
+  openresearch = import ./openresearch-cli.nix { inherit pkgs; };
   runnerTools = import ./agentrun-tools.nix { inherit pkgs lib; };
   pstackVersion = "0.9.159";
   pstackCommit = "6d25df69f0baf6600807d82975d75139f3b1ab92";
@@ -543,6 +544,7 @@ let
 
   agentsShellContents = commonContents ++ [
     agentsShellIdentity
+    openresearch
     exact.talosctl
     exact.omnictl
     pkgs.ipmitool
@@ -569,6 +571,7 @@ let
     nodejs
     antigravityCli
     openaiCodexCli
+    openresearch
     pstackBundle
     pkgs.bash
     pkgs.cacert
@@ -671,6 +674,14 @@ let
 
     cat > "$out/usr/local/bin/agent-runner" <<'EOF'
     #!${pkgs.bash}/bin/bash
+    # Antigravity mounts a writable home over the image at launch.
+    if [ -d "''${HOME:-/root}/.gemini/antigravity-cli" ]; then
+      skills="''${HOME:-/root}/.gemini/antigravity-cli/skills"
+      mkdir -p "$skills" || exit 1
+      if [ ! -e "$skills/orx" ] && [ ! -L "$skills/orx" ]; then
+        ln -s ${openresearch}/share/openresearch/orx "$skills/orx" || exit 1
+      fi
+    fi
     if [ "$$" -eq 1 ]; then
       exec ${pkgs.tini}/bin/tini -- ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
     fi
@@ -700,6 +711,9 @@ let
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/deployment-mcp-bridge.js "$@"
     EOF
+    mkdir -p "$out/root/.agents/skills"
+    ln -s ${openresearch}/share/openresearch/orx "$out/root/.agents/skills/orx"
+    ln -s ${openresearch}/bin/orx "$out/usr/local/bin/orx"
     ln -s ${antigravityCli}/bin/agy "$out/usr/local/bin/agy"
     ln -s ${antigravityCli}/bin/agy "$out/usr/bin/agy"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/local/bin/codex"
@@ -833,6 +847,7 @@ in
   "agents-control-plane-image" = mkImage {
     serviceName = "agents-control-plane";
     imageName = "agents-control-plane";
+    extraContents = commonContents ++ [ openresearch ];
     command = [
       "bun"
       "run"
