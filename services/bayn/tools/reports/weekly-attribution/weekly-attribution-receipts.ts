@@ -340,6 +340,11 @@ const ScorecardReceipt = Schema.Struct({
       }),
       Schema.Struct({
         ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V52'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V52.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
         promotionBps: Schema.Literal(2.5),
         breakevenBps: Schema.Literal(11.2),
         medianBelowBreakeven: Schema.NullOr(Bool),
