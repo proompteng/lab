@@ -30,6 +30,12 @@ import { formatCommand, toProcessResult, type ProcessResult } from './process-ru
 import { createRepoSessionIdentity, RepoSessionStore } from './repo-sessions'
 import { isInsidePath, resolveExistingDirectory } from './workspace-policy'
 
+const childEnv = () => {
+  const { AGENTS_SHELL_CLI_KUBECONFIG, ...env } = process.env
+  if (AGENTS_SHELL_CLI_KUBECONFIG) env.KUBECONFIG = AGENTS_SHELL_CLI_KUBECONFIG
+  return { ...env, TERM: env.TERM ?? 'dumb' }
+}
+
 export class AgentsShellRunner {
   readonly config: AgentsShellConfig
   readonly jobs = new ShellJobStore()
@@ -336,7 +342,7 @@ export class AgentsShellRunner {
     listJobMetadata([receipt], undefined, 1)
     const child = spawn('/bin/bash', ['-lc', input.command], {
       cwd: input.cwd,
-      env: { ...process.env, TERM: process.env.TERM ?? 'dumb' },
+      env: childEnv(),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -749,7 +755,7 @@ export class AgentsShellRunner {
 
           const child = spawn(options.command, options.args, {
             cwd,
-            env: { ...process.env, TERM: process.env.TERM ?? 'dumb' },
+            env: childEnv(),
             detached: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           })
