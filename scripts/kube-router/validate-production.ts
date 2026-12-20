@@ -30,7 +30,7 @@ const agentsSafetySelector = {
 const retiredSafetyNamespace = 'bayn'
 const safetyNamespaces = [...trafficNeutralSafetyNamespaces, retiredSafetyNamespace]
 const enforcedNamespaces = ['hermes']
-const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch']
+const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch', 'traefik']
 const retiredSafetySelector = {
   'network-policy.proompteng.ai/retired-rollout-policy': retiredSafetyNamespace,
 }
@@ -51,6 +51,7 @@ export const productionPaths = {
   keycloakPolicies: 'argocd/applications/keycloak/network-policy.yaml',
   ofzPolicies: 'argocd/applications/ofz/control-plane/network-policy.yaml',
   researchPolicies: 'argocd/applications/agents/openresearch/access/networkpolicy.yaml',
+  traefikPolicies: 'argocd/applications/traefik/openresearch.yaml',
   opencodePolicies: 'argocd/applications/opencode/networkpolicy.yaml',
   opencodeResearchPolicies: 'argocd/applications/opencode/research.yaml',
   paperlessPolicies: 'argocd/applications/paperless/network.yaml',
@@ -112,6 +113,7 @@ export const reviewedPolicySources = {
     'cassandra509Policies',
     'elasticRehearsalPolicies',
   ],
+  traefik: ['traefikPolicies'],
 } as const
 
 // These namespaces combine policies rendered by a pinned Helm chart.

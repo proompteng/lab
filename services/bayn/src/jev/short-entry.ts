@@ -137,10 +137,15 @@ export const isShortPayoffFunded = (
   protocol: Pick<JevProtocolMaterial, 'schemaVersion'>,
   targetPnlMicros: bigint,
   stopPnlMicros: bigint,
+  geometry?: {
+    readonly referencePriceMicros: bigint
+    readonly stopDistanceMicros: bigint
+    readonly targetDistanceMicros: bigint
+  },
 ): boolean =>
   stopPnlMicros < 0n &&
   targetPnlMicros > 0n &&
-  hasRequiredRewardRiskRatio(protocol, MarketKind.Equity, targetPnlMicros, -stopPnlMicros, 'short')
+  hasRequiredRewardRiskRatio(protocol, MarketKind.Equity, targetPnlMicros, -stopPnlMicros, 'short', geometry)
 
 export const jevShortEntryEconomics = (input: {
   readonly protocol: JevProtocolMaterial
@@ -277,7 +282,15 @@ const evaluateShortProposalFunding = (input: {
         ? stopPnl
         : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
-    if (stopPnl >= 0n || !isShortPayoffFunded(protocol, targetPnl, rrStopPnl)) return null
+    if (
+      stopPnl >= 0n ||
+      !isShortPayoffFunded(protocol, targetPnl, rrStopPnl, {
+        referencePriceMicros: askMicros,
+        stopDistanceMicros: stop - askMicros,
+        targetDistanceMicros: askMicros - target,
+      })
+    )
+      return null
     return { stopLimit, stopPnl, targetPnl } as const
   })
 
@@ -446,6 +459,9 @@ type ShortAlphaEvaluator = (candidate: {
   readonly modeledLossMicros: bigint
   readonly plannedTargetQuantityAtoms: bigint
   readonly displayedBidQuantityAtoms: bigint
+  readonly referencePriceMicros?: bigint | undefined
+  readonly stopDistanceMicros?: bigint | undefined
+  readonly targetDistanceMicros?: bigint | undefined
 }) => Result.Result<PreparedIntradayAlphaFilterResult, JevContractError>
 
 const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
@@ -657,6 +673,9 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
           modeledLossMicros: -rrStopPnl,
           plannedTargetQuantityAtoms: quantityAtoms,
           displayedBidQuantityAtoms: input.displayedBidQuantityAtoms,
+          referencePriceMicros: plannedEntryPrice,
+          stopDistanceMicros: stop - plannedEntryPrice,
+          targetDistanceMicros: plannedEntryPrice - target,
         })
         if (!alphaDecision.admitted)
           return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone

@@ -242,6 +242,8 @@ export const AuthorityGenerationRow = Schema.Struct({
       'bayn.jev.protocol.v47',
       'bayn.jev.protocol.v49',
       'bayn.jev.protocol.v50',
+      'bayn.jev.protocol.v51',
+      'bayn.jev.protocol.v52',
       'bayn.entry-ablation-policy.v1',
       'bayn.repeated-momentum-policy.v1',
       'bayn.intraday-alpha-policy.v1',

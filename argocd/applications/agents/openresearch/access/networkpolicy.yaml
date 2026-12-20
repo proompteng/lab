@@ -40,12 +40,10 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: tailscale
+              kubernetes.io/metadata.name: traefik
           podSelector:
             matchLabels:
-              tailscale.com/managed: "true"
-              tailscale.com/parent-resource: openresearch
-              tailscale.com/parent-resource-ns: openresearch
-              tailscale.com/parent-resource-type: svc
+              app.kubernetes.io/name: traefik
+              app.kubernetes.io/instance: traefik-traefik
       ports:
         - {port: 4791, protocol: TCP}
