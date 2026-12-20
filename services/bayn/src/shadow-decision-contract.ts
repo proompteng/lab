@@ -94,7 +94,7 @@ import {
 } from './execution/intents/domain'
 import { ExecutionSessionBindingSchema } from './execution-session'
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonWithHashV1Result, sha256 } from './hash'
-import { intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
+import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
 import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
   AuthorityStateSchema,
@@ -1147,7 +1147,8 @@ const streamingPricingEvidenceIssues = (
             let latestTrade: (typeof snapshot.trades)[number] | undefined
             for (const trade of snapshot.trades) {
               if (trade.symbol !== symbol) continue
-              if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+              if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+                latestTrade = trade
             }
             if (latestTrade === undefined) {
               const decisionTrades = yield* decodeIntradayTradeRows(
@@ -1155,7 +1156,8 @@ const streamingPricingEvidenceIssues = (
               ).pipe(Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))))
               for (const trade of decisionTrades) {
                 if (trade.symbol !== symbol) continue
-                if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+                if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+                  latestTrade = trade
               }
             }
             if (latestTrade === undefined)

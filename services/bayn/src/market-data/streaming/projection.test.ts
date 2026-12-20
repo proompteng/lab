@@ -969,6 +969,38 @@ describe('verified streaming decision snapshot', () => {
     },
   )
 
+  test('EntryPricing includes the latest observed trade alongside the fresh quote while Liquidation stays quote-only', () => {
+    const staleTrade = rawRecord('trades', 1, end - 12_000, { p: 130.1, s: 100 })
+    const freshQuote = rawRecord('quotes', 2, end + 2000, { bp: 130.0, ap: 130.4, bs: 100, as: 100 })
+    const freshTrade = rawRecord('trades', 3, end + 1500, { p: 130.2, s: 50 })
+    const state = incorporate([staleTrade, freshQuote, freshTrade])
+    const entryPricing = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(state), {
+        ...query,
+        purpose: IntradaySnapshotPurpose.EntryPricing,
+        rangeStartAt: new Date(end - 60_000).toISOString(),
+      }),
+    )
+    expect(entryPricing.latestQuotes['AAPL']?.eventAt).toBe('2026-09-11T14:00:02.000000000Z')
+    expect(entryPricing.trades).toHaveLength(1)
+    expect(entryPricing.trades[0]).toMatchObject({
+      symbol: 'AAPL',
+      price: 130.2,
+      eventAt: '2026-09-11T14:00:01.500000000Z',
+    })
+    expect(entryPricing.manifest.streaming.records).toHaveLength(2)
+
+    const liquidation = Result.getOrThrow(
+      constructStreamingSnapshot(cutFor(state), {
+        ...query,
+        purpose: IntradaySnapshotPurpose.Liquidation,
+        rangeStartAt: new Date(end - 60_000).toISOString(),
+      }),
+    )
+    expect(liquidation.trades).toHaveLength(0)
+    expect(liquidation.manifest.streaming.records).toHaveLength(1)
+  })
+
   test.each(['quotes', 'trades'] as const)(
     'signal evidence waits when the latest received %s record predates the requested range',
     (channel) => {
