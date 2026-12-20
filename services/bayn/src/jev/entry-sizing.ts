@@ -78,6 +78,8 @@ export const maximumAllocatedBuyQuantities = (input: {
     return Object.freeze(quantities)
   })
 
+const WEIGHT_SCALE = 1_000_000_000n
+
 const effectiveWeightCappedGrossExposureMicros = (
   capitalMicros: string,
   weight: number,
@@ -86,10 +88,10 @@ const effectiveWeightCappedGrossExposureMicros = (
   enforceTargetWeightCap = false,
 ): string | undefined => {
   if (!enforceTargetWeightCap) return remainingGrossExposureMicros
-  const weightMillionths = Math.round(weight * 1_000_000)
+  const weightBillionths = BigInt(Math.round(weight * Number(WEIGHT_SCALE)))
   const capFromWeight =
-    weightMillionths > 0 && weight * 10_000 < maxPositionNotionalBps
-      ? (BigInt(capitalMicros) * BigInt(weightMillionths)) / 1_000_000n
+    weightBillionths > 0n && weightBillionths * 10_000n < BigInt(maxPositionNotionalBps) * WEIGHT_SCALE
+      ? (BigInt(capitalMicros) * weightBillionths) / WEIGHT_SCALE
       : undefined
   if (capFromWeight === undefined) return remainingGrossExposureMicros
   if (remainingGrossExposureMicros === undefined) return capFromWeight.toString()
