@@ -1,8 +1,9 @@
 import { brokerObservationPostgresFixture } from './broker-observation-postgres.test-support'
 import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Effect, Exit, Fiber, Layer, Logger, References } from 'effect'
+import { Cause, Clock, Effect, Exit, Fiber, Layer, Logger, Metric, References } from 'effect'
 import { HttpClient } from 'effect/http'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import type { ApplicationPlan } from '../app'
@@ -18,6 +19,8 @@ import { ValkeyCache } from '../valkey-cache'
 import { valkeyFixture } from '../testing/valkey-fixture'
 
 const mode = process.argv[2] ?? 'retryable'
+const windowArg = process.argv[3] ?? 'first_90s'
+const startIso = windowArg === 'outside' ? '2026-11-09T14:35:00.000Z' : '2026-11-09T14:30:00.000Z'
 let acquisitions = 0
 let disposed = 0
 let captures = 0
@@ -42,7 +45,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     if (query.includes('WITH failed AS')) settlements++
     if (query.includes('WITH published AS')) {
       publications++
-      return [{ account_id: 'test-account' }]
+      return mode === 'invalidated' ? [] : [{ account_id: 'test-account' }]
     }
     return []
   })
@@ -88,7 +91,7 @@ await mock.module('../broker/alpaca/snapshot-cache', () => ({
     Effect.succeed(() =>
       Effect.gen(function* () {
         captures++
-        if (captures === 1 && mode !== 'acquisition') {
+        if (captures === 1 && mode !== 'acquisition' && mode !== 'invalidated') {
           entered.resolve()
           if (mode === 'timeout') return yield* Effect.never
           if (mode === 'defect') return yield* Effect.die(new Error('capture fixture defect'))
@@ -125,7 +128,7 @@ const { acquireBrokerObservationRuntime } = await import('./broker-observation-r
 const result = await Effect.runPromise(
   Effect.scoped(
     Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse('2026-11-09T14:30:00.000Z'))
+      yield* TestClock.setTime(Date.parse(startIso))
       const { runtime } = yield* acquireBrokerObservationRuntime({
         config: {
           operationTimeoutMs: 1_000,
@@ -142,23 +145,31 @@ const result = await Effect.runPromise(
       }
       const failed = yield* Fiber.join(first)
       const disposedAfterFirst = disposed
-      yield* TestClock.adjust(60_000)
-      const recovered = yield* Effect.promise(() =>
-        runtime.poll(new AbortController().signal, { captureId: 'second-capture' }),
-      )
+      const secondRun =
+        mode === 'invalidated'
+          ? undefined
+          : yield* Effect.gen(function* () {
+              yield* TestClock.adjust(60_000)
+              return yield* Effect.promise(() =>
+                runtime.poll(new AbortController().signal, { captureId: 'second-capture' }),
+              )
+            })
+      const metrics = yield* PrometheusMetrics.format()
       return {
         first: Exit.isSuccess(failed) ? failed.value.poll._tag : 'Failed',
-        recovered: recovered.poll._tag,
+        recovered: secondRun?.poll._tag,
         acquisitions,
         disposedAfterFirst,
         captures,
         finalized,
         settlements,
         publications,
+        metrics,
       }
     }),
   ).pipe(
     Effect.provideService(ValkeyCache, valkeyFixture().cache),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
     Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
     Effect.provide(TestClock.layer()),
   ),
