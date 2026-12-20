@@ -53,7 +53,6 @@ import {
   v51EntryCutoffMinutesBeforeClose,
   v51EquityPolicyHash,
   v51IntradayExecutionModel,
-  v51MaximumGrossWeight,
 } from './v47-equity-policy'
 import {
   V48DeterministicCoreProtocolSchema,
@@ -345,10 +344,7 @@ export const JevProtocolSchema = Schema.Struct({
                 : compositeQuestionPolicyHash) &&
           protocol.maximumEntryQuoteDriftBps === 5 &&
           protocol.maximumEntryLimitSlippageBps === 5 &&
-          (isJevProtocolV51(protocol)
-            ? protocol.maximumGrossWeight === v51MaximumGrossWeight &&
-              protocol.maximumSymbolWeight === v51MaximumGrossWeight
-            : protocol.maximumGrossWeight <= 0.2) &&
+          protocol.maximumGrossWeight <= 0.2 &&
           protocol.horizonMinutes === 45 &&
           Schema.is(EquityOnlyJevMarketProfilesSchema)(protocol.marketProfiles) &&
           (isJevProtocolV51(protocol)
@@ -724,8 +720,6 @@ export const candidateJevProtocolV51Document = Object.freeze({
   schemaVersion: 'bayn.jev.protocol.v51',
   equityPolicyHash: v51EquityPolicyHash,
   entryCutoffMinutesBeforeClose: v51EntryCutoffMinutesBeforeClose,
-  maximumGrossWeight: v51MaximumGrossWeight,
-  maximumSymbolWeight: v51MaximumGrossWeight,
   candidateSymbols: v51CandidateSymbols,
   executionModel: v51IntradayExecutionModel,
 } as const)
