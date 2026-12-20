@@ -454,21 +454,22 @@ export const selectJevEntryCandidates = (
           .sort((left, right) =>
             right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
           )
+        const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
+        const underwaterLossMicros = unrealizedPnlMicros < 0n ? -unrealizedPnlMicros : 0n
         let coveredAtoms = 0n
-        let coveredEntryRiskMicros = 0n
+        let remainingCoveredRiskMicros = 0n
         for (const stop of matchingStops) {
           if (coveredAtoms >= absQty) break
           const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
           coveredAtoms += allocAtoms
-          coveredEntryRiskMicros += (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
+          const allocEntryRiskMicros = (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
+          // Clamp underwater offset per stop allocation so a triggered/above-mark stop cannot offset risk on a lower stop.
+          const allocUnderwaterLossMicros =
+            underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
+          if (allocEntryRiskMicros > allocUnderwaterLossMicros) {
+            remainingCoveredRiskMicros += allocEntryRiskMicros - allocUnderwaterLossMicros
+          }
         }
-        const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
-        const coveredUnderwaterLossMicros =
-          coveredAtoms > 0n && unrealizedPnlMicros < 0n ? (-unrealizedPnlMicros * coveredAtoms) / absQty : 0n
-        const remainingCoveredRiskMicros =
-          coveredEntryRiskMicros > coveredUnderwaterLossMicros
-            ? coveredEntryRiskMicros - coveredUnderwaterLossMicros
-            : 0n
         const uncoveredAtoms = absQty - coveredAtoms
         const fallbackPositionRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
         const uncoveredRiskMicros =

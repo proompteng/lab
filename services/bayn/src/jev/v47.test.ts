@@ -2004,6 +2004,37 @@ test('v52 concurrent open-risk avoids underwater double-count, splits partial st
   )
   expect(partialUncoveredTarget.selectedSymbols).toEqual([])
 
+  // Split stops straddling an underwater mark clamp unrealized loss per stop allocation, so an above-mark stop
+  // cannot offset remaining risk on a lower stop:
+  // 2 shares at avgEntry with total unrealized loss = 2 * L (L/share).
+  // Stop A (1 share) at avgEntry -> entryRisk = 0 -> max(0, 0 - L) = 0.
+  // Stop B (1 share) at avgEntry - (maxOpenRiskMicros + L) -> entryRisk = maxOpenRiskMicros + L -> remaining = maxOpenRiskMicros.
+  // Total remaining open risk = maxOpenRiskMicros -> leaves 0 headroom (would have falsely admitted if summed before clamping!).
+  const perShareUwLoss = aaplPerShareRiskMicros
+  const straddlePortfolio = buildPortfolio({
+    positions: [
+      {
+        ...nvdaPosBase,
+        unrealizedPnlMicros: (-2n * perShareUwLoss).toString(),
+      },
+    ],
+    orders: [
+      makeStopOrder('nvda-straddle-a', OrderSide.Sell, '1000000000', avgEntry),
+      makeStopOrder('nvda-straddle-b', OrderSide.Sell, '1000000000', avgEntry - (maxOpenRiskMicros + perShareUwLoss)),
+    ],
+  })
+  const straddleTarget = Result.getOrThrow(
+    decideJevEntry(
+      nativeJevDecisionEvidence({
+        observation: Result.getOrThrow(
+          makeJevObservation({ ...base.input, portfolio: straddlePortfolio, snapshot: cut }),
+        ),
+        protocol: decodedV52,
+      }),
+    ),
+  )
+  expect(straddleTarget.selectedSymbols).toEqual([])
+
   // 3. Tight buyingPowerMicros bounds LONG notional to exact 1x BP (2 whole shares) and rejects when < 1 whole share.
   const twoSharesBp = (aaplEntryMicros * 2n).toString()
   const bpLimited = buildPortfolio({
