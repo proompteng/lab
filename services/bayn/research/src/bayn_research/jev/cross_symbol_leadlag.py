@@ -852,11 +852,13 @@ def replay_jev_signals_overlay(
             tp = ent_p + side * abs(tgt_p - ref_p) * target_extension_mult
             if use_quotes:
                 fill_m = tmin + quote_elapsed_ms / 60_000.0
-                scan_start = math.floor(fill_m) if check_quote_entry_bar else math.floor(fill_m) + 1
+                fill_bar = math.floor(fill_m)
+                scan_start = fill_bar if check_quote_entry_bar else fill_bar + 1
                 if not check_quote_entry_bar:
                     unmonitored_subminute += 1
-                ex_lim = min(math.floor(fill_m) + max_hold_minutes, dlen - 2)
+                ex_lim = min(fill_bar + max_hold_minutes, dlen - 2)
             else:
+                fill_bar = -1
                 scan_start = m_ent
                 ex_lim = min(m_ent + max_hold_minutes, dlen - 2)
 
@@ -867,6 +869,8 @@ def replay_jev_signals_overlay(
                 lo = float(panel.l_sip[d, si, mm])
                 if not (math.isfinite(o) and math.isfinite(hi) and math.isfinite(lo)):
                     continue
+                # On the ambiguous fill-minute bar, only apply adverse stop stress; defer favorable targets.
+                allow_target = not (use_quotes and check_quote_entry_bar and mm == fill_bar)
                 if side > 0:
                     if o <= stop_p:
                         exit_raw = o
@@ -874,7 +878,7 @@ def replay_jev_signals_overlay(
                     if lo <= stop_p:
                         exit_raw = stop_p
                         break
-                    if hi >= tp:
+                    if allow_target and hi >= tp:
                         exit_raw = tp
                         break
                 else:
@@ -884,7 +888,7 @@ def replay_jev_signals_overlay(
                     if hi >= stop_p:
                         exit_raw = stop_p
                         break
-                    if lo <= tp:
+                    if allow_target and lo <= tp:
                         exit_raw = tp
                         break
 

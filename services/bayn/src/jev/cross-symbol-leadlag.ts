@@ -326,11 +326,16 @@ const exactLookbackPair = (
   completed: readonly CrossSymbolCloseBar[],
   lookbackBars: number,
   barDurationNanos: bigint,
+  evaluatedAt: string,
 ): { readonly startMicros: bigint; readonly endMicros: bigint } | null => {
   if (completed.length < 2) return null
   const endBar = completed[completed.length - 1]
   if (endBar === undefined) return null
+  const evaluatedNanos = intradayInstantNanos(evaluatedAt)
   const endStartNanos = intradayInstantNanos(endBar.barStartAt)
+  const endBarCloseNanos = endStartNanos + barDurationNanos
+  // Anchor the end bar to the latest completed bar at evaluatedAt; stale feeds fail closed.
+  if (evaluatedNanos - endBarCloseNanos >= barDurationNanos) return null
   const targetStartNanos = endStartNanos - BigInt(lookbackBars) * barDurationNanos
   let startBar: CrossSymbolCloseBar | undefined
   for (let index = completed.length - 2; index >= 0; index -= 1) {
@@ -412,7 +417,7 @@ export const evaluateMultiSymbolLeadLagOverlay = (
 
   const symbolRet = (sym: string, lookback: number): Rational | null => {
     const completed = completedBarsForSymbol(data.bars, sym, data.evaluatedAt, barDurationNanos)
-    const pair = exactLookbackPair(completed, lookback, barDurationNanos)
+    const pair = exactLookbackPair(completed, lookback, barDurationNanos, data.evaluatedAt)
     if (pair === null) return null
     return rationalFromReturn(pair.startMicros, pair.endMicros, data.side)
   }

@@ -152,6 +152,15 @@ def test_overlay_baseline_independent_of_candidate_lookback_and_quote_entry_bar_
     assert ov_cons.unmonitored_subminute_entries == 0
     assert ov_cons.baseline.total_net_usd < ov_30.baseline.total_net_usd
 
+    # Verify ambiguous entry bar never credits a favorable pre-fill target hit under check_quote_entry_bar=True.
+    p_target = _synthetic_panel()
+    p_target.h_sip[0, idx["NVDA"], 20] = 101.00  # target touched possibly pre-fill
+    p_target.l_sip[0, idx["NVDA"], 25] = 99.00  # later loses via stop
+    ov_no_prefill_tp = replay_jev_signals_overlay(
+        p_target, [row], MultiSymbolOverlayPolicy(exhaustion_lookback_bars=30), check_quote_entry_bar=True
+    )
+    assert ov_no_prefill_tp.baseline.total_net_usd < 0.0
+
 
 def test_sleeve_a_selects_four_most_lagging_semis_and_sleeve_c_fades_late() -> None:
     panel = _synthetic_panel()

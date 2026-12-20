@@ -239,6 +239,16 @@ describe('cross-symbol lead-lag policy & overlay', () => {
       expect(fracExhaustion.signedExhaustionRunupBpsTrunc).toBe('40')
     })
 
+    it('fails closed when a benchmark feed is stale relative to evaluatedAt', () => {
+      const scenario = buildScenario({})
+      // Drop IWM bars strictly after minute 30 so minute 30 is stale at evaluatedAt (barStartAt(36)).
+      const staleBars = scenario.bars.filter((bar) => !(bar.symbol === 'IWM' && bar.barStartAt > barTimestamp(30)))
+      const decision = evaluateMultiSymbolLeadLagOverlay({ ...scenario, bars: staleBars })
+      expect(decision.admitted).toBe(false)
+      expect(decision.signedBroadRiskFastBpsTrunc).toBeNull()
+      expect(decision.rejectionReasons).toContain(CrossSymbolLeadLagRejectionReason.MissingBenchmarkData)
+    })
+
     it('honors FAIL_CLOSED vs NEUTRAL_PASSTHROUGH when benchmark bars are missing', () => {
       const sparse = {
         symbol: 'NVDA',
