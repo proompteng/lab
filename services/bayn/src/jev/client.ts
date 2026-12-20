@@ -242,6 +242,12 @@ const pinnedJevClient = (
     }),
   )
 
+export const JevClientForModelLive = (
+  key: Redacted.Redacted<string>,
+  timeoutMs: number,
+  model: typeof jevModel | typeof retainedJevModelV49,
+) => pinnedJevClient(key, timeoutMs, model)
+
 export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
   pinnedJevClient(key, timeoutMs, jevModel)
 
