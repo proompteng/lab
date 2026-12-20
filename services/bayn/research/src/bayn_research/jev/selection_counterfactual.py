@@ -16,6 +16,7 @@ import hashlib
 import itertools
 import json
 import math
+import statistics
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -61,6 +62,12 @@ DATA_LIMITATIONS = (
     "1-minute SIP OHLCV bars cannot resolve sub-minute fill/exit sequencing, queue position, "
     "or live NBBO spread/depth.",
     "Stop-limit gap-through events carry unmarketability risk where realized losses can exceed the stop-limit collar.",
+)
+
+SIMULATED_PROXY_WARNING = (
+    "Simulated minute-bar arms (including actual_recorded and all challengers) are uncalibrated "
+    "research proxies subject to entry-minute timing optimism, live partial-fill/cancellation gaps, "
+    "and stop-limit execution slippage. Never mistake simulated proxy P&L for realized or executable earnings."
 )
 
 
@@ -352,6 +359,49 @@ class TradeResult:
     turnover_micros: int | None = None
     sell_notional_micros: int | None = None
     reg_fee_approx_micros: int | None = None
+
+
+@dataclass(frozen=True)
+class ObservedTrip:
+    symbol: str
+    side: str  # "LONG" | "SHORT"
+    session: str
+    decided: str
+    placed: str
+    first_fill_at: str
+    last_entry_at: str
+    first_exit_at: str
+    last_exit_at: str
+    shares: int
+    entry_micros: int
+    exit_micros: int
+    plan_reward_micros: int
+    plan_risk_micros: int
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.decided, self.symbol)
+
+    @property
+    def gross_micros(self) -> int:
+        sgn = 1 if self.side == "LONG" else -1
+        return sgn * (self.exit_micros - self.entry_micros)
+
+    @property
+    def turnover_micros(self) -> int:
+        return self.entry_micros + self.exit_micros
+
+    @property
+    def sell_notional_micros(self) -> int:
+        return self.exit_micros if self.side == "LONG" else self.entry_micros
+
+
+@dataclass(frozen=True)
+class ObservedTape:
+    sha256: str
+    protocol: str
+    trips: tuple[ObservedTrip, ...]
+    fees_micros_by_day: Mapping[str, int]
 
 
 # ---------------------------------------------------------------------------
@@ -865,37 +915,93 @@ class PolicySpec:
     rank_key: Callable[[Proposal], tuple[Any, ...]]
 
 
-def build_policies(protocol: str) -> list[PolicySpec]:
-    if protocol == PROTOCOL_V49:
-        accepted_pred = lambda p: p.v49_accepted  # noqa: E731
-        score_pred = lambda p: p.scores.v49_score_pass  # noqa: E731
-    else:
-        accepted_pred = lambda p: p.rejection is None and p.scores.v47_score_pass  # noqa: E731
-        score_pred = lambda p: p.scores.v47_score_pass  # noqa: E731
-
-    cr_key = lambda p: tie_break_key(p, p.scores.composite_rank)  # noqa: E731
-    gain_key = lambda p: tie_break_key(p, p.modeled_gain_micros)  # noqa: E731
-    rr_key = lambda p: tie_break_key(p, p.reward_risk)  # noqa: E731
-    ev_key = lambda p: tie_break_key(p, ev_proxy_score(p))  # noqa: E731
-    worst_cr_key = lambda p: (p.scores.composite_rank, p.symbol, p.setup)  # noqa: E731
-
-    tape_aligned = lambda p: (  # noqa: E731
-        p.ew_session_return_bps is not None
-        and (
-            (p.side == "LONG" and p.ew_session_return_bps >= 0.0)
-            or (p.side == "SHORT" and p.ew_session_return_bps < 0.0)
-        )
+def _tape_aligned(p: Proposal) -> bool:
+    if p.ew_session_return_bps is None:
+        return False
+    return (p.side == "LONG" and p.ew_session_return_bps >= 0.0) or (
+        p.side == "SHORT" and p.ew_session_return_bps < 0.0
     )
+
+
+def _relaxed_jev_65_long(p: Proposal) -> bool:
+    if p.side != "LONG":
+        return False
+    setup = Decimal(str(p.scores.setup_noul))
+    stop = Decimal(str(p.scores.stop_noul))
+    return setup >= Decimal("0.65") and stop > STOP_SUPPORT_STRICT_ABOVE and (setup + stop) >= Decimal("1.30")
+
+
+def build_policies(protocol: str) -> list[PolicySpec]:
+    def accepted_pred(p: Proposal) -> bool:
+        if protocol == PROTOCOL_V49:
+            return p.v49_accepted
+        return p.rejection is None and p.scores.v47_score_pass
+
+    def score_pred(p: Proposal) -> bool:
+        if protocol == PROTOCOL_V49:
+            return p.scores.v49_score_pass
+        return p.scores.v47_score_pass
+
+    def cr_key(p: Proposal) -> tuple[Any, ...]:
+        return tie_break_key(p, p.scores.composite_rank)
+
+    def gain_key(p: Proposal) -> tuple[Any, ...]:
+        return tie_break_key(p, p.modeled_gain_micros)
+
+    def rr_key(p: Proposal) -> tuple[Any, ...]:
+        return tie_break_key(p, p.reward_risk)
+
+    def ev_key(p: Proposal) -> tuple[Any, ...]:
+        return tie_break_key(p, ev_proxy_score(p))
+
+    def worst_cr_key(p: Proposal) -> tuple[Any, ...]:
+        return (p.scores.composite_rank, p.symbol, p.setup)
+
+    def actual_recorded_pred(p: Proposal) -> bool:
+        return p.selected_row and accepted_pred(p)
+
+    def accepted_long_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and p.side == "LONG"
+
+    def accepted_rr_050_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and p.reward_risk >= 0.50
+
+    def accepted_long_rr_050_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and p.side == "LONG" and p.reward_risk >= 0.50
+
+    def accepted_long_tgt_10bp_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and p.side == "LONG" and p.target_bps >= 10.0
+
+    def accepted_support_recovery_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and p.setup == "SUPPORT_RECOVERY"
+
+    def accepted_tape_aligned_pred(p: Proposal) -> bool:
+        return accepted_pred(p) and _tape_aligned(p)
+
+    def all_funded_pred(_p: Proposal) -> bool:
+        return True
+
+    def all_funded_long_pred(p: Proposal) -> bool:
+        return p.side == "LONG"
+
+    def all_funded_long_rr_100_pred(p: Proposal) -> bool:
+        return p.side == "LONG" and p.reward_risk >= 1.00
+
+    def all_funded_tape_rr_050_pred(p: Proposal) -> bool:
+        return _tape_aligned(p) and p.reward_risk >= 0.50
 
     return [
         PolicySpec(
             "actual_recorded",
             "Recorded selected==True winning qualified proposal",
-            lambda p: p.selected_row and accepted_pred(p),
+            actual_recorded_pred,
             cr_key,
         ),
         PolicySpec(
-            "accepted_reproduced", "Reproduced rejection==None & score gate + composite_rank", accepted_pred, cr_key
+            "accepted_reproduced",
+            "Reproduced rejection==None & score gate + composite_rank",
+            accepted_pred,
+            cr_key,
         ),
         PolicySpec("accepted_rank_gain_usd", "Accepted pool ranked by modeled gain USD", accepted_pred, gain_key),
         PolicySpec("accepted_rank_rr", "Accepted pool ranked by modeled reward/risk ratio", accepted_pred, rr_key),
@@ -906,71 +1012,56 @@ def build_policies(protocol: str) -> list[PolicySpec]:
             accepted_pred,
             worst_cr_key,
         ),
-        PolicySpec(
-            "accepted_long_only",
-            "Accepted pool, LONG proposals only",
-            lambda p: accepted_pred(p) and p.side == "LONG",
-            cr_key,
-        ),
-        PolicySpec(
-            "accepted_rr_ge_050",
-            "Accepted pool, R:R >= 0.50 (v51 floor50)",
-            lambda p: accepted_pred(p) and p.reward_risk >= 0.50,
-            cr_key,
-        ),
-        PolicySpec(
-            "accepted_long_rr_ge_050",
-            "Accepted pool, LONG & R:R >= 0.50",
-            lambda p: accepted_pred(p) and p.side == "LONG" and p.reward_risk >= 0.50,
-            cr_key,
-        ),
+        PolicySpec("accepted_long_only", "Accepted pool, LONG proposals only", accepted_long_pred, cr_key),
+        PolicySpec("accepted_rr_ge_050", "Accepted pool, R:R >= 0.50 (v51 floor50)", accepted_rr_050_pred, cr_key),
+        PolicySpec("accepted_long_rr_ge_050", "Accepted pool, LONG & R:R >= 0.50", accepted_long_rr_050_pred, cr_key),
         PolicySpec(
             "accepted_long_tgt_ge_10bp",
             "Accepted pool, LONG & target >= 10 bps",
-            lambda p: accepted_pred(p) and p.side == "LONG" and p.target_bps >= 10.0,
+            accepted_long_tgt_10bp_pred,
             cr_key,
         ),
         PolicySpec(
             "accepted_support_recovery_only",
             "Accepted pool, SUPPORT_RECOVERY only",
-            lambda p: accepted_pred(p) and p.setup == "SUPPORT_RECOVERY",
+            accepted_support_recovery_pred,
             cr_key,
         ),
         PolicySpec(
             "accepted_tape_aligned",
             "Accepted pool, causal EW session return aligned",
-            lambda p: accepted_pred(p) and tape_aligned(p),
+            accepted_tape_aligned_pred,
             cr_key,
         ),
         PolicySpec("score_gate_only", "Score gate without hidden obstruction/stop verification", score_pred, cr_key),
         PolicySpec(
-            "all_funded_composite_rank", "All funded proposals (no Jev gate), composite_rank", lambda _p: True, cr_key
+            "all_funded_composite_rank",
+            "All funded proposals (no Jev gate), composite_rank",
+            all_funded_pred,
+            cr_key,
         ),
         PolicySpec(
             "all_funded_long_composite_rank",
             "All funded LONG proposals (no Jev gate), composite_rank",
-            lambda p: p.side == "LONG",
+            all_funded_long_pred,
             cr_key,
         ),
         PolicySpec(
             "all_funded_long_rr_ge_100",
             "All funded LONG proposals with R:R >= 1.00",
-            lambda p: p.side == "LONG" and p.reward_risk >= 1.00,
+            all_funded_long_rr_100_pred,
             cr_key,
         ),
         PolicySpec(
             "all_funded_tape_aligned_rr_ge_050",
             "All funded, causal tape aligned & R:R >= 0.50",
-            lambda p: tape_aligned(p) and p.reward_risk >= 0.50,
+            all_funded_tape_rr_050_pred,
             cr_key,
         ),
         PolicySpec(
             "relaxed_jev_65_long",
             "Relaxed gate (setup>=0.65, stop>0.50, mean>=0.65), LONG only",
-            lambda p: p.side == "LONG"
-            and Decimal(str(p.scores.setup_noul)) >= Decimal("0.65")
-            and Decimal(str(p.scores.stop_noul)) > STOP_SUPPORT_STRICT_ABOVE
-            and (Decimal(str(p.scores.setup_noul)) + Decimal(str(p.scores.stop_noul))) >= Decimal("1.30"),
+            _relaxed_jev_65_long,
             cr_key,
         ),
     ]
@@ -1156,6 +1247,8 @@ def replay_policy(
     return {
         "name": policy.name,
         "description": policy.description,
+        "is_simulated_proxy": True,
+        "executable_earnings": False,
         "fee_schedule_label": FEE_SCHEDULE_LABEL,
         "config_name": cfg.name,
         "complete_net_available": complete_all,
@@ -1545,6 +1638,678 @@ def live_hold_censorship_audit(cuts: Sequence[Cut], sessions: Sequence[str]) -> 
 
 
 # ---------------------------------------------------------------------------
+# Observed-tape validation, proxy calibration & screen survival (NO replacements)
+# ---------------------------------------------------------------------------
+
+
+def _require_pos_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Expected positive integer for {label}, got {value!r}")
+    return value
+
+
+def _require_nonneg_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Expected non-negative integer for {label}, got {value!r}")
+    return value
+
+
+def _selected_proposals_by_key(cuts: Sequence[Cut], protocol: str) -> dict[tuple[str, str], Proposal]:
+    selected: dict[tuple[str, str], Proposal] = {}
+    for cut in cuts:
+        if protocol == PROTOCOL_V49:
+            acc = [p for p in cut.proposals if p.selected_row and p.v49_accepted]
+        else:
+            acc = [p for p in cut.proposals if p.selected_row and p.rejection is None and p.scores.v47_score_pass]
+        if not acc:
+            continue
+        best = min(acc, key=lambda p: tie_break_key(p, p.scores.composite_rank))
+        selected[(cut.decided, best.symbol)] = best
+    return selected
+
+
+def load_observed_tape(
+    path: Path,
+    by_protocol: Mapping[str, Sequence[Cut]],
+    expected_sha256: str | None = None,
+) -> ObservedTape:
+    """Strictly load and cross-verify observed settled round trips against decisions.ndjson."""
+    digest = sha256_file(path)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError(f"Observed tape SHA-256 mismatch: expected {expected_sha256}, got {digest}")
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("Observed tape JSON must be an object")
+    protocol = raw.get("protocol")
+    if not isinstance(protocol, str) or not protocol:
+        raise ValueError("Observed tape requires a non-empty protocol string")
+    if protocol not in by_protocol:
+        raise ValueError(f"Observed tape protocol {protocol!r} not present in decisions.ndjson")
+
+    cohort_cuts = by_protocol[protocol]
+    cohort_sessions = sorted({c.session for c in cohort_cuts})
+    raw_fees = raw.get("feesMicrosByDay")
+    if not isinstance(raw_fees, Mapping):
+        raise ValueError("Observed tape requires a feesMicrosByDay mapping")
+    fees_by_day: dict[str, int] = {}
+    for day, fee_val in raw_fees.items():
+        if not isinstance(day, str) or len(day) != 10:
+            raise ValueError(f"Invalid session date in feesMicrosByDay: {day!r}")
+        fees_by_day[day] = _require_nonneg_int(fee_val, f"feesMicrosByDay[{day}]")
+    missing_sessions = sorted(set(cohort_sessions) - set(fees_by_day))
+    if missing_sessions:
+        raise ValueError(f"Observed tape feesMicrosByDay missing cohort sessions: {missing_sessions}")
+
+    raw_trips = raw.get("trips")
+    if not isinstance(raw_trips, list):
+        raise ValueError("Observed tape requires a trips list")
+
+    selected_by_key = _selected_proposals_by_key(cohort_cuts, protocol)
+    seen_keys: set[tuple[str, str]] = set()
+    trips: list[ObservedTrip] = []
+    for idx, item in enumerate(raw_trips):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Observed trip #{idx} must be an object")
+        sym = str(item.get("symbol", ""))
+        side = str(item.get("side", ""))
+        if not sym or side not in ("LONG", "SHORT"):
+            raise ValueError(f"Observed trip #{idx} has invalid symbol/side: {sym!r}/{side!r}")
+        decided = str(item["decided"])
+        placed = str(item["placed"])
+        first_fill_at = str(item["firstFillAt"])
+        last_entry_at = str(item["lastEntryAt"])
+        first_exit_at = str(item["firstExitAt"])
+        last_exit_at = str(item["lastExitAt"])
+        ts_seq = [
+            parse_utc_timestamp(ts)
+            for ts in (decided, placed, first_fill_at, last_entry_at, first_exit_at, last_exit_at)
+        ]
+        if not all(ts_seq[i] <= ts_seq[i + 1] for i in range(len(ts_seq) - 1)):
+            raise ValueError(f"Observed trip #{idx} timestamps out of chronological order: {decided} {sym}")
+        session = decided[:10]
+        if session not in fees_by_day:
+            raise ValueError(f"Observed trip #{idx} session {session!r} missing from feesMicrosByDay")
+        key = (decided, sym)
+        if key in seen_keys:
+            raise ValueError(f"Duplicate observed trip key: {key}")
+        seen_keys.add(key)
+
+        trip = ObservedTrip(
+            symbol=sym,
+            side=side,
+            session=session,
+            decided=decided,
+            placed=placed,
+            first_fill_at=first_fill_at,
+            last_entry_at=last_entry_at,
+            first_exit_at=first_exit_at,
+            last_exit_at=last_exit_at,
+            shares=_require_pos_int(item["shares"], f"trips[{idx}].shares"),
+            entry_micros=_require_pos_int(item["entryMicros"], f"trips[{idx}].entryMicros"),
+            exit_micros=_require_pos_int(item["exitMicros"], f"trips[{idx}].exitMicros"),
+            plan_reward_micros=_require_pos_int(item["planRewardMicros"], f"trips[{idx}].planRewardMicros"),
+            plan_risk_micros=_require_pos_int(item["planRiskMicros"], f"trips[{idx}].planRiskMicros"),
+        )
+        prop = selected_by_key.get(key)
+        if prop is None:
+            raise ValueError(f"Observed trip {key} does not match any recorded selected accepted cut")
+        if prop.side != trip.side:
+            raise ValueError(f"Observed trip {key} side {trip.side} mismatches proposal side {prop.side}")
+        if prop.modeled_gain_micros != trip.plan_reward_micros:
+            raise ValueError(
+                f"Observed trip {key} planRewardMicros {trip.plan_reward_micros} "
+                f"mismatches proposal modeled_gain_micros {prop.modeled_gain_micros}"
+            )
+        if prop.modeled_loss_micros != trip.plan_risk_micros:
+            raise ValueError(
+                f"Observed trip {key} planRiskMicros {trip.plan_risk_micros} "
+                f"mismatches proposal modeled_loss_micros {prop.modeled_loss_micros}"
+            )
+        trips.append(trip)
+
+    return ObservedTape(
+        sha256=digest,
+        protocol=protocol,
+        trips=tuple(trips),
+        fees_micros_by_day=dict(sorted(fees_by_day.items())),
+    )
+
+
+def _summarize_observed_subset(
+    label: str,
+    pairs: Sequence[tuple[ObservedTrip, Proposal]],
+    sessions: Sequence[str],
+    posted_fees_by_day: Mapping[str, int],
+    stress_bps: Sequence[int],
+    fee_basis: str,
+) -> dict[str, Any]:
+    """Summarize actual settled trips under either full_posted_fees or kept_trade_reg_fees."""
+    by_day: dict[str, list[ObservedTrip]] = {s: [] for s in sessions}
+    for trip, _ in pairs:
+        by_day[trip.session].append(trip)
+
+    per_session: list[dict[str, Any]] = []
+    total_gross = 0
+    total_turnover = 0
+    total_fees = 0
+    trade_nets_1bp: list[int] = []
+
+    for sess in sessions:
+        dtrips = by_day[sess]
+        g = sum(t.gross_micros for t in dtrips)
+        turn = sum(t.turnover_micros for t in dtrips)
+        if fee_basis == "full_posted_fees":
+            fee = int(posted_fees_by_day[sess])
+        elif fee_basis == "kept_trade_reg_fees":
+            sell_notional = sum(t.sell_notional_micros for t in dtrips)
+            total_shares = 2 * sum(t.shares for t in dtrips)
+            fee = calculate_session_fees_micros(
+                session_date=sess,
+                sell_notional_micros=sell_notional,
+                total_shares_both_sides=total_shares,
+                sell_order_shares=[t.shares for t in dtrips],
+            )["total_micros"]
+        else:
+            raise ValueError(f"Unsupported fee_basis: {fee_basis}")
+        net_by_bps = {str(bps): g - fee - stress_cost_micros(turn, bps) for bps in stress_bps}
+        total_gross += g
+        total_turnover += turn
+        total_fees += fee
+        for t in dtrips:
+            approx_fee = calculate_session_fees_micros(
+                session_date=sess,
+                sell_notional_micros=t.sell_notional_micros,
+                total_shares_both_sides=2 * t.shares,
+                sell_order_shares=(t.shares,),
+            )["total_micros"]
+            trade_nets_1bp.append(t.gross_micros - approx_fee - stress_cost_micros(t.turnover_micros, 1))
+        per_session.append(
+            {
+                "session": sess,
+                "trades": len(dtrips),
+                "wins": sum(1 for t in dtrips if t.gross_micros > 0),
+                "losses": sum(1 for t in dtrips if t.gross_micros < 0),
+                "gross_usd": micros_to_usd(g),
+                "fees_usd": micros_to_usd(fee),
+                "turnover_usd": micros_to_usd(turn),
+                "net_micros_by_stress_bps": net_by_bps,
+                "net_usd_by_stress_bps": {k: micros_to_usd(v) for k, v in net_by_bps.items()},
+            }
+        )
+
+    n_sessions = len(sessions)
+    n_trades = len(pairs)
+    best_trade_1bp = max(trade_nets_1bp) if trade_nets_1bp else None
+    by_stress_out: dict[str, Any] = {}
+    for bps in stress_bps:
+        key = str(bps)
+        daily = [int(s["net_micros_by_stress_bps"][key]) for s in per_session]
+        tot = sum(daily)
+        best_s = max(daily) if daily else 0
+        worst_s = min(daily) if daily else 0
+        by_stress_out[key] = {
+            "total_net_micros": tot,
+            "total_net_usd": micros_to_usd(tot),
+            "mean_daily_net_usd": round((tot / n_sessions) / MICROS_PER_DOLLAR, 2) if n_sessions else None,
+            "positive_sessions": sum(1 for v in daily if v > 0),
+            "sessions_ge_500": sum(1 for v in daily if v >= 500 * MICROS_PER_DOLLAR),
+            "sessions_gt_1000": sum(1 for v in daily if v > 1000 * MICROS_PER_DOLLAR),
+            "best_session_usd": micros_to_usd(best_s) if daily else None,
+            "worst_session_usd": micros_to_usd(worst_s) if daily else None,
+            "max_drawdown_usd": micros_to_usd(_max_drawdown_micros(daily)),
+            "delete_best_session_net_usd": micros_to_usd(tot - best_s) if n_sessions >= 2 else None,
+            "daily_net_micros": daily,
+        }
+
+    net0_tot = total_gross - total_fees
+    del_best_trade = (
+        micros_to_usd(by_stress_out["1"]["total_net_micros"] - best_trade_1bp)
+        if "1" in by_stress_out and best_trade_1bp is not None
+        else None
+    )
+    return {
+        "label": label,
+        "fee_basis": fee_basis,
+        "trades": n_trades,
+        "wins": sum(1 for t, _ in pairs if t.gross_micros > 0),
+        "losses": sum(1 for t, _ in pairs if t.gross_micros < 0),
+        "win_rate": round(sum(1 for t, _ in pairs if t.gross_micros > 0) / n_trades, 4) if n_trades else None,
+        "gross_micros": total_gross,
+        "gross_usd": micros_to_usd(total_gross),
+        "fees_micros": total_fees,
+        "fees_usd": micros_to_usd(total_fees),
+        "turnover_micros": total_turnover,
+        "turnover_usd": micros_to_usd(total_turnover),
+        "cost_breakeven_bps_per_side": _breakeven_bps(net0_tot, total_turnover),
+        "delete_best_trade_net1bp_usd": del_best_trade,
+        "by_stress_bps": by_stress_out,
+        "per_session": per_session,
+    }
+
+
+def evaluate_observed_screens(
+    observed: ObservedTape,
+    selected_by_key: Mapping[tuple[str, str], Proposal],
+    sessions: Sequence[str],
+    sim_policies_by_name: Mapping[str, Mapping[str, Any]],
+    stress_bps: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Evaluate causal pre-decision screens on ACTUAL settled trades only (no replacements)."""
+    paired = [(t, selected_by_key[t.key]) for t in observed.trips]
+    screen_defs: list[tuple[str, str, Callable[[Proposal], bool]]] = [
+        ("observed_all", "actual_recorded", lambda _p: True),
+        ("observed_long_only", "accepted_long_only", lambda p: p.side == "LONG"),
+        ("observed_rr_ge_050", "accepted_rr_ge_050", lambda p: p.reward_risk >= 0.50),
+        ("observed_long_rr_ge_050", "accepted_long_rr_ge_050", lambda p: p.side == "LONG" and p.reward_risk >= 0.50),
+        (
+            "observed_long_tgt_ge_10bp",
+            "accepted_long_tgt_ge_10bp",
+            lambda p: p.side == "LONG" and p.target_bps >= 10.0,
+        ),
+        (
+            "observed_support_recovery_only",
+            "accepted_support_recovery_only",
+            lambda p: p.setup == "SUPPORT_RECOVERY",
+        ),
+        ("observed_tape_aligned", "accepted_tape_aligned", _tape_aligned),
+    ]
+
+    baseline_full = _summarize_observed_subset(
+        "observed_all", paired, sessions, observed.fees_micros_by_day, stress_bps, "full_posted_fees"
+    )
+    baseline_kept = _summarize_observed_subset(
+        "observed_all", paired, sessions, observed.fees_micros_by_day, stress_bps, "kept_trade_reg_fees"
+    )
+    base_full_d1 = baseline_full["by_stress_bps"]["1"]["daily_net_micros"]
+    base_kept_d1 = baseline_kept["by_stress_bps"]["1"]["daily_net_micros"]
+
+    results: list[dict[str, Any]] = []
+    for screen_name, sim_name, pred in screen_defs:
+        kept = [(t, p) for t, p in paired if pred(p)]
+        full_sum = _summarize_observed_subset(
+            screen_name, kept, sessions, observed.fees_micros_by_day, stress_bps, "full_posted_fees"
+        )
+        kept_sum = _summarize_observed_subset(
+            screen_name, kept, sessions, observed.fees_micros_by_day, stress_bps, "kept_trade_reg_fees"
+        )
+        full_unc = exact_bootstrap_and_loso(full_sum["by_stress_bps"]["1"]["daily_net_micros"], base_full_d1, sessions)
+        kept_unc = exact_bootstrap_and_loso(kept_sum["by_stress_bps"]["1"]["daily_net_micros"], base_kept_d1, sessions)
+
+        sim_pol = sim_policies_by_name.get(sim_name)
+        sim_n1 = (
+            sim_pol["by_stress_bps"]["1"]["total_net_usd"]
+            if sim_pol is not None and sim_pol.get("complete_net_available")
+            else None
+        )
+        obs_full_n1 = full_sum["by_stress_bps"]["1"]["total_net_usd"]
+        obs_kept_n1 = kept_sum["by_stress_bps"]["1"]["total_net_usd"]
+        obs_full_n2 = full_sum["by_stress_bps"]["2"]["total_net_usd"] if "2" in full_sum["by_stress_bps"] else None
+        obs_kept_n2 = kept_sum["by_stress_bps"]["2"]["total_net_usd"] if "2" in kept_sum["by_stress_bps"] else None
+
+        results.append(
+            {
+                "name": screen_name,
+                "matched_sim_policy": sim_name,
+                "no_replacements": True,
+                "trades": len(kept),
+                "wins": full_sum["wins"],
+                "losses": full_sum["losses"],
+                "win_rate": full_sum["win_rate"],
+                "gross_usd": full_sum["gross_usd"],
+                "turnover_usd": full_sum["turnover_usd"],
+                "full_posted_fees_basis": {**full_sum, "uncertainty_vs_observed_all_1bp": full_unc},
+                "kept_trade_reg_fees_basis": {**kept_sum, "uncertainty_vs_observed_all_1bp": kept_unc},
+                "proxy_comparison": {
+                    "simulated_proxy_net1bp_usd": sim_n1,
+                    "observed_full_fee_net1bp_usd": obs_full_n1,
+                    "observed_kept_fee_net1bp_usd": obs_kept_n1,
+                    "proxy_minus_observed_kept_net1bp_usd": round(sim_n1 - obs_kept_n1, 2)
+                    if sim_n1 is not None and obs_kept_n1 is not None
+                    else None,
+                    "survives_1bp_both_fee_bases": obs_full_n1 > 0 and obs_kept_n1 > 0,
+                    "survives_2bp_both_fee_bases": (
+                        obs_full_n2 is not None and obs_kept_n2 is not None and obs_full_n2 > 0 and obs_kept_n2 > 0
+                    ),
+                },
+            }
+        )
+    return results
+
+
+def reconcile_observed_tape(
+    observed: ObservedTape,
+    cuts: Sequence[Cut],
+    sessions: Sequence[str],
+    bars: Mapping[tuple[str, int], Bar],
+    primary_cfg: SimConfig,
+    sim_policies_by_name: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Quantify exact microdollar divergence between actual_recorded sim proxy and settled ledger."""
+    selected_by_key = _selected_proposals_by_key(cuts, observed.protocol)
+    cuts_by_session: dict[str, list[Cut]] = {s: [] for s in sessions}
+    for cut in cuts:
+        cuts_by_session[cut.session].append(cut)
+
+    # Replay actual_recorded deterministically to capture exact status and TradeResult per selected cut
+    stop_reasons = {"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
+    sim_trades_by_key: dict[tuple[str, str], TradeResult] = {}
+    sim_status_by_key: dict[tuple[str, str], str] = {}
+    for sess in sessions:
+        busy_until = -1
+        cooldown_until: dict[tuple[str, str], int] = {}
+        for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
+            if observed.protocol == PROTOCOL_V49:
+                acc = [p for p in cut.proposals if p.selected_row and p.v49_accepted]
+            else:
+                acc = [p for p in cut.proposals if p.selected_row and p.rejection is None and p.scores.v47_score_pass]
+            if not acc:
+                continue
+            chosen = min(acc, key=lambda p: tie_break_key(p, p.scores.composite_rank))
+            key = (cut.decided, chosen.symbol)
+            if cut.entry_min <= busy_until:
+                sim_status_by_key[key] = "SLOT_OCCUPIED"
+                continue
+            if (
+                primary_cfg.post_stop_cooldown_minutes > 0
+                and cooldown_until.get((chosen.symbol, chosen.side), -1) > cut.entry_min
+            ):
+                sim_status_by_key[key] = "COOLDOWN_BLOCKED"
+                continue
+            res = simulate_proposal(chosen, bars, primary_cfg)
+            sim_status_by_key[key] = res.status
+            if res.status == "FILLED":
+                sim_trades_by_key[key] = res
+                assert res.exit_min is not None and res.exit_reason is not None
+                busy_until = res.exit_min
+                if primary_cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
+                    cooldown_until[(chosen.symbol, chosen.side)] = res.exit_min + primary_cfg.post_stop_cooldown_minutes
+
+    obs_by_key = {t.key: t for t in observed.trips}
+    matched_keys = sorted(set(obs_by_key) & set(sim_trades_by_key))
+    obs_only_keys = sorted(set(obs_by_key) - set(sim_trades_by_key))
+    sim_only_keys = sorted(set(sim_trades_by_key) - set(obs_by_key))
+    unfilled_both_keys = sorted(set(selected_by_key) - set(obs_by_key) - set(sim_trades_by_key))
+
+    # Exact matched-trade decomposition (integer microdollars)
+    matched_obs_gross = 0
+    matched_sim_gross = 0
+    tot_entry_adv = 0
+    tot_exit_adv = 0
+    tot_share_diff = 0
+    share_mismatches = 0
+    filled_in_dec_min = 0
+    matched_diffs: list[dict[str, Any]] = []
+    obs_gross_vec: list[float] = []
+    sim_gross_vec: list[float] = []
+    diff_vec_micros: list[int] = []
+
+    for key in matched_keys:
+        trip = obs_by_key[key]
+        tr = sim_trades_by_key[key]
+        assert tr.fill_price_micros is not None and tr.exit_price_micros is not None and tr.gross_micros is not None
+        sgn = 1 if trip.side == "LONG" else -1
+        q_o = trip.shares
+        q_s = tr.proposal.shares
+        e_o = trip.entry_micros
+        x_o = trip.exit_micros
+        p_es = tr.fill_price_micros
+        p_xs = tr.exit_price_micros
+
+        entry_adv = sgn * (e_o - q_o * p_es)
+        exit_adv = sgn * (q_o * p_xs - x_o)
+        share_diff = sgn * ((q_s - q_o) * (p_xs - p_es))
+        g_diff = tr.gross_micros - trip.gross_micros
+        if entry_adv + exit_adv + share_diff != g_diff:
+            raise AssertionError(f"Matched microdollar identity failed on {key}")
+
+        matched_obs_gross += trip.gross_micros
+        matched_sim_gross += tr.gross_micros
+        tot_entry_adv += entry_adv
+        tot_exit_adv += exit_adv
+        tot_share_diff += share_diff
+        if q_o != q_s:
+            share_mismatches += 1
+        if trip.first_fill_at[:16] == trip.decided[:16]:
+            filled_in_dec_min += 1
+        obs_gross_vec.append(trip.gross_micros / MICROS_PER_DOLLAR)
+        sim_gross_vec.append(tr.gross_micros / MICROS_PER_DOLLAR)
+        diff_vec_micros.append(g_diff)
+        matched_diffs.append(
+            {
+                "decided": trip.decided,
+                "symbol": trip.symbol,
+                "side": trip.side,
+                "obs_shares": q_o,
+                "sim_shares": q_s,
+                "obs_gross_usd": micros_to_usd(trip.gross_micros),
+                "sim_gross_usd": micros_to_usd(tr.gross_micros),
+                "gross_diff_usd": micros_to_usd(g_diff),
+                "abs_gross_diff_micros": abs(g_diff),
+                "entry_price_advantage_usd": micros_to_usd(entry_adv),
+                "exit_price_advantage_usd": micros_to_usd(exit_adv),
+                "share_qty_diff_usd": micros_to_usd(share_diff),
+                "sim_exit_reason": tr.exit_reason,
+                "filled_inside_decision_minute": trip.first_fill_at[:16] == trip.decided[:16],
+                "live_first_fill_utc": trip.first_fill_at,
+                "live_last_exit_utc": trip.last_exit_at,
+            }
+        )
+
+    top_divergences = [
+        {k: v for k, v in row.items() if k != "abs_gross_diff_micros"}
+        for row in sorted(matched_diffs, key=lambda r: -r["abs_gross_diff_micros"])[:8]
+    ]
+
+    # Unmatched breakdowns
+    obs_only_status_counts: collections.Counter[str] = collections.Counter()
+    obs_only_gross = 0
+    obs_only_rows: list[dict[str, Any]] = []
+    for key in obs_only_keys:
+        trip = obs_by_key[key]
+        st = sim_status_by_key.get(key, "UNKNOWN")
+        obs_only_status_counts[st] += 1
+        obs_only_gross += trip.gross_micros
+        obs_only_rows.append(
+            {
+                "decided": trip.decided,
+                "symbol": trip.symbol,
+                "side": trip.side,
+                "shares": trip.shares,
+                "obs_gross_usd": micros_to_usd(trip.gross_micros),
+                "sim_status": st,
+                "live_first_fill_utc": trip.first_fill_at,
+                "live_last_exit_utc": trip.last_exit_at,
+            }
+        )
+
+    sim_only_exit_counts: collections.Counter[str] = collections.Counter()
+    sim_only_gross = 0
+    sim_only_rows: list[dict[str, Any]] = []
+    for key in sim_only_keys:
+        tr = sim_trades_by_key[key]
+        assert tr.gross_micros is not None and tr.exit_reason is not None
+        sim_only_exit_counts[tr.exit_reason] += 1
+        sim_only_gross += tr.gross_micros
+        sim_only_rows.append(
+            {
+                "decided": tr.proposal.decided,
+                "symbol": tr.proposal.symbol,
+                "side": tr.proposal.side,
+                "shares": tr.proposal.shares,
+                "sim_gross_usd": micros_to_usd(tr.gross_micros),
+                "sim_exit_reason": tr.exit_reason,
+            }
+        )
+
+    # Settled ledger summary & daily fee parity check
+    paired_all = [(t, selected_by_key[t.key]) for t in observed.trips]
+    ledger_sum = _summarize_observed_subset(
+        "settled_ledger",
+        paired_all,
+        sessions,
+        observed.fees_micros_by_day,
+        primary_cfg.stress_bps_per_side,
+        "full_posted_fees",
+    )
+    ledger_modeled_fees = _summarize_observed_subset(
+        "settled_ledger_modeled_fee_check",
+        paired_all,
+        sessions,
+        observed.fees_micros_by_day,
+        primary_cfg.stress_bps_per_side,
+        "kept_trade_reg_fees",
+    )
+    fee_parity_by_day = {
+        s_full["session"]: {
+            "posted_fees_micros": int(observed.fees_micros_by_day[s_full["session"]]),
+            "modeled_fees_usd": s_mod["fees_usd"],
+            "posted_minus_modeled_micros": int(observed.fees_micros_by_day[s_full["session"]])
+            - round((s_mod["fees_usd"] or 0.0) * MICROS_PER_DOLLAR),
+        }
+        for s_full, s_mod in zip(ledger_sum["per_session"], ledger_modeled_fees["per_session"], strict=True)
+    }
+
+    # Exact aggregate gross & net1bp reconciliation identities
+    sim_gross_tot = sum(tr.gross_micros or 0 for tr in sim_trades_by_key.values())
+    obs_gross_tot = sum(t.gross_micros for t in observed.trips)
+    matched_gross_diff = matched_sim_gross - matched_obs_gross
+    gross_gap = sim_gross_tot - obs_gross_tot
+    if gross_gap != matched_gross_diff + sim_only_gross - obs_only_gross:
+        raise AssertionError(
+            f"Aggregate gross reconciliation identity failed: {gross_gap} != "
+            f"{matched_gross_diff} + {sim_only_gross} - {obs_only_gross}"
+        )
+
+    sim_fees_tot = 0
+    obs_fees_tot = ledger_sum["fees_micros"]
+    daily_divergence: list[dict[str, Any]] = []
+    for sess in sessions:
+        s_obs = [t for t in observed.trips if t.session == sess]
+        s_sim = [tr for tr in sim_trades_by_key.values() if tr.proposal.session == sess]
+        s_sim_turn = sum(tr.turnover_micros or 0 for tr in s_sim)
+        s_sim_sell = sum(tr.sell_notional_micros or 0 for tr in s_sim)
+        s_sim_shares = [tr.proposal.shares for tr in s_sim]
+        s_sim_fee = calculate_session_fees_micros(
+            session_date=sess,
+            sell_notional_micros=s_sim_sell,
+            total_shares_both_sides=2 * sum(s_sim_shares),
+            sell_order_shares=s_sim_shares,
+        )["total_micros"]
+        sim_fees_tot += s_sim_fee
+
+        s_obs_g = sum(t.gross_micros for t in s_obs)
+        s_sim_g = sum(tr.gross_micros or 0 for tr in s_sim)
+        s_obs_turn = sum(t.turnover_micros for t in s_obs)
+        s_obs_fee = int(observed.fees_micros_by_day[sess])
+        s_obs_n1 = s_obs_g - s_obs_fee - stress_cost_micros(s_obs_turn, 1)
+        s_sim_n1 = s_sim_g - s_sim_fee - stress_cost_micros(s_sim_turn, 1)
+
+        s_obs_keys = {t.key for t in s_obs}
+        s_sim_keys = {(tr.proposal.decided, tr.proposal.symbol) for tr in s_sim}
+        daily_divergence.append(
+            {
+                "session": sess,
+                "observed_trades": len(s_obs),
+                "sim_trades": len(s_sim),
+                "matched_trades": len(s_obs_keys & s_sim_keys),
+                "observed_only_trades": len(s_obs_keys - s_sim_keys),
+                "sim_only_trades": len(s_sim_keys - s_obs_keys),
+                "observed_gross_usd": micros_to_usd(s_obs_g),
+                "sim_gross_usd": micros_to_usd(s_sim_g),
+                "gross_gap_usd": micros_to_usd(s_sim_g - s_obs_g),
+                "observed_net1bp_usd": micros_to_usd(s_obs_n1),
+                "sim_net1bp_usd": micros_to_usd(s_sim_n1),
+                "net1bp_gap_usd": micros_to_usd(s_sim_n1 - s_obs_n1),
+            }
+        )
+
+    sim_stress1_tot = sum(
+        stress_cost_micros(
+            sum(tr.turnover_micros or 0 for tr in sim_trades_by_key.values() if tr.proposal.session == s), 1
+        )
+        for s in sessions
+    )
+    obs_stress1_tot = sum(
+        stress_cost_micros(sum(t.turnover_micros for t in observed.trips if t.session == s), 1) for s in sessions
+    )
+    sim_net1_tot = sim_gross_tot - sim_fees_tot - sim_stress1_tot
+    obs_net1_tot = obs_gross_tot - obs_fees_tot - obs_stress1_tot
+    net1_gap = sim_net1_tot - obs_net1_tot
+    if net1_gap != gross_gap + (obs_fees_tot - sim_fees_tot) + (obs_stress1_tot - sim_stress1_tot):
+        raise AssertionError("Aggregate net1bp reconciliation identity failed")
+
+    # Cross-check against replay_policy('actual_recorded')
+    actual_pol = sim_policies_by_name.get("actual_recorded")
+    if actual_pol is not None and actual_pol.get("complete_net_available"):
+        pol_net1 = int(actual_pol["by_stress_bps"]["1"]["total_net_micros"])
+        if pol_net1 != sim_net1_tot:
+            raise AssertionError(f"actual_recorded replay mismatch: {pol_net1} != {sim_net1_tot}")
+
+    screens = evaluate_observed_screens(
+        observed, selected_by_key, sessions, sim_policies_by_name, primary_cfg.stress_bps_per_side
+    )
+
+    return {
+        "observed_sha256": observed.sha256,
+        "protocol": observed.protocol,
+        "fee_model_parity_by_day": fee_parity_by_day,
+        "fee_model_total_diff_micros": obs_fees_tot - ledger_modeled_fees["fees_micros"],
+        "settled_ledger_summary": ledger_sum,
+        "proxy_vs_observed_headline": {
+            "selected_cut_count": len(selected_by_key),
+            "sim_trades": len(sim_trades_by_key),
+            "obs_trades": len(observed.trips),
+            "sim_gross_usd": micros_to_usd(sim_gross_tot),
+            "obs_gross_usd": micros_to_usd(obs_gross_tot),
+            "gross_gap_usd": micros_to_usd(gross_gap),
+            "sim_fees_usd": micros_to_usd(sim_fees_tot),
+            "obs_fees_usd": micros_to_usd(obs_fees_tot),
+            "fee_gap_usd": micros_to_usd(obs_fees_tot - sim_fees_tot),
+            "sim_stress1bp_usd": micros_to_usd(sim_stress1_tot),
+            "obs_stress1bp_usd": micros_to_usd(obs_stress1_tot),
+            "stress1bp_gap_usd": micros_to_usd(obs_stress1_tot - sim_stress1_tot),
+            "sim_net1bp_usd": micros_to_usd(sim_net1_tot),
+            "obs_net1bp_usd": micros_to_usd(obs_net1_tot),
+            "net1bp_gap_usd": micros_to_usd(net1_gap),
+            "exact_identity_verified": True,
+        },
+        "daily_divergence": daily_divergence,
+        "matched_attribution": {
+            "matched_count": len(matched_keys),
+            "filled_inside_decision_minute_count": filled_in_dec_min,
+            "share_mismatch_count": share_mismatches,
+            "obs_gross_usd": micros_to_usd(matched_obs_gross),
+            "sim_gross_usd": micros_to_usd(matched_sim_gross),
+            "gross_diff_usd": micros_to_usd(matched_gross_diff),
+            "mean_gross_bias_usd": round((matched_gross_diff / len(matched_keys)) / MICROS_PER_DOLLAR, 2)
+            if matched_keys
+            else None,
+            "median_gross_bias_usd": round(statistics.median(diff_vec_micros) / MICROS_PER_DOLLAR, 2)
+            if diff_vec_micros
+            else None,
+            "entry_price_advantage_usd": micros_to_usd(tot_entry_adv),
+            "exit_price_advantage_usd": micros_to_usd(tot_exit_adv),
+            "share_qty_diff_usd": micros_to_usd(tot_share_diff),
+            "spearman_sim_vs_obs_gross": spearman_corr(sim_gross_vec, obs_gross_vec),
+            "top_divergences": top_divergences,
+        },
+        "unmatched_breakdown": {
+            "observed_only_count": len(obs_only_keys),
+            "observed_only_gross_usd": micros_to_usd(obs_only_gross),
+            "observed_only_by_sim_status": dict(obs_only_status_counts),
+            "observed_only_trades": obs_only_rows,
+            "sim_only_count": len(sim_only_keys),
+            "sim_only_gross_usd": micros_to_usd(sim_only_gross),
+            "sim_only_by_exit_reason": dict(sim_only_exit_counts),
+            "sim_only_trades": sim_only_rows,
+            "unfilled_both_count": len(unfilled_both_keys),
+        },
+        "observed_screen_survival": screens,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Cohort runner & report builder
 # ---------------------------------------------------------------------------
 
@@ -1556,6 +2321,7 @@ def evaluate_cohort(
     primary_cfg: SimConfig,
     sensitivity_configs: Sequence[SimConfig],
     sensitivity_policies: Sequence[str],
+    observed_tape: ObservedTape | None = None,
 ) -> dict[str, Any]:
     sessions = sorted({c.session for c in cuts})
     repro = reproduce_selection(cuts, protocol)
@@ -1563,12 +2329,14 @@ def evaluate_cohort(
     policy_map = {p.name: p for p in policies}
 
     results: list[dict[str, Any]] = []
+    results_by_name: dict[str, dict[str, Any]] = {}
     baseline_daily_1bp: list[int] | None = None
     for spec in policies:
         res = replay_policy(cuts, sessions, spec, bars, primary_cfg)
         if spec.name == "actual_recorded" and res["complete_net_available"]:
             baseline_daily_1bp = res["by_stress_bps"]["1"]["daily_net_micros"]
         results.append(res)
+        results_by_name[spec.name] = res
 
     if baseline_daily_1bp is not None:
         for res in results:
@@ -1600,6 +2368,12 @@ def evaluate_cohort(
                 sens_entry[pname] = replay_policy(cuts, sessions, policy_map[pname], bars, scfg)
         sensitivity[scfg.name] = sens_entry
 
+    observed_calibration = None
+    if observed_tape is not None and observed_tape.protocol == protocol:
+        observed_calibration = reconcile_observed_tape(
+            observed_tape, cuts, sessions, bars, primary_cfg, results_by_name
+        )
+
     return {
         "protocol": protocol,
         "sessions": sessions,
@@ -1610,6 +2384,7 @@ def evaluate_cohort(
         "policies": results,
         "oracles": oracles,
         "sensitivity": sensitivity,
+        "observed_calibration": observed_calibration,
         "census": proposal_census(cuts, bars, primary_cfg),
         "multi_symbol_accepted_cuts": multi_symbol_cuts_table(cuts, bars, primary_cfg)
         if protocol == PROTOCOL_V49
@@ -1624,9 +2399,18 @@ def run_analysis(
     *,
     decisions_sha256: str | None = None,
     ohlcv_sha256: str | None = None,
+    observed_path: Path | None = None,
+    observed_sha256: str | None = None,
 ) -> dict[str, Any]:
+    if observed_path is None and observed_sha256 is not None:
+        raise ValueError("--observed-sha256 requires --observed")
     ohlcv_digest, bars, universe = load_ohlcv(ohlcv_path, expected_sha256=ohlcv_sha256)
     dec_digest, by_protocol = load_decisions(decisions_path, bars, universe, expected_sha256=decisions_sha256)
+    observed_tape = (
+        load_observed_tape(observed_path, by_protocol, expected_sha256=observed_sha256)
+        if observed_path is not None
+        else None
+    )
 
     primary_cfg = SimConfig(name="primary")
     sensitivity_configs = (
@@ -1657,18 +2441,30 @@ def run_analysis(
                 primary_cfg,
                 sensitivity_configs,
                 sensitivity_policies,
+                observed_tape=observed_tape,
             )
+
+    inputs_meta: dict[str, Any] = {
+        "decisions_sha256": dec_digest,
+        "ohlcv_sha256": ohlcv_digest,
+        "universe": universe,
+        "bar_count": len(bars),
+        "protocols": {k: len(v) for k, v in sorted(by_protocol.items())},
+    }
+    if observed_tape is not None:
+        inputs_meta["observed_sha256"] = observed_tape.sha256
 
     return {
         "schema_version": "bayn.jev-selection-counterfactual-report.v1",
-        "fee_schedule_label": FEE_SCHEDULE_LABEL,
-        "inputs": {
-            "decisions_sha256": dec_digest,
-            "ohlcv_sha256": ohlcv_digest,
-            "universe": universe,
-            "bar_count": len(bars),
-            "protocols": {k: len(v) for k, v in sorted(by_protocol.items())},
+        "evidence_classification": {
+            "is_simulated_proxy": True,
+            "is_executable_or_realized_earnings": False,
+            "outcome_calibration_applied": False,
+            "observed_tape_reconciled": observed_tape is not None,
+            "warning": SIMULATED_PROXY_WARNING,
         },
+        "fee_schedule_label": FEE_SCHEDULE_LABEL,
+        "inputs": inputs_meta,
         "primary_config": {**asdict(primary_cfg), "stress_bps_per_side": list(primary_cfg.stress_bps_per_side)},
         "sensitivity_configs": [
             {**asdict(c), "stress_bps_per_side": list(c.stress_bps_per_side)} for c in sensitivity_configs
@@ -1684,6 +2480,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--decisions-sha256", type=str, default=None, help="Expected SHA-256 of decisions.ndjson")
     parser.add_argument("--ohlcv", type=Path, required=True, help="Path to ohlcv.json")
     parser.add_argument("--ohlcv-sha256", type=str, default=None, help="Expected SHA-256 of ohlcv.json")
+    parser.add_argument(
+        "--observed",
+        type=Path,
+        default=None,
+        help="Optional path to sanitized observed.json for settled-ledger calibration",
+    )
+    parser.add_argument(
+        "--observed-sha256",
+        type=str,
+        default=None,
+        help="Expected SHA-256 of observed.json (requires --observed)",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Destination JSON report path (outside git)")
     args = parser.parse_args(argv)
 
@@ -1692,6 +2500,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         args.ohlcv,
         decisions_sha256=args.decisions_sha256,
         ohlcv_sha256=args.ohlcv_sha256,
+        observed_path=args.observed,
+        observed_sha256=args.observed_sha256,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

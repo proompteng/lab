@@ -28,6 +28,7 @@ from bayn_research.jev.selection_counterfactual import (
     exact_bootstrap_and_loso,
     has_joint_confirmation,
     load_decisions,
+    load_observed_tape,
     load_ohlcv,
     minute_epoch,
     replay_policy,
@@ -35,6 +36,7 @@ from bayn_research.jev.selection_counterfactual import (
     run_analysis,
     simulate_proposal,
     spearman_corr,
+    stress_cost_micros,
     units_half_ceil_6,
     v47_confirmed,
     weighted_interval_oracle,
@@ -670,4 +672,349 @@ def test_exact_bootstrap_loso_oracle_and_cli(tmp_path: Path) -> None:
     assert PROTOCOL_V47 in report["cohorts"]
     assert len(report["limitations"]) == 6
     assert report["cohorts"][PROTOCOL_V49]["reproduction"]["matched_cuts"] == 1
+    assert report["evidence_classification"]["is_simulated_proxy"] is True
+    assert report["evidence_classification"]["is_executable_or_realized_earnings"] is False
+    assert report["evidence_classification"]["observed_tape_reconciled"] is False
+    assert report["cohorts"][PROTOCOL_V49]["observed_calibration"] is None
     assert run_analysis(dec_path, ohlcv_path, decisions_sha256=dec_sha, ohlcv_sha256=ohlcv_sha) == report
+
+
+def _short_proposal_dict(
+    symbol: str,
+    src_end: str,
+    entry: float = 100.00,
+    stop: float = 100.50,
+    stop_limit: float = 100.55,
+    target: float = 99.50,
+    shares: int = 100,
+) -> dict:
+    entry_m = round(entry * MICROS_PER_DOLLAR)
+    stop_m = round(stop * MICROS_PER_DOLLAR)
+    stop_lim_m = round(stop_limit * MICROS_PER_DOLLAR)
+    target_m = round(target * MICROS_PER_DOLLAR)
+    start_dt = datetime.fromisoformat(src_end.replace("Z", "+00:00")) - timedelta(minutes=10)
+    return {
+        "schemaVersion": SHORT_PROPOSAL_SCHEMA,
+        "positionSide": "SHORT",
+        "symbol": symbol,
+        "source": {"setup": "RESISTANCE_REJECTION", "targetBasis": "OBSERVED_SUPPORT"},
+        "sourceStartAt": start_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "sourceEndAt": src_end,
+        "minimumEntryPriceMicros": str(entry_m),
+        "stopPriceMicros": str(stop_m),
+        "stopLimitPriceMicros": str(stop_lim_m),
+        "profitLimitPriceMicros": str(target_m),
+        "maximumHoldingMinutes": 45,
+        "funding": {
+            "maximumQuantityAtoms": str(shares * ATOMS_PER_SHARE),
+            "maximumTargetWeight": 0.19,
+            "collateralMicros": str(entry_m * shares * 3 // 2),
+            "saleNetProceedsMicros": str(entry_m * shares),
+            "estimatedStopPnlMicros": str((entry_m - stop_m) * shares),
+            "estimatedTargetPnlMicros": str((entry_m - target_m) * shares),
+        },
+    }
+
+
+def _short_answers_dict(setup_noul: float = 0.80, stop_noul: float = 0.65, exh: float = 0.10) -> dict:
+    return {
+        "intraday_regime": {
+            "type": "choice",
+            "choice": "clean_trend_continuation",
+            "probabilities": {
+                "clean_trend_continuation": round(1.0 - exh, 2),
+                "range_breakout": 0.0,
+                "choppy_range": 0.0,
+                "exhaustion_reversal": exh,
+            },
+        },
+        "equity_resistance_rejection_confirmed": {"type": "noul", "noul": setup_noul},
+        "equity_resistance_rejection_stop_invalidates": {"type": "noul", "noul": stop_noul},
+        "equity_resistance_rejection_setup_cleanliness": {"type": "score", "score": 3.0},
+        "equity_resistance_rejection_momentum_conviction": {"type": "score", "score": 2.5},
+        "equity_resistance_rejection_path_clarity": {"type": "score", "score": 3.5},
+    }
+
+
+def test_observed_tape_validation_fail_closed(tmp_path: Path) -> None:
+    dec_path, ohlcv_path, dec_sha, ohlcv_sha = _write_synthetic_dataset(tmp_path / "obsval")
+    _, bars, univ = load_ohlcv(ohlcv_path, expected_sha256=ohlcv_sha)
+    _, by_proto = load_decisions(dec_path, bars, univ, expected_sha256=dec_sha)
+
+    # --observed-sha256 without --observed fails closed
+    with pytest.raises(ValueError, match="requires --observed"):
+        run_analysis(dec_path, ohlcv_path, observed_sha256="0" * 64)
+
+    valid_trip = {
+        "symbol": "AAPL",
+        "side": "LONG",
+        "decided": "2026-12-16T15:00:05.000Z",
+        "placed": "2026-12-16T15:00:06.000Z",
+        "firstFillAt": "2026-12-16T15:00:10.000Z",
+        "lastEntryAt": "2026-12-16T15:00:12.000Z",
+        "firstExitAt": "2026-12-16T15:02:00.000Z",
+        "lastExitAt": "2026-12-16T15:02:05.000Z",
+        "shares": 100,
+        "entryMicros": 10_160_000_000,
+        "exitMicros": 10_230_000_000,
+        "planRewardMicros": 70_000_000,
+        "planRiskMicros": 110_000_000,
+    }
+    valid_payload = {"protocol": PROTOCOL_V49, "feesMicrosByDay": {"2026-12-16": 220_000}, "trips": [valid_trip]}
+    obs_path = tmp_path / "observed.json"
+    obs_path.write_text(json.dumps(valid_payload), encoding="utf-8")
+    valid_sha = hashlib.sha256(obs_path.read_bytes()).hexdigest()
+
+    # Valid load passes
+    loaded = load_observed_tape(obs_path, by_proto, expected_sha256=valid_sha)
+    assert len(loaded.trips) == 1
+
+    # SHA-256 mismatch fails closed
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_observed_tape(obs_path, by_proto, expected_sha256="a" * 64)
+
+    # Missing session in feesMicrosByDay fails closed
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({**valid_payload, "feesMicrosByDay": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing cohort sessions"):
+        load_observed_tape(bad, by_proto)
+
+    # Out-of-order timestamps fail closed
+    bad_ts = {**valid_trip, "firstExitAt": "2026-12-16T14:59:00.000Z"}
+    bad.write_text(json.dumps({**valid_payload, "trips": [bad_ts]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="out of chronological order"):
+        load_observed_tape(bad, by_proto)
+
+    # Unknown (decided, symbol) fails closed
+    bad_sym = {**valid_trip, "symbol": "MSFT"}
+    bad.write_text(json.dumps({**valid_payload, "trips": [bad_sym]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match any recorded selected accepted cut"):
+        load_observed_tape(bad, by_proto)
+
+    # Mismatched planRewardMicros / planRiskMicros fails closed
+    bad_rew = {**valid_trip, "planRewardMicros": 70_000_001}
+    bad.write_text(json.dumps({**valid_payload, "trips": [bad_rew]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="planRewardMicros"):
+        load_observed_tape(bad, by_proto)
+
+    bad_risk = {**valid_trip, "planRiskMicros": 110_000_001}
+    bad.write_text(json.dumps({**valid_payload, "trips": [bad_risk]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="planRiskMicros"):
+        load_observed_tape(bad, by_proto)
+
+    # Duplicate (decided, symbol) fails closed
+    bad.write_text(json.dumps({**valid_payload, "trips": [valid_trip, valid_trip]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate observed trip key"):
+        load_observed_tape(bad, by_proto)
+
+
+def test_observed_calibration_exact_identities_and_screen_survival(tmp_path: Path) -> None:
+    session = "2026-12-16"
+    open_dt = datetime.fromisoformat(f"{session}T14:30:00+00:00")
+    ohlcv_rows = []
+    # 40 minutes of regular-hours bars starting 14:30 UTC (offsets 0..39)
+    for sym in SYMBOLS:
+        for off in range(40):
+            dt = open_dt + timedelta(minutes=off)
+            o, h, lo, c = 100.00, 100.20, 99.80, 100.00
+            if sym == "AAPL" and off == 11:
+                # Matched LONG cut 1 (decided 14:40:05 -> entry_min 11): open 99.90 fills better than limit 100.00
+                o, h, lo, c = 99.90, 100.10, 99.85, 100.05
+            elif sym == "AAPL" and off == 12:
+                # Target 100.60 hit cleanly
+                o, h, lo, c = 100.05, 100.70, 100.00, 100.65
+            elif sym == "NVDA" and off == 16:
+                # Observed-only LONG cut 2 (decided 14:45:05 -> entry_min 16): low 100.05 > limit -> UNFILLABLE
+                o, h, lo, c = 100.10, 100.30, 100.05, 100.20
+            elif sym == "MSFT" and off == 21:
+                # Sim-only LONG cut 3 (decided 14:50:05 -> entry_min offset 21): fills in sim, unfilled live
+                o, h, lo, c = 100.00, 100.10, 99.95, 100.05
+            elif sym == "MSFT" and off == 22:
+                o, h, lo, c = 100.05, 100.60, 100.00, 100.55
+            elif sym == "META" and off == 26:
+                # Matched SHORT cut 4 (decided 14:55:05 -> entry_min offset 26): fills at 100.00, stops at 100.50
+                o, h, lo, c = 100.00, 100.10, 99.90, 100.05
+            elif sym == "META" and off == 27:
+                o, h, lo, c = 100.05, 100.60, 100.00, 100.55
+            ohlcv_rows.append(
+                {
+                    "symbol": sym,
+                    "at": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "open": o,
+                    "high": h,
+                    "low": lo,
+                    "close": c,
+                    "volume": 50_000,
+                }
+            )
+    ohlcv_path = tmp_path / "ohlcv.json"
+    ohlcv_path.write_text(json.dumps(ohlcv_rows), encoding="utf-8")
+
+    cut_specs = [
+        ("2026-12-16T14:40:05.000Z", "2026-12-16T14:40:00.000Z", "AAPL", "LONG", 100.00, 99.50, 99.45, 100.60),
+        ("2026-12-16T14:45:05.000Z", "2026-12-16T14:45:00.000Z", "NVDA", "LONG", 100.00, 99.50, 99.45, 100.60),
+        ("2026-12-16T14:50:05.000Z", "2026-12-16T14:50:00.000Z", "MSFT", "LONG", 100.00, 99.50, 99.45, 100.50),
+        ("2026-12-16T14:55:05.000Z", "2026-12-16T14:55:00.000Z", "META", "SHORT", 100.00, 100.50, 100.55, 99.40),
+    ]
+    dec_rows = []
+    for decided, src_end, win_sym, side, entry, stop, stop_lim, target in cut_specs:
+        for sym in SYMBOLS:
+            if sym == win_sym:
+                if side == "LONG":
+                    prop = _long_proposal_dict(sym, src_end, entry=entry, stop=stop, stop_limit=stop_lim, target=target)
+                    ans = _answers_dict(0.85, 0.65, 0.10)
+                else:
+                    prop = _short_proposal_dict(
+                        sym, src_end, entry=entry, stop=stop, stop_limit=stop_lim, target=target
+                    )
+                    ans = _short_answers_dict(0.85, 0.65, 0.10)
+                dec_rows.append(
+                    _make_raw_row(
+                        protocol=PROTOCOL_V49,
+                        session=session,
+                        decided=decided,
+                        symbol=sym,
+                        selected=True,
+                        rejection=None,
+                        visual_status="READY",
+                        proposals=[prop],
+                        answers=ans,
+                    )
+                )
+            else:
+                dec_rows.append(_make_raw_row(protocol=PROTOCOL_V49, session=session, decided=decided, symbol=sym))
+
+    dec_path = tmp_path / "decisions.ndjson"
+    dec_path.write_text("\n".join(json.dumps(r) for r in dec_rows) + "\n", encoding="utf-8")
+
+    # Observed trips:
+    # 1) AAPL matched LONG with share mismatch (99 vs 100) and worse live entry (100.00 vs sim 99.90)
+    # 2) NVDA observed-only LONG (sim UNFILLABLE)
+    # 3) META matched SHORT losing trade (so observed_long_only beats observed_all)
+    # (MSFT is sim-only: unfilled live)
+    obs_trips = [
+        {
+            "symbol": "AAPL",
+            "side": "LONG",
+            "decided": "2026-12-16T14:40:05.000Z",
+            "placed": "2026-12-16T14:40:06.000Z",
+            "firstFillAt": "2026-12-16T14:40:10.000Z",
+            "lastEntryAt": "2026-12-16T14:40:11.000Z",
+            "firstExitAt": "2026-12-16T14:42:10.000Z",
+            "lastExitAt": "2026-12-16T14:42:12.000Z",
+            "shares": 99,
+            "entryMicros": 9_900_000_000,  # $100.00/sh
+            "exitMicros": 9_959_400_000,  # $100.60/sh -> gross +$59.40
+            "planRewardMicros": 60_000_000,
+            "planRiskMicros": 50_000_000,
+        },
+        {
+            "symbol": "NVDA",
+            "side": "LONG",
+            "decided": "2026-12-16T14:45:05.000Z",
+            "placed": "2026-12-16T14:45:06.000Z",
+            "firstFillAt": "2026-12-16T14:45:08.000Z",
+            "lastEntryAt": "2026-12-16T14:45:09.000Z",
+            "firstExitAt": "2026-12-16T14:46:10.000Z",
+            "lastExitAt": "2026-12-16T14:46:12.000Z",
+            "shares": 100,
+            "entryMicros": 10_000_000_000,
+            "exitMicros": 10_015_000_000,  # gross +$15.00
+            "planRewardMicros": 60_000_000,
+            "planRiskMicros": 50_000_000,
+        },
+        {
+            "symbol": "META",
+            "side": "SHORT",
+            "decided": "2026-12-16T14:55:05.000Z",
+            "placed": "2026-12-16T14:55:06.000Z",
+            "firstFillAt": "2026-12-16T14:55:09.000Z",
+            "lastEntryAt": "2026-12-16T14:55:10.000Z",
+            "firstExitAt": "2026-12-16T14:57:05.000Z",
+            "lastExitAt": "2026-12-16T14:57:06.000Z",
+            "shares": 100,
+            "entryMicros": 10_000_000_000,
+            "exitMicros": 10_055_000_000,  # gross -$55.00
+            "planRewardMicros": 60_000_000,
+            "planRiskMicros": 50_000_000,
+        },
+    ]
+    posted_fee = 630_000  # $0.63
+    obs_path = tmp_path / "observed.json"
+    obs_path.write_text(
+        json.dumps({"protocol": PROTOCOL_V49, "feesMicrosByDay": {session: posted_fee}, "trips": obs_trips}),
+        encoding="utf-8",
+    )
+    obs_sha = hashlib.sha256(obs_path.read_bytes()).hexdigest()
+    dec_sha = hashlib.sha256(dec_path.read_bytes()).hexdigest()
+    ohlcv_sha = hashlib.sha256(ohlcv_path.read_bytes()).hexdigest()
+
+    out_path = tmp_path / "calibrated.json"
+    rc = _main(
+        [
+            "--decisions",
+            str(dec_path),
+            "--decisions-sha256",
+            dec_sha,
+            "--ohlcv",
+            str(ohlcv_path),
+            "--ohlcv-sha256",
+            ohlcv_sha,
+            "--observed",
+            str(obs_path),
+            "--observed-sha256",
+            obs_sha,
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["evidence_classification"]["is_simulated_proxy"] is True
+    assert report["evidence_classification"]["is_executable_or_realized_earnings"] is False
+    assert report["evidence_classification"]["outcome_calibration_applied"] is False
+    assert report["evidence_classification"]["observed_tape_reconciled"] is True
+    assert report["inputs"]["observed_sha256"] == obs_sha
+
+    v49 = report["cohorts"][PROTOCOL_V49]
+    for pol in v49["policies"]:
+        assert pol["is_simulated_proxy"] is True
+        assert pol["executable_earnings"] is False
+
+    cal = v49["observed_calibration"]
+    assert cal["proxy_vs_observed_headline"]["exact_identity_verified"] is True
+    assert cal["proxy_vs_observed_headline"]["sim_trades"] == 3  # AAPL, MSFT, META
+    assert cal["proxy_vs_observed_headline"]["obs_trades"] == 3  # AAPL, NVDA, META
+
+    # Matched: AAPL (sim +$70 vs obs +$59.40 -> +$10.60: entry +$9.90, exit $0.00, share +$0.70)
+    #        + META (sim -$50 vs obs -$55.00 -> +$5.00: entry $0.00, exit +$5.00, share $0.00)
+    ma = cal["matched_attribution"]
+    assert ma["matched_count"] == 2
+    assert ma["share_mismatch_count"] == 1
+    assert ma["filled_inside_decision_minute_count"] == 2
+    assert ma["entry_price_advantage_usd"] == 9.9
+    assert ma["exit_price_advantage_usd"] == 5.0
+    assert ma["share_qty_diff_usd"] == 0.7
+    assert ma["gross_diff_usd"] == 15.6
+
+    # Unmatched: obs_only NVDA (+$15.00, UNFILLABLE), sim_only MSFT (+$50.00, TARGET)
+    um = cal["unmatched_breakdown"]
+    assert um["observed_only_count"] == 1
+    assert um["observed_only_by_sim_status"] == {"UNFILLABLE": 1}
+    assert um["observed_only_gross_usd"] == 15.0
+    assert um["sim_only_count"] == 1
+    assert um["sim_only_gross_usd"] == 50.0
+    # Headline gross gap: 15.6 + 50.0 - 15.0 = 50.6
+    assert cal["proxy_vs_observed_headline"]["gross_gap_usd"] == 50.6
+
+    # Screen survival: observed_long_only keeps AAPL (+59.40) + NVDA (+15.00) = +74.40 gross
+    screens = {s["name"]: s for s in cal["observed_screen_survival"]}
+    long_sc = screens["observed_long_only"]
+    assert long_sc["trades"] == 2
+    assert long_sc["gross_usd"] == 74.4
+    expected_turn = 9_900_000_000 + 9_959_400_000 + 10_000_000_000 + 10_015_000_000
+    expected_full_n1 = round((74_400_000 - posted_fee - stress_cost_micros(expected_turn, 1)) / MICROS_PER_DOLLAR, 2)
+    assert long_sc["full_posted_fees_basis"]["by_stress_bps"]["1"]["total_net_usd"] == expected_full_n1
+    assert long_sc["proxy_comparison"]["survives_1bp_both_fee_bases"] is True
+    assert long_sc["full_posted_fees_basis"]["fees_micros"] == posted_fee
+    assert long_sc["kept_trade_reg_fees_basis"]["fees_micros"] < posted_fee
