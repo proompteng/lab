@@ -407,6 +407,7 @@ let
     ''bun build services/agents/scripts/codex/agent-runner.ts --target bun --outfile "$TMPDIR/agents-runner/agent-runner.js"''
     ''bun build services/agents/scripts/codex/auto-ontology-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/memory-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/memory-mcp-bridge.js"''
+    ''bun build services/agents/scripts/codex/agents-shell-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/agents-shell-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/colab-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/colab-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/deployment-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/deployment-mcp-bridge.js"''
     ''bun build services/agents/scripts/codex/linear-mcp-bridge.ts --target bun --outfile "$TMPDIR/agents-runner/linear-mcp-bridge.js"''
@@ -663,6 +664,7 @@ let
     cp "$TMPDIR/agents-runner/agent-runner.js" "$out/app/services/agents/scripts/codex/agent-runner.js"
     cp "$TMPDIR/agents-runner/auto-ontology-mcp-bridge.js" "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/memory-mcp-bridge.js" "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js"
+    cp "$TMPDIR/agents-runner/agents-shell-mcp-bridge.js" "$out/app/services/agents/scripts/codex/agents-shell-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/colab-mcp-bridge.js" "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/deployment-mcp-bridge.js" "$out/app/services/agents/scripts/codex/deployment-mcp-bridge.js"
     cp "$TMPDIR/agents-runner/linear-mcp-bridge.js" "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js"
@@ -703,6 +705,10 @@ let
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/memory-mcp-bridge.js "$@"
     EOF
+    cat > "$out/usr/local/bin/agents-shell-mcp-bridge" <<'EOF'
+    #!${pkgs.bash}/bin/bash
+    exec ${bun}/bin/bun /app/services/agents/scripts/codex/agents-shell-mcp-bridge.js "$@"
+    EOF
     cat > "$out/usr/local/bin/colab-mcp-bridge" <<'EOF'
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/colab-mcp-bridge.js "$@"
@@ -723,6 +729,7 @@ let
       "$out/usr/local/bin/agent-runner" \
       "$out/usr/local/bin/auto-ontology-mcp-bridge" \
       "$out/usr/local/bin/agents-memory-mcp-bridge" \
+      "$out/usr/local/bin/agents-shell-mcp-bridge" \
       "$out/usr/local/bin/colab-mcp-bridge" \
       "$out/usr/local/bin/deployment-mcp-bridge" \
       "$out/usr/local/bin/linear-mcp-bridge" \
@@ -730,6 +737,7 @@ let
       "$out/app/services/agents/scripts/codex/agent-runner.js" \
       "$out/app/services/agents/scripts/codex/auto-ontology-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/memory-mcp-bridge.js" \
+      "$out/app/services/agents/scripts/codex/agents-shell-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/deployment-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
