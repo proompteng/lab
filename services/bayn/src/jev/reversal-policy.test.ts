@@ -217,6 +217,24 @@ test('failed breakout sweep rejects solo adverse selection, admits breadth>=2, c
   })
   expect(shortCands.map((c) => `${c.side}:${c.symbol}`)).toEqual(['SHORT:AAPL', 'SHORT:MSFT'])
 
+  // Outside bar breaching both extremes must still emit SHORT when only upper wick qualifies.
+  const outsideMap = new Map<string, Map<number, JevReversalBar>>()
+  for (const symbol of ['AAPL', 'MSFT']) {
+    const m = new Map<number, JevReversalBar>()
+    for (let k = 0; k < 60; k += 1) {
+      m.set(k, bar(k, 100n * MICROS, 100_100_000n, 99_900_000n, 100n * MICROS))
+    }
+    m.set(60, bar(60, 100n * MICROS, 102n * MICROS, 99_890_000n, 100n * MICROS))
+    outsideMap.set(symbol, m)
+  }
+  const outsideCands = selectFailedBreakoutSweepCandidates({
+    signalMinute: 60,
+    triggerBarsBySymbol: outsideMap,
+    eodExitMinute: 385,
+    policy: v52StrictReversalPolicy,
+  })
+  expect(outsideCands.map((c) => `${c.side}:${c.symbol}`)).toEqual(['SHORT:AAPL', 'SHORT:MSFT'])
+
   // Zero-lookahead future perturbation invariance: altering bars > 60 must not change bar 60 selection.
   const perturbed = buildSweepMap(['NVDA', 'AMD'], 99_600_000n)
   perturbed.get('NVDA')?.set(61, bar(61, 50n * MICROS, 51n * MICROS, 49n * MICROS, 50n * MICROS))
@@ -388,4 +406,54 @@ test('session replay enforces participation caps, openMinute deferral, stop-befo
   expect(nvdaTrade?.exitMinute).toBe(65)
   // Gap-through open 98.00 with 2bp sell slip -> floor(98_000_000 * 9998 / 10000) = 97_980_400
   expect(nvdaTrade?.exitPriceMicros).toBe('97980400')
+})
+
+test('deferred entry admission does not reserve slots prematurely under latency delay', () => {
+  const triggerBars = new Map<string, Map<number, JevReversalBar>>()
+  const execBars = new Map<string, Map<number, JevReversalBar>>()
+  for (const symbol of ['NVDA', 'AMD', 'AAPL', 'MSFT']) {
+    const tMap = new Map<number, JevReversalBar>()
+    const eMap = new Map<number, JevReversalBar>()
+    for (let k = 0; k < 66; k += 1) {
+      tMap.set(k, bar(k, 100n * MICROS, 100_100_000n, 99_900_000n, 100n * MICROS, 10_000n))
+      eMap.set(k, bar(k, 100n * MICROS, 100_100_000n, 99_900_000n, 100n * MICROS, 10_000n))
+    }
+    if (symbol === 'NVDA' || symbol === 'AMD') {
+      tMap.set(60, bar(60, 99_950_000n, 100_050_000n, 99_600_000n, 99_950_000n, 10_000n))
+    } else {
+      tMap.set(61, bar(61, 99_950_000n, 100_050_000n, 99_600_000n, 99_950_000n, 10_000n))
+    }
+    triggerBars.set(symbol, tMap)
+    execBars.set(symbol, eMap)
+  }
+  const delayPolicy: JevReversalPolicy = {
+    ...v52StrictReversalPolicy,
+    maxConcurrentPositions: 2,
+    openingGap: { ...v52StrictReversalPolicy.openingGap, enabled: false },
+    eodOverextension: { ...v52StrictReversalPolicy.eodOverextension, enabled: false },
+    failedBreakoutSweep: {
+      ...v52StrictReversalPolicy.failedBreakoutSweep,
+      holdMinutes: 1,
+      postExitCooldownMinutes: 0,
+    },
+  }
+  const res = Result.getOrThrow(
+    simulateJevReversalSession({
+      date: '2026-12-01',
+      openingEquityMicros: 100_000n * MICROS,
+      eodExitMinute: 385,
+      priorCloseBySymbolMicros: new Map(),
+      triggerBarsBySymbol: triggerBars,
+      executionBarsBySymbol: execBars,
+      policy: delayPolicy,
+      extraDelayMinutes: 2,
+    }),
+  )
+  // Minutes 60 & 61 schedule disjoint 1-minute holds at minutes 63 & 64: all 4 trades must execute.
+  expect(res.trades.map((t) => `${t.symbol}@${t.openMinute}->${t.exitMinute}`).sort()).toEqual([
+    'AAPL@64->64',
+    'AMD@63->63',
+    'MSFT@64->64',
+    'NVDA@63->63',
+  ])
 })

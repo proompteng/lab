@@ -496,7 +496,8 @@ export const selectFailedBreakoutSweepCandidates = (input: {
 
     if (low < priorLow && close > priorLow) {
       rawLongSweeps.push({ symbol, side: 'LONG', open, range, wick: bodyLow - low })
-    } else if (high > priorHigh && close < priorHigh) {
+    }
+    if (high > priorHigh && close < priorHigh) {
       rawShortSweeps.push({ symbol, side: 'SHORT', open, range, wick: high - bodyHigh })
     }
   }
@@ -504,28 +505,49 @@ export const selectFailedBreakoutSweepCandidates = (input: {
   const maxExitMinute = Math.min(eodExitMinute, entryMinute + cfg.holdMinutes - 1)
   const minRangeBps = BigInt(cfg.minBarRangeBps)
   const minWickBps = BigInt(cfg.minWickRatioBps)
-  const admitted: JevReversalCandidate[] = []
+  const qualifiedBySymbol = new Map<string, SweepInfo[]>()
 
   const collect = (sweeps: readonly SweepInfo[]) => {
     if (sweeps.length < cfg.minCrossSymbolBreadth) return
     for (const sweep of sweeps) {
       if (sweep.range * BPS < sweep.open * minRangeBps) continue
       if (sweep.wick * BPS < sweep.range * minWickBps) continue
-      admitted.push({
-        sleeve: 'FAILED_BREAKOUT_SWEEP',
-        symbol: sweep.symbol,
-        side: sweep.side,
-        signalMinute,
-        entryMinute,
-        maxExitMinute,
-        scoreNumerator: sweep.range,
-        scoreDenominator: sweep.open,
-      })
+      const existing = qualifiedBySymbol.get(sweep.symbol)
+      if (existing === undefined) {
+        qualifiedBySymbol.set(sweep.symbol, [sweep])
+      } else {
+        existing.push(sweep)
+      }
     }
   }
 
   collect(rawLongSweeps)
   collect(rawShortSweeps)
+
+  const admitted: JevReversalCandidate[] = []
+  for (const sweeps of qualifiedBySymbol.values()) {
+    let chosen: SweepInfo | null = null
+    if (sweeps.length === 1) {
+      chosen = sweeps[0] ?? null
+    } else if (sweeps.length === 2) {
+      const first = sweeps[0]
+      const second = sweeps[1]
+      if (first !== undefined && second !== undefined && first.wick !== second.wick) {
+        chosen = first.wick > second.wick ? first : second
+      }
+    }
+    if (chosen === null) continue
+    admitted.push({
+      sleeve: 'FAILED_BREAKOUT_SWEEP',
+      symbol: chosen.symbol,
+      side: chosen.side,
+      signalMinute,
+      entryMinute,
+      maxExitMinute,
+      scoreNumerator: chosen.range,
+      scoreDenominator: chosen.open,
+    })
+  }
 
   return admitted.sort(
     (a, b) =>
@@ -649,6 +671,17 @@ export const simulateJevReversalSession = (
     const openPositions: OpenPosition[] = []
     const trades: JevReversalTradeReceipt[] = []
     const nextAvailableMinute = new Map<string, number>()
+    const pendingEntriesByMinute = new Map<number, JevReversalCandidate[]>()
+
+    const scheduleEntry = (candidate: JevReversalCandidate): void => {
+      if (candidate.entryMinute >= eodExitMinute) return
+      const existing = pendingEntriesByMinute.get(candidate.entryMinute)
+      if (existing === undefined) {
+        pendingEntriesByMinute.set(candidate.entryMinute, [candidate])
+      } else {
+        existing.push(candidate)
+      }
+    }
 
     const tryEnter = (candidate: JevReversalCandidate): void => {
       if (candidate.entryMinute >= eodExitMinute) return
@@ -717,7 +750,22 @@ export const simulateJevReversalSession = (
     }
 
     for (let minute = 0; minute <= eodExitMinute; minute += 1) {
-      // 1. Evaluate exits strictly for positions already open at or before bar `minute`.
+      // 1. Admit scheduled entries at bar `minute` open using strictly prior-bar equity and book state.
+      const scheduled = pendingEntriesByMinute.get(minute)
+      if (scheduled !== undefined) {
+        pendingEntriesByMinute.delete(minute)
+        for (const candidate of scheduled) {
+          if (
+            candidate.sleeve === 'FAILED_BREAKOUT_SWEEP' &&
+            candidate.signalMinute < (nextAvailableMinute.get(candidate.symbol) ?? 0)
+          ) {
+            continue
+          }
+          tryEnter(candidate)
+        }
+      }
+
+      // 2. Evaluate exits strictly for positions already open at or before bar `minute`.
       const remaining: OpenPosition[] = []
       for (const pos of openPositions) {
         if (minute < pos.openMinute) {
@@ -802,7 +850,7 @@ export const simulateJevReversalSession = (
       openPositions.length = 0
       openPositions.push(...remaining)
 
-      // 2. Evaluate causal signals completed at bar `minute`.
+      // 3. Evaluate causal signals completed at bar `minute` and schedule future open fills.
       if (minute === 0) {
         const openingCandidates = selectOpeningGapOvershootCandidates({
           priorCloseBySymbolMicros: input.priorCloseBySymbolMicros,
@@ -811,7 +859,7 @@ export const simulateJevReversalSession = (
           policy,
           extraDelayMinutes: extraDelay,
         })
-        for (const candidate of openingCandidates) tryEnter(candidate)
+        for (const candidate of openingCandidates) scheduleEntry(candidate)
       }
 
       const sweepCandidates = selectFailedBreakoutSweepCandidates({
@@ -823,7 +871,7 @@ export const simulateJevReversalSession = (
       })
       for (const candidate of sweepCandidates) {
         if (minute < (nextAvailableMinute.get(candidate.symbol) ?? 0)) continue
-        tryEnter(candidate)
+        scheduleEntry(candidate)
       }
 
       if (minute === policy.eodOverextension.signalMinute) {
@@ -833,7 +881,7 @@ export const simulateJevReversalSession = (
           policy,
           extraDelayMinutes: extraDelay,
         })
-        for (const candidate of eodCandidates) tryEnter(candidate)
+        for (const candidate of eodCandidates) scheduleEntry(candidate)
       }
     }
 

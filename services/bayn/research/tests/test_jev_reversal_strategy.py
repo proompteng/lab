@@ -11,6 +11,7 @@ from bayn_research.jev.reversal_strategy import (
     MICROS,
     V52_CANDIDATE_SYMBOLS,
     V52_STRICT_REVERSAL_POLICY,
+    EodOverextensionPolicy,
     FailedBreakoutSweepPolicy,
     MinuteBar,
     OpeningGapPolicy,
@@ -108,6 +109,15 @@ def test_failed_breakout_sweep_breadth_wick_and_causality() -> None:
     perturbed = make_map(("NVDA", "AMD"), 99_600_000)
     perturbed["NVDA"][61] = _bar(61, 50 * MICROS, 51 * MICROS, 49 * MICROS, 50 * MICROS)
     assert select_failed_breakout_sweep_candidates(60, perturbed, 385, V52_STRICT_REVERSAL_POLICY) == dual
+
+    # Outside bar breaching both extremes must still emit SHORT when only upper wick qualifies.
+    outside: dict[str, dict[int, MinuteBar]] = {}
+    for sym in ("AAPL", "MSFT"):
+        m = {k: _bar(k, 100 * MICROS, 100_100_000, 99_900_000, 100 * MICROS) for k in range(60)}
+        m[60] = _bar(60, 100 * MICROS, 102 * MICROS, 99_890_000, 100 * MICROS)
+        outside[sym] = m
+    outside_cands = select_failed_breakout_sweep_candidates(60, outside, 385, V52_STRICT_REVERSAL_POLICY)
+    assert [f"{c.side}:{c.symbol}" for c in outside_cands] == ["SHORT:AAPL", "SHORT:MSFT"]
 
 
 def test_eod_overextension_half_day_skip() -> None:
@@ -228,3 +238,30 @@ def test_nonconsecutive_dates_resolve_true_prior_session(tmp_path: Path) -> None
     dec16_full = next(row for row in full["daily_net_usd"] if row["date"] == "2026-12-16")
     dec16_skip = next(row for row in skipped["daily_net_usd"] if row["date"] == "2026-12-16")
     assert dec16_full == dec16_skip
+
+
+def test_deferred_entry_admission_under_latency_delay() -> None:
+    trig: dict[str, dict[int, MinuteBar]] = {}
+    exec_b: dict[str, dict[int, MinuteBar]] = {}
+    for sym in ("NVDA", "AMD", "AAPL", "MSFT"):
+        tm = {k: _bar(k, 100 * MICROS, 100_100_000, 99_900_000, 100 * MICROS) for k in range(66)}
+        em = dict(tm)
+        if sym in ("NVDA", "AMD"):
+            tm[60] = _bar(60, 99_950_000, 100_050_000, 99_600_000, 99_950_000)
+        else:
+            tm[61] = _bar(61, 99_950_000, 100_050_000, 99_600_000, 99_950_000)
+        trig[sym] = tm
+        exec_b[sym] = em
+    pol = ReversalPolicy(
+        max_concurrent_positions=2,
+        opening_gap=OpeningGapPolicy(enabled=False),
+        failed_breakout_sweep=FailedBreakoutSweepPolicy(hold_minutes=1, post_exit_cooldown_minutes=0),
+        eod_overextension=EodOverextensionPolicy(enabled=False),
+    )
+    res = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, trig, exec_b, pol, extra_delay_minutes=2)
+    assert sorted(f"{t.symbol}@{t.open_minute}->{t.exit_minute}" for t in res.trades) == [
+        "AAPL@64->64",
+        "AMD@63->63",
+        "MSFT@64->64",
+        "NVDA@63->63",
+    ]

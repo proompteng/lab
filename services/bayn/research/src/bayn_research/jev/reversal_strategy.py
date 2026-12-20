@@ -424,11 +424,11 @@ def select_failed_breakout_sweep_candidates(
         body_hi = max(cur.open_micros, cur.close_micros)
         if cur.low_micros < prior_low and cur.close_micros > prior_low:
             long_sweeps.append((sym, cur.open_micros, rng, body_lo - cur.low_micros))
-        elif cur.high_micros > prior_high and cur.close_micros < prior_high:
+        if cur.high_micros > prior_high and cur.close_micros < prior_high:
             short_sweeps.append((sym, cur.open_micros, rng, cur.high_micros - body_hi))
 
     max_exit = min(eod_exit_minute, entry_minute + cfg.hold_minutes - 1)
-    raw_admitted: list[tuple[str, int, int, str]] = []
+    qualified_by_sym: dict[str, list[tuple[str, int, int, str, int]]] = {}
     for side, sweeps in (("LONG", long_sweeps), ("SHORT", short_sweeps)):
         if len(sweeps) < cfg.min_cross_symbol_breadth:
             continue
@@ -437,7 +437,16 @@ def select_failed_breakout_sweep_candidates(
                 continue
             if wick * BPS < rng * cfg.min_wick_ratio_bps:
                 continue
+            qualified_by_sym.setdefault(sym, []).append((sym, rng, op, side, wick))
+
+    raw_admitted: list[tuple[str, int, int, str]] = []
+    for sym_sweeps in qualified_by_sym.values():
+        if len(sym_sweeps) == 1:
+            sym, rng, op, side, _ = sym_sweeps[0]
             raw_admitted.append((sym, rng, op, side))
+        elif len(sym_sweeps) == 2 and sym_sweeps[0][4] != sym_sweeps[1][4]:
+            winner = sym_sweeps[0] if sym_sweeps[0][4] > sym_sweeps[1][4] else sym_sweeps[1]
+            raw_admitted.append((winner[0], winner[1], winner[2], winner[3]))
 
     from functools import cmp_to_key
 
@@ -598,7 +607,21 @@ def simulate_session(
             }
         )
 
+    pending_entries: dict[int, list[Candidate]] = {}
+
+    def schedule_entry(cand: Candidate) -> None:
+        if cand.entry_minute >= eod_exit_minute:
+            return
+        pending_entries.setdefault(cand.entry_minute, []).append(cand)
+
     for minute in range(0, eod_exit_minute + 1):
+        # 1. Admit scheduled entries at bar `minute` open using strictly prior-bar equity and book state.
+        for cand in pending_entries.pop(minute, ()):
+            if cand.sleeve == "FAILED_BREAKOUT_SWEEP" and cand.signal_minute < next_avail.get(cand.symbol, 0):
+                continue
+            try_enter(cand)
+
+        # 2. Evaluate exits for open positions on bar `minute`.
         still_open: list[dict[str, Any]] = []
         for pos in open_positions:
             if minute < pos["open_minute"]:
@@ -680,18 +703,18 @@ def simulate_session(
             for cand in select_opening_gap_candidates(
                 prior_close_by_symbol, trigger_bars, eod_exit_minute, policy, extra_delay_minutes
             ):
-                try_enter(cand)
+                schedule_entry(cand)
 
         for cand in select_failed_breakout_sweep_candidates(
             minute, trigger_bars, eod_exit_minute, policy, extra_delay_minutes
         ):
             if minute < next_avail.get(cand.symbol, 0):
                 continue
-            try_enter(cand)
+            schedule_entry(cand)
 
         if minute == policy.eod_overextension.signal_minute:
             for cand in select_eod_overextension_candidates(trigger_bars, eod_exit_minute, policy, extra_delay_minutes):
-                try_enter(cand)
+                schedule_entry(cand)
 
     if open_positions:
         unclosed = ", ".join(p["symbol"] for p in open_positions)
