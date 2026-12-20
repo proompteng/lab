@@ -861,3 +861,97 @@ def test_scheduled_time_exit_executes_at_deadline_bar_open() -> None:
     assert res.trades[0].exit_reason == "TIME"
     assert res.trades[0].exit_minute == 47
     assert res.trades[0].exit_price == pytest.approx(100.0)
+
+
+def test_pending_execution_clamped_to_reservation_risk() -> None:
+    # Two $100 longs with $99.60 stops (plan_stop=$0.40) at 45.1 and 45.2 under a 30bp ($300) risk cap.
+    # AAPL reserves 500 shares ($200 risk), MSFT reserves 250 shares ($100 risk).
+    # At minute 46, AAPL opens adversely at $100.20 (sizing_stop=$0.60) -> clamped to floor(200 / 0.60) = 333 shares,
+    # keeping combined simultaneous sizing-basis risk <= $300.
+    c1 = JevEntryCandidate(
+        session_date="2026-12-01",
+        minutes_after_open=45.1,
+        symbol="AAPL",
+        direction=1,
+        setup="BASE_BREAKOUT",
+        entry_proxy_usd=100.0,
+        stop_usd=99.60,
+        profit_target_usd=100.50,
+        modeled_rr=0.20,
+        composite=0.0,
+        setup_noul=0.85,
+        stop_noul=0.90,
+        regime="UNKNOWN",
+        spread_bps=2.0,
+        displayed_bid_shares=0.0,
+        protocol_version="v44",
+    )
+    c2 = JevEntryCandidate(
+        session_date="2026-12-01",
+        minutes_after_open=45.2,
+        symbol="MSFT",
+        direction=1,
+        setup="BASE_BREAKOUT",
+        entry_proxy_usd=100.0,
+        stop_usd=99.60,
+        profit_target_usd=100.50,
+        modeled_rr=0.20,
+        composite=0.0,
+        setup_noul=0.85,
+        stop_noul=0.90,
+        regime="UNKNOWN",
+        spread_bps=2.0,
+        displayed_bid_shares=0.0,
+        protocol_version="v44",
+    )
+    bars = {
+        "2026-12-01_AAPL": {
+            "46": _bar(100.20, 100.30, 100.10, 100.25, 50_000),
+            "91": _bar(100.25, 100.30, 100.20, 100.25, 50_000),
+        },
+        "2026-12-01_MSFT": {
+            "46": _bar(100.00, 100.10, 99.90, 100.05, 50_000),
+            "91": _bar(100.05, 100.10, 99.95, 100.05, 50_000),
+        },
+    }
+    cfg = ReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        be_trigger_bps=0.0,
+        risk_budget_bps=30.0,
+        max_open_risk_bps=30.0,
+        max_position_weight=0.50,
+    )
+    res = replay_tape_chronological(["2026-12-01"], [c1, c2], bars, CUSHION_REGIME_ENTRY_QUALITY_POLICY, cfg)
+    assert [(t.symbol, t.shares) for t in res.trades] == [("AAPL", 333), ("MSFT", 250)]
+    assert res.trades[0].risk_usd <= 200.0 + 1e-6
+    assert sum(t.risk_usd for t in res.trades) <= 300.0 + 1e-6
+
+
+def test_pending_entry_cancelled_when_settlement_triggers_halt() -> None:
+    # AAPL decides at 45.1, enters & stops out at minute 46 (completes at 47.0), losing ~$200 > 10bp ($100) halt.
+    # MSFT decides at 46.1 (before minute 46 completes) for entry at minute 47.
+    # When MSFT's pending entry drains at EOD, settling AAPL triggers halted=True -> MSFT MUST be cancelled.
+    c1 = _cand(t=45.1, sym="AAPL", stop_bps=40.0, tgt_bps=20.0)
+    c2 = _cand(t=46.1, sym="MSFT", stop_bps=40.0, tgt_bps=20.0)
+    bars = {
+        "2026-12-01_AAPL": {
+            "46": _bar(100.0, 100.1, 99.5, 99.6, 50_000),  # stops out at 99.60 -> loss $200
+        },
+        "2026-12-01_MSFT": {
+            "47": _bar(100.0, 100.4, 99.9, 100.3, 50_000),
+            "92": _bar(100.3, 100.4, 100.2, 100.3, 50_000),
+        },
+    }
+    cfg = ReplayConfig(
+        starting_equity_usd=100_000.0,
+        slippage_bps_per_side=0.0,
+        be_trigger_bps=0.0,
+        hard_halt_drawdown_bps=10.0,
+        risk_budget_bps=45.0,
+        max_open_risk_bps=180.0,
+        max_position_weight=0.50,
+    )
+    res = replay_tape_chronological(["2026-12-01"], [c1, c2], bars, CUSHION_REGIME_ENTRY_QUALITY_POLICY, cfg)
+    assert [t.symbol for t in res.trades] == ["AAPL"]
+    assert res.skip_counts["HALTED"] == 1

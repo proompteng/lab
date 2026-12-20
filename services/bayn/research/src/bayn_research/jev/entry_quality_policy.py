@@ -686,14 +686,14 @@ def _execute_pending_entry(
         skip_counts["ALREADY_PAST_TARGET"] += 1
         return None, None, 0.0, False, False, False
 
-    # Execution-time checks only clamp downward; never increase above pre-decision planned_shares.
+    # Execution-time checks only clamp downward within the pending entry's reservation.
     plan_stop_dec = abs(_dec(cand.entry_proxy_usd) - _dec(cand.stop_usd))
     sizing_stop_dec = max(plan_stop_dec, eff_stop_dec)
     sizing_stop = float(sizing_stop_dec)
     exec_shares = min(
         pe.planned_shares,
-        _floor_div_shares(pe.trade_risk_budget, sizing_stop_dec),
-        _floor_div_shares(pe.trade_notional_cap, fill_in),
+        _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec),
+        _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), fill_in),
     )
     if exec_shares < 1:
         skip_counts["EXEC_NO_CAPACITY"] += 1
@@ -926,6 +926,9 @@ def replay_tape_chronological(
                     _stop_times,
                     cfg.hard_halt_drawdown_bps,
                 )
+                if halted:
+                    skip_counts["HALTED"] += 1
+                    continue
                 pos, trade, cash_delta, miss_bar, unv_short, has_gap = _execute_pending_entry(
                     pe, _day, bars, cfg, skip_counts, incomplete_exits
                 )
