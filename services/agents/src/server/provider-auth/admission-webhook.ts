@@ -88,6 +88,54 @@ export type AdmissionWebhookDeps = {
   gitopsPrincipals?: ReadonlySet<string>
   managedNamespaces?: ReadonlySet<string>
   checkReady?: () => Promise<void>
+  isShuttingDown?: () => boolean
+}
+
+const DEFAULT_SHUTDOWN_DRAIN_MS = 2_000
+const MAX_SHUTDOWN_DRAIN_MS = 15_000
+
+export const parseShutdownDrainMs = (raw: string | undefined): number => {
+  const trimmed = raw?.trim()
+  if (!trimmed) return DEFAULT_SHUTDOWN_DRAIN_MS
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SHUTDOWN_DRAIN_MS
+  return Math.min(Math.trunc(parsed), MAX_SHUTDOWN_DRAIN_MS)
+}
+
+export const createProviderAdmissionShutdownController = (options: {
+  stopServer: (closeActiveConnections?: boolean) => void | Promise<void>
+  drainGraceMs?: number
+  sleep?: (ms: number) => Promise<void>
+  log?: (message: string) => void
+  onStopped?: () => void
+  onError?: (error: unknown) => void
+}) => {
+  const drainGraceMs = options.drainGraceMs ?? DEFAULT_SHUTDOWN_DRAIN_MS
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms))
+  const log = options.log ?? ((message: string) => console.info(message))
+  let shuttingDown = false
+  let shutdownPromise: Promise<void> | null = null
+
+  return {
+    isShuttingDown: () => shuttingDown,
+    shutdown: (): Promise<void> => {
+      if (shutdownPromise) return shutdownPromise
+      shuttingDown = true
+      log(`[agents] provider admission webhook draining for ${drainGraceMs}ms before stopping`)
+      shutdownPromise = (async () => {
+        try {
+          if (drainGraceMs > 0) {
+            await sleep(drainGraceMs)
+          }
+          await options.stopServer(false)
+          options.onStopped?.()
+        } catch (error) {
+          options.onError?.(error)
+        }
+      })()
+      return shutdownPromise
+    },
+  }
 }
 
 const reviewResponse = (
@@ -1279,6 +1327,9 @@ export const createProviderAdmissionHttpHandler =
       return new Response('ok', { status: 200 })
     }
     if (request.method === 'GET' && pathname === '/readyz') {
+      if (deps.isShuttingDown?.()) {
+        return new Response('shutting down', { status: 503 })
+      }
       const checkReady = deps.checkReady ?? deps.authorizer.checkReady?.bind(deps.authorizer)
       if (checkReady) {
         try {
@@ -1343,14 +1394,25 @@ export const startProviderAdmissionServer = () => {
   )
   const authorizer = getProviderAuthorizer()
   void authorizer.checkReady?.().catch(() => undefined)
+  let server: ReturnType<typeof Bun.serve>
+  const shutdownController = createProviderAdmissionShutdownController({
+    drainGraceMs: parseShutdownDrainMs(process.env.AGENTS_PROVIDER_ADMISSION_SHUTDOWN_DRAIN_MS),
+    stopServer: (closeActiveConnections) => server.stop(closeActiveConnections),
+    onStopped: () => process.exit(0),
+    onError: (error) => {
+      console.error('[agents] provider admission webhook failed to stop cleanly', error)
+      process.exit(1)
+    },
+  })
   const handler = createProviderAdmissionHttpHandler({
     kube: createKubernetesClient(),
     authorizer,
     managedNamespaces,
     gitopsPrincipals,
     checkReady: authorizer.checkReady ? () => authorizer.checkReady!() : undefined,
+    isShuttingDown: shutdownController.isShuttingDown,
   })
-  const server = Bun.serve({
+  server = Bun.serve({
     port,
     hostname: '0.0.0.0',
     maxRequestBodySize: MAX_ADMISSION_BODY_BYTES,
@@ -1362,7 +1424,7 @@ export const startProviderAdmissionServer = () => {
   })
   console.info(`[agents] provider admission webhook listening on https://0.0.0.0:${server.port}`)
   const stop = () => {
-    void server.stop(true)
+    void shutdownController.shutdown()
   }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
