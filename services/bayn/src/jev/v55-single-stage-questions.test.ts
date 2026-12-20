@@ -10,6 +10,7 @@ import {
   buildV55SingleStageRequest,
   compareV55RankedCandidates,
   computeRegimeQualityMicros,
+  decodeV55JevResponse,
   evaluateAllChoiceOrderInvariance,
   evaluateChoiceOrderInvariance,
   evaluateV55SingleStageProposal,
@@ -103,7 +104,7 @@ const makeHealthyResponse = (
     [v55SharedQuestionNames.volumeHealthy]: { type: 'noul', noul: 0.82 },
     [v55SharedQuestionNames.tapeClarity]: {
       type: 'score',
-      score: 3.4,
+      score: 3.2,
       confidence: 0.75,
       probabilities: { '0': 0.02, '1': 0.04, '2': 0.12, '3': 0.36, '4': 0.46 },
     },
@@ -112,19 +113,19 @@ const makeHealthyResponse = (
     [names.exhaustionTrap]: { type: 'noul', noul: 0.14 },
     [names.cleanliness]: {
       type: 'score',
-      score: 3.3,
+      score: 3.09,
       confidence: 0.7,
       probabilities: { '0': 0.03, '1': 0.05, '2': 0.14, '3': 0.36, '4': 0.42 },
     },
     [names.momentum]: {
       type: 'score',
-      score: 3.2,
+      score: 3.03,
       confidence: 0.68,
       probabilities: { '0': 0.03, '1': 0.06, '2': 0.16, '3': 0.35, '4': 0.4 },
     },
     [names.pathClarity]: {
       type: 'score',
-      score: 3.5,
+      score: 3.26,
       confidence: 0.72,
       probabilities: { '0': 0.02, '1': 0.04, '2': 0.1, '3': 0.34, '4': 0.5 },
     },
@@ -464,4 +465,123 @@ test('evaluateAllChoiceOrderInvariance checks EVERY Choice question including vw
   expect(report.passedCount).toBe(1)
   expect(report.allPassed).toBe(false)
   expect(report.maxAbsDrift).toBeCloseTo(0.3, 6)
+})
+
+test('rejects Score probability-mass violations, Score/distribution expected-value contradictions, and mismatched request answers', () => {
+  const built = Result.getOrThrow(
+    buildV55SingleStageRequest({ symbol: 'MU', candidates: sampleCandidates.slice(0, 1) }),
+  )
+  const names = v55ProposalQuestionNames('SUPPORT_RECOVERY')
+
+  // Valid response decodes cleanly against exact request
+  const healthy = makeHealthyResponse('SUPPORT_RECOVERY')
+  expect(Result.isSuccess(decodeV55JevResponse(built.request, healthy))).toBe(true)
+
+  // Score expected-value contradiction: score = 4 with all mass on level 1
+  const contradictoryScore = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [names.momentum]: {
+      type: 'score',
+      score: 4,
+      confidence: 0.99,
+      probabilities: { '0': 0, '1': 1, '2': 0, '3': 0, '4': 0 },
+    },
+  })
+  expect(Result.isFailure(decodeV55JevResponse(built.request, contradictoryScore))).toBe(true)
+  expect(
+    Result.isFailure(
+      evaluateV55SingleStageProposal({
+        symbol: 'MU',
+        setup: 'SUPPORT_RECOVERY',
+        direction: 'LONG',
+        modeledGainMicros: 150_000_000n,
+        modeledLossMicros: 100_000_000n,
+        response: contradictoryScore,
+      }),
+    ),
+  ).toBe(true)
+
+  // Score probability mass fails unit-sum check (sum = 0.70, well outside ±0.005/level tolerance)
+  const badMassScore = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [names.cleanliness]: {
+      type: 'score',
+      score: 2.0,
+      confidence: 0.5,
+      probabilities: { '0': 0.1, '1': 0.1, '2': 0.3, '3': 0.1, '4': 0.1 },
+    },
+  })
+  expect(Result.isFailure(decodeV55JevResponse(built.request, badMassScore))).toBe(true)
+  expect(
+    Result.isFailure(
+      evaluateV55SingleStageProposal({
+        symbol: 'MU',
+        setup: 'SUPPORT_RECOVERY',
+        direction: 'LONG',
+        modeledGainMicros: 150_000_000n,
+        modeledLossMicros: 100_000_000n,
+        response: badMassScore,
+      }),
+    ),
+  ).toBe(true)
+
+  // Choice argmax contradiction (selected option is not max probability)
+  const badChoiceArgmax = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [v55SharedQuestionNames.regime]: {
+      type: 'choice',
+      choice: 'choppy_range',
+      confidence: 0.78,
+      probabilities: {
+        clean_trend_continuation: 0.72,
+        range_breakout: 0.16,
+        choppy_range: 0.08,
+        exhaustion_reversal: 0.04,
+      },
+    },
+  })
+  expect(Result.isFailure(decodeV55JevResponse(built.request, badChoiceArgmax))).toBe(true)
+  expect(
+    Result.isFailure(
+      evaluateV55SingleStageProposal({
+        symbol: 'MU',
+        setup: 'SUPPORT_RECOVERY',
+        direction: 'LONG',
+        modeledGainMicros: 150_000_000n,
+        modeledLossMicros: 100_000_000n,
+        response: badChoiceArgmax,
+      }),
+    ),
+  ).toBe(true)
+
+  // Missing question key in response fails request-aware decoder
+  const missingQuestion = {
+    ...healthy,
+    answers: Object.fromEntries(Object.entries(healthy.answers).filter(([k]) => k !== names.pathClarity)),
+  }
+  expect(Result.isFailure(decodeV55JevResponse(built.request, missingQuestion))).toBe(true)
+
+  // Wrong answer type for requested question fails request-aware decoder
+  const wrongType = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [names.confirmed]: {
+      type: 'choice',
+      choice: 'clean_trend_continuation',
+      confidence: 0.9,
+      probabilities: { clean_trend_continuation: 0.9, choppy_range: 0.1 },
+    },
+  })
+  expect(Result.isFailure(decodeV55JevResponse(built.request, wrongType))).toBe(true)
+
+  // Extra/mismatched Choice option key fails request-aware decoder
+  const wrongChoiceKeys = makeHealthyResponse('SUPPORT_RECOVERY', {
+    [v55SharedQuestionNames.regime]: {
+      type: 'choice',
+      choice: 'clean_trend_continuation',
+      confidence: 0.78,
+      probabilities: {
+        clean_trend_continuation: 0.72,
+        range_breakout: 0.16,
+        choppy_range: 0.08,
+        unexpected_option: 0.04,
+      },
+    },
+  })
+  expect(Result.isFailure(decodeV55JevResponse(built.request, wrongChoiceKeys))).toBe(true)
 })

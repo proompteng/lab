@@ -236,6 +236,13 @@ export const V55JevRequestSchema = Schema.Struct({
 export type V55JevRequest = typeof V55JevRequestSchema.Type
 
 export const V55_SCORE_LEVEL_KEYS = Object.freeze(['0', '1', '2', '3', '4'] as const)
+const V55_REPORTING_HALF_STEP = 0.005
+
+const sameKeySet = (left: object, right: object): boolean => {
+  const leftKeys = Object.keys(left).sort()
+  const rightKeys = Object.keys(right).sort()
+  return leftKeys.length === rightKeys.length && leftKeys.every((key, index) => key === rightKeys[index])
+}
 
 export const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<string, number>>): boolean => {
   const keys = Object.keys(probabilities)
@@ -248,6 +255,66 @@ export const hasExactScoreProbabilityKeys = (probabilities: Readonly<Record<stri
   return true
 }
 
+/**
+ * Verifies discrete probabilities sum to 1 within TypeSafe's ±0.005/entry reporting allowance
+ * (matches `contract.ts` `probabilitiesMatchUnitMass`).
+ */
+export const v55ProbabilitiesMatchUnitMass = (probabilities: readonly number[]): boolean => {
+  if (probabilities.length === 0) return false
+  let lowerMass = 0
+  let upperMass = 0
+  for (const probability of probabilities) {
+    if (!Number.isFinite(probability) || probability < 0 || probability > 1) return false
+    lowerMass += Math.max(0, probability - V55_REPORTING_HALF_STEP)
+    upperMass += Math.min(1, probability + V55_REPORTING_HALF_STEP)
+  }
+  return lowerMass <= 1 + 1e-9 && upperMass >= 1 - 1e-9
+}
+
+/**
+ * Verifies a Score's scalar expected value sits inside the exact min/max expectation bounds
+ * induced by its level probabilities ±0.005/level (matches `contract.ts` `scoreMatchesProbabilities`).
+ */
+export const v55ScoreMatchesProbabilities = (
+  score: number,
+  probabilities: Readonly<Record<string, number>>,
+): boolean => {
+  if (!Number.isFinite(score) || !hasExactScoreProbabilityKeys(probabilities)) return false
+  const levels = V55_SCORE_LEVEL_KEYS.map((levelKey) => {
+    const probability = probabilities[levelKey]!
+    return {
+      level: Number(levelKey),
+      lower: Math.max(0, probability - V55_REPORTING_HALF_STEP),
+      upper: Math.min(1, probability + V55_REPORTING_HALF_STEP),
+    }
+  })
+  const lowerMass = levels.reduce((sum, value) => sum + value.lower, 0)
+  const lowerMean = levels.reduce((sum, value) => sum + value.level * value.lower, 0)
+  const bound = (ordered: readonly (typeof levels)[number][]): number => {
+    let remaining = 1 - lowerMass
+    let mean = lowerMean
+    for (const value of ordered) {
+      const mass = Math.min(remaining, value.upper - value.lower)
+      mean += value.level * mass
+      remaining -= mass
+    }
+    return mean
+  }
+  return (
+    score >= bound(levels) - V55_REPORTING_HALF_STEP - 1e-9 &&
+    score <= bound(levels.toReversed()) + V55_REPORTING_HALF_STEP + 1e-9
+  )
+}
+
+export const v55ChoiceMatchesArgmax = (choice: string, probabilities: Readonly<Record<string, number>>): boolean => {
+  const values = Object.values(probabilities)
+  if (values.length === 0) return false
+  const selected = probabilities[choice]
+  if (selected === undefined || !Number.isFinite(selected)) return false
+  const maximum = Math.max(...values)
+  return maximum - selected <= Number.EPSILON * maximum
+}
+
 export const V55AnswerSchema = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('noul'),
@@ -258,7 +325,14 @@ export const V55AnswerSchema = Schema.Union([
     choice: OptionNameSchema,
     confidence: UnitIntervalSchema,
     probabilities: Schema.Record(OptionNameSchema, UnitIntervalSchema),
-  }),
+  }).check(
+    Schema.makeFilter(
+      (answer) =>
+        v55ProbabilitiesMatchUnitMass(Object.values(answer.probabilities)) &&
+        v55ChoiceMatchesArgmax(answer.choice, answer.probabilities),
+      { expected: 'choice probabilities with unit mass and argmax matching selected choice' },
+    ),
+  ),
   Schema.Struct({
     type: Schema.Literal('score'),
     score: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: MAX_SCORE_LEVEL })),
@@ -269,7 +343,14 @@ export const V55AnswerSchema = Schema.Union([
       }),
     ),
     legend: Schema.optionalKey(Schema.Record(StrictNonEmptyStringSchema, Schema.Json)),
-  }),
+  }).check(
+    Schema.makeFilter(
+      (answer) =>
+        v55ProbabilitiesMatchUnitMass(Object.values(answer.probabilities)) &&
+        v55ScoreMatchesProbabilities(answer.score, answer.probabilities),
+      { expected: 'score probabilities with unit mass and score matching expected value bounds' },
+    ),
+  ),
 ])
 export type V55Answer = typeof V55AnswerSchema.Type
 
@@ -282,6 +363,96 @@ export const V55JevResponseSchema = Schema.Struct({
   }),
 })
 export type V55JevResponse = typeof V55JevResponseSchema.Type
+
+/**
+ * Request-aware response decoder matching `contract.ts` `decodeJevResponse` invariants:
+ * verifies pinned model, exact matching question keys, matching answer types, exact Choice
+ * option keys, exact Score level keys `'0'..'4'`, unit probability mass (±0.005/entry),
+ * Choice argmax consistency, and Score expected-value consistency.
+ */
+export const decodeV55JevResponse = (
+  request: V55JevRequest,
+  input: unknown,
+): Result.Result<V55JevResponse, JevContractError> =>
+  Schema.decodeUnknownResult(
+    V55JevResponseSchema,
+    strictParseOptions,
+  )(input).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'v55 Jev response violates schema contract', cause })),
+    Result.flatMap((response) => {
+      if (response.model !== request.model) {
+        return Result.fail(new JevContractError({ message: 'v55 Jev response model differs from the request' }))
+      }
+      if (!sameKeySet(request.questions, response.answers)) {
+        return Result.fail(new JevContractError({ message: 'v55 Jev answer keys differ from the request' }))
+      }
+      for (const [name, question] of Object.entries(request.questions)) {
+        const answer = response.answers[name]
+        if (answer === undefined || answer.type !== question.type) {
+          return Result.fail(
+            new JevContractError({ message: 'v55 Jev answer type differs from the request', question: name }),
+          )
+        }
+        if (question.type === 'noul' || answer.type === 'noul') continue
+        if (answer.type === 'choice') {
+          if (question.type !== 'choice' || !sameKeySet(question.criteria, answer.probabilities)) {
+            return Result.fail(
+              new JevContractError({ message: 'v55 Jev choice option keys differ from the request', question: name }),
+            )
+          }
+          if (!v55ProbabilitiesMatchUnitMass(Object.values(answer.probabilities))) {
+            return Result.fail(
+              new JevContractError({
+                message: 'v55 Jev choice probabilities exceed unit-mass reporting allowance',
+                question: name,
+              }),
+            )
+          }
+          if (!v55ChoiceMatchesArgmax(answer.choice, answer.probabilities)) {
+            return Result.fail(
+              new JevContractError({
+                message: 'v55 Jev selected choice is not a maximum probability option',
+                question: name,
+              }),
+            )
+          }
+          continue
+        }
+        if (question.type !== 'score' || !hasExactScoreProbabilityKeys(answer.probabilities)) {
+          return Result.fail(
+            new JevContractError({ message: 'v55 Jev score probability keys differ from 0..4', question: name }),
+          )
+        }
+        if (answer.score > question.criteria.length - 1) {
+          return Result.fail(
+            new JevContractError({ message: 'v55 Jev score exceeds configured maximum level', question: name }),
+          )
+        }
+        if (!v55ProbabilitiesMatchUnitMass(Object.values(answer.probabilities))) {
+          return Result.fail(
+            new JevContractError({
+              message: 'v55 Jev score probabilities exceed unit-mass reporting allowance',
+              question: name,
+            }),
+          )
+        }
+        if (!v55ScoreMatchesProbabilities(answer.score, answer.probabilities)) {
+          return Result.fail(
+            new JevContractError({
+              message: 'v55 Jev score contradicts its probability distribution',
+              question: name,
+            }),
+          )
+        }
+        if (answer.legend !== undefined && !sameKeySet(answer.probabilities, answer.legend)) {
+          return Result.fail(
+            new JevContractError({ message: 'v55 Jev score legend keys differ from 0..4', question: name }),
+          )
+        }
+      }
+      return Result.succeed(response)
+    }),
+  )
 
 export const V55_CHART_LEGEND = Object.freeze({
   blue_dashed_line: 'proposed entry reference price',
@@ -1319,17 +1490,46 @@ export const evaluateV55SingleStageProposal = (input: {
     return Result.fail(new JevContractError({ message: `Incomplete v55 single-stage answers for ${input.setup}` }))
   }
 
+  const expectedRegimeOptions = {
+    clean_trend_continuation: true,
+    range_breakout: true,
+    choppy_range: true,
+    exhaustion_reversal: true,
+  }
   if (
-    !hasExactScoreProbabilityKeys(cleanliness.probabilities) ||
-    !hasExactScoreProbabilityKeys(momentum.probabilities) ||
-    !hasExactScoreProbabilityKeys(pathClarity.probabilities) ||
-    !hasExactScoreProbabilityKeys(tapeClarity.probabilities)
+    !sameKeySet(expectedRegimeOptions, regime.probabilities) ||
+    !v55ProbabilitiesMatchUnitMass(Object.values(regime.probabilities)) ||
+    !v55ChoiceMatchesArgmax(regime.choice, regime.probabilities)
   ) {
     return Result.fail(
       new JevContractError({
-        message: `Incomplete score probability distribution for ${input.setup}; exact keys 0..4 are required`,
+        message: `Invalid intraday_regime choice distribution for ${input.setup}`,
       }),
     )
+  }
+
+  for (const scoreAnswer of [cleanliness, momentum, pathClarity, tapeClarity]) {
+    if (!hasExactScoreProbabilityKeys(scoreAnswer.probabilities)) {
+      return Result.fail(
+        new JevContractError({
+          message: `Incomplete score probability distribution for ${input.setup}; exact keys 0..4 are required`,
+        }),
+      )
+    }
+    if (!v55ProbabilitiesMatchUnitMass(Object.values(scoreAnswer.probabilities))) {
+      return Result.fail(
+        new JevContractError({
+          message: `Score probability distribution for ${input.setup} violates unit-mass reporting tolerance`,
+        }),
+      )
+    }
+    if (!v55ScoreMatchesProbabilities(scoreAnswer.score, scoreAnswer.probabilities)) {
+      return Result.fail(
+        new JevContractError({
+          message: `Score scalar value for ${input.setup} contradicts its probability distribution`,
+        }),
+      )
+    }
   }
 
   const shrunkCleanlinessMicros = shrinkScoreToMicros(cleanliness.score, cleanliness.confidence)

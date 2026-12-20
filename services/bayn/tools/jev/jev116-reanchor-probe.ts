@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { Result, Schema } from 'effect'
+import { Result } from 'effect'
 
 import {
   computeCausalSessionVwapFromHistory,
@@ -17,16 +17,15 @@ import {
 } from '@/src/jev/structural-candidates'
 import {
   buildV55SingleStageRequest,
+  decodeV55JevResponse,
   evaluateAllChoiceOrderInvariance,
   lintV55JevRequest,
   reverseV55ChoiceOptions,
   V55_JEV_MODEL,
-  V55JevResponseSchema,
   type PreparedV55JevRequest,
   type V55JaggednessLintIssue,
   type V55JevRequest,
 } from '@/src/jev/v55-single-stage-questions'
-import { strictParseOptions } from '@/src/schemas'
 
 export const PROMO_COST_NANO_USD_PER_TOKEN = 21n // $0.021 / Mtok
 export const STANDARD_COST_NANO_USD_PER_TOKEN = 42n // $0.042 / Mtok
@@ -986,7 +985,6 @@ export const runReanchorProbe = async (
         return { ok: res.ok, status: res.status, json: () => res.json() }
       })
     const authHeader = `Bearer ${env.apiKey ?? ''}`
-    const decodeResponse = Schema.decodeUnknownResult(V55JevResponseSchema, strictParseOptions)
 
     const dispatch = async (prepared: PreparedV55JevRequest) => {
       liveHttpCallsExecuted += 1
@@ -1004,9 +1002,9 @@ export const runReanchorProbe = async (
         throw new Error(`TypeSafe HTTP call failed with status ${response.status}`)
       }
       const rawBody = await response.json()
-      const decoded = decodeResponse(rawBody)
+      const decoded = decodeV55JevResponse(prepared.request, rawBody)
       if (Result.isFailure(decoded)) {
-        throw new Error('TypeSafe response failed v55 schema validation')
+        throw new Error(`TypeSafe response failed request-aware validation: ${decoded.failure.message}`)
       }
       return decoded.success
     }

@@ -382,7 +382,7 @@ test('injected mock fetch checks EVERY Choice question (intraday_regime AND vwap
             [v55SharedQuestionNames.vwapAlignment]: isReversedCall
               ? {
                   type: 'choice',
-                  choice: 'pinned_at_vwap',
+                  choice: 'bullish_above_vwap',
                   confidence: 0.45,
                   probabilities: {
                     bullish_above_vwap: 0.45,
@@ -405,7 +405,7 @@ test('injected mock fetch checks EVERY Choice question (intraday_regime AND vwap
             [v55SharedQuestionNames.volumeHealthy]: { type: 'noul', noul: 0.8 },
             [v55SharedQuestionNames.tapeClarity]: {
               type: 'score',
-              score: 3.1,
+              score: 3.0,
               confidence: 0.65,
               probabilities: { '0': 0.04, '1': 0.06, '2': 0.16, '3': 0.34, '4': 0.4 },
             },
@@ -414,19 +414,19 @@ test('injected mock fetch checks EVERY Choice question (intraday_regime AND vwap
             [names.exhaustionTrap]: { type: 'noul', noul: 0.18 },
             [names.cleanliness]: {
               type: 'score',
-              score: 3.0,
+              score: 2.81,
               confidence: 0.62,
               probabilities: { '0': 0.05, '1': 0.08, '2': 0.2, '3': 0.35, '4': 0.32 },
             },
             [names.momentum]: {
               type: 'score',
-              score: 3.1,
+              score: 2.88,
               confidence: 0.64,
               probabilities: { '0': 0.04, '1': 0.08, '2': 0.18, '3': 0.36, '4': 0.34 },
             },
             [names.pathClarity]: {
               type: 'score',
-              score: 3.2,
+              score: 2.99,
               confidence: 0.66,
               probabilities: { '0': 0.04, '1': 0.06, '2': 0.15, '3': 0.37, '4': 0.38 },
             },
@@ -468,6 +468,111 @@ test('injected mock fetch checks EVERY Choice question (intraday_regime AND vwap
       6,
     )
     expect(capturedHeaders[0]?.['TypeSafe-Danger-Zone-Images']).toBe('true')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('probe rejects live HTTP responses with missing questions or contradictory Score distributions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bayn-jev116-probe-badresp-'))
+  try {
+    const jsonlPath = join(dir, 'props.jsonl')
+    const barsPath = join(dir, 'bars.tsv')
+    writeFileSync(jsonlPath, JSON.stringify(fixtureReceipts[0]))
+    writeObservedSessionBarsTsv(barsPath)
+
+    const opts = parseProbeCliArgs([
+      '--input',
+      jsonlPath,
+      '--bars-tsv',
+      barsPath,
+      '--execute',
+      '--confirm-spend-usd',
+      '0.50',
+    ])
+
+    // Missing answers (only regimeIdentifiable returned instead of all 11 requested questions) -> MUST fail closed
+    const missingQuestionsFetch: ProbeFetchFn = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: V55_JEV_MODEL,
+        usage: { input_tokens: 1_400, output_tokens: 0 },
+        answers: {
+          [v55SharedQuestionNames.regimeIdentifiable]: { type: 'noul', noul: 0.8 },
+        },
+      }),
+    })
+    await expect(runReanchorProbe(opts, { apiKey: 'ts_mock_key', fetchImpl: missingQuestionsFetch })).rejects.toThrow(
+      /request-aware validation/i,
+    )
+
+    // Contradictory Score expected value (score = 4 with all mass on level 1) -> MUST fail closed
+    const names = v55ProposalQuestionNames('SUPPORT_RECOVERY')
+    const contradictoryScoreFetch: ProbeFetchFn = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        model: V55_JEV_MODEL,
+        usage: { input_tokens: 1_400, output_tokens: 0 },
+        answers: {
+          [v55SharedQuestionNames.regimeIdentifiable]: { type: 'noul', noul: 0.8 },
+          [v55SharedQuestionNames.regime]: {
+            type: 'choice',
+            choice: 'clean_trend_continuation',
+            confidence: 0.72,
+            probabilities: {
+              clean_trend_continuation: 0.7,
+              range_breakout: 0.15,
+              choppy_range: 0.1,
+              exhaustion_reversal: 0.05,
+            },
+          },
+          [v55SharedQuestionNames.vwapAlignment]: {
+            type: 'choice',
+            choice: 'bullish_above_vwap',
+            confidence: 0.75,
+            probabilities: {
+              bullish_above_vwap: 0.75,
+              bearish_below_vwap: 0.05,
+              pinned_at_vwap: 0.1,
+              whipsawing_vwap: 0.1,
+            },
+          },
+          [v55SharedQuestionNames.volumeHealthy]: { type: 'noul', noul: 0.8 },
+          [v55SharedQuestionNames.tapeClarity]: {
+            type: 'score',
+            score: 3.0,
+            confidence: 0.65,
+            probabilities: { '0': 0.04, '1': 0.06, '2': 0.16, '3': 0.34, '4': 0.4 },
+          },
+          [names.targetBeforeStop]: { type: 'noul', noul: 0.68 },
+          [names.confirmed]: { type: 'noul', noul: 0.78 },
+          [names.exhaustionTrap]: { type: 'noul', noul: 0.18 },
+          [names.cleanliness]: {
+            type: 'score',
+            score: 4,
+            confidence: 0.99,
+            probabilities: { '0': 0, '1': 1, '2': 0, '3': 0, '4': 0 },
+          },
+          [names.momentum]: {
+            type: 'score',
+            score: 2.88,
+            confidence: 0.64,
+            probabilities: { '0': 0.04, '1': 0.08, '2': 0.18, '3': 0.36, '4': 0.34 },
+          },
+          [names.pathClarity]: {
+            type: 'score',
+            score: 2.99,
+            confidence: 0.66,
+            probabilities: { '0': 0.04, '1': 0.06, '2': 0.15, '3': 0.37, '4': 0.38 },
+          },
+        },
+      }),
+    })
+    await expect(runReanchorProbe(opts, { apiKey: 'ts_mock_key', fetchImpl: contradictoryScoreFetch })).rejects.toThrow(
+      /request-aware validation/i,
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
