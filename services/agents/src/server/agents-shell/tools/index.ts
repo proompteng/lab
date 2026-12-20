@@ -1,3 +1,4 @@
+import { createIntrospectionTools } from './introspection'
 import { createAgentRunTools } from './agent-runs'
 import { createBmcTools } from './bmc'
 import { createFileTools } from './file'
@@ -16,6 +17,7 @@ export const createAgentsShellTools = () => [
   ...createFileTools(),
   ...createPatchTools(),
   ...createGuideTools(),
+  ...createIntrospectionTools(),
   ...createMemoryTools(),
   ...createShellTools(),
   ...createGitTools(),

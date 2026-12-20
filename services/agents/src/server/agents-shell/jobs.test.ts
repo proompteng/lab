@@ -30,6 +30,7 @@ const completedJob = (id: string): CompletedShellJob => ({
   commandHash: 'a'.repeat(64),
   cwd: '/workspace',
   startedAt: new Date().toISOString(),
+  deadlineAt: new Date(Date.now() + 60000).toISOString(),
   finishedAt: new Date().toISOString(),
   status: 'exited',
   exitCode: 0,

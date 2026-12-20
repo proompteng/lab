@@ -30,7 +30,7 @@ import { formatCommand, toProcessResult, type ProcessResult } from './process-ru
 import { createRepoSessionIdentity, RepoSessionStore } from './repo-sessions'
 import { isInsidePath, resolveExistingDirectory } from './workspace-policy'
 
-const childEnv = () => {
+export const childEnv = () => {
   const { AGENTS_SHELL_CLI_KUBECONFIG, ...env } = process.env
   if (AGENTS_SHELL_CLI_KUBECONFIG) env.KUBECONFIG = AGENTS_SHELL_CLI_KUBECONFIG
   return { ...env, TERM: env.TERM ?? 'dumb' }
@@ -311,6 +311,7 @@ export class AgentsShellRunner {
     const id = randomUUID()
     const auditContext = toolAuditContext.getStore() ?? null
     const startedAt = performance.now()
+    const startTime = Date.now()
     const identity = {
       id,
       ownerSubject: auth.subject,
@@ -323,7 +324,8 @@ export class AgentsShellRunner {
       commandPreview: previewCommand(input.command),
       commandHash: createHash('sha256').update(input.command).digest('hex'),
       cwd: input.cwd,
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(startTime).toISOString(),
+      deadlineAt: new Date(startTime + input.timeoutSeconds * 1000).toISOString(),
       stdout: tail(),
       stderr: tail(),
       outputCaptureError: null,
@@ -510,7 +512,11 @@ export class AgentsShellRunner {
     let submission = this.submissions.get(key)
     if (submission && submission.fingerprint !== fingerprint)
       throw new AgentsShellRuntimeError({
-        message: 'requestKey is already bound to a different execution',
+        message:
+          submission.kind === 'started'
+            ? 'requestKey is already bound to a different execution. Reconcile the original job with read using the returned jobId and cursor.'
+            : 'requestKey is pending. Retry only the original command, cwd, timeoutSeconds and agentId in this session.',
+        ...(submission.kind === 'started' ? { existingJobId: submission.jobId } : {}),
         code: 'IDEMPOTENCY_CONFLICT',
       })
     if (!submission) {
