@@ -15,25 +15,19 @@ import {
 } from './cross-asset-alpha-signal'
 import { intradayExecutionModel, sp100EntrySymbols } from '../strategy/intraday-market'
 import {
-  floor50TimedCooldownIntradayAlphaFilterPolicy,
   timedCooldownIntradayAlphaFilterPolicy,
+  v51TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import { hasCompositeEntryProtocol, isJevProtocolV51 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
 export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPolicy, riskBudgetBps: 18 })
-export const v51MaximumGrossWeight = 0.4
-export const v51RiskParityPolicy = Object.freeze({
-  ...defaultRiskParitySizingPolicy,
-  riskBudgetBps: 36,
-  maximumWeightBps: 4_000,
-})
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
 export const v51ProtectiveStopLimitSlippageBps = 20
-export const v51EntryCutoffMinutesBeforeClose = 240
+export const v51EntryCutoffMinutesBeforeClose = 60
 export const v51CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
 export const v51IntradayExecutionModel = Object.freeze({
   ...intradayExecutionModel,
@@ -48,8 +42,11 @@ export const protectiveStopLimitSlippageBps = (protocol: {
   readonly maximumEntryLimitSlippageBps: number
 }): number => (isJevProtocolV51(protocol) ? v51ProtectiveStopLimitSlippageBps : protocol.maximumEntryLimitSlippageBps)
 
+export const rewardRiskStopLimitSlippageBps = (protocol: { readonly maximumEntryLimitSlippageBps: number }): number =>
+  protocol.maximumEntryLimitSlippageBps
+
 export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV51(protocol) ? floor50TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
+  isJevProtocolV51(protocol) ? v51TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
@@ -76,11 +73,11 @@ export const v47EquityPolicyHash = Result.getOrThrow(
 
 export const v51EquityPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
-    sizing: v51RiskParityPolicy,
+    sizing: v47RiskParityPolicy,
     macro: neutralFallbackCrossAssetLeadLagPolicy,
     pricing: defaultTradeAnchoredEntryPolicy,
-    filter: floor50TimedCooldownIntradayAlphaFilterPolicy,
-    ranking: 'composite-rank-capped-2r-ev.v1',
+    filter: v51TimedCooldownIntradayAlphaFilterPolicy,
+    rewardRiskStopLimitSlippageBps: 5,
     exit: {
       policy: be30Policy,
       bufferBps: be30BufferBps,
@@ -178,7 +175,7 @@ export const equityRiskParityMode = (
   hasCompositeEntryProtocol(protocol)
     ? {
         mode: 'risk-parity',
-        policy: isJevProtocolV51(protocol) ? v51RiskParityPolicy : v47RiskParityPolicy,
+        policy: v47RiskParityPolicy,
         ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
       }
     : { mode: 'risk-parity' }

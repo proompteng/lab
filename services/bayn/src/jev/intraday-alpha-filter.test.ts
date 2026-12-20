@@ -20,6 +20,7 @@ import {
   floor50TimedCooldownIntradayAlphaFilterPolicy,
   intradayAlphaFilterPolicyHash,
   timedCooldownIntradayAlphaFilterPolicy,
+  v51TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 
 describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
@@ -55,6 +56,21 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
         excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
       }).admitted,
     ).toBe(true)
+
+    const decodedV51 = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(v51TimedCooldownIntradayAlphaFilterPolicy))
+    expect(decodedV51).toEqual(v51TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      [499n, 500n, 2_499n, 2_500n, 4_999n, 5_000n].map(
+        (gain) =>
+          evaluateModeledRewardRiskDeadZoneGate({
+            modeledGainMicros: gain,
+            modeledLossMicros: 10_000n,
+            minimumModeledRewardRiskBps: decodedV51.minimumModeledRewardRiskBps,
+            excludedMinInclusiveBps: decodedV51.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: decodedV51.excludedModeledRewardRiskMaxExclusiveBps,
+          }).admitted,
+      ),
+    ).toEqual([false, true, true, false, false, true])
   })
 
   it('rejects malformed policies (unsorted or duplicate setups, inverted RR bounds, out-of-range fields)', () => {
@@ -89,6 +105,14 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
           ...defaultIntradayAlphaFilterPolicy,
           excludedModeledRewardRiskMinInclusiveBps: 6_000,
           excludedModeledRewardRiskMaxExclusiveBps: 5_000,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeIntradayAlphaFilterPolicy({
+          ...defaultIntradayAlphaFilterPolicy,
+          minimumModeledRewardRiskBps: 2_501,
         }),
       ),
     ).toBe(true)

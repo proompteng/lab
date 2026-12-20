@@ -1,9 +1,4 @@
-import {
-  isJevProtocolV48,
-  isJevProtocolV51,
-  usesTimedAlphaFilter,
-  usesRetainedObstructionNoul,
-} from './protocol-features'
+import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
@@ -310,7 +305,6 @@ export const selectJevEntryCandidates = (
         eligible,
         observation.protocol.maximumPositions,
         usesRetainedObstructionNoul(observation.protocol),
-        isJevProtocolV51(observation.protocol),
       ).map(({ symbol, proposal }) => ({
         symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),
