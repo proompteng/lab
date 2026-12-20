@@ -47,6 +47,7 @@ import {
   type IntradayMarketDataService,
 } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -591,12 +592,14 @@ export const compileJevEntry = (
         let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
         for (const trade of pricingSnapshot.trades) {
           if (trade.symbol !== symbol) continue
-          if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+          if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+            latestTrade = trade
         }
         if (latestTrade === undefined) {
           for (const trade of decisionSnapshot.trades) {
             if (trade.symbol !== symbol) continue
-            if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+            if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+              latestTrade = trade
           }
         }
         if (latestTrade === undefined) {
