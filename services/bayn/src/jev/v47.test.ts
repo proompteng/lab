@@ -29,6 +29,8 @@ import {
 } from './entry-inference.test-support'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { jevEntryEconomics } from './entry-economics'
+import { evaluateFundedSellSizing, maximumFundedBuyQuantities } from './entry-sizing'
+import { ShortEntrySetup } from './short-entry'
 import { hasRequiredRewardRiskRatio, makeEntryProposals, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
@@ -1386,6 +1388,156 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
       }),
     ),
   ).toBe(true)
+
+  // Sibling cycle working NEW entry order on a disjoint symbol (no held position on TSLA yet) and
+  // sibling closing order must not deadlock Manage on the held cycle, while an unowned foreign order still fails.
+  const siblingEntryOrder = {
+    schemaVersion: 'bayn.order.v3' as const,
+    accountId: manageBase.account.accountId,
+    brokerOrderId: 'tsla-sibling-entry-1',
+    clientOrderId: 'tsla-sibling-entry-client-1',
+    intentId: 'a'.repeat(64),
+    symbol: 'TSLA',
+    side: OrderSide.Buy,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '10000000000',
+    filledQuantityAtoms: '0',
+    limitPriceMicros: '250000000',
+    status: OrderStatus.New,
+    observedAt: manageBase.ordersObservedAt,
+  }
+  const siblingWorkingMaterial = {
+    ...coHeldMaterial,
+    orders: [...coHeldMaterial.orders, siblingEntryOrder],
+  }
+  const siblingWorkingHash = Result.getOrThrow(reconciledStateHash(siblingWorkingMaterial))
+  const siblingWorkingBrokerState = {
+    ...siblingWorkingMaterial,
+    unknownOrderCount: 0 as const,
+    reconciliation: {
+      ...manageBase.reconciliation,
+      expectedHash: siblingWorkingHash,
+      observedHash: siblingWorkingHash,
+      contentHash: Result.getOrThrow(canonicalHashV1Result(siblingWorkingMaterial)),
+    },
+  }
+  expect(
+    Result.isSuccess(
+      decodeJevPortfolio({
+        ...managePortfolioBase,
+        concurrentDisjointPositions: true,
+        brokerState: siblingWorkingBrokerState,
+      }),
+    ),
+  ).toBe(true)
+
+  const { intentId: _omitted, ...foreignOrder } = siblingEntryOrder
+  const foreignMaterial = { ...coHeldMaterial, orders: [...coHeldMaterial.orders, foreignOrder] }
+  const foreignHash = Result.getOrThrow(reconciledStateHash(foreignMaterial))
+  expect(
+    Result.isFailure(
+      decodeJevPortfolio({
+        ...managePortfolioBase,
+        concurrentDisjointPositions: true,
+        brokerState: {
+          ...foreignMaterial,
+          unknownOrderCount: 0 as const,
+          reconciliation: {
+            ...manageBase.reconciliation,
+            expectedHash: foreignHash,
+            observedHash: foreignHash,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(foreignMaterial)),
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('v52 headroom-capped evaluateFundedSellSizing gates short displayed bid depth against capped shares', () => {
+  const shortPlan = {
+    schemaVersion: 'bayn.jev-short-funded-exit-plan.v1' as const,
+    maximumQuantityAtoms: '275000000000',
+    saleNetProceedsMicros: '37125000000',
+    collateralMicros: '55687500000',
+    estimatedStopPnlMicros: '-334800000',
+    estimatedTargetPnlMicros: '669600000',
+    levels: {
+      schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1' as const,
+      positionSide: 'SHORT' as const,
+      rule: 'source-anchored-complete-plan' as const,
+      proposalId: 'a'.repeat(64),
+      source: {
+        setup: ShortEntrySetup.ResistanceRejection as const,
+        resistanceBarId: 'bar-res-1',
+        supportBarId: 'bar-sup-1',
+        targetBasis: 'OBSERVED_SUPPORT' as const,
+      },
+      symbol: 'NVDA',
+      sourceStartAt: '2026-09-04T13:30:00.000Z',
+      sourceEndAt: '2026-09-04T14:35:00.000Z',
+      maximumHoldingMinutes: 45,
+      minimumEntryPriceMicros: '135000000',
+      stopPriceMicros: '136220000',
+      stopLimitPriceMicros: '136490000',
+      profitLimitPriceMicros: '132560000',
+    },
+  }
+  const sized = Result.getOrThrow(
+    evaluateFundedSellSizing({
+      bidPriceMicros: { NVDA: '135000000' },
+      bidSize: { NVDA: 100 }, // 147% of 68-share capped order, but only 36% of uncapped 275-share order
+      targetWeights: { NVDA: -0.1 },
+      capitalMicros: '93000000000',
+      precision: candidateJevProtocolV52Document.executionModel.precision,
+      plans: { NVDA: shortPlan },
+      minimumBidDepthCoverageBps: 10_000,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      plannedEntryPriceMicros: { NVDA: '135000000' },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(sized.quantities['NVDA']).toBe('68000000000')
+
+  // Codex P2 exact 1-share risk headroom preservation: equity=$93,000, entry=$135 -> ceil(135e6 * 1e9 / 93e9)/1e9 = 0.001451613 -> exact 1 whole share!
+  const oneShareWeight =
+    Number((135_000_000n * 1_000_000_000n + 93_000_000_000n - 1n) / 93_000_000_000n) / 1_000_000_000
+  const oneShareSized = Result.getOrThrow(
+    evaluateFundedSellSizing({
+      bidPriceMicros: { NVDA: '135000000' },
+      bidSize: { NVDA: 10 },
+      targetWeights: { NVDA: -oneShareWeight },
+      capitalMicros: '93000000000',
+      precision: candidateJevProtocolV52Document.executionModel.precision,
+      plans: { NVDA: shortPlan },
+      minimumBidDepthCoverageBps: 10_000,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      plannedEntryPriceMicros: { NVDA: '135000000' },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(oneShareSized.quantities['NVDA']).toBe('1000000000')
+
+  // Codex P2 exact share-ceiling preservation when short bid falls below planned minimumEntryPrice ($135 -> $133.33):
+  // 81 planned shares at $135 encodes $10,935 notional -> must stay capped at 81 shares (NOT expand to 82 shares at $133.33).
+  const eightyOneSharesWeight =
+    Number((81n * 135_000_000n * 1_000_000_000n + 93_000_000_000n - 1n) / 93_000_000_000n) / 1_000_000_000
+  const lowerBidSized = Result.getOrThrow(
+    evaluateFundedSellSizing({
+      bidPriceMicros: { NVDA: '133330000' },
+      bidSize: { NVDA: 200 },
+      targetWeights: { NVDA: -eightyOneSharesWeight },
+      capitalMicros: '93000000000',
+      precision: candidateJevProtocolV52Document.executionModel.precision,
+      plans: { NVDA: shortPlan },
+      minimumBidDepthCoverageBps: 10_000,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      plannedEntryPriceMicros: { NVDA: '135000000' },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(lowerBidSized.quantities['NVDA']).toBe('81000000000')
 })
 
 test('v52 outside-envelope trade-anchored recovery clamps passive quote side so compiled reference prices satisfy bid <= ask', () => {
@@ -1512,4 +1664,153 @@ test('short-entry bisection discovers valid <0.25R short target even when farthe
       ),
     ).toBe(true)
   }
+})
+
+test('v52 concurrent open-risk headroom preserves exact 1-share affordability across decideJevEntry, compileJevEntry, and durable reproduction', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const morningIso = '2026-09-04T14:35:02.000Z'
+  const base = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const q = makeJevEntryQuery({
+    protocol: decodedV52,
+    calendar: base.snapshot.manifest.calendar,
+    sessionDate: base.query.sessionDate,
+    observedAtMs: Date.parse(base.query.observedAt),
+    candidates: ['AAPL'],
+  })
+  const cut = streamingFixtureFromRaw(
+    {
+      bars: base.snapshot.bars.filter((b) => b.symbol === 'AAPL'),
+      quotes: base.snapshot.quotes.filter((qRow) => qRow.symbol === 'AAPL'),
+      trades: base.snapshot.trades.filter((t) => t.symbol === 'AAPL'),
+    },
+    q,
+  ).snapshot
+
+  // First obtain the baseline AAPL proposal to compute its exact per-share risk.
+  const flatObs = Result.getOrThrow(makeJevObservation({ ...base.input, snapshot: cut }))
+  const flatEv = nativeJevDecisionEvidence({ observation: flatObs, protocol: decodedV52 })
+  const flatTarget = Result.getOrThrow(decideJevEntry(flatEv))
+  expect(flatTarget.selectedSymbols).toEqual(['AAPL'])
+  const aaplLevels = flatTarget.exitPolicy.plans['AAPL']!.levels
+  const aaplEntryMicros = BigInt(
+    'maximumEntryPriceMicros' in aaplLevels ? aaplLevels.maximumEntryPriceMicros : aaplLevels.minimumEntryPriceMicros,
+  )
+  const aaplPerShareRiskMicros = aaplEntryMicros - BigInt(aaplLevels.stopPriceMicros)
+  expect(aaplPerShareRiskMicros).toBeGreaterThan(0n)
+
+  const equityMicros = BigInt(base.portfolio.brokerState.account.equityMicros)
+  const maxOpenRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+
+  // Seed a held NVDA position (100 shares, avgEntry=$200) whose resting STOP_LIMIT consumes
+  // maxOpenRiskMicros - aaplPerShareRiskMicros -> leaving EXACTLY 1 whole share of open-risk headroom!
+  const makePortfolioWithRemainingRisk = (remainingRiskMicros: bigint) => {
+    const heldRiskMicros = maxOpenRiskMicros - remainingRiskMicros
+    const heldShares = 100n
+    // Choose stopPriceMicros so (heldShares * (avgEntry - stop)) = heldRiskMicros (exact to micro when divisible, or adjust qty=1 share)
+    const oneShareQty = '1000000000'
+    const avgEntry = 50_000_000_000n // $50,000 synthetic single-share anchor for exact 1-micro stop precision
+    const stopPrice = avgEntry - heldRiskMicros
+    expect(stopPrice).toBeGreaterThan(0n)
+    const nvdaPos = {
+      schemaVersion: 'bayn.position.v2' as const,
+      accountId: base.portfolio.brokerState.account.accountId,
+      symbol: 'NVDA',
+      quantityAtoms: oneShareQty,
+      averageEntryPriceMicros: avgEntry.toString(),
+      costBasisMicros: avgEntry.toString(),
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+      unrealizedPnlMicros: '0',
+      observedAt: base.portfolio.brokerState.positionsObservedAt,
+    }
+    const nvdaStop = {
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId: base.portfolio.brokerState.account.accountId,
+      brokerOrderId: 'nvda-stop-1',
+      clientOrderId: 'nvda-stop-client',
+      intentId: 'b'.repeat(64),
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: oneShareQty,
+      filledQuantityAtoms: '0',
+      stopPriceMicros: stopPrice.toString(),
+      limitPriceMicros: (stopPrice - 10_000n).toString(),
+      status: OrderStatus.New,
+      observedAt: base.portfolio.brokerState.ordersObservedAt,
+    }
+    const brokerStateBase = {
+      ...base.portfolio.brokerState,
+      positions: [nvdaPos],
+      orders: [nvdaStop],
+    }
+    const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+    const reconMaterial = {
+      schemaVersion: base.portfolio.brokerState.reconciliation.schemaVersion,
+      reconciliationId: base.portfolio.brokerState.reconciliation.reconciliationId,
+      accountId: base.portfolio.brokerState.reconciliation.accountId,
+      expectedHash: stateHash,
+      observedHash: stateHash,
+      status: base.portfolio.brokerState.reconciliation.status,
+      discrepancies: base.portfolio.brokerState.reconciliation.discrepancies,
+      reconciledAt: base.portfolio.brokerState.reconciliation.reconciledAt,
+    }
+    void heldShares
+    return Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        concurrentDisjointPositions: true,
+        brokerState: {
+          ...brokerStateBase,
+          reconciliation: {
+            ...base.portfolio.brokerState.reconciliation,
+            expectedHash: stateHash,
+            observedHash: stateHash,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(reconMaterial)),
+          },
+        },
+      }),
+    )
+  }
+
+  // Exact 1-share remaining open risk -> MUST admit AAPL and size exact 1 share in BOTH compileJevEntry and durable validation!
+  const oneShareObs = Result.getOrThrow(
+    makeJevObservation({
+      ...base.input,
+      portfolio: makePortfolioWithRemainingRisk(aaplPerShareRiskMicros),
+      snapshot: cut,
+    }),
+  )
+  const oneShareEv = nativeJevDecisionEvidence({ observation: oneShareObs, protocol: decodedV52 })
+  const oneShareTarget = Result.getOrThrow(decideJevEntry(oneShareEv))
+  expect(oneShareTarget.selectedSymbols).toEqual(['AAPL'])
+  const compiled = Result.getOrThrow(compileJevEntry(oneShareTarget, cut, cut))
+  expect(compiled.maximumBuyQuantityAtoms['AAPL']).toBe('1000000000')
+  const reproduced = Result.getOrThrow(
+    maximumFundedBuyQuantities({
+      plans: oneShareTarget.exitPolicy.plans,
+      askPriceMicros: compiled.askPriceMicros,
+      targetWeights: Object.fromEntries(
+        Object.entries(oneShareTarget.targetWeights).map(([sym, w]) => [sym, Math.max(0, w)]),
+      ),
+      capitalMicros: base.portfolio.brokerState.account.equityMicros,
+      precision: decodedV52.executionModel.precision,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(reproduced['AAPL']).toBe('1000000000')
+
+  // Remaining open risk 1 micro short of 1 share -> MUST reject cleanly (0 whole shares affordable).
+  const zeroShareObs = Result.getOrThrow(
+    makeJevObservation({
+      ...base.input,
+      portfolio: makePortfolioWithRemainingRisk(aaplPerShareRiskMicros - 1n),
+      snapshot: cut,
+    }),
+  )
+  const zeroShareEv = nativeJevDecisionEvidence({ observation: zeroShareObs, protocol: decodedV52 })
+  const zeroShareTarget = Result.getOrThrow(decideJevEntry(zeroShareEv))
+  expect(zeroShareTarget.selectedSymbols).toEqual([])
 })

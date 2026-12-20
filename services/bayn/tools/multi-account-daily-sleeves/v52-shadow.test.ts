@@ -375,3 +375,50 @@ test('measureV52Shadow and learnV52Shadow evaluate generalized v52 gates with MU
   expect(learned!.report.evaluationScope).toBe('observed-control-episode-filter-only')
   expect(learned!.report.simulatesMultiSlotConcurrency).toBe(false)
 })
+
+test('measureV52Shadow evaluates RR_EXCLUDED using pre-selection planEntryLimitMicros instead of post-selection order limit', () => {
+  const { session, decisions } = buildSession()
+  // e1 has stop=99.50, target=100.12 (target=+12bp >= 10bp, R:R ~2180 bps < 2500 bps -> ADMITTED when planEntryLimit=100.00).
+  // Suppose post-selection order limit shifted to 99.95 (reward=0.17, risk=0.45 => ~3400 bps -> inside [2500, 5000) dead zone!).
+  // With planEntryLimitMicros='100000000' present, v52Shadow MUST use 100.00 (ADMIT), not 99.95 (FALSE SKIP).
+  const adjustedSession: AuditSession = {
+    ...session,
+    entries: session.entries.map((entry) =>
+      entry.id === 'e1' ? { ...entry, planEntryLimitMicros: '100000000' } : entry,
+    ),
+    orders: session.orders.map((order) => (order.id === 'o1-in' ? { ...order, limitMicros: '99950000' } : order)),
+  }
+  const episodes: ClosedEpisode[] = []
+  analyzeProfitability({ schemaVersion: 'bayn.live-profitability-evidence.v3', sessions: [adjustedSession] }, (ep) =>
+    episodes.push(ep),
+  )
+  const available = new Map(adjustedSession.fills.map((f) => [f.id, f.at]))
+  const day = measureV52Shadow('acct-1', adjustedSession, episodes, {
+    strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+    available,
+    decisions,
+    nextOpen,
+  })
+  expect(day).not.toBeNull()
+  // Base fixture already has 1 RR_EXCLUDED episode (e3); e1 stays admitted via planEntryLimitMicros=100.00.
+  expect(day!.byGate.find((g) => g.gate === 'RR_EXCLUDED')?.count).toBe(1)
+  expect(day!.morningWindow.retainedEntries).toBe(2)
+
+  // Confirm without planEntryLimitMicros (legacy fallback to order.limitMicros=99.95) e1 is falsely RR_EXCLUDED:
+  const legacySession: AuditSession = {
+    ...adjustedSession,
+    entries: adjustedSession.entries.map(({ planEntryLimitMicros: _omitted, ...rest }) => rest),
+  }
+  const legacyEpisodes: ClosedEpisode[] = []
+  analyzeProfitability({ schemaVersion: 'bayn.live-profitability-evidence.v3', sessions: [legacySession] }, (ep) =>
+    legacyEpisodes.push(ep),
+  )
+  const legacyDay = measureV52Shadow('acct-1', legacySession, legacyEpisodes, {
+    strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+    available,
+    decisions,
+    nextOpen,
+  })
+  expect(legacyDay!.byGate.find((g) => g.gate === 'RR_EXCLUDED')?.count).toBe(2)
+  expect(legacyDay!.morningWindow.retainedEntries).toBe(1)
+})

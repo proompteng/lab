@@ -293,11 +293,13 @@ export const measureV52Shadow = (
 
       const entryOrder = orders.find((o) => o.id === first.orderId)
       const entryLimitMicros =
-        entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
-          ? BigInt(entryOrder.limitMicros)
-          : entry.referenceMicros !== null
-            ? BigInt(entry.referenceMicros)
-            : null
+        entry.planEntryLimitMicros !== null && entry.planEntryLimitMicros !== undefined
+          ? BigInt(entry.planEntryLimitMicros)
+          : entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
+            ? BigInt(entryOrder.limitMicros)
+            : entry.referenceMicros !== null
+              ? BigInt(entry.referenceMicros)
+              : null
       const { stopMicros, targetMicros } = initialProtectiveTerms(orders, id, side)
       if (entryLimitMicros !== null && stopMicros !== null && targetMicros !== null) {
         const payoffs = evaluateModeledRewardRiskPayoffs({

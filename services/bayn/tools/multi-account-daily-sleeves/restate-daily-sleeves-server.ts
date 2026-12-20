@@ -49,6 +49,7 @@ import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-accou
 import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
 import { shadowAuditQuotes, shadowIndications, shadowQuotes } from './intraday-shadow/quotes'
 import { makeIntradayShadow } from './intraday-shadow/runtime'
+import { runMacroSwingGrowthShadow } from './macro-swing-growth-shadow'
 import { dailyScorecard } from './paper-results'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -194,6 +195,15 @@ const makeLiveDailySleevesRuntime = (accounts: {
       await rm(dir, { recursive: true, force: true })
     }
   },
+  runSwingGrowth: async (signal): Promise<SleeveReceiptRecord> => {
+    const ranAt = new Date().toISOString()
+    try {
+      const receipt = await runWithLayer(runMacroSwingGrowthShadow(), signal)
+      return { ok: true, phase: 'completed', ranAt, receipt }
+    } catch (cause) {
+      return { ok: false, phase: 'failed', ranAt, error: formatError(cause) }
+    }
+  },
   canary: {
     observeExecution: (binding, signal): Promise<PaperExecutionObservation> =>
       runWithLayer(readPaperExecution('CANARY', accounts.macroCanaryAccountId, binding), signal),
@@ -208,6 +218,9 @@ const makeLiveDailySleevesRuntime = (accounts: {
               '--confirm-paper-account',
               accounts.macroCanaryAccountId,
               ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+              '--catchup-unfilled-buys',
+              '--collar-bps',
+              '50',
               '--capital-budget-usd',
               sleeveBudgetUsd,
               '--output',
@@ -262,6 +275,9 @@ const makeLiveDailySleevesRuntime = (accounts: {
               '--confirm-paper-account',
               accounts.macroCoreAccountId,
               ...(bootstrapEmptyBook ? ['--bootstrap-empty-book'] : []),
+              '--catchup-unfilled-buys',
+              '--collar-bps',
+              '50',
               '--exclude-symbols',
               '',
               '--capital-budget-usd',
