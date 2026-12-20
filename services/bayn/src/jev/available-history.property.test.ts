@@ -12,7 +12,7 @@ import { decideJevEntry } from './decision'
 import { JevBatchPlanVersion } from './batch'
 import { makeJevObservation } from './observation'
 import { makeJevEntryQuery } from './observation-query'
-import { defaultJevProtocolDocument } from './protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV50Document } from './protocol'
 import { jevSignalFor, makeJevTradingSignalBatch, makeJevTradingSignalRequest } from './trading-signals'
 import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
@@ -28,7 +28,7 @@ const iso = (ms: number) => new Date(ms).toISOString()
 
 test('property: supported atomic judgments control entry within the unchanged allocation cap', () => {
   const fixture = nativeJevFixture(undefined, undefined, 'jev-native-test', {
-    ...defaultJevProtocolDocument,
+    ...retainedJevProtocolV50Document,
     candidateSymbols: ['AAPL'],
   })
   const observation = fixture.observation.payload

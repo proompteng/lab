@@ -19,7 +19,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { retainedJevProtocolV50Document } from '../jev/protocol'
 import { compileJevEntry } from '../jev/runtime'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
@@ -1195,7 +1195,7 @@ describe('frozen replay fresh-anchor candidate control (SHA-256 45e08ae2)', () =
         JevPurpose.Entry,
         atNoon,
         replayAccountId,
-        defaultJevProtocolDocument,
+        retainedJevProtocolV50Document,
         hex('8'),
         { AAPL: 0.02, AMZN: 0.01 },
         calendar,

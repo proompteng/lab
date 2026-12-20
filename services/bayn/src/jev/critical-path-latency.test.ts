@@ -37,6 +37,7 @@ import {
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { ownJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
+import { retainedJevProtocolV50Document } from './protocol'
 import { JevResolutionStatus, decodeJevResolution, isVerifiedJevResolution, makeJevResolution } from './resolution'
 import {
   RiskParitySide,
@@ -81,7 +82,7 @@ const noFundedChartResponse = (request: JevRequest) => ({
 })
 
 const buildV50Batch = () => {
-  const fx = nativeJevFixture(JevPurpose.Entry, atIso)
+  const fx = nativeJevFixture(JevPurpose.Entry, atIso, undefined, retainedJevProtocolV50Document)
   const source = Result.getOrThrow(ownJevObservation(fx.observation.payload))
   const expiresAt = utcInstantFromEpochMillis(atMs + fx.protocol.inferenceValidityMs)
   const batch = Result.getOrThrow(prepareJevTradingSignalBatch(source, expiresAt, JevBatchPlanVersion.V8))

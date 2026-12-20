@@ -33,6 +33,7 @@ import {
   defaultJevProtocolDocument,
   retainedJevProtocolV46Document,
   retainedJevProtocolV40Document,
+  retainedJevProtocolV50Document,
   type JevProtocol,
 } from './protocol'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
@@ -475,6 +476,7 @@ export const jevObservationForSnapshot = (
   snapshot: VerifiedStrategyMarketSnapshot,
   equityProtocol:
     | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV50Document
     | typeof retainedJevProtocolV46Document = defaultJevProtocolDocument,
 ) =>
   Result.gen(function* () {

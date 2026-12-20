@@ -202,7 +202,7 @@ test('both arms retain every identical current native opportunity, abstention an
   ])
   expect(reports[0]?.metrics.knownInferenceCostMicros).toBe('30000')
   expect(reports[0]?.ledger.positions).toEqual([])
-  expect(reports[0]?.trades[0]?.result.requestedEntryQuantityAtoms).toBe('199000000000')
+  expect(reports[0]?.trades[0]?.result.requestedEntryQuantityAtoms).toBe('399000000000')
   expect(Result.getOrThrow(validateCapitalPopulation(opps, terms))).toBe(
     Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument)),
   )
@@ -381,7 +381,7 @@ test('capital comparisons preserve v49 populations and reject mixed v49 and v50 
 test('uncertain proposal judgments stay outside both funded populations', () => {
   const opp = opportunity(0, true, 0.6)
   const [baseline, candidate] = evaluate([opp])
-  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v50')
+  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v52')
   expect(defaultJevProtocolDocument.entrySelectionPolicy).toBe('source-anchored-proposal-judgments')
   expect(baseline?.metrics.filledEntries).toBe(0)
   expect(candidate?.metrics.filledEntries).toBe(0)
@@ -471,8 +471,9 @@ test('verified equity and crypto archive cursors carry one cash ledger across ma
       },
     ),
   )
+  const v46Fixture = nativeJevFixture(undefined, undefined, undefined, retainedJevProtocolV46Document)
   const query = {
-    ...fixture.query,
+    ...v46Fixture.query,
     calendar,
     sessionDate: '2026-10-12' as const,
     observedAt: new Date(equityAt - 100).toISOString(),
@@ -481,7 +482,7 @@ test('verified equity and crypto archive cursors carry one cash ledger across ma
   }
   const equitySnapshot = streamingFixtureFromRaw(
     makeIntradayMomentumTestSnapshot(
-      fixture.protocol,
+      retainedJevProtocolV46Document,
       { ...query, archiveWatermarks: streamingFixture().archive.manifest.archiveWatermarks },
       { AAPL: 0.02 },
     ),

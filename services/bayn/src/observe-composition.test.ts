@@ -14,7 +14,7 @@ import {
   constructExecutionDecision as buildExecutionDecision,
   constructObserveShadowDecision as buildObserveShadowDecision,
 } from './shadow-decision'
-import { type StrategyRuntime } from './strategy'
+import { makeJevStrategyRuntime, type StrategyRuntime } from './strategy'
 import {
   AssetClass,
   OrderClass,
@@ -40,7 +40,6 @@ import { BrokerMutationError, MutationFailure } from './broker/alpaca-mutations/
 import { advancePositionProtection } from './observe-composition/position-protection-interpreter'
 import { IntradayAlphaPhase } from './strategy/intraday-alpha/constants'
 import { withProviderSessions } from './testing/market-calendar-fixture'
-import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets'
 import { CandidateObservationStore } from './observe-composition/candidate-observation'
 import { streamingFixtureFromRaw, fixtureStreamingReference } from './testing/streaming-market-fixture'
 import { describe, expect, spyOn, test } from 'bun:test'
@@ -70,7 +69,7 @@ import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './jev/portfoli
 import { JevExitReason, jevMaximumHoldDueAt } from './jev/exit'
 import { nativeJevBatchResult, nativeJevDecisionEvidence } from './jev/native.test-support'
 import { makeJevDefinition } from './jev/decision'
-import { jevBehaviorHash } from './jev/protocol'
+import { decodeJevProtocol, jevBehaviorHash, retainedJevProtocolV50Document } from './jev/protocol'
 import type { CycleDecisionDocument } from './shadow-decision-contract'
 import { CycleDecisionBuildError, CycleRunnerError } from './cycle/runner/model'
 import { runAutonomousCyclePass } from './cycle/runner/program'
@@ -246,8 +245,8 @@ const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, stric
 
 const generationHash = 'a'.repeat(64)
 const accountingHash = 'b'.repeat(64)
-const reconciledAt = '2026-09-04T16:44:59.000Z'
-const evaluatedAt = '2026-09-04T16:45:02.000Z'
+const reconciledAt = '2026-09-04T14:44:59.000Z'
+const evaluatedAt = '2026-09-04T14:45:02.000Z'
 
 const unusedAuthority = Effect.die(new Error('fixture must not read or change authority'))
 const unusedAuthorityStore: AuthorityGenerationStoreShape = {
@@ -2467,7 +2466,7 @@ describe('OBSERVE runtime composition', () => {
                     ).snapshot
                     return Effect.succeed(
                       mode === 'mismatched-window'
-                        ? { ...loaded, manifest: { ...loaded.manifest, rangeEndAt: '2026-09-04T16:44:00.000Z' } }
+                        ? { ...loaded, manifest: { ...loaded.manifest, rangeEndAt: '2026-09-04T14:44:00.000Z' } }
                         : loaded,
                     )
                   }),
@@ -2483,7 +2482,7 @@ describe('OBSERVE runtime composition', () => {
                     calls.window += 1
                     return mode === 'window-failure'
                       ? Effect.fail(databaseFailure)
-                      : Effect.succeed(mode === 'consumed' ? Option.some('2026-09-04T16:45:00.000Z') : Option.none())
+                      : Effect.succeed(mode === 'consumed' ? Option.some('2026-09-04T14:45:00.000Z') : Option.none())
                   }),
               }),
               Effect.provideService(JevBatchStore, {
@@ -3109,10 +3108,10 @@ describe('OBSERVE runtime composition', () => {
   })
 
   test('completes PAPER only after every intent is filled and a later exact reconciliation closes unknowns', () => {
-    const intentUpdatedAt = '2026-09-04T16:45:03.000Z'
+    const intentUpdatedAt = '2026-09-04T14:45:03.000Z'
     const laterReconciliation = {
       status: ReconciliationStatus.Exact,
-      reconciledAt: '2026-09-04T16:45:04.000Z',
+      reconciledAt: '2026-09-04T14:45:04.000Z',
       accountingExact: true,
       unknownMutationCount: 0,
       unknownOrderCount: 0,
@@ -3264,13 +3263,13 @@ describe('OBSERVE runtime composition', () => {
             state: IntentState.Terminal,
             terminalOutcome: TerminalOutcome.Canceled,
             terminalDisposition: 'BENIGN_ZERO_FILL_LIMIT',
-            updatedAt: '2026-09-04T16:45:03.000Z',
-            latestMutationAt: '2026-09-04T16:45:03.000Z',
+            updatedAt: '2026-09-04T14:45:03.000Z',
+            latestMutationAt: '2026-09-04T14:45:03.000Z',
           },
         ],
         {
           status: ReconciliationStatus.Exact,
-          reconciledAt: '2026-09-04T16:45:04.000Z',
+          reconciledAt: '2026-09-04T14:45:04.000Z',
           accountingExact: true,
           unknownMutationCount: 0,
           unknownOrderCount: 0,
@@ -3311,7 +3310,7 @@ describe('OBSERVE runtime composition', () => {
   })
 
   test('uses the persisted reconciliation time when completing an already-flat cycle', () => {
-    const reconciliationCompletedAt = '2026-09-04T16:45:04.000Z'
+    const reconciliationCompletedAt = '2026-09-04T14:45:04.000Z'
     const flatReconciliation = reconciliationResultAt(reconciliationCompletedAt)
 
     expect(decideReconciledExecutionCycleCompletion(flatReconciliation)).toEqual({
@@ -4384,9 +4383,10 @@ describe('OBSERVE runtime composition', () => {
   ])('closes reconciled IWM holdings when archive evidence is unavailable: %s', async (archiveFailure) => {
     const fixture = await executionLifecycleFixture()
     const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.boundCycle.window.executionCloseAt) - 239_000)
+    const closeSymbol = fixture.intent.symbol
     const position: Position = heldPosition({
       costBasisMicros: '3400000000',
-      symbol: 'IWM',
+      symbol: closeSymbol,
       quantityAtoms: '34000000000',
       marketValueMicros: '3400000000',
       observedAt,
@@ -4429,12 +4429,12 @@ describe('OBSERVE runtime composition', () => {
     expect(Result.isFailure(makeExecutionDecisionDocument({ ...closeMaterial, closeLimitSlippageBps: 11 }))).toBeTrue()
     expect(close.bindings.executionMarketData).toMatchObject({
       schemaVersion: 'bayn.reconciled-position-liquidation-binding.v1',
-      symbols: ['IWM'],
-      positions: [{ symbol: 'IWM', quantityAtoms: '34000000000' }],
+      symbols: [closeSymbol],
+      positions: [{ symbol: closeSymbol, quantityAtoms: '34000000000' }],
     })
     expect(close.targetPlan.intentTargets).toMatchObject([
       {
-        symbol: 'IWM',
+        symbol: closeSymbol,
         side: OrderSide.Sell,
         quantityAtoms: '34000000000',
         orderType: OrderType.Limit,
@@ -4461,7 +4461,7 @@ describe('OBSERVE runtime composition', () => {
       close.contentHash,
     )
     expect(residual.targetPlan.intentTargets).toMatchObject([
-      { symbol: 'IWM', side: OrderSide.Sell, quantityAtoms: '1000000000' },
+      { symbol: closeSymbol, side: OrderSide.Sell, quantityAtoms: '1000000000' },
     ])
     expect(residual.orderedIntentIds).not.toEqual(close.orderedIntentIds)
     const fractional = await buildClose(
@@ -4473,7 +4473,7 @@ describe('OBSERVE runtime composition', () => {
       residual.contentHash,
     )
     expect(fractional.targetPlan.intentTargets).toMatchObject([
-      { symbol: 'IWM', side: OrderSide.Sell, quantityAtoms: '500000000' },
+      { symbol: closeSymbol, side: OrderSide.Sell, quantityAtoms: '500000000' },
     ])
 
     for (const reason of ['identity', 'ordering', 'hash', 'lineage', 'rows', 'coverage'] as const) {
@@ -4526,7 +4526,7 @@ describe('OBSERVE runtime composition', () => {
           yield* TestClock.setTime(startedAt)
           const reading = yield* Deferred.make<void>()
           const reconciliationAt = (observedAt: string) =>
-            reconciliationResultAt(observedAt, 0, 0, [heldPosition({ symbol: 'IWM', observedAt })])
+            reconciliationResultAt(observedAt, 0, 0, [heldPosition({ symbol: fixture.intent.symbol, observedAt })])
           const reconcile = Effect.gen(function* () {
             yield* Effect.sleep(Duration.millis(reconciliationMs))
             reconciliations += 1
@@ -4718,22 +4718,80 @@ describe('OBSERVE runtime composition', () => {
       maxBrokerStateAgeMs: 3_600_000,
       maxMarketDataAgeMs: 3_600_000,
     }))
-    const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.submissionCutoffAt) + 1_000)
-    const closeSubmitCutoffAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 30_000)
-    const closeExpiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + 60_000)
-    const positions = ['AMD', fixture.intent.symbol].map((symbol) => heldPosition({ symbol, observedAt }))
-    const currentReconciliation = reconciliationResultAt(observedAt, 0, 0, positions)
+    const v50Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV50Document))
+    const v50Strategy = makeJevStrategyRuntime(v50Protocol, {
+      ...fixtureRuntime.provenance,
+      strategy: {
+        ...fixtureRuntime.provenance.strategy,
+        parameterSchemaVersion: v50Protocol.schemaVersion,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(v50Protocol)),
+      },
+    })
+    const v50ProtocolHash = makeStrategyProtocolHash(v50Strategy.provenance.strategy)
+    const v50ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(v50Protocol.executionModel))
+    const v50Identity = Result.getOrThrow(
+      makeCycleIdentity({
+        schemaVersion: 'bayn.autonomous-cycle-identity.v4',
+        entryAttemptOrdinal: 1,
+        strategyName: v50Strategy.definition.name,
+        qualificationRunId: generationHash,
+        strategyProtocolHash: v50ProtocolHash,
+        accountId,
+        executionSessionDate: executionDate,
+        executionCalendarSchemaVersion: executionCalendar.executionCalendarSchemaVersion,
+        executionCalendarSource: executionCalendar.executionCalendarSource,
+        executionCalendarHash: executionCalendar.executionCalendarHash,
+        executionPolicy: v50ExecutionPolicy,
+      }),
+    )
+    const v50Window = Result.getOrThrow(makeIntradayCycleWindow(executionCalendar, v50ExecutionPolicy))
+    const v50BoundCycle = decodeFixtureCycle({
+      ...Result.getOrThrow(makeCycleDraft(v50Identity, v50Window)),
+      state: CycleState.Active,
+      bindings: fixture.boundCycle.bindings,
+      stateVersion: fixture.boundCycle.stateVersion,
+      createdAt: fixture.boundCycle.createdAt,
+      updatedAt: fixture.boundCycle.updatedAt,
+    })
+    const v50ObservedAt = utcInstantFromEpochMillis(Date.parse(v50Window.submissionCutoffAt) + 1_000)
+    const v50CloseSubmitCutoffAt = utcInstantFromEpochMillis(Date.parse(v50ObservedAt) + 30_000)
+    const v50CloseExpiresAt = utcInstantFromEpochMillis(Date.parse(v50ObservedAt) + 60_000)
+    const v50Positions = ['AMD', fixture.intent.symbol].map((symbol) =>
+      heldPosition({ symbol, observedAt: v50ObservedAt }),
+    )
+    const v50Reconciliation = reconciliationResultAt(v50ObservedAt, 0, 0, v50Positions)
+    const v50EntryDocument =
+      fixture.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7'
+        ? {
+            ...fixture.document,
+            strategyDecision: {
+              ...fixture.document.strategyDecision,
+              evidence: {
+                ...fixture.document.strategyDecision.evidence,
+                observation: {
+                  ...fixture.document.strategyDecision.evidence.observation,
+                  protocol: v50Protocol,
+                },
+              },
+            },
+          }
+        : fixture.document
     const close = await Effect.runPromise(
       Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(observedAt))
+        yield* TestClock.setTime(Date.parse(v50ObservedAt))
         return (yield* prepareClosingExecutionCycleDecision({
-          input: fixture.input,
-          preparation: fixture.preparation,
+          input: { ...fixture.input, strategy: v50Strategy },
+          preparation: {
+            ...fixture.preparation,
+            strategyProtocolHash: v50ProtocolHash,
+            executionModel: v50Protocol.executionModel,
+            executionPolicy: v50ExecutionPolicy,
+          },
           policy: fixture.policy,
-          cycle: fixture.boundCycle,
-          entryDocument: fixture.document,
-          reconcile: Effect.succeed(currentReconciliation),
-          closeExpiresAt,
+          cycle: v50BoundCycle,
+          entryDocument: v50EntryDocument,
+          reconcile: Effect.succeed(v50Reconciliation),
+          closeExpiresAt: v50CloseExpiresAt,
         })).document
       }).pipe(
         Effect.provideService(BrokerRead, decisionBrokerRead(calendarRead([]))),
@@ -4793,10 +4851,10 @@ describe('OBSERVE runtime composition', () => {
       requestId: 'multi-symbol-close-rejected-request',
       responseStatus: 422,
       responseContentHash: 'c'.repeat(64),
-      occurredAt: observedAt,
+      occurredAt: v50ObservedAt,
     }
     const records = new Map<string, StoredIntent>([
-      [firstIntent.intentId, storedIntent(firstIntent, IntentState.Terminal, observedAt, TerminalOutcome.Rejected)],
+      [firstIntent.intentId, storedIntent(firstIntent, IntentState.Terminal, v50ObservedAt, TerminalOutcome.Rejected)],
       [
         secondIntent.intentId,
         {
@@ -4815,22 +4873,23 @@ describe('OBSERVE runtime composition', () => {
     ])
     const restrictions: string[] = []
     const step = await prepareStoredExecutionStep(
-      fixture,
+      { ...fixture, boundCycle: v50BoundCycle },
       records.get(firstIntent.intentId) as StoredIntent,
       rejected,
-      observedAt,
+      v50ObservedAt,
       {
         onRestriction: (reason) => restrictions.push(reason),
         input: {
           ...fixture.input,
+          strategy: v50Strategy,
           mutationPhase: 'CLOSE',
-          executionCycleCloseSubmitCutoffAt: closeSubmitCutoffAt,
-          executionCycleCloseExpiresAt: closeExpiresAt,
+          executionCycleCloseSubmitCutoffAt: v50CloseSubmitCutoffAt,
+          executionCycleCloseExpiresAt: v50CloseExpiresAt,
         },
         records,
         latestSubmits,
         document: close,
-        reconciledPositions: positions,
+        reconciledPositions: v50Positions,
       },
     )
 
@@ -4838,8 +4897,8 @@ describe('OBSERVE runtime composition', () => {
       _tag: 'Execute',
       action: 'SUBMIT',
       intentId: secondIntent.intentId,
-      observedAt,
-      submitExpiresAt: closeSubmitCutoffAt,
+      observedAt: v50ObservedAt,
+      submitExpiresAt: v50CloseSubmitCutoffAt,
     })
     expect(restrictions).toHaveLength(1)
   })
@@ -4996,7 +5055,7 @@ describe('OBSERVE runtime composition', () => {
       expect(prepared.success.executionPolicy).toMatchObject({
         schemaVersion: 'bayn.autonomous-cycle-execution-policy.v3',
         warmupAfterOpenMs: 0,
-        submissionCutoffBeforeCloseMs: 300_000,
+        submissionCutoffBeforeCloseMs: fixtureProtocol.entryCutoffMinutesBeforeClose * 60_000,
       })
     }
 
@@ -5079,6 +5138,7 @@ describe('OBSERVE runtime composition', () => {
       readonly refreshedAgeMs?: number
       readonly initialAgeMs?: number
       readonly pricingAskIncrease?: number
+      readonly pricingWideSpreadTradeDelta?: number
       readonly pricingReadDelayMs?: number
       readonly pricingSnapshotDelayMs?: number
       readonly brokerMaximumAgeMs?: number
@@ -5098,6 +5158,7 @@ describe('OBSERVE runtime composition', () => {
     }
     const events: string[] = []
     const snapshotRequests: IntradaySnapshotRequest[] = []
+    let signalNvdaClose: number | undefined
     let refreshes = 0
     let refreshed: ReconciliationPassResult | undefined
     let reconciliationReads = 0
@@ -5208,12 +5269,53 @@ describe('OBSERVE runtime composition', () => {
               Effect.gen(function* () {
                 events.push(query.purpose === IntradaySnapshotPurpose.EntryPricing ? 'pricing' : 'signal')
                 snapshotRequests.push({ ...query, archiveWatermarks: [] })
-                const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+                const snapshot =
+                  options.pricingWideSpreadTradeDelta !== undefined &&
+                  query.purpose !== IntradaySnapshotPurpose.EntryPricing
+                    ? streamingFixtureFromRaw(
+                        makeIntradayMomentumTestSnapshot(
+                          currentIntradayProtocol,
+                          { ...query, archiveWatermarks: [] },
+                          {},
+                          100,
+                        ),
+                        query,
+                      ).snapshot
+                    : yield* fixture.input.intradayMarketData.loadSnapshot(query)
+                if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) {
+                  signalNvdaClose = snapshot.bars
+                    .filter((bar) => bar.symbol === 'NVDA')
+                    .toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+                    .at(-1)?.close
+                }
                 if (query.purpose === IntradaySnapshotPurpose.EntryPricing)
                   yield* TestClock.adjust(options.pricingSnapshotDelayMs ?? 0)
-                if (query.purpose !== IntradaySnapshotPurpose.EntryPricing || options.pricingAskIncrease === undefined)
+                if (
+                  query.purpose !== IntradaySnapshotPurpose.EntryPricing ||
+                  (options.pricingAskIncrease === undefined && options.pricingWideSpreadTradeDelta === undefined)
+                )
                   return snapshot
-                const increase = options.pricingAskIncrease
+                if (options.pricingWideSpreadTradeDelta !== undefined) {
+                  const delta = options.pricingWideSpreadTradeDelta
+                  const nvdaClose = signalNvdaClose ?? 100
+                  const tradePrice = Number((nvdaClose * (1 + delta)).toFixed(2))
+                  return streamingFixtureFromRaw(
+                    {
+                      ...snapshot,
+                      quotes: snapshot.quotes.map((quote) =>
+                        quote.symbol === 'NVDA'
+                          ? {
+                              ...quote,
+                              bidPrice: Number((tradePrice * 0.995).toFixed(2)),
+                              askPrice: Number((tradePrice * 1.005).toFixed(2)),
+                            }
+                          : quote,
+                      ),
+                    },
+                    query,
+                  ).snapshot
+                }
+                const increase = options.pricingAskIncrease!
                 return streamingFixtureFromRaw(
                   {
                     ...snapshot,
@@ -5344,13 +5446,35 @@ describe('OBSERVE runtime composition', () => {
     expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
   })
 
+  test('trade-anchored wide-IEX entry sets entryLimitSlippageBps to 0 so anchored +5bp limit is never double-offset', async () => {
+    const result = await buildEntryWithHeadroom({ brokerMaximumAgeMs: 40_000, pricingWideSpreadTradeDelta: 0 })
+    if (Exit.isFailure(result.exit)) throw Cause.squash(result.exit.cause)
+    const document = result.exit.value
+    const entry = document.strategyDecision
+    if (entry?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('expected funded Jev entry')
+    const plan = entry.exitPolicy.plans['NVDA']
+    const risk = document.deltaRisk[0]
+    if (
+      plan === undefined ||
+      plan.levels.schemaVersion !== 'bayn.jev-strategy-exit-plan.v4' ||
+      risk?.facts === undefined
+    )
+      throw new Error('expected complete long risk binding')
+    expect(risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(document.entryLimitSlippageBps).toBe(0)
+    expect(risk.limitPriceMicros).toBe(risk.facts.state.referencePriceMicros)
+    expect(risk.facts.state.expectedExecutionPriceMicros).toBe(risk.facts.state.referencePriceMicros)
+    expect(BigInt(risk.limitPriceMicros)).toBeLessThan(BigInt(plan.levels.maximumEntryPriceMicros))
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
+  })
+
   test('Jev pricing follows committed refresh and uses current risk with immutable model evidence', async () => {
     const result = await buildEntryWithHeadroom({ brokerMaximumAgeMs: 40_000 })
     if (Exit.isFailure(result.exit)) throw Cause.squash(result.exit.cause)
     const document = result.exit.value
     expect(result.events).toEqual(['signal', 'inference-committed', 'refresh-start', 'refresh-committed', 'pricing'])
     expect(result.refreshes).toBe(1)
-    expect(result.snapshotRequests[1]?.observedAt).toBe('2026-09-04T16:45:04.000Z')
+    expect(result.snapshotRequests[1]?.observedAt).toBe('2026-09-04T14:45:04.000Z')
     expect(document.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (document.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('expected Jev entry')
     expect(
@@ -5359,10 +5483,10 @@ describe('OBSERVE runtime composition', () => {
     expect(document.deltaRisk[0]?.facts?.state.account).toEqual(result.refreshed?.brokerState.account)
     expect(document.deltaRisk[0]?.facts?.state.dailyTradedNotionalMicros).toBe('1000000')
     expect(document.deltaRisk[0]?.facts?.state.entryQuote).toEqual({
-      eventAt: '2026-09-04T16:45:03.000Z',
+      eventAt: '2026-09-04T14:45:03.000Z',
       maximumAgeMs: 10_000,
     })
-    expect(document.deltaRisk[0]?.evaluation.decision.expiresAt).toBe('2026-09-04T16:45:13.000Z')
+    expect(document.deltaRisk[0]?.evaluation.decision.expiresAt).toBe('2026-09-04T14:45:13.000Z')
   })
 
   test.each([2_000, 3_000])(
@@ -5766,7 +5890,7 @@ describe('OBSERVE runtime composition', () => {
     const fixture = await executionLifecycleFixture()
     expect(fixture.snapshotRequests).toHaveLength(2)
     expect(fixture.snapshotRequests[0]).toMatchObject({
-      symbols: [...equityMarketProfile.candidateSymbols, 'SPY'].sort(),
+      symbols: [...fixtureProtocol.candidateSymbols, 'SPY'].sort(),
     })
     expect(fixture.snapshotRequests[1]).toMatchObject({
       symbols: ['NVDA'],
@@ -5779,7 +5903,7 @@ describe('OBSERVE runtime composition', () => {
         strategyName: 'jev',
         accountId,
         cycleId: cycle.identity.cycleId,
-        decisionMarketData: { symbols: [...equityMarketProfile.candidateSymbols, 'SPY'].sort() },
+        decisionMarketData: { symbols: [...fixtureProtocol.candidateSymbols, 'SPY'].sort() },
         executionMarketData: { symbols: ['NVDA'], purpose: IntradaySnapshotPurpose.EntryPricing },
       },
       strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', selectedSymbols: ['NVDA'] },
@@ -5813,6 +5937,15 @@ describe('OBSERVE runtime composition', () => {
 
   test.each(['AMD', 'TSLA'])('rejects a fresh Jev entry while a reconciled %s holding exists', async (symbol) => {
     const fixture = await executionLifecycleFixture()
+    const v50Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV50Document))
+    const v50Strategy = makeJevStrategyRuntime(v50Protocol, {
+      ...fixtureRuntime.provenance,
+      strategy: {
+        ...fixtureRuntime.provenance.strategy,
+        parameterSchemaVersion: v50Protocol.schemaVersion,
+        parameterHash: Result.getOrThrow(canonicalHashV1Result(v50Protocol)),
+      },
+    })
     const position: Position = heldPosition({
       costBasisMicros: '10000000',
       symbol,
@@ -5829,7 +5962,7 @@ describe('OBSERVE runtime composition', () => {
           cycle,
           executionModel: fixture.preparation.executionModel,
           policy: fixture.policy,
-          strategy: fixtureRuntime,
+          strategy: v50Strategy,
           reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt, 0, 0, [position])),
           intradayMarketData: {
             ...fixture.input.intradayMarketData,
@@ -5879,8 +6012,8 @@ describe('OBSERVE runtime composition', () => {
     expect(close.bindings.executionMarketData).toMatchObject({
       schemaVersion: 'bayn.execution-market-data-binding.v3',
       purpose: IntradaySnapshotPurpose.Liquidation,
-      rangeStartAt: '2026-09-04T20:24:00.000Z',
-      rangeEndAt: '2026-09-04T20:25:00.000Z',
+      rangeStartAt: '2026-09-04T16:29:00.000Z',
+      rangeEndAt: '2026-09-04T16:30:00.000Z',
       observedAt,
     })
     const { contentHash: _hash, ...material } = close
@@ -5901,7 +6034,7 @@ describe('OBSERVE runtime composition', () => {
     }
   })
 
-  test.each([undefined, '2026-09-04T16:44:00.000Z'])(
+  test.each([undefined, '2026-09-04T14:44:00.000Z'])(
     'missing native inputs retain the earlier observed window (%s) without inference',
     async (previousWindowEndAt) => {
       const policy = await Effect.runPromise(Effect.fromResult(strategyExecutionRiskPolicy(accountId, fixtureRuntime)))
@@ -6010,7 +6143,7 @@ describe('OBSERVE runtime composition', () => {
         }).pipe(Effect.result),
       ).pipe(
         Effect.provideService(CandidateObservationStore, {
-          latestJevWindowEnd: () => Effect.succeed(Option.some('2026-09-04T16:45:00.000Z')),
+          latestJevWindowEnd: () => Effect.succeed(Option.some('2026-09-04T14:45:00.000Z')),
           record: () => Effect.die('Same-window retry must not record a new observation'),
         }),
         (program) => provideDecisionServices(program, calendarRead([])),
@@ -6021,7 +6154,7 @@ describe('OBSERVE runtime composition', () => {
     if (Result.isFailure(result))
       expect(result.failure).toMatchObject({
         _tag: 'ObserveDecisionAwaitingSignal',
-        readiness: { reason: DecisionReadinessReason.SignalWindowObserved, availableAt: '2026-09-04T16:46:02.000Z' },
+        readiness: { reason: DecisionReadinessReason.SignalWindowObserved, availableAt: '2026-09-04T14:46:02.000Z' },
       })
   })
 
@@ -6839,8 +6972,8 @@ test('persists the pricing quote event and its full freshness deadline for every
   expect(Result.isSuccess(decodeExecutionDecisionDocument(fixture.document))).toBeTrue()
   expect(fixture.document.deltaRisk.length).toBeGreaterThan(0)
   for (const risk of fixture.document.deltaRisk) {
-    expect(risk.facts?.state.entryQuote).toEqual({ eventAt: '2026-09-04T16:45:01.000Z', maximumAgeMs: 10_000 })
-    expect(risk.evaluation.decision.expiresAt).toBe('2026-09-04T16:45:11.000Z')
+    expect(risk.facts?.state.entryQuote).toEqual({ eventAt: '2026-09-04T14:45:01.000Z', maximumAgeMs: 10_000 })
+    expect(risk.evaluation.decision.expiresAt).toBe('2026-09-04T14:45:11.000Z')
     expect(risk.evaluation.input.freshUntil).toBe(risk.evaluation.decision.expiresAt)
     const facts = risk.facts
     if (facts === undefined) throw new Error('entry is missing durable risk facts')

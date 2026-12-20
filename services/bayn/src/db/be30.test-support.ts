@@ -18,7 +18,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { sourceTimestamp } from '../broker/observations'
 import type { AutonomousCycle } from '../cycle/model'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
-import { v51Be30Config } from '../execution/be30'
+import { be30Config, be30ConfigForProtocol, v51Be30Config } from '../execution/be30'
 import { reconcileBe30 } from '../execution/be30-reconciliation'
 import { makeBrokerStateCache } from '../execution/broker-state-cache'
 import {
@@ -353,6 +353,7 @@ export const verifyBe30Dispatch = ({
     }
     expect(patches).toHaveLength(0)
     expect(yield* bindings()).toBeUndefined()
+    const mismatchedConfig = be30ConfigForProtocol(fixture.protocol) === be30Config ? v51Be30Config : be30Config
     for (const override of ['config', 'command']) {
       const result = yield* Effect.result(
         advance(facts, {
@@ -361,8 +362,8 @@ export const verifyBe30Dispatch = ({
             if (!input.be30 || !program.ratchetProtectionStopOrder) throw new Error('Expected BE30 transmission')
             return program.ratchetProtectionStopOrder(
               override === 'config'
-                ? { ...input, config: v51Be30Config }
-                : { ...input, be30: { ...input.be30, limitSlippageBps: v51Be30Config.limitSlippageBps } },
+                ? { ...input, config: mismatchedConfig }
+                : { ...input, be30: { ...input.be30, limitSlippageBps: mismatchedConfig.limitSlippageBps } },
             )
           },
         }),
@@ -379,7 +380,7 @@ export const verifyBe30Dispatch = ({
     const command = yield* bindings()
     if (command === undefined) throw new Error('Missing BE30 reservation')
     expect(command.stopPriceMicros).toBe(short ? '101940000' : '100050000')
-    expect(command.stopLimitPriceMicros).toBe(short ? '101990000' : '100000000')
+    expect(command.stopLimitPriceMicros).toBe(short ? '102140000' : '99850000')
     yield* advance(facts)
     expect(patches).toHaveLength(1)
     const patch = patches[0]

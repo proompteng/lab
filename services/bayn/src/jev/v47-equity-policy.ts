@@ -26,24 +26,24 @@ import { defaultTradeAnchoredEntryPolicy, type TradeAnchoredEntryPolicy } from '
 
 export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPolicy, riskBudgetBps: 18 })
 export const v52MaximumPositions = 4 as const
-export const v52MaximumGrossWeight = 1.5
-export const v52MaximumSymbolWeight = 0.5
+export const v52MaximumGrossWeight = 1.8
+export const v52MaximumSymbolWeight = 0.8
 export const v52TargetExtensionMultiplierBps = 15_000 as const
 export const v52RiskParityPolicy = Object.freeze({
   ...defaultRiskParitySizingPolicy,
-  riskBudgetBps: 45,
-  maximumWeightBps: 5_000,
+  riskBudgetBps: 75,
+  maximumWeightBps: 8_000,
 })
 export const v52PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
   schemaVersion: 'bayn.jev-portfolio-risk-policy.v1',
   maxConcurrentPositions: v52MaximumPositions,
-  maxPortfolioGrossWeightBps: 15_000,
+  maxPortfolioGrossWeightBps: 18_000,
   maxPortfolioNetDirectionalWeightBps: 10_000,
-  maxAggregateOpenRiskBps: 180,
-  maxPerPositionWeightBps: 5_000,
+  maxAggregateOpenRiskBps: 300,
+  maxPerPositionWeightBps: 8_000,
   maxSameDirectionPerCluster: 2,
-  riskBudgetBps: 45,
-  hardHaltDrawdownBps: 180,
+  riskBudgetBps: 75,
+  hardHaltDrawdownBps: 300,
 })
 
 export const be30BufferBps = 5
@@ -59,7 +59,28 @@ export const v51IntradayExecutionModel = Object.freeze({
   }),
 })
 
-export const v52EntryCutoffMinutesBeforeClose = 240
+export const v52EntryCutoffMinutesBeforeClose = 5 as const
+export const v52EntryMaxMinutesFromOpen = 150 as const
+/**
+ * Effective equity entry cutoff for a Jev protocol on an exchange session:
+ * min(session.closeAt - entryCutoffMinutesBeforeClose, session.openAt + entryMaxMinutesFromOpen).
+ * For v52 (entryMaxMinutesFromOpen = 150, entryCutoffMinutesBeforeClose = 5):
+ * - Regular 390m day (09:30–16:00 ET): 12:00:00 ET (150m after open; 240m before close).
+ * - Shortened 210m half-day (09:30–13:00 ET, e.g. Christmas Eve / Black Friday): 12:00:00 ET
+ *   (150m after open; 60m before close — keeps the 45m hold inside the session without producing
+ *   an invalid CycleWindow where closeAt - 240m precedes openAt).
+ */
+export const jevEquityEntryCutoffMs = (
+  protocol: {
+    readonly entryCutoffMinutesBeforeClose: number
+    readonly entryMaxMinutesFromOpen?: number | undefined
+  },
+  session: { readonly openAt: string; readonly closeAt: string },
+): number => {
+  const beforeCloseMs = Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
+  if (protocol.entryMaxMinutesFromOpen === undefined) return beforeCloseMs
+  return Math.min(beforeCloseMs, Date.parse(session.openAt) + protocol.entryMaxMinutesFromOpen * 60_000)
+}
 /**
  * 17 already-streaming torghut-core-equity-v3 liquid symbols (zero symbol blacklists — MU retained,
  * 100% contiguous 1m IEX bars, 35-392 IEX trades/min, populating all 3 diversification clusters:
@@ -84,13 +105,7 @@ export const v52CandidateSymbols = Object.freeze([
   'SMH',
   'TSLA',
 ] as const)
-export const v52IntradayExecutionModel = Object.freeze({
-  ...intradayExecutionModel,
-  order: Object.freeze({
-    ...intradayExecutionModel.order,
-    submissionCutoffBeforeCloseMs: v52EntryCutoffMinutesBeforeClose * 60_000,
-  }),
-})
+export const v52IntradayExecutionModel = intradayExecutionModel
 
 export const protectiveStopLimitSlippageBps = (protocol: {
   readonly schemaVersion: string

@@ -15,7 +15,12 @@ import { makeJevTradingSignalRequest } from './trading-signals'
 import { checkProperty } from '../testing/property-test-support'
 import { maximumAllocatedBuyQuantities, maximumFundedBuyQuantities } from './entry-sizing'
 import { jevEntryEconomics, jevMaximumEntryAskMicros } from './entry-economics'
-import { defaultJevProtocolDocument, retainedJevProtocolV39Document, retainedJevProtocolV41Document } from './protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV39Document,
+  retainedJevProtocolV41Document,
+  retainedJevProtocolV50Document,
+} from './protocol'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { OrderSide, OrderType, TimeInForce } from '../execution/contracts'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
@@ -27,7 +32,7 @@ test('crypto funding binds the inference ask instead of spending the adverse-pri
   const economics = Result.getOrThrow(
     jevEntryEconomics({
       feeAt: '2026-09-04T14:15:00.000Z',
-      protocol: defaultJevProtocolDocument,
+      protocol: retainedJevProtocolV50Document,
       symbol: 'BTC/USD',
       bidMicros: 80_000_000_000n,
       askMicros: 80_000_000_000n,
@@ -320,7 +325,7 @@ test('supported atomic judgments admit a funded proposal while uncertain judgmen
 
 test('an unfunded whole-equity target abstains even when the model chooses enter', () => {
   const fixture = nativeJevFixture(JevPurpose.Entry, undefined, undefined, {
-    ...defaultJevProtocolDocument,
+    ...retainedJevProtocolV50Document,
     maximumGrossWeight: 0.000001,
     maximumSymbolWeight: 0.000001,
   })

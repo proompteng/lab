@@ -1369,7 +1369,7 @@ describe('closing market-data fallback boundaries', () => {
     )
     const extended = nativeJevFixture(
       JevPurpose.Entry,
-      at,
+      native.query.observedAt,
       accountId,
       native.protocol,
       'a'.repeat(64),

@@ -41,7 +41,7 @@ import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'
 import { evaluateJevPositionManagement } from '../jev/runtime'
 import { JevExitReason } from '../jev/exit'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { v52EquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import {
   buildMutationShadowCycleDecision,
   prepareClosingExecutionCycleDecision,
@@ -319,7 +319,7 @@ export const nativeExitPersistence = async (
                   makeIntradayMomentumTestSnapshot(
                     fixture.protocol,
                     { ...query, archiveWatermarks: [] },
-                    { AAPL: 0.08 },
+                    { AAPL: 0.1 },
                   ),
                   query,
                 ).snapshot,

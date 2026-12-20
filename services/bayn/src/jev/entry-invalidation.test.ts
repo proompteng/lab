@@ -4,6 +4,7 @@ import { Result } from 'effect'
 import { decideJevEntry } from './decision'
 import { jevEligibleEntryBoundaryCrossed, jevPendingEntryBoundaryCrossed } from './entry-invalidation'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
+import { retainedJevProtocolV50Document } from './protocol'
 import { shortNativeEntryFixture } from './short-entry.test-support'
 import { jevPricingQuery } from './runtime'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -12,8 +13,8 @@ import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 
-const long = nativeJevFixture()
-const short = Result.getOrThrow(shortNativeEntryFixture())
+const long = nativeJevFixture(undefined, undefined, undefined, retainedJevProtocolV50Document)
+const short = Result.getOrThrow(shortNativeEntryFixture(undefined, retainedJevProtocolV50Document))
 const longTarget = Result.getOrThrow(decideJevEntry(nativeJevDecisionEvidence(long)))
 
 describe.each([

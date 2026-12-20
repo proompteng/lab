@@ -25,7 +25,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation } from '../jev/observation'
 import { currentProtectionEvidenceVersion, JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { retainedJevProtocolV50Document } from '../jev/protocol'
 import { compileJevEntry } from '../jev/runtime'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
@@ -130,7 +130,7 @@ const buildNativeReplayDecision = (options: {
     JevPurpose.Entry,
     options.observedAt,
     options.accountId,
-    defaultJevProtocolDocument,
+    retainedJevProtocolV50Document,
     h({ seed: options.accountId, at: options.observedAt }),
     { AAPL: 0.02, AMZN: 0.01 },
     calendarForDate(options.sessionDate ?? '2026-12-03'),
@@ -326,7 +326,7 @@ const seedCycleAndEntry = (
       JevPurpose.Entry,
       input.createdAt,
       input.accountId,
-      defaultJevProtocolDocument,
+      retainedJevProtocolV50Document,
       h({ cycleSeed: input.cycleKey }),
       undefined,
       calendar,
@@ -370,8 +370,8 @@ const seedCycleAndEntry = (
         evidence: {
           observation: {
             protocol: {
-              schemaVersion: defaultJevProtocolDocument.schemaVersion,
-              positionPolicy: defaultJevProtocolDocument.positionPolicy,
+              schemaVersion: retainedJevProtocolV50Document.schemaVersion,
+              positionPolicy: retainedJevProtocolV50Document.positionPolicy,
             },
           },
         },

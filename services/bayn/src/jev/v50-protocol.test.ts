@@ -11,10 +11,10 @@ import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-i
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import {
   decodeJevProtocol,
-  defaultJevProtocolDocument as v50,
   jevBehaviorHash,
   jevDocumentsByVersion,
   retainedJevProtocolV49Document as v49,
+  retainedJevProtocolV50Document as v50,
 } from './protocol'
 import { shortNativeEntryFixture } from './short-entry.test-support'
 

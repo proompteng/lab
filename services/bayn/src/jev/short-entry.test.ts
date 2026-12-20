@@ -19,6 +19,7 @@ import {
   retainedJevProtocolV43Document,
   retainedJevProtocolV44Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV50Document,
   decodeJevProtocol,
   type JevProtocolMaterial,
 } from './protocol'
@@ -46,7 +47,7 @@ import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 const fixture = (
   protocol: JevProtocolMaterial = defaultJevProtocolDocument,
   supportLow = 97,
-  displayedBidQuantityAtoms: bigint | undefined = 250_000_000_000n,
+  displayedBidQuantityAtoms: bigint | undefined = 1_000_000_000_000n,
 ) => {
   const chart = Result.getOrThrow(
     makeNativeChartEvidence({
@@ -192,7 +193,9 @@ describe('native JeV equity shorts', () => {
     const fixture = Result.getOrThrow(shortNativeEntryFixture())
     expect(fixture.decision.selectedSymbols).toEqual(['AAPL'])
     expect(fixture.decision.targetWeights['AAPL']).toBeLessThan(0)
-    expect(fixture.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
+    expect(fixture.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(
+      -defaultJevProtocolDocument.maximumSymbolWeight,
+    )
     expect(fixture.decision.exitPolicy.plans['AAPL']?.schemaVersion).toBe('bayn.jev-short-funded-exit-plan.v1')
     const compiled = Result.getOrThrow(compileJevEntry(fixture.decision, fixture.snapshot, fixture.snapshot))
     expect(compiled.maximumBuyQuantityAtoms['AAPL']).toBe('0')
@@ -512,7 +515,7 @@ describe('native JeV equity shorts', () => {
     )
     const input = {
       chart,
-      protocol: defaultJevProtocolDocument,
+      protocol: retainedJevProtocolV50Document,
       bidMicros: 100_000_000n,
       askMicros: 100_010_000n,
       capitalMicros: '100000000000',
@@ -614,7 +617,7 @@ describe('native JeV equity shorts', () => {
       bidMicros: 100_000_000n,
       askMicros: 100_010_000n,
       capitalMicros: input.capitalMicros,
-      displayedBidQuantityAtoms: 250_000_000_000n,
+      displayedBidQuantityAtoms: 1_000_000_000_000n,
     }
     expect(Result.getOrThrow(mayHaveFundableShortSource(source))).toBe(true)
     const proposals = Result.getOrThrow(

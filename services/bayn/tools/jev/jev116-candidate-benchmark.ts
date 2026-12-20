@@ -42,7 +42,7 @@ import {
 import { ShortEntrySetup } from '@/src/jev/short-entry'
 import {
   decodeJevProtocol,
-  defaultJevProtocolDocument,
+  retainedJevProtocolV50Document,
   jevDocumentsByVersion,
   JevProtocolSchema,
 } from '@/src/jev/protocol'
@@ -50,7 +50,7 @@ import { hasBoxChartProtocol, hasCompositeEntryProtocol } from '@/src/jev/protoc
 import { equityMacroContext, MacroContextSchema, type MacroContext } from '@/src/jev/v47-equity-policy'
 import { Sha256Schema, strictParseOptions } from '@/src/schemas'
 
-const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV50Document))
 const neutralMacro = Result.getOrThrow(equityMacroContext([], '2026-12-18T15:30:00.000Z'))
 const zstdOpts = { params: { [constants.ZSTD_c_compressionLevel]: 1, [constants.ZSTD_c_windowLog]: 17 } }
 

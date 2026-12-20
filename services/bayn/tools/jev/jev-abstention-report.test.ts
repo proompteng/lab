@@ -1,4 +1,4 @@
-import { defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { retainedJevProtocolV50Document } from '@/src/jev/protocol'
 import { nativeEntryProposalExitPlan } from '@/src/jev/native-entry-proposal'
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
@@ -236,7 +236,7 @@ test('realized join preserves imported crypto accrued costs once and rejects res
 
 const documentFor = (supportsEntry = false) => {
   const fixture = nativeJevFixture(undefined, undefined, undefined, {
-    ...defaultJevProtocolDocument,
+    ...retainedJevProtocolV50Document,
     candidateSymbols: ['AAPL'],
   })
   const evidence = nativeJevDecisionEvidence(fixture, supportsEntry)

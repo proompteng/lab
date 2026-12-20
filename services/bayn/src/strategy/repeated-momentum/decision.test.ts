@@ -4,7 +4,7 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../../hash'
 import { nativeJevFixture } from '../../jev/native.test-support'
 import { JevPurpose } from '../../jev/portfolio'
-import { defaultJevProtocolDocument } from '../../jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV50Document } from '../../jev/protocol'
 import { compileJevEntry } from '../../jev/runtime'
 import { strictParseOptions } from '../../schemas'
 import { makeRepeatedMomentumRuntime } from '../../intraday-replay/strategy'
@@ -72,7 +72,7 @@ test('ties use symbol order and negative or benchmark-underperforming signals ab
 test('a positive signal without fundable quantity abstains instead of forcing activity', () => {
   const { target } = fixture(
     { AAPL: 0.02, AMZN: 0.01 },
-    { ...defaultJevProtocolDocument, maximumGrossWeight: 0.000001, maximumSymbolWeight: 0.000001 },
+    { ...retainedJevProtocolV50Document, maximumGrossWeight: 0.000001, maximumSymbolWeight: 0.000001 },
   )
   expect(target.signals[0]?.symbol).toBe('AAPL')
   expect(target.reason).toBe(MomentumDecisionReason.Unfunded)

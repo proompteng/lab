@@ -15,6 +15,7 @@ import {
   retainedJevProtocolV46Document,
   retainedJevProtocolV47Document,
   retainedJevProtocolV49Document,
+  retainedJevProtocolV50Document,
 } from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
@@ -92,7 +93,8 @@ test.each([
   [retainedJevProtocolV46Document, 'JEV_V46'],
   [retainedJevProtocolV47Document, 'JEV_V47'],
   [retainedJevProtocolV49Document, 'JEV_V49'],
-  [defaultJevProtocolDocument, 'JEV_V50'],
+  [retainedJevProtocolV50Document, 'JEV_V50'],
+  [defaultJevProtocolDocument, 'JEV_V52'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   for (const side of [OrderSide.Buy, OrderSide.Sell]) {
     const account = 'paper-fixture'

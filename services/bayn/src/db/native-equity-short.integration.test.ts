@@ -29,6 +29,7 @@ import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevClient } from '../jev/client'
 import { shortEntryInferenceFixture, entryProviderFixture } from '../jev/entry-inference.test-support'
 import { nativeJevFixture } from '../jev/native.test-support'
+import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
@@ -397,6 +398,15 @@ integration('native equity short PostgreSQL execution', () => {
             }
             const heldHash = yield* Effect.fromResult(reconciledStateHash(held))
             const { entryQuote: _entryQuote, equityShortEligibility: _eligibility, ...entryState } = risk.facts.state
+            const stopPrice = BigInt(risk.protection.stopPriceMicros)
+            const allowedStopCollarBps = BigInt(protectiveStopLimitSlippageBps(native.protocol))
+            const stopCollarAdverseMicros = BigInt(price) - stopPrice
+            const preSealedProtocolStopCollar =
+              kind === 'EquityShortStopLimit' &&
+              allowedStopCollarBps > BigInt(policy.maxAdverseSlippageBps) &&
+              stopPrice > 0n &&
+              stopCollarAdverseMicros >= 0n &&
+              stopCollarAdverseMicros * 10_000n <= stopPrice * allowedStopCollarBps
             const protectiveRisk = yield* Effect.fromResult(
               evaluate({
                 intent: protectiveIntent,
@@ -410,7 +420,8 @@ integration('native equity short PostgreSQL execution', () => {
                   reconciliation: { ...r, expectedHash: heldHash, observedHash: heldHash },
                   marketDataHash: protectionGeneration,
                   executionMarketDataHash: protectionGeneration,
-                  referencePriceMicros: kind === 'EquityShortOco' ? price : risk.protection.stopPriceMicros,
+                  referencePriceMicros:
+                    kind === 'EquityShortOco' || preSealedProtocolStopCollar ? price : risk.protection.stopPriceMicros,
                   expectedExecutionPriceMicros: price,
                   closeOnly: true,
                   closeOnlyExpiresAt: cycle.window.executionCloseAt,

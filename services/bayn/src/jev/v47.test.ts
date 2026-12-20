@@ -43,10 +43,11 @@ import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV52Identity,
   decodeJevProtocol,
-  defaultJevProtocolDocument as protocol,
+  defaultJevProtocolDocument,
   retainedJevProtocolV46Document,
-  retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
+  retainedJevProtocolV50Document as protocol,
 } from './protocol'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
@@ -71,6 +72,7 @@ import {
   v52Be20Policy,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
+  v52EntryMaxMinutesFromOpen,
   v52EquityPolicyHash,
   v52IntradayExecutionModel,
   v52MaximumGrossWeight,
@@ -350,7 +352,7 @@ for (const [bps, regime, shares] of [
   test(
     'v50 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
     () => {
-      const source = nativeJevFixture()
+      const source = nativeJevFixture(undefined, undefined, undefined, protocol)
       const { snapshot } = source
       const q = makeJevEntryQuery({
         protocol: source.protocol,
@@ -374,7 +376,7 @@ for (const [bps, regime, shares] of [
         trades: snapshot.trades.filter((b) => b.symbol !== 'SPY'),
       }
       const { snapshot: cut } = streamingFixtureFromRaw(raw, q)
-      const observation = Result.getOrThrow(jevObservationForSnapshot(cut))
+      const observation = Result.getOrThrow(jevObservationForSnapshot(cut, protocol))
       const evidence = nativeJevDecisionEvidence({ observation, protocol: source.protocol })
       const candidate = evidence.batchResult.candidates[0]
       if (candidate?.status !== 'RESOLVED' || candidate.receipt?.outcome.status !== 'COMPLETED')
@@ -402,7 +404,7 @@ for (const [bps, regime, shares] of [
   )
 
 test('v50 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
-  const { snapshot, query, protocol: compiled } = nativeJevFixture()
+  const { snapshot, query, protocol: compiled } = nativeJevFixture(undefined, undefined, undefined, protocol)
   const q = makeJevEntryQuery({
     protocol: compiled,
     calendar: query.calendar,
@@ -437,7 +439,7 @@ test('v50 keeps IEX trade anchoring for a 40-share print and a wide quote at the
     return streamingFixtureFromRaw({ bars, quotes, trades }, q).snapshot
   }
   const cut = source(10_000)
-  const observation = Result.getOrThrow(jevObservationForSnapshot(cut))
+  const observation = Result.getOrThrow(jevObservationForSnapshot(cut, protocol))
   const evidence = nativeJevDecisionEvidence({ observation, protocol: compiled })
   const target = Result.getOrThrow(decideJevEntry(evidence))
   expect(target.selectedSymbols).toEqual(['AAPL'])
@@ -452,7 +454,7 @@ test('v50 keeps IEX trade anchoring for a 40-share print and a wide quote at the
 }, 30_000)
 
 test('v50 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
-  const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z')
+  const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z', undefined, protocol)
   const evidence = nativeJevDecisionEvidence(warmup)
   const { plan, preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
   expect(plan.candidates).toHaveLength(protocol.candidateSymbols.length)
@@ -470,7 +472,7 @@ test('v50 spends no inference slots before the fifth bar and rearms on the next 
     ),
   )
   expect(Option.getOrThrow(due)).toBe('2026-09-04T13:35:02.000Z')
-  const ready = nativeJevDecisionEvidence(nativeJevFixture(undefined, Option.getOrThrow(due)))
+  const ready = nativeJevDecisionEvidence(nativeJevFixture(undefined, Option.getOrThrow(due), undefined, protocol))
   expect(ready.batchPlan.cycleId).toBe(plan.cycleId)
   expect(Result.getOrThrow(decideJevEntry(ready)).selectedSymbols).toEqual(['AAPL'])
 })
@@ -827,18 +829,21 @@ test('v51 keeps a valid 09:30-12:00 ET entry window on 210m early-close sessions
   ).toBe(true)
 })
 
-test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (MU retained), BE20, 25bp drift IEX stub recovery, 12:00 ET cutoff, 45bp/50%/150% sizing, 1.5x target extension, generalized >=10bp target + >=75bp wide-stop >=0.50R filter, reward-weighted ranking, and 20bp stop collar without altering v49/v50/v51 hashes', () => {
+test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (MU retained), BE20, 25bp drift IEX stub recovery, 12:00 ET cutoff, 75bp/80%/180% W2 sizing, 1.5x target extension, generalized >=10bp target + >=75bp wide-stop >=0.50R filter, reward-weighted ranking, and 20bp stop collar without altering v49/v50/v51 hashes', () => {
+  expect(defaultJevProtocolDocument).toBe(candidateJevProtocolV52Document)
   const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
   const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
   expect(decodedV52.schemaVersion).toBe('bayn.jev.protocol.v52')
   expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(v52EntryCutoffMinutesBeforeClose)
-  expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(240)
+  expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(5)
+  expect(decodedV52.entryMaxMinutesFromOpen).toBe(v52EntryMaxMinutesFromOpen)
+  expect(decodedV52.entryMaxMinutesFromOpen).toBe(150)
   expect(decodedV52.maximumPositions).toBe(v52MaximumPositions)
   expect(decodedV52.maximumPositions).toBe(4)
   expect(decodedV52.maximumGrossWeight).toBe(v52MaximumGrossWeight)
-  expect(decodedV52.maximumGrossWeight).toBe(1.5)
+  expect(decodedV52.maximumGrossWeight).toBe(1.8)
   expect(decodedV52.maximumSymbolWeight).toBe(v52MaximumSymbolWeight)
-  expect(decodedV52.maximumSymbolWeight).toBe(0.5)
+  expect(decodedV52.maximumSymbolWeight).toBe(0.8)
   expect(targetExtensionMultiplierBpsForProtocol(decodedV52)).toBe(v52TargetExtensionMultiplierBps)
   expect(targetExtensionMultiplierBpsForProtocol(decodedV52)).toBe(15_000)
   expect(targetExtensionMultiplierBpsForProtocol(decodedV51)).toBe(10_000)
@@ -855,15 +860,25 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
   expect(tradeAnchoredEntryPolicyForProtocol(protocol).maximumDisplayedIexSpreadBps).toBe(50)
   expect(v52PortfolioRiskPolicy.maxConcurrentPositions).toBe(4)
   expect(v52PortfolioRiskPolicy.maxSameDirectionPerCluster).toBe(2)
-  expect(v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps).toBe(15_000)
+  expect(v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps).toBe(18_000)
   expect(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps).toBe(10_000)
+  expect(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps).toBe(300)
+  expect(v52PortfolioRiskPolicy.maxPerPositionWeightBps).toBe(8_000)
+  expect(v52PortfolioRiskPolicy.riskBudgetBps).toBe(75)
+  expect(v52PortfolioRiskPolicy.hardHaltDrawdownBps).toBe(300)
   expect(decodedV52.model).toBe('jev-1.16.0')
   expect(decodedV52.maximumEntryLimitSlippageBps).toBe(5)
   expect(protectiveStopLimitSlippageBps(decodedV52)).toBe(v51ProtectiveStopLimitSlippageBps)
   expect(rewardRiskStopLimitSlippageBps(decodedV52)).toBe(5)
   expect(decodedV52.equityPolicyHash).toBe(v52EquityPolicyHash)
   expect(decodedV52.executionModel).toEqual(v52IntradayExecutionModel)
-  expect(decodedV52.executionModel.order.submissionCutoffBeforeCloseMs).toBe(240 * 60_000)
+  expect(decodedV52.executionModel.order.submissionCutoffBeforeCloseMs).toBe(5 * 60_000)
+  expect(candidateJevProtocolV52Identity.parameterHash).toBe(
+    '8ca73fd098a5361b9eb431cdd8b9edf4746b14cbb1867052d523306f2f07ecf6',
+  )
+  expect(candidateJevProtocolV52Identity.protocolHash).toBe(
+    '93ff54981cae286613bf5e235b0e7e18da2036bfcdfdd32a8fb9620b4b2ef8f2',
+  )
   expect(decodedV52.candidateSymbols).toEqual(v52CandidateSymbols)
   expect(decodedV52.candidateSymbols).toHaveLength(17)
   expect(decodedV52.candidateSymbols).toContain('MU')
@@ -943,19 +958,18 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
   }
 
   for (const invalid of [
-    { ...candidateJevProtocolV52Document, entryCutoffMinutesBeforeClose: 5 as const },
     { ...candidateJevProtocolV52Document, entryCutoffMinutesBeforeClose: 60 as const },
+    { ...candidateJevProtocolV52Document, entryMaxMinutesFromOpen: undefined },
     { ...candidateJevProtocolV52Document, maximumPositions: 1 as const },
     { ...candidateJevProtocolV52Document, maximumGrossWeight: 0.2, maximumSymbolWeight: 0.2 },
-    { ...candidateJevProtocolV52Document, executionModel: protocol.executionModel },
+    { ...candidateJevProtocolV52Document, executionModel: v51IntradayExecutionModel },
     { ...candidateJevProtocolV52Document, equityPolicyHash: protocol.equityPolicyHash },
     { ...candidateJevProtocolV52Document, equityPolicyHash: v51EquityPolicyHash },
     { ...candidateJevProtocolV52Document, candidateSymbols: protocol.candidateSymbols },
     { ...candidateJevProtocolV52Document, marketProfiles: protocol.marketProfiles },
-    { ...protocol, entryCutoffMinutesBeforeClose: 240 as const },
+    { ...protocol, entryMaxMinutesFromOpen: 150 as const },
     { ...protocol, maximumPositions: 4 as const },
     { ...protocol, maximumGrossWeight: 1.5 },
-    { ...protocol, executionModel: v52IntradayExecutionModel },
     { ...protocol, equityPolicyHash: v52EquityPolicyHash },
   ]) {
     expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
@@ -969,11 +983,12 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
   }
   const sessionDate = native.snapshot.manifest.sessionDate
   const session = calendar.sessions.find((entry) => entry.date === sessionDate)!
-  const v52CutoffIso = new Date(Date.parse(session.closeAt) - 240 * 60_000).toISOString()
-  const beforeCutoffIso = new Date(Date.parse(v52CutoffIso) - 1_000).toISOString()
-  const postCutoffManageIso = new Date(Date.parse(v52CutoffIso) + 61_000).toISOString()
+  const v52MorningCutoffIso = new Date(Date.parse(session.openAt) + 150 * 60_000).toISOString()
+  const v52CloseCutoffIso = new Date(Date.parse(session.closeAt) - 5 * 60_000).toISOString()
+  const beforeCutoffIso = new Date(Date.parse(v52MorningCutoffIso) - 1_000).toISOString()
+  const postCutoffManageIso = new Date(Date.parse(v52MorningCutoffIso) + 61_000).toISOString()
   expect(selectIntradayExecutionSession(calendar, v52ExecutionPolicy, beforeCutoffIso)?.date).toBe(sessionDate)
-  expect(selectIntradayExecutionSession(calendar, v52ExecutionPolicy, v52CutoffIso)).toBeUndefined()
+  expect(selectIntradayExecutionSession(calendar, v52ExecutionPolicy, v52CloseCutoffIso)).toBeUndefined()
   const v52Draft = Result.getOrThrow(
     makeIntradayCycleDraft(
       {
@@ -988,13 +1003,15 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
       1,
     ),
   )
-  expect(v52Draft.window.submissionCutoffAt).toBe(v52CutoffIso)
+  expect(v52Draft.window.submissionCutoffAt).toBe(v52CloseCutoffIso)
   expect(Result.isSuccess(jevObservationQuery(v52Draft, decodedV52, calendar, beforeCutoffIso, JevPurpose.Entry))).toBe(
     true,
   )
-  expect(Result.isFailure(jevObservationQuery(v52Draft, decodedV52, calendar, v52CutoffIso, JevPurpose.Entry))).toBe(
-    true,
-  )
+  const afterMorning = jevObservationQuery(v52Draft, decodedV52, calendar, v52MorningCutoffIso, JevPurpose.Entry)
+  expect(Result.isFailure(afterMorning)).toBe(true)
+  if (Result.isFailure(afterMorning)) {
+    expect(afterMorning.failure._tag).toBe('JevAwaitingEvidence')
+  }
   expect(
     Result.isSuccess(
       jevObservationQuery(v52Draft, decodedV52, calendar, postCutoffManageIso, JevPurpose.Manage, ['AAPL']),
@@ -1002,7 +1019,7 @@ test('v52 enforces 4-slot concurrent disjoint cycles, 17 streaming candidates (M
   ).toBe(true)
 })
 
-test('v52 skips 210m early-close sessions under its 240m cutoff while v50 and v51 remain admissible', () => {
+test('v52 admits 210m early-close half-days (e.g. Christmas Eve / Black Friday) cleanly from 09:30 to 12:00 ET and stops entries at 12:00 ET', () => {
   const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
   const v52ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
   if (v52ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
@@ -1027,24 +1044,36 @@ test('v52 skips 210m early-close sessions under its 240m cutoff while v50 and v5
       },
     ],
   }
-  const middayEarlyIso = '2026-11-27T15:00:00.000Z'
-  expect(selectIntradayExecutionSession(earlyCalendar, v52ExecutionPolicy, middayEarlyIso)).toBeUndefined()
-  const v52EarlyDraft = makeIntradayCycleDraft(
-    {
-      cycleBindingId: native.draft.identity.qualificationRunId,
-      strategyName: 'jev',
-      strategyProtocolHash: candidateJevProtocolV52Identity.protocolHash,
-      accountId: native.draft.identity.accountId,
-      executionPolicy: v52ExecutionPolicy,
-    },
-    earlyCalendar,
-    earlyCloseSession,
-    1,
+  const morningEarlyIso = '2026-11-27T16:59:59.000Z'
+  const noonEarlyIso = '2026-11-27T17:00:00.000Z'
+  const manageAfterNoonIso = '2026-11-27T17:30:00.000Z'
+  expect(selectIntradayExecutionSession(earlyCalendar, v52ExecutionPolicy, morningEarlyIso)?.date).toBe('2026-11-27')
+  const v52EarlyDraft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV52Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v52ExecutionPolicy,
+      },
+      earlyCalendar,
+      earlyCloseSession,
+      1,
+    ),
   )
-  expect(Result.isFailure(v52EarlyDraft)).toBe(true)
-  if (Result.isFailure(v52EarlyDraft)) {
-    expect(v52EarlyDraft.failure.reason).toBe('submission-window')
-  }
+  expect(v52EarlyDraft.window.submissionCutoffAt).toBe('2026-11-27T17:55:00.000Z')
+  expect(
+    Result.isSuccess(jevObservationQuery(v52EarlyDraft, decodedV52, earlyCalendar, morningEarlyIso, JevPurpose.Entry)),
+  ).toBe(true)
+  expect(
+    Result.isFailure(jevObservationQuery(v52EarlyDraft, decodedV52, earlyCalendar, noonEarlyIso, JevPurpose.Entry)),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(v52EarlyDraft, decodedV52, earlyCalendar, manageAfterNoonIso, JevPurpose.Manage, ['AAPL']),
+    ),
+  ).toBe(true)
 })
 
 test('v52 reward-weighted composite ranking preserves strict weak ordering across all permutations with unscorable candidates', () => {

@@ -10,9 +10,11 @@ import { candidateJevProtocolV52Document, candidateJevProtocolV52Identity } from
 import { shortCoverCostMicros } from '@/src/jev/short-entry'
 import {
   equityAlphaFilterPolicyForProtocol,
+  jevEquityEntryCutoffMs,
   rewardRiskStopLimitSlippageBps,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
+  v52EntryMaxMinutesFromOpen,
 } from '@/src/jev/v47-equity-policy'
 import { quantityScale } from '@/src/quantity'
 import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
@@ -44,8 +46,10 @@ const rule = {
   excludedRewardRiskMaxExclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
   rewardRiskStopLimitSlippageBps: rrSlippageBps,
   entryCutoffMinutesBeforeClose: v52EntryCutoffMinutesBeforeClose,
+  entryMaxMinutesFromOpen: v52EntryMaxMinutesFromOpen,
   candidateSymbols: v52CandidateSymbols,
   morningWindow: {
+    maxMinutesFromOpen: v52EntryMaxMinutesFromOpen,
     cutoffBeforeCloseMinutes: v52EntryCutoffMinutesBeforeClose,
   },
   historySessions: 20,
@@ -232,8 +236,7 @@ export const measureV52Shadow = (
     )
       return null
 
-    const closeMs = Date.parse(calendar.closeAt)
-    const cutoffMs = closeMs - rule.entryCutoffMinutesBeforeClose * 60_000
+    const cutoffMs = jevEquityEntryCutoffMs(candidateJevProtocolV52Document, calendar)
     const closed = new Set<string>()
     const seen = new Set<string>()
     const gateBuckets = new Map<V52ShadowGate, { count: number; pnl: bigint; units: bigint }>(

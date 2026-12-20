@@ -4,7 +4,7 @@ import { Result } from 'effect'
 import { makeStrategyProtocolHashResult, makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../jev/protocol'
+import { decodeJevProtocol, defaultJevProtocolDocument, retainedJevProtocolV50Document } from '../jev/protocol'
 import {
   activeStrategyBehaviorHash,
   activeStrategyName,
@@ -26,7 +26,7 @@ const prepare = (strategy: StrategyRuntime) =>
 
 test('autonomous startup admits the exact source-selected JEV active identity', () => {
   const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v50')
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v52')
   expect(activePolicy.model).toBe('jev-1.16.0')
   const provenance = Result.getOrThrow(
     makeRuntimeProvenanceResult({
@@ -42,7 +42,7 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
   const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a')
+  expect(result.strategyProtocolHash).toBe('93ff54981cae286613bf5e235b0e7e18da2036bfcdfdd32a8fb9620b4b2ef8f2')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {
@@ -62,7 +62,7 @@ test('rejects retired Jev protocols at the only active protocol boundary', () =>
 
 test('a rehashed custom trade-plan protocol cannot substitute for the approved active document', () => {
   const protocol = Result.getOrThrow(
-    decodeJevProtocol({ ...fixtureRuntime.definition.parameters, maximumSymbolWeight: 0.19 }),
+    decodeJevProtocol({ ...retainedJevProtocolV50Document, maximumSymbolWeight: 0.19 }),
   )
   const changed: StrategyRuntime = {
     definition: makeJevDefinition(protocol),
@@ -71,6 +71,7 @@ test('a rehashed custom trade-plan protocol cannot substitute for the approved a
         ...fixtureRuntime.provenance,
         strategy: {
           ...fixtureRuntime.provenance.strategy,
+          parameterSchemaVersion: protocol.schemaVersion,
           parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
         },
       }),

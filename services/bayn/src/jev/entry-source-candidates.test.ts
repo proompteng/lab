@@ -5,7 +5,7 @@ import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evide
 import { makeInitialChartStageRequest } from './staged-chart-questions'
 import { jevEntryEconomics } from './entry-economics'
 import { EntrySetup, ProposalRejection, makeEntryProposals, makeEntrySourceCandidates } from './entry-proposals'
-import { defaultJevProtocolDocument, retainedJevProtocolV41Document } from './protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV41Document, retainedJevProtocolV50Document } from './protocol'
 import { equityRiskParityMode } from './v47-equity-policy'
 
 const source = {
@@ -26,7 +26,10 @@ const context = (
   chart: NativeChartEvidence,
   bidMicros = 105_500_000n,
   askMicros = 105_550_000n,
-  protocol: typeof defaultJevProtocolDocument | typeof retainedJevProtocolV41Document = defaultJevProtocolDocument,
+  protocol:
+    | typeof defaultJevProtocolDocument
+    | typeof retainedJevProtocolV50Document
+    | typeof retainedJevProtocolV41Document = defaultJevProtocolDocument,
 ) => {
   const funding = {
     bidMicros: bidMicros.toString(),
@@ -336,7 +339,7 @@ test('hoisted v47 candidate screening matches exhaustive proposal funding across
     tradeAnchoredContext: {
       feed: 'iex',
       observedAt: '2026-09-04T14:30:32.000Z',
-      quote: { bidPriceMicros: '99500000', askPriceMicros: '100500000', eventAt: '2026-09-04T14:30:31.000Z' },
+      quote: { bidPriceMicros: '98500000', askPriceMicros: '101500000', eventAt: '2026-09-04T14:30:31.000Z' },
       freshTrade: { priceMicros: '100000000', eventAt: '2026-09-04T14:30:30.000Z' },
     },
   })
@@ -371,7 +374,7 @@ test('hoisted v47 candidate screening matches exhaustive proposal funding across
     }),
   )
   const nearerRecovery = verifyParity(
-    context(nearerRecoveryChart, 100_000_000n, 100_010_000n, defaultJevProtocolDocument),
+    context(nearerRecoveryChart, 100_000_000n, 100_010_000n, retainedJevProtocolV50Document),
   )
   expect(nearerRecovery.supportBarIds).toHaveLength(4)
   expect(nearerRecovery.resistanceBarIds).toEqual([nearerRecoveryChart.bars[2]!.id])

@@ -36,6 +36,7 @@ import {
   jevProfitTargetLimitCeilings,
   type JevExitTarget,
 } from '../jev/exit'
+import type { TradeAnchoredEntryDecision } from '../jev/trade-anchored-entry'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../jev/portfolio'
 import {
   compileJevEntry,
@@ -107,7 +108,12 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import { strategyTradingProtocol, supportsConcurrentDisjointPositions, type StrategyRuntime } from '../strategy'
+import {
+  isIntradayAlphaRuntime,
+  strategyTradingProtocol,
+  supportsConcurrentDisjointPositions,
+  type StrategyRuntime,
+} from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
 import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
@@ -855,6 +861,7 @@ type CompiledObserveStrategyDecision = {
   readonly maximumBuyQuantityAtoms?: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms?: Readonly<Record<string, string>>
   readonly planningTargetWeights?: RuntimeStrategyDecision['targetWeights']
+  readonly tradeAnchoredDecisions?: Readonly<Record<string, TradeAnchoredEntryDecision>>
   readonly decisionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
   readonly executionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
 }
@@ -936,7 +943,15 @@ const compileObserveStrategyDecision = <R>(
       })
     const protocol = yield* Effect.fromResult(nativeJevProtocol(input.strategy))
     const candidateQuery = yield* Effect.fromResult(
-      jevObservationQuery(input.cycle, protocol, executionSession.calendar, initialFacts.evaluatedAt, JevPurpose.Entry),
+      jevObservationQuery(
+        input.cycle,
+        protocol,
+        executionSession.calendar,
+        initialFacts.evaluatedAt,
+        JevPurpose.Entry,
+        undefined,
+        !isIntradayAlphaRuntime(input.strategy),
+      ),
     )
     const query = candidateQuery
     const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
@@ -1007,6 +1022,19 @@ const compileObserveStrategyDecision = <R>(
         component: 'strategy',
         operation: 'current-decision',
         message: 'Broker mutations changed during Jev inference',
+      })
+    if (
+      concurrentEntry &&
+      decision.selectedSymbols.some((symbol) =>
+        reconciliation.brokerState.positions.some(
+          (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+        ),
+      )
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol position opened during Jev inference',
       })
     yield* Effect.fromResult(
       requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
@@ -1594,9 +1622,10 @@ export function buildStrategyCycleDecision<R>(
           : isProtectedEntryTarget(entryDecision)
             ? Math.min(
                 input.policy.maxAdverseSlippageBps,
-                ...entryDecision.selectedSymbols.map(
-                  (symbol) =>
-                    jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                ...entryDecision.selectedSymbols.map((symbol) =>
+                  compiled.tradeAnchoredDecisions?.[symbol] !== undefined
+                    ? 0
+                    : jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
                 ),
               )
             : input.policy.maxAdverseSlippageBps

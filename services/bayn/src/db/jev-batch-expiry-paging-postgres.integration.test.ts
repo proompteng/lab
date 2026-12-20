@@ -27,7 +27,7 @@ import {
 
 setDefaultTimeout(30_000)
 
-const expiryProtocol = { ...defaultJevProtocolDocument, candidateSymbols: ['AAPL', 'AMZN'] }
+const expiryProtocol = defaultJevProtocolDocument
 const expiredBatchCount = 65
 const expiryFixture = (at: number) =>
   nativeJevFixture(

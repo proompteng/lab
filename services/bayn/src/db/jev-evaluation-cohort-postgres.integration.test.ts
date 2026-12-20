@@ -36,10 +36,7 @@ import { postgresMigrations } from './postgres-migrations'
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const replayAccountId = `replay-${'d'.repeat(64)}`
-const fixture = nativeJevFixture(undefined, undefined, replayAccountId, {
-  ...defaultJevProtocolDocument,
-  candidateSymbols: ['AAPL', 'AMZN', 'GOOGL', 'NVDA'],
-})
+const fixture = nativeJevFixture(undefined, undefined, replayAccountId, defaultJevProtocolDocument)
 const observedAt = fixture.observation.payload.observedAt
 const plan = Result.getOrThrow(
   makeJevTradingSignalBatch({
@@ -49,7 +46,7 @@ const plan = Result.getOrThrow(
   }),
 )
 const result = nativeJevBatchResult(plan, observedAt)
-const entries = plan.candidates.map((candidate, index) => {
+const entries = plan.candidates.slice(0, 4).map((candidate, index) => {
   const completed = result.candidates[index]
   if (candidate.status !== 'REQUESTED' || completed?.status !== 'RESOLVED' || completed.receipt === null)
     throw new Error('Cohort fixture requires four completed candidates')

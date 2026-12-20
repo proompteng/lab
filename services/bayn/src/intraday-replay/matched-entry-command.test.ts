@@ -4076,18 +4076,19 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped()
       const open0 = Date.parse(multiEpochTestCalendar.sessions[0]!.openAt)
-      const midSession2 = Date.parse('2026-09-09T16:00:00.000Z')
+      const midSession2 = Date.parse('2026-09-09T16:50:00.000Z')
       const close4 = Date.parse(multiEpochTestCalendar.sessions[4]!.closeAt)
-      // 10 selections on Epoch A (5 on Session 0 + 5 on Session 1, spaced 60m apart, covering open0..midSession2+5s)
-      // + 10 selections on Epoch B (5 on Session 3 + 5 on Session 4, spaced 60m apart, covering midSession2..close4)
-      const hours = ['14', '15', '16', '17', '18'] as const
+      // 12 selections on Epoch A (4 on Session 0 + 4 on Session 1 + 4 on Session 2 morning, spaced 46m apart inside v52's 09:30–12:00 ET window)
+      // + 8 selections on Epoch B (4 on Session 3 + 4 on Session 4 morning, covering midSession2..close4)
+      const times = ['13:32', '14:20', '15:08', '15:56'] as const
       const epochAObservedAts = [
-        ...hours.map((hour) => `2026-09-04T${hour}:00:00.000Z`),
-        ...hours.map((hour) => `2026-09-08T${hour}:00:00.000Z`),
+        ...times.map((time) => `2026-09-04T${time}:00.000Z`),
+        ...times.map((time) => `2026-09-08T${time}:00.000Z`),
+        ...times.map((time) => `2026-09-09T${time}:00.000Z`),
       ]
       const epochBObservedAts = [
-        ...hours.map((hour) => `2026-09-10T${hour}:00:00.000Z`),
-        ...hours.map((hour) => `2026-09-11T${hour}:00:00.000Z`),
+        ...times.map((time) => `2026-09-10T${time}:00.000Z`),
+        ...times.map((time) => `2026-09-11T${time}:00.000Z`),
       ]
       const epochA = yield* exportOriginalEpochFixture({
         directory,
@@ -4202,7 +4203,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
       const timings = []
       const costs = []
       const costSourcesByDate = new Map<string, string>()
-      for (const sessionDate of ['2026-09-04', '2026-09-08', '2026-09-10', '2026-09-11'] as const) {
+      for (const sessionDate of ['2026-09-04', '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11'] as const) {
         const baynSources = makeBaynCostSourceFixtures(sessionDate, accountId)
         const text = JSON.stringify(baynSources.completeZeroOperatingReport)
         const hash = sha256(text)
@@ -4298,8 +4299,8 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         epochA.binding,
         epochB.binding,
       ])
-      expect(completeReport.summary.completion).toBe('COMPLETE')
       expect(completeReport.summary.completenessProblems).toEqual([])
+      expect(completeReport.summary.completion).toBe('COMPLETE')
       expect(completeReport.summary.differentSelections).toBe(20)
       expect(completeReport.summary.opportunityCount).toBe(20)
       expect(completeReport.summary.recommendation).toBe(MatchedRecommendation.Stop)

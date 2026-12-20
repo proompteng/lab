@@ -7,6 +7,7 @@ import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
@@ -21,6 +22,7 @@ import {
   retainedJevProtocolV46Document,
   retainedJevProtocolV47Document,
   retainedJevProtocolV49Document,
+  retainedJevProtocolV50Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -106,6 +108,8 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore, type JevDispatch } from '../jev/evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from '../jev/evidence'
 import { JevPurpose } from '../jev/portfolio'
+import { makeJevObservation } from '../jev/observation'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { makeNativeChartEvidence } from '../jev/chart-evidence'
 import { makeInitialChartStageRequest } from '../jev/staged-chart-questions'
 import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
@@ -1726,13 +1730,40 @@ integration('committed sequential provider handoff', () => {
   test('atomically commits the source-infeasible handoff and receipt without provider evidence', async () =>
     runtime.runPromise(
       Effect.gen(function* () {
-        const sourceFixture = nativeJevFixture(
+        const baseSourceFixture = nativeJevFixture(
           JevPurpose.Entry,
           request.observedAt,
           fixture.portfolio.brokerState.account.accountId,
-          { ...fixture.protocol, maximumGrossWeight: 0.000001, maximumSymbolWeight: 0.000001 },
+          fixture.protocol,
           'e'.repeat(64),
+          {},
+          undefined,
+          false,
         )
+        const quietSnapshot = streamingFixtureFromRaw(
+          {
+            ...baseSourceFixture.snapshot,
+            bars: baseSourceFixture.snapshot.bars.map((bar) => ({
+              ...bar,
+              open: 100,
+              high: 100.02,
+              low: 99.98,
+              close: 100,
+              vwap: 100,
+            })),
+          },
+          baseSourceFixture.query,
+        ).snapshot
+        const quietObservation = yield* Effect.fromResult(
+          makeJevObservation({
+            cycleId: baseSourceFixture.draft.identity.cycleId,
+            authorityGenerationHash: baseSourceFixture.observation.payload.authorityGenerationHash,
+            protocol: baseSourceFixture.protocol,
+            portfolio: baseSourceFixture.portfolio,
+            snapshot: quietSnapshot,
+          }),
+        )
+        const sourceFixture = { ...baseSourceFixture, snapshot: quietSnapshot, observation: quietObservation }
         const sourceBatch = yield* Effect.fromResult(
           makeJevTradingSignalBatch({
             observation: sourceFixture.observation.payload,
@@ -2528,8 +2559,16 @@ integration('committed sequential provider handoff', () => {
       label: 'v50 admits Jev 1.16, preserves v49 evidence and rejects retired dispatch',
       admission: v50ProtocolCutover,
       priorProtocol: retainedJevProtocolV49Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV50Document,
       cutoverErrorPrefix: 'v50 protocol cutover requires',
+    },
+    {
+      migrationId: 253,
+      label: 'v52 admits concurrent W2 policy, preserves v50 evidence and rejects retired dispatch',
+      admission: v52ProtocolCutover,
+      priorProtocol: retainedJevProtocolV50Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v52 protocol cutover requires',
     },
   ])
     test(label, async () =>

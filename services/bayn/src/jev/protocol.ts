@@ -58,6 +58,7 @@ import {
   v51IntradayExecutionModel,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
+  v52EntryMaxMinutesFromOpen,
   v52EquityPolicyHash,
   v52IntradayExecutionModel,
   v52MaximumGrossWeight,
@@ -195,10 +196,8 @@ type ProtocolFields = Omit<
   readonly entryQuestionPolicyHash: string
   readonly maximumEntryQuoteDriftBps: 5 | 10
   readonly maximumEntryLimitSlippageBps: 5 | 10
-  readonly entryCutoffMinutesBeforeClose:
-    | 5
-    | typeof v51EntryCutoffMinutesBeforeClose
-    | typeof v52EntryCutoffMinutesBeforeClose
+  readonly entryCutoffMinutesBeforeClose: 5 | typeof v51EntryCutoffMinutesBeforeClose
+  readonly entryMaxMinutesFromOpen?: typeof v52EntryMaxMinutesFromOpen | undefined
   readonly maximumPositions: 1 | typeof v52MaximumPositions
 }
 const validateProtocol = (
@@ -242,11 +241,9 @@ const validateProtocol = (
     })
   const expectedModel = canonicalHashV1Result(
     currentFees
-      ? protocol.entryCutoffMinutesBeforeClose === v52EntryCutoffMinutesBeforeClose
-        ? v52IntradayExecutionModel
-        : protocol.entryCutoffMinutesBeforeClose === v51EntryCutoffMinutesBeforeClose
-          ? v51IntradayExecutionModel
-          : intradayExecutionModel
+      ? protocol.entryCutoffMinutesBeforeClose === v51EntryCutoffMinutesBeforeClose
+        ? v51IntradayExecutionModel
+        : intradayExecutionModel
       : retainedIntradayExecutionModel,
   )
   const actualModel = canonicalHashV1Result(protocol.executionModel)
@@ -308,11 +305,8 @@ export const JevProtocolSchema = Schema.Struct({
   model: Schema.Literals([retainedJevModelV49, jevModel]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
-  entryCutoffMinutesBeforeClose: Schema.Literals([
-    5,
-    v51EntryCutoffMinutesBeforeClose,
-    v52EntryCutoffMinutesBeforeClose,
-  ]),
+  entryCutoffMinutesBeforeClose: Schema.Literals([5, v51EntryCutoffMinutesBeforeClose]),
+  entryMaxMinutesFromOpen: Schema.optionalKey(Schema.Literal(v52EntryMaxMinutesFromOpen)),
   maximumPositions: Schema.Literals([1, v52MaximumPositions]),
   maximumGrossWeight: GrossWeight,
   positionPolicy: Schema.Literals(['long-only', 'equity-long-short']),
@@ -363,14 +357,12 @@ export const JevProtocolSchema = Schema.Struct({
     )
       ? []
       : [{ path: ['equityPolicyHash'], issue: 'only composite protocols bind the equity execution policy' }]),
-    ...(protocol.entryCutoffMinutesBeforeClose ===
-    (isJevProtocolV52(protocol)
-      ? v52EntryCutoffMinutesBeforeClose
-      : isJevProtocolV51(protocol)
-        ? v51EntryCutoffMinutesBeforeClose
-        : 5)
+    ...(protocol.entryCutoffMinutesBeforeClose === (isJevProtocolV51(protocol) ? v51EntryCutoffMinutesBeforeClose : 5)
       ? []
       : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
+    ...(protocol.entryMaxMinutesFromOpen === (isJevProtocolV52(protocol) ? v52EntryMaxMinutesFromOpen : undefined)
+      ? []
+      : [{ path: ['entryMaxMinutesFromOpen'], issue: 'entry max minutes from open must match the protocol version' }]),
     ...(protocol.maximumPositions === (isJevProtocolV52(protocol) ? v52MaximumPositions : 1)
       ? []
       : [{ path: ['maximumPositions'], issue: 'maximum positions must match the protocol version' }]),
@@ -760,7 +752,7 @@ export const retainedJevProtocolV49Document = Object.freeze({
   entryQuestionPolicyHash: retainedVerifiedStopQuestionPolicyHash,
 } as const)
 
-export const defaultJevProtocolDocument = Object.freeze({
+export const retainedJevProtocolV50Document = Object.freeze({
   ...retainedJevProtocolV49Document,
   schemaVersion: 'bayn.jev.protocol.v50',
   model: jevModel,
@@ -768,7 +760,7 @@ export const defaultJevProtocolDocument = Object.freeze({
 } as const)
 
 export const candidateJevProtocolV51Document = Object.freeze({
-  ...defaultJevProtocolDocument,
+  ...retainedJevProtocolV50Document,
   schemaVersion: 'bayn.jev.protocol.v51',
   equityPolicyHash: v51EquityPolicyHash,
   entryCutoffMinutesBeforeClose: v51EntryCutoffMinutesBeforeClose,
@@ -776,11 +768,12 @@ export const candidateJevProtocolV51Document = Object.freeze({
   executionModel: v51IntradayExecutionModel,
 } as const)
 
-export const candidateJevProtocolV52Document = Object.freeze({
-  ...defaultJevProtocolDocument,
+export const defaultJevProtocolDocument = Object.freeze({
+  ...retainedJevProtocolV50Document,
   schemaVersion: 'bayn.jev.protocol.v52',
   equityPolicyHash: v52EquityPolicyHash,
   entryCutoffMinutesBeforeClose: v52EntryCutoffMinutesBeforeClose,
+  entryMaxMinutesFromOpen: v52EntryMaxMinutesFromOpen,
   maximumPositions: v52MaximumPositions,
   maximumGrossWeight: v52MaximumGrossWeight,
   maximumSymbolWeight: v52MaximumSymbolWeight,
@@ -788,6 +781,8 @@ export const candidateJevProtocolV52Document = Object.freeze({
   candidateSymbols: v52CandidateSymbols,
   executionModel: v52IntradayExecutionModel,
 } as const)
+
+export const candidateJevProtocolV52Document = defaultJevProtocolDocument
 
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
@@ -822,9 +817,9 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v47': retainedJevProtocolV47Document,
   'bayn.jev.protocol.v48': v48DeterministicCoreProtocolDocument,
   'bayn.jev.protocol.v49': retainedJevProtocolV49Document,
-  'bayn.jev.protocol.v50': defaultJevProtocolDocument,
+  'bayn.jev.protocol.v50': retainedJevProtocolV50Document,
   'bayn.jev.protocol.v51': candidateJevProtocolV51Document,
-  'bayn.jev.protocol.v52': candidateJevProtocolV52Document,
+  'bayn.jev.protocol.v52': defaultJevProtocolDocument,
 } as const
 
 export const decodeChartJevProtocol = (input: unknown) =>

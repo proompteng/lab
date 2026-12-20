@@ -1,4 +1,3 @@
-import { currentEquityMarketProfile as equityMarketProfile } from './markets'
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
@@ -64,7 +63,7 @@ describe('native Jev entry and position observations', () => {
     const target = Result.getOrThrow(decideJevEntry(evidence))
     expect(target.selectedSymbols).toEqual(['AAPL'])
     expect(target.targetWeights['AAPL']).toBeGreaterThan(0)
-    expect(target.targetWeights['AAPL']).toBeLessThanOrEqual(0.2)
+    expect(target.targetWeights['AAPL']).toBeLessThanOrEqual(defaultJevProtocolDocument.maximumSymbolWeight)
     expect(Object.values(target.targetWeights).reduce((sum, weight) => sum + weight, 0)).toBe(
       target.targetWeights['AAPL'] ?? 0,
     )
@@ -244,13 +243,13 @@ describe('native Jev entry and position observations', () => {
   test('freezes a complete entry universe with explicit flat position context', () => {
     const fixture = nativeJevFixture()
     const batch = batchFor(fixture)
-    expect(batch.candidates.map(({ symbol }) => symbol)).toEqual([...equityMarketProfile.candidateSymbols])
+    expect(batch.candidates.map(({ symbol }) => symbol)).toEqual([...defaultJevProtocolDocument.candidateSymbols])
     expect(Result.getOrThrow(reproduceJevTradingSignalBatch(fixture.observation.payload, batch))).toEqual(batch)
     expect(
       batch.candidates
         .filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
         .map((candidate) => candidate.symbol),
-    ).toEqual([...equityMarketProfile.candidateSymbols])
+    ).toEqual([...defaultJevProtocolDocument.candidateSymbols])
     for (const candidate of batch.candidates) {
       if (candidate.status !== JevCandidatePlanStatus.Requested) continue
       expect(candidate.request.request.numericalState).toMatchObject({
@@ -308,9 +307,9 @@ describe('native Jev entry and position observations', () => {
 
   test('the development protocol covers all available non-benchmark symbols without changing broker execution terms', () => {
     const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
-    expect(protocol.candidateSymbols).toHaveLength(10)
+    expect(protocol.candidateSymbols).toHaveLength(17)
     expect(protocol.candidateSymbols.every((symbol) => !symbol.includes('/') && symbol !== 'SPY')).toBe(true)
-    expect(protocol.maximumPositions).toBe(1)
+    expect(protocol.maximumPositions).toBe(4)
     expect(protocol.executionModel.order.timeInForce).toBe('asset-session')
     expect(Result.isFailure(decodeJevProtocol({ ...protocol, candidateSymbols: ['AAPL', 'AAPL'] }))).toBe(true)
     expect(Result.isFailure(decodeJevProtocol({ ...protocol, maximumSymbolWeight: 1 }))).toBe(true)

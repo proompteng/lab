@@ -66,7 +66,7 @@ test('fixed principal sizing retains one budget across different equity and incl
     Effect.fromResult(makeExecutionRiskPolicy('fixed-budget-test', equityMarketProfile.universe)),
   )
   const quantities = []
-  for (const cashMicros of ['100000000000', '200000000000', '50000000000']) {
+  for (const cashMicros of ['100000000000', '200000000000', '12500000000']) {
     quantities.push(
       Result.getOrThrow(
         controlEntryQuantity({

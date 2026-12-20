@@ -4,7 +4,7 @@ import { Result } from 'effect'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import { buildChartJevRequest, chartAssessmentsFromBoxes } from './chart-questions'
-import { candidateJevProtocolV52Document, decodeJevProtocol, defaultJevProtocolDocument } from './protocol'
+import { candidateJevProtocolV52Document, decodeJevProtocol, retainedJevProtocolV50Document } from './protocol'
 import { jevModel } from './contract'
 
 const chart = Result.getOrThrow(
@@ -30,7 +30,7 @@ const chart = Result.getOrThrow(
 )
 const source = {
   chart,
-  protocol: Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument)),
+  protocol: Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV50Document)),
   funding: { bidMicros: '105000000', askMicros: '105010000', capitalMicros: '5000000000', cryptoFeeTier: null },
 }
 const prepared = Result.getOrThrow(buildChartJevRequest(source))

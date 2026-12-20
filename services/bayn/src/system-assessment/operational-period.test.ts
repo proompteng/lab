@@ -18,7 +18,7 @@ test('Jev 1.16 records a new operational identity without rebranding v49 decisio
     registrationFixture(undefined, 20, undefined, jevDocumentsByVersion['bayn.jev.protocol.v49']),
   )
   expect(current.obligations.configuration.protocol).toMatchObject({
-    schemaVersion: 'bayn.jev.protocol.v50',
+    schemaVersion: 'bayn.jev.protocol.v52',
     model: 'jev-1.16.0',
   })
   expect(Result.isSuccess(validateOperationalRegistration(current))).toBe(true)

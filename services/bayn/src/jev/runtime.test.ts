@@ -33,7 +33,7 @@ import {
 import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document, retainedJevProtocolV50Document } from './protocol'
 
 const scenario = (
   options: {
@@ -609,7 +609,7 @@ describe('entry observation admission', () => {
   })
   test.each([
     [JevPurpose.Entry, 'current', defaultJevProtocolDocument],
-    [JevPurpose.Entry, 'single-candidate', { ...defaultJevProtocolDocument, candidateSymbols: ['AAPL'] }],
+    [JevPurpose.Entry, 'single-candidate', { ...retainedJevProtocolV50Document, candidateSymbols: ['AAPL'] }],
   ] as const)(
     '%s %s retains typed expiry and structured admission diagnostics',
     async (purpose, _label, protocolDocument) => {

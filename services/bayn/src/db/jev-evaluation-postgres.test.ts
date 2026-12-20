@@ -9,11 +9,11 @@ import { TestClock } from 'effect/testing'
 import { canonicalHashV1Result } from '../hash'
 import { JevBatchPlanVersion, usableEntryBatchInferences } from '../jev/batch'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { retainedJevProtocolV50Document } from '../jev/protocol'
 import { makeJevEvaluationStore } from './jev-evaluation-postgres'
 
 const fixture = nativeJevFixture(undefined, undefined, 'receipt-cohort-test', {
-  ...defaultJevProtocolDocument,
+  ...retainedJevProtocolV50Document,
   candidateSymbols: ['AAPL', 'AMZN', 'GOOGL', 'NVDA'],
 })
 const { batchPlan: plan, batchResult: batch } = nativeJevDecisionEvidence(fixture)

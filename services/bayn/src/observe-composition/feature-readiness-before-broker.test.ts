@@ -1143,7 +1143,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (result.document?.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
+      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v52')
       expect(
         Object.keys(result.document.strategyDecision.evidence.observation.equityShortEligibility ?? {}).sort(),
       ).toEqual([...v44EquityProfile.candidateSymbols].sort())
@@ -1188,7 +1188,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
           reason: DecisionReadinessReason.SnapshotUnavailable,
           inputReadiness: {
             reason: InputReadinessReason.AllCandidatesExcluded,
-            candidateCount: 10,
+            candidateCount: 17,
             matchingFeatureCandidateCount: 0,
           },
         },
@@ -1316,7 +1316,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     expect(result.counters.reconciliations).toBe(2)
     expect(result.counters.featureProbes).toBe(3)
     expect(result.counters.featureProbeResults).toEqual([false, false, true])
-    expect(result.counters.eligibilityAssetSymbols).toHaveLength(10)
+    expect(result.counters.eligibilityAssetSymbols).toHaveLength(17)
     expect(result.counters.eligibilityAccountReads).toBe(1)
     expect(result.counters.eligibilityConfigReads).toBe(1)
     expect(result.counters.authorityRestrictions).toBe(0)
@@ -1374,7 +1374,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
       waitReason: 'POST_MUTATION_RECONCILIATION',
     })
     expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
-    expect(result.counters.eligibilityAssetSymbols).toHaveLength(10)
+    expect(result.counters.eligibilityAssetSymbols).toHaveLength(17)
     expect(result.counters.eligibilityAccountReads).toBe(1)
     expect(result.counters.eligibilityConfigReads).toBe(1)
   })
@@ -1406,8 +1406,8 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
           reason: DecisionReadinessReason.SnapshotUnavailable,
           inputReadiness: {
             reason: InputReadinessReason.AllCandidatesExcluded,
-            candidateCount: 10,
-            matchingFeatureCandidateCount: 10,
+            candidateCount: 17,
+            matchingFeatureCandidateCount: 17,
           },
         },
       })
@@ -1533,7 +1533,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(outcomeA.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     expect(outcomeA.counters.featureProbeResults).toEqual([false, true])
-    expect(outcomeA.counters.eligibilityAssetSymbols).toHaveLength(10)
+    expect(outcomeA.counters.eligibilityAssetSymbols).toHaveLength(17)
     expect(outcomeA.counters.eligibilityAccountReads).toBe(1)
     expect(outcomeA.counters.eligibilityConfigReads).toBe(1)
 
@@ -1574,7 +1574,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(outcomeB.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     expect(outcomeB.counters.featureProbeResults).toEqual([false, true])
-    expect(outcomeB.counters.eligibilityAssetSymbols).toHaveLength(10)
+    expect(outcomeB.counters.eligibilityAssetSymbols).toHaveLength(17)
     expect(outcomeB.counters.eligibilityAccountReads).toBe(1)
     expect(outcomeB.counters.eligibilityConfigReads).toBe(1)
   })

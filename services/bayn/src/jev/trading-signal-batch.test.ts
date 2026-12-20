@@ -1,6 +1,5 @@
 import { jevBatchQuestionSetHash } from './batch'
 import { jevObservationForSnapshot, jevRequestForSnapshot } from './native.test-support'
-import { currentEquityMarketProfile as equityMarketProfile } from './markets'
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -54,7 +53,7 @@ const nativeObservationWithWideQuotes = (
       ...quote,
       value: {
         ...quote.value,
-        askPrice: quote.value.bidPrice * 1.01,
+        askPrice: quote.value.bidPrice * 1.03,
         ...(futurePricing === 'quote' ? { eventAt: futureAt } : {}),
       },
     })
@@ -64,7 +63,7 @@ const nativeObservationWithWideQuotes = (
         ...entry,
         value: {
           ...entry.value,
-          askPrice: entry.value.bidPrice * 1.01,
+          askPrice: entry.value.bidPrice * 1.03,
           ...(futurePricing === 'quote' ? { eventAt: futureAt } : {}),
         },
       })),
@@ -124,12 +123,12 @@ describe('Jev trading batch source reproduction', () => {
     expect(excluded?.status).toBe(JevCandidatePlanStatus.Excluded)
     if (excluded?.status !== JevCandidatePlanStatus.Excluded) throw new Error('Missing spread exclusion')
     expect(excluded.reason).toBe(JevEntryExclusion.Spread)
-    expect(plan.candidates).toHaveLength(equityMarketProfile.candidateSymbols.length)
+    expect(plan.candidates).toHaveLength(native.protocol.candidateSymbols.length)
     expect(
       plan.candidates
         .filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
         .map((candidate) => candidate.symbol),
-    ).toEqual(equityMarketProfile.candidateSymbols.filter((symbol) => symbol !== 'AAPL'))
+    ).toEqual(native.protocol.candidateSymbols.filter((symbol) => symbol !== 'AAPL'))
     expect(Result.getOrThrow(reproduceJevTradingSignalBatch(observation.payload, plan))).toEqual(plan)
     const { batchId: _, ...material } = plan
     const forged = Result.getOrThrow(
@@ -153,7 +152,7 @@ describe('Jev trading batch source reproduction', () => {
 
   test('a fully ineligible entry batch makes a verified no-entry decision without a model call', () => {
     const native = nativeJevFixture()
-    const observation = nativeObservationWithWideQuotes(native, equityMarketProfile.candidateSymbols)
+    const observation = nativeObservationWithWideQuotes(native, native.protocol.candidateSymbols)
     const at = new Date(Date.parse(observation.payload.observedAt) + 100).toISOString()
     const plan = Result.getOrThrow(
       makeJevTradingSignalBatch({
@@ -220,7 +219,7 @@ describe('Jev trading batch source reproduction', () => {
     const plan = Result.getOrThrow(makeJevTradingSignalBatch(input))
     expect(plan.observationHash).toBe(fixture.observation.contentHash)
     expect(plan.protocolHash).toBe(Result.getOrThrow(canonicalHashV1Result(fixture.protocol)))
-    expect(plan.candidates.map((candidate) => candidate.symbol)).toEqual([...equityMarketProfile.candidateSymbols])
+    expect(plan.candidates.map((candidate) => candidate.symbol)).toEqual([...fixture.protocol.candidateSymbols])
     for (const candidate of plan.candidates) {
       if (candidate.status !== JevCandidatePlanStatus.Requested) throw new Error('Valid candidates must reach Jev')
       const prepared = Result.getOrThrow(jevRequestForSnapshot(fixture.snapshot, candidate.symbol))
@@ -315,7 +314,7 @@ describe('Jev trading batch source reproduction', () => {
     expect(sourceExclusion.symbol).toBe(excluded.symbol)
     expect(String(excluded.reason)).toBe(sourceExclusion.reason)
     expect(sourceExclusion.message).toBe(excluded.message)
-    expect(plan.candidates).toHaveLength(equityMarketProfile.candidateSymbols.length)
+    expect(plan.candidates).toHaveLength(fixture.protocol.candidateSymbols.length)
     expect(Result.getOrThrow(reproduceJevTradingSignalBatch(observation, plan))).toEqual(plan)
     const { batchId: _, ...material } = plan
     const changedReason = Result.getOrThrow(

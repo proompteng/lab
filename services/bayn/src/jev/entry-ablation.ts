@@ -9,6 +9,7 @@ import { JevContractError } from './contract'
 import { ChartEntryTargetFields, makeChartEntryTargetMaterial, reproduceDecisionEvidence } from './decision'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest, entryInferenceAvailableAt } from './evidence'
 import { EntryAblationSelection } from './entry-inference-input'
+import { isJevProtocolV52 } from './protocol-features'
 import { JevPurpose } from './portfolio'
 import { nativeEntryProposalExitPlan, nativeModeledLossMicros, isShortEntryProposal } from './native-entry-proposal'
 import type { ShortFundedExitPlan } from './short-exit-plan'
@@ -115,7 +116,10 @@ export const decideEntryAblation = (input: unknown) =>
       policy: makeEntryAblationPolicy(source.observation.protocol),
       ...(yield* makeChartEntryTargetMaterial(source, {
         entryPlanRejections,
-        selected: selected.slice(0, source.observation.protocol.maximumPositions),
+        selected: selected.slice(
+          0,
+          isJevProtocolV52(source.observation.protocol) ? 1 : source.observation.protocol.maximumPositions,
+        ),
       })),
     }
   }).pipe(

@@ -29,7 +29,6 @@ import {
   evaluateJevPositionManagement,
 } from '../jev/runtime'
 import { JevExitReason } from '../jev/exit'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -56,7 +55,7 @@ describeNativeJevPostgres((postgres) => {
       JevPurpose.Entry,
       undefined,
       replayAccountId,
-      { ...defaultJevProtocolDocument, maximumSymbolWeight: 0.19 },
+      { ...defaultJevProtocolDocument, maximumDecisionLagMs: 57_000 },
       '4'.repeat(64),
     )
     const { protocol } = candidate
@@ -80,7 +79,7 @@ describeNativeJevPostgres((postgres) => {
           snapshot: candidate.snapshot,
         })
         expect(result.batchPlan.schemaVersion).toBe(JevBatchPlanVersion.V8)
-        expect(calls.toSorted()).toEqual([...equityMarketProfile.candidateSymbols].sort())
+        expect(calls.toSorted()).toEqual([...defaultJevProtocolDocument.candidateSymbols].sort())
         expect(result.batchPlan.candidates.filter((candidate) => candidate.status === 'EXCLUDED')).toHaveLength(0)
         expect(Result.getOrThrow(decideJevEntry(result)).selectedSymbols).toEqual(['AAPL'])
         const store = yield* JevBatchStore
@@ -249,7 +248,7 @@ describeNativeJevPostgres((postgres) => {
             })
             expect(recovered.batchPlan.observedAt).toBe(query.observedAt)
             expect(recovered.batchPlan.schemaVersion).toBe(JevBatchPlanVersion.V8)
-            expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
+            expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length)
           } else {
             expect(calls).toBe(0)
           }
@@ -311,7 +310,7 @@ describeNativeJevPostgres((postgres) => {
             quote.symbol === 'AMZN'
               ? { ...quote, eventAt: staleAt, ingestedAt: staleAt }
               : quote.symbol === 'AAPL'
-                ? { ...quote, askPrice: quote.bidPrice * 1.01 }
+                ? { ...quote, askPrice: quote.bidPrice * 1.03 }
                 : quote,
           ),
           trades: raw.trades.map((trade) =>
@@ -330,7 +329,7 @@ describeNativeJevPostgres((postgres) => {
         expect(result.batchPlan.candidates).toContainEqual(
           expect.objectContaining({ symbol: 'AAPL', status: 'EXCLUDED', reason: JevEntryExclusion.Spread }),
         )
-        expect(calls).toBe(equityMarketProfile.candidateSymbols.length - 2)
+        expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length - 2)
       }).pipe(
         Effect.provideService(
           JevClient,
@@ -466,11 +465,11 @@ describeNativeJevPostgres((postgres) => {
               expect(Result.isSuccess(result)).toBe(true)
               if (Result.isFailure(result)) throw result.failure
               expect(calls.filter((call) => call.stage === 'CHART')).toHaveLength(
-                equityMarketProfile.candidateSymbols.length,
+                defaultJevProtocolDocument.candidateSymbols.length,
               )
               expect(calls.filter((call) => call.stage === 'BASE_START')).toHaveLength(0)
               expect(calls.filter((call) => call.stage === 'JEV')).toHaveLength(
-                equityMarketProfile.candidateSymbols.length,
+                defaultJevProtocolDocument.candidateSymbols.length,
               )
               expect(Result.getOrThrow(decideJevEntry(result.success)).selectedSymbols).toEqual(['AAPL'])
               expect(result.success.batchResult.completedAt).toBe(
@@ -499,7 +498,7 @@ describeNativeJevPostgres((postgres) => {
         const evidence = yield* evaluateJevObservation(nativeInput)
         const target = Result.getOrThrow(decideJevEntry(evidence))
         expect(target.selectedSymbols).toEqual(['AAPL'])
-        expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
+        expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length)
         const saved = yield* (yield* JevBatchStore).read(evidence.batchPlan.batchId)
         expect(saved).toEqual({ plan: evidence.batchPlan, result: evidence.batchResult })
         expect(yield* (yield* JevBatchStore).pending(nativeInput.cycleId, nativeInput.authorityGenerationHash)).toEqual(
@@ -580,7 +579,7 @@ describeNativeJevPostgres((postgres) => {
     const firstAssertionsStartedAt = performance.now()
     expect(Result.isSuccess(first)).toBe(true)
     if (Result.isSuccess(first)) expect(Result.getOrThrow(decideJevEntry(first.success)).selectedSymbols).toEqual([])
-    expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
+    expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length)
     await Effect.runPromise(phase('first-assertions', firstAssertionsStartedAt, 0))
     const restartStartedAt = performance.now()
     await postgres.restartRuntime()
@@ -593,12 +592,12 @@ describeNativeJevPostgres((postgres) => {
         _tag: 'JevAwaitingFreshWindow',
         availableAt: utcInstantFromEpochMillis(observed + 60_000),
       })
-    expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
+    expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length)
     await Effect.runPromise(phase('same-window-assertions', repeatedAssertionsStartedAt, 1000))
     const fresh = await postgres.runtime.runPromise(observeAt(60_000))
     const assertionsStartedAt = performance.now()
     expect(Result.isSuccess(fresh)).toBe(true)
-    expect(calls).toBe(2 * equityMarketProfile.candidateSymbols.length)
+    expect(calls).toBe(2 * defaultJevProtocolDocument.candidateSymbols.length)
     expect(
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
@@ -661,7 +660,7 @@ describeNativeJevPostgres((postgres) => {
         expect(Result.isFailure(result)).toBe(true)
         if (Result.isSuccess(result)) throw new Error('A partial batch authorized a decision')
         expect(result.failure._tag).toBe('JevAwaitingEvidence')
-        expect(calls).toBe(equityMarketProfile.candidateSymbols.length)
+        expect(calls).toBe(defaultJevProtocolDocument.candidateSymbols.length)
         const sql = yield* PgClient.PgClient
         expect(yield* sql`SELECT count(*)::integer AS count FROM jev_batch_results`).toEqual([{ count: 1 }])
         expect(

@@ -57,7 +57,8 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { WriterFence, type WriterFenceService } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
 import { JevExitReason, jevMaximumHoldDueAt, jevMaximumHoldSchedule } from '../jev/exit'
-import { candidateJevProtocolV52Document, decodeJevProtocol } from '../jev/protocol'
+import { candidateJevProtocolV52Document, decodeJevProtocol, retainedJevProtocolV50Document } from '../jev/protocol'
+import { v51IntradayExecutionModel } from '../jev/v47-equity-policy'
 import { nativeJevFixture } from '../jev/native.test-support'
 import {
   decodeJevPortfolio,
@@ -1618,8 +1619,17 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       )
     }
 
+    const decodedV50 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV50Document))
+    const v50Document = {
+      ...(f.document as Record<string, unknown>),
+      strategyDecision: {
+        ...(f.document as { readonly strategyDecision: Record<string, unknown> }).strategyDecision,
+        evidence: { observation: { protocol: decodedV50 } },
+      },
+    } as never
+
     // 1. Single-position v50 rejects co-held NVDA inventory on completion.
-    const v50Result = await runWith(f.document, 'NVDA', f.native.protocol)
+    const v50Result = await runWith(v50Document, 'NVDA', decodedV50)
     expect(v50Result._tag).toBe('Failure')
 
     // 2. Concurrent disjoint v52 completes cleanly when another v52 cycle holds universe symbol NVDA.
@@ -1633,7 +1643,7 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     const nonUniverseResult = await runWith(v52Document, 'ZZZ', decodedV52)
     expect(nonUniverseResult._tag).toBe('Failure')
 
-    // 4. recoverBoundExecutionContext matches v52's 240m executionModel (and rejects legacy v50's 5m model)
+    // 4. recoverBoundExecutionContext matches v52's executionModel and rejects a mismatched executionModel (v51 60m cutoff).
     const v52ExecPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
     if (v52ExecPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
       throw new Error('Expected v3 cycle execution policy')
@@ -1649,10 +1659,18 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       ...(f.document as Record<string, unknown>),
       bindings: { policyHash: Result.getOrThrow(canonicalHashV1Result(policy)) },
     } as never
-    const legacyMismatch = await Effect.runPromise(
-      Effect.result(executionCycleModule.recoverBoundExecutionContext(policy, v52BoundCycle, v52RecoveryDoc)),
+    const mismatchedModel = await Effect.runPromise(
+      Effect.result(
+        executionCycleModule.recoverBoundExecutionContext(
+          policy,
+          v52BoundCycle,
+          v52RecoveryDoc,
+          undefined,
+          v51IntradayExecutionModel,
+        ),
+      ),
     )
-    expect(legacyMismatch._tag).toBe('Failure')
+    expect(mismatchedModel._tag).toBe('Failure')
     const v52Recovered = await Effect.runPromise(
       Effect.result(
         executionCycleModule.recoverBoundExecutionContext(

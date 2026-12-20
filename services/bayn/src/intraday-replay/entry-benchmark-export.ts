@@ -72,7 +72,7 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
         seenBatches.has(batchPlan.batchId)
       )
         return yield* fail(
-          'Benchmark request does not bind a unique candidate-only v44, v45, v46, v47, v49, or v50 equity observation',
+          'Benchmark request does not bind a unique candidate-only v44, v45, v46, v47, v49, v50, or v52 equity observation',
         )
       seenBatches.add(batchPlan.batchId)
       const observedAtMs = Date.parse(manifest.observedAt)

@@ -122,8 +122,8 @@ import {
 const hash = (character: string): string => character.repeat(64)
 const accountId = 'paper-account-1'
 const sessionDate = '2026-08-18' as const
-const observedAt = '2026-08-18T16:00:02.000Z'
-const brokerObservedAt = '2026-08-18T16:00:00.000Z'
+const observedAt = '2026-08-18T15:00:02.000Z'
+const brokerObservedAt = '2026-08-18T15:00:00.000Z'
 const accountingHash = hash('a')
 
 const value = <A, E>(result: Result.Result<A, E>): A => {
@@ -154,7 +154,7 @@ const protocol = value(decodeIntradayMomentumProtocol(defaultIntradayMomentumPro
 const brokerState = (
   selectedAccountId = accountId,
   heldSymbol?: string,
-  brokerObservedAt = '2026-08-18T16:00:00.000Z',
+  brokerObservedAt = '2026-08-18T15:00:00.000Z',
   reconciledAt = brokerObservedAt,
 ) => {
   const account: AccountSnapshot = {
@@ -807,7 +807,7 @@ describe('intraday shadow decision', () => {
     'a new reconciliation of the same Jev observation preserves the exact planner and risk inputs: %j',
     async (premiums) => {
       const input = fixture(premiums)
-      const { reconciliation } = brokerState(accountId, undefined, brokerObservedAt, '2026-08-18T16:00:00.001Z')
+      const { reconciliation } = brokerState(accountId, undefined, brokerObservedAt, '2026-08-18T15:00:00.001Z')
       const plannerInput = {
         ...input.plannerInput,
         brokerState: { ...input.plannerInput.brokerState, reconciliation },
@@ -841,7 +841,7 @@ describe('intraday shadow decision', () => {
         expect(expanded.deltaRisk[0]?.evaluation).toEqual(risk.evaluation)
         expect(expanded.orderedIntentIds).toEqual(document.orderedIntentIds)
         expect(expanded.contentHash).not.toBe(document.contentHash)
-        const inconsistent = { ...risk.facts.state, ordersObservedAt: '2026-08-18T16:00:00.002Z' }
+        const inconsistent = { ...risk.facts.state, ordersObservedAt: '2026-08-18T15:00:00.002Z' }
         expect(
           Result.isFailure(
             makeExecutionDecisionDocument({
@@ -871,7 +871,7 @@ describe('intraday shadow decision', () => {
 
   test('a refreshed planning cut keeps its own state and cannot substitute the earlier observation', async () => {
     const input = fixture()
-    const refreshed = brokerState(accountId, undefined, '2026-08-18T16:00:00.001Z')
+    const refreshed = brokerState(accountId, undefined, '2026-08-18T15:00:00.001Z')
     const plannerInput = {
       ...input.plannerInput,
       brokerState: {
@@ -2081,7 +2081,7 @@ describe('intraday shadow decision', () => {
     const strategyBindingForgeries = [
       { snapshotId: hash('d') },
       { sessionDate: '2026-08-19' as const },
-      { observedAt: '2026-08-18T16:00:03.000Z' },
+      { observedAt: '2026-08-18T15:00:03.000Z' },
       { calendarHash: hash('e') },
     ]
     for (const overrides of strategyBindingForgeries) {

@@ -2,7 +2,7 @@ import { beginRecordedJevBatch, evaluateRecordedJevBatch } from '../jev/batch-ad
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { makeEntryInferenceJournal } from './entry-inference-postgres'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { v52EquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result } from 'effect'

@@ -31,7 +31,11 @@ import {
   selectJev116CandidateEntries,
   speculativeContinuationQuestionName,
 } from './jev116-research-candidate'
-import { decodeJevProtocol, defaultJevProtocolDocument as v50, retainedJevProtocolV49Document as v49 } from './protocol'
+import {
+  decodeJevProtocol,
+  retainedJevProtocolV49Document as v49,
+  retainedJevProtocolV50Document as v50,
+} from './protocol'
 import { equityMacroContext } from './v47-equity-policy'
 import { runJev116CandidateBenchmark } from '../../tools/jev/jev116-candidate-benchmark'
 

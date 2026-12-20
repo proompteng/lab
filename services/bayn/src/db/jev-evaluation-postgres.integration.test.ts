@@ -63,10 +63,7 @@ const makeRuntime = (url: string) =>
     ),
   )
 const replayAccountId = `replay-${'d'.repeat(64)}`
-const fixture = nativeJevFixture(undefined, undefined, replayAccountId, {
-  ...defaultJevProtocolDocument,
-  candidateSymbols: ['AAPL'],
-})
+const fixture = nativeJevFixture(undefined, undefined, replayAccountId, defaultJevProtocolDocument)
 const batch = Result.getOrThrow(
   makeJevTradingSignalBatch({
     observation: fixture.observation.payload,

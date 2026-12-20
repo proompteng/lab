@@ -179,9 +179,9 @@ describe('Jev inference transport', () => {
     expect(result.requestHash).toBe(Result.getOrThrow(canonicalHashV1Result(input)))
   })
 
-  test('sends all v50 Stage-2 judgments in one compressed image request with exact replay bytes', async () => {
+  test('sends all v52 Stage-2 judgments in one compressed image request with exact replay bytes', async () => {
     const input = entryEvaluationRequestFixture()
-    expect(input.request.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
+    expect(input.request.protocol.schemaVersion).toBe('bayn.jev.protocol.v52')
     expect(input.request.protocol.model).toBe('jev-1.16.0')
     const { handoff, jev } = entryCompletionFixture(input)
     if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED')

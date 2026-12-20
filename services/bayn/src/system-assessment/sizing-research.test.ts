@@ -82,7 +82,7 @@ import {
 } from '../jev/native.test-support'
 import { makeJevObservation } from '../jev/observation'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV50Document, type JevProtocol } from '../jev/protocol'
 import { compileJevEntry } from '../jev/runtime'
 import { makeInitialChartStageRequest } from '../jev/staged-chart-questions'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
@@ -178,11 +178,12 @@ const fixture = (
       inferenceRateCard,
     }
   }
-  const incumbent = arm(defaultJevProtocolDocument)
+  const baseProtocol = useCandidateFreshAnchor ? retainedJevProtocolV50Document : defaultJevProtocolDocument
+  const incumbent = arm(baseProtocol)
   const arms = {
     [Candidate]: useCandidateFreshAnchor
       ? { ...incumbent, accountBindingHash: hash({ expenseScope: `${Candidate}:fresh-anchor` }) }
-      : arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 59_000 }),
+      : arm({ ...baseProtocol, maximumDecisionLagMs: 59_000 }),
     [Incumbent]: incumbent,
     [SizeOnly]: { ...incumbent, accountBindingHash: hash({ expenseScope: SizeOnly }) },
   }
@@ -277,7 +278,7 @@ const fixture = (
       retainedOpeningRisk,
     })
     const prepared = Result.getOrThrow(
-      policy === Incumbent
+      policy === Incumbent && !useCandidateFreshAnchor
         ? prepareBacktest(backtest, original.receipt)
         : reproduceRegisteredJevBacktest(backtest, original.receipt, selected.strategyBinding.parameters),
     )
@@ -679,7 +680,7 @@ test('timed size-only preserves the incumbent build and protocol and retains a s
   }
   const size = payload.registration.policies[SizeOnly]
   const incumbent = payload.registration.policies[Incumbent]
-  const changedCaps = arm({ ...defaultJevProtocolDocument, maximumSymbolWeight: 0.15 })
+  const changedCaps = arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 57_000 })
   const changedRule = arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 58_000 })
   for (const substitution of [
     { ...size, strategyBinding: changedCaps.strategyBinding },
@@ -754,7 +755,7 @@ test('resealing evidence cannot substitute a preregistered policy, run, source c
     ...payload.registration,
     policies: {
       ...payload.registration.policies,
-      [SizeOnly]: arm({ ...defaultJevProtocolDocument, maximumSymbolWeight: 0.1 }),
+      [SizeOnly]: arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 56_000 }),
     },
   }
   expect(assessSizingResearch({ ...payload, registration }, registrationHash, artifacts)).toMatchObject({
@@ -1560,8 +1561,8 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
   expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
   expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
-  expect(incumbentNative.submitIntent.quantityAtoms).toBe((56n * 1_000_000_000n).toString())
-  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((47n * 1_000_000_000n).toString())
+  expect(incumbentNative.submitIntent.quantityAtoms).toBe((235n * 1_000_000_000n).toString())
+  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((198n * 1_000_000_000n).toString())
   const legitimateCheckpoint = sizeOnlyNative.checkpoint
   const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (

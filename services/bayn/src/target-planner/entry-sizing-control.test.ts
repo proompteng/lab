@@ -30,7 +30,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { retainedJevProtocolV50Document } from '../jev/protocol'
 import { compileJevEntry } from '../jev/runtime'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
@@ -240,7 +240,7 @@ const makeSimulatedNativeJevEntryBase = (options: {
       JevPurpose.Entry,
       options.observedAt,
       accountId,
-      defaultJevProtocolDocument,
+      retainedJevProtocolV50Document,
       hash('8'),
       { AAPL: 0.02, AMZN: 0.01 },
       dec7Calendar,

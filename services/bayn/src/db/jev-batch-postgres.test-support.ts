@@ -1,7 +1,7 @@
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { v52EquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { JevPurpose } from '../jev/portfolio'
 import { afterAll, afterEach, beforeAll, beforeEach, describe } from 'bun:test'
@@ -94,7 +94,7 @@ const excludedBase = nativeJevFixture(
 export const excludedFixture = (() => {
   const raw = makeJevMarketTestSnapshot(excludedBase.protocol, { ...excludedBase.query, archiveWatermarks: [] })
   const { snapshot } = streamingFixtureFromRaw(
-    { ...raw, quotes: raw.quotes.map((quote) => ({ ...quote, askPrice: quote.bidPrice * 1.01 })) },
+    { ...raw, quotes: raw.quotes.map((quote) => ({ ...quote, askPrice: quote.bidPrice * 1.03 })) },
     excludedBase.query,
   )
   return {

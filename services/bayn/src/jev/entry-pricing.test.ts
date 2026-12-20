@@ -1,5 +1,5 @@
 import { entryProviderFixture } from './entry-inference.test-support'
-import { defaultJevProtocolDocument } from './protocol'
+import { retainedJevProtocolV50Document } from './protocol'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { describe, expect, test } from 'bun:test'
 import { Clock, Effect, Option, Result } from 'effect'
@@ -33,7 +33,7 @@ import { makeJevTradingSignalBatch } from './trading-signals'
 
 const pricingFixture = (bidPrice: number, askPrice: number, bidSize = 100, askSize = 100, quoteAt?: string) => {
   const fixture = nativeJevFixture(undefined, undefined, undefined, {
-    ...defaultJevProtocolDocument,
+    ...retainedJevProtocolV50Document,
     candidateSymbols: ['AAPL'],
   })
   const retained = nativeJevDecisionEvidence(fixture)
@@ -303,7 +303,7 @@ describe('Jev entry execution quote eligibility', () => {
     'source-excluded %s batches retain the next signal time without reopening the consumed window',
     async (sourceFailure) => {
       const fixture = nativeJevFixture(undefined, '2026-09-04T14:30:57.529Z', undefined, {
-        ...defaultJevProtocolDocument,
+        ...retainedJevProtocolV50Document,
         candidateSymbols: ['AAPL', 'AMZN'],
       })
       const snapshot = streamingFixtureFromRaw(

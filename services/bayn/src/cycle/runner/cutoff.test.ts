@@ -5,6 +5,7 @@ import { TestClock } from 'effect/testing'
 import { BrokerRead, type BrokerReadShape } from '../../broker/alpaca/model'
 import { canonicalHashV1Result } from '../../hash'
 import { nativeJevFixture } from '../../jev/native.test-support'
+import { retainedJevProtocolV50Document } from '../../jev/protocol'
 import { executionMarketDataBinding } from '../../observe-composition/intraday-market-data'
 import { makeObserveShadowDecisionDocument } from '../../shadow-decision-contract'
 import { TargetPlanReason, TargetPlanStatus } from '../../target-planner/index'
@@ -31,7 +32,7 @@ test.each(
 )(
   'binding at $bindAt preserves expiry and rollback outcomes (database expiry=$expiresDuringBinding, rollback=$rollbackFailure)',
   async ({ bindAt, expiresDuringBinding, rollbackFailure }) => {
-    const native = nativeJevFixture(undefined, beforeCutoff)
+    const native = nativeJevFixture(undefined, beforeCutoff, undefined, retainedJevProtocolV50Document)
     const cycle = { ...makeInitialCycle(native.draft, beforeCutoff), state: CycleState.Active, stateVersion: 2 }
     expect(cycle.window.submissionCutoffAt).toBe(cutoffAt)
     const marketData = Result.getOrThrow(executionMarketDataBinding(native.snapshot))

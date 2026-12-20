@@ -41,7 +41,6 @@ import {
   nativeJevInference,
   withObservedEntryBars,
 } from '../jev/native.test-support'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -79,7 +78,7 @@ const prepareEntryBatch = (symbols: readonly string[]) =>
       JevPurpose.Entry,
       undefined,
       replayAccountId,
-      { ...defaultJevProtocolDocument, maximumSymbolWeight: 0.19 },
+      { ...defaultJevProtocolDocument, maximumDecisionLagMs: 57_000 },
       '4'.repeat(64),
     )
     const sql = yield* PgClient.PgClient
@@ -100,7 +99,7 @@ const prepareEntryBatch = (symbols: readonly string[]) =>
         quotes: raw.quotes.map((quote) =>
           quote.symbol === 'SPY' || symbols.includes(quote.symbol)
             ? quote
-            : { ...quote, askPrice: quote.bidPrice * 1.01 },
+            : { ...quote, askPrice: quote.bidPrice * 1.03 },
         ),
       },
       entry.query,
@@ -120,7 +119,7 @@ const prepareEntryBatch = (symbols: readonly string[]) =>
       }),
     )
     const requested = plan.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
-    expect(plan.candidates).toHaveLength(equityMarketProfile.candidateSymbols.length)
+    expect(plan.candidates).toHaveLength(defaultJevProtocolDocument.candidateSymbols.length)
     expect(requested.map((candidate) => candidate.symbol)).toEqual([...symbols].sort())
     const admission = yield* beginRecordedJevBatch(yield* JevBatchStore, plan, observation.payload)
     return { plan, requested, observation: observation.payload, admission }
@@ -556,9 +555,9 @@ describeNativeJevPostgres((postgres) => {
           )
           expect(
             saved?.result?.candidates.filter((candidate) => candidate.status === JevCandidateResultStatus.Excluded),
-          ).toHaveLength(equityMarketProfile.candidateSymbols.length - 1)
+          ).toHaveLength(defaultJevProtocolDocument.candidateSymbols.length - 1)
           expect(
-            saved?.result?.candidates[symbol === 'AAPL' ? 0 : equityMarketProfile.candidateSymbols.length - 1],
+            saved?.result?.candidates[symbol === 'AAPL' ? 0 : defaultJevProtocolDocument.candidateSymbols.length - 1],
           ).toEqual({
             symbol,
             status: JevCandidateResultStatus.Resolved,
