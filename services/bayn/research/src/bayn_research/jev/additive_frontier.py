@@ -1786,21 +1786,52 @@ def _sim_to_executed(res: TradeResult, origin: str) -> ExecutedTrade:
     )
 
 
+def _record_cooldown(
+    cooldown_until: dict[tuple[str, str], tuple[int, str]],
+    key: tuple[str, str],
+    until_min: int,
+    owner: str,
+) -> None:
+    """Record the latest post-stop cooldown expiry, preferring ADDITIVE ownership on ties."""
+    existing = cooldown_until.get(key)
+    if existing is None or until_min > existing[0] or (until_min == existing[0] and owner == "ADDITIVE"):
+        cooldown_until[key] = (until_min, owner)
+
+
 def _overlaps_incumbent_for_strict_retain(
     candidate_res: TradeResult,
     inc_selected: Sequence[Proposal],
     inc_observed_by_key: Mapping[tuple[str, str, str], ObservedTrip] | None,
     inc_sim_by_key: Mapping[tuple[str, str, str], TradeResult] | None,
+    *,
+    post_stop_cooldown_minutes: int = 0,
 ) -> bool:
-    """Return True if entering candidate_res would overlap ANY known incumbent decision or hold."""
+    """Return True if entering candidate_res would overlap or cool down ANY known incumbent decision."""
     assert candidate_res.free_at_min is not None
     cand_dec_min = candidate_res.proposal.decided_min
     cand_free_min = candidate_res.free_at_min
+    cand_cd_end = (
+        candidate_res.exit_min + post_stop_cooldown_minutes
+        if (
+            post_stop_cooldown_minutes > 0
+            and candidate_res.exit_reason in STOP_EXIT_REASONS
+            and candidate_res.exit_min is not None
+        )
+        else None
+    )
     for sel in inc_selected:
         if sel.session != candidate_res.proposal.session:
             continue
         # Block if any incumbent decision falls inside candidate's occupied window [decided_min, free_at_min)
         if cand_dec_min <= sel.decided_min < cand_free_min:
+            return True
+        if (
+            cand_cd_end is not None
+            and candidate_res.exit_min is not None
+            and sel.symbol == candidate_res.proposal.symbol
+            and sel.side == candidate_res.proposal.side
+            and candidate_res.exit_min <= sel.decided_min < cand_cd_end
+        ):
             return True
         if inc_observed_by_key is not None:
             obs = inc_observed_by_key.get((sel.decided, sel.symbol, sel.side))
@@ -1887,13 +1918,40 @@ def replay_screen(
     is_strict_retain = mode in {"strict_retain_incumbent_ex_post", "strict_retain_pure_sim_ex_post"}
     uses_obs_incumbent = mode in {"causal_hybrid_observed_incumbent", "strict_retain_incumbent_ex_post"}
 
+    def _record_displacement(inc_prop: Proposal, reason: str) -> None:
+        nonlocal displaced_obs_gross_micros, displaced_obs_net1bp_approx_micros
+        nonlocal displaced_sim_gross_micros, displaced_sim_net1bp_approx_micros
+        obs_tr = obs_by_key.get((inc_prop.decided, inc_prop.symbol, inc_prop.side))
+        sim_tr = _sim(inc_prop)
+        if obs_tr is not None:
+            displaced_obs_gross_micros += obs_tr.gross_micros
+            displaced_obs_net1bp_approx_micros += (
+                obs_tr.gross_micros - obs_tr.reg_fee_approx_micros - stress_cost_micros(obs_tr.turnover_micros, 1)
+            )
+        if sim_tr.status == "FILLED":
+            displaced_sim_gross_micros += sim_tr.gross_micros
+            displaced_sim_net1bp_approx_micros += sim_tr.net_approx_micros(1)
+        displaced_incumbents.append(
+            {
+                "session": inc_prop.session,
+                "decided": inc_prop.decided,
+                "symbol": inc_prop.symbol,
+                "side": inc_prop.side,
+                "displacement_reason": reason,
+                "had_observed_fill": obs_tr is not None,
+                "observed_gross_micros": obs_tr.gross_micros if obs_tr is not None else None,
+                "sim_status": sim_tr.status,
+                "sim_gross_micros": sim_tr.gross_micros if sim_tr.status == "FILLED" else None,
+            }
+        )
+
     for sess in sessions:
         slot_free_at_min = -1
         slot_free_at_dt: datetime | None = None
         slot_owner: str | None = None
         slot_state_unknown = False
         session_ok = True
-        cooldown_until: dict[tuple[str, str], int] = {}
+        cooldown_until: dict[tuple[str, str], tuple[int, str]] = {}
         sess_selected = [p for p in selected if p.session == sess]
 
         for ck in all_cuts_by_sess[sess]:
@@ -1925,30 +1983,7 @@ def replay_screen(
                 if slot_occupied:
                     if slot_owner == "ADDITIVE":
                         counters["incumbent_displaced_by_additive"] += 1
-                        obs_tr = obs_by_key.get((inc_prop.decided, inc_prop.symbol, inc_prop.side))
-                        sim_tr = _sim(inc_prop)
-                        if obs_tr is not None:
-                            displaced_obs_gross_micros += obs_tr.gross_micros
-                            displaced_obs_net1bp_approx_micros += (
-                                obs_tr.gross_micros
-                                - obs_tr.reg_fee_approx_micros
-                                - stress_cost_micros(obs_tr.turnover_micros, 1)
-                            )
-                        if sim_tr.status == "FILLED":
-                            displaced_sim_gross_micros += sim_tr.gross_micros
-                            displaced_sim_net1bp_approx_micros += sim_tr.net_approx_micros(1)
-                        displaced_incumbents.append(
-                            {
-                                "session": sess,
-                                "decided": inc_prop.decided,
-                                "symbol": inc_prop.symbol,
-                                "side": inc_prop.side,
-                                "had_observed_fill": obs_tr is not None,
-                                "observed_gross_micros": obs_tr.gross_micros if obs_tr is not None else None,
-                                "sim_status": sim_tr.status,
-                                "sim_gross_micros": sim_tr.gross_micros if sim_tr.status == "FILLED" else None,
-                            }
-                        )
+                        _record_displacement(inc_prop, "SLOT_OCCUPIED")
                     else:
                         counters["incumbent_skipped_slot_occupied_by_incumbent"] += 1
                     continue
@@ -1961,6 +1996,19 @@ def replay_screen(
                     counters["incumbent_past_entry_cutoff"] += 1
                     continue
 
+                # Apply replay post-stop cooldowns to causal incumbent entries before admitting them.
+                # In strict-retain modes, overlapping/cooling additive stops were already filtered out.
+                if not is_strict_retain and cfg.post_stop_cooldown_minutes > 0:
+                    cd = cooldown_until.get((inc_prop.symbol, inc_prop.side))
+                    if cd is not None and inc_prop.decided_min < cd[0]:
+                        if cd[1] == "ADDITIVE":
+                            counters["incumbent_displaced_by_additive_cooldown"] += 1
+                            _record_displacement(inc_prop, "ADDITIVE_COOLDOWN")
+                            continue
+                        if not uses_obs_incumbent:
+                            counters["incumbent_blocked_cooldown_by_incumbent"] += 1
+                            continue
+
                 if uses_obs_incumbent:
                     obs_tr = obs_by_key.get((inc_prop.decided, inc_prop.symbol, inc_prop.side))
                     if obs_tr is None:
@@ -1971,8 +2019,11 @@ def replay_screen(
                     slot_free_at_dt = obs_tr.last_exit_dt
                     slot_owner = "INCUMBENT"
                     if obs_tr.inferred_stop_exit and cfg.post_stop_cooldown_minutes > 0:
-                        cooldown_until[(obs_tr.symbol, obs_tr.side)] = (
-                            minute_epoch(obs_tr.last_exit_dt) + cfg.post_stop_cooldown_minutes
+                        _record_cooldown(
+                            cooldown_until,
+                            (obs_tr.symbol, obs_tr.side),
+                            minute_epoch(obs_tr.last_exit_dt) + cfg.post_stop_cooldown_minutes,
+                            "INCUMBENT",
                         )
                 else:
                     sres = _sim(inc_prop)
@@ -1990,7 +2041,12 @@ def replay_screen(
                     slot_free_at_dt = None
                     slot_owner = "INCUMBENT"
                     if ex.exit_reason in STOP_EXIT_REASONS and cfg.post_stop_cooldown_minutes > 0:
-                        cooldown_until[(ex.symbol, ex.side)] = ex.exit_min + cfg.post_stop_cooldown_minutes
+                        _record_cooldown(
+                            cooldown_until,
+                            (ex.symbol, ex.side),
+                            ex.exit_min + cfg.post_stop_cooldown_minutes,
+                            "INCUMBENT",
+                        )
                 continue
 
             # Empty incumbent cut: evaluate additive proposals if screen enables them
@@ -2010,7 +2066,7 @@ def replay_screen(
                     continue
                 if cfg.post_stop_cooldown_minutes > 0:
                     cd = cooldown_until.get((p.symbol, p.side))
-                    if cd is not None and p.decided_min < cd:
+                    if cd is not None and p.decided_min < cd[0]:
                         counters["additive_blocked_cooldown"] += 1
                         continue
                 if not screen.predicate(p):
@@ -2036,6 +2092,7 @@ def replay_screen(
                     sess_selected,
                     obs_by_key if uses_obs_incumbent else None,
                     inc_sim_by_receipt if not uses_obs_incumbent else None,
+                    post_stop_cooldown_minutes=cfg.post_stop_cooldown_minutes,
                 )
                 if would_overlap:
                     counters["additive_blocked_would_displace_incumbent"] += 1
@@ -2047,7 +2104,12 @@ def replay_screen(
             slot_free_at_dt = None
             slot_owner = "ADDITIVE"
             if ex.exit_reason in STOP_EXIT_REASONS and cfg.post_stop_cooldown_minutes > 0:
-                cooldown_until[(ex.symbol, ex.side)] = ex.exit_min + cfg.post_stop_cooldown_minutes
+                _record_cooldown(
+                    cooldown_until,
+                    (ex.symbol, ex.side),
+                    ex.exit_min + cfg.post_stop_cooldown_minutes,
+                    "ADDITIVE",
+                )
 
         session_complete[sess] = session_ok
 
@@ -2139,11 +2201,25 @@ def compute_hindsight_oracles(
     cfg: SimConfig,
 ) -> dict[str, dict[str, Any]]:
     """Compute exact 1-slot DP hindsight ceilings (explicitly non-tradable)."""
-    unpriced_by_sess: dict[str, int] = collections.Counter()
+    all_cut_unpriced_by_sess: dict[str, int] = collections.Counter()
+    empty_cut_unpriced_by_sess: dict[str, int] = collections.Counter()
+    strict_retain_unpriced_by_sess: dict[str, int] = collections.Counter()
     for res in additive_results:
-        if res.status in UNPRICED_STATUSES:
-            unpriced_by_sess[res.proposal.session] += 1
-    session_complete = {s: unpriced_by_sess.get(s, 0) == 0 for s in sessions}
+        if res.status not in UNPRICED_STATUSES:
+            continue
+        p = res.proposal
+        if p.minutes_to_close < cfg.additive_entry_cutoff_minutes_before_close:
+            continue
+        all_cut_unpriced_by_sess[p.session] += 1
+        if p.cut_key in selected_cut_keys:
+            continue
+        empty_cut_unpriced_by_sess[p.session] += 1
+        inside_obs = any(
+            obs.session == p.session and obs.obs_entry_min <= p.decided_min < obs.obs_free_at_min
+            for obs in observed_trips
+        )
+        if not inside_obs:
+            strict_retain_unpriced_by_sess[p.session] += 1
 
     empty_cut_filled = [
         _sim_to_executed(r, "ADDITIVE_SIM")
@@ -2169,13 +2245,24 @@ def compute_hindsight_oracles(
             continue
         if r.proposal.minutes_to_close < cfg.additive_entry_cutoff_minutes_before_close:
             continue
-        if not _overlaps_incumbent_for_strict_retain(r, selected_props, obs_by_key, None):
+        if not _overlaps_incumbent_for_strict_retain(
+            r,
+            selected_props,
+            obs_by_key,
+            None,
+            post_stop_cooldown_minutes=cfg.post_stop_cooldown_minutes,
+        ):
             strict_retain_filled.append(_sim_to_executed(r, "ADDITIVE_SIM"))
 
     # Helper to solve per session at target bps=1 (and report all bps on chosen set, plus per-bps oracle summary)
     def _build_1slot_oracle(
-        name: str, desc: str, pool: Sequence[ExecutedTrade], fixed_obs: Sequence[ExecutedTrade] = ()
+        name: str,
+        desc: str,
+        pool: Sequence[ExecutedTrade],
+        unpriced_by_sess: Mapping[str, int],
+        fixed_obs: Sequence[ExecutedTrade] = (),
     ) -> dict[str, Any]:
+        session_complete = {s: unpriced_by_sess.get(s, 0) == 0 for s in sessions}
         by_sess_pool: dict[str, list[ExecutedTrade]] = collections.defaultdict(list)
         for tr in pool:
             by_sess_pool[tr.session].append(tr)
@@ -2240,10 +2327,11 @@ def compute_hindsight_oracles(
         )
 
     # Unconstrained per-receipt upper bound (ignores 1-slot constraint completely!)
+    empty_session_complete = {s: empty_cut_unpriced_by_sess.get(s, 0) == 0 for s in sessions}
     best_per_receipt_by_bps: dict[str, int | None] = {}
     unconstrained_ge500_by_bps: dict[str, int | None] = {}
     unconstrained_gt1000_by_bps: dict[str, int | None] = {}
-    all_ok = all(session_complete.get(s, True) for s in sessions)
+    all_ok = all(empty_session_complete.get(s, True) for s in sessions)
     by_receipt: dict[tuple[str, str, str], list[TradeResult]] = collections.defaultdict(list)
     for r in additive_results:
         if (
@@ -2285,6 +2373,7 @@ def compute_hindsight_oracles(
         "tradable": False,
         "ignores_slot_constraint": True,
         "complete_net_available": all_ok,
+        "unpriced_count": sum(empty_cut_unpriced_by_sess.values()),
         "fill_model": cfg.fill_model,
         "eligible_receipt_count": len(by_receipt),
         "net_micros_by_bps": best_per_receipt_by_bps,
@@ -2298,11 +2387,13 @@ def compute_hindsight_oracles(
             "oracle_additive_empty_cuts_1slot",
             "Exact 1-slot DP hindsight ceiling on empty-incumbent additive cuts (respecting entry cutoff).",
             empty_cut_filled,
+            empty_cut_unpriced_by_sess,
         ),
         "oracle_additive_all_cuts_1slot": _build_1slot_oracle(
             "oracle_additive_all_cuts_1slot",
             "Exact 1-slot DP hindsight ceiling on ALL additive cuts incl. 37 shared with incumbent.",
             all_cut_filled,
+            all_cut_unpriced_by_sess,
         ),
         "oracle_combined_with_observed_incumbent_1slot": _build_1slot_oracle(
             "oracle_combined_with_observed_incumbent_1slot",
@@ -2311,11 +2402,13 @@ def compute_hindsight_oracles(
                 "62 trips."
             ),
             empty_cut_filled + obs_exec,
+            empty_cut_unpriced_by_sess,
         ),
         "oracle_additive_strict_retain_observed_1slot": _build_1slot_oracle(
             "oracle_additive_strict_retain_observed_1slot",
             "Strict ex-post ceiling: locks all 62 observed trips and optimizes additive trades in strictly free gaps.",
             strict_retain_filled,
+            strict_retain_unpriced_by_sess,
             fixed_obs=obs_exec,
         ),
         "oracle_additive_unconstrained_per_receipt": unconstrained_oracle,

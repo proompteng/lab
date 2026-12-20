@@ -19,6 +19,7 @@ from bayn_research.jev.additive_frontier import (
     _compute_causal_features,
     _solve_wis_1slot,
     calculate_session_fees_micros,
+    compute_hindsight_oracles,
     exact_day_block_bootstrap_delta,
     load_observed,
     load_ohlcv,
@@ -771,3 +772,223 @@ def test_end_to_end_cli_determinism_and_early_close(tmp_path: Path) -> None:
     assert hyb["counters"]["additive_blocked_entry_cutoff"] == 1
     assert hyb["additive_trade_count"] == 1
     assert "NO_PROMOTION" in md1.read_text(encoding="utf-8")
+
+
+def test_causal_incumbent_blocked_by_additive_post_stop_cooldown(tmp_path: Path) -> None:
+    # Additive AAPL LONG decided 15:00 stops out at 15:01; selected AAPL LONG decided 15:10 is within 15m.
+    ohlcv = _session_bars(
+        "AAPL",
+        "2026-12-15",
+        base_price=100.0,
+        overrides={
+            "2026-12-15T15:01:00Z": {"open": 100.0, "high": 100.1, "low": 98.5, "close": 98.8, "volume": 5000},
+        },
+    )
+    add_rows = [
+        _proposal_row(
+            session="2026-12-15",
+            decided="2026-12-15T15:00:05.000Z",
+            symbol="AAPL",
+            side="LONG",
+            gain_usd=100.0,
+            loss_usd=50.0,
+        ),
+    ]
+    sel_rows = [
+        _proposal_row(
+            session="2026-12-15",
+            decided="2026-12-15T15:10:05.000Z",
+            symbol="AAPL",
+            side="LONG",
+            gain_usd=50.0,
+            loss_usd=50.0,
+        ),
+    ]
+    obs_data = {
+        "protocol": PROTOCOL_V49,
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": "2026-12-15T15:10:05.000Z",
+                "placed": "2026-12-15T15:10:06.000Z",
+                "firstFillAt": "2026-12-15T15:10:10.000Z",
+                "lastEntryAt": "2026-12-15T15:10:10.000Z",
+                "firstExitAt": "2026-12-15T15:20:00.000Z",
+                "lastExitAt": "2026-12-15T15:20:00.000Z",
+                "shares": 100,
+                "entryMicros": 10_000_000_000,
+                "exitMicros": 10_020_000_000,
+                "planRewardMicros": 50_000_000,
+                "planRiskMicros": 50_000_000,
+            }
+        ],
+        "feesMicrosByDay": {
+            "2026-12-15": calculate_session_fees_micros(
+                session_date="2026-12-15",
+                sell_notional_micros=10_020_000_000,
+                total_shares_both_sides=200,
+                sell_order_shares=(100,),
+            )["total_micros"]
+        },
+    }
+    _, bars, universe, _ = load_ohlcv(_write_json(tmp_path / "ohlcv.json", ohlcv))
+    _, additive = load_proposals(
+        _write_json(tmp_path / "add.json", add_rows),
+        source="ADDITIVE",
+        label="additive",
+        bars=bars,
+        universe=universe,
+    )
+    _, selected = load_proposals(
+        _write_json(tmp_path / "sel.json", sel_rows),
+        source="SELECTED",
+        label="selected",
+        bars=bars,
+        universe=universe,
+    )
+    _, obs_trips, fees_by_day, _ = load_observed(_write_json(tmp_path / "obs.json", obs_data), selected=selected)
+
+    cfg_cd = SimConfig(fill_model="realistic_adverse", post_stop_cooldown_minutes=15)
+    cache_cd = {id(p): simulate_proposal(p, bars, cfg_cd) for p in list(additive) + list(selected)}
+    for mode in ("causal_pure_sim_incumbent", "causal_hybrid_observed_incumbent"):
+        arm = replay_screen(
+            screen=_screen_by_name("additive_all_max_gain"),
+            mode=mode,
+            sessions=["2026-12-15"],
+            additive=additive,
+            selected=selected,
+            observed_trips=obs_trips,
+            sim_cache=cache_cd,
+            bars=bars,
+            cfg=cfg_cd,
+            posted_fees_by_day=fees_by_day,
+        )
+        assert arm["incumbent_trade_count"] == 0
+        assert arm["additive_trade_count"] == 1
+        assert arm["displaced_incumbent_count"] == 1
+        assert arm["counters"]["incumbent_displaced_by_additive_cooldown"] == 1
+        assert arm["displaced_incumbents"][0]["displacement_reason"] == "ADDITIVE_COOLDOWN"
+
+    cfg_nocd = SimConfig(fill_model="realistic_adverse", post_stop_cooldown_minutes=0)
+    cache_nocd = {id(p): simulate_proposal(p, bars, cfg_nocd) for p in list(additive) + list(selected)}
+    for mode in ("causal_pure_sim_incumbent", "causal_hybrid_observed_incumbent"):
+        arm_nocd = replay_screen(
+            screen=_screen_by_name("additive_all_max_gain"),
+            mode=mode,
+            sessions=["2026-12-15"],
+            additive=additive,
+            selected=selected,
+            observed_trips=obs_trips,
+            sim_cache=cache_nocd,
+            bars=bars,
+            cfg=cfg_nocd,
+            posted_fees_by_day=fees_by_day,
+        )
+        assert arm_nocd["incumbent_trade_count"] == 1
+        assert arm_nocd["displaced_incumbent_count"] == 0
+
+    for mode in ("strict_retain_incumbent_ex_post", "strict_retain_pure_sim_ex_post"):
+        sr = replay_screen(
+            screen=_screen_by_name("additive_all_max_gain"),
+            mode=mode,
+            sessions=["2026-12-15"],
+            additive=additive,
+            selected=selected,
+            observed_trips=obs_trips,
+            sim_cache=cache_cd,
+            bars=bars,
+            cfg=cfg_cd,
+            posted_fees_by_day=fees_by_day,
+        )
+        assert sr["incumbent_trade_count"] == 1
+        assert sr["additive_trade_count"] == 0
+        assert sr["displaced_incumbent_count"] == 0
+        assert sr["counters"]["additive_blocked_would_displace_incumbent"] == 1
+
+
+def test_oracle_completeness_scoped_to_eligible_candidates(tmp_path: Path) -> None:
+    # Missing 20:31 (inside final 45m cutoff before 21:00 close) and 16:01 (shared cut with selected).
+    ohlcv = _session_bars(
+        "AAPL",
+        "2026-12-15",
+        base_price=100.0,
+        skip={"2026-12-15T16:01:00Z", "2026-12-15T20:31:00Z"},
+    )
+    ohlcv += _session_bars("MSFT", "2026-12-15", base_price=100.0)
+    add_rows = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T15:00:05.000Z", symbol="AAPL"),
+        # Shared cut with selected MSFT 16:00 -> excluded from empty/combined/strict_retain, eligible in all_cuts
+        _proposal_row(session="2026-12-15", decided="2026-12-15T16:00:05.000Z", symbol="AAPL"),
+        # Inside final 45m cutoff (30m before 21:00 close) -> excluded under 45m cutoff, eligible under 5m cutoff
+        _proposal_row(session="2026-12-15", decided="2026-12-15T20:30:05.000Z", symbol="AAPL"),
+    ]
+    sel_rows = [
+        _proposal_row(session="2026-12-15", decided="2026-12-15T16:00:05.000Z", symbol="MSFT"),
+    ]
+    _, bars, universe, _ = load_ohlcv(_write_json(tmp_path / "ohlcv.json", ohlcv))
+    _, additive = load_proposals(
+        _write_json(tmp_path / "add.json", add_rows),
+        source="ADDITIVE",
+        label="additive",
+        bars=bars,
+        universe=universe,
+    )
+    _, selected = load_proposals(
+        _write_json(tmp_path / "sel.json", sel_rows),
+        source="SELECTED",
+        label="selected",
+        bars=bars,
+        universe=universe,
+    )
+
+    cfg_45 = SimConfig(fill_model="realistic_adverse", additive_entry_cutoff_minutes_before_close=45)
+    oracles_45 = compute_hindsight_oracles(
+        sessions=["2026-12-15"],
+        additive_results=[simulate_proposal(p, bars, cfg_45) for p in additive],
+        selected_cut_keys={p.cut_key for p in selected},
+        selected_props=selected,
+        observed_trips=(),
+        cfg=cfg_45,
+    )
+    for name in (
+        "oracle_additive_empty_cuts_1slot",
+        "oracle_combined_with_observed_incumbent_1slot",
+        "oracle_additive_strict_retain_observed_1slot",
+        "oracle_additive_unconstrained_per_receipt",
+    ):
+        assert oracles_45[name]["complete_net_available"] is True
+        assert oracles_45[name]["net_micros_by_bps"]["1"] is not None
+    assert oracles_45["oracle_additive_all_cuts_1slot"]["complete_net_available"] is False
+    assert oracles_45["oracle_additive_all_cuts_1slot"]["net_micros_by_bps"]["1"] is None
+
+    # Under 5m cutoff with 16:01 present (only 20:31 missing), all oracles become incomplete.
+    ohlcv_5 = _session_bars("AAPL", "2026-12-15", base_price=100.0, skip={"2026-12-15T20:31:00Z"})
+    ohlcv_5 += _session_bars("MSFT", "2026-12-15", base_price=100.0)
+    _, bars_5, universe_5, _ = load_ohlcv(_write_json(tmp_path / "ohlcv5.json", ohlcv_5))
+    _, additive_5 = load_proposals(
+        _write_json(tmp_path / "add5.json", add_rows),
+        source="ADDITIVE",
+        label="additive",
+        bars=bars_5,
+        universe=universe_5,
+    )
+    _, selected_5 = load_proposals(
+        _write_json(tmp_path / "sel5.json", sel_rows),
+        source="SELECTED",
+        label="selected",
+        bars=bars_5,
+        universe=universe_5,
+    )
+    cfg_5 = SimConfig(fill_model="realistic_adverse", additive_entry_cutoff_minutes_before_close=5)
+    oracles_5 = compute_hindsight_oracles(
+        sessions=["2026-12-15"],
+        additive_results=[simulate_proposal(p, bars_5, cfg_5) for p in additive_5],
+        selected_cut_keys={p.cut_key for p in selected_5},
+        selected_props=selected_5,
+        observed_trips=(),
+        cfg=cfg_5,
+    )
+    for name, oracle in oracles_5.items():
+        assert oracle["complete_net_available"] is False, name
+        assert oracle["net_micros_by_bps"]["1"] is None, name
