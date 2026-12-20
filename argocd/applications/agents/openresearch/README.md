@@ -19,3 +19,20 @@ It is available from the experiment command on the local backend. An explicit
 self-contained Python file to Google and consumes Colab units. The command prints JSON and releases its own
 runtime on exit. Only send code and inputs approved for processing in Colab. The dashboard has no
 Google credentials, Kubernetes API token or authority to create Jobs.
+
+## Agents Shell
+
+OpenResearch registers the existing Agents Shell MCP server for Antigravity and Codex on startup.
+Workers can use the full tool catalog, including administrative operations. Any code running in
+the private dashboard can exercise that authority. Keep the dashboard owner-only and use trusted
+projects. The server runs commands with its existing GitHub, infrastructure and cluster access.
+
+Use `repo_session_open` with a distinct name per worker to open a fresh branch of
+`proompteng/lab`. Use the returned session ID for edits, tests, Git and GitHub CLI commands.
+The local research project and the remote repository have separate worktrees.
+
+The bridge rereads a projected token for the Shell audience on every request. The existing
+Agents Shell deployment validates the token, running pod UID and live controller chain on
+`/mcp/openresearch` when `AGENTS_SHELL_OPENRESEARCH_ENABLED` is true. The regular `/mcp`
+route still requires its original OAuth authorization for tools. Colab has a different audience.
+Removing the opt-in and rolling out Agents Shell revokes this workload's access.
