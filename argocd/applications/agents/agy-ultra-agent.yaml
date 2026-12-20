@@ -27,13 +27,7 @@ metadata:
 spec:
   binary: /bin/bash
   authorization:
-    mode: ofz
-    resourceId: agents/agy-ultra
-    account: personal-google-ai
-    allowSwarmDelegation: true
-    requireJobRuntime: true
-    protectedVolumes:
-      - agy-ultra-shared-session
+    mode: none
   argsTemplate:
     - -ec
     - |

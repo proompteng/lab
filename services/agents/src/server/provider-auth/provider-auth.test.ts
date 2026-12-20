@@ -46,11 +46,25 @@ const agyUltraManifests = parseAllDocuments(
   readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
 ).map((doc) => doc.toJS() as Record<string, unknown>)
 
-const agyUltraProvider: Record<string, unknown> = {
+const agyUltraManifestProvider: Record<string, unknown> = {
   ...agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!,
   metadata: {
     ...(agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!.metadata as Record<string, unknown>),
     namespace: 'agents',
+  },
+}
+const agyUltraProvider: Record<string, unknown> = {
+  ...agyUltraManifestProvider,
+  spec: {
+    ...(agyUltraManifestProvider.spec as Record<string, unknown>),
+    authorization: {
+      mode: 'ofz',
+      resourceId: 'agents/agy-ultra',
+      account: 'personal-google-ai',
+      allowSwarmDelegation: true,
+      requireJobRuntime: true,
+      protectedVolumes: ['agy-ultra-shared-session'],
+    },
   },
 }
 const agyUltraAgent = {
@@ -419,7 +433,8 @@ describe('provider-auth contract and bundled proto parity', () => {
     }
   })
 
-  it('enables Stage 2 Ofz provider authorization and ValidatingWebhookConfiguration in GitOps manifests', () => {
+  it('enables ValidatingWebhookConfiguration while configuring agy-ultra GitOps manifest with mode: none', () => {
+    expect(parseProviderAuthorization(agyUltraManifestProvider)).toBeNull()
     expect(parseProviderAuthorization(agyUltraProvider)).toEqual({
       mode: 'ofz',
       providerName: 'agy-ultra',

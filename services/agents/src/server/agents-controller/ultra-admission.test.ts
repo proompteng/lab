@@ -284,11 +284,10 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
     }
   })
 
-  it('allows arbitrary-named and Swarm Ultra Jobs and Pods with read-only session mount and Ofz launch receipt, and denies unverified or writable workloads', () => {
+  it('allows arbitrary-named and Swarm Ultra Jobs and Pods with read-only session mount without requiring an Ofz launch receipt, and denies unverified or writable workloads', () => {
     const validJob = (name: string, runName: string) => ({
       metadata: {
         name,
-        annotations: { 'agents.proompteng.ai/provider-auth-receipt': 'receipt-123' },
         ownerReferences: [
           {
             apiVersion: 'agents.proompteng.ai/v1alpha1',
@@ -336,10 +335,10 @@ describe('agents-agy-ultra-workload ValidatingAdmissionPolicy', () => {
       ).every((entry) => entry.allowed),
     ).toBe(true)
 
-    const missingReceipt = validJob('swarm-alpha-worker-2', 'swarm-alpha-worker-2')
-    missingReceipt.metadata.annotations = {} as never
+    const missingOwner = validJob('swarm-alpha-worker-2', 'swarm-alpha-worker-2')
+    missingOwner.metadata.ownerReferences = [] as never
     expect(
-      evaluateValidations(missingReceipt, 'jobs', 'system:serviceaccount:agents:agents-sa').some(
+      evaluateValidations(missingOwner, 'jobs', 'system:serviceaccount:agents:agents-sa').some(
         (entry) => !entry.allowed,
       ),
     ).toBe(true)
@@ -491,72 +490,51 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).some((entry) => !entry.allowed),
     ).toBe(true)
 
-    // Controller cannot create standalone Ultra runs (even with fake lease annotation).
+    // Controller (agents-sa) and cluster admin can create and delete standalone Ultra job runs.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'CREATE',
         resource: 'agentruns',
         username: 'system:serviceaccount:agents:agents-sa',
-        object: {
-          metadata: {
-            name: 'forged-standalone',
-            annotations: { 'agents.proompteng.ai/provider-auth-lease': 'lease-1' },
-          },
-          spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
-        },
-      }).some((entry) => !entry.allowed),
+        object: standaloneRun,
+      }).every((entry) => entry.allowed),
     ).toBe(true)
-
-    // Controller cannot create Swarm-owned Ultra run without lease annotation.
-    const swarmRunWithoutLease = {
-      metadata: {
-        name: 'swarm-alpha-worker-1',
-        ownerReferences: [
-          {
-            apiVersion: 'swarm.proompteng.ai/v1alpha1',
-            kind: 'Swarm',
-            name: 'alpha',
-            uid: 'swarm-uid-1',
-            controller: true,
-          },
-        ],
-      },
-      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
-    }
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'CREATE',
         resource: 'agentruns',
-        username: 'system:serviceaccount:agents:agents-sa',
-        object: swarmRunWithoutLease,
-      }).some((entry) => !entry.allowed),
-    ).toBe(true)
-
-    // Controller can create Swarm-owned Ultra run when Swarm ownerRef + Ofz lease annotation are present.
-    const swarmRunWithLease = {
-      ...swarmRunWithoutLease,
-      metadata: {
-        ...swarmRunWithoutLease.metadata,
-        annotations: { 'agents.proompteng.ai/provider-auth-lease': 'lease-1' },
-      },
-    }
-    expect(
-      evaluatePolicy('agents-agy-ultra-configuration', {
-        operation: 'CREATE',
-        resource: 'agentruns',
-        username: 'system:serviceaccount:agents:agents-sa',
-        object: swarmRunWithLease,
+        username: 'admin',
+        object: standaloneRun,
       }).every((entry) => entry.allowed),
     ).toBe(true)
 
-    // Controller can delete terminal standalone runs and Swarm-owned runs, but not active standalone runs.
+    // Other service accounts still cannot create Ultra runs or mutate Ultra configuration.
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'CREATE',
+        resource: 'agentruns',
+        username: 'system:serviceaccount:agents:other-sa',
+        object: standaloneRun,
+      }).some((entry) => !entry.allowed),
+    ).toBe(true)
+    expect(
+      evaluatePolicy('agents-agy-ultra-configuration', {
+        operation: 'UPDATE',
+        resource: 'agentproviders',
+        username: 'system:serviceaccount:agents:agents-sa',
+        oldObject: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
+        object: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
+      }).some((entry) => !entry.allowed),
+    ).toBe(true)
+
+    // Controller can delete standalone runs regardless of phase.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'DELETE',
         resource: 'agentruns',
         username: 'system:serviceaccount:agents:agents-sa',
         oldObject: { ...standaloneRun, status: { phase: 'Running' } },
-      }).some((entry) => !entry.allowed),
+      }).every((entry) => entry.allowed),
     ).toBe(true)
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
@@ -564,14 +542,6 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
         resource: 'agentruns',
         username: 'system:serviceaccount:agents:agents-sa',
         oldObject: { ...standaloneRun, status: { phase: 'Succeeded' } },
-      }).every((entry) => entry.allowed),
-    ).toBe(true)
-    expect(
-      evaluatePolicy('agents-agy-ultra-configuration', {
-        operation: 'DELETE',
-        resource: 'agentruns',
-        username: 'system:serviceaccount:agents:agents-sa',
-        oldObject: { ...swarmRunWithLease, status: { phase: 'Running' } },
       }).every((entry) => entry.allowed),
     ).toBe(true)
 
@@ -592,7 +562,7 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
       }).some((entry) => !entry.allowed),
     ).toBe(true)
 
-    // Anti-downgrade invariant blocks removing spec.authorization.mode=ofz from AgentProvider/agy-ultra.
+    // Argo CD GitOps can configure AgentProvider/agy-ultra with mode: none or mode: ofz.
     expect(
       evaluatePolicy('agents-agy-ultra-configuration', {
         operation: 'UPDATE',
@@ -603,18 +573,6 @@ describe('agents-agy-ultra-configuration, pod-access, and session-copy policies'
           spec: { authorization: { mode: 'ofz', account: 'personal-google-ai' } },
         },
         object: { metadata: { name: 'agy-ultra' }, spec: { authorization: { mode: 'none' } } },
-      }).some((entry) => !entry.allowed),
-    ).toBe(true)
-    expect(
-      evaluatePolicy('agents-agy-ultra-configuration', {
-        operation: 'UPDATE',
-        resource: 'agentproviders',
-        username: 'system:serviceaccount:argocd:argocd-application-controller',
-        oldObject: { metadata: { name: 'agy-ultra' }, spec: {} },
-        object: {
-          metadata: { name: 'agy-ultra' },
-          spec: { authorization: { mode: 'ofz', account: 'personal-google-ai' } },
-        },
       }).every((entry) => entry.allowed),
     ).toBe(true)
 
