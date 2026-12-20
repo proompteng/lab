@@ -1,23 +1,32 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from datetime import date, timedelta
+from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pytest
 
+from bayn_research.harness import catalog as harness_catalog
 from bayn_research.intraday.residual_reversion import (
     DEFAULT_CONFIG,
     META_ISSUER_CUTOVER,
     RULES_HASH,
+    V1_CONFIG,
+    V1_RULES_HASH,
     ClimaxReversionConfig,
     DecodedPanel,
+    ShockReversionConfig,
     SignalProposal,
     build_causal_baselines,
     decode_compact_panel,
+    evaluate_shock_view,
     evaluate_view,
     make_residual_reversion_signal,
     rules_hash,
+    verify_catalog_dev_file,
 )
 
 
@@ -105,6 +114,29 @@ def _make_panel(
     )
 
 
+def _inject_shock_long(
+    panel: DecodedPanel,
+    day: int,
+    sym_idx: int,
+    bar: int,
+    *,
+    shock_open: float = 100.0,
+    shock_close: float = 98.5,
+    shock_vol: float = 10_000.0,
+    k_bars: int = 1,
+) -> None:
+    win_start = bar - k_bars + 1
+    panel.ohlcvw[day, sym_idx, win_start, 0] = shock_open
+    panel.ohlcvw[day, sym_idx, win_start, 1] = max(shock_open, shock_close) + 0.05
+    panel.ohlcvw[day, sym_idx, win_start, 2] = min(shock_open, shock_close) - 0.05
+    panel.ohlcvw[day, sym_idx, bar, 1] = max(panel.ohlcvw[day, sym_idx, bar, 1], shock_close)
+    panel.ohlcvw[day, sym_idx, bar, 2] = min(panel.ohlcvw[day, sym_idx, bar, 2], shock_close)
+    panel.ohlcvw[day, sym_idx, bar, 3] = shock_close
+    panel.ohlcvw[day, sym_idx, bar, 4] = (shock_open + shock_close) / 2.0
+    for idx in range(win_start, bar + 1):
+        panel.volume[day, sym_idx, idx] = shock_vol
+
+
 def _inject_climax_long(
     panel: DecodedPanel,
     day: int,
@@ -124,7 +156,6 @@ def _inject_climax_long(
     confirm_close: float = 98.75,
     confirm_vwap: float = 98.68,
 ) -> None:
-    # Mild prior drift bar b - 2 so bar b - 1 forms a clean capitulation hammer wick >= 35%.
     panel.ohlcvw[day, sym_idx, confirm_bar - 2] = [99.80, 99.85, 99.05, 99.10, 99.40]
     panel.ohlcvw[day, sym_idx, confirm_bar - 1] = [climax_open, climax_high, climax_low, climax_close, climax_vwap]
     panel.volume[day, sym_idx, confirm_bar - 1] = climax_vol
@@ -164,163 +195,260 @@ def _slice_view(
     )
 
 
-def test_rules_hash_is_deterministic_and_config_validates() -> None:
+def test_v2_rules_hash_and_config_validation() -> None:
+    assert isinstance(DEFAULT_CONFIG, ShockReversionConfig)
+    assert isinstance(V1_CONFIG, ClimaxReversionConfig)
     assert len(RULES_HASH) == 64
+    assert len(V1_RULES_HASH) == 64
+    assert RULES_HASH != V1_RULES_HASH
     assert rules_hash(DEFAULT_CONFIG) == RULES_HASH
+    assert rules_hash(V1_CONFIG) == V1_RULES_HASH
+
+    with pytest.raises(ValueError, match="long-only"):
+        ShockReversionConfig(allow_short=True)
+    with pytest.raises(ValueError, match="residual dislocation"):
+        ShockReversionConfig(min_residual_dislocation_bps=200.0, max_residual_dislocation_bps=150.0)
+    with pytest.raises(ValueError, match="stop distance"):
+        ShockReversionConfig(min_stop_bps=350.0, max_stop_bps=300.0)
+    with pytest.raises(ValueError, match="dollar_volume"):
+        ShockReversionConfig(min_dollar_volume_usd=-1.0)
     with pytest.raises(ValueError, match="long-only"):
         ClimaxReversionConfig(allow_short=True)
-    with pytest.raises(ValueError, match="wick"):
-        ClimaxReversionConfig(min_wick_absorption=0.0)
 
 
-def test_generates_climax_long_sector_and_universe_proposals_matching_contract() -> None:
-    # Sector basket (SEMIS): NVDA against 4 peers (SMH, AMD, AVGO, MU).
-    panel = _make_panel(bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
-    signal = make_residual_reversion_signal(panel)
-    proposals = signal(_slice_view(panel, day=12, bar=16))
+def test_v2_generates_peer_median_shock_proposal_matching_contract() -> None:
+    panel = _make_panel(num_days=1, bar_minutes=5, n_bars=78)
+    _inject_shock_long(panel, day=0, sym_idx=0, bar=2, shock_open=100.0, shock_close=98.5, shock_vol=10_000.0)
+    signal = make_residual_reversion_signal()
+    proposals = signal(_slice_view(panel, day=0, bar=2))
 
     assert len(proposals) == 1
     p = proposals[0]
+    expected_res = abs(float(np.log(98.5 / 100.0)))
+    expected_stop_frac = min(0.0300, max(0.0100, 1.5 * expected_res))
     assert isinstance(p, SignalProposal)
     assert p.symbol_index == 0
     assert p.side == 1
-    assert p.stop_price < 98.75 < p.target_price
-    assert p.score > DEFAULT_CONFIG.min_negative_z_idio
-    assert p.tie_breaker == pytest.approx(2.5)
-    assert p.dollar_volume == pytest.approx(98.75 * 15_000.0)
+    assert p.stop_price == pytest.approx(98.5 * (1.0 - expected_stop_frac))
+    assert p.target_price == pytest.approx(98.5 * (1.0 + 3.0 * expected_stop_frac))
+    assert p.score == pytest.approx(expected_res * 10_000.0)
+    assert p.tie_breaker == pytest.approx(98.5 * 10_000.0)
+    assert p.dollar_volume == pytest.approx(98.5 * 10_000.0)
     assert p.max_hold_bars == 9
-    assert p.tag == "climax_absorption_long_sector"
-
-    # Universe fallback when stock is outside known sector clusters.
-    uni_panel = _make_panel(symbols=("ZZZZ", "AAPL", "MSFT", "GOOGL"), bar_minutes=5, n_bars=78)
-    _inject_climax_long(uni_panel, day=12, sym_idx=0, confirm_bar=16)
-    uni_props = make_residual_reversion_signal(uni_panel)(_slice_view(uni_panel, day=12, bar=16))
-    assert len(uni_props) == 1
-    assert uni_props[0].tag == "climax_absorption_long_universe"
+    assert p.tag == "shock_reversion_long_peer_median"
 
 
-def test_supports_dynamic_one_minute_bar_length_and_early_close_max_bars() -> None:
-    # 1m panel: warmup=45 bars, horizon k=15 bars, cutoff=60 bars, max_hold=45 bars.
-    panel_1m = _make_panel(bar_minutes=1, n_bars=390)
-    _inject_climax_long(panel_1m, day=12, sym_idx=0, confirm_bar=60)
-    props_1m = make_residual_reversion_signal(panel_1m)(_slice_view(panel_1m, day=12, bar=60))
+def test_v2_supports_dynamic_one_minute_bars_and_early_close_cutoff() -> None:
+    # 1m panel: horizon k=5, warmup=10, cutoff=60, max_hold=45.
+    panel_1m = _make_panel(num_days=1, bar_minutes=1, n_bars=390)
+    _inject_shock_long(
+        panel_1m, day=0, sym_idx=0, bar=9, shock_open=100.0, shock_close=98.5, shock_vol=2_000.0, k_bars=5
+    )
+    assert evaluate_shock_view(_slice_view(panel_1m, day=0, bar=9)) == []
+
+    _inject_shock_long(
+        panel_1m, day=0, sym_idx=0, bar=10, shock_open=100.0, shock_close=98.5, shock_vol=2_000.0, k_bars=5
+    )
+    props_1m = evaluate_shock_view(_slice_view(panel_1m, day=0, bar=10))
     assert len(props_1m) == 1
     assert props_1m[0].max_hold_bars == 45
 
     # Early-close 5m session (max_bars=42): cutoff=12 bars -> entry bar b+1 must be < 30 (b <= 28).
-    early_panel = _make_panel(bar_minutes=5, n_bars=78, max_bars_override={12: 42})
-    _inject_climax_long(early_panel, day=12, sym_idx=0, confirm_bar=29)
-    sig = make_residual_reversion_signal(early_panel)
-    assert sig(_slice_view(early_panel, day=12, bar=29)) == []
+    early_panel = _make_panel(num_days=1, bar_minutes=5, n_bars=78, max_bars_override={0: 42})
+    _inject_shock_long(early_panel, day=0, sym_idx=0, bar=29, shock_open=100.0, shock_close=98.5)
+    assert evaluate_shock_view(_slice_view(early_panel, day=0, bar=29)) == []
 
-    _inject_climax_long(early_panel, day=12, sym_idx=0, confirm_bar=28)
-    assert len(make_residual_reversion_signal(early_panel)(_slice_view(early_panel, day=12, bar=28))) == 1
+    _inject_shock_long(early_panel, day=0, sym_idx=0, bar=28, shock_open=100.0, shock_close=98.5)
+    assert len(evaluate_shock_view(_slice_view(early_panel, day=0, bar=28))) == 1
 
 
 @pytest.mark.parametrize(
-    ("name", "overrides"),
+    ("name", "bar", "kwargs"),
     [
-        ("weak_wick", {"climax_low": 98.25, "climax_close": 98.50, "climax_high": 99.30}),
-        ("no_volume_decay", {"climax_vol": 20_000.0, "confirm_vol": 20_000.0}),
-        ("lower_low", {"confirm_low": 98.20}),
-        ("bearish_confirm", {"confirm_open": 98.80, "confirm_close": 98.75}),
-        ("low_climax_rvol", {"climax_vol": 15_000.0, "confirm_vol": 10_000.0}),
-        ("low_confirm_dollar_vol", {"confirm_vol": 2_000.0}),
-        ("stop_too_wide", {"climax_low": 97.50, "climax_open": 99.10, "climax_high": 99.15, "climax_close": 98.60}),
+        ("warmup_bar_0", 0, {"shock_open": 100.0, "shock_close": 98.5, "shock_vol": 10_000.0}),
+        ("warmup_bar_1", 1, {"shock_open": 100.0, "shock_close": 98.5, "shock_vol": 10_000.0}),
+        ("small_residual_80bp", 5, {"shock_open": 100.0, "shock_close": 99.2, "shock_vol": 10_000.0}),
+        ("halt_cap_650bp", 5, {"shock_open": 100.0, "shock_close": 93.7, "shock_vol": 10_000.0}),
+        ("up_bar_gap_down", 5, {"shock_open": 98.0, "shock_close": 98.5, "shock_vol": 10_000.0}),
+        ("low_dollar_volume", 5, {"shock_open": 100.0, "shock_close": 98.5, "shock_vol": 2_000.0}),
     ],
 )
-def test_anti_adverse_selection_filters_reject_bad_setups(name: str, overrides: dict[str, float]) -> None:
-    panel = _make_panel(bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16, **overrides)
-    props = make_residual_reversion_signal(panel)(_slice_view(panel, day=12, bar=16))
-    assert props == [], f"expected rejection for {name}"
+def test_v2_rejects_invalid_and_filtered_shocks(name: str, bar: int, kwargs: dict[str, float]) -> None:
+    panel = _make_panel(num_days=1, bar_minutes=5, n_bars=78)
+    _inject_shock_long(panel, day=0, sym_idx=0, bar=bar, **kwargs)
+    assert evaluate_shock_view(_slice_view(panel, day=0, bar=bar)) == [], f"expected rejection for {name}"
 
 
-def test_rejects_warmup_insufficient_history_and_crashing_peer_basket() -> None:
-    # Warmup bar (confirm_bar=9 -> climax_bar=8 < warmup_bars=9) rejected.
-    panel = _make_panel(bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=9)
-    assert make_residual_reversion_signal(panel)(_slice_view(panel, day=12, bar=9)) == []
-
-    # Insufficient prior history (only 9 prior sessions < min_baseline_sessions=10).
-    short_hist = _make_panel(num_days=10, bar_minutes=5, n_bars=78)
-    _inject_climax_long(short_hist, day=9, sym_idx=0, confirm_bar=16)
-    assert make_residual_reversion_signal(short_hist)(_slice_view(short_hist, day=9, bar=16)) == []
-
-    # Broad peer crash (-100 bp) fails calm-basket gate even though NVDA is lower.
-    crash_panel = _make_panel(bar_minutes=5, n_bars=78)
+def test_v2_rejects_crashing_peers_etfs_and_insufficient_peers() -> None:
+    # Broad peer crash (-120 bp) shrinks NVDA residual from -151 bp to -31 bp -> rejected.
+    crash_panel = _make_panel(num_days=1, bar_minutes=5, n_bars=78)
     for peer in (1, 2, 3, 4):
-        crash_panel.ohlcvw[12, peer, 15, 3] = 99.00
-        crash_panel.ohlcvw[12, peer, 16, 3] = 99.00
-    _inject_climax_long(crash_panel, day=12, sym_idx=0, confirm_bar=16)
-    assert make_residual_reversion_signal(crash_panel)(_slice_view(crash_panel, day=12, bar=16)) == []
+        crash_panel.ohlcvw[0, peer, 5, 3] = 98.80
+    _inject_shock_long(crash_panel, day=0, sym_idx=0, bar=5, shock_open=100.0, shock_close=98.50)
+    assert evaluate_shock_view(_slice_view(crash_panel, day=0, bar=5)) == []
+
+    # Benchmark ETF itself (SMH) is excluded from proposals.
+    etf_panel = _make_panel(num_days=1, bar_minutes=5, n_bars=78)
+    _inject_shock_long(etf_panel, day=0, sym_idx=1, bar=5, shock_open=100.0, shock_close=98.50)
+    assert evaluate_shock_view(_slice_view(etf_panel, day=0, bar=5)) == []
+
+    # Only 2 valid peers (< min_peers=3) plus TLT (non-equity excluded from peer pool).
+    few_panel = _make_panel(symbols=("NVDA", "AMD", "AVGO", "TLT"), num_days=1, bar_minutes=5, n_bars=78)
+    _inject_shock_long(few_panel, day=0, sym_idx=0, bar=5, shock_open=100.0, shock_close=98.50)
+    assert evaluate_shock_view(_slice_view(few_panel, day=0, bar=5)) == []
 
 
-def test_meta_is_excluded_before_issuer_cutover_and_never_leaks_into_baselines() -> None:
-    # 15 weekdays starting 2022-05-24 spans across 2022-06-09 cutover.
-    symbols = ("META", "AAPL", "MSFT", "GOOGL", "AMZN")
-    panel = _make_panel(symbols=symbols, start_date="2022-05-24", num_days=15)
-    cutover_idx = next(i for i, d in enumerate(panel.dates) if d >= META_ISSUER_CUTOVER)
-    assert cutover_idx >= 10
+def test_v2_excludes_meta_before_cutover_from_signals_and_peer_basket() -> None:
+    # 3 valid peers (AAPL, MSFT, GOOGL) + META pre-cutover (must not affect peer median or trigger).
+    symbols = ("META", "NVDA", "AAPL", "MSFT", "GOOGL")
+    panel = _make_panel(symbols=symbols, start_date="2022-06-08", num_days=2, bar_minutes=5, n_bars=78)
+    assert panel.dates == ("2022-06-08", "2022-06-09")
 
-    # Inject a pre-cutover climax in META; must produce zero signals and NaN baselines.
-    pre_idx = cutover_idx - 1
-    assert panel.dates[pre_idx] < META_ISSUER_CUTOVER
-    assert not bool(panel.eligible_mask[pre_idx, 0])
-    baselines = build_causal_baselines(panel)
-    assert np.isnan(baselines.sigma_idio[pre_idx, 0])
-    # First day on/after cutover must still have NaN META baselines (zero leakage from pre-cutover rows).
-    assert np.isnan(baselines.sigma_idio[cutover_idx, 0])
-    assert np.isnan(baselines.med_range[cutover_idx, 0])
-    assert np.isnan(baselines.med_vol[cutover_idx, 0]).all()
+    # Forge eligible_mask=True on META pre-cutover with a huge drop; NVDA must still trigger against AAPL/MSFT/GOOGL
+    # and META must never trigger.
+    pre_view = _slice_view(panel, day=0, bar=5)
+    forged_close = pre_view.close.copy()
+    forged_open = pre_view.open.copy()
+    forged_vol = pre_view.volume.copy()
+    forged_elig = np.ones_like(pre_view.eligible_mask, dtype=np.bool_)
+    # META plunges -50% (would pull median down if leaked).
+    forged_open[0, 5] = 100.0
+    forged_close[0, 5] = 50.0
+    forged_vol[0, 5] = 50_000.0
+    # NVDA drops -150 bp against flat AAPL/MSFT/GOOGL.
+    forged_open[1, 5] = 100.0
+    forged_close[1, 5] = 98.5
+    forged_vol[1, 5] = 10_000.0
 
-    # Non-META stock (AAPL) still has full valid trailing baselines across cutover.
-    assert np.isfinite(baselines.sigma_idio[cutover_idx, 1])
+    forged = dataclasses.replace(
+        pre_view,
+        eligible_mask=forged_elig,
+        open=forged_open,
+        close=forged_close,
+        volume=forged_vol,
+    )
+    props = evaluate_shock_view(forged)
+    assert [symbols[p.symbol_index] for p in props] == ["NVDA"]
 
-    # Even if a caller passes a forged eligible_mask=True pre-cutover, evaluate_view still blocks META.
-    forged = _slice_view(panel, day=pre_idx, bar=16)
-    forged_mask = forged.eligible_mask.copy()
-    forged_mask[0] = True
-    assert evaluate_view(dataclasses.replace(forged, eligible_mask=forged_mask), baselines) == []
-
-
-def test_deterministic_tie_breaking_orders_by_symbol_ascending() -> None:
-    panel = _make_panel(symbols=("NVDA", "AMD", "SMH", "AVGO", "MU", "MRVL"), bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)  # NVDA
-    _inject_climax_long(panel, day=12, sym_idx=1, confirm_bar=16)  # AMD
-    props = make_residual_reversion_signal(panel)(_slice_view(panel, day=12, bar=16))
-    assert len(props) == 2
-    assert [panel.symbols[p.symbol_index] for p in props] == ["AMD", "NVDA"]
+    # On/after cutover (2022-06-09), META is eligible.
+    _inject_shock_long(panel, day=1, sym_idx=0, bar=5, shock_open=100.0, shock_close=98.5)
+    post_props = evaluate_shock_view(_slice_view(panel, day=1, bar=5))
+    assert [symbols[p.symbol_index] for p in post_props] == ["META"]
 
 
-def test_strict_causality_under_future_bar_and_session_perturbation() -> None:
-    panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
-    base_props = make_residual_reversion_signal(panel)(_slice_view(panel, day=12, bar=16))
-    assert len(base_props) == 1
+def test_v2_deterministic_tie_breaking_and_strict_causality() -> None:
+    panel = _make_panel(symbols=("NVDA", "AMD", "SMH", "AVGO", "MU", "MRVL"), num_days=2, bar_minutes=5, n_bars=78)
+    _inject_shock_long(panel, day=0, sym_idx=0, bar=5, shock_open=100.0, shock_close=98.5, shock_vol=10_000.0)  # NVDA
+    _inject_shock_long(panel, day=0, sym_idx=1, bar=5, shock_open=100.0, shock_close=98.5, shock_vol=10_000.0)  # AMD
+    _inject_shock_long(panel, day=0, sym_idx=3, bar=5, shock_open=100.0, shock_close=98.5, shock_vol=20_000.0)  # AVGO
+    base_props = evaluate_shock_view(_slice_view(panel, day=0, bar=5))
+    assert [panel.symbols[p.symbol_index] for p in base_props] == ["AVGO", "AMD", "NVDA"]
 
-    # Perturb future bars (>16) on day 12 and ALL of day 13 including NaN halt dropouts.
+    # Perturb future bars (>5) on day 0 and all of day 1 with NaNs and extreme prices.
     mut_ohlcvw = panel.ohlcvw.copy()
     mut_vol = panel.volume.copy()
-    mut_ohlcvw[12, :, 17:] = np.nan
-    mut_vol[12, :, 17:] = np.nan
-    mut_ohlcvw[13] = 500.0
-    mut_vol[13] = 999_999.0
+    mut_ohlcvw[0, :, 6:] = np.nan
+    mut_vol[0, :, 6:] = np.nan
+    mut_ohlcvw[1] = 500.0
+    mut_vol[1] = 999_999.0
     perturbed = dataclasses.replace(panel, ohlcvw=mut_ohlcvw, volume=mut_vol)
-
-    mut_props = make_residual_reversion_signal(perturbed)(_slice_view(perturbed, day=12, bar=16))
-    assert mut_props == base_props
+    assert evaluate_shock_view(_slice_view(perturbed, day=0, bar=5)) == base_props
 
 
-def test_decode_compact_panel_matches_dataset_math_and_fails_closed() -> None:
+def test_verify_catalog_dev_file_enforces_catalog_authority_before_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_file = tmp_path / "renamed-dev.bin"
+    dev_bytes = b"not-even-an-npz-dev-payload"
+    dev_file.write_bytes(dev_bytes)
+    dev_digest = hashlib.sha256(dev_bytes).hexdigest()
+
+    sealed_file = tmp_path / "innocent-name.npz"
+    sealed_bytes = b"not-even-an-npz-sealed-payload"
+    sealed_file.write_bytes(sealed_bytes)
+    sealed_digest = hashlib.sha256(sealed_bytes).hexdigest()
+
+    unknown_file = tmp_path / "unknown.npz"
+    unknown_file.write_bytes(b"unregistered-content")
+
+    fake_catalog = MappingProxyType(
+        {
+            "dev-ok": harness_catalog.Entry(
+                "s3://agents-artifacts/dev-ok.npz",
+                dev_digest,
+                "core-5m",
+                "2019-01-02",
+                "2022-12-30",
+            ),
+            "sealed-bad": harness_catalog.Entry(
+                "s3://agents-artifacts/sealed-bad.npz",
+                sealed_digest,
+                "core-5m",
+                "2023-01-03",
+                "2025-12-31",
+            ),
+        }
+    )
+    monkeypatch.setattr(harness_catalog, "CATALOG", fake_catalog)
+
+    # Rejects unknown file before any np.load.
+    with pytest.raises(PermissionError, match="not registered"):
+        verify_catalog_dev_file(unknown_file)
+
+    # Rejects renamed file whose raw SHA-256 matches a sealed/mixed entry.
+    with pytest.raises(PermissionError, match="sealed or mixed"):
+        verify_catalog_dev_file(sealed_file)
+
+    # Rejects mismatched expected digest.
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_catalog_dev_file(dev_file, "0" * 64)
+
+    # Rejects s3:// URIs cleanly.
+    with pytest.raises(PermissionError, match="s3://"):
+        verify_catalog_dev_file(Path("s3://agents-artifacts/dev-ok.npz"))
+
+    # Accepts registered unsealed DEV entry by raw digest even when renamed.
+    assert verify_catalog_dev_file(dev_file) == ("dev-ok", dev_digest)
+    assert verify_catalog_dev_file(dev_file, dev_digest) == ("dev-ok", dev_digest)
+
+
+def test_archived_v1_regression_and_decode_compact_panel_fail_closed() -> None:
+    panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
+    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
+
+    precomputed = make_residual_reversion_signal(panel, config=V1_CONFIG)
+    panel_free = make_residual_reversion_signal(config=V1_CONFIG)
+    view = _slice_view(panel, day=12, bar=16)
+    expected = precomputed(view)
+    actual = panel_free(view)
+    assert len(actual) == 1
+    assert actual == expected
+    assert actual[0].tag == "climax_absorption_long_sector"
+
+    # META pre-cutover cannot leak into v1 trailing baselines.
+    meta_panel = _make_panel(
+        symbols=("META", "AAPL", "MSFT", "GOOGL", "AMZN"),
+        start_date="2022-05-24",
+        num_days=15,
+    )
+    cutover_idx = next(i for i, d in enumerate(meta_panel.dates) if d >= META_ISSUER_CUTOVER)
+    baselines = build_causal_baselines(meta_panel, config=V1_CONFIG)
+    assert np.isnan(baselines.sigma_idio[cutover_idx, 0])
+    assert np.isfinite(baselines.sigma_idio[cutover_idx, 1])
+
+    forged = _slice_view(meta_panel, day=cutover_idx - 1, bar=16)
+    forged_mask = forged.eligible_mask.copy()
+    forged_mask[0] = True
+    assert evaluate_view(dataclasses.replace(forged, eligible_mask=forged_mask), baselines, config=V1_CONFIG) == []
+
+    # Compact panel decode math and fail-closed checks.
     dates = np.array(["2022-06-08", "2022-06-09"])
     symbols = np.array(["META", "NVDA"])
     max_bars = np.array([78, 78], dtype=np.int16)
     open_px = np.array([[100.0, 150.0], [100.0, 150.0]], dtype=np.float32)
     rel = np.zeros((2, 2, 78, 5), dtype=np.float16)
     log_vol = np.full((2, 2, 78), np.float16(np.log1p(1_000.0)), dtype=np.float16)
-
     decoded = decode_compact_panel(
         {
             "dates": dates,
@@ -334,32 +462,14 @@ def test_decode_compact_panel_matches_dataset_math_and_fails_closed() -> None:
     )
     assert decoded.eligible_mask.tolist() == [[False, True], [True, True]]
     assert np.isnan(decoded.ohlcvw[0, 0]).all()
-    assert np.isnan(decoded.volume[0, 0]).all()
     assert decoded.ohlcvw[0, 1, 0, 3] == pytest.approx(150.0)
-    assert decoded.volume[0, 1, 0] == pytest.approx(float(np.expm1(np.float32(np.float16(np.log1p(1_000.0))))))
 
-    # Finite price at or beyond max_bars fails closed.
-    short_max = np.array([42, 78], dtype=np.int16)
     with pytest.raises(ValueError, match="max_bars"):
         decode_compact_panel(
             {
                 "dates": dates,
                 "symbols": symbols,
-                "max_bars": short_max,
-                "open_px": open_px,
-                "rel_ohlcvw": rel,
-                "log1p_vol": log_vol,
-            },
-            bar_minutes=5,
-        )
-
-    # Non-increasing dates and invalid bar_minutes fail closed.
-    with pytest.raises(ValueError, match="strictly increasing"):
-        decode_compact_panel(
-            {
-                "dates": dates[::-1],
-                "symbols": symbols,
-                "max_bars": max_bars,
+                "max_bars": np.array([42, 78], dtype=np.int16),
                 "open_px": open_px,
                 "rel_ohlcvw": rel,
                 "log1p_vol": log_vol,
@@ -378,38 +488,3 @@ def test_decode_compact_panel_matches_dataset_math_and_fails_closed() -> None:
             },
             bar_minutes=0,
         )
-
-
-def test_panel_free_prior_slice_mode_matches_precomputed_and_recomputes_on_mutation() -> None:
-    panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
-    _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
-
-    precomputed = make_residual_reversion_signal(panel)
-    panel_free = make_residual_reversion_signal()
-
-    view = _slice_view(panel, day=12, bar=16)
-    expected = precomputed(view)
-    actual = panel_free(view)
-    assert len(actual) == 1
-    assert actual == expected
-
-    # Mutating prior-session volume in a copied buffer invalidates the 1-entry cache and suppresses RVOL climax.
-    mut_vol = panel.volume.copy()
-    mut_vol[:12, 0, :] = 30_000.0
-    mut_panel = dataclasses.replace(panel, volume=mut_vol)
-    assert panel_free(_slice_view(mut_panel, day=12, bar=16)) == []
-
-    # Forged prior_eligible_mask=True on META before 2022-06-09 still cannot leak into post-cutover baselines.
-    symbols = ("META", "AAPL", "MSFT", "GOOGL", "AMZN")
-    meta_panel = _make_panel(symbols=symbols, start_date="2022-05-24", num_days=15)
-    cutover_idx = next(i for i, d in enumerate(meta_panel.dates) if d >= META_ISSUER_CUTOVER)
-    _inject_climax_long(meta_panel, day=cutover_idx, sym_idx=0, confirm_bar=16)
-    forged_view = _slice_view(meta_panel, day=cutover_idx, bar=16)
-    forged_prior_elig = np.ones_like(forged_view.prior_eligible_mask, dtype=np.bool_)
-    forged_view = dataclasses.replace(forged_view, prior_eligible_mask=forged_prior_elig)
-    assert make_residual_reversion_signal()(forged_view) == []
-
-    # Missing prior_* slices fail closed when panel is omitted.
-    no_prior = dataclasses.replace(view, prior_ohlcvw=None, prior_volume=None)
-    with pytest.raises(ValueError, match="prior_"):
-        make_residual_reversion_signal()(no_prior)

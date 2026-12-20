@@ -1,34 +1,35 @@
-"""Precommitted causal climax-exhaustion idiosyncratic liquidity-absorption signal.
+"""Precommitted causal intraday idiosyncratic residual reversion signals (v2 shock + archived v1).
 
 Targets flat-overnight US equity intraday panels (e.g. DEV ``core-5m-2019-2022``)
 with dynamic ``bar_minutes`` and plugs directly into the single shared one-slot
 replay contract (``bayn_research.intraday.one_slot_replay``). Contains NO
 duplicate execution simulator.
 
-Prior falsifications addressed:
-- ``W7-1`` / ``W17-2``: dense residual statarb failed on small gross edge and
-  high turnover at 2-5 bp round-trip costs.
-- ``W18-1`` / ``W18-2``: sparse shocks lifted gross edge (~9.5-12.7 bp/RT) but
-  lacked volume-decay/absorption confirmation and paid two-leg ETF hedge costs.
-- Local ledger baseline: ungated reversal lost -$10.57/day at 1 bp (-$39.96/day
-  at 5 bp) from fading informed news, opening repricing, and short squeezes.
-
-Mechanism (long-only primary, no live/execution authority):
+Default candidate — ``bayn.intraday.shock-residual-reversion.v2`` (long-only primary):
 1. Strict ``META`` exclusion before ``2022-06-09`` across signals, features,
-   trailing baselines, peer baskets, and tradable universe (no backfill).
-2. Causal 20-session lag-1 normalization via ``trailing_history_windows``:
-   same-clock median volume, idiosyncratic residual RMS (20 bp floor), and
-   median bar range fraction (15 bp floor).
-3. Two-bar climax + absorption + exhaustion sequence:
-   - Calm leave-one-out peer basket gate (not a broad market/sector crash).
-   - Climax bar ``b - 1``: extreme negative residual ([-500, -75] bp, z <= -2.25),
-     same-clock RVOL >= 1.80, range >= 1.50x trailing median, lower-wick
-     absorption >= 35%, and >= 35 bp discount to cumulative session VWAP.
-   - Confirmation bar ``b``: volume decay (0 < vol[b] < vol[b-1]), >= $250k
-     dollar volume, higher low (low[b] >= low[b-1]), bullish turn with >= +5 bp
-     1-bar residual snapback, >= 40 bp remaining residual discount, still < VWAP.
-4. Sparse bracket targeting >= 45 bp gross move (target capped at +200 bp) with
-   >= 1.35 planned reward-to-risk and structural stop below sweep low [25, 85] bp.
+   peer baskets, and tradable universe (no backfill).
+2. Acute idiosyncratic downside shock over ``horizon_minutes`` (default 5m;
+   ``k_bars = max(1, round(horizon_minutes / bar_minutes))``):
+   - Skip opening warmup (10m; bars 0..1 on 5m) and final cutoff (60m).
+   - Leave-one-out peer median excluding non-equity benchmarks (``TLT``) with
+     at least ``min_peers`` valid contemporaneous peers.
+   - Shock residual ``log(close[b] / close[b - k_bars]) - peer_median`` in
+     ``[-600, -100]`` bp (halt cap at -600 bp), down window (``close[b] < open[b - k_bars + 1]``),
+     and window dollar volume ``>= $250,000``.
+3. Structural bracket computed strictly from bars ``<= b``:
+   - Stop distance ``clip(1.5 * |residual|, 100 bp, 300 bp)`` below ``close[b]``.
+   - Target distance ``3.0 * stop_distance`` above ``close[b]``.
+   - Max hold 45m (``45 // bar_minutes`` bars), ranked by ``|residual|`` desc,
+     window dollar volume desc, symbol asc.
+
+Archived candidate — ``bayn.intraday.climax-absorption-reversion.v1`` (preserved for
+reproducibility of board #45): produced 0 signals / 0 trades across 1,001 full DEV
+sessions on ``core-5m-2019-2022`` due to a structural contradiction between
+``wick >= 0.35`` + bullish confirmation bar and ``stop <= 85 bp`` / ``RR >= 1.35``.
+
+CLI discovery loads enforce ``bayn_research.harness.catalog`` authority strictly
+by raw file SHA-256 digest before any ``np.load`` deserialization, rejecting
+unknown, mismatched, or sealed/mixed objects. No live/execution authority.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -46,6 +48,8 @@ import numpy as np
 
 from .dataset import session_date
 from .history import trailing_history_windows
+
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 
 META_ISSUER_CUTOVER = "2022-06-09"
 BENCHMARK_ETFS: frozenset[str] = frozenset({"SPY", "QQQ", "SMH", "IWM", "TLT", "XBI", "SOXX", "XLK"})
@@ -203,16 +207,59 @@ class ClimaxReversionConfig:
             raise ValueError("z-score and reward-risk thresholds must be positive")
 
 
-DEFAULT_CONFIG = ClimaxReversionConfig()
+@dataclass(frozen=True)
+class ShockReversionConfig:
+    """Frozen precommitted parameters for 5-minute peer-residual shock reversion (v2)."""
+
+    schema_version: str = "bayn.intraday.shock-residual-reversion.v2"
+    horizon_minutes: int = 5
+    warmup_minutes: int = 10
+    cutoff_minutes: int = 60
+    max_hold_minutes: int = 45
+    min_peers: int = 3
+    min_residual_dislocation_bps: float = 100.0
+    max_residual_dislocation_bps: float = 600.0
+    require_down_bar: bool = True
+    min_dollar_volume_usd: float = 250_000.0
+    stop_residual_multiple: float = 1.5
+    min_stop_bps: float = 100.0
+    max_stop_bps: float = 300.0
+    target_reward_risk: float = 3.0
+    allow_short: bool = False
+
+    def __post_init__(self) -> None:
+        if self.allow_short:
+            raise ValueError("frozen primary strategy is long-only (allow_short must be False)")
+        if self.horizon_minutes < 1 or self.warmup_minutes < 0 or self.cutoff_minutes < 0:
+            raise ValueError("minute windows must be valid non-negative integers (horizon >= 1)")
+        if self.max_hold_minutes < 1:
+            raise ValueError("max_hold_minutes must be positive")
+        if self.min_peers < 1:
+            raise ValueError("min_peers must be positive")
+        if not 0.0 < self.min_residual_dislocation_bps < self.max_residual_dislocation_bps:
+            raise ValueError("invalid residual dislocation bounds")
+        if not (math.isfinite(self.min_dollar_volume_usd) and self.min_dollar_volume_usd >= 0.0):
+            raise ValueError("min_dollar_volume_usd must be finite and non-negative")
+        if not (math.isfinite(self.stop_residual_multiple) and self.stop_residual_multiple > 0.0):
+            raise ValueError("stop_residual_multiple must be finite and positive")
+        if not 0.0 < self.min_stop_bps <= self.max_stop_bps:
+            raise ValueError("invalid stop distance bounds")
+        if not (math.isfinite(self.target_reward_risk) and self.target_reward_risk > 0.0):
+            raise ValueError("target_reward_risk must be finite and positive")
 
 
-def rules_hash(config: ClimaxReversionConfig = DEFAULT_CONFIG) -> str:
+DEFAULT_CONFIG = ShockReversionConfig()
+V1_CONFIG = ClimaxReversionConfig()
+
+
+def rules_hash(config: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG) -> str:
     """Return canonical SHA-256 hash binding all frozen signal parameters."""
     payload = json.dumps(asdict(config), sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
 RULES_HASH = rules_hash(DEFAULT_CONFIG)
+V1_RULES_HASH = rules_hash(V1_CONFIG)
 
 
 @dataclass(frozen=True)
@@ -905,17 +952,132 @@ def evaluate_view(
     return [proposal for _, proposal in ranked]
 
 
+def evaluate_shock_view(
+    view: SessionViewLike,
+    config: ShockReversionConfig = DEFAULT_CONFIG,
+) -> list[SignalProposal]:
+    """Evaluate one strictly causal ``SessionView`` for the frozen v2 peer-residual shock rule."""
+    session = session_date(view.session_date)
+    b = int(view.bar_index)
+    max_b = int(view.max_bars)
+    bar_min = _validate_bar_minutes(int(view.bar_minutes))
+
+    k_bars = max(1, round(config.horizon_minutes / bar_min))
+    warmup_bars = math.ceil(config.warmup_minutes / bar_min)
+    cutoff_bars = math.ceil(config.cutoff_minutes / bar_min)
+    max_hold_bars = max(1, config.max_hold_minutes // bar_min)
+
+    if b < max(warmup_bars, k_bars) or b + 1 >= max_b - cutoff_bars:
+        return []
+
+    symbols = tuple(view.symbols)
+    elig = np.asarray(view.eligible_mask, dtype=np.bool_).copy()
+    if session < META_ISSUER_CUTOVER:
+        for j, sym in enumerate(symbols):
+            if sym == "META":
+                elig[j] = False
+
+    open_arr = np.asarray(view.open, dtype=np.float64)
+    close_arr = np.asarray(view.close, dtype=np.float64)
+    vol_arr = np.asarray(view.volume, dtype=np.float64)
+
+    expected_cols = b + 1
+    if any(arr.shape[1] < expected_cols for arr in (open_arr, close_arr, vol_arr)):
+        raise ValueError("view bar arrays must cover through bar_index")
+
+    win_start = b - k_bars + 1
+    c_start = close_arr[:, b - k_bars]
+    c_now = close_arr[:, b]
+    o_win = open_arr[:, win_start]
+
+    n_syms = len(symbols)
+    valid_ret = elig & np.isfinite(c_start) & (c_start > 0.0) & np.isfinite(c_now) & (c_now > 0.0)
+    rets = np.full(n_syms, np.nan, dtype=np.float64)
+    for idx in np.flatnonzero(valid_ret):
+        rets[idx] = _log_return(float(c_now[idx]), float(c_start[idx]))
+
+    is_peer_pool = valid_ret & np.array([sym not in NON_EQUITY_BENCHMARKS for sym in symbols], dtype=np.bool_)
+    if int(is_peer_pool.sum()) < config.min_peers:
+        return []
+
+    min_res = config.min_residual_dislocation_bps / 10_000.0
+    max_res = config.max_residual_dislocation_bps / 10_000.0
+    min_stop = config.min_stop_bps / 10_000.0
+    max_stop = config.max_stop_bps / 10_000.0
+
+    tradable = sorted({int(idx) for idx in view.tradable_indices})
+    ranked: list[tuple[tuple[float, float, str], SignalProposal]] = []
+
+    for s in tradable:
+        sym = symbols[s]
+        if sym in BENCHMARK_ETFS or not bool(valid_ret[s]):
+            continue
+        o_start = float(o_win[s])
+        c_end = float(c_now[s])
+        if not (math.isfinite(o_start) and o_start > 0.0):
+            continue
+        if config.require_down_bar and not (c_end < o_start):
+            continue
+
+        w_c = close_arr[s, win_start : b + 1]
+        w_v = vol_arr[s, win_start : b + 1]
+        if not bool((np.isfinite(w_c) & (w_c > 0.0) & np.isfinite(w_v) & (w_v > 0.0)).all()):
+            continue
+        dvol = float(np.sum(w_c * w_v))
+        if not math.isfinite(dvol) or dvol < config.min_dollar_volume_usd:
+            continue
+
+        peer_mask = is_peer_pool.copy()
+        peer_mask[s] = False
+        if int(peer_mask.sum()) < config.min_peers:
+            continue
+        peer_med = float(np.median(rets[peer_mask]))
+        res = float(rets[s]) - peer_med
+        if res > -min_res or res < -max_res:
+            continue
+
+        stop_frac = min(max_stop, max(min_stop, config.stop_residual_multiple * abs(res)))
+        stop_price = c_end * (1.0 - stop_frac)
+        target_price = c_end * (1.0 + config.target_reward_risk * stop_frac)
+        proposal = SignalProposal(
+            symbol_index=s,
+            side=1,
+            stop_price=float(stop_price),
+            target_price=float(target_price),
+            score=float(abs(res) * 10_000.0),
+            tie_breaker=float(dvol),
+            dollar_volume=float(dvol),
+            max_hold_bars=max_hold_bars,
+            tag="shock_reversion_long_peer_median",
+        )
+        ranked.append(((-abs(res), -dvol, sym), proposal))
+
+    ranked.sort(key=lambda item: item[0])
+    return [proposal for _, proposal in ranked]
+
+
 def make_residual_reversion_signal(
     panel: CompactPanelLike | DecodedPanel | None = None,
-    config: ClimaxReversionConfig = DEFAULT_CONFIG,
+    config: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> Callable[[SessionViewLike], list[SignalProposal]]:
     """Build a causal ``SessionView -> list[SignalProposal]`` callable.
 
-    When ``panel`` is omitted (primary ``one_slot_replay`` contract), lag-1 baselines
-    are derived on demand from ``view.prior_*`` slices and cached for the active
-    session/buffer so ``verify_one_slot_causality`` recomputes cleanly on mutated copies.
+    For the default frozen v2 ``ShockReversionConfig``, evaluates strictly contemporaneous
+    and trailing window bars within each ``SessionView`` (no cross-session baselines).
+
+    For archived v1 ``ClimaxReversionConfig``, when ``panel`` is omitted (primary
+    ``one_slot_replay`` contract), lag-1 baselines are derived on demand from
+    ``view.prior_*`` slices and cached for the active session/buffer so
+    ``verify_one_slot_causality`` recomputes cleanly on mutated copies.
     When ``panel`` is supplied, baselines are precomputed once with ``build_causal_baselines``.
     """
+    if isinstance(config, ShockReversionConfig):
+
+        def _shock_signal(view: SessionViewLike) -> list[SignalProposal]:
+            return evaluate_shock_view(view, config=config)
+
+        return _shock_signal
+
     if panel is not None:
         baselines = build_causal_baselines(panel, config=config)
 
@@ -952,11 +1114,54 @@ def make_residual_reversion_signal(
     return _prior_slice_signal
 
 
+def verify_catalog_dev_file(path: str | Path, expected_sha256: str | None = None) -> tuple[str, str]:
+    """Verify a local dataset file against ``bayn_research.harness.catalog`` before deserialization.
+
+    Streams raw file bytes to compute SHA-256 without invoking ``np.load`` or inspecting filenames.
+    Rejects ``s3://`` URIs, missing files, mismatched digests, unregistered digests, and any
+    catalog entry marked sealed or mixed.
+    """
+    from bayn_research.harness.catalog import CATALOG
+
+    raw_path = str(path)
+    if raw_path.startswith(("s3://", "s3:/")):
+        raise PermissionError("residual_reversion CLI only accepts locally staged catalog DEV files, not s3:// URIs")
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"dataset file not found: {file_path}")
+
+    with file_path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    if expected_sha256 is not None:
+        if _SHA256_HEX_RE.fullmatch(expected_sha256) is None:
+            raise ValueError("expected_sha256 must be a lowercase 64-hex SHA-256 digest")
+        if digest != expected_sha256:
+            raise ValueError(f"SHA-256 mismatch for {file_path}: expected {expected_sha256}, got {digest}")
+
+    for catalog_key, entry in CATALOG.items():
+        if entry.sha256 == digest:
+            if entry.sealed:
+                raise PermissionError(
+                    f"catalog entry {catalog_key!r} ({digest}) is sealed or mixed and barred from discovery"
+                )
+            if not entry.uri.endswith(".npz"):
+                raise PermissionError(f"catalog entry {catalog_key!r} ({digest}) is not a compact .npz panel")
+            return catalog_key, digest
+
+    raise PermissionError(f"dataset SHA-256 {digest} is not registered in bayn_research.harness.catalog")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
-    parser.add_argument("--sha256", help="expected dataset SHA-256 hex digest")
-    parser.add_argument("--dev-end", help="enforce all dataset sessions strictly after YYYY-MM-DD")
+    parser.add_argument("dataset", type=str, help="locally staged DEV compact .npz panel path")
+    parser.add_argument("--sha256", help="optional expected lowercase 64-hex SHA-256 digest")
+    parser.add_argument(
+        "--candidate",
+        choices=("v2", "v1"),
+        default="v2",
+        help="signal version to run (default: v2 shock-residual-reversion; v1 preserves #45 archive)",
+    )
     parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
     parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
@@ -966,6 +1171,8 @@ def main() -> None:
         help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
     )
     args = parser.parse_args()
+
+    catalog_key, verified_sha256 = verify_catalog_dev_file(args.dataset, args.sha256)
 
     try:
         from .one_slot_replay import (  # type: ignore[import-not-found]
@@ -977,12 +1184,11 @@ def main() -> None:
     except ImportError as exc:
         raise RuntimeError("bayn_research.intraday.one_slot_replay is required to run residual_reversion CLI") from exc
 
-    rules = DEFAULT_CONFIG
+    rules: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG if args.candidate == "v2" else V1_CONFIG
     replay_config = OneSlotReplayConfig(strict_unpriced_exit=args.strict_unpriced_exit)
     panel = load_compact_panel(
         args.dataset,
-        args.sha256,
-        dev_end=args.dev_end,
+        verified_sha256,
         bar_minutes=args.bar_minutes,
     )
     signal_fn = make_residual_reversion_signal(config=rules)
@@ -994,6 +1200,7 @@ def main() -> None:
         rules_hash=rules_hash(rules),
         include_trades=args.include_trades,
     )
+    report["catalog_entry"] = catalog_key
     report["rules"] = asdict(rules)
     if args.verify_causality:
         report["causality_check"] = verify_one_slot_causality(panel, signal_fn, replay_config)
