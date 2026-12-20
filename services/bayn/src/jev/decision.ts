@@ -16,7 +16,7 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
-import { OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
@@ -399,6 +399,10 @@ export const selectJevEntryCandidates = (
       v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
         ? BigInt(observation.portfolio.brokerState.account.equityMicros)
         : 0n
+    const buyingPowerMicros =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? BigInt(observation.portfolio.brokerState.account.buyingPowerMicros)
+        : 0n
     let heldGrossMicros = 0n
     let heldNetMicros = 0n
     let heldOpenRiskMicros = 0n
@@ -411,32 +415,65 @@ export const selectJevEntryCandidates = (
         const qtyAtoms = BigInt(position.quantityAtoms)
         const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
         const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
+        const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
         heldGrossMicros += absMv
         heldNetMicros += direction === 'SHORT' ? -absMv : absMv
-        const stopOrder = openOrders.find(
-          (order) =>
-            order.symbol === position.symbol &&
-            order.orderType === OrderType.StopLimit &&
-            (order.status === OrderStatus.New ||
-              order.status === OrderStatus.Pending ||
-              order.status === OrderStatus.PartiallyFilled),
-        )
-        const stopMarkStr = stopOrder?.stopPriceMicros ?? stopOrder?.limitPriceMicros
         const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
-        if (stopMarkStr !== undefined && stopMarkStr !== null && avgEntryMicros > 0n) {
-          const stopMarkMicros = BigInt(stopMarkStr)
-          const perShareRisk =
-            direction === 'SHORT'
-              ? stopMarkMicros > avgEntryMicros
-                ? stopMarkMicros - avgEntryMicros
-                : 0n
-              : avgEntryMicros > stopMarkMicros
-                ? avgEntryMicros - stopMarkMicros
-                : 0n
-          heldOpenRiskMicros += (absQty * perShareRisk + 999_999_999n) / 1_000_000_000n
-        } else {
-          heldOpenRiskMicros += (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
+        const matchingStops = openOrders
+          .filter(
+            (order) =>
+              order.symbol === position.symbol &&
+              order.side === expectedExitSide &&
+              order.orderType === OrderType.StopLimit &&
+              (order.status === OrderStatus.New ||
+                order.status === OrderStatus.Pending ||
+                order.status === OrderStatus.PartiallyFilled),
+          )
+          .map((order) => {
+            const stopMarkStr = order.stopPriceMicros ?? order.limitPriceMicros
+            const remainingAtoms =
+              order.quantityAtoms === undefined
+                ? absQty
+                : BigInt(order.quantityAtoms) > BigInt(order.filledQuantityAtoms)
+                  ? BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+                  : 0n
+            if (stopMarkStr === undefined || stopMarkStr === null || remainingAtoms <= 0n || avgEntryMicros <= 0n)
+              return null
+            const stopMarkMicros = BigInt(stopMarkStr)
+            const perShareRisk =
+              direction === 'SHORT'
+                ? stopMarkMicros > avgEntryMicros
+                  ? stopMarkMicros - avgEntryMicros
+                  : 0n
+                : avgEntryMicros > stopMarkMicros
+                  ? avgEntryMicros - stopMarkMicros
+                  : 0n
+            return { remainingAtoms, perShareRisk }
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+          .sort((left, right) =>
+            right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
+          )
+        let coveredAtoms = 0n
+        let coveredEntryRiskMicros = 0n
+        for (const stop of matchingStops) {
+          if (coveredAtoms >= absQty) break
+          const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
+          coveredAtoms += allocAtoms
+          coveredEntryRiskMicros += (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
         }
+        const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
+        const coveredUnderwaterLossMicros =
+          coveredAtoms > 0n && unrealizedPnlMicros < 0n ? (-unrealizedPnlMicros * coveredAtoms) / absQty : 0n
+        const remainingCoveredRiskMicros =
+          coveredEntryRiskMicros > coveredUnderwaterLossMicros
+            ? coveredEntryRiskMicros - coveredUnderwaterLossMicros
+            : 0n
+        const uncoveredAtoms = absQty - coveredAtoms
+        const fallbackPositionRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.riskBudgetBps)) / 10_000n
+        const uncoveredRiskMicros =
+          uncoveredAtoms > 0n ? (fallbackPositionRiskMicros * uncoveredAtoms + absQty - 1n) / absQty : 0n
+        heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
         const cluster = portfolioRiskClusterForSymbol(position.symbol)
         if (cluster !== undefined) {
           const key = `${cluster}:${direction}`
@@ -484,7 +521,11 @@ export const selectJevEntryCandidates = (
           : maxPortfolioNetMicros + heldNetMicros > 0n
             ? maxPortfolioNetMicros + heldNetMicros
             : 0n
-      const exposureHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+      const bpNotionalHeadroomMicros =
+        buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
+      const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+      const exposureHeadroomMicros =
+        grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
       if (exposureHeadroomMicros <= 0n) return 0
       const levels = nativeEntryProposalExitPlan(proposal).levels
       const entryPriceMicros =

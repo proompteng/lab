@@ -94,7 +94,7 @@ export const PortfolioRiskPositionSchema = Schema.Struct({
   side: SideSchema,
   cluster: Schema.Literals(['SEMICONDUCTORS', 'MEGACAP_TECH', 'BROAD_INDEX']),
   notionalMicros: PositiveMicrosSchema,
-  stopRiskMicros: PositiveMicrosSchema,
+  stopRiskMicros: UnsignedMicrosSchema,
 }).check(
   Schema.makeFilter((position) => clusterBySymbol[position.symbol] === position.cluster, {
     expected: 'the canonical cluster for the position symbol',
@@ -152,7 +152,6 @@ const collateralBps = BigInt(portfolioShortCollateralBps)
 const shortCollateral = (notional: bigint): bigint => (notional * collateralBps + BPS - 1n) / BPS
 const min = (left: bigint, right: bigint): bigint => (left < right ? left : right)
 const max = (left: bigint, right: bigint): bigint => (left > right ? left : right)
-const abs = (value: bigint): bigint => (value < 0n ? -value : value)
 
 const balances = (book: PortfolioRiskBook) => {
   let grossNotionalMicros = 0n
@@ -266,18 +265,19 @@ export const allocatePortfolioRisk = (
     const netLimit = (equity * BigInt(policy.maxPortfolioNetDirectionalWeightBps)) / BPS
     const positionLimit = (equity * BigInt(policy.maxPerPositionWeightBps)) / BPS
     const riskLimit = (equity * BigInt(policy.maxAggregateOpenRiskBps)) / BPS
+    const short = candidate.side === RiskParitySide.Short
+    const signedNetNotional = short ? -current.netDirectionalNotionalMicros : current.netDirectionalNotionalMicros
     const clusterCounts = new Map<string, number>()
     for (const position of book.positions) {
       const key = `${position.cluster}:${position.side}`
       const count = (clusterCounts.get(key) ?? 0) + 1
-      if (count > policy.maxSameDirectionPerCluster || BigInt(position.notionalMicros) > positionLimit)
-        return reject('EXISTING_LIMIT_BREACH')
+      if (count > policy.maxSameDirectionPerCluster) return reject('EXISTING_LIMIT_BREACH')
       clusterCounts.set(key, count)
     }
     if (
       book.positions.length > policy.maxConcurrentPositions ||
       current.grossNotionalMicros > grossLimit ||
-      abs(current.netDirectionalNotionalMicros) > netLimit ||
+      signedNetNotional > netLimit ||
       current.aggregateOpenRiskMicros > riskLimit
     )
       return reject('EXISTING_LIMIT_BREACH')
@@ -300,14 +300,13 @@ export const allocatePortfolioRisk = (
     if (!stop.admitted || stop.plannedStopDistanceMicros === null || stop.effectiveStopDistanceMicros === null)
       return reject('INVALID_STOP')
     const riskPerShare = max(BigInt(stop.plannedStopDistanceMicros), BigInt(stop.effectiveStopDistanceMicros))
-    const short = candidate.side === RiskParitySide.Short
     const availableFunding = min(current.availableCashMicros, BigInt(book.buyingPowerMicros))
     const fundingNotional = short ? (availableFunding * BPS) / (collateralBps - BPS) : availableFunding
     const shares = [
       BigInt(candidate.maximumShares),
       positionLimit / price,
       (grossLimit - current.grossNotionalMicros) / price,
-      (netLimit - (short ? -current.netDirectionalNotionalMicros : current.netDirectionalNotionalMicros)) / price,
+      (netLimit - signedNetNotional) / price,
       fundingNotional / price,
       min(BigInt(throttle.riskBudgetMicros), riskLimit - current.aggregateOpenRiskMicros) / riskPerShare,
     ].reduce(min)
