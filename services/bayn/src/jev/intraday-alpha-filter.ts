@@ -235,10 +235,21 @@ const cachedAlphaFilterPolicies = new WeakMap<
   { readonly policy: IntradayAlphaFilterPolicy; readonly policyHash: string }
 >()
 
+const isDeepFrozenAlphaFilterPolicy = (input: unknown): input is object => {
+  if (typeof input !== 'object' || input === null || !Object.isFrozen(input)) return false
+  const excludedSetups = (input as { readonly excludedSetups?: unknown }).excludedSetups
+  if (
+    excludedSetups !== undefined &&
+    (typeof excludedSetups !== 'object' || excludedSetups === null || !Object.isFrozen(excludedSetups))
+  )
+    return false
+  return true
+}
+
 const decodeCachedAlphaFilterPolicy = (
   input: unknown,
 ): Result.Result<{ readonly policy: IntradayAlphaFilterPolicy; readonly policyHash: string }, JevContractError> => {
-  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+  if (isDeepFrozenAlphaFilterPolicy(input)) {
     const cached = cachedAlphaFilterPolicies.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
@@ -250,7 +261,7 @@ const decodeCachedAlphaFilterPolicy = (
         ),
         Result.map((policyHash) => {
           const entry = { policy, policyHash }
-          if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+          if (isDeepFrozenAlphaFilterPolicy(input)) {
             cachedAlphaFilterPolicies.set(input, entry)
           }
           return entry
