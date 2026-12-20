@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 import { Result } from 'effect'
 
@@ -8,7 +11,8 @@ import { makeNativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import { buildChartJevRequest, chartAssessmentsFromBoxes } from './chart-questions'
 import { compositeQuestionNames } from './composite-scoring'
-import { decodeJevResponse, jevModel, type JevResponse } from './contract'
+import { decodeJevResponse, jevModel, retainedJevModelV49, type JevResponse } from './contract'
+import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { EntrySetup } from './entry-proposals'
 import {
   buildJev116CandidateChartRequest,
@@ -60,15 +64,18 @@ const boxFor = (
   }
 }
 
-const stage1Response = (boxes: {
-  readonly supportPresent: number
-  readonly supportBox: ReturnType<typeof boxFor>
-  readonly resistancePresent: number
-  readonly resistanceBox: ReturnType<typeof boxFor>
-  readonly basePresent: number
-  readonly baseBox: ReturnType<typeof boxFor>
-}): JevResponse => ({
-  model: jevModel,
+const stage1Response = (
+  boxes: {
+    readonly supportPresent: number
+    readonly supportBox: ReturnType<typeof boxFor>
+    readonly resistancePresent: number
+    readonly resistanceBox: ReturnType<typeof boxFor>
+    readonly basePresent: number
+    readonly baseBox: ReturnType<typeof boxFor>
+  },
+  model: JevResponse['model'] = jevModel,
+): JevResponse => ({
+  model,
   answers: {
     support_present: { type: 'noul', noul: boxes.supportPresent },
     support_region: { type: 'box', box: boxes.supportBox, confidence: 0.91 },
@@ -592,27 +599,226 @@ describe('Jev 1.16 research candidate', () => {
     expect(selectJev116CandidateEntries([lowRr, highRr], 1)[0]?.proposalId).toBe('p-high')
   })
 
-  test('offline benchmark proves higher Stage-1 recovery, zero false positives, and higher Stage-2 modeled EV', () => {
+  test('offline benchmark compares Stage-2 under identical probability assumptions with explicit modeling labels', () => {
     const report = runJev116CandidateBenchmark()
+    expect(report.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v2')
     expect(report.mode).toBe('BENCHMARK_SYNTHETIC_CONTROL_VS_CANDIDATE')
     expect(report.executionAuthority).toBe('none')
-    expect(report.stage1.negativeScenarios).toBe(6)
-    expect(report.stage1.v50.falsePositives).toBe(0)
-    expect(report.stage1.candidate.falsePositives).toBe(0)
-    expect(report.stage1.candidate.totalProposals).toBeGreaterThan(report.stage1.v50.totalProposals)
-    expect(report.stage1.candidate.recoveryRate!).toBeGreaterThan(report.stage1.v50.recoveryRate!)
+    expect(report.labeledGroundTruth).toBe('SYNTHETIC_FIXTURE_LABELS_ONLY')
+    if (report.mode === 'BENCHMARK_SYNTHETIC_CONTROL_VS_CANDIDATE') {
+      expect(report.stage1.negativeScenarios).toBe(6)
+      expect(report.stage1.v50.falsePositives).toBe(0)
+      expect(report.stage1.candidate.falsePositives).toBe(0)
+      expect(report.stage1.candidate.totalProposals).toBeGreaterThan(report.stage1.v50.totalProposals)
+      expect(report.stage1.candidate.recoveryRate!).toBeGreaterThan(report.stage1.v50.recoveryRate!)
+    }
     expect(report.stage2).not.toBeNull()
     if (report.stage2 !== null) {
-      expect(BigInt(report.stage2.candidate.meanModeledEvMicros)).toBeGreaterThan(
-        BigInt(report.stage2.v50.meanModeledEvMicros),
+      expect(report.stage2.evaluationBasis).toBe('SYNTHETIC_HYPOTHETICAL_MODELED_PAYOFF_NOT_REALIZED_EV')
+      expect(report.stage2.v50.meanModeledLossMicros).toBe('65000000')
+      expect(report.stage2.candidate.meanModeledLossMicros).toBe('65000000')
+      expect(BigInt(report.stage2.candidate.meanModeledGainMicros)).toBeGreaterThan(
+        BigInt(report.stage2.v50.meanModeledGainMicros),
       )
       expect(report.stage2.candidate.meanSelectedRr).toBeGreaterThan(report.stage2.v50.meanSelectedRr)
+
+      const shared = report.stage2.hypotheticalPayoffUnderSharedAssumptions
+      for (const key of ['5000', '6000', '7000'] as const) {
+        const entry = shared.bySharedFixedWinProbBps[key]
+        expect(BigInt(entry.deltaMeanHypotheticalPayoffMicros)).toBeGreaterThan(0n)
+      }
+      // Under the identical score-derived proxy, v50 picked the higher-aesthetic (higher-prob) low-R:R setup,
+      // yet the candidate's asymmetric payoff geometry still yields higher hypothetical payoff.
+      expect(shared.underSharedCandidateScoreProxy.v50MeanAssumedWinProbBps).toBeGreaterThan(
+        shared.underSharedCandidateScoreProxy.candidateMeanAssumedWinProbBps,
+      )
+      expect(BigInt(shared.underSharedCandidateScoreProxy.deltaMeanHypotheticalPayoffMicros)).toBeGreaterThan(0n)
+
       expect(report.stage2.candidate.bimodalTrapsRejected).toBe(4)
       expect(report.stage2.candidate.unidentifiableRegimesNeutralized).toBe(2)
       expect(report.stage2.candidate.orderStabilityChecks).toEqual({
         stableAccepted: true,
         unstableFlagged: true,
       })
+    }
+  })
+
+  test('resolveFundedChartAssessmentsFromBoxes fails closed when prepared request model differs from protocol', () => {
+    const bars = make60Bars({
+      20: [99.9, 100.05, 99.45, 99.95],
+      39: [100.01, 101.05, 99.98, 100.08],
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const chart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars }))
+    const funding = {
+      bidMicros: '100000000',
+      askMicros: '100020000',
+      capitalMicros: '92773000000',
+      cryptoFeeTier: null,
+      displayedBidQuantityAtoms: '500000000000',
+    }
+    const v49Protocol = Result.getOrThrow(decodeJevProtocol(v49))
+    const v50Prepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding }))
+    const resp = stage1Response({
+      supportPresent: 0.92,
+      supportBox: boxFor(chart, 20, 20),
+      resistancePresent: 0.95,
+      resistanceBox: boxFor(chart, 39, 39),
+      basePresent: 0.1,
+      baseBox: boxFor(chart, 10, 12),
+    })
+    const mismatch = resolveFundedChartAssessmentsFromBoxes(
+      { chart, protocol: v49Protocol, funding, macro: neutralMacro },
+      v50Prepared,
+      resp,
+    )
+    expect(Result.isFailure(mismatch)).toBe(true)
+    if (Result.isFailure(mismatch)) {
+      expect(mismatch.failure.message).toContain('model differs from protocol model')
+    }
+  })
+
+  test('offline private Stage-1 replay supports faithful unlabeled v49/1.14 receipts (compact JSON, NDJSON, and native handoff) and fails closed on tampering', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-jev-replay-'))
+    try {
+      const v49Protocol = Result.getOrThrow(decodeJevProtocol(v49))
+      const bars = make60Bars({
+        20: [99.9, 100.05, 99.45, 99.95], // funded support
+        38: [100.02, 100.04, 99.98, 100.01], // lower shoulder
+        39: [100.01, 101.05, 99.98, 100.08], // defining peak
+        59: [99.96, 100.06, 99.94, 100.01],
+      })
+      const chartSource = { symbol: 'AAPL', windowEndAt, bars }
+      const chart = Result.getOrThrow(makeNativeChartEvidence(chartSource))
+      const funding = {
+        bidMicros: '100000000',
+        askMicros: '100020000',
+        capitalMicros: '92773000000',
+        cryptoFeeTier: null,
+        displayedBidQuantityAtoms: '500000000000',
+      }
+      const v49Prepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol: v49Protocol, funding }))
+      const v49BoxResp = stage1Response(
+        {
+          supportPresent: 0.92,
+          supportBox: boxFor(chart, 20, 20),
+          resistancePresent: 0.95,
+          resistanceBox: boxFor(chart, 38, 39),
+          basePresent: 0.1,
+          baseBox: boxFor(chart, 10, 12),
+        },
+        retainedJevModelV49,
+      )
+      const compactReceipt = {
+        receiptId: 'v49-compact-1',
+        chartSource,
+        funding,
+        boxResponse: v49BoxResp,
+        protocolVersion: 'bayn.jev.protocol.v49',
+        macro: neutralMacro,
+        visualRequestHash: v49Prepared.requestHash,
+        visualResponseHash: hash(v49BoxResp),
+      }
+
+      // 1) Compact JSON array replay
+      const compactJsonPath = join(dir, 'compact.json')
+      writeFileSync(compactJsonPath, JSON.stringify([compactReceipt]))
+      const jsonReport = runJev116CandidateBenchmark(compactJsonPath)
+      expect(jsonReport.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v2')
+      expect(jsonReport.mode).toBe('OFFLINE_UNLABELED_STAGE1_BOX_REPLAY')
+      expect(jsonReport.researchOnly).toBe(true)
+      expect(jsonReport.executionAuthority).toBe('none')
+      expect(jsonReport.stage2).toBeNull()
+      if (jsonReport.mode === 'OFFLINE_UNLABELED_STAGE1_BOX_REPLAY') {
+        expect(jsonReport.modelRelabelingPerformed).toBe(false)
+        expect(jsonReport.liveModelCallsMade).toBe(0)
+        expect(jsonReport.labeledGroundTruth).toBe('NONE_UNLABELED_INPUT')
+        expect(jsonReport.stage1.totalInputRows).toBe(1)
+        expect(jsonReport.stage1.replayedBoxReceipts).toBe(1)
+        expect(jsonReport.stage1.protocolVersionsObserved).toEqual({ 'bayn.jev.protocol.v49': 1 })
+        expect(jsonReport.stage1.sourceModelsObserved).toEqual({ 'jev-1.14.0': 1 })
+        expect(jsonReport.stage1.hashBindingsVerified).toEqual({
+          requestHashChecksPassed: 1,
+          responseHashChecksPassed: 1,
+        })
+        expect(jsonReport.stage1.baseline.totalProposals).toBe(0)
+        expect(jsonReport.stage1.candidateDeterministicAnchor.totalProposals).toBe(1)
+        expect(jsonReport.stage1.candidateDeterministicAnchor.recoveredAnchors.resistance).toBe(1)
+        expect(jsonReport.stage1.delta.totalProposals).toBe(1)
+        // Fabricated ground-truth label fields MUST NOT exist on unlabeled replay output.
+        for (const forbidden of [
+          'positiveScenarios',
+          'negativeScenarios',
+          'recoveryRate',
+          'deltaRecoveryRate',
+          'falsePositives',
+        ]) {
+          expect(forbidden in jsonReport.stage1).toBe(false)
+        }
+      }
+
+      // 2) Compact NDJSON replay
+      const ndjsonPath = join(dir, 'compact.ndjson')
+      writeFileSync(ndjsonPath, `${JSON.stringify(compactReceipt)}\n\n${JSON.stringify(compactReceipt)}\n`)
+      const ndjsonReport = runJev116CandidateBenchmark(ndjsonPath)
+      if (ndjsonReport.mode === 'OFFLINE_UNLABELED_STAGE1_BOX_REPLAY') {
+        expect(ndjsonReport.stage1.totalInputRows).toBe(2)
+        expect(ndjsonReport.stage1.replayedBoxReceipts).toBe(2)
+        expect(ndjsonReport.stage1.sourceModelsObserved).toEqual({ 'jev-1.14.0': 2 })
+      }
+
+      // 3) Native Bayn handoff v49/1.14 receipt (READY + SOURCE_INFEASIBLE skipped)
+      const v49Req = entryEvaluationRequestFixture('2026-12-18T15:30:32.000Z', 'AAPL', undefined, v49)
+      const v49Completion = entryCompletionFixture(v49Req)
+      const infeasibleHandoff = {
+        ...v49Completion.handoff,
+        disposition: { status: 'SOURCE_INFEASIBLE' as const },
+      }
+      const handoffPath = join(dir, 'handoffs.ndjson')
+      writeFileSync(
+        handoffPath,
+        [
+          JSON.stringify({ input: v49Req.request, handoff: v49Completion.handoff }),
+          JSON.stringify({ input: v49Req.request, handoff: infeasibleHandoff }),
+        ].join('\n'),
+      )
+      const handoffReport = runJev116CandidateBenchmark(handoffPath)
+      if (handoffReport.mode === 'OFFLINE_UNLABELED_STAGE1_BOX_REPLAY') {
+        expect(handoffReport.stage1.totalInputRows).toBe(2)
+        expect(handoffReport.stage1.replayedBoxReceipts).toBe(1)
+        expect(handoffReport.stage1.skippedNonBoxDispositions).toEqual({
+          SOURCE_INFEASIBLE: 1,
+          VISUAL_FAILED: 0,
+          PREPARATION_FAILED: 0,
+        })
+        expect(handoffReport.stage1.protocolVersionsObserved).toEqual({ 'bayn.jev.protocol.v49': 1 })
+        expect(handoffReport.stage1.sourceModelsObserved).toEqual({ 'jev-1.14.0': 1 })
+        expect(handoffReport.stage1.hashBindingsVerified).toEqual({
+          requestHashChecksPassed: 1,
+          responseHashChecksPassed: 1,
+        })
+      }
+
+      // 4) Fail-closed negative cases
+      const expectRejected = (name: string, payload: unknown) => {
+        const path = join(dir, `${name}.json`)
+        writeFileSync(path, JSON.stringify([payload]))
+        expect(() => runJev116CandidateBenchmark(path)).toThrow()
+      }
+      expectRejected('v50-with-114', { ...compactReceipt, protocolVersion: 'bayn.jev.protocol.v50' })
+      expectRejected('v49-with-116', {
+        ...compactReceipt,
+        boxResponse: { ...v49BoxResp, model: jevModel },
+        visualResponseHash: hash({ ...v49BoxResp, model: jevModel }),
+      })
+      const { protocolVersion: _drop, ...noProtocol } = compactReceipt
+      expectRejected('missing-protocol', noProtocol)
+      expectRejected('conflicting-protocol', { ...compactReceipt, protocol: v50 })
+      expectRejected('tampered-req-hash', { ...compactReceipt, visualRequestHash: '0'.repeat(64) })
+      expectRejected('tampered-resp-hash', { ...compactReceipt, visualResponseHash: 'f'.repeat(64) })
+      expectRejected('invalid-funding', { ...compactReceipt, funding: { ...funding, bidMicros: '0' } })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

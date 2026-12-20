@@ -254,6 +254,9 @@ export const resolveFundedChartAssessmentsFromBoxes = (
 ): Result.Result<FundedBoxResolution, JevContractError> =>
   Result.gen(function* () {
     const { chart, protocol, funding, macro } = source
+    if (prepared.request.model !== protocol.model) {
+      return yield* invalid('Prepared chart request model differs from protocol model')
+    }
     const response = yield* decodeJevResponse(prepared.request, responseInput)
     const v50Assessments = yield* chartAssessmentsFromBoxes(source, prepared, responseInput)
     const policy = chartPolicyFor(protocol)

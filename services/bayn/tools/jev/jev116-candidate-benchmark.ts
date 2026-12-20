@@ -4,12 +4,18 @@ import { Result, Schema } from 'effect'
 
 import type { EquityShortEligibility } from '@/src/execution/equity-short'
 import { canonicalHashV1Result } from '@/src/hash'
-import { makeNativeChartEvidence, type NativeChartEvidence } from '@/src/jev/chart-evidence'
+import { ChartSourceSchema, makeNativeChartEvidence, type NativeChartEvidence } from '@/src/jev/chart-evidence'
 import { candleProjection } from '@/src/jev/chart-projection'
 import { buildChartJevRequest, chartAssessmentsFromBoxes } from '@/src/jev/chart-questions'
 import { makeCompositeEntryJudgmentRequest } from '@/src/jev/composite-questions'
 import { compositeQuestionNames, readCompositeRank } from '@/src/jev/composite-scoring'
-import { decodeJevResponse, jevModel, type JevRequest, type JevResponse } from '@/src/jev/contract'
+import { decodeJevResponse, jevModel, JevResponseSchema, type JevRequest, type JevResponse } from '@/src/jev/contract'
+import { CurrentEntryHandoffSchema } from '@/src/jev/entry-inference-evidence'
+import {
+  CandidateEntryInferenceInputSchema,
+  compositeEntryContext,
+  verifyEntryInferenceSource,
+} from '@/src/jev/entry-inference-input'
 import { EntrySetup } from '@/src/jev/entry-proposals'
 import {
   buildJev116CandidateChartRequest,
@@ -29,9 +35,15 @@ import {
   nativeModeledLossMicros,
   type NativeEntryProposal,
 } from '@/src/jev/native-entry-proposal'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
-import { equityMacroContext, type MacroContext } from '@/src/jev/v47-equity-policy'
-import { strictParseOptions } from '@/src/schemas'
+import {
+  decodeJevProtocol,
+  defaultJevProtocolDocument,
+  jevDocumentsByVersion,
+  JevProtocolSchema,
+} from '@/src/jev/protocol'
+import { hasBoxChartProtocol, hasCompositeEntryProtocol } from '@/src/jev/protocol-features'
+import { equityMacroContext, MacroContextSchema, type MacroContext } from '@/src/jev/v47-equity-policy'
+import { Sha256Schema, strictParseOptions } from '@/src/schemas'
 
 const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
 const neutralMacro = Result.getOrThrow(equityMacroContext([], '2026-12-18T15:30:00.000Z'))
@@ -410,22 +422,245 @@ const makeDefaultStage1Scenarios = (): readonly BoxScenario[] => {
   return scenarios
 }
 
-const InputReceiptSchema = Schema.Struct({
-  chartSource: Schema.Unknown,
-  funding: Schema.Struct({
-    bidMicros: Schema.String,
-    askMicros: Schema.String,
-    capitalMicros: Schema.String,
-    cryptoFeeTier: Schema.NullOr(Schema.String),
-    accountId: Schema.optionalKey(Schema.String),
-    equityShortEligibility: Schema.optionalKey(Schema.Unknown),
-    displayedBidQuantityAtoms: Schema.optionalKey(Schema.String),
-    postStopCooldownSides: Schema.optionalKey(Schema.Array(Schema.Literals(['LONG', 'SHORT']))),
-    tradeAnchoredContext: Schema.optionalKey(Schema.Unknown),
-  }),
-  boxResponse: Schema.Unknown,
-  macro: Schema.optionalKey(Schema.Unknown),
+const SupportedBoxProtocolVersionSchema = Schema.Literals([
+  'bayn.jev.protocol.v47',
+  'bayn.jev.protocol.v49',
+  'bayn.jev.protocol.v50',
+  'bayn.jev.protocol.v51',
+])
+
+const CompactStage1ReceiptSchema = Schema.Struct({
+  receiptId: Schema.optionalKey(Schema.NonEmptyString),
+  chartSource: ChartSourceSchema,
+  funding: CandidateEntryInferenceInputSchema.fields.funding,
+  boxResponse: JevResponseSchema,
+  protocol: Schema.optionalKey(JevProtocolSchema),
+  protocolVersion: Schema.optionalKey(SupportedBoxProtocolVersionSchema),
+  macro: Schema.optionalKey(MacroContextSchema),
+  visualRequestHash: Schema.optionalKey(Sha256Schema),
+  visualResponseHash: Schema.optionalKey(Sha256Schema),
 })
+
+const BaynHandoffStage1ReceiptSchema = Schema.Struct({
+  input: CandidateEntryInferenceInputSchema,
+  handoff: CurrentEntryHandoffSchema,
+})
+
+const RetainedStage1ReceiptSchema = Schema.Union([BaynHandoffStage1ReceiptSchema, CompactStage1ReceiptSchema])
+
+const decodeRetainedReceipt = Schema.decodeUnknownSync(RetainedStage1ReceiptSchema, strictParseOptions)
+
+const parseReceiptRows = (rawText: string): readonly unknown[] => {
+  const trimmed = rawText.trim()
+  if (trimmed.length === 0) return []
+  if (trimmed.startsWith('[')) {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!Array.isArray(parsed)) throw new Error('Expected JSON array or NDJSON receipt rows')
+    return parsed
+  }
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as unknown)
+}
+
+const incrementCounter = (counts: Record<string, number>, key: string) => {
+  counts[key] = (counts[key] ?? 0) + 1
+}
+
+const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
+  let replayedBoxReceipts = 0
+  const skippedNonBoxDispositions = {
+    SOURCE_INFEASIBLE: 0,
+    VISUAL_FAILED: 0,
+    PREPARATION_FAILED: 0,
+  }
+  const protocolVersionsObserved: Record<string, number> = {}
+  const sourceModelsObserved: Record<string, number> = {}
+  let requestHashChecksPassed = 0
+  let responseHashChecksPassed = 0
+
+  let baselineProposals = 0
+  let baselineReceiptsWithProposal = 0
+  let candidateProposals = 0
+  let candidateReceiptsWithProposal = 0
+  let baselineInvalidPrices = 0
+  let baselineStructureNotId = 0
+  let candidateRecoveredSupport = 0
+  let candidateRecoveredResistance = 0
+  let candidateRecoveredBase = 0
+  let baselineJsonBytes = 0
+  let baselineZstdBytes = 0
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = decodeRetainedReceipt(rawRows[i])
+    let chart: NativeChartEvidence
+    let rowProtocol: ReturnType<typeof decodeJevProtocol> extends Result.Result<infer A, infer _> ? A : never
+    let funding: Parameters<typeof buildChartJevRequest>[0]['funding']
+    let boxResponse: JevResponse
+    let macro: MacroContext | undefined
+    let expectedRequestHash: string | undefined
+    let expectedResponseHash: string | undefined
+
+    if ('handoff' in row) {
+      const verifiedInput = Result.getOrThrow(verifyEntryInferenceSource(row.input))
+      if (!hasBoxChartProtocol(row.input.protocol)) {
+        throw new Error(
+          `Receipt ${i + 1}: protocol ${row.input.protocol.schemaVersion} does not use Stage-1 Box charts`,
+        )
+      }
+      const { disposition } = row.handoff
+      if (
+        disposition.status === 'SOURCE_INFEASIBLE' ||
+        disposition.status === 'VISUAL_FAILED' ||
+        disposition.status === 'PREPARATION_FAILED'
+      ) {
+        skippedNonBoxDispositions[disposition.status]++
+        continue
+      }
+      if (row.handoff.inputHash !== verifiedInput.requestHash) {
+        throw new Error(`Receipt ${i + 1}: handoff inputHash differs from verified input hash`)
+      }
+      chart = Result.getOrThrow(makeNativeChartEvidence(row.input.chartSource))
+      rowProtocol = row.input.protocol
+      funding = row.input.funding
+      const decodedVisual = Schema.decodeUnknownResult(
+        JevResponseSchema,
+        strictParseOptions,
+      )(disposition.visual.response)
+      if (Result.isFailure(decodedVisual)) {
+        throw new Error(`Receipt ${i + 1}: handoff visual response is not a Jev Box response`)
+      }
+      boxResponse = decodedVisual.success
+      expectedRequestHash = disposition.visual.requestHash
+      if (row.handoff.visualRequestHash !== disposition.visual.requestHash) {
+        throw new Error(`Receipt ${i + 1}: handoff visualRequestHash differs from visual.requestHash`)
+      }
+      expectedResponseHash = disposition.visual.responseHash
+      if (hasCompositeEntryProtocol(rowProtocol)) {
+        macro = Result.getOrThrow(compositeEntryContext(row.input.numericalState)).macro
+      }
+    } else {
+      if (row.protocol === undefined && row.protocolVersion === undefined) {
+        throw new Error(`Receipt ${i + 1}: compact receipt requires explicit protocol or protocolVersion`)
+      }
+      if (row.protocol !== undefined && row.protocolVersion !== undefined) {
+        const fromDoc = Result.getOrThrow(decodeJevProtocol(row.protocol))
+        const fromVersion = Result.getOrThrow(decodeJevProtocol(jevDocumentsByVersion[row.protocolVersion]))
+        const hashDoc = Result.getOrThrow(canonicalHashV1Result(fromDoc))
+        const hashVersion = Result.getOrThrow(canonicalHashV1Result(fromVersion))
+        if (hashDoc !== hashVersion) {
+          throw new Error(`Receipt ${i + 1}: protocol document conflicts with protocolVersion ${row.protocolVersion}`)
+        }
+        rowProtocol = fromDoc
+      } else if (row.protocol !== undefined) {
+        rowProtocol = Result.getOrThrow(decodeJevProtocol(row.protocol))
+      } else {
+        rowProtocol = Result.getOrThrow(decodeJevProtocol(jevDocumentsByVersion[row.protocolVersion!]))
+      }
+      if (!hasBoxChartProtocol(rowProtocol)) {
+        throw new Error(`Receipt ${i + 1}: protocol ${rowProtocol.schemaVersion} does not use Stage-1 Box charts`)
+      }
+      chart = Result.getOrThrow(makeNativeChartEvidence(row.chartSource))
+      funding = row.funding
+      boxResponse = row.boxResponse
+      macro = row.macro
+      expectedRequestHash = row.visualRequestHash
+      expectedResponseHash = row.visualResponseHash
+    }
+
+    const prepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol: rowProtocol, funding }))
+    if (expectedRequestHash !== undefined) {
+      if (expectedRequestHash !== prepared.requestHash) {
+        throw new Error(
+          `Receipt ${i + 1}: visualRequestHash mismatch (expected ${expectedRequestHash}, computed ${prepared.requestHash})`,
+        )
+      }
+      requestHashChecksPassed++
+    }
+    if (expectedResponseHash !== undefined) {
+      const actualResponseHash = Result.getOrThrow(canonicalHashV1Result(boxResponse))
+      if (expectedResponseHash !== actualResponseHash) {
+        throw new Error(
+          `Receipt ${i + 1}: visualResponseHash mismatch (expected ${expectedResponseHash}, computed ${actualResponseHash})`,
+        )
+      }
+      responseHashChecksPassed++
+    }
+
+    const validatedResponse = Result.getOrThrow(decodeJevResponse(prepared.request, boxResponse))
+    if (validatedResponse.model !== rowProtocol.model) {
+      throw new Error(
+        `Receipt ${i + 1}: boxResponse model ${validatedResponse.model} differs from protocol model ${rowProtocol.model}`,
+      )
+    }
+
+    const source = {
+      chart,
+      protocol: rowProtocol,
+      funding,
+      ...(macro === undefined ? {} : { macro }),
+    }
+    const baselineAssessed = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, validatedResponse))
+    const baselineProps = Result.getOrThrow(buildProposalsFromAssessments(source, baselineAssessed))
+
+    const resolved = Result.getOrThrow(resolveFundedChartAssessmentsFromBoxes(source, prepared, validatedResponse))
+    const candProps = Result.getOrThrow(buildProposalsFromAssessments(source, resolved.assessments))
+
+    replayedBoxReceipts++
+    incrementCounter(protocolVersionsObserved, rowProtocol.schemaVersion)
+    incrementCounter(sourceModelsObserved, validatedResponse.model)
+    baselineJsonBytes += Buffer.byteLength(prepared.body)
+    baselineZstdBytes += zstdBytes(prepared.body)
+
+    baselineProposals += baselineProps.length
+    if (baselineProps.length > 0) baselineReceiptsWithProposal++
+    candidateProposals += candProps.length
+    if (candProps.length > 0) candidateReceiptsWithProposal++
+    if (resolved.diagnostics.recoveredAnchors.support) candidateRecoveredSupport++
+    if (resolved.diagnostics.recoveredAnchors.resistance) candidateRecoveredResistance++
+    if (resolved.diagnostics.recoveredAnchors.base) candidateRecoveredBase++
+    for (const r of resolved.diagnostics.v50WouldRejectReasons) {
+      if (r.reason === 'INVALID_PROTECTIVE_PRICES') baselineInvalidPrices++
+      if (r.reason === 'STRUCTURE_NOT_IDENTIFIED') baselineStructureNotId++
+    }
+  }
+
+  return {
+    totalInputRows: rawRows.length,
+    replayedBoxReceipts,
+    skippedNonBoxDispositions,
+    protocolVersionsObserved,
+    sourceModelsObserved,
+    hashBindingsVerified: {
+      requestHashChecksPassed,
+      responseHashChecksPassed,
+    },
+    baseline: {
+      totalProposals: baselineProposals,
+      receiptsWithProposal: baselineReceiptsWithProposal,
+      invalidProtectivePriceRejections: baselineInvalidPrices,
+      structureNotIdentifiedRejections: baselineStructureNotId,
+      meanJsonBytes: replayedBoxReceipts > 0 ? Math.round(baselineJsonBytes / replayedBoxReceipts) : 0,
+      meanZstdBytes: replayedBoxReceipts > 0 ? Math.round(baselineZstdBytes / replayedBoxReceipts) : 0,
+    },
+    candidateDeterministicAnchor: {
+      totalProposals: candidateProposals,
+      receiptsWithProposal: candidateReceiptsWithProposal,
+      recoveredAnchors: {
+        support: candidateRecoveredSupport,
+        resistance: candidateRecoveredResistance,
+        base: candidateRecoveredBase,
+      },
+      requestPayloadNote: 'Unchanged retained request boxes; no candidate prompt or model call issued.',
+    },
+    delta: {
+      totalProposals: candidateProposals - baselineProposals,
+      receiptsWithProposal: candidateReceiptsWithProposal - baselineReceiptsWithProposal,
+    },
+  }
+}
 
 const runStage1Suite = (scenarios: readonly BoxScenario[]) => {
   let v50Proposals = 0
@@ -643,6 +878,11 @@ const buildStage2MockResponse = (
   )
 }
 
+const hypotheticalPayoffMicros = (winProbBps: number, gainMicros: bigint, lossMicros: bigint): bigint =>
+  (BigInt(winProbBps) * gainMicros - BigInt(10_000 - winProbBps) * lossMicros) / 10_000n
+
+const sharedFixedWinProbGrid = [5_000, 6_000, 7_000] as const
+
 const runStage2Suite = () => {
   const windowEndAt = '2026-12-18T15:30:00.000Z'
   const bars = make60Bars(
@@ -680,8 +920,17 @@ const runStage2Suite = () => {
     return { chart, assessments, assessmentsHash }
   }
 
-  let v50TotalEvMicros = 0n
-  let candTotalEvMicros = 0n
+  let v50TotalGainMicros = 0n
+  let v50TotalLossMicros = 0n
+  let candTotalGainMicros = 0n
+  let candTotalLossMicros = 0n
+  let v50TotalProxyPayoffMicros = 0n
+  let candTotalProxyPayoffMicros = 0n
+  let v50ProxyWinProbBpsSum = 0
+  let candProxyWinProbBpsSum = 0
+  const fixedGridTotals = new Map<number, { v50: bigint; cand: bigint }>(
+    sharedFixedWinProbGrid.map((p) => [p, { v50: 0n, cand: 0n }]),
+  )
   let v50RrSum = 0
   let candRrSum = 0
   let pairCount = 0
@@ -799,12 +1048,8 @@ const runStage2Suite = () => {
     const v50HighResp = buildStage2MockResponse(v50HighReq.request, highSpec, highProp.source.setup)
     const v50LowRank = Result.getOrThrow(readCompositeRank(lowProp, v50LowResp))
     const v50HighRank = Result.getOrThrow(readCompositeRank(highProp, v50HighResp))
-    const v50Selected = v50LowRank >= v50HighRank ? lowProp : highProp
-    const v50SelectedProb = v50LowRank >= v50HighRank ? 8_500n : 7_500n
-    const v50Ev =
-      (v50SelectedProb * nativeModeledGainMicros(v50Selected) -
-        (10_000n - v50SelectedProb) * nativeModeledLossMicros(v50Selected)) /
-      10_000n
+    const v50PickedLow = v50LowRank >= v50HighRank
+    const v50Selected = v50PickedLow ? lowProp : highProp
 
     const candLowEval = Result.getOrThrow(
       evaluateJev116CandidateProposals({
@@ -820,11 +1065,40 @@ const runStage2Suite = () => {
         verifiedRequest: candHighReq.request,
       }),
     )
-    const candSelected = selectJev116CandidateEntries([...candLowEval.supported, ...candHighEval.supported], 1)[0]!
+    const candLowEvaluated = candLowEval.supported[0]!
+    const candHighEvaluated = candHighEval.supported[0]!
+    const v50SelectedInCandidateModel = v50PickedLow ? candLowEvaluated : candHighEvaluated
+    const candSelected = selectJev116CandidateEntries([candLowEvaluated, candHighEvaluated], 1)[0]!
 
-    v50TotalEvMicros += v50Ev
-    candTotalEvMicros += candSelected.modeledEvMicros
-    v50RrSum += Number(nativeModeledGainMicros(v50Selected)) / Number(nativeModeledLossMicros(v50Selected))
+    const v50Gain = nativeModeledGainMicros(v50Selected)
+    const v50Loss = nativeModeledLossMicros(v50Selected)
+    v50TotalGainMicros += v50Gain
+    v50TotalLossMicros += v50Loss
+    candTotalGainMicros += candSelected.modeledGainMicros
+    candTotalLossMicros += candSelected.modeledLossMicros
+
+    // Price BOTH selections under the identical candidate-score-derived probability proxy.
+    v50ProxyWinProbBpsSum += v50SelectedInCandidateModel.effectiveWinProbBps
+    candProxyWinProbBpsSum += candSelected.effectiveWinProbBps
+    v50TotalProxyPayoffMicros += hypotheticalPayoffMicros(
+      v50SelectedInCandidateModel.effectiveWinProbBps,
+      v50Gain,
+      v50Loss,
+    )
+    candTotalProxyPayoffMicros += hypotheticalPayoffMicros(
+      candSelected.effectiveWinProbBps,
+      candSelected.modeledGainMicros,
+      candSelected.modeledLossMicros,
+    )
+
+    // Price BOTH selections under identical shared fixed win probabilities.
+    for (const pBps of sharedFixedWinProbGrid) {
+      const bucket = fixedGridTotals.get(pBps)!
+      bucket.v50 += hypotheticalPayoffMicros(pBps, v50Gain, v50Loss)
+      bucket.cand += hypotheticalPayoffMicros(pBps, candSelected.modeledGainMicros, candSelected.modeledLossMicros)
+    }
+
+    v50RrSum += Number(v50Gain) / Number(v50Loss)
     candRrSum += Number(candSelected.modeledGainMicros) / Number(candSelected.modeledLossMicros)
     pairCount++
   }
@@ -935,64 +1209,99 @@ const runStage2Suite = () => {
   const stabilityPass = Result.getOrThrow(checkRegimeOrderStability(stablePrimary, stablePrimary)).stable
   const stabilityFailCaught = !Result.getOrThrow(checkRegimeOrderStability(stablePrimary, unstablePermuted)).stable
 
+  const pairDivisor = BigInt(Math.max(1, pairCount))
+  const fixedEntry = (pBps: (typeof sharedFixedWinProbGrid)[number]) => {
+    const bucket = fixedGridTotals.get(pBps)!
+    return {
+      winProbBps: pBps,
+      v50MeanHypotheticalPayoffMicros: (bucket.v50 / pairDivisor).toString(),
+      candidateMeanHypotheticalPayoffMicros: (bucket.cand / pairDivisor).toString(),
+      deltaMeanHypotheticalPayoffMicros: ((bucket.cand - bucket.v50) / pairDivisor).toString(),
+    }
+  }
+
   return {
+    evaluationBasis: 'SYNTHETIC_HYPOTHETICAL_MODELED_PAYOFF_NOT_REALIZED_EV' as const,
+    disclaimer:
+      'Synthetic mock responses priced under identical shared probability assumptions. Measures selector payoff-geometry preference only; not realized EV, historical fills, or live profitability.',
     totalScenarios: pairCount + 4 + 2 + 2,
     competingPairs: pairCount,
     v50: {
       meanSelectedRr: pairCount > 0 ? Number((v50RrSum / pairCount).toFixed(4)) : 0,
-      meanModeledEvMicros: (v50TotalEvMicros / BigInt(Math.max(1, pairCount))).toString(),
+      meanModeledGainMicros: (v50TotalGainMicros / pairDivisor).toString(),
+      meanModeledLossMicros: (v50TotalLossMicros / pairDivisor).toString(),
       meanJsonBytes: pairCount > 0 ? Math.round(v50Stage2JsonBytes / (pairCount * 2)) : 0,
       meanZstdBytes: pairCount > 0 ? Math.round(v50Stage2ZstdBytes / (pairCount * 2)) : 0,
     },
     candidate: {
       meanSelectedRr: pairCount > 0 ? Number((candRrSum / pairCount).toFixed(4)) : 0,
-      meanModeledEvMicros: (candTotalEvMicros / BigInt(Math.max(1, pairCount))).toString(),
+      meanModeledGainMicros: (candTotalGainMicros / pairDivisor).toString(),
+      meanModeledLossMicros: (candTotalLossMicros / pairDivisor).toString(),
       bimodalTrapsRejected: bimodalRejectedCount,
       unidentifiableRegimesNeutralized: unidentifiableNeutralizedCount,
       orderStabilityChecks: { stableAccepted: stabilityPass, unstableFlagged: stabilityFailCaught },
       meanJsonBytes: pairCount > 0 ? Math.round(candStage2JsonBytes / (pairCount * 2)) : 0,
       meanZstdBytes: pairCount > 0 ? Math.round(candStage2ZstdBytes / (pairCount * 2)) : 0,
     },
-    deltaMeanModeledEvMicros: ((candTotalEvMicros - v50TotalEvMicros) / BigInt(Math.max(1, pairCount))).toString(),
+    hypotheticalPayoffUnderSharedAssumptions: {
+      bySharedFixedWinProbBps: {
+        '5000': fixedEntry(5_000),
+        '6000': fixedEntry(6_000),
+        '7000': fixedEntry(7_000),
+      },
+      underSharedCandidateScoreProxy: {
+        assumptionDescription:
+          'Both v50 and candidate selections priced using the identical candidate effectiveWinProbBps function.',
+        v50MeanAssumedWinProbBps: pairCount > 0 ? Math.round(v50ProxyWinProbBpsSum / pairCount) : 0,
+        candidateMeanAssumedWinProbBps: pairCount > 0 ? Math.round(candProxyWinProbBpsSum / pairCount) : 0,
+        v50MeanHypotheticalPayoffMicros: (v50TotalProxyPayoffMicros / pairDivisor).toString(),
+        candidateMeanHypotheticalPayoffMicros: (candTotalProxyPayoffMicros / pairDivisor).toString(),
+        deltaMeanHypotheticalPayoffMicros: (
+          (candTotalProxyPayoffMicros - v50TotalProxyPayoffMicros) /
+          pairDivisor
+        ).toString(),
+      },
+    },
   }
 }
 
 export const runJev116CandidateBenchmark = (privateInputPath?: string) => {
   if (privateInputPath !== undefined) {
-    const raw: unknown = JSON.parse(readFileSync(privateInputPath, 'utf8'))
-    const decoded = Schema.decodeUnknownSync(Schema.Array(InputReceiptSchema), strictParseOptions)(raw)
-    const scenarios: BoxScenario[] = decoded.map((row, idx) => {
-      const chart = Result.getOrThrow(makeNativeChartEvidence(row.chartSource))
-      const funding = row.funding as Parameters<typeof buildChartJevRequest>[0]['funding']
-      const boxResponse = row.boxResponse as JevResponse
-      return {
-        id: `receipt-${idx + 1}`,
-        category: 'resistance_shelf_long',
-        chart,
-        funding,
-        boxResponse,
-        ...(row.macro === undefined ? {} : { macro: row.macro as MacroContext }),
-      }
-    })
+    const rawRows = parseReceiptRows(readFileSync(privateInputPath, 'utf8'))
     return {
-      schemaVersion: 'bayn.jev116-candidate-benchmark.v1' as const,
-      mode: 'OFFLINE_PRIVATE_STAGE1_RECEIPTS' as const,
+      schemaVersion: 'bayn.jev116-candidate-benchmark.v2' as const,
+      mode: 'OFFLINE_UNLABELED_STAGE1_BOX_REPLAY' as const,
       researchOnly: true as const,
       executionAuthority: 'none' as const,
-      model: jevModel,
-      policy: jev116ResearchCandidatePolicy.schemaVersion,
-      stage1: runStage1Suite(scenarios),
+      candidateAnchorPolicy: jev116ResearchCandidatePolicy.schemaVersion,
+      modelRelabelingPerformed: false as const,
+      liveModelCallsMade: 0 as const,
+      labeledGroundTruth: 'NONE_UNLABELED_INPUT' as const,
+      replayScope: {
+        isolates: 'DETERMINISTIC_STAGE1_ANCHOR_AND_BASE_CLIP_EFFECTS_ON_UNCHANGED_RETAINED_BOXES' as const,
+        doesNotMeasure: [
+          'NEW_MODEL_BOX_LOCALIZATION_DIFFERENCES',
+          'NEW_PROMPT_CRAFT_EFFECTS',
+          'STAGE2_JUDGMENT_CHANGES',
+          'REALIZED_FILLS_OR_PNL',
+          'GROUND_TRUTH_PRECISION_OR_RECALL',
+        ] as const,
+        explanation:
+          'Replays unchanged retained Stage-1 boxes under each receipt protocol and model without relabeling or calling a new model. Counts observable funded-anchor differences only; cannot measure ground-truth recall, precision, false positives, or live EV.',
+      },
+      stage1: runUnlabeledStage1Replay(rawRows),
       stage2: null,
     }
   }
 
   return {
-    schemaVersion: 'bayn.jev116-candidate-benchmark.v1' as const,
+    schemaVersion: 'bayn.jev116-candidate-benchmark.v2' as const,
     mode: 'BENCHMARK_SYNTHETIC_CONTROL_VS_CANDIDATE' as const,
     researchOnly: true as const,
     executionAuthority: 'none' as const,
-    model: jevModel,
-    policy: jev116ResearchCandidatePolicy.schemaVersion,
+    syntheticFixtureModel: jevModel,
+    candidateAnchorPolicy: jev116ResearchCandidatePolicy.schemaVersion,
+    labeledGroundTruth: 'SYNTHETIC_FIXTURE_LABELS_ONLY' as const,
     stage1: runStage1Suite(makeDefaultStage1Scenarios()),
     stage2: runStage2Suite(),
   }
