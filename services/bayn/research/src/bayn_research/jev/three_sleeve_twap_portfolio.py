@@ -1488,8 +1488,9 @@ def summarize_periods(
         "sign_flip_p_value": sign_flip_p_value(vals),
     }
     if recent14_dates:
-        rec_vals = [dmap.get(d, 0.0) for d in recent14_dates]
-        out["recent_14_jev"] = _stats(rec_vals)
+        matched_dates = [d for d in recent14_dates if d in dmap]
+        if matched_dates:
+            out["recent_14_jev"] = _stats([dmap[d] for d in matched_dates])
     return out
 
 
@@ -1538,12 +1539,18 @@ def verify_zero_lookahead(
     return {"passed": True, "checked_sessions": len(probe_indices)}
 
 
-def _load_recent14_jev(data_dir: Path) -> tuple[list[str], float]:
+def _load_recent14_jev(data_dir: Path, observed_dates: set[str] | None = None) -> tuple[list[str], float]:
     paper_path = data_dir / "paper.json"
     if not paper_path.is_file():
         return [], 0.0
     paper = json.loads(paper_path.read_text(encoding="utf-8"))
-    jdates = sorted(d for d in paper if isinstance(paper[d], list) and str(paper[d][0]).startswith("bayn.jev."))
+    jdates = sorted(
+        d
+        for d in paper
+        if isinstance(paper[d], list)
+        and str(paper[d][0]).startswith("bayn.jev.")
+        and (observed_dates is None or d in observed_dates)
+    )
     last14 = jdates[-14:]
     total = sum(float(paper[d][1]) for d in last14)
     return last14, round(total, 2)
@@ -1562,7 +1569,7 @@ def run_full_evaluation(
         raise ValueError(f"Unknown profile: {profile!r}")
     policy = POLICY_PRESETS[profile]
     tapes = load_jevdata_tapes(root)
-    recent14, paper_recent14_total = _load_recent14_jev(root)
+    recent14, paper_recent14_total = _load_recent14_jev(root, observed_dates={t.date for t in tapes})
     p50_depth, p25_depth = build_empirical_depth_tables(
         root, tapes, policy.universe_symbols, policy.min_depth_floor_usd
     )
@@ -1577,13 +1584,8 @@ def run_full_evaluation(
         s_vals = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results]
         s_h1 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date in first_dates]
         s_h2 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date in last_dates]
-        s_r14 = [
-            next(
-                (r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date == d),
-                0.0,
-            )
-            for d in recent14
-        ]
+        by_date = {r.date: r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results}
+        s_r14 = [by_date[d] for d in recent14 if d in by_date]
         sleeve_attr[sl_name] = {
             "all_per_day_usd": round(sum(s_vals) / len(s_vals), 2) if s_vals else 0.0,
             "first_per_day_usd": round(sum(s_h1) / len(s_h1), 2) if s_h1 else 0.0,

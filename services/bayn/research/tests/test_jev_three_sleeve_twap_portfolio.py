@@ -684,3 +684,32 @@ def test_paper_benchmark_uses_observed_session_count(tmp_path: Path) -> None:
     assert math.isclose(ds["recent_14_paper_total_usd"], 300.0, abs_tol=1e-9)
     assert math.isclose(ds["recent_14_paper_per_day_usd"], 150.0, abs_tol=1e-9)
     assert math.isclose(ds["target_10x_per_day_usd"], 1500.0, abs_tol=1e-9)
+
+
+def test_paper_comparison_restricts_to_observed_replay_dates(tmp_path: Path) -> None:
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    for tape in _make_synthetic_tapes(num_days=9):
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+    (tmp_path / "paper.json").write_text(
+        json.dumps({"2026-10-09": ["bayn.jev.protocol.v44", 200.0], "2026-12-31": ["bayn.jev.protocol.v44", 100.0]}),
+        encoding="utf-8",
+    )
+
+    report = run_full_evaluation(tmp_path, include_trade_details=False, include_stress_suite=False)
+    ds = report["data_summary"]
+    assert ds["recent_14_jev_dates"] == ["2026-10-09"]
+    assert math.isclose(ds["recent_14_paper_total_usd"], 200.0, abs_tol=1e-9)
+    assert math.isclose(ds["recent_14_paper_per_day_usd"], 200.0, abs_tol=1e-9)
+    assert report["primary"]["periods"]["recent_14_jev"]["days"] == 1
