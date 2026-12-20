@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
 from bayn_research.jev.reversal_strategy import (
     MARKET_NEUTRAL_200_REVERSAL_POLICY,
     MARKET_NEUTRAL_OPEN_CLOSE_POLICY,
@@ -8,9 +13,11 @@ from bayn_research.jev.reversal_strategy import (
     V52_STRICT_REVERSAL_POLICY,
     FailedBreakoutSweepPolicy,
     MinuteBar,
+    OpeningGapPolicy,
     ReversalPolicy,
     bootstrap_daily_summary,
     calculate_exact_equity_fees_micros,
+    run_reversal_backtest,
     run_self_test,
     select_eod_overextension_candidates,
     select_failed_breakout_sweep_candidates,
@@ -32,7 +39,10 @@ def test_self_test_passes() -> None:
 
 
 def test_policy_presets_and_hash_determinism() -> None:
-    assert V52_STRICT_REVERSAL_POLICY.policy_hash() == V52_STRICT_REVERSAL_POLICY.policy_hash()
+    # Must match TypeScript v52StrictReversalPolicyHash bit-for-bit.
+    assert (
+        V52_STRICT_REVERSAL_POLICY.policy_hash() == "53bebcd6b7ad2a674f9af362ac5956754d2022437c16f6ff482b44e4d4fe8510"
+    )
     assert len(V52_STRICT_REVERSAL_POLICY.policy_hash()) == 64
     assert MARKET_NEUTRAL_200_REVERSAL_POLICY.opening_gap.max_gross_weight_bps == 20_000
     assert MARKET_NEUTRAL_200_REVERSAL_POLICY.failed_breakout_sweep.max_gross_weight_bps == 15_000
@@ -56,6 +66,15 @@ def test_opening_gap_balanced_cluster_cap_and_missing_prior() -> None:
         "SHORT:MU:2:15",
         "SHORT:AVGO:2:15",
     ]
+
+    # Tied gap scores must still yield disjoint long/short symbols.
+    tied_trig = {sym: {0: _bar(0, 100 * MICROS, 100_500_000, 99_500_000, 100 * MICROS)} for sym in UNIVERSE_12}
+    tied_cands = select_opening_gap_candidates(prior, tied_trig, 385, V52_STRICT_REVERSAL_POLICY)
+    assert len(tied_cands) == 4
+    assert len({c.symbol for c in tied_cands}) == 4
+
+    oversized = ReversalPolicy(opening_gap=OpeningGapPolicy(pairs_per_side=7))
+    assert select_opening_gap_candidates(prior, tied_trig, 385, oversized) == []
 
 
 def test_failed_breakout_sweep_breadth_wick_and_causality() -> None:
@@ -129,19 +148,31 @@ def test_exact_fees_and_ts_parity_fixture() -> None:
         exec_b[sym] = e_m
 
     r1 = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, trig, exec_b, V52_STRICT_REVERSAL_POLICY)
-    r2 = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, trig, exec_b, V52_STRICT_REVERSAL_POLICY)
+    # Perturbing entry bar 61's closing volume must not change the opening-price fill or receipt hash.
+    exec_b_vol_pert = {sym: dict(bars) for sym, bars in exec_b.items()}
+    exec_b_vol_pert["NVDA"][61] = _bar(61, 100 * MICROS, 100_200_000, 99_900_000, 100_100_000, 100)
+    r2 = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, trig, exec_b_vol_pert, V52_STRICT_REVERSAL_POLICY)
     assert r1.receipt_hash == r2.receipt_hash
+    # Exact cross-language receipt hash parity with TypeScript reversal-policy.test.ts.
+    assert r1.receipt_hash == "2c69808441c38d6585a19386a9b3143f7fcd67cf20da73df1ae51683c0ddb856"
     assert len(r1.trades) == 2
-    assert r1.trades[0].shares == 250
+    assert r1.trades[0].shares == 374
     assert r1.trades[0].entry_price_micros == 100_020_000
     assert r1.trades[0].exit_price_micros == 100_479_900
     assert r1.trades[0].exit_minute == 90
-    assert r1.gross_pnl_micros == 229_950_000
-    assert r1.fees.sec_micros == 1_040_000
+    assert r1.gross_pnl_micros == 344_005_200
+    assert r1.fees.sec_micros == 1_550_000
     assert r1.fees.taf_micros == 0
     assert r1.fees.cat_micros == 10_000
-    assert r1.fees.total_micros == 1_050_000
-    assert r1.net_pnl_micros == 228_900_000
+    assert r1.fees.total_micros == 1_560_000
+    assert r1.net_pnl_micros == 342_445_200
+
+    # Missing exit bars through session end must fail closed rather than dropping the unclosed position.
+    truncated = {sym: dict(bars) for sym, bars in exec_b.items()}
+    for k in (90, 91):
+        truncated["NVDA"].pop(k, None)
+    with pytest.raises(ValueError, match="unclosed positions"):
+        simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, trig, truncated, V52_STRICT_REVERSAL_POLICY)
 
     # Gap-through stop fill check
     stop_pol = ReversalPolicy(failed_breakout_sweep=FailedBreakoutSweepPolicy(protective_stop_bps=100))
@@ -158,3 +189,41 @@ def test_bootstrap_deterministic() -> None:
     b2 = bootstrap_daily_summary([100.0, -50.0, 200.0, 300.0, -20.0], draws=500, seed=42)
     assert b1 == b2
     assert b1["ci95_low"] <= b1["mean_per_day"] <= b1["ci95_high"]
+
+
+def test_nonconsecutive_dates_resolve_true_prior_session(tmp_path: Path) -> None:
+    for feed in ("iex", "sip"):
+        (tmp_path / feed).mkdir()
+    sessions = {"2026-12-14": [100_000.0, 0.0], "2026-12-15": [100_000.0, 0.0], "2026-12-16": [100_000.0, 0.0]}
+    (tmp_path / "sessions.json").write_text(json.dumps(sessions), encoding="utf-8")
+
+    # Day 1 close=100; Day 2 close=110 (for AAPL) / 90 (for MU); Day 3 opens flat at 100.
+    # Selecting [Dec14, Dec16] must still compare Dec16 against Dec15 (not Dec14)!
+    for d, closes, opens in (
+        ("2026-12-14", {s: 100.0 for s in UNIVERSE_12}, {s: 100.0 for s in UNIVERSE_12}),
+        (
+            "2026-12-15",
+            {s: (110.0 if s == "AAPL" else (90.0 if s == "MU" else 100.0)) for s in UNIVERSE_12},
+            {s: 100.0 for s in UNIVERSE_12},
+        ),
+        ("2026-12-16", {s: 100.0 for s in UNIVERSE_12}, {s: 100.0 for s in UNIVERSE_12}),
+    ):
+        payload = {}
+        for s in UNIVERSE_12:
+            op = opens[s]
+            cl = closes[s]
+            payload[s] = {
+                str(m): [op if m < 15 else cl, max(op, cl) + 0.1, min(op, cl) - 0.1, cl, 10_000] for m in range(20)
+            }
+        for feed in ("iex", "sip"):
+            (tmp_path / feed / f"{d}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    full = run_reversal_backtest(
+        tmp_path, policy=MARKET_NEUTRAL_OPEN_CLOSE_POLICY, dates=["2026-12-14", "2026-12-15", "2026-12-16"]
+    )
+    skipped = run_reversal_backtest(
+        tmp_path, policy=MARKET_NEUTRAL_OPEN_CLOSE_POLICY, dates=["2026-12-14", "2026-12-16"]
+    )
+    dec16_full = next(row for row in full["daily_net_usd"] if row["date"] == "2026-12-16")
+    dec16_skip = next(row for row in skipped["daily_net_usd"] if row["date"] == "2026-12-16")
+    assert dec16_full == dec16_skip

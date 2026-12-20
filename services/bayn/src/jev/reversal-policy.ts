@@ -109,7 +109,6 @@ export const JevReversalPolicySchema = Schema.Struct({
   maxNetDirectionalWeightBps: PositiveBpsSchema,
   maxSameDirectionPerCluster: Schema.Literals([1, 2]),
   maxPrior5mVolumeParticipationBps: PositiveBpsSchema,
-  maxEntryBarVolumeParticipationBps: PositiveBpsSchema,
   slippageBpsPerSide: RatioBpsSchema,
   openingGap: OpeningGapOvershootPolicySchema,
   failedBreakoutSweep: FailedBreakoutSweepPolicySchema,
@@ -143,7 +142,6 @@ export const v52StrictReversalPolicy: JevReversalPolicy = Object.freeze({
   maxNetDirectionalWeightBps: 10_000,
   maxSameDirectionPerCluster: 2,
   maxPrior5mVolumeParticipationBps: 1_500,
-  maxEntryBarVolumeParticipationBps: 2_500,
   slippageBpsPerSide: 2,
   openingGap: Object.freeze({
     enabled: true,
@@ -221,14 +219,13 @@ export const JevReversalBarSchema = Schema.Struct({
   closeMicros: PositiveMicrosSchema,
   volume: UnsignedMicrosSchema,
 }).check(
-  Schema.makeFilter(
-    (bar) =>
-      BigInt(bar.lowMicros) <= BigInt(bar.openMicros) &&
-      BigInt(bar.lowMicros) <= BigInt(bar.closeMicros) &&
-      BigInt(bar.highMicros) >= BigInt(bar.openMicros) &&
-      BigInt(bar.highMicros) >= BigInt(bar.closeMicros)
-        ? true
-        : { path: ['highMicros'], issue: 'bar OHLC must satisfy low <= open,close <= high' },
+  Schema.makeFilter((bar) =>
+    BigInt(bar.lowMicros) <= BigInt(bar.openMicros) &&
+    BigInt(bar.lowMicros) <= BigInt(bar.closeMicros) &&
+    BigInt(bar.highMicros) >= BigInt(bar.openMicros) &&
+    BigInt(bar.highMicros) >= BigInt(bar.closeMicros)
+      ? true
+      : { path: ['highMicros'], issue: 'bar OHLC must satisfy low <= open,close <= high' },
   ),
 )
 export type JevReversalBar = typeof JevReversalBarSchema.Type
@@ -358,12 +355,15 @@ const pickBalancedPairs = (
   entryMinute: number,
   maxExitMinute: number,
 ): JevReversalCandidate[] => {
-  const ascending = [...ranked].sort((a, b) => compareRationalAsc(a.num, a.den, b.num, b.den) || a.symbol.localeCompare(b.symbol))
+  const ascending = [...ranked].sort(
+    (a, b) => compareRationalAsc(a.num, a.den, b.num, b.den) || a.symbol.localeCompare(b.symbol),
+  )
   const descending = [...ranked].sort(
     (a, b) => compareRationalAsc(b.num, b.den, a.num, a.den) || a.symbol.localeCompare(b.symbol),
   )
 
   const longs: JevReversalCandidate[] = []
+  const chosenSymbols = new Set<string>()
   const longClusterCounts = new Map<string, number>()
   for (const row of ascending) {
     const cluster = portfolioRiskClusterForSymbol(row.symbol) ?? row.symbol
@@ -379,6 +379,7 @@ const pickBalancedPairs = (
       scoreNumerator: row.num,
       scoreDenominator: row.den,
     })
+    chosenSymbols.add(row.symbol)
     longClusterCounts.set(cluster, used + 1)
     if (longs.length >= pairsPerSide) break
   }
@@ -386,6 +387,7 @@ const pickBalancedPairs = (
   const shorts: JevReversalCandidate[] = []
   const shortClusterCounts = new Map<string, number>()
   for (const row of descending) {
+    if (chosenSymbols.has(row.symbol)) continue
     const cluster = portfolioRiskClusterForSymbol(row.symbol) ?? row.symbol
     const used = shortClusterCounts.get(cluster) ?? 0
     if (used >= maxPerCluster) continue
@@ -399,10 +401,12 @@ const pickBalancedPairs = (
       scoreNumerator: row.num,
       scoreDenominator: row.den,
     })
+    chosenSymbols.add(row.symbol)
     shortClusterCounts.set(cluster, used + 1)
     if (shorts.length >= pairsPerSide) break
   }
 
+  if (longs.length < pairsPerSide || shorts.length < pairsPerSide) return []
   return [...longs, ...shorts]
 }
 
@@ -660,8 +664,7 @@ export const simulateJevReversalSession = (
       if (execBars === undefined) return
       const entryBar = execBars.get(candidate.entryMinute)
       if (entryBar === undefined) return
-      const entryBarVol = BigInt(entryBar.volume)
-      if (entryBarVol <= 0n) return
+      // Size strictly from completed prior bars (no lookahead into the entry bar's closing volume).
       const prior5mAvg = prior5mAverageVolume(execBars, candidate.entryMinute)
       if (prior5mAvg <= 0n) return
 
@@ -688,13 +691,12 @@ export const simulateJevReversalSession = (
 
       const sharesByNotional = maxNotional / entryPriceMicros
       const sharesByPrior5m = (prior5mAvg * BigInt(policy.maxPrior5mVolumeParticipationBps)) / BPS
-      const sharesByEntryBar = (entryBarVol * BigInt(policy.maxEntryBarVolumeParticipationBps)) / BPS
-      let shares = sharesByNotional < sharesByPrior5m ? sharesByNotional : sharesByPrior5m
-      if (sharesByEntryBar < shares) shares = sharesByEntryBar
+      const shares = sharesByNotional < sharesByPrior5m ? sharesByNotional : sharesByPrior5m
       if (shares < 1n) return
 
       const notionalMicros = shares * entryPriceMicros
-      const stopPriceMicros = stopBps === null ? null : computeStopPriceMicros(entryPriceMicros, candidate.side, stopBps)
+      const stopPriceMicros =
+        stopBps === null ? null : computeStopPriceMicros(entryPriceMicros, candidate.side, stopBps)
       totalShares += shares
       if (candidate.side === 'SHORT') {
         sellNotionalMicros += notionalMicros
@@ -833,6 +835,13 @@ export const simulateJevReversalSession = (
         })
         for (const candidate of eodCandidates) tryEnter(candidate)
       }
+    }
+
+    if (openPositions.length > 0) {
+      const symbols = openPositions.map((p) => p.symbol).join(', ')
+      return yield* Result.fail(
+        new JevContractError({ message: `Session ${date} ended with unclosed positions: ${symbols}` }),
+      )
     }
 
     const fees = calculateExactEquityFeesMicros({

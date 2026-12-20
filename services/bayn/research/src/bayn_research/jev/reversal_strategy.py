@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -132,14 +132,57 @@ class ReversalPolicy:
     max_net_directional_weight_bps: int = 10_000
     max_same_direction_per_cluster: int = 2
     max_prior_5m_volume_participation_bps: int = 1_500
-    max_entry_bar_volume_participation_bps: int = 2_500
     slippage_bps_per_side: int = 2
     opening_gap: OpeningGapPolicy = OpeningGapPolicy()
     failed_breakout_sweep: FailedBreakoutSweepPolicy = FailedBreakoutSweepPolicy()
     eod_overextension: EodOverextensionPolicy = EodOverextensionPolicy()
 
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": self.schema_version,
+            "maxConcurrentPositions": self.max_concurrent_positions,
+            "maxNetDirectionalWeightBps": self.max_net_directional_weight_bps,
+            "maxSameDirectionPerCluster": self.max_same_direction_per_cluster,
+            "maxPrior5mVolumeParticipationBps": self.max_prior_5m_volume_participation_bps,
+            "slippageBpsPerSide": self.slippage_bps_per_side,
+            "openingGap": {
+                "enabled": self.opening_gap.enabled,
+                "pairsPerSide": self.opening_gap.pairs_per_side,
+                "minValidSymbols": self.opening_gap.min_valid_symbols,
+                "entryMinute": self.opening_gap.entry_minute,
+                "exitMinute": self.opening_gap.exit_minute,
+                "maxGrossWeightBps": self.opening_gap.max_gross_weight_bps,
+                "maxPerPositionWeightBps": self.opening_gap.max_per_position_weight_bps,
+                "protectiveStopBps": self.opening_gap.protective_stop_bps,
+            },
+            "failedBreakoutSweep": {
+                "enabled": self.failed_breakout_sweep.enabled,
+                "lookbackMinutes": self.failed_breakout_sweep.lookback_minutes,
+                "minBarRangeBps": self.failed_breakout_sweep.min_bar_range_bps,
+                "minWickRatioBps": self.failed_breakout_sweep.min_wick_ratio_bps,
+                "minCrossSymbolBreadth": self.failed_breakout_sweep.min_cross_symbol_breadth,
+                "holdMinutes": self.failed_breakout_sweep.hold_minutes,
+                "lastSignalMinute": self.failed_breakout_sweep.last_signal_minute,
+                "postExitCooldownMinutes": self.failed_breakout_sweep.post_exit_cooldown_minutes,
+                "maxGrossWeightBps": self.failed_breakout_sweep.max_gross_weight_bps,
+                "maxPerPositionWeightBps": self.failed_breakout_sweep.max_per_position_weight_bps,
+                "protectiveStopBps": self.failed_breakout_sweep.protective_stop_bps,
+            },
+            "eodOverextension": {
+                "enabled": self.eod_overextension.enabled,
+                "observationMinute": self.eod_overextension.observation_minute,
+                "signalMinute": self.eod_overextension.signal_minute,
+                "minSessionExitMinute": self.eod_overextension.min_session_exit_minute,
+                "pairsPerSide": self.eod_overextension.pairs_per_side,
+                "minValidSymbols": self.eod_overextension.min_valid_symbols,
+                "maxGrossWeightBps": self.eod_overextension.max_gross_weight_bps,
+                "maxPerPositionWeightBps": self.eod_overextension.max_per_position_weight_bps,
+                "protectiveStopBps": self.eod_overextension.protective_stop_bps,
+            },
+        }
+
     def policy_hash(self) -> str:
-        return _canonical_hash(asdict(self))
+        return _canonical_hash(self.to_wire_dict())
 
 
 V52_STRICT_REVERSAL_POLICY = ReversalPolicy()
@@ -286,20 +329,25 @@ def _pick_balanced_pairs(
     entry_minute: int,
     max_exit_minute: int,
 ) -> list[Candidate]:
-    out: list[Candidate] = []
-    for side, desc in (("LONG", False), ("SHORT", True)):
+    longs: list[Candidate] = []
+    shorts: list[Candidate] = []
+    chosen: set[str] = set()
+    for side, desc, bucket in (("LONG", False, longs), ("SHORT", True, shorts)):
         used: dict[str, int] = {}
-        picked = 0
         for sym, num, den in _sort_candidates_exact(ranked, descending=desc):
+            if sym in chosen:
+                continue
             cluster = CLUSTER_BY_SYMBOL.get(sym, sym)
             if used.get(cluster, 0) >= max_per_cluster:
                 continue
-            out.append(Candidate(sleeve, sym, side, signal_minute, entry_minute, max_exit_minute, num, den))
+            bucket.append(Candidate(sleeve, sym, side, signal_minute, entry_minute, max_exit_minute, num, den))
+            chosen.add(sym)
             used[cluster] = used.get(cluster, 0) + 1
-            picked += 1
-            if picked >= pairs_per_side:
+            if len(bucket) >= pairs_per_side:
                 break
-    return out
+    if len(longs) < pairs_per_side or len(shorts) < pairs_per_side:
+        return []
+    return longs + shorts
 
 
 def select_opening_gap_candidates(
@@ -501,8 +549,9 @@ def simulate_session(
         if exec_bars is None:
             return
         entry_bar = exec_bars.get(cand.entry_minute)
-        if entry_bar is None or entry_bar.volume <= 0:
+        if entry_bar is None:
             return
+        # Size strictly from completed prior bars (no lookahead into entry bar's closing volume).
         prior_vol = _prior_5m_avg_volume(exec_bars, cand.entry_minute)
         if prior_vol <= 0:
             return
@@ -523,8 +572,7 @@ def simulate_session(
         max_notional = min(pos_cap, rem_gross, rem_net)
         sh_not = max_notional // entry_px
         sh_prior = (prior_vol * policy.max_prior_5m_volume_participation_bps) // BPS
-        sh_bar = (entry_bar.volume * policy.max_entry_bar_volume_participation_bps) // BPS
-        shares = min(sh_not, sh_prior, sh_bar)
+        shares = min(sh_not, sh_prior)
         if shares < 1:
             return
 
@@ -643,6 +691,10 @@ def simulate_session(
         if minute == policy.eod_overextension.signal_minute:
             for cand in select_eod_overextension_candidates(trigger_bars, eod_exit_minute, policy, extra_delay_minutes):
                 try_enter(cand)
+
+    if open_positions:
+        unclosed = ", ".join(p["symbol"] for p in open_positions)
+        raise ValueError(f"Session {date} ended with unclosed positions: {unclosed}")
 
     fees = calculate_exact_equity_fees_micros(date, sell_notional, sell_order_shares, total_shares)
     net_pnl = gross_pnl - fees.total_micros
@@ -819,21 +871,23 @@ def run_reversal_backtest(
         avail_set = set(available_dates)
         run_dates = [d for d in sorted(dates) if d in avail_set]
 
-    # Seed prior close from the immediately preceding available file if running a holdout slice (e.g., Dec 14..18).
-    prior_close_by_symbol: dict[str, int] = {}
-    if run_dates:
-        first_date = run_dates[0]
-        earlier = [d for d in available_dates if d < first_date]
-        if earlier:
-            prev_trig = _load_feed_day(trig_dir / f"{earlier[-1]}.json")
-            prior_close_by_symbol = _last_close_by_symbol(prev_trig)
-
+    # Cache last closes by date so each selected session always resolves its true preceding available session.
+    last_close_cache: dict[str, dict[str, int]] = {}
     results: list[SessionResult] = []
     comp_eq_micros = _price_to_micros(
         sessions_map[run_dates[0]][0] if (run_dates and run_dates[0] in sessions_map) else default_opening_equity_usd
     )
     for d in run_dates:
+        earlier = [x for x in available_dates if x < d]
+        if earlier:
+            prev_date = earlier[-1]
+            if prev_date not in last_close_cache:
+                last_close_cache[prev_date] = _last_close_by_symbol(_load_feed_day(trig_dir / f"{prev_date}.json"))
+            prior_close_by_symbol = last_close_cache[prev_date]
+        else:
+            prior_close_by_symbol = {}
         trig_bars = _load_feed_day(trig_dir / f"{d}.json")
+        last_close_cache[d] = _last_close_by_symbol(trig_bars)
         exec_bars = _load_feed_day(sip_dir / f"{d}.json")
         eod_m = _infer_eod_exit_minute(exec_bars)
         op_eq = (
@@ -854,7 +908,6 @@ def run_reversal_backtest(
         results.append(res)
         if compound:
             comp_eq_micros += res.net_pnl_micros
-        prior_close_by_symbol = _last_close_by_symbol(trig_bars)
 
     daily_net = [r.net_pnl_micros / MICROS for r in results]
     total_net = sum(daily_net)
@@ -972,20 +1025,24 @@ def run_self_test() -> dict[str, Any]:
     eod_full = select_eod_overextension_candidates(half_bars, 385, V52_STRICT_REVERSAL_POLICY)
     checks["half_day_skips_eod_sleeve"] = len(eod_half) == 0 and len(eod_full) == 4
 
-    # 5. Deterministic session replay + open_minute deferral + participation cap
+    # 5. Deterministic session replay + strictly causal prior-5m volume sizing (no entry-bar vol lookahead)
     exec_bars: dict[str, dict[int, MinuteBar]] = {}
     for sym in ("NVDA", "AMD"):
         b = dict(base_bars[sym])
+        # Entry bar 61 has low volume (1_000), while prior 5m avg (bars 56..60) is 10_000 -> 15% cap = 1_500,
+        # notional cap = $37,500 / $100.02 = 374 shares. Perturbing bar 61's volume must NOT change open fill!
         b[61] = make_bar(61, 100_000_000, 100_200_000, 99_900_000, 100_100_000, v=1_000)
         for k in range(62, 92):
             b[k] = make_bar(k, 100_100_000, 100_600_000, 100_000_000, 100_500_000, v=10_000)
         exec_bars[sym] = b
+    exec_bars_vol_pert = {sym: dict(bars) for sym, bars in exec_bars.items()}
+    exec_bars_vol_pert["NVDA"][61] = make_bar(61, 100_000_000, 100_200_000, 99_900_000, 100_100_000, v=100)
     r1 = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, base_bars, exec_bars, V52_STRICT_REVERSAL_POLICY)
-    r2 = simulate_session("2026-12-01", 100_000 * MICROS, 385, {}, base_bars, exec_bars, V52_STRICT_REVERSAL_POLICY)
-    checks["deterministic_receipt_and_vol_cap"] = (
-        r1.receipt_hash == r2.receipt_hash
-        and len(r1.trades) == 2
-        and all(t.shares == 250 for t in r1.trades)  # 25% of entry bar vol=1000
+    r2 = simulate_session(
+        "2026-12-01", 100_000 * MICROS, 385, {}, base_bars, exec_bars_vol_pert, V52_STRICT_REVERSAL_POLICY
+    )
+    checks["deterministic_receipt_and_causal_vol_cap"] = (
+        r1.receipt_hash == r2.receipt_hash and len(r1.trades) == 2 and all(t.shares == 374 for t in r1.trades)
     )
 
     all_pass = all(checks.values())
@@ -1022,7 +1079,6 @@ def main() -> None:
             max_net_directional_weight_bps=pol.max_net_directional_weight_bps,
             max_same_direction_per_cluster=pol.max_same_direction_per_cluster,
             max_prior_5m_volume_participation_bps=pol.max_prior_5m_volume_participation_bps,
-            max_entry_bar_volume_participation_bps=pol.max_entry_bar_volume_participation_bps,
             slippage_bps_per_side=args.slippage_bps,
             opening_gap=pol.opening_gap,
             failed_breakout_sweep=pol.failed_breakout_sweep,
