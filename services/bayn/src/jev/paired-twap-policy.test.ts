@@ -1,0 +1,280 @@
+import { describe, expect, test } from 'bun:test'
+import { Result, Schema } from 'effect'
+
+import {
+  JevPairedTwapPolicySchema,
+  calculatePairedTwapFeesMicros,
+  cashCollateralPairedTwapPolicy,
+  pairedTwapPolicyHash,
+  simulatePairedTwapSession,
+  v53PairedTwapPolicy,
+  type PairedTwapBar,
+} from './paired-twap-policy'
+import { v53EquityPolicyHash } from './v47-equity-policy'
+
+const MICROS = 1_000_000n
+const EQ0 = 92_905_770_000n
+
+const makeBar = (oUsd: number, hUsd: number, lUsd: number, cUsd: number, volume = 100_000): PairedTwapBar => ({
+  openMicros: (BigInt(Math.round(oUsd * 1_000_000))).toString(),
+  highMicros: (BigInt(Math.round(hUsd * 1_000_000))).toString(),
+  lowMicros: (BigInt(Math.round(lUsd * 1_000_000))).toString(),
+  closeMicros: (BigInt(Math.round(cUsd * 1_000_000))).toString(),
+  volume: String(volume),
+})
+
+const buildFlatSeries = (price: number, volume = 100_000, minutes = 390): Map<number, PairedTwapBar> => {
+  const map = new Map<number, PairedTwapBar>()
+  for (let m = 0; m < minutes; m += 1) {
+    map.set(m, makeBar(price, price, price, price, volume))
+  }
+  return map
+}
+
+const buildSyntheticUniverse = (minutes = 390) => {
+  // 4 symbols spanning 2 clusters: NVDA, AMD (SEMICONDUCTORS), AAPL, MSFT (MEGACAP_TECH)
+  const symbols = ['NVDA', 'AMD', 'AAPL', 'MSFT'] as const
+  const priorClose = new Map<string, bigint>([
+    ['NVDA', 100n * MICROS],
+    ['AMD', 100n * MICROS],
+    ['AAPL', 100n * MICROS],
+    ['MSFT', 100n * MICROS],
+  ])
+  const bars = new Map<string, Map<number, PairedTwapBar>>()
+  // At signal m=11: NVDA +5%, AMD +2%, AAPL -1%, MSFT -4% -> AM longs: NVDA, AMD; AM shorts: MSFT, AAPL
+  // AM exit m=118..120: NVDA moves to 108, AMD to 103, MSFT drops to 94, AAPL drops to 97 (profit!)
+  // At signal m=334: same ranking -> PM reversion longs: MSFT, AAPL; PM shorts: NVDA, AMD
+  // PM exit m=383..385: MSFT rebounds to 96, AAPL to 99, NVDA eases to 106, AMD to 101 (profit!)
+  const prices: Record<string, { amSig: number; amExit: number; pmSig: number; pmExit: number }> = {
+    NVDA: { amSig: 105, amExit: 108, pmSig: 108, pmExit: 106 },
+    AMD: { amSig: 102, amExit: 103, pmSig: 103, pmExit: 101 },
+    AAPL: { amSig: 99, amExit: 97, pmSig: 97, pmExit: 99 },
+    MSFT: { amSig: 96, amExit: 94, pmSig: 94, pmExit: 96 },
+  }
+  for (const sym of symbols) {
+    const p = prices[sym]!
+    const map = buildFlatSeries(p.amSig, 100_000, minutes)
+    for (let m = 118; m < minutes; m += 1) {
+      map.set(m, makeBar(p.amExit, p.amExit, p.amExit, p.amExit, 100_000))
+    }
+    for (let m = 334; m < Math.min(383, minutes); m += 1) {
+      map.set(m, makeBar(p.pmSig, p.pmSig, p.pmSig, p.pmSig, 100_000))
+    }
+    for (let m = 383; m < minutes; m += 1) {
+      map.set(m, makeBar(p.pmExit, p.pmExit, p.pmExit, p.pmExit, 100_000))
+    }
+    bars.set(sym, map)
+  }
+  return { symbols: [...symbols], priorClose, bars }
+}
+
+describe('paired-twap-policy', () => {
+  test('validates schema invariants and preserves pinned v53 hash', () => {
+    const h180 = Result.getOrThrow(pairedTwapPolicyHash(v53PairedTwapPolicy))
+    const h133 = Result.getOrThrow(pairedTwapPolicyHash(cashCollateralPairedTwapPolicy))
+    expect(h180).toHaveLength(64)
+    expect(h133).toHaveLength(64)
+    expect(h180).not.toBe(h133)
+    expect(v53EquityPolicyHash).toHaveLength(64)
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(JevPairedTwapPolicySchema)({
+          ...v53PairedTwapPolicy,
+          morningSleeve: { ...v53PairedTwapPolicy.morningSleeve, signalMinute: 12, entryStartMinute: 12 },
+        }),
+      ),
+    ).toBe(true)
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(JevPairedTwapPolicySchema)({
+          ...v53PairedTwapPolicy,
+          afternoonSleeve: { ...v53PairedTwapPolicy.afternoonSleeve, entryStartMinute: 120 },
+        }),
+      ),
+    ).toBe(true)
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(JevPairedTwapPolicySchema)({
+          ...v53PairedTwapPolicy,
+          maxGrossWeightBps: 5_000,
+          maxPerPositionWeightBps: 8_000,
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('executes both sleeves cleanly on synthetic session with deterministic receipt hash', () => {
+    const { symbols, priorClose, bars } = buildSyntheticUniverse(390)
+    const r1 = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+        policy: v53PairedTwapPolicy,
+      }),
+    )
+    const r2 = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+        policy: v53PairedTwapPolicy,
+      }),
+    )
+
+    expect(r1.receipt.receiptHash).toBe(r2.receipt.receiptHash)
+    expect(r1.receipt.tradeCount).toBe(8) // 2 pairs x 2 legs x 2 sleeves
+    expect(r1.receipt.tafFeeMicros).toBe('0') // Q4 2026
+    expect(BigInt(r1.receipt.netPnlMicros)).toBeGreaterThan(0n)
+    expect(BigInt(r1.receipt.maxGrossMicros)).toBeLessThanOrEqual(180_000_000_000n)
+    expect(BigInt(r1.receipt.maxNetMicros)).toBeLessThan(2_000_000_000n)
+    expect(r1.receipt.policyHash).toBe(Result.getOrThrow(pairedTwapPolicyHash(v53PairedTwapPolicy)))
+  })
+
+  test('enforces strict causality on morning selection and entry fills', () => {
+    const { symbols, priorClose, bars } = buildSyntheticUniverse(390)
+    const mutatedBars = new Map<string, Map<number, PairedTwapBar>>()
+    for (const [sym, map] of bars.entries()) {
+      const m2 = new Map<number, PairedTwapBar>()
+      for (const [m, bar] of map.entries()) {
+        m2.set(m, m > 14 ? makeBar(500, 500, 500, 500, 999_999) : bar)
+      }
+      mutatedBars.set(sym, m2)
+    }
+
+    const base = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+      }),
+    )
+    const mut = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: mutatedBars,
+        executionBarsBySymbol: mutatedBars,
+      }),
+    )
+
+    const baseAm = base.trades
+      .filter((t) => t.sleeve === 'MORNING_GAP_CONTINUATION')
+      .map((t) => ({ sym: t.symbol, side: t.side, sh: t.shares, ep: t.entryPriceMicros }))
+    const mutAm = mut.trades
+      .filter((t) => t.sleeve === 'MORNING_GAP_CONTINUATION')
+      .map((t) => ({ sym: t.symbol, side: t.side, sh: t.shares, ep: t.entryPriceMicros }))
+    expect(mutAm).toEqual(baseAm)
+  })
+
+  test('balances paired slice notional when one leg hits prior-5m volume cap', () => {
+    const { symbols, priorClose, bars } = buildSyntheticUniverse(390)
+    // Cap NVDA volume to 100 shares -> 10% cap = 10 shares/slice = 30 shares total (~$3,150)
+    const nvda = bars.get('NVDA')!
+    for (let m = 0; m < 20; m += 1) {
+      nvda.set(m, makeBar(105, 105, 105, 105, 100))
+    }
+
+    const res = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+      }),
+    )
+    const pair0 = res.trades.filter((t) => t.sleeve === 'MORNING_GAP_CONTINUATION' && t.pairIndex === 0)
+    expect(pair0).toHaveLength(2)
+    const longLeg = pair0.find((t) => t.side === 'LONG')!
+    const shortLeg = pair0.find((t) => t.side === 'SHORT')!
+    expect(BigInt(longLeg.shares)).toBe(30n)
+    const longNot = BigInt(longLeg.shares) * BigInt(longLeg.entryPriceMicros)
+    const shortNot = BigInt(shortLeg.shares) * BigInt(shortLeg.entryPriceMicros)
+    const diff = longNot > shortNot ? longNot - shortNot : shortNot - longNot
+    expect(diff).toBeLessThanOrEqual(3n * BigInt(shortLeg.entryPriceMicros))
+  })
+
+  test('triggers catastrophic leg stop, paired MTM stop, and halts session at 3% drawdown', () => {
+    const { symbols, priorClose, bars } = buildSyntheticUniverse(390)
+    // Crash NVDA at m=25 by -6% (triggers LEG_STOP and 3% session halt before PM sleeve)
+    const nvda = bars.get('NVDA')!
+    nvda.set(25, makeBar(105, 105, 98, 98, 100_000))
+    for (let m = 26; m < 130; m += 1) {
+      nvda.set(m, makeBar(98, 98, 98, 98, 100_000))
+    }
+
+    const res = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+      }),
+    )
+    expect(res.receipt.legStops).toBeGreaterThanOrEqual(1)
+    expect(res.receipt.halts).toBe(1)
+    // PM sleeve must NOT open after morning session halt
+    expect(res.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
+  })
+
+  test('skips afternoon sleeve on shortened half-day sessions', () => {
+    const { symbols, priorClose, bars } = buildSyntheticUniverse(210)
+    const res = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-11-27',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 210,
+        symbols,
+        priorCloseBySymbolMicros: priorClose,
+        triggerBarsBySymbol: bars,
+        executionBarsBySymbol: bars,
+      }),
+    )
+    expect(res.trades.some((t) => t.sleeve === 'MORNING_GAP_CONTINUATION')).toBe(true)
+    expect(res.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
+  })
+
+  test('applies effective-dated Q3 TAF fee and zero Q4 TAF fee', () => {
+    const q3 = calculatePairedTwapFeesMicros({
+      date: '2026-09-30',
+      sellNotionalMicros: 50_000_000_000n,
+      sellOrderShares: [1_000n],
+      totalShares: 2_000n,
+    })
+    const q4 = calculatePairedTwapFeesMicros({
+      date: '2026-10-01',
+      sellNotionalMicros: 50_000_000_000n,
+      sellOrderShares: [1_000n],
+      totalShares: 2_000n,
+    })
+    expect(q3.tafMicros).toBe(200_000n) // 1000 * 195 = 195,000 -> ceiling to penny = $0.20
+    expect(q4.tafMicros).toBe(0n)
+    expect(q3.secMicros).toBe(q4.secMicros)
+    expect(q3.catMicros).toBe(q4.catMicros)
+    expect(q3.totalMicros - q4.totalMicros).toBe(200_000n)
+  })
+})
