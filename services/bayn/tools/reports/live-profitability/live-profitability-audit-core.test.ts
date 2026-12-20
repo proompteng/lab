@@ -1285,4 +1285,75 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
     sipShadow: { status: 'unavailable', reason: expect.stringContaining('HTTP 500') },
   })
   expect(JSON.stringify(fromFailedCh.intraday)).not.toContain('secret-password-marker')
+
+  // 4) Partial retained SIP bars still enrich missing minutes, and Alpaca bar failures surface on intraday.sipBars
+  const partialSip: Session = {
+    ...withIexBars,
+    market: {
+      quotes: [],
+      bars: [
+        ...withIexBars.market.bars,
+        { symbol: 'QQQ', at: '2026-11-27T14:30:00.000Z', feed: 'sip', closeMicros: '500000000' },
+      ],
+    },
+  }
+  const enrichedPartial = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(
+        scorePaperDay(
+          { sessionDate: healthy.date, sip: makePassingSipReceipt() },
+          { ...data, input: wrap(partialSip) },
+        ),
+      ),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
+          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp(() => new Response('', { status: 500 })),
+      ),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(enrichedPartial.scorecard.sessions[0]?.iexSipDrift).toEqual([
+    {
+      symbol: 'QQQ',
+      samples: 2,
+      meanBps: 0.99995,
+      medianBps: 0.99995,
+      absolute: { samples: 2, meanBps: 0.99995, medianBps: 0.99995 },
+      unmatchedMinutes: 0,
+      conflictingMinutes: 0,
+    },
+  ])
+
+  const failedBars = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date, sip: makePassingSipReceipt() }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
+          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response('secret-bar-body', { status: 403 }))),
+        ),
+      ),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(failedBars.intraday).toMatchObject({
+    sipBars: { status: 'unavailable', reason: expect.stringContaining('HTTP 403') },
+  })
+  expect(JSON.stringify(failedBars.intraday)).not.toContain('secret-bar-body')
 })

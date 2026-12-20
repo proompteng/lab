@@ -28,20 +28,40 @@ export interface DailyReceipts {
 
 const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
 
-const enrichSessionSipBars = (session: AuditSession) => {
-  if (
-    session.calendar === null ||
-    !session.market.bars.some((bar) => bar.feed === 'iex') ||
-    session.market.bars.some((bar) => bar.feed === 'sip')
-  ) {
-    return Effect.succeed(session)
+type SipBarsEnrichmentResult =
+  | { readonly session: AuditSession; readonly status: 'skipped' | 'unconfigured' | 'ok' }
+  | { readonly session: AuditSession; readonly status: 'unavailable'; readonly reason: string }
+
+const enrichSessionSipBars = (
+  session: AuditSession,
+): Effect.Effect<SipBarsEnrichmentResult, never, HttpClient.HttpClient> => {
+  if (session.calendar === null) {
+    return Effect.succeed({ session, status: 'skipped' })
   }
-  return paperSessionSipBars(session).pipe(
+  const retainedSipKeys = new Set(
+    session.market.bars.filter((bar) => bar.feed === 'sip').map((bar) => `${bar.symbol}|${Date.parse(bar.at)}`),
+  )
+  const missingIexBars = session.market.bars.filter(
+    (bar) => bar.feed === 'iex' && !retainedSipKeys.has(`${bar.symbol}|${Date.parse(bar.at)}`),
+  )
+  if (missingIexBars.length === 0) {
+    return Effect.succeed({ session, status: 'skipped' })
+  }
+  return paperSessionSipBars({ ...session, market: { bars: missingIexBars } }).pipe(
     Effect.timeout('30 seconds'),
-    Effect.match({
-      onFailure: () => session,
-      onSuccess: (sipBars) => {
-        if (sipBars.length === 0) return session
+    Effect.matchEffect({
+      onFailure: (error): Effect.Effect<SipBarsEnrichmentResult> => {
+        if (error._tag === 'IntradayShadowMarketError' && error.stage === 'config') {
+          return Effect.succeed({ session, status: 'unconfigured' })
+        }
+        const reason = error._tag === 'TimeoutError' ? 'timeout' : error.message
+        return Effect.logWarning('SIP 1m bar drift enrichment failed', {
+          sessionDate: session.date,
+          reason,
+        }).pipe(Effect.as({ session, status: 'unavailable', reason }))
+      },
+      onSuccess: (sipBars): Effect.Effect<SipBarsEnrichmentResult> => {
+        if (sipBars.length === 0) return Effect.succeed({ session, status: 'ok' })
         const seen = new Set(session.market.bars.map((bar) => `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`))
         const additions = sipBars.filter((bar) => {
           const key = `${bar.symbol}|${Date.parse(bar.at)}|${bar.feed}`
@@ -49,14 +69,17 @@ const enrichSessionSipBars = (session: AuditSession) => {
           seen.add(key)
           return true
         })
-        if (additions.length === 0) return session
-        return {
-          ...session,
-          market: {
-            ...session.market,
-            bars: [...session.market.bars, ...additions],
+        if (additions.length === 0) return Effect.succeed({ session, status: 'ok' })
+        return Effect.succeed({
+          status: 'ok',
+          session: {
+            ...session,
+            market: {
+              ...session.market,
+              bars: [...session.market.bars, ...additions],
+            },
           },
-        }
+        })
       },
     }),
   )
@@ -144,10 +167,10 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     session.date !== daily.date
   )
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
-  const enrichedSession = yield* enrichSessionSipBars(session)
+  const enriched = yield* enrichSessionSipBars(session)
   const sipShadow = yield* resolveSipShadowReceipt(receipts, session)
   const episodes: ClosedEpisode[] = []
-  const audit = analyzeProfitability({ ...input, sessions: [enrichedSession] }, (episode) => episodes.push(episode))
+  const audit = analyzeProfitability({ ...input, sessions: [enriched.session] }, (episode) => episodes.push(episode))
   const scorecard = yield* Effect.fromResult(
     buildScorecard(
       {
@@ -190,6 +213,9 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       tradedNotionalMicros,
     })),
     sip: yield* compareFills(session),
+    ...(enriched.status === 'unavailable'
+      ? { sipBars: { status: 'unavailable' as const, reason: enriched.reason } }
+      : {}),
     ...(sipShadow.status === 'unavailable'
       ? { sipShadow: { status: 'unavailable' as const, reason: sipShadow.reason } }
       : {}),
