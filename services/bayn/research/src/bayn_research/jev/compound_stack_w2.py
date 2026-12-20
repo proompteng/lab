@@ -798,7 +798,10 @@ def simulate_compound_outcome(
                 else ((fill_in - bar.low) / fill_in * BPS_SCALE)
             )
             if fav_bps >= cfg.be_trigger_bps:
-                be_stop = fill_in * (1.0 + d_sign * cfg.be_buffer_bps / BPS_SCALE)
+                be_stop = _quantize_penny(
+                    fill_in * (1.0 + d_sign * cfg.be_buffer_bps / BPS_SCALE),
+                    "UP" if d_sign == 1 else "DOWN",
+                )
                 cand = max(cur_stop, be_stop) if d_sign == 1 else min(cur_stop, be_stop)
                 if d_sign * (cand - cur_stop) > 0.0 and d_sign * (bar.close - cand) > 0.0:
                     cur_stop = cand
@@ -1599,6 +1602,7 @@ def _run_compound_loso(
     ctrl_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
     totals: dict[str, float] = {}
     deltas: dict[str, float] = {}
+    incomplete_symbols: list[str] = []
     for sym in symbols:
         rc = replay_compound_portfolio(
             proposals_by_date,
@@ -1622,6 +1626,8 @@ def _run_compound_loso(
             session_close_minutes_by_date=session_close_minutes_by_date,
             outcome_cache=ctrl_cache,
         ).replay
+        if not rc.complete or not r0.complete:
+            incomplete_symbols.append(sym)
         totals[sym] = rc.total_pnl_usd
         deltas[sym] = rc.total_pnl_usd - r0.total_pnl_usd
     min_sym = min(totals, key=lambda s: totals[s])
@@ -1629,6 +1635,8 @@ def _run_compound_loso(
     n_days = max(1, len(eval_dates))
     return {
         "symbolsTested": len(symbols),
+        "allComplete": len(incomplete_symbols) == 0,
+        "incompleteSymbols": incomplete_symbols,
         "minSymbol": min_sym,
         "minTotalUsd": round(totals[min_sym], 2),
         "minDailyUsd": round(totals[min_sym] / n_days, 2),
@@ -2254,7 +2262,9 @@ def run_w2_fullstack_study(
             and float(cand_reg["bull"]["meanDailyUsd"]) > float(ctrl_reg["bull"]["meanDailyUsd"])
         ),
         "losoAndExBestDayPositive": (
-            float(loso_best["minTotalUsd"]) > 0.0 and cand_2.replay.ex_best_day_total_usd > 0.0
+            bool(loso_best.get("allComplete", True))
+            and float(loso_best["minTotalUsd"]) > 0.0
+            and cand_2.replay.ex_best_day_total_usd > 0.0
         ),
         "bootstrapAndPermStrong": (boot_best["pPositive"] > 0.95 and perm_best["pValue"] < 0.05),
         "twoArmCscvLow": (cscv_2arm_s10["pbo"] is not None and float(cscv_2arm_s10["pbo"]) <= 0.15),

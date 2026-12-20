@@ -365,6 +365,41 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     assert out_half.exit_reason == "TIME"
     assert out_half.exit_minute == 205
 
+    # 6) P2: BE20 directional penny quantization (LONG rounds UP: 100.01*1.0005=100.060005 -> 100.07).
+    bars_be_q = _flat_bars(100.01)
+    bars_be_q[11] = _bar(100.01, 100.30, 100.00, 100.20)
+    bars_be_q[12] = _bar(100.15, 100.18, 100.065, 100.10)  # hits 100.07 quantized stop (misses unrounded 100.060005)
+    p_be_q = _proposal(decision_minute=10.5, entry_proxy=100.01, stop_price=99.0, target_price=102.0)
+    out_be_q, skip_be_q = simulate_compound_outcome(
+        p_be_q, bars_be_q, CompoundReplayConfig(exit_mode="v54_be20_45m", slippage_bps_per_side=0.0)
+    )
+    assert skip_be_q is None and out_be_q is not None
+    assert out_be_q.exit_reason == "BE_STOP"
+    assert out_be_q.exit_minute == 12
+    assert out_be_q.exit_price_usd == pytest.approx(100.07)
+
+    # 7) P2: Incomplete LOSO replay sets allComplete=False and lists incomplete symbol.
+    d_inc = "2026-11-10"
+    b_ok = _flat_bars(100.0, volume=100_000.0)
+    b_inc = _flat_bars(100.0, volume=5.0)
+    loso_inc = _run_compound_loso(
+        {
+            d_inc: [
+                _proposal(proposal_id="n1", symbol="NVDA", decision_minute=10.5, stop_price=99.5, target_price=105.0),
+                _proposal(proposal_id="a1", symbol="AMD", decision_minute=10.5, stop_price=99.5, target_price=105.0),
+            ]
+        },
+        [d_inc],
+        {("NVDA", d_inc): b_ok, ("AMD", d_inc): b_inc},
+        lambda _d, _p: 1.0,
+        CompoundReplayConfig(exit_mode="v54_be20_45m", max_holding_minutes=45, enable_passive_timed_exit=True),
+        CompoundReplayConfig(exit_mode="v54_be20_45m", max_holding_minutes=45),
+        flow_admitted=None,
+        breadth_map=None,
+    )
+    assert not loso_inc["allComplete"]
+    assert "NVDA" in loso_inc["incompleteSymbols"]
+
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"
     syms = sorted(V54_CANDIDATE_SYMBOLS)[:10]
