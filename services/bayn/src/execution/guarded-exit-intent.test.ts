@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { EntrySetup } from '../jev/entry-proposals'
 import { JevExitReason } from '../jev/exit'
-import type { JevFundedExitPlan } from '../jev/strategy-exit-plan'
+import { JevFundedExitPlanSchema, type JevFundedExitPlan } from '../jev/strategy-exit-plan'
 import { ShortEntrySetup } from '../jev/short-entry'
-import type { ShortFundedExitPlan } from '../jev/short-exit-plan'
+import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from '../jev/short-exit-plan'
 import { OrderSide, OrderType, TimeInForce } from './contracts'
 import {
   applyAdaptiveStopCollarToExitPlan,
@@ -217,6 +217,7 @@ describe('applyAdaptiveStopCollarToExitPlan', () => {
     expect(updated.plan.levels.maximumEntryPriceMicros).toBe(base.levels.maximumEntryPriceMicros)
     expect(BigInt(updated.plan.levels.stopLimitPriceMicros)).toBe(updated.collar.stopLimitPriceMicros)
     expect(BigInt(updated.plan.levels.stopLimitPriceMicros)).toBeLessThan(BigInt(base.levels.stopPriceMicros))
+    expect(Schema.decodeUnknownSync(JevFundedExitPlanSchema)(updated.plan)).toEqual(updated.plan)
   })
 
   test('widens SHORT stopLimitPriceMicros upward under wide displayed spread without altering stop trigger', () => {
@@ -233,5 +234,6 @@ describe('applyAdaptiveStopCollarToExitPlan', () => {
     expect(updated.plan.levels.profitLimitPriceMicros).toBe(base.levels.profitLimitPriceMicros)
     expect(BigInt(updated.plan.levels.stopLimitPriceMicros)).toBe(updated.collar.stopLimitPriceMicros)
     expect(BigInt(updated.plan.levels.stopLimitPriceMicros)).toBeGreaterThan(BigInt(base.levels.stopPriceMicros))
+    expect(Schema.decodeUnknownSync(ShortFundedExitPlanSchema)(updated.plan)).toEqual(updated.plan)
   })
 })

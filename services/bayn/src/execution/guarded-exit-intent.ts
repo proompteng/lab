@@ -2,6 +2,8 @@ import { Result } from 'effect'
 
 import { instrumentMarket } from '../instruments'
 import { JevExitReason } from '../jev/exit'
+import type { ShortFundedExitPlan } from '../jev/short-exit-plan'
+import type { JevFundedExitPlan } from '../jev/strategy-exit-plan'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { OrderSide, OrderType, type TimeInForce } from './contracts'
 import {
@@ -120,16 +122,21 @@ export interface AdaptiveStopCollarPlanUpdateInput {
   readonly displayedSpreadBps: number
 }
 
-export interface AdaptiveStopCollarPlanUpdate<Plan extends FundedEntryExitPlan> {
+export type AdaptiveStopCollarEligibleExitPlan = JevFundedExitPlan | ShortFundedExitPlan
+
+export interface AdaptiveStopCollarPlanUpdate<Plan extends AdaptiveStopCollarEligibleExitPlan> {
   readonly plan: Plan
   readonly collar: AdaptiveStopCollarDecision
 }
 
 /**
  * Re-computes only `plan.levels.stopLimitPriceMicros` using volatility- and spread-adaptive
- * stop-limit collar bounds while keeping `stopPriceMicros` and `profitLimitPriceMicros` invariant.
+ * stop-limit collar bounds on JEV funded exit plans while keeping `stopPriceMicros` and
+ * `profitLimitPriceMicros` invariant. Restricted to JEV long/short funded exit plans so
+ * hash-bound `planId` level schemas (`MomentumFundedExitPlan`, `IntradayAlpha*FundedExitPlan`)
+ * cannot have `stopLimitPriceMicros` mutated without recomputing their level hash.
  */
-export const applyAdaptiveStopCollarToExitPlan = <Plan extends FundedEntryExitPlan>(
+export const applyAdaptiveStopCollarToExitPlan = <Plan extends AdaptiveStopCollarEligibleExitPlan>(
   plan: Plan,
   market: AdaptiveStopCollarPlanUpdateInput,
   policy: AdaptiveStopCollarPolicy = defaultAdaptiveStopCollarPolicy,
