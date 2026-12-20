@@ -1314,9 +1314,7 @@ describeNativeJevPostgres((postgres) => {
       ),
   )
 
-  test(
-    'proves 125ms connectTimeout fails under delayed PG handshake while 5000ms succeeds across TestClock jumps',
-    async () => {
+  test('proves 125ms connectTimeout fails under delayed PG handshake while 5000ms succeeds across TestClock jumps', async () => {
     const setup = await postgres.runtime.runPromise(
       atObservation(
         Effect.gen(function* () {
