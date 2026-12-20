@@ -22,10 +22,8 @@ Default candidate — ``bayn.intraday.shock-residual-reversion.v2`` (long-only p
    - Max hold 45m (``45 // bar_minutes`` bars), ranked by ``|residual|`` desc,
      window dollar volume desc, symbol asc.
 
-Archived candidate — ``bayn.intraday.climax-absorption-reversion.v1`` (preserved for
-reproducibility of board #45): produced 0 signals / 0 trades across 1,001 full DEV
-sessions on ``core-5m-2019-2022`` due to a structural contradiction between
-``wick >= 0.35`` + bullish confirmation bar and ``stop <= 85 bp`` / ``RR >= 1.35``.
+The archived v1 candidate preserves the precommitted climax-absorption rule for
+comparison. Its lower wick is measured from the bottom of the candle body.
 
 CLI discovery loads enforce ``bayn_research.harness.catalog`` authority strictly
 by raw file SHA-256 digest before any ``np.load`` deserialization, rejecting
@@ -38,18 +36,23 @@ import argparse
 import hashlib
 import json
 import math
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 
 from .dataset import session_date
 from .history import trailing_history_windows
-
-_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+from .one_slot_replay import (
+    CompactPanel,
+    OneSlotReplayConfig,
+    SessionView,
+    SignalProposal,
+    load_compact_panel,
+    run_one_slot_replay,
+    verify_one_slot_causality,
+)
 
 META_ISSUER_CUTOVER = "2022-06-09"
 BENCHMARK_ETFS: frozenset[str] = frozenset({"SPY", "QQQ", "SMH", "IWM", "TLT", "XBI", "SOXX", "XLK"})
@@ -90,63 +93,6 @@ _SYMBOL_SECTOR: dict[str, frozenset[str]] = {}
 for _name, _members in SECTOR_GROUPS:
     for _member in _members:
         _SYMBOL_SECTOR.setdefault(_member, _members)
-
-try:
-    from .one_slot_replay import SignalProposal  # type: ignore[import-not-found]
-except ImportError:
-
-    @dataclass(frozen=True)
-    class SignalProposal:  # type: ignore[no-redef]
-        """Structural mirror of ``bayn_research.intraday.one_slot_replay.SignalProposal``."""
-
-        symbol_index: int
-        side: int
-        stop_price: float
-        target_price: float
-        score: float
-        tie_breaker: float = 0.0
-        dollar_volume: float = 0.0
-        max_hold_bars: int | None = None
-        tag: str = ""
-
-
-class CompactPanelLike(Protocol):
-    """Structural contract matching ``one_slot_replay.CompactPanel``."""
-
-    dates: tuple[str, ...]
-    symbols: tuple[str, ...]
-    max_bars: np.ndarray
-    open_px: np.ndarray
-    ohlcvw: np.ndarray
-    volume: np.ndarray
-    eligible_mask: np.ndarray
-    bar_minutes: int
-
-
-class SessionViewLike(Protocol):
-    """Structural contract matching ``one_slot_replay.SessionView``."""
-
-    day_index: int
-    session_date: str
-    bar_index: int
-    max_bars: int
-    bar_minutes: int
-    symbols: tuple[str, ...]
-    eligible_mask: np.ndarray
-    tradable_indices: Sequence[int]
-    open_px: np.ndarray
-    open: np.ndarray
-    high: np.ndarray
-    low: np.ndarray
-    close: np.ndarray
-    vwap: np.ndarray
-    volume: np.ndarray
-    prior_dates: tuple[str, ...]
-    prior_max_bars: np.ndarray | None
-    prior_open_px: np.ndarray | None
-    prior_ohlcvw: np.ndarray | None
-    prior_volume: np.ndarray | None
-    prior_eligible_mask: np.ndarray | None
 
 
 @dataclass(frozen=True)
@@ -263,20 +209,6 @@ V1_RULES_HASH = rules_hash(V1_CONFIG)
 
 
 @dataclass(frozen=True)
-class DecodedPanel:
-    """Validated pure-NumPy panel decoded identically to ``bayn_research.intraday.dataset``."""
-
-    dates: tuple[str, ...]
-    symbols: tuple[str, ...]
-    max_bars: np.ndarray
-    open_px: np.ndarray
-    ohlcvw: np.ndarray
-    volume: np.ndarray
-    eligible_mask: np.ndarray
-    bar_minutes: int
-
-
-@dataclass(frozen=True)
 class CausalBaselines:
     """Strictly lag-1 prior-session baselines aligned to ``(T, N, B)`` / ``(T, N)``."""
 
@@ -322,84 +254,6 @@ def _eligible_mask(dates: tuple[str, ...], symbols: tuple[str, ...], raw_mask: n
                 if day < META_ISSUER_CUTOVER:
                     mask[d, j] = False
     return mask
-
-
-def decode_compact_panel(pack: Mapping[str, Any], *, bar_minutes: int = 5) -> DecodedPanel:
-    """Decode ``core-5m-2019-2022`` style NPZ members with exact ``dataset.py`` math.
-
-    Reconstructs ``open_px * (1 + rel_ohlcvw.astype(float32))`` and ``expm1(log1p_vol)``
-    with zero backfilling and unconditional ``META < 2022-06-09`` exclusion.
-    """
-    bar_min = _validate_bar_minutes(bar_minutes)
-    raw_dates = np.asarray(pack["dates"])
-    raw_symbols = np.asarray(pack["symbols"])
-    if raw_dates.ndim != 1 or raw_dates.size == 0 or raw_dates.dtype.kind != "U":
-        raise ValueError("dates must be a nonempty unicode vector")
-    if raw_symbols.ndim != 1 or raw_symbols.size == 0 or raw_symbols.dtype.kind != "U":
-        raise ValueError("symbols must be a nonempty unicode vector")
-    dates = tuple(session_date(v) for v in raw_dates.tolist())
-    if dates != tuple(sorted(set(dates))):
-        raise ValueError("dates must be strictly increasing")
-    symbols = tuple(raw_symbols.tolist())
-    if len(set(symbols)) != len(symbols) or not all(s.strip() for s in symbols):
-        raise ValueError("symbols must be unique and nonempty")
-
-    t, n = len(dates), len(symbols)
-    max_bars_raw = np.asarray(pack["max_bars"])
-    if max_bars_raw.dtype != np.int16 or max_bars_raw.shape != (t,):
-        raise ValueError(f"expected max_bars {(t,)} int16")
-    max_bars = max_bars_raw.astype(np.int64, copy=False)
-
-    open_px_raw = np.asarray(pack["open_px"])
-    if open_px_raw.dtype != np.float32 or open_px_raw.shape != (t, n):
-        raise ValueError(f"expected open_px {(t, n)} float32")
-    rel = np.asarray(pack["rel_ohlcvw"])
-    if rel.dtype != np.float16 or rel.ndim != 4 or rel.shape[:2] != (t, n) or rel.shape[-1] != 5:
-        raise ValueError("expected rel_ohlcvw (T, N, B, 5) float16")
-    b = rel.shape[2]
-    if not bool(((max_bars >= 1) & (max_bars <= b)).all()):
-        raise ValueError("max_bars outside [1, B]")
-    log_vol = np.asarray(pack["log1p_vol"])
-    if log_vol.dtype != np.float16 or log_vol.shape != (t, n, b):
-        raise ValueError(f"expected log1p_vol {(t, n, b)} float16")
-
-    closed = np.arange(b)[None, :] >= max_bars[:, None]
-    rel32 = rel.astype(np.float32)
-    if bool((np.isfinite(rel32).any(axis=(1, 3)) & closed).any()):
-        raise ValueError("finite price at or beyond max_bars")
-    if bool(np.isinf(open_px_raw).any() or (open_px_raw <= 0).any() or np.isinf(rel32).any()):
-        raise ValueError("invalid open_px or relative price")
-    if bool((np.isfinite(rel32).any(axis=(2, 3)) & np.isnan(open_px_raw)).any()):
-        raise ValueError("missing open_px for observed prices")
-
-    prices32 = (rel32 + np.float32(1.0)) * open_px_raw[:, :, None, None]
-    if bool(np.isinf(prices32).any() or (prices32 <= 0).any()):
-        raise ValueError("invalid reconstructed price")
-    vol32 = np.expm1(log_vol.astype(np.float32))
-    if bool(np.isinf(vol32).any() or (vol32 < 0).any()):
-        raise ValueError("invalid volume")
-
-    prices = prices32.astype(np.float64)
-    volume = vol32.astype(np.float64)
-    volume[np.broadcast_to(closed[:, None, :], (t, n, b))] = np.nan
-
-    eligible = _eligible_mask(dates, symbols)
-    # Mask META prior to issuer cutover to guarantee zero feature or peer-basket leakage.
-    ineligible = ~eligible
-    if bool(ineligible.any()):
-        prices[ineligible] = np.nan
-        volume[ineligible] = np.nan
-
-    return DecodedPanel(
-        dates=dates,
-        symbols=symbols,
-        max_bars=max_bars,
-        open_px=open_px_raw.astype(np.float64),
-        ohlcvw=prices,
-        volume=volume,
-        eligible_mask=eligible,
-        bar_minutes=bar_min,
-    )
 
 
 def _log_return(end_px: float, start_px: float) -> float:
@@ -486,7 +340,7 @@ def _is_valid_ohlcvw(
 
 
 def build_causal_baselines(
-    panel: CompactPanelLike | DecodedPanel,
+    panel: CompactPanel,
     config: ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> CausalBaselines:
     """Compute strictly lag-1 trailing-session baselines via ``trailing_history_windows``."""
@@ -712,7 +566,7 @@ def _compute_single_day_baselines(
 
 
 def compute_day_baselines_from_prior(
-    view: SessionViewLike,
+    view: SessionView,
     config: ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> _DayBaselines:
     """Compute strictly lag-1 baselines from ``SessionView.prior_*`` slices."""
@@ -754,7 +608,7 @@ def compute_day_baselines_from_prior(
 
 
 def evaluate_view(
-    view: SessionViewLike,
+    view: SessionView,
     baselines: CausalBaselines | _DayBaselines,
     config: ClimaxReversionConfig = DEFAULT_CONFIG,
 ) -> list[SignalProposal]:
@@ -953,7 +807,7 @@ def evaluate_view(
 
 
 def evaluate_shock_view(
-    view: SessionViewLike,
+    view: SessionView,
     config: ShockReversionConfig = DEFAULT_CONFIG,
 ) -> list[SignalProposal]:
     """Evaluate one strictly causal ``SessionView`` for the frozen v2 peer-residual shock rule."""
@@ -1057,9 +911,9 @@ def evaluate_shock_view(
 
 
 def make_residual_reversion_signal(
-    panel: CompactPanelLike | DecodedPanel | None = None,
+    panel: CompactPanel | None = None,
     config: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG,
-) -> Callable[[SessionViewLike], list[SignalProposal]]:
+) -> Callable[[SessionView], list[SignalProposal]]:
     """Build a causal ``SessionView -> list[SignalProposal]`` callable.
 
     For the default frozen v2 ``ShockReversionConfig``, evaluates strictly contemporaneous
@@ -1073,7 +927,7 @@ def make_residual_reversion_signal(
     """
     if isinstance(config, ShockReversionConfig):
 
-        def _shock_signal(view: SessionViewLike) -> list[SignalProposal]:
+        def _shock_signal(view: SessionView) -> list[SignalProposal]:
             return evaluate_shock_view(view, config=config)
 
         return _shock_signal
@@ -1081,7 +935,7 @@ def make_residual_reversion_signal(
     if panel is not None:
         baselines = build_causal_baselines(panel, config=config)
 
-        def _precomputed_signal(view: SessionViewLike) -> list[SignalProposal]:
+        def _precomputed_signal(view: SessionView) -> list[SignalProposal]:
             return evaluate_view(view, baselines, config=config)
 
         return _precomputed_signal
@@ -1090,7 +944,7 @@ def make_residual_reversion_signal(
     cache_refs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     cached_day: _DayBaselines | None = None
 
-    def _prior_slice_signal(view: SessionViewLike) -> list[SignalProposal]:
+    def _prior_slice_signal(view: SessionView) -> list[SignalProposal]:
         nonlocal cache_key, cache_refs, cached_day
         if (
             view.prior_ohlcvw is None
@@ -1130,55 +984,16 @@ def make_residual_reversion_signal(
     return _prior_slice_signal
 
 
-def verify_catalog_dev_file(path: str | Path, expected_sha256: str | None = None) -> tuple[str, str]:
-    """Verify a local dataset file against ``bayn_research.harness.catalog`` before deserialization.
-
-    Streams raw file bytes to compute SHA-256 without invoking ``np.load`` or inspecting filenames.
-    Rejects ``s3://`` URIs, missing files, mismatched digests, unregistered digests, and any
-    catalog entry marked sealed or mixed.
-    """
-    from bayn_research.harness.catalog import CATALOG
-
-    raw_path = str(path)
-    if raw_path.startswith(("s3://", "s3:/")):
-        raise PermissionError("residual_reversion CLI only accepts locally staged catalog DEV files, not s3:// URIs")
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise FileNotFoundError(f"dataset file not found: {file_path}")
-
-    with file_path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-
-    if expected_sha256 is not None:
-        if _SHA256_HEX_RE.fullmatch(expected_sha256) is None:
-            raise ValueError("expected_sha256 must be a lowercase 64-hex SHA-256 digest")
-        if digest != expected_sha256:
-            raise ValueError(f"SHA-256 mismatch for {file_path}: expected {expected_sha256}, got {digest}")
-
-    for catalog_key, entry in CATALOG.items():
-        if entry.sha256 == digest:
-            if entry.sealed:
-                raise PermissionError(
-                    f"catalog entry {catalog_key!r} ({digest}) is sealed or mixed and barred from discovery"
-                )
-            if not entry.uri.endswith(".npz"):
-                raise PermissionError(f"catalog entry {catalog_key!r} ({digest}) is not a compact .npz panel")
-            return catalog_key, digest
-
-    raise PermissionError(f"dataset SHA-256 {digest} is not registered in bayn_research.harness.catalog")
-
-
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=str, help="locally staged DEV compact .npz panel path")
-    parser.add_argument("--sha256", help="optional expected lowercase 64-hex SHA-256 digest")
+    parser.add_argument("--sha256", required=True, help="pinned SHA-256 of a registered development panel")
     parser.add_argument(
         "--candidate",
         choices=("v2", "v1"),
         default="v2",
         help="signal version to run (default: v2 shock-residual-reversion; v1 preserves #45 archive)",
     )
-    parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
     parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
     parser.add_argument(
@@ -1198,30 +1013,14 @@ def main() -> None:
         action="store_true",
         help="raise on missing flatten bar instead of recording UNPRICED_MISSING_EXIT",
     )
-    args = parser.parse_args()
-
-    catalog_key, verified_sha256 = verify_catalog_dev_file(args.dataset, args.sha256)
-
-    try:
-        from .one_slot_replay import (  # type: ignore[import-not-found]
-            OneSlotReplayConfig,
-            load_compact_panel,
-            run_one_slot_replay,
-            verify_one_slot_causality,
-        )
-    except ImportError as exc:
-        raise RuntimeError("bayn_research.intraday.one_slot_replay is required to run residual_reversion CLI") from exc
+    args = parser.parse_args(argv)
+    panel = load_compact_panel(args.dataset, args.sha256)
 
     rules: ShockReversionConfig | ClimaxReversionConfig = DEFAULT_CONFIG if args.candidate == "v2" else V1_CONFIG
     replay_config = OneSlotReplayConfig(
         max_notional_usd=args.max_notional_usd,
         max_stop_risk_usd=args.max_stop_risk_usd,
         strict_unpriced_exit=args.strict_unpriced_exit,
-    )
-    panel = load_compact_panel(
-        args.dataset,
-        verified_sha256,
-        bar_minutes=args.bar_minutes,
     )
     signal_fn = make_residual_reversion_signal(config=rules)
     report = run_one_slot_replay(
@@ -1232,7 +1031,7 @@ def main() -> None:
         rules_hash=rules_hash(rules),
         include_trades=args.include_trades,
     )
-    report["catalog_entry"] = catalog_key
+    report["catalog_entry"] = panel.catalog_name
     report["rules"] = asdict(rules)
     if args.verify_causality:
         report["causality_check"] = verify_one_slot_causality(panel, signal_fn, replay_config)

@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 from datetime import date, timedelta
 from pathlib import Path
-from types import MappingProxyType
 
 import numpy as np
 import pytest
 
 from bayn_research.harness import catalog as harness_catalog
+from bayn_research.intraday import one_slot_replay
+from bayn_research.intraday.one_slot_replay import CompactPanel, SessionView, SignalProposal
 from bayn_research.intraday.residual_reversion import (
     DEFAULT_CONFIG,
     META_ISSUER_CUTOVER,
@@ -17,42 +19,14 @@ from bayn_research.intraday.residual_reversion import (
     V1_CONFIG,
     V1_RULES_HASH,
     ClimaxReversionConfig,
-    DecodedPanel,
     ShockReversionConfig,
-    SignalProposal,
     build_causal_baselines,
-    decode_compact_panel,
     evaluate_shock_view,
     evaluate_view,
+    main,
     make_residual_reversion_signal,
     rules_hash,
-    verify_catalog_dev_file,
 )
-
-
-@dataclasses.dataclass(frozen=True)
-class FakeSessionView:
-    day_index: int
-    session_date: str
-    bar_index: int
-    max_bars: int
-    bar_minutes: int
-    symbols: tuple[str, ...]
-    eligible_mask: np.ndarray
-    tradable_indices: tuple[int, ...]
-    open_px: np.ndarray
-    open: np.ndarray
-    high: np.ndarray
-    low: np.ndarray
-    close: np.ndarray
-    vwap: np.ndarray
-    volume: np.ndarray
-    prior_dates: tuple[str, ...] = ()
-    prior_max_bars: np.ndarray | None = None
-    prior_open_px: np.ndarray | None = None
-    prior_ohlcvw: np.ndarray | None = None
-    prior_volume: np.ndarray | None = None
-    prior_eligible_mask: np.ndarray | None = None
 
 
 def _weekdays(start: str, count: int) -> tuple[str, ...]:
@@ -75,7 +49,7 @@ def _make_panel(
     max_bars_override: dict[int, int] | None = None,
     price: float = 100.0,
     volume: float = 10_000.0,
-) -> DecodedPanel:
+) -> CompactPanel:
     dates = _weekdays(start_date, num_days)
     t, n = len(dates), len(symbols)
     max_bars = np.full(t, n_bars, dtype=np.int64)
@@ -102,7 +76,8 @@ def _make_panel(
         if max_bars[d] < n_bars:
             ohlcvw[d, :, max_bars[d] :] = np.nan
             vol[d, :, max_bars[d] :] = np.nan
-    return DecodedPanel(
+    return CompactPanel(
+        sha256="0" * 64,
         dates=dates,
         symbols=symbols,
         max_bars=max_bars,
@@ -115,7 +90,7 @@ def _make_panel(
 
 
 def _inject_shock_long(
-    panel: DecodedPanel,
+    panel: CompactPanel,
     day: int,
     sym_idx: int,
     bar: int,
@@ -138,7 +113,7 @@ def _inject_shock_long(
 
 
 def _inject_climax_long(
-    panel: DecodedPanel,
+    panel: CompactPanel,
     day: int,
     sym_idx: int,
     confirm_bar: int,
@@ -164,13 +139,13 @@ def _inject_climax_long(
 
 
 def _slice_view(
-    panel: DecodedPanel,
+    panel: CompactPanel,
     day: int,
     bar: int,
     tradable_indices: tuple[int, ...] | None = None,
-) -> FakeSessionView:
+) -> SessionView:
     end = bar + 1
-    return FakeSessionView(
+    return SessionView(
         day_index=day,
         session_date=panel.dates[day],
         bar_index=bar,
@@ -355,65 +330,7 @@ def test_v2_deterministic_tie_breaking_and_strict_causality() -> None:
     assert evaluate_shock_view(_slice_view(perturbed, day=0, bar=5)) == base_props
 
 
-def test_verify_catalog_dev_file_enforces_catalog_authority_before_load(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dev_file = tmp_path / "renamed-dev.bin"
-    dev_bytes = b"not-even-an-npz-dev-payload"
-    dev_file.write_bytes(dev_bytes)
-    dev_digest = hashlib.sha256(dev_bytes).hexdigest()
-
-    sealed_file = tmp_path / "innocent-name.npz"
-    sealed_bytes = b"not-even-an-npz-sealed-payload"
-    sealed_file.write_bytes(sealed_bytes)
-    sealed_digest = hashlib.sha256(sealed_bytes).hexdigest()
-
-    unknown_file = tmp_path / "unknown.npz"
-    unknown_file.write_bytes(b"unregistered-content")
-
-    fake_catalog = MappingProxyType(
-        {
-            "dev-ok": harness_catalog.Entry(
-                "s3://agents-artifacts/dev-ok.npz",
-                dev_digest,
-                "core-5m",
-                "2019-01-02",
-                "2022-12-30",
-            ),
-            "sealed-bad": harness_catalog.Entry(
-                "s3://agents-artifacts/sealed-bad.npz",
-                sealed_digest,
-                "core-5m",
-                "2023-01-03",
-                "2025-12-31",
-            ),
-        }
-    )
-    monkeypatch.setattr(harness_catalog, "CATALOG", fake_catalog)
-
-    # Rejects unknown file before any np.load.
-    with pytest.raises(PermissionError, match="not registered"):
-        verify_catalog_dev_file(unknown_file)
-
-    # Rejects renamed file whose raw SHA-256 matches a sealed/mixed entry.
-    with pytest.raises(PermissionError, match="sealed or mixed"):
-        verify_catalog_dev_file(sealed_file)
-
-    # Rejects mismatched expected digest.
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        verify_catalog_dev_file(dev_file, "0" * 64)
-
-    # Rejects s3:// URIs cleanly.
-    with pytest.raises(PermissionError, match="s3://"):
-        verify_catalog_dev_file(Path("s3://agents-artifacts/dev-ok.npz"))
-
-    # Accepts registered unsealed DEV entry by raw digest even when renamed.
-    assert verify_catalog_dev_file(dev_file) == ("dev-ok", dev_digest)
-    assert verify_catalog_dev_file(dev_file, dev_digest) == ("dev-ok", dev_digest)
-
-
-def test_archived_v1_regression_and_decode_compact_panel_fail_closed() -> None:
+def test_archived_v1_regression_and_issuer_mask() -> None:
     panel = _make_panel(num_days=14, bar_minutes=5, n_bars=78)
     _inject_climax_long(panel, day=12, sym_idx=0, confirm_bar=16)
 
@@ -442,52 +359,56 @@ def test_archived_v1_regression_and_decode_compact_panel_fail_closed() -> None:
     forged_mask[0] = True
     assert evaluate_view(dataclasses.replace(forged, eligible_mask=forged_mask), baselines, config=V1_CONFIG) == []
 
-    # Compact panel decode math and fail-closed checks.
-    dates = np.array(["2022-06-08", "2022-06-09"])
-    symbols = np.array(["META", "NVDA"])
-    max_bars = np.array([78, 78], dtype=np.int16)
-    open_px = np.array([[100.0, 150.0], [100.0, 150.0]], dtype=np.float32)
-    rel = np.zeros((2, 2, 78, 5), dtype=np.float16)
-    log_vol = np.full((2, 2, 78), np.float16(np.log1p(1_000.0)), dtype=np.float16)
-    decoded = decode_compact_panel(
-        {
-            "dates": dates,
-            "symbols": symbols,
-            "max_bars": max_bars,
-            "open_px": open_px,
-            "rel_ohlcvw": rel,
-            "log1p_vol": log_vol,
-        },
-        bar_minutes=5,
-    )
+
+def test_cli_uses_verified_shared_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    panel_file = tmp_path / "renamed-dev.npz"
+
+    def write_panel(max_bars: list[int]) -> str:
+        np.savez(
+            panel_file,
+            dates=np.array(["2022-06-08", "2022-06-09"]),
+            symbols=np.array(["META", "NVDA"]),
+            max_bars=np.array(max_bars, dtype=np.int16),
+            open_px=np.array([[100, 150], [100, 150]], dtype=np.float32),
+            rel_ohlcvw=np.zeros((2, 2, 78, 5), dtype=np.float16),
+            log1p_vol=np.full((2, 2, 78), np.log1p(1000), dtype=np.float16),
+        )
+        return hashlib.sha256(panel_file.read_bytes()).hexdigest()
+
+    def register(digest: str, end: str) -> None:
+        entry = harness_catalog.Entry("s3://agents-artifacts/dev.npz", digest, "core-5m", "2022-06-08", end)
+        monkeypatch.setitem(one_slot_replay._CATALOG_BY_SHA256, digest, ("dev-panel", entry))
+
+    with pytest.raises(SystemExit):
+        main([str(panel_file)])
+    with pytest.raises(PermissionError, match="not registered"):
+        main([str(panel_file), "--sha256", "0" * 64])
+    digest = write_panel([78, 78])
+    register(digest, "2025-12-31")
+    with pytest.raises(PermissionError, match="sealed or mixed"):
+        main([str(panel_file), "--sha256", digest])
+    register(digest, "2022-06-09")
+    decoded = one_slot_replay.load_compact_panel(panel_file, digest)
     assert decoded.eligible_mask.tolist() == [[False, True], [True, True]]
     assert np.isnan(decoded.ohlcvw[0, 0]).all()
     assert decoded.ohlcvw[0, 1, 0, 3] == pytest.approx(150.0)
-
-    with pytest.raises(ValueError, match="max_bars"):
-        decode_compact_panel(
-            {
-                "dates": dates,
-                "symbols": symbols,
-                "max_bars": np.array([42, 78], dtype=np.int16),
-                "open_px": open_px,
-                "rel_ohlcvw": rel,
-                "log1p_vol": log_vol,
-            },
-            bar_minutes=5,
-        )
     with pytest.raises(ValueError, match="bar_minutes"):
-        decode_compact_panel(
-            {
-                "dates": dates,
-                "symbols": symbols,
-                "max_bars": max_bars,
-                "open_px": open_px,
-                "rel_ohlcvw": rel,
-                "log1p_vol": log_vol,
-            },
-            bar_minutes=0,
-        )
+        one_slot_replay.load_compact_panel(panel_file, digest, bar_minutes=0)
+    for version in ("v1", "v2"):
+        main([str(panel_file), "--sha256", digest, "--candidate", version, "--verify-causality"])
+        report = json.loads(capsys.readouterr().out)
+        assert report["catalog_entry"] == "dev-panel"
+        assert report["dataset_sha256"] == digest
+        assert report["bar_minutes"] == 5
+        assert report["causality_check"]["passed"] is True
+    malformed = write_panel([42, 78])
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        main([str(panel_file), "--sha256", digest])
+    register(malformed, "2022-06-09")
+    with pytest.raises(ValueError, match="max_bars"):
+        main([str(panel_file), "--sha256", malformed])
 
 
 def test_v1_lower_wick_measured_from_body_bottom_rejects_bullish_zero_wick() -> None:
