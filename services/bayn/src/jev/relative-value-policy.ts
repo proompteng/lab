@@ -112,9 +112,7 @@ export const decodeRelativeValuePolicy = (input: unknown): Result.Result<JevRela
     JevRelativeValuePolicySchema,
     strictParseOptions,
   )(input).pipe(
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Jev relative-value policy is invalid', cause }),
-    ),
+    Result.mapError((cause) => new JevContractError({ message: 'Jev relative-value policy is invalid', cause })),
   )
 
 export const relativeValuePolicyHash = (policy: JevRelativeValuePolicy): Result.Result<string, JevContractError> =>
@@ -298,7 +296,7 @@ export const estimateCausalSectorBetas = (
     if (bench === undefined) continue
     const maxLen = bench.length
     for (let m = interval; m < maxLen; m += interval) {
-      const row = new Array<number>(allSyms.length)
+      const row = Array.from<number>({ length: allSyms.length })
       let valid = true
       for (let i = 0; i < allSyms.length; i++) {
         const series = session[allSyms[i]!]
@@ -414,14 +412,14 @@ export const computeTargetWeights = (
   for (const slot of activeSlots) {
     const bi = slot.beta
     if (hedgeMode === 'smh') {
-      weights[slot.symbol] = (weights[slot.symbol] ?? 0) + (1 / (1 + bi)) / denom
-      weights[policy.hedgeSymbol] = (weights[policy.hedgeSymbol] ?? 0) - (bi / (1 + bi)) / denom
+      weights[slot.symbol] = (weights[slot.symbol] ?? 0) + 1 / (1 + bi) / denom
+      weights[policy.hedgeSymbol] = (weights[policy.hedgeSymbol] ?? 0) - bi / (1 + bi) / denom
     } else {
       const peers = policy.universe.filter((sym) => !heldSymbols.has(sym))
       if (peers.length === 0) continue
       const avgPeerBeta = peers.reduce((acc, sym) => acc + (betas[sym] ?? 1), 0) / peers.length
       const ratio = bi / Math.max(0.3, avgPeerBeta)
-      weights[slot.symbol] = (weights[slot.symbol] ?? 0) + (1 / (1 + ratio)) / denom
+      weights[slot.symbol] = (weights[slot.symbol] ?? 0) + 1 / (1 + ratio) / denom
       const peerWeight = -(ratio / (1 + ratio)) / (denom * peers.length)
       for (const peer of peers) {
         weights[peer] = (weights[peer] ?? 0) + peerWeight
@@ -449,16 +447,14 @@ export const computeTargetWeights = (
  * - Whole shares truncated toward zero, capped by `floor(maxParticipationRate * SIP_volume[fillT - 1])`.
  * - Unconditional flat exit at SIP bar open `sessionLength - 2` (handles early-close 210m days).
  */
-export const simulateCausalRelativeValueSession = (
-  input: RelativeValueSessionInput,
-): RelativeValueSessionResult => {
+export const simulateCausalRelativeValueSession = (input: RelativeValueSessionInput): RelativeValueSessionResult => {
   const { policy, sessionLength, slippageBpsPerSide } = input
   const hedgeMode: HedgeMode = input.hedgeMode ?? 'smh'
   const signalMode: SignalMode = input.signalMode ?? 'laggard'
   const allSyms = [...policy.universe, policy.hedgeSymbol]
   const flattenMinute = Math.max(0, sessionLength - 2)
   const numTranches = policy.entryThresholdsBps.length
-  const slots: (RelativeValueSlot | null)[] = new Array(numTranches).fill(null)
+  const slots: (RelativeValueSlot | null)[] = Array.from({ length: numTranches }, () => null)
 
   const shares: Record<string, number> = {}
   for (const sym of allSyms) shares[sym] = 0

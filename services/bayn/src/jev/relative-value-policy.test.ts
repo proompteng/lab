@@ -30,7 +30,7 @@ const buildSyntheticParitySessions = () => {
     const closes: Record<string, number[]> = {}
     for (let sIdx = 0; sIdx < syms.length; sIdx++) {
       const sym = syms[sIdx]!
-      const arr = new Array<number>(len)
+      const arr = Array.from<number>({ length: len })
       const base = 100 + sIdx * 10
       for (let m = 0; m < len; m++) {
         const wave = Math.sin((d * 13 + m) / 15) * 0.015
@@ -203,7 +203,7 @@ describe('Jev relative-value policy', () => {
 
     // Strict causality test: mutating bars after t=20 cannot change fills at or before minute 20
     const len = 60
-    const mkFlat = (px: number) => new Array<number>(len).fill(px)
+    const mkFlat = (px: number) => Array.from({ length: len }, () => px)
     const closes: Record<string, number[]> = {}
     const opens: Record<string, number[]> = {}
     const vols: Record<string, number[]> = {}
@@ -212,7 +212,7 @@ describe('Jev relative-value policy', () => {
     for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
       closes[sym] = mkFlat(100)
       opens[sym] = mkFlat(100)
-      vols[sym] = new Array<number>(len).fill(10_000)
+      vols[sym] = Array.from({ length: len }, () => 10_000)
       firstOpens[sym] = 100
       dayBetas[sym] = 1.0
     }
@@ -265,9 +265,9 @@ describe('Jev relative-value policy', () => {
     const firstOpens: Record<string, number> = {}
     const betas: Record<string, number> = {}
     for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
-      closes[sym] = new Array<number>(len).fill(100)
-      opens[sym] = new Array<number>(len).fill(100)
-      vols[sym] = new Array<number>(len).fill(10_000)
+      closes[sym] = Array.from({ length: len }, () => 100)
+      opens[sym] = Array.from({ length: len }, () => 100)
+      vols[sym] = Array.from({ length: len }, () => 10_000)
       firstOpens[sym] = 100
       betas[sym] = 1.0
     }
@@ -311,7 +311,7 @@ describe('Jev relative-value policy', () => {
     const d5 = sessions[5]!
     const d6 = sessions[6]!
     const zeroVols: Record<string, number[]> = {}
-    for (const sym of syms) zeroVols[sym] = new Array<number>(390).fill(50_000)
+    for (const sym of syms) zeroVols[sym] = Array.from({ length: 390 }, () => 50_000)
 
     const first5: Record<string, number> = {}
     const first6: Record<string, number> = {}
