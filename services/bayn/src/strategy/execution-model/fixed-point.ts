@@ -113,6 +113,8 @@ export const referencePriceMicros = (price: number, model: ExecutionModel): Exec
 export const notionalMicros = (quantityAtoms: bigint, priceMicros: bigint): ExecutionResult<bigint> =>
   roundDiv(quantityAtoms * priceMicros, quantityScale)
 
+const MAX_TARGET_WEIGHT_UNITS = (WEIGHT_SCALE * 3n) / 2n
+
 export const desiredQuantityAtoms = (
   equityMicros: bigint,
   weight: number,
@@ -131,7 +133,7 @@ export const desiredQuantityAtoms = (
   return pipe(
     scaledNumber(weight, 'target weight', Number(WEIGHT_SCALE)),
     Result.flatMap((weightUnits) => {
-      if (weightUnits > WEIGHT_SCALE) {
+      if (weightUnits > MAX_TARGET_WEIGHT_UNITS) {
         return fail({
           _tag: 'InvalidDesiredQuantity',
           equityMicros,

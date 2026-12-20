@@ -2358,9 +2358,9 @@ test('v54 protocol preserves locked v53 identity and enforces QQQ VWAP regime + 
   expect(candidateJevProtocolV54Identity).toEqual({
     schemaVersion: 'bayn.jev.protocol.v54',
     behaviorHash: '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-    equityPolicyHash: 'cd90c300b8ab6494d2f483aa37e0cb9e181150766cbe135e29bea53811aa9816',
-    parameterHash: '1e4516b474c33c29367a56d9a0f112cc439cd21d9445cd567be72eb809622694',
-    protocolHash: 'c9a066913dca29f736d8f02f86b21c1683d5031c09d6859bd2246bcfe4fe86a8',
+    equityPolicyHash: '76017b8a689c434a07b8569400fc76b5e8deb8d95a3fae7f424879048e1f4b43',
+    parameterHash: 'd951e97ba3f5a09c47f77b72f9fad49d3e7abab2b2991330fa80503bb39392da',
+    protocolHash: 'af12672aceb641e85e87d6f8ed31ac3320b5c593386bcc1b10e6db69afae3b6b',
   })
   expect(decodedV54.maximumPositions).toBe(6)
   expect(decodedV54.maximumGrossWeight).toBe(3.8)

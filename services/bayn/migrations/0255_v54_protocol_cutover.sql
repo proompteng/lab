@@ -8,7 +8,7 @@ DECLARE
   constraint_row record;
   guard regprocedure;
   v53_equity_policy constant text := '4f8dc13a1fa5d0aeaa57d5dcfd4a631c11fc93c955d489a506516aa8724435f6';
-  v54_equity_policy constant text := 'cd90c300b8ab6494d2f483aa37e0cb9e181150766cbe135e29bea53811aa9816';
+  v54_equity_policy constant text := '76017b8a689c434a07b8569400fc76b5e8deb8d95a3fae7f424879048e1f4b43';
   predecessor constant text := 'bayn.jev.protocol.v53';
   successor constant text := 'bayn.jev.protocol.v54';
 BEGIN

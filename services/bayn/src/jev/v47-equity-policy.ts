@@ -113,7 +113,7 @@ export const v54VwapRegimePullbackPolicy = Object.freeze({
   benchmarkSymbol: 'QQQ' as const,
   openDelayMinutes: v54OpenDelayMinutes,
   entryCutoffMinutesBeforeClose: v54EntryCutoffMinutesBeforeClose,
-  fallbackRollingVwapBars: 60 as const,
+  fallbackRollingVwapBars: 30 as const,
   protectiveStopBps: v54ProtectiveStopBps,
   profitTargetBps: v54ProfitTargetBps,
   beRatchetEnabled: false as const,

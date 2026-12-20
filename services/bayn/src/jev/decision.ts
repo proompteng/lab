@@ -526,7 +526,7 @@ export const selectJevEntryCandidates = (
   Result.gen(function* () {
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     if (isJevProtocolV54(observation.protocol) && !isContinuousMarket(observation.snapshot.manifest.calendar)) {
-      const session = observation.snapshot.manifest.calendar.sessions.find(
+      const session = regularEquitySessions(observation.snapshot.manifest.calendar).find(
         (value) => value.date === observation.snapshot.manifest.sessionDate,
       )
       if (

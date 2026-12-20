@@ -152,7 +152,7 @@ const TargetPlannerInputFields = {
   policyHash: Sha256Schema,
   accountId: StrictNonEmptyStringSchema,
   signalDate: IsoDateSchema,
-  targetWeights: Schema.Record(SymbolSchema, Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 }))),
+  targetWeights: Schema.Record(SymbolSchema, Schema.Finite.check(Schema.isBetween({ minimum: -1.5, maximum: 1.5 }))),
   referencePrices: ExecutionReferencePricesSchema,
   brokerState: TargetPlannerBrokerStateSchema,
   precision: Schema.Struct({
@@ -523,7 +523,7 @@ export const deriveTargetsFailure = (input: TargetPlannerFailureInput<'derive-ta
 
 export const PlannedTargetQuantitySchema = Schema.Struct({
   symbol: SymbolSchema,
-  targetWeight: Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 })),
+  targetWeight: Schema.Finite.check(Schema.isBetween({ minimum: -1.5, maximum: 1.5 })),
   referencePriceMicros: PositiveMicrosSchema,
   currentQuantityAtoms: SignedMicrosSchema,
   targetQuantityAtoms: SignedMicrosSchema,
