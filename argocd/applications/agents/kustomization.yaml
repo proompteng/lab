@@ -93,6 +93,11 @@ replacements:
           name: agents-workspace-cache
         fieldPaths:
           - spec.template.spec.containers.[name=refresh].image
+      - select:
+          kind: Deployment
+          name: openresearch
+        fieldPaths:
+          - spec.template.spec.containers.[name=dashboard].image
   - source:
       kind: Deployment
       name: agents-shell
@@ -218,16 +223,11 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
-  - name: research-owner-proxy
-    namespace: openresearch
-    files:
-      - openresearch/nginx.conf
   - name: research-library
     namespace: openresearch
     files:
       - openresearch/library.py
       - openresearch/ledger.py
-      - openresearch/history.html
       - openresearch/operator_cli.py
   - name: agents-observability-query
     files:
