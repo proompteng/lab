@@ -67,6 +67,9 @@ spec:
               value: /bin/bash
             - name: ORX_DATA_DIR
               value: /workspace/data
+            # Synchronous workspace writes can block a runtime thread per active chat.
+            - name: TOKIO_WORKER_THREADS
+              value: "16"
           ports:
             - name: dashboard
               containerPort: 4791
@@ -78,8 +81,8 @@ spec:
             periodSeconds: 15
             failureThreshold: 3
           resources:
-            requests: {cpu: "1", memory: 1Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "8", memory: 6Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "1", memory: 4Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "8", memory: 12Gi, nvidia.com/gpu: "1"}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

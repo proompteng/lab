@@ -10,6 +10,49 @@ Schema version 2 exports ordinary tool arguments, commands, argv, paths, source/
 complete child stdout/stderr. The former arbitrary-text omission policy is removed. This uses the existing private
 Grafana/Loki audience and pod-log pipeline; it does not change OAuth, scopes or sharing permissions.
 
+## Inspect trajectories
+
+Use `agents-trajectories` on the [devbox](../../services/devbox/README.md#restore-the-codex-tools)
+or run `python3 services/devbox/workstation/trajectories.py` directly. The command
+requires the current context `galactic-lan` and read access to the Loki gateway
+service proxy in `observability`. It queries the existing audit stream without
+a second store. Pin the end time to compare the same window across commands.
+
+```bash
+end=$(date +%s)
+agents-trajectories --hours 24 --end "$end"
+agents-trajectories --hours 24 --end "$end" --list
+agents-trajectories --hours 24 --end "$end" --trace "$trace"
+```
+
+Set `trace` to an example key from the first report, a key from the list or
+a `toolCallId` from an MCP receipt. Follow that call in private Grafana using
+the LogQL below. The default window is one hour. Windows over 24 hours,
+queries that exceed 100 pages and timestamp ties that fill a page fail explicitly.
+
+- Start with `gaps`. Unpaired calls can straddle the window. Widen it before
+  investigating delivery. Missing fragments and invalid byte counts exclude
+  the affected events. No observed gaps cannot establish complete log delivery.
+- `fixes` orders specific signals by affected calls and then repository sessions.
+  Generic failures appear last. `repeat_calls` counts further occurrences in the
+  same trace. `next_tools` counts the next observed tool in each trace. Concurrent
+  calls can overlap. These counts do not prove retries, causality or task failure.
+- Timelines join starts, replies and asynchronous job completions by authenticated
+  owner and tool call. A running reply can have a later terminal job outcome.
+  Compare `reply_ms` with `job_ms`, and use `job_key` to follow reads.
+  Groups prefer repository sessions, then named AgentRuns with their namespace,
+  then jobs and individual calls. Calls without a shared ID remain separate.
+  An AgentRun tool receipt alone cannot establish the outcome of a delegated run.
+- Investigate a recurring signature in Grafana, reproduce it with synthetic data,
+  then compare affected calls and session counts over equivalent windows.
+  Treat stderr matches as hypotheses. A dirty-session refusal can protect work.
+  Do not force-close a session or expand access to reduce a count.
+
+The reader handles raw sensitive payloads in memory. It excludes process output
+events and reports only receipt metadata, opaque grouping keys, fixed categories
+and suggested checks. Keep individual call identifiers within the existing
+private audience. Never paste unfiltered log lines into tickets or fixtures.
+
 ## Follow an agent or execution
 
 `subjectHash` comes from authenticated identity. `requestId` and `toolCallId` correlate MCP calls, including errors,
