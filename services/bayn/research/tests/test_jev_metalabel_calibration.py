@@ -697,6 +697,76 @@ def test_setup_floor_composite_ranking_and_entry_delay() -> None:
     assert res_d2.trade_count == 1 and res_d2.trades[0].entry_minute == 13
 
 
+def test_structural_evidence_idle_session_pbo_fmt_and_fee_adjusted_labels() -> None:
+    from dataclasses import replace
+
+    from bayn_research.jev.jev_metalabel_calibration import _fmt_opt
+
+    # 1) Verified CompositeGateEvidence fields reject invalid stops or obstructed targets when present.
+    p_base = _make_proposal(proposal_id="ev1", setup_noul=0.75, stop_noul=0.75)
+    assert p_base.passes_v53_confirmation(0.70)
+    assert not replace(p_base, stop_beyond_structure=False).passes_v53_confirmation(0.70)
+    assert not replace(p_base, stop_touched_since_structure=True).passes_v53_confirmation(0.70)
+    assert not replace(p_base, deterministic_target_obstruction="PRESENT").passes_v53_confirmation(0.70)
+    assert replace(
+        p_base,
+        stop_beyond_structure=True,
+        stop_touched_since_structure=False,
+        deterministic_target_obstruction="ABSENT",
+    ).passes_v53_confirmation(0.70)
+
+    # 2) _fmt_opt handles None cleanly without TypeError.
+    assert _fmt_opt(None) == "N/A"
+    assert _fmt_opt(0.12345) == "0.1235"
+
+    # 3) No-proposal idle session stays in oos_dates with $0.00 PnL, and regulatory fees flip tiny gross wins to 0.
+    dates = [f"2026-11-{day:02d}" for day in range(2, 10)]
+    all_props: dict[str, list[JevProposalRecord]] = {}
+    rth_bars: dict[tuple[str, str], dict[int, MinuteBar]] = {}
+    for d in dates:
+        if d == "2026-11-08":
+            # Idle session with bars but zero proposals.
+            rth_bars[("NVDA", d)] = _flat_bars(100.0)
+            continue
+        day_props: list[JevProposalRecord] = []
+        for idx in range(6):
+            sym = f"F{idx}"
+            bars = _flat_bars(100.0, volume=10_000.0)
+            dec_min = 10.5 + idx * 2.0
+            entry_m = math.floor(dec_min) + 1
+            if idx < 3:
+                # Tiny +0.1bp gross gain ($0.10 on 100 sh) < Q4 2026 SEC+CAT fees (~$0.21) -> net loss label 0.
+                bars[entry_m] = _make_bar(100.0, 100.05, 99.95, 100.0, 10_000.0)
+                bars[entry_m + 45] = _make_bar(100.001, 100.01, 99.99, 100.001, 10_000.0)
+            else:
+                bars[entry_m + 1] = _make_bar(100.5, 102.0, 100.4, 101.8, 10_000.0)
+            rth_bars[(sym, d)] = bars
+            day_props.append(
+                _make_proposal(
+                    proposal_id=f"{d}_{sym}",
+                    session_date=d,
+                    decision_minute=dec_min,
+                    symbol=sym,
+                    entry_proxy=100.0,
+                    stop_price=99.0,
+                    target_price=101.0,
+                )
+            )
+        all_props[d] = day_props
+
+    fit = fit_walk_forward_models(
+        all_props, rth_bars, dates, warmup_sessions=4, label_slippage_bps=0.0, feature_set="cal_only"
+    )
+    assert "2026-11-08" in fit.oos_dates
+    res = replay_v53_portfolio(all_props, fit.oos_dates, rth_bars, lambda _d, _p: 1.0, V53ReplayConfig())
+    assert res.daily_pnl["2026-11-08"] == pytest.approx(0.0)
+    assert res.idle_days >= 1
+    # Fee deduction flips +0.1bp gross winners to net-loss label 0 (so train positive rate == 0.5).
+    # With 0.5 base rate, intercept must be near 0.0 (not positive as it would be if all 6/6 were labeled 1).
+    last_m = fit.models_by_date[dates[-1]]
+    assert last_m.intercept < 0.25
+
+
 def test_short_collateral_segregation_caps_notional() -> None:
     d = "2026-11-10"
     # With 150% short collateral and $100k equity, max short notional from cash is 100k / 0.5 = 200k;

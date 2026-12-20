@@ -194,14 +194,21 @@ class JevProposalRecord:
     stop_above_half: bool
     composite_rank: float | None = None
     modeled_rr: float | None = None
+    stop_beyond_structure: bool | None = None
+    stop_touched_since_structure: bool | None = None
+    deterministic_target_obstruction: str | None = None
 
     def passes_joint_confirm(self, floor: float = 0.70) -> bool:
         """Exact parity with ``hasJointConfirmation(setup, stop, floor)`` in ``composite-scoring.ts``."""
         return self.stop_above_half and self.joint_confirm_sum >= 2.0 * floor - 1e-12
 
     def passes_v53_confirmation(self, floor: float = 0.70) -> bool:
-        """Exact parity with ``evaluateSupportedEntryProposals()`` (independent setup floor + joint confirm)."""
-        return self.setup_noul >= floor - 1e-12 and self.passes_joint_confirm(floor)
+        """Exact parity with ``evaluateSupportedEntryProposals()`` (setup floor + joint confirm + structural facts)."""
+        if self.setup_noul < floor - 1e-12 or not self.passes_joint_confirm(floor):
+            return False
+        if self.stop_beyond_structure is False or self.stop_touched_since_structure is True:
+            return False
+        return self.deterministic_target_obstruction is None or self.deterministic_target_obstruction == "ABSENT"
 
 
 @dataclass(frozen=True)
@@ -1082,7 +1089,19 @@ def fit_walk_forward_models(
             )
             if outcome is None or skip_reason is not None:
                 continue
-            items.append((p, 1 if outcome.return_bps > 0.0 else 0))
+            ref_shares = 100
+            ref_entry_not = ref_shares * outcome.fill_price_usd
+            ref_exit_not = ref_shares * outcome.exit_price_usd
+            ref_fees = calculate_effective_regulatory_fees(
+                ref_shares,
+                ref_entry_not,
+                ref_exit_not,
+                p.direction,
+                session_date,
+            )
+            fee_bps = (ref_fees / ref_entry_not) * BPS_SCALE if ref_entry_not > 0.0 else 0.0
+            net_return_bps = outcome.return_bps - fee_bps
+            items.append((p, 1 if net_return_bps > 0.0 else 0))
         labeled_by_date[session_date] = items
 
     models_by_date: dict[str, FittedMetaLabelModel] = {}
@@ -1906,6 +1925,10 @@ def _make_model_multiplier(
     return _fn
 
 
+def _fmt_opt(val: float | None, fmt: str = ".4f") -> str:
+    return "N/A" if val is None else format(val, fmt)
+
+
 def _round_result_dict(res: ReplayResult) -> dict[str, Any]:
     return {
         "complete": res.complete,
@@ -1949,11 +1972,21 @@ def run_study(
     receipts_path = bundle_dir / "live-pg" / "jev_completed_receipts.tsv.gz"
     rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap = load_iex_bars(bars_path)
     all_proposals = load_jev_receipts(receipts_path, rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap)
-    all_dates = sorted(all_proposals.keys())
+    if all_proposals:
+        min_rec_date = min(all_proposals)
+        max_rec_date = max(all_proposals)
+        # Retain no-proposal trading sessions inside the receipt window as $0 idle days.
+        all_dates = sorted({d for (_sym, d) in rth_bars if min_rec_date <= d <= max_rec_date})
+    else:
+        all_dates = []
 
-    # Exact live v53 admitted morning stream (independent setup floor >= 0.70 + joint confirm).
+    # Observed-proposal v53 admitted morning stream (independent setup floor >= 0.70 + joint confirm).
     v53_proposals: dict[str, list[JevProposalRecord]] = {
-        d: [p for p in all_proposals[d] if p.passes_v53_structural and p.passes_v53_confirmation(confirmation_floor)]
+        d: [
+            p
+            for p in all_proposals.get(d, ())
+            if p.passes_v53_structural and p.passes_v53_confirmation(confirmation_floor)
+        ]
         for d in all_dates
     }
 
@@ -2104,11 +2137,21 @@ def run_study(
         v53_proposals, oos_dates, rth_bars, primary_mfn, cfg_un2, n_draws=n_permutations, seed=seed
     )
 
+    # Primary 252-split CSCV (groups=10, matching services/bayn/src/jev/intraday-alpha-filter.ts),
+    # plus 70-split (groups=8) sensitivity disclosed alongside.
     cscv_be_2arm = compute_cscv_pbo(
+        {"control": _daily_list(be_ctrl.daily_pnl, oos_dates), "l2_meta": _daily_list(be_meta.daily_pnl, oos_dates)},
+        groups=10,
+    )
+    cscv_un_2arm = compute_cscv_pbo(
+        {"control": _daily_list(un_ctrl.daily_pnl, oos_dates), "l2_meta": _daily_list(un_meta.daily_pnl, oos_dates)},
+        groups=10,
+    )
+    cscv_be_2arm_s8 = compute_cscv_pbo(
         {"control": _daily_list(be_ctrl.daily_pnl, oos_dates), "l2_meta": _daily_list(be_meta.daily_pnl, oos_dates)},
         groups=8,
     )
-    cscv_un_2arm = compute_cscv_pbo(
+    cscv_un_2arm_s8 = compute_cscv_pbo(
         {"control": _daily_list(un_ctrl.daily_pnl, oos_dates), "l2_meta": _daily_list(un_meta.daily_pnl, oos_dates)},
         groups=8,
     )
@@ -2291,6 +2334,8 @@ def run_study(
             "permutationUnchoked": {k: round(v, 4) for k, v in perm_un.items()},
             "cscvBe20TwoArm": cscv_be_2arm,
             "cscvUnchokedTwoArm": cscv_un_2arm,
+            "cscvBe20TwoArmS8": cscv_be_2arm_s8,
+            "cscvUnchokedTwoArmS8": cscv_un_2arm_s8,
             "cscvBe20ThreeArm": cscv_be_3arm,
             "cscvUnchokedThreeArm": cscv_un_3arm,
             "cscvBe20SixArm": cscv_be_6arm,
@@ -2308,26 +2353,25 @@ def run_study(
             (
                 "Uncensored expanding-window 4-DOF L2-logistic calibration (dir_gap_bps, qqq_align_bps, log_raw_rr, "
                 f"p_min2) trained on all prior morning RECEIVED receipts cuts OOS Brier "
-                f"{primary_fit.raw_brier:.4f} -> {primary_fit.cal_brier:.4f}, LogLoss "
-                f"{primary_fit.raw_logloss:.4f} -> {primary_fit.cal_logloss:.4f}, and ECE "
-                f"{primary_fit.raw_ece:.4f} -> {primary_fit.cal_ece:.4f}."
+                f"{_fmt_opt(primary_fit.raw_brier)} -> {_fmt_opt(primary_fit.cal_brier)}, LogLoss "
+                f"{_fmt_opt(primary_fit.raw_logloss)} -> {_fmt_opt(primary_fit.cal_logloss)}, and ECE "
+                f"{_fmt_opt(primary_fit.raw_ece)} -> {_fmt_opt(primary_fit.cal_ece)}."
             ),
             (
-                f"Exact live v53 (BE20) @2bp/side ({len(oos_dates)} OOS days): "
+                f"Observed-proposal v53 (BE20) @2bp/side ({len(oos_dates)} OOS calendar sessions): "
                 f"control ${be_ctrl.mean_daily_pnl_usd:+.2f}/d -> meta ${be_meta.mean_daily_pnl_usd:+.2f}/d "
                 f"(delta ${be_meta.mean_daily_pnl_usd - be_ctrl.mean_daily_pnl_usd:+.2f}/d, "
                 f"Sharpe {be_meta.sharpe:+.2f}, MaxDD ${be_meta.max_drawdown_usd:,.2f} vs "
-                f"${be_ctrl.max_drawdown_usd:,.2f}, 2-arm CSCV PBO={cscv_be_2arm['pbo']:.4f}, "
-                f"perm p={perm_be['pValue']:.4f}). Note BE20 chokes winners at 3bp/5bp "
-                f"(${be_3['l2_meta'].mean_daily_pnl_usd:+.2f}/d, ${be_5['l2_meta'].mean_daily_pnl_usd:+.2f}/d)."
+                f"${be_ctrl.max_drawdown_usd:,.2f}, 2-arm CSCV PBO={_fmt_opt(cscv_be_2arm['pbo'])}, "
+                f"perm p={perm_be['pValue']:.4f})."
             ),
             (
-                f"Unchoked v53 (no BE20) @2bp/side ({len(oos_dates)} OOS days): "
+                f"Unchoked v53 (no BE20) @2bp/side ({len(oos_dates)} OOS calendar sessions): "
                 f"control ${un_ctrl.mean_daily_pnl_usd:+.2f}/d -> meta ${un_meta.mean_daily_pnl_usd:+.2f}/d "
                 f"(delta ${un_meta.mean_daily_pnl_usd - un_ctrl.mean_daily_pnl_usd:+.2f}/d, "
                 f"Sharpe {un_meta.sharpe:+.2f}, MaxDD ${un_meta.max_drawdown_usd:,.2f}, "
                 f"ex-best-day ${un_meta.ex_best_day_total_usd:+,.2f}, "
-                f"2-arm CSCV PBO={cscv_un_2arm['pbo']:.4f}, perm p={perm_un['pValue']:.4f})."
+                f"2-arm CSCV PBO={_fmt_opt(cscv_un_2arm['pbo'])}, perm p={perm_un['pValue']:.4f})."
             ),
             (
                 f"Feature-set ablation @2bp/side: cal_only (2-DOF) achieves Brier="
@@ -2341,13 +2385,15 @@ def run_study(
                 f"cal_gap_qqq_pm (5-DOF) yields "
                 f"BE20 ${ablation_summary['cal_gap_qqq_pm']['be20']['meanDailyUsd']:+.2f}/d / "
                 f"UNCH ${ablation_summary['cal_gap_qqq_pm']['unchoked']['meanDailyUsd']:+.2f}/d. "
-                f"High 6-arm CSCV PBO (BE20={cscv_be_6arm['pbo']:.4f}, UNCH={cscv_un_6arm['pbo']:.4f}) "
-                "shows the core calibration + cost-adjusted EV sizing drives the gain, while choosing among "
-                "the 5 feature subsets is not statistically distinguishable on 30 sessions."
+                f"High 6-arm CSCV PBO (BE20={_fmt_opt(cscv_be_6arm['pbo'])}, UNCH={_fmt_opt(cscv_un_6arm['pbo'])}) "
+                f"shows the core calibration + cost-adjusted EV sizing drives the gain across "
+                f"{len(oos_dates)} calendar sessions."
             ),
             (
-                "Data caveat: displayed_bid_shares is not persisted in jev_completed_receipts.tsv.gz; "
-                "short bid-depth gating is unverified here and LONG_ONLY/SHORT_ONLY splits are disclosed separately."
+                "Data caveats: displayed_bid_shares and CompositeGateEvidence fields (stopBeyondStructure, "
+                "stopTouchedSinceStructure, deterministicTargetObstruction) are absent from "
+                "jev_completed_receipts.tsv.gz; short bid-depth and structural obstruction gates are unverified "
+                "in this replay, and LONG_ONLY/SHORT_ONLY splits are disclosed separately."
             ),
         ],
         "nextCompoundingStep": (
@@ -2383,8 +2429,8 @@ def run_study(
         f"  Decomposition                     : {json.dumps(reconciled_baseline.get('decomposition', {}))}",
         "  Evaluation class below            : Observed-proposal strictly causal two-phase bar replay",
         "                                      (NOT realized broker fills; NOT derived synthetic signals).",
-        "  Short bid-depth caveat            : displayed_bid_shares absent from live receipt dump;",
-        "                                      LONG_ONLY & SHORT_ONLY splits reported separately below.",
+        "  Short bid-depth & struct caveat   : displayed_bid_shares and CompositeGateEvidence fields absent from",
+        "                                      live receipt dump; LONG_ONLY & SHORT_ONLY splits reported separately.",
         "",
         f"--- 2. RAW JEV RELIABILITY DIAGRAM (ALL RECEIVED EQUITY PROPOSALS, N={cal_diag['totalEvaluated']}) ---",
         f"  Global TBS10: nResolved={cal_diag['rawTbs10Summary']['nResolved']}, "
@@ -2426,10 +2472,10 @@ def run_study(
             "",
             "--- 3. EXPANDING-WINDOW OOS PROBABILITY CALIBRATION (4-DOF L2-LOGISTIC) ---",
             f"  OOS labeled morning proposals : {primary_fit.oos_labeled_count}",
-            f"  Brier   : {primary_fit.raw_brier:.4f} -> {primary_fit.cal_brier:.4f}",
-            f"  LogLoss : {primary_fit.raw_logloss:.4f} -> {primary_fit.cal_logloss:.4f}",
-            f"  ECE     : {primary_fit.raw_ece:.4f} -> {primary_fit.cal_ece:.4f}",
-            f"  AUC     : {primary_fit.raw_auc:.4f} -> {primary_fit.cal_auc:.4f}",
+            f"  Brier   : {_fmt_opt(primary_fit.raw_brier)} -> {_fmt_opt(primary_fit.cal_brier)}",
+            f"  LogLoss : {_fmt_opt(primary_fit.raw_logloss)} -> {_fmt_opt(primary_fit.cal_logloss)}",
+            f"  ECE     : {_fmt_opt(primary_fit.raw_ece)} -> {_fmt_opt(primary_fit.cal_ece)}",
+            f"  AUC     : {_fmt_opt(primary_fit.raw_auc)} -> {_fmt_opt(primary_fit.cal_auc)}",
             f"  Last-fold weights : {metrics['reliabilityImpact']['lastFoldWeights']} "
             f"intercept={last_model.intercept:.4f}",
             f"  Last-fold hash    : {last_model.canonical_hash()}",
@@ -2487,14 +2533,16 @@ def run_study(
             f"(${loso_be['minDailyUsd']:+,.2f}/d) | ex-best-day: ${be_meta.ex_best_day_total_usd:+,.2f} | "
             f"boot P(>0)={boot_be['pPositive']:.4f} CI95=[${boot_be['ci95LowUsd']:+.2f}, "
             f"${boot_be['ci95HighUsd']:+.2f}] | perm p={perm_be['pValue']:.4f} | "
-            f"CSCV PBO 2-arm={cscv_be_2arm['pbo']:.4f} 3-arm={cscv_be_3arm['pbo']:.4f} "
-            f"6-arm={cscv_be_6arm['pbo']:.4f}",
+            f"CSCV PBO 2-arm(S=10)={_fmt_opt(cscv_be_2arm['pbo'])} "
+            f"2-arm(S=8)={_fmt_opt(cscv_be_2arm_s8['pbo'])} 3-arm={_fmt_opt(cscv_be_3arm['pbo'])} "
+            f"6-arm={_fmt_opt(cscv_be_6arm['pbo'])}",
             f"  v53_unchoked | LOSO min: drop {loso_un['minSymbol']} -> ${loso_un['minTotalUsd']:+,.2f} "
             f"(${loso_un['minDailyUsd']:+,.2f}/d) | ex-best-day: ${un_meta.ex_best_day_total_usd:+,.2f} | "
             f"boot P(>0)={boot_un['pPositive']:.4f} CI95=[${boot_un['ci95LowUsd']:+.2f}, "
             f"${boot_un['ci95HighUsd']:+.2f}] | perm p={perm_un['pValue']:.4f} | "
-            f"CSCV PBO 2-arm={cscv_un_2arm['pbo']:.4f} 3-arm={cscv_un_3arm['pbo']:.4f} "
-            f"6-arm={cscv_un_6arm['pbo']:.4f}",
+            f"CSCV PBO 2-arm(S=10)={_fmt_opt(cscv_un_2arm['pbo'])} "
+            f"2-arm(S=8)={_fmt_opt(cscv_un_2arm_s8['pbo'])} 3-arm={_fmt_opt(cscv_un_3arm['pbo'])} "
+            f"6-arm={_fmt_opt(cscv_un_6arm['pbo'])}",
             "  Gates:",
         ]
     )
