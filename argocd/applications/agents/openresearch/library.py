@@ -2,7 +2,6 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
@@ -158,9 +157,9 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def reply(self, status, body=b"", content="application/json"):
+    def reply(self, status, body=b""):
         self.send_response(status)
-        self.send_header("Content-Type", content)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
@@ -170,12 +169,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             return self.reply(200, b"{}")
-        if self.path == "/research/":
-            return self.reply(
-                200,
-                Path(__file__).with_name("history.html").read_bytes(),
-                "text/html; charset=utf-8",
-            )
         self.reply(405 if self.path == "/mcp" else 404)
 
     def do_POST(self):

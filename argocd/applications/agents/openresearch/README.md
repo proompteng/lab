@@ -1,6 +1,8 @@
 # Shared OpenResearch
 
-[Search prior work](https://openresearch.ide-newton.ts.net/research/). The owner enters through Tailscale. The library stores searchable records on its own volume. AgentRun providers and standalone services use the internal MCP endpoint. The GPU starter is available for validation. This release has no dashboard terminal, job permissions or GPU launches.
+[OpenResearch](https://openresearch.ide-newton.ts.net/) runs the [upstream application](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its web UI, project API and terminal share the same loopback server. The proxy only admits the owner through Tailscale. Native project files, settings and the OpenResearch database persist under `/workspace` on the `research-workspace` volume. The dashboard has no Kubernetes credentials or GPU access.
+
+The separate agent evidence service exposes only MCP and a health check. AgentRun providers and standalone services can use it to compare results without terminal access. The owner can use `/mcp` on the same Tailscale host. Evidence in MCP does not create experiments in the native workspace.
 
 ## Work from the last result
 
@@ -43,6 +45,6 @@ The importer checks input bytes, records immutable snapshots, reads them back an
 
 ## Release and recovery
 
-Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. Verify the owner proxy, library, NetworkPolicies and volume after Argo CD sync. Confirm Tailscale access as owner and denial for other identities. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain the volume and namespace. Recover the database from a consistent volume snapshot with its sole writer stopped.
+Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. Verify the owner proxy, native dashboard, evidence API, NetworkPolicies and both volumes after Argo CD sync. Check the dashboard HTML, `/api/projects`, static assets and a terminal WebSocket from the owner account. Confirm Tailscale access as owner and denial for other identities. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain both volumes and the namespace. Recover the database from a consistent volume snapshot with its sole writer stopped.
 
 Run `python3 -B -m unittest test_library` and `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU tests use synthetic inputs and strict kubeconform validation. The separate owner rollout requires actual CUDA output for acceptance.

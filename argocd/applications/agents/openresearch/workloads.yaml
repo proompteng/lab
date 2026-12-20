@@ -12,6 +12,20 @@ spec:
     requests:
       storage: 5Gi
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: research-workspace
+  namespace: openresearch
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=false
+spec:
+  storageClassName: rook-ceph-block
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -116,6 +130,32 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        - name: dashboard
+          image: agents-codex-runner
+          command: [orx, up, --no-browser, --host, "127.0.0.1", --port, "4791"]
+          workingDir: /workspace
+          env:
+            - name: HOME
+              value: /workspace
+            - name: SHELL
+              value: /bin/bash
+            - name: ORX_DATA_DIR
+              value: /workspace/data
+          readinessProbe:
+            exec:
+              command: [python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4791/api/projects', timeout=2)"]
+            timeoutSeconds: 4
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "2", memory: 4Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: workspace, mountPath: /workspace}
+            - {name: tmp, mountPath: /tmp}
         - name: owner-proxy
           image: mirror.gcr.io/nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
           command: [nginx, -e, stderr, -g, "daemon off;", -c, /opt/research/nginx.conf]
@@ -140,6 +180,12 @@ spec:
         - name: config
           configMap:
             name: research-owner-proxy
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: research-workspace
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi
         - name: proxy-tmp
           emptyDir:
             sizeLimit: 256Mi
