@@ -15,7 +15,7 @@ const callerTmpfs = (filename: string, job: string) => {
 }
 
 describe('Nix OCI build runner storage', () => {
-  it('defaults to Ceph and supports an amd64-only large tmpfs opt-in', () => {
+  it('defaults to warm runners and supports an amd64-only large tmpfs opt-in', () => {
     const workflow = readWorkflow(buildWorkflow)
     const inputs = ['on', 'workflow_call', 'inputs']
     const platform = ['jobs', 'build-platform']
@@ -33,6 +33,7 @@ describe('Nix OCI build runner storage', () => {
     const expression = String(workflow.getIn([...platform, 'runs-on'])).replace(/^\$\{\{\s*|\s*\}\}$/g, '')
     for (const [tmpfs, large, expected] of [
       [false, false, ['arc-amd64', 'arc-arm64']],
+      [false, true, ['arc-amd64-tmpfs-large', 'arc-arm64']],
       [true, false, ['arc-amd64-tmpfs', 'arc-arm64-tmpfs']],
       [true, true, ['arc-amd64-tmpfs-large', 'arc-arm64-tmpfs']],
     ] as const) {
@@ -47,9 +48,12 @@ describe('Nix OCI build runner storage', () => {
     }
   })
 
-  it('uses the large amd64 tmpfs only for OpenCode publication', () => {
+  it('publishes OpenCode on large amd64 and warm arm64 runners', () => {
     const publication = readWorkflow('opencode-build-push.yml')
-    expect(callerTmpfs('opencode-build-push.yml', 'image')).toBe(true)
+    expect(callerTmpfs('opencode-build-push.yml', 'image')).toBe(false)
+    const client = 'argocd/applications/agents/openresearch/research.py'
+    expect(publication.toJS().on.push.paths).toContain(client)
+    expect(readWorkflow('opencode-ci.yml').toJS().on.pull_request.paths).toContain(client)
     expect(publication.getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBe(true)
     expect(readWorkflow('opencode-ci.yml').getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBeUndefined()
   })

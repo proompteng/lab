@@ -5,7 +5,9 @@ import { makeRepeatedMomentumPolicy, repeatedMomentumBehaviorHash } from '../str
 import {
   intradayAlphaBehaviorHash,
   intradayAlphaV2BehaviorHash,
+  intradayAlphaV4BehaviorHash,
   makeIntradayAlphaPolicy,
+  makeIntradayAlphaV4Policy,
   makePureEtfPolicy,
 } from '../strategy/intraday-alpha/policy'
 import type { AutonomousCycleDriverStartup } from '../app'
@@ -58,18 +60,21 @@ export const prepareObserveStartup = (
   const momentum = parameterSchemaVersion === 'bayn.repeated-momentum-policy.v1'
   const alpha = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v2'
   const pureEtf = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v3'
+  const alphaV4 = parameterSchemaVersion === 'bayn.intraday-alpha-policy.v4'
   if (
     definition.name !== input.strategy.provenance.strategy.name ||
     input.strategy.provenance.strategy.behaviorHash !==
-      (pureEtf
-        ? intradayAlphaBehaviorHash
-        : alpha
-          ? intradayAlphaV2BehaviorHash
-          : momentum
-            ? repeatedMomentumBehaviorHash
-            : ablation
-              ? entryAblationBehaviorHash
-              : jevBehaviorHash) ||
+      (alphaV4
+        ? intradayAlphaV4BehaviorHash
+        : pureEtf
+          ? intradayAlphaBehaviorHash
+          : alpha
+            ? intradayAlphaV2BehaviorHash
+            : momentum
+              ? repeatedMomentumBehaviorHash
+              : ablation
+                ? entryAblationBehaviorHash
+                : jevBehaviorHash) ||
     parameterSchemaVersion !== input.strategy.provenance.strategy.parameterSchemaVersion ||
     parameterHash.success !== input.strategy.provenance.strategy.parameterHash
   ) {
@@ -84,15 +89,17 @@ export const prepareObserveStartup = (
   const sourceProtocolHash = loadSharedJevProtocol().pipe(
     Result.flatMap((protocol) =>
       canonicalHashV1Result(
-        pureEtf
-          ? makePureEtfPolicy(protocol)
-          : alpha
-            ? makeIntradayAlphaPolicy(protocol)
-            : momentum
-              ? makeRepeatedMomentumPolicy(protocol)
-              : ablation
-                ? makeEntryAblationPolicy(protocol)
-                : protocol,
+        alphaV4
+          ? makeIntradayAlphaV4Policy(protocol)
+          : pureEtf
+            ? makePureEtfPolicy(protocol)
+            : alpha
+              ? makeIntradayAlphaPolicy(protocol)
+              : momentum
+                ? makeRepeatedMomentumPolicy(protocol)
+                : ablation
+                  ? makeEntryAblationPolicy(protocol)
+                  : protocol,
       ),
     ),
   )

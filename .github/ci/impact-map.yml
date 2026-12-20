@@ -81,6 +81,7 @@ targets:
       - argocd/applications/kargo/smoke-access.yaml
       - argocd/applications/keycloak/network-policy.yaml
       - argocd/applications/ofz/control-plane/network-policy.yaml
+      - argocd/applications/agents/openresearch/access/networkpolicy.yaml
       - argocd/applications/opencode/networkpolicy.yaml
       - argocd/applications/opencode/research.yaml
       - argocd/applications/paperless/network.yaml
@@ -257,6 +258,8 @@ targets:
       - nix/images/relativize-bun-cache.sh
       - patches/effect@4.1.4.patch
       - nix/images/antigravity-cli.nix
+      - nix/images/openresearch-cli.nix
+      - nix/images/openresearch.json
       - nix/images/openai-codex-cli.nix
       - nix/images/agentrun-tools.nix
       - nix/images/agentrun-bayn-uv.sh

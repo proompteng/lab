@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/opencode-ci.yml'
       - '.github/workflows/nix-oci-build-common.yml'
+      - 'argocd/applications/agents/openresearch/research.py'
       - 'services/opencode/**'
       - 'services/relay/**'
       - 'packages/platform-client/**'
@@ -16,6 +17,8 @@ on:
       - 'services/bayn/src/opencode/**'
       - 'nix/images/opencode*.nix'
       - 'nix/images/antigravity-cli.nix'
+      - 'nix/images/openresearch-cli.nix'
+      - 'nix/images/openresearch.json'
       - 'nix/images/bayn-deps-hash.nix'
       - 'nix/images/bayn-runtime-root.nix'
       - 'flake.nix'

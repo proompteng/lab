@@ -98,6 +98,16 @@ describe('classifyAgentsImageMode', () => {
     })
   })
 
+  it.each(['nix/images/openresearch-cli.nix', 'nix/images/openresearch.json'])(
+    'exercises shared agent images when %s changes',
+    (path) => {
+      expect(classifyAgentsImageMode([path])).toMatchObject({
+        tier: 'local-smoke',
+        imageTargets: ['control-plane', 'controller', 'runner', 'agents-shell'],
+      })
+    },
+  )
+
   it('rebuilds the runner when its toolchain or acceptance command changes', () => {
     for (const path of [
       'nix/images/agentrun-tools.nix',

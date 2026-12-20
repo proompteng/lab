@@ -3,6 +3,8 @@ kind: Kustomization
 transformers:
   - namespace-transformer.yaml
 resources:
+  - openresearch/workloads.yaml
+  - openresearch/networkpolicy.yaml
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
   - agents-ci-audit-writer-db-sealedsecret.yaml
@@ -91,6 +93,21 @@ replacements:
           name: agents-workspace-cache
         fieldPaths:
           - spec.template.spec.containers.[name=refresh].image
+      - select:
+          kind: Deployment
+          name: openresearch
+        fieldPaths:
+          - spec.template.spec.containers.[name=dashboard].image
+  - source:
+      kind: Deployment
+      name: agents-shell
+      fieldPath: spec.template.spec.containers.[name=agents-shell].image
+    targets:
+      - select:
+          kind: Deployment
+          name: openresearch-library
+        fieldPaths:
+          - spec.template.spec.containers.[name=library].image
   - source:
       kind: Deployment
       name: agents-controllers
@@ -206,6 +223,12 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: research-library
+    namespace: openresearch
+    files:
+      - openresearch/library.py
+      - openresearch/ledger.py
+      - openresearch/operator_cli.py
   - name: agents-observability-query
     files:
       - nginx.conf=observability-query.nginx.conf
