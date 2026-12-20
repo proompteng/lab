@@ -1,0 +1,297 @@
+import { describe, expect, test } from 'bun:test'
+import { Result } from 'effect'
+
+import {
+  capitalRecyclingPolicyHash,
+  computeCausalVolCalibratedStopBps,
+  computeProtectiveStopPriceMicros,
+  computeRoundTripRegulatoryFeesMicros,
+  decodeJevCapitalRecyclingPolicy,
+  defaultPositionReplacementPolicy,
+  evaluatePositionReplacement,
+  riskV6TwoWaveCapitalRecyclingPolicy,
+  simulateMultiWaveCapitalRecyclingSession,
+  v52MorningControlRecyclingPolicy,
+  v52TwoWaveCapitalRecyclingPolicy,
+  type MinuteBarMicros,
+  type RecyclingSessionInput,
+  type SymbolSessionInput,
+} from './capital-recycling'
+import { v52EquityPolicyHash } from './v47-equity-policy'
+
+const USD = 1_000_000n
+
+const makeBar = (
+  openUsd: number,
+  highUsd: number,
+  lowUsd: number,
+  closeUsd: number,
+  volumeShares = 100_000n,
+): MinuteBarMicros => ({
+  openMicros: BigInt(Math.round(openUsd * 1_000_000)),
+  highMicros: BigInt(Math.round(highUsd * 1_000_000)),
+  lowMicros: BigInt(Math.round(lowUsd * 1_000_000)),
+  closeMicros: BigInt(Math.round(closeUsd * 1_000_000)),
+  volumeShares,
+})
+
+const buildLinearBars = (
+  startMinute: number,
+  endMinute: number,
+  startPrice: number,
+  endPrice: number,
+  volumeShares = 100_000n,
+): Map<number, MinuteBarMicros> => {
+  const map = new Map<number, MinuteBarMicros>()
+  const span = Math.max(1, endMinute - startMinute)
+  for (let m = startMinute; m <= endMinute; m += 1) {
+    const px = startPrice + ((endPrice - startPrice) * (m - startMinute)) / span
+    map.set(m, makeBar(px, px * 1.001, px * 0.999, px, volumeShares))
+  }
+  return map
+}
+
+const makeSym = (
+  symbol: string,
+  prevClose: number,
+  prevHigh: number,
+  prevLow: number,
+  iexBars: Map<number, MinuteBarMicros>,
+  execBars: Map<number, MinuteBarMicros> = iexBars,
+): SymbolSessionInput => ({
+  symbol,
+  prevDayCloseMicros: BigInt(Math.round(prevClose * 1_000_000)),
+  prevDayHighMicros: BigInt(Math.round(prevHigh * 1_000_000)),
+  prevDayLowMicros: BigInt(Math.round(prevLow * 1_000_000)),
+  iexBars,
+  executionBars: execBars,
+})
+
+describe('Jev capital recycling policy', () => {
+  test('leaves active pinned v52 equity policy hash untouched', () => {
+    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
+  })
+
+  test('validates presets and yields deterministic canonical SHA-256 hashes', () => {
+    const presets = [
+      v52MorningControlRecyclingPolicy,
+      v52TwoWaveCapitalRecyclingPolicy,
+      riskV6TwoWaveCapitalRecyclingPolicy,
+    ]
+    const hashes = presets.map((preset) => {
+      expect(Result.isSuccess(decodeJevCapitalRecyclingPolicy(preset))).toBe(true)
+      const first = Result.getOrThrow(capitalRecyclingPolicyHash(preset))
+      const second = Result.getOrThrow(capitalRecyclingPolicyHash(preset))
+      expect(first).toMatch(/^[a-f0-9]{64}$/)
+      expect(first).toBe(second)
+      return first
+    })
+    expect(new Set(hashes).size).toBe(3)
+  })
+
+  test('fails closed on invalid wave schedules, stop bounds, and duplicate wave ids', () => {
+    expect(
+      Result.isFailure(
+        decodeJevCapitalRecyclingPolicy({
+          ...v52TwoWaveCapitalRecyclingPolicy,
+          waves: [
+            {
+              ...v52TwoWaveCapitalRecyclingPolicy.waves[0],
+              entryMinutes: [20, 20],
+            },
+          ],
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeJevCapitalRecyclingPolicy({
+          ...v52TwoWaveCapitalRecyclingPolicy,
+          riskEnvelope: {
+            ...v52TwoWaveCapitalRecyclingPolicy.riskEnvelope,
+            minStopBps: 500,
+            maxStopBps: 200,
+          },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeJevCapitalRecyclingPolicy({
+          ...v52TwoWaveCapitalRecyclingPolicy,
+          waves: [v52TwoWaveCapitalRecyclingPolicy.waves[0], v52TwoWaveCapitalRecyclingPolicy.waves[0]],
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('computes causal vol-calibrated stops clamped to [150, 500] bps', () => {
+    const env = v52TwoWaveCapitalRecyclingPolicy.riskEnvelope
+    expect(computeCausalVolCalibratedStopBps(100_500_000n, 100_000_000n, 100_000_000n, env)).toBe(150)
+    expect(computeCausalVolCalibratedStopBps(103_000_000n, 100_000_000n, 100_000_000n, env)).toBe(300)
+    expect(computeCausalVolCalibratedStopBps(112_000_000n, 100_000_000n, 100_000_000n, env)).toBe(500)
+    expect(computeProtectiveStopPriceMicros('LONG', 100_000_000n, 200)).toBe(98_000_000n)
+    expect(computeProtectiveStopPriceMicros('SHORT', 100_000_000n, 200)).toBe(102_000_000n)
+  })
+
+  test('caps TAF fee at $8.30 on large share counts', () => {
+    const fees = computeRoundTripRegulatoryFeesMicros(100_000n, 10_000_000n)
+    const cat = 5_300_000n // 100k shares * $0.0000265 * 2 sides = $5.30
+    const taf = 8_300_000n // capped at $8.30
+    const sec = 27_800_000n // $1,000,000 * 0.0000278 = $27.80
+    expect(fees).toBe(cat + taf + sec)
+  })
+
+  test('enforces opportunity-cost position replacement gates deterministically', () => {
+    const incumbents = [
+      { symbol: 'NVDA', entryMinute: 10, unrealizedReturnBps: -40, remainingRewardBps: 10 },
+      { symbol: 'AAPL', entryMinute: 10, unrealizedReturnBps: 25, remainingRewardBps: 30 },
+    ]
+    expect(
+      evaluatePositionReplacement(
+        defaultPositionReplacementPolicy,
+        incumbents,
+        { symbol: 'AMD', expectedRewardBps: 30 },
+        20,
+      ),
+    ).toEqual({
+      shouldReplace: true,
+      evictSymbol: 'NVDA',
+      reason: 'UPGRADE_ADMITTED',
+      netEdgeMarginBps: 20,
+    })
+    expect(
+      evaluatePositionReplacement(
+        defaultPositionReplacementPolicy,
+        incumbents,
+        { symbol: 'AMD', expectedRewardBps: 20 },
+        20,
+      ),
+    ).toMatchObject({ shouldReplace: false, reason: 'INSUFFICIENT_EDGE_MARGIN' })
+    expect(
+      evaluatePositionReplacement(
+        defaultPositionReplacementPolicy,
+        [{ symbol: 'NVDA', entryMinute: 18, unrealizedReturnBps: -40, remainingRewardBps: 10 }],
+        { symbol: 'AMD', expectedRewardBps: 50 },
+        20,
+      ),
+    ).toMatchObject({ shouldReplace: false, reason: 'NO_ELIGIBLE_INCUMBENT' })
+    expect(
+      evaluatePositionReplacement(
+        defaultPositionReplacementPolicy,
+        [{ symbol: 'AAPL', entryMinute: 10, unrealizedReturnBps: 10, remainingRewardBps: 5 }],
+        { symbol: 'AMD', expectedRewardBps: 50 },
+        20,
+      ),
+    ).toMatchObject({ shouldReplace: false, reason: 'NO_ELIGIBLE_INCUMBENT' })
+  })
+
+  test('reuses the same capital pool across Wave 1 and Wave 2 with peak gross bounded', () => {
+    const barsA = buildLinearBars(0, 389, 102, 106)
+    const barsB = buildLinearBars(0, 389, 98, 94)
+    const session: RecyclingSessionInput = {
+      sessionDate: '2026-10-15',
+      sessionLengthMinutes: 390,
+      openingEquityMicros: 93_000n * USD,
+      symbols: [makeSym('COHR', 100, 103, 100, barsA), makeSym('AMD', 100, 103, 100, barsB)],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(v52TwoWaveCapitalRecyclingPolicy, session, {
+      slippageBpsPerSide: 2,
+    })
+    const w1Trades = result.trades.filter((t) => t.waveId === 'W1_MORNING_DRIFT')
+    const w2Trades = result.trades.filter((t) => t.waveId === 'W2_POWER_HOUR_UNWIND')
+    expect(w1Trades.length).toBeGreaterThan(0)
+    expect(w2Trades.length).toBeGreaterThan(0)
+    expect(Math.max(...w1Trades.map((t) => t.exitMinute))).toBeLessThan(Math.min(...w2Trades.map((t) => t.entryMinute)))
+    expect(result.peakGrossNotionalMicros).toBeLessThanOrEqual((93_000n * USD * 15_000n) / 10_000n)
+    expect(result.skippedWaves).toEqual([])
+  })
+
+  test('enforces risk-v6 absolute dollar ceilings ($180k gross, $100k net) even at $100k equity', () => {
+    const upSymbols = ['COHR', 'AMD', 'TSLA'].map((sym) =>
+      makeSym(sym, 100, 103, 100, buildLinearBars(0, 389, 103, 104, 1_000_000n)),
+    )
+    const downSymbols = ['MRVL', 'MU', 'META'].map((sym) =>
+      makeSym(sym, 100, 103, 100, buildLinearBars(0, 389, 97, 96, 1_000_000n)),
+    )
+    const session: RecyclingSessionInput = {
+      sessionDate: '2026-10-01',
+      sessionLengthMinutes: 390,
+      openingEquityMicros: 100_000n * USD,
+      symbols: [...upSymbols, ...downSymbols],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(riskV6TwoWaveCapitalRecyclingPolicy, session, {
+      slippageBpsPerSide: 0,
+    })
+    expect(result.peakGrossNotionalMicros).toBeLessThanOrEqual(180_000n * USD)
+    expect(result.peakGrossNotionalMicros).toBeGreaterThan(150_000n * USD)
+    const w1Long = result.trades
+      .filter((t) => t.waveId === 'W1_MORNING_DRIFT' && t.side === 'LONG')
+      .reduce((acc, t) => acc + t.entryNotionalMicros, 0n)
+    const w1Short = result.trades
+      .filter((t) => t.waveId === 'W1_MORNING_DRIFT' && t.side === 'SHORT')
+      .reduce((acc, t) => acc + t.entryNotionalMicros, 0n)
+    const netAbs = w1Long >= w1Short ? w1Long - w1Short : w1Short - w1Long
+    expect(netAbs).toBeLessThanOrEqual(100_000n * USD)
+  })
+
+  test('skips Wave 2 cleanly and flattens by 205 on early-close half-days (210m)', () => {
+    const bars = buildLinearBars(0, 209, 102, 105)
+    const session: RecyclingSessionInput = {
+      sessionDate: '2026-11-27',
+      sessionLengthMinutes: 210,
+      openingEquityMicros: 93_000n * USD,
+      symbols: [makeSym('COHR', 100, 103, 100, bars)],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(v52TwoWaveCapitalRecyclingPolicy, session, {
+      slippageBpsPerSide: 2,
+    })
+    expect(result.flatMinute).toBe(205)
+    expect(result.skippedWaves).toContain('W2_POWER_HOUR_UNWIND')
+    expect(result.trades.every((t) => t.exitMinute <= 205)).toBe(true)
+  })
+
+  test('fills gap-through stops at adverse open and enforces zero lookahead on future mutations', () => {
+    const baseBars = buildLinearBars(0, 389, 102, 102)
+    baseBars.set(14, makeBar(102, 102.1, 101.9, 102, 100n))
+    const mutatedBars = buildLinearBars(0, 389, 102, 102)
+    mutatedBars.set(14, makeBar(102, 102.1, 101.9, 102, 100n))
+    // Mutate bar 15 (after signalMinute=14 for entry 15) volume dramatically
+    mutatedBars.set(15, makeBar(102, 102.1, 101.9, 102, 1n))
+    const baseExec = new Map(baseBars)
+    const mutExec = new Map(mutatedBars)
+    // Gap stop at minute 30 below stop (102 * 0.97 = 98.94 -> open 95)
+    baseExec.set(30, makeBar(95, 95.5, 94.5, 95, 100_000n))
+    mutExec.set(30, makeBar(95, 95.5, 94.5, 95, 100_000n))
+
+    const policy = {
+      ...v52MorningControlRecyclingPolicy,
+      waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15] }],
+    }
+    const r1 = simulateMultiWaveCapitalRecyclingSession(
+      policy,
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, baseBars, baseExec)],
+      },
+      { slippageBpsPerSide: 2 },
+    )
+    const r2 = simulateMultiWaveCapitalRecyclingSession(
+      policy,
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, mutatedBars, mutExec)],
+      },
+      { slippageBpsPerSide: 2 },
+    )
+    expect(r1.trades[0]?.shares).toBe(25n)
+    expect(r2.trades[0]?.shares).toBe(25n)
+    expect(r1.trades[0]?.exitReason).toBe('STOP_GAP')
+    expect(r1.trades[0]?.exitMinute).toBe(30)
+    expect(r1.trades[0]?.exitPriceMicros).toBeLessThan(95_000_000n)
+  })
+})
