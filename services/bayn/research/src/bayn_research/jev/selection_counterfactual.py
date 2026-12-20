@@ -1,8 +1,9 @@
 """Causal Jev selection & qualification counterfactual replay engine.
 
 Pure-stdlib, exact integer-microdollar implementation matching Bayn's v47/v49
-qualification, composite ranking, BE30 ratchet, post-stop cooldown, and Q4 2026
-equity regulatory fee arithmetic.
+per-proposal qualification (required ``judgmentSupported``/``judgmentRejection``
+from ``evaluateSupportedEntryProposals``), composite ranking, BE30 ratchet,
+post-stop cooldown, and Q4 2026 equity regulatory fee arithmetic.
 
 Strictly research/diagnostic only. Never executes orders or reads credentials.
 """
@@ -68,11 +69,9 @@ DATA_LIMITATIONS = (
     "Five sessions only (Dec 14-18, 2026): strictly in-sample operational diagnostics, no out-of-sample claims.",
     "Dec 14, 2026 is a partial v49 session (afternoon only, 18:28-20:54 UTC); Dec 14 morning is segregated under v47.",
     "Live-hold censorship: no entry decision cuts are recorded while the live Paper account held an open position.",
-    "Four v49 rows pass the composite score gate yet carry UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS from unserialized "
-    "verified-stop or deterministic target-obstruction checks.",
-    "Proposal-level qualification (judgmentSupported/judgmentRejection from evaluateSupportedEntryProposals) is "
-    "enforced when present; legacy multi-sibling rows with row rejection=None and missing proposal-level "
-    "qualification fail closed on ambiguity.",
+    "Per-proposal qualification (judgmentSupported and judgmentRejection from runtime evaluateSupportedEntryProposals) "
+    "is strictly required on every proposal across all protocols; missing or inconsistent qualification fields fail "
+    "closed.",
     "Post-entry open-through-target exits (TARGET_GAP) fill at bar.open_micros (favorable-gap limit execution, "
     "not capped at resting target) and free the slot on the open; intrabar bars opening strictly inside "
     "(stop, target) retain conservative stop-before-target ordering.",
@@ -335,12 +334,30 @@ class Proposal:
     reward_risk: float
     selected_row: bool
     rejection: str | None
+    judgment_supported: bool
+    judgment_rejection: str | None
     scores: ProposalScores
     ew_session_return_bps: float | None
     ew_15m_return_bps: float | None
     proposal_id: str = ""
-    judgment_supported: bool | None = None
-    judgment_rejection: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.judgment_supported, bool):
+            raise ValueError(
+                f"Expected boolean judgment_supported on {self.symbol} at {self.decided}, "
+                f"got {self.judgment_supported!r}"
+            )
+        if self.judgment_supported:
+            if self.judgment_rejection is not None:
+                raise ValueError(
+                    f"Supported proposal has non-null judgment_rejection={self.judgment_rejection!r} "
+                    f"on {self.symbol} at {self.decided}"
+                )
+        elif self.judgment_rejection not in VALID_JUDGMENT_REJECTIONS:
+            raise ValueError(
+                f"Unsupported proposal has invalid judgment_rejection={self.judgment_rejection!r} "
+                f"on {self.symbol} at {self.decided}"
+            )
 
     @property
     def v49_accepted(self) -> bool:
@@ -354,14 +371,10 @@ class Proposal:
         return self.scores.v49_score_pass if protocol == PROTOCOL_V49 else self.scores.v47_score_pass
 
     def accepted_for(self, protocol: str) -> bool:
-        if self.judgment_supported is not None:
-            return self.judgment_supported and self.score_pass_for(protocol)
-        return self.rejection is None and self.score_pass_for(protocol)
+        return self.judgment_supported and self.score_pass_for(protocol)
 
     def hidden_gate_rejected_for(self, protocol: str) -> bool:
-        if self.judgment_supported is not None:
-            return (not self.judgment_supported) and self.score_pass_for(protocol)
-        return self.rejection is not None and self.score_pass_for(protocol)
+        return (not self.judgment_supported) and self.score_pass_for(protocol)
 
 
 @dataclass(frozen=True)
@@ -648,48 +661,48 @@ def _build_proposal(
     proto = str(row["protocol"])
     has_js = "judgmentSupported" in p
     has_jr = "judgmentRejection" in p
-    if has_js != has_jr:
-        raise ValueError(f"Partial proposal qualification fields on {sym} at {row['decided']}")
-    js: bool | None = None
-    jr: str | None = None
-    if has_js:
-        raw_js = p["judgmentSupported"]
-        raw_jr = p["judgmentRejection"]
-        if not isinstance(raw_js, bool):
-            raise ValueError(f"Expected boolean judgmentSupported on {sym} at {row['decided']}, got {raw_js!r}")
-        js = raw_js
-        score_pass = scores.v49_score_pass if proto == PROTOCOL_V49 else scores.v47_score_pass
-        if js:
-            if raw_jr is not None:
+    if not has_js or not has_jr:
+        missing = [k for k, present in (("judgmentSupported", has_js), ("judgmentRejection", has_jr)) if not present]
+        raise ValueError(
+            f"Missing required proposal qualification field(s) {', '.join(missing)} on {sym} at {row['decided']}"
+        )
+    raw_js = p["judgmentSupported"]
+    raw_jr = p["judgmentRejection"]
+    if not isinstance(raw_js, bool):
+        raise ValueError(f"Expected boolean judgmentSupported on {sym} at {row['decided']}, got {raw_js!r}")
+    js = raw_js
+    score_pass = scores.v49_score_pass if proto == PROTOCOL_V49 else scores.v47_score_pass
+    if js:
+        if raw_jr is not None:
+            raise ValueError(
+                f"Supported proposal has non-null judgmentRejection={raw_jr!r} on {sym} at {row['decided']}"
+            )
+        if not score_pass:
+            raise ValueError(
+                f"Proposal judgmentSupported=True disagrees with failing {proto} score gate "
+                f"on {sym} at {row['decided']}"
+            )
+        jr: str | None = None
+    else:
+        if not isinstance(raw_jr, str) or raw_jr not in VALID_JUDGMENT_REJECTIONS:
+            raise ValueError(
+                f"Unsupported proposal has invalid judgmentRejection={raw_jr!r} on {sym} at {row['decided']}"
+            )
+        jr = raw_jr
+        if not score_pass:
+            expected_jr = _expected_score_rejection_reason(scores)
+            if jr != expected_jr:
                 raise ValueError(
-                    f"Supported proposal has non-null judgmentRejection={raw_jr!r} on {sym} at {row['decided']}"
-                )
-            if not score_pass:
-                raise ValueError(
-                    f"Proposal judgmentSupported=True disagrees with failing {proto} score gate "
+                    f"Proposal judgmentRejection={jr!r} disagrees with score gate reason {expected_jr!r} "
                     f"on {sym} at {row['decided']}"
                 )
-            jr = None
         else:
-            if not isinstance(raw_jr, str) or raw_jr not in VALID_JUDGMENT_REJECTIONS:
+            allowed_hidden = V49_HIDDEN_GATE_REJECTIONS if proto == PROTOCOL_V49 else V47_HIDDEN_GATE_REJECTIONS
+            if jr not in allowed_hidden:
                 raise ValueError(
-                    f"Unsupported proposal has invalid judgmentRejection={raw_jr!r} on {sym} at {row['decided']}"
+                    f"Score-passing unsupported proposal has invalid hidden-gate reason {jr!r} "
+                    f"for {proto} on {sym} at {row['decided']}"
                 )
-            jr = raw_jr
-            if not score_pass:
-                expected_jr = _expected_score_rejection_reason(scores)
-                if jr != expected_jr:
-                    raise ValueError(
-                        f"Proposal judgmentRejection={jr!r} disagrees with score gate reason {expected_jr!r} "
-                        f"on {sym} at {row['decided']}"
-                    )
-            else:
-                allowed_hidden = V49_HIDDEN_GATE_REJECTIONS if proto == PROTOCOL_V49 else V47_HIDDEN_GATE_REJECTIONS
-                if jr not in allowed_hidden:
-                    raise ValueError(
-                        f"Score-passing unsupported proposal has invalid hidden-gate reason {jr!r} "
-                        f"for {proto} on {sym} at {row['decided']}"
-                    )
 
     return Proposal(
         protocol=proto,
@@ -717,12 +730,12 @@ def _build_proposal(
         reward_risk=modeled_gain / modeled_loss,
         selected_row=bool(row["selected"]),
         rejection=None if row["rejection"] is None else str(row["rejection"]),
+        judgment_supported=js,
+        judgment_rejection=jr,
         scores=scores,
         ew_session_return_bps=ew_sess,
         ew_15m_return_bps=ew_15m,
         proposal_id=proposal_id,
-        judgment_supported=js,
-        judgment_rejection=jr,
     )
 
 
@@ -747,8 +760,6 @@ def load_decisions(
 
     tape_cache: dict[tuple[str, int, int, int], tuple[float | None, float | None]] = {}
     by_protocol: dict[str, list[Cut]] = collections.defaultdict(list)
-    saw_qualified = False
-    saw_unqualified = False
     for (proto, sess, decided), crows in sorted(grouped.items()):
         syms = [str(r["symbol"]) for r in crows]
         if len(syms) != len(set(syms)):
@@ -770,48 +781,22 @@ def load_decisions(
                         if prop.proposal_id in seen_cut_pids:
                             raise ValueError(f"Duplicate proposalId {prop.proposal_id} in cut {proto} {sess} {decided}")
                         seen_cut_pids.add(prop.proposal_id)
-                n_qual = sum(1 for prop in row_props if prop.judgment_supported is not None)
-                if 0 < n_qual < len(row_props):
-                    raise ValueError(f"Mixed proposal-level qualification within row on {r['symbol']} at {decided}")
-                if n_qual == len(row_props):
-                    saw_qualified = True
-                    any_supported = any(prop.judgment_supported for prop in row_props)
-                    if any_supported:
-                        if r["rejection"] is not None:
-                            raise ValueError(
-                                f"Row rejection={r['rejection']!r} disagrees with supported proposal "
-                                f"on {r['symbol']} at {decided}"
-                            )
-                    else:
-                        if r["rejection"] != "UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS":
-                            raise ValueError(
-                                f"All proposals unsupported on {r['symbol']} at {decided}, expected row rejection "
-                                f"'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS', got {r['rejection']!r}"
-                            )
-                        if r["selected"]:
-                            raise ValueError(
-                                f"Row selected=True disagrees with zero supported proposals "
-                                f"on {r['symbol']} at {decided}"
-                            )
-                else:
-                    saw_unqualified = True
-                    score_passing = [prop for prop in row_props if prop.score_pass_for(proto)]
-                    if r["rejection"] is None:
-                        if len(score_passing) == 0:
-                            raise ValueError(
-                                f"Row rejection=None disagrees with 0 score-passing proposals "
-                                f"on {r['symbol']} at {decided}"
-                            )
-                        if len(score_passing) > 1:
-                            raise ValueError(
-                                f"Ambiguous sibling proposal qualification on {r['symbol']} at {decided}: "
-                                f"{len(score_passing)} score-passing proposals with row rejection=None and "
-                                "missing proposal-level judgmentSupported"
-                            )
-                    elif r["selected"]:
+                any_supported = any(prop.judgment_supported for prop in row_props)
+                if any_supported:
+                    if r["rejection"] is not None:
                         raise ValueError(
-                            f"Row selected=True disagrees with row rejection={r['rejection']!r} "
+                            f"Row rejection={r['rejection']!r} disagrees with supported proposal "
                             f"on {r['symbol']} at {decided}"
+                        )
+                else:
+                    if r["rejection"] != "UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS":
+                        raise ValueError(
+                            f"All proposals unsupported on {r['symbol']} at {decided}, expected row rejection "
+                            f"'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS', got {r['rejection']!r}"
+                        )
+                    if r["selected"]:
+                        raise ValueError(
+                            f"Row selected=True disagrees with zero supported proposals on {r['symbol']} at {decided}"
                         )
                 props.extend(row_props)
             elif r["selected"]:
@@ -828,8 +813,6 @@ def load_decisions(
                 proposals=tuple(props),
             )
         )
-    if saw_qualified and saw_unqualified:
-        raise ValueError("Mixed proposal-level qualification coverage across decisions input")
     return digest, dict(by_protocol)
 
 
@@ -1185,7 +1168,7 @@ def build_policies(protocol: str) -> list[PolicySpec]:
         ),
         PolicySpec(
             "accepted_reproduced",
-            "Reproduced rejection==None & score gate + composite_rank",
+            "Reproduced proposal-level judgmentSupported & score gate + composite_rank",
             accepted_pred,
             cr_key,
         ),
@@ -2715,8 +2698,6 @@ def run_analysis(
         "bar_count": len(bars),
         "protocols": {k: len(v) for k, v in sorted(by_protocol.items())},
         "proposal_ids_present": bool(all_props_loaded) and all(bool(p.proposal_id) for p in all_props_loaded),
-        "proposal_qualification_present": bool(all_props_loaded)
-        and all(p.judgment_supported is not None for p in all_props_loaded),
     }
     if observed_tape is not None:
         inputs_meta["observed_sha256"] = observed_tape.sha256
@@ -2743,8 +2724,18 @@ def run_analysis(
 
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Causal Jev selection & qualification counterfactual replay")
-    parser.add_argument("--decisions", type=Path, required=True, help="Path to sanitized decisions.ndjson")
-    parser.add_argument("--decisions-sha256", type=str, default=None, help="Expected SHA-256 of decisions.ndjson")
+    parser.add_argument(
+        "--decisions",
+        type=Path,
+        required=True,
+        help="Path to sanitized decisions-qualified.ndjson with per-proposal judgmentSupported/judgmentRejection",
+    )
+    parser.add_argument(
+        "--decisions-sha256",
+        type=str,
+        default=None,
+        help="Expected SHA-256 of decisions-qualified.ndjson",
+    )
     parser.add_argument("--ohlcv", type=Path, required=True, help="Path to ohlcv.json")
     parser.add_argument("--ohlcv-sha256", type=str, default=None, help="Expected SHA-256 of ohlcv.json")
     parser.add_argument(

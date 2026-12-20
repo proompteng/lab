@@ -86,7 +86,7 @@ def _make_proposal(
     rejection: str | None = None,
     ew_sess: float | None = 25.0,
     proposal_id: str = "",
-    judgment_supported: bool | None = None,
+    judgment_supported: bool = True,
     judgment_rejection: str | None = None,
 ) -> Proposal:
     dec_m = _min_of(decided)
@@ -201,6 +201,8 @@ def _long_proposal_dict(
     stop_limit: float = 99.45,
     target: float = 100.50,
     shares: int = 100,
+    judgment_supported: bool = True,
+    judgment_rejection: str | None = None,
 ) -> dict:
     entry_m = round(entry * MICROS_PER_DOLLAR)
     stop_m = round(stop * MICROS_PER_DOLLAR)
@@ -219,6 +221,8 @@ def _long_proposal_dict(
         "stopLimitPriceMicros": str(stop_lim_m),
         "profitLimitPriceMicros": str(target_m),
         "maximumHoldingMinutes": 45,
+        "judgmentSupported": judgment_supported,
+        "judgmentRejection": judgment_rejection,
         "funding": {
             "maximumQuantityAtoms": str(shares * ATOMS_PER_SHARE),
             "maximumTargetWeight": 0.19,
@@ -555,7 +559,14 @@ def _write_synthetic_dataset(tmp_path: Path, *, mutate_future_ohlcv: bool = Fals
                     visual_status="READY",
                     proposals=[
                         _long_proposal_dict(
-                            sym, src_end_v49, entry=101.60, stop=100.50, stop_limit=100.45, target=102.30
+                            sym,
+                            src_end_v49,
+                            entry=101.60,
+                            stop=100.50,
+                            stop_limit=100.45,
+                            target=102.30,
+                            judgment_supported=False,
+                            judgment_rejection="OBJECTIVE_OBSTRUCTED",
                         )
                     ],
                     answers=_answers_dict(0.82, 0.62, 0.10),
@@ -579,7 +590,16 @@ def _write_synthetic_dataset(tmp_path: Path, *, mutate_future_ohlcv: bool = Fals
                     rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
                     visual_status="READY",
                     proposals=[
-                        _long_proposal_dict(sym, src_end_v47, entry=99.50, stop=98.50, stop_limit=98.45, target=100.20)
+                        _long_proposal_dict(
+                            sym,
+                            src_end_v47,
+                            entry=99.50,
+                            stop=98.50,
+                            stop_limit=98.45,
+                            target=100.20,
+                            judgment_supported=False,
+                            judgment_rejection="JUDGMENT_UNCERTAIN",
+                        )
                     ],
                     answers=_answers_dict(0.75, 0.68, 0.10),
                 )
@@ -677,8 +697,8 @@ def test_exact_bootstrap_loso_oracle_and_cli(tmp_path: Path) -> None:
     assert report["schema_version"] == "bayn.jev-selection-counterfactual-report.v1"
     assert PROTOCOL_V49 in report["cohorts"]
     assert PROTOCOL_V47 in report["cohorts"]
-    assert len(report["limitations"]) == 8
-    assert any("judgmentSupported/judgmentRejection" in msg for msg in report["limitations"])
+    assert len(report["limitations"]) == 7
+    assert any("strictly required" in msg and "judgmentSupported" in msg for msg in report["limitations"])
     assert any("TARGET_GAP" in msg and "bar.open_micros" in msg for msg in report["limitations"])
     assert report["cohorts"][PROTOCOL_V49]["reproduction"]["matched_cuts"] == 1
     assert report["evidence_classification"]["is_simulated_proxy"] is True
@@ -696,6 +716,8 @@ def _short_proposal_dict(
     stop_limit: float = 100.55,
     target: float = 99.50,
     shares: int = 100,
+    judgment_supported: bool = True,
+    judgment_rejection: str | None = None,
 ) -> dict:
     entry_m = round(entry * MICROS_PER_DOLLAR)
     stop_m = round(stop * MICROS_PER_DOLLAR)
@@ -714,6 +736,8 @@ def _short_proposal_dict(
         "stopLimitPriceMicros": str(stop_lim_m),
         "profitLimitPriceMicros": str(target_m),
         "maximumHoldingMinutes": 45,
+        "judgmentSupported": judgment_supported,
+        "judgmentRejection": judgment_rejection,
         "funding": {
             "maximumQuantityAtoms": str(shares * ATOMS_PER_SHARE),
             "maximumTargetWeight": 0.19,
@@ -1088,6 +1112,8 @@ def test_five_codex_review_regressions() -> None:
         setup_noul=0.75,
         stop_noul=0.68,
         rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+        judgment_supported=False,
+        judgment_rejection="JUDGMENT_UNCERTAIN",
     )
     bars_v47 = {
         ("AAPL", p_v47.entry_min): _make_bar("AAPL", p_v47.entry_min, 100.00, 100.10, 99.90, 100.05),
@@ -1890,7 +1916,7 @@ def test_proposal_level_qualification_siblings_and_tiebreaks(tmp_path: Path) -> 
 
     report = run_analysis(dec_path, ohlcv_path, observed_path=obs_path)
     assert report["inputs"]["proposal_ids_present"] is True
-    assert report["inputs"]["proposal_qualification_present"] is True
+    assert "proposal_qualification_present" not in report["inputs"]
 
     v49 = report["cohorts"][PROTOCOL_V49]
     repro = v49["reproduction"]
@@ -1974,37 +2000,174 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
         return p
 
-    base_a = {
-        **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
-        "proposalId": "0" * 64,
-    }
-    base_b = {
-        **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60, shares=100),
-        "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
-        "proposalId": "f" * 64,
-    }
+    def _strip_qual(prop: dict) -> dict:
+        return {k: v for k, v in prop.items() if k not in ("judgmentSupported", "judgmentRejection")}
+
+    base_a = _strip_qual(
+        {
+            **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
+            "proposalId": "0" * 64,
+        }
+    )
+    base_b = _strip_qual(
+        {
+            **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60, shares=100),
+            "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
+            "proposalId": "f" * 64,
+        }
+    )
     pass_ans = _two_setup_answers(sr_setup=0.90, sr_stop=0.70, bb_setup=0.80, bb_stop=0.65)
     sr_fail_ans = _two_setup_answers(sr_setup=0.20, sr_stop=0.70, bb_setup=0.80, bb_stop=0.65)
 
-    # 1. Ambiguous legacy multi-sibling row (rejection=None, 2 score-passing, no judgmentSupported)
-    with pytest.raises(ValueError, match="Ambiguous sibling proposal qualification"):
-        load_decisions(_write_cut("ambig_legacy", proposals=[base_a, base_b], answers=pass_ans), bars, universe)
+    # 0. Direct Proposal(...) constructor invariants enforce required qualification contract
+    with pytest.raises(ValueError, match="boolean judgment_supported"):
+        _make_proposal(judgment_supported=1, judgment_rejection=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-null judgment_rejection"):
+        _make_proposal(judgment_supported=True, judgment_rejection="OBJECTIVE_OBSTRUCTED")
+    with pytest.raises(ValueError, match="invalid judgment_rejection"):
+        _make_proposal(judgment_supported=False, judgment_rejection=None)
+    with pytest.raises(ValueError, match="invalid judgment_rejection"):
+        _make_proposal(judgment_supported=False, judgment_rejection="BAD_REASON")
 
-    # 2. Partial qualification fields
-    with pytest.raises(ValueError, match="Partial proposal qualification"):
+    # 1. Missing BOTH qualification fields on a single proposal (selected & unselected rows)
+    with pytest.raises(
+        ValueError, match=r"Missing required proposal qualification field\(s\) judgmentSupported, judgmentRejection"
+    ):
+        load_decisions(_write_cut("missing_both_selected", proposals=[base_a], answers=pass_ans), bars, universe)
+    with pytest.raises(
+        ValueError, match=r"Missing required proposal qualification field\(s\) judgmentSupported, judgmentRejection"
+    ):
+        load_decisions(
+            _write_cut(
+                "missing_both_unselected",
+                proposals=[base_a],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+
+    # 2. Missing fields in unselected rows (even when selected AAPL is fully qualified)
+    for case_name, nvda_prop, nvda_rej in (
+        (
+            "unselected_missing_both_null_rej",
+            _strip_qual(
+                {
+                    **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
+                    "proposalId": "d" * 64,
+                }
+            ),
+            None,
+        ),
+        (
+            "unselected_missing_both_unsupp_rej",
+            _strip_qual(
+                {
+                    **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
+                    "proposalId": "d" * 64,
+                }
+            ),
+            "UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+        ),
+        (
+            "unselected_missing_js",
+            {
+                k: v
+                for k, v in {
+                    **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
+                    "proposalId": "d" * 64,
+                }.items()
+                if k != "judgmentSupported"
+            },
+            None,
+        ),
+        (
+            "unselected_missing_jr",
+            {
+                k: v
+                for k, v in {
+                    **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
+                    "proposalId": "d" * 64,
+                }.items()
+                if k != "judgmentRejection"
+            },
+            None,
+        ),
+    ):
+        nvda_row = _make_raw_row(
+            protocol=PROTOCOL_V49,
+            session="2026-12-16",
+            decided=dec,
+            symbol="NVDA",
+            selected=False,
+            rejection=nvda_rej,
+            visual_status="READY",
+            proposals=[nvda_prop],
+            answers=_answers_dict(0.85, 0.70),
+        )
+        with pytest.raises(ValueError, match="Missing required proposal qualification"):
+            load_decisions(
+                _write_cut(
+                    case_name,
+                    proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}],
+                    answers=pass_ans,
+                    extra_ready_row=nvda_row,
+                ),
+                bars,
+                universe,
+            )
+
+    # 3. Sibling ambiguity (all legacy multi-sibling patterns MUST fail closed — no legacy fallback)
+    with pytest.raises(ValueError, match="Missing required proposal qualification"):
+        load_decisions(
+            _write_cut("ambig_legacy_two_pass", proposals=[base_a, base_b], answers=pass_ans), bars, universe
+        )
+    with pytest.raises(ValueError, match="Missing required proposal qualification"):
+        load_decisions(
+            _write_cut(
+                "ambig_legacy_all_rej",
+                proposals=[base_a, base_b],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="Missing required proposal qualification"):
+        load_decisions(
+            _write_cut("ambig_legacy_one_pass", proposals=[base_a, base_b], answers=sr_fail_ans), bars, universe
+        )
+
+    # 4. Partial fields on a single proposal
+    with pytest.raises(ValueError, match="Missing required proposal qualification field\\(s\\) judgmentRejection"):
         load_decisions(
             _write_cut("partial_js", proposals=[{**base_a, "judgmentSupported": True}], answers=pass_ans),
             bars,
             universe,
         )
-    with pytest.raises(ValueError, match="Partial proposal qualification"):
+    with pytest.raises(ValueError, match="Missing required proposal qualification field\\(s\\) judgmentSupported"):
         load_decisions(
             _write_cut("partial_jr", proposals=[{**base_a, "judgmentRejection": None}], answers=pass_ans),
             bars,
             universe,
         )
 
-    # 3. Type & enum mismatches
+    # 5. Mixed coverage within the same row (one sibling qualified, one missing both fields)
+    with pytest.raises(ValueError, match="Missing required proposal qualification"):
+        load_decisions(
+            _write_cut(
+                "mixed_within_row",
+                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}, base_b],
+                answers=pass_ans,
+            ),
+            bars,
+            universe,
+        )
+
+    # 6. Type & enum mismatches
     with pytest.raises(ValueError, match="boolean judgmentSupported"):
         load_decisions(
             _write_cut(
@@ -2050,7 +2213,7 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
             universe,
         )
 
-    # 4. Score-gate disagreements
+    # 7. Score-gate disagreements
     with pytest.raises(ValueError, match="disagrees with failing"):
         load_decisions(
             _write_cut(
@@ -2109,7 +2272,7 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
             universe,
         )
 
-    # 5. Row-level disagreements
+    # 8. Row-level disagreements
     with pytest.raises(ValueError, match="disagrees with supported proposal"):
         load_decisions(
             _write_cut(
@@ -2147,36 +2310,7 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
             universe,
         )
 
-    # 6. Mixed coverage across rows in the same file
-    nvda_unqual = _make_raw_row(
-        protocol=PROTOCOL_V49,
-        session="2026-12-16",
-        decided=dec,
-        symbol="NVDA",
-        selected=False,
-        rejection=None,
-        visual_status="READY",
-        proposals=[
-            {
-                **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
-                "proposalId": "d" * 64,
-            }
-        ],
-        answers=_answers_dict(0.85, 0.70),
-    )
-    with pytest.raises(ValueError, match="Mixed proposal-level qualification coverage"):
-        load_decisions(
-            _write_cut(
-                "mixed_rows",
-                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}],
-                answers=pass_ans,
-                extra_ready_row=nvda_unqual,
-            ),
-            bars,
-            universe,
-        )
-
-    # 7. Duplicate proposalId within a cut
+    # 9. Duplicate proposalId within a cut
     with pytest.raises(ValueError, match="Duplicate proposalId"):
         load_decisions(
             _write_cut(
@@ -2190,22 +2324,3 @@ def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: P
             bars,
             universe,
         )
-
-    # Unambiguous legacy contrasts load cleanly
-    _, legacy_one_pass = load_decisions(
-        _write_cut("legacy_one_pass", proposals=[base_a, base_b], answers=sr_fail_ans), bars, universe
-    )
-    assert len(legacy_one_pass[PROTOCOL_V49][0].proposals) == 2
-
-    _, legacy_all_rej = load_decisions(
-        _write_cut(
-            "legacy_all_rej",
-            proposals=[base_a, base_b],
-            answers=pass_ans,
-            rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
-            selected=False,
-        ),
-        bars,
-        universe,
-    )
-    assert len(legacy_all_rej[PROTOCOL_V49][0].proposals) == 2
