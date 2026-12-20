@@ -20,6 +20,7 @@ import {
   type TradeAnchoredEntryDecision,
 } from './trade-anchored-entry'
 import { jevMaximumEntryAskMicros } from './entry-economics'
+import { evaluateEquityNetEconomicsAtQuantity } from './proposal-net-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { jevMarketForCycle, jevCycleCandidates } from './markets'
@@ -756,6 +757,41 @@ export const compileJevEntry = (
     } else {
       maximumBuyQuantityAtoms = { ...(yield* maximumFundedBuyQuantities(buySizingInput)) }
       maximumSellQuantityAtoms = yield* maximumFundedSellQuantities(sellSizingInput)
+    }
+
+    if (!isIntradayAlpha && isJevProtocolV52(protocol)) {
+      for (const symbol of symbols) {
+        if (instrumentMarket(symbol) !== MarketKind.Equity) continue
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined) continue
+        const short = isShortExitPlan(plan)
+        const compiledQtyAtoms = BigInt(
+          short ? (maximumSellQuantityAtoms[symbol] ?? '0') : (maximumBuyQuantityAtoms[symbol] ?? '0'),
+        )
+        if (compiledQtyAtoms <= 0n || compiledQtyAtoms >= BigInt(plan.maximumQuantityAtoms)) continue
+        const entryLimitMicros = short
+          ? BigInt(plan.levels.minimumEntryPriceMicros)
+          : BigInt(plan.levels.maximumEntryPriceMicros)
+        const truncatedEcon = yield* evaluateEquityNetEconomicsAtQuantity({
+          protocol,
+          symbol,
+          side: short ? 'SHORT' : 'LONG',
+          feeAt: plan.levels.sourceEndAt,
+          entryLimitMicros,
+          stopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+          stopLimitPriceMicros: BigInt(plan.levels.stopLimitPriceMicros),
+          profitLimitPriceMicros: BigInt(plan.levels.profitLimitPriceMicros),
+          quantityAtoms: compiledQtyAtoms,
+        })
+        if (truncatedEcon === null || truncatedEcon.modeledGainMicros <= 0n) {
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: `Jev target ${symbol} truncated execution quantity fails positive net reward after fees`,
+              readiness: DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
+        }
+      }
     }
 
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}

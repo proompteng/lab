@@ -160,6 +160,17 @@ export const floor50TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterP
   excludedModeledRewardRiskMaxExclusiveBps: 5_000,
 })
 
+/**
+ * Full unity reward-to-risk floor variant (`modeled net reward >= modeled loss`, `RR >= 1.0`).
+ * Preserves breakdown exclusion, 90% short displayed bid-depth coverage, and 15m post-stop cooldown.
+ * Retained as a schema-validated, hash-pinned research/shadow preset without altering frozen v46-v52 policies.
+ */
+export const floor100TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...timedCooldownIntradayAlphaFilterPolicy,
+  excludedModeledRewardRiskMinInclusiveBps: 0,
+  excludedModeledRewardRiskMaxExclusiveBps: 10_000,
+})
+
 export const v51TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
   ...timedCooldownIntradayAlphaFilterPolicy,
   minimumModeledRewardRiskBps: 500,
@@ -195,6 +206,7 @@ export const IntradayAlphaFilterCandidateSchema = Schema.Struct({
   setup: Schema.Enum(IntradayAlphaSetup),
   modeledGainMicros: PositiveMicrosSchema,
   modeledLossMicros: PositiveMicrosSchema,
+  executableStopModeledLossMicros: Schema.optionalKey(PositiveMicrosSchema),
   plannedTargetQuantityAtoms: PositiveMicrosSchema,
   displayedBidQuantityAtoms: UnsignedMicrosSchema,
   referencePriceMicros: Schema.optionalKey(PositiveMicrosSchema),
@@ -383,6 +395,7 @@ export const evaluateSetupEligibilityGate = (input: {
 export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   readonly modeledGainMicros: bigint
   readonly modeledLossMicros: bigint
+  readonly executableStopModeledLossMicros?: bigint | undefined
   readonly minimumModeledRewardRiskBps?: number | undefined
   readonly minimumTargetDistanceBps?: number | undefined
   readonly wideStopMinimumRewardRiskGate?: WideStopMinimumRewardRiskGate | undefined
@@ -419,7 +432,11 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
       excludedMaxExclusiveBps: defaultIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
     }
   }
-  if (input.modeledGainMicros <= 0n || input.modeledLossMicros <= 0n) {
+  if (
+    input.modeledGainMicros <= 0n ||
+    input.modeledLossMicros <= 0n ||
+    (input.executableStopModeledLossMicros !== undefined && input.executableStopModeledLossMicros <= 0n)
+  ) {
     return {
       admitted: false,
       rejectionReason: IntradayAlphaFilterRejectionReason.InvalidCandidate,
@@ -431,6 +448,14 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   }
   const scaledGain = input.modeledGainMicros * BPS_SCALE
   const modeledRewardRiskBpsFloor = scaledGain / input.modeledLossMicros
+  // Apply executable protective stop-limit loss strictly to monotone lower-bound floors.
+  // Never widen the denominator of a non-monotone [minBps, maxBps) dead-zone (minBps > 0),
+  // which would shift excluded dead-zone losers down into the admitted < minBps region.
+  const floorLossMicros =
+    input.executableStopModeledLossMicros !== undefined &&
+    input.executableStopModeledLossMicros > input.modeledLossMicros
+      ? input.executableStopModeledLossMicros
+      : input.modeledLossMicros
   if (minTargetBps !== undefined) {
     const ref = input.referencePriceMicros
     const targetDist = input.targetDistanceMicros
@@ -469,7 +494,7 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
       }
     }
     const isWideStop = stopDist * BPS_SCALE >= ref * BigInt(wideStopGate.stopDistanceAtLeastBps)
-    if (isWideStop && scaledGain < input.modeledLossMicros * BigInt(wideStopGate.minimumRewardRiskBps)) {
+    if (isWideStop && scaledGain < floorLossMicros * BigInt(wideStopGate.minimumRewardRiskBps)) {
       return {
         admitted: false,
         rejectionReason: IntradayAlphaFilterRejectionReason.WideStopRewardRiskTooLow,
@@ -480,7 +505,7 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
       }
     }
   }
-  if (minFloorBps !== undefined && scaledGain < input.modeledLossMicros * BigInt(minFloorBps)) {
+  if (minFloorBps !== undefined && scaledGain < floorLossMicros * BigInt(minFloorBps)) {
     return {
       admitted: false,
       rejectionReason: IntradayAlphaFilterRejectionReason.ModeledRewardRiskBelowMinimum,
@@ -491,7 +516,9 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
     }
   }
   const inDeadZone =
-    scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps)
+    minBps === 0
+      ? scaledGain < floorLossMicros * BigInt(maxBps)
+      : scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps)
   return {
     admitted: !inDeadZone,
     rejectionReason: inDeadZone ? IntradayAlphaFilterRejectionReason.ModeledRewardRiskInDeadZone : null,
@@ -606,6 +633,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
   (candidate: {
     readonly modeledGainMicros: bigint
     readonly modeledLossMicros: bigint
+    readonly executableStopModeledLossMicros?: bigint | undefined
     readonly plannedTargetQuantityAtoms: bigint
     readonly displayedBidQuantityAtoms: bigint
     readonly referencePriceMicros?: bigint | undefined
@@ -639,6 +667,7 @@ export const prepareIntradayAlphaFilterEvaluator = (
       if (
         candidate.modeledGainMicros <= 0n ||
         candidate.modeledLossMicros <= 0n ||
+        (candidate.executableStopModeledLossMicros !== undefined && candidate.executableStopModeledLossMicros <= 0n) ||
         candidate.plannedTargetQuantityAtoms <= 0n ||
         candidate.displayedBidQuantityAtoms < 0n
       ) {
@@ -653,6 +682,9 @@ export const prepareIntradayAlphaFilterEvaluator = (
       const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
         modeledGainMicros: candidate.modeledGainMicros,
         modeledLossMicros: candidate.modeledLossMicros,
+        ...(candidate.executableStopModeledLossMicros === undefined
+          ? {}
+          : { executableStopModeledLossMicros: candidate.executableStopModeledLossMicros }),
         ...(policy.minimumModeledRewardRiskBps === undefined
           ? {}
           : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),
@@ -710,6 +742,9 @@ export const evaluateIntradayAlphaFilter = (
     const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
       modeledGainMicros: BigInt(candidate.modeledGainMicros),
       modeledLossMicros: BigInt(candidate.modeledLossMicros),
+      ...(candidate.executableStopModeledLossMicros === undefined
+        ? {}
+        : { executableStopModeledLossMicros: BigInt(candidate.executableStopModeledLossMicros) }),
       ...(policy.minimumModeledRewardRiskBps === undefined
         ? {}
         : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),

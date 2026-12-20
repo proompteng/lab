@@ -189,6 +189,8 @@ export const v52EquityPolicyHash = Result.getOrThrow(
     filter: v52TimedCooldownIntradayAlphaFilterPolicy,
     targetExtensionMultiplierBps: v52TargetExtensionMultiplierBps,
     rewardRiskStopLimitSlippageBps: 5,
+    rewardRiskGeometry: 'executable-entry-limit-and-20bp-wide-stop-collar.v1',
+    cappedQuantityNetEconomics: 'pre-ranking-and-compile-net-positive.v1',
     ranking: 'composite-rank-capped-2r-ev.v1',
     chartAnchors: 'v52-trade-anchored-wick-in-box-base-clip.v1',
     exit: {

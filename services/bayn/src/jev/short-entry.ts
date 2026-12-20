@@ -8,7 +8,12 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
+import {
+  hasShortBidDepthGateProtocol,
+  hasCompositeEntryProtocol,
+  isJevProtocolV52,
+  usesTimedAlphaFilter,
+} from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -141,6 +146,7 @@ export const isShortPayoffFunded = (
     readonly referencePriceMicros: bigint
     readonly stopDistanceMicros: bigint
     readonly targetDistanceMicros: bigint
+    readonly executableStopModeledLossMicros?: bigint
   },
 ): boolean =>
   stopPnlMicros < 0n &&
@@ -282,12 +288,14 @@ const evaluateShortProposalFunding = (input: {
         ? stopPnl
         : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
+    const executableEntryMicros = BigInt(economics.minimumEntryPriceMicros)
     if (
       stopPnl >= 0n ||
       !isShortPayoffFunded(protocol, targetPnl, rrStopPnl, {
-        referencePriceMicros: askMicros,
-        stopDistanceMicros: stop - askMicros,
-        targetDistanceMicros: askMicros - target,
+        referencePriceMicros: executableEntryMicros,
+        stopDistanceMicros: stop - executableEntryMicros,
+        targetDistanceMicros: executableEntryMicros - target,
+        ...(isJevProtocolV52(protocol) ? { executableStopModeledLossMicros: -stopPnl } : {}),
       })
     )
       return null
@@ -350,7 +358,7 @@ export const mayHaveFundableShortSource = (input: {
     if (composite) {
       const up = (price: bigint) => quantizeInstrumentPriceMicros(input.chart.symbol, price + 1n, 'UP')
       const stops = new Set(prices.map((price) => up(price.high)))
-      const targets = [...new Set(prices.map((price) => up(price.low)))].sort((a, b) => Number(a - b))
+      const targets = [...new Set(prices.map((price) => up(price.low)))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       for (const stop of stops) {
         // For a fixed stop, net reward falls as the cover price rises. Test the largest reward
         // first. Only a dead-zone rejection can recover at a nearer, still profitable support.
@@ -457,6 +465,7 @@ type ShortOptInEvaluatorContext = {
 type ShortAlphaEvaluator = (candidate: {
   readonly modeledGainMicros: bigint
   readonly modeledLossMicros: bigint
+  readonly executableStopModeledLossMicros?: bigint | undefined
   readonly plannedTargetQuantityAtoms: bigint
   readonly displayedBidQuantityAtoms: bigint
   readonly referencePriceMicros?: bigint | undefined
@@ -671,11 +680,12 @@ const makeShortOptInProposalEvaluator = (input: ShortOptInEvaluatorContext) => {
         const alphaDecision = yield* evaluateAlpha({
           modeledGainMicros: targetPnl,
           modeledLossMicros: -rrStopPnl,
+          ...(isJevProtocolV52(protocol) ? { executableStopModeledLossMicros: -stopPnl } : {}),
           plannedTargetQuantityAtoms: quantityAtoms,
           displayedBidQuantityAtoms: input.displayedBidQuantityAtoms,
-          referencePriceMicros: plannedEntryPrice,
-          stopDistanceMicros: stop - plannedEntryPrice,
-          targetDistanceMicros: plannedEntryPrice - target,
+          referencePriceMicros: minimumEntryPrice,
+          stopDistanceMicros: stop - minimumEntryPrice,
+          targetDistanceMicros: minimumEntryPrice - target,
         })
         if (!alphaDecision.admitted)
           return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone

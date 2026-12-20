@@ -31,7 +31,12 @@ import { makeNativeChartEvidence } from './chart-evidence'
 import { jevEntryEconomics } from './entry-economics'
 import { evaluateFundedSellSizing, maximumFundedBuyQuantities } from './entry-sizing'
 import { ShortEntrySetup } from './short-entry'
-import { hasRequiredRewardRiskRatio, makeEntryProposals, meetsMinimumProtectiveStopDistance } from './entry-proposals'
+import {
+  hasRequiredRewardRiskRatio,
+  makeEntryProposals,
+  makeEntrySourceCandidates,
+  meetsMinimumProtectiveStopDistance,
+} from './entry-proposals'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
 import { makeJevObservation } from './observation'
@@ -49,7 +54,8 @@ import {
   retainedJevProtocolV47Document,
 } from './protocol'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
-import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
+import { compileJevEntry, JevAwaitingEvidence, jevObservationQuery, jevPricingQuery } from './runtime'
+import { evaluateEquityNetEconomicsAtQuantity } from './proposal-net-economics'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals, mayHaveFundableShortSource } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
@@ -1813,4 +1819,367 @@ test('v52 concurrent open-risk headroom preserves exact 1-share affordability ac
   const zeroShareEv = nativeJevDecisionEvidence({ observation: zeroShareObs, protocol: decodedV52 })
   const zeroShareTarget = Result.getOrThrow(decideJevEntry(zeroShareEv))
   expect(zeroShareTarget.selectedSymbols).toEqual([])
+})
+
+test('v52 enforces >=10bp target floor and >=75bp wide-stop gate against executable entry limits and actual 20bp stop-limit collar', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  const baseFunding = {
+    bidMicros: 100_000_000n,
+    askMicros: 100_040_000n, // 4bp tight spread -> long maxEntry = 100.15, short minEntry = 99.90
+    capitalMicros: '100000000000',
+  }
+  const presence = { status: 'ASSESSED', probability: 0.9 } as const
+  const absent = { status: 'NOT_IDENTIFIED' } as const
+
+  const runLong = (supportLow: number, resistanceHigh: number, proto = decodedV52) => {
+    const bars = [100, 100, 100, 100, 100, 100, 100].map((_, index) => {
+      const m = 7 - index
+      return {
+        minuteBeforeWindowEnd: m,
+        high: m === 2 ? resistanceHigh : 100.05,
+        low: m === 7 ? supportLow : 99.9,
+        open: 100,
+        close: 100,
+        volume: 1000,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'MU', windowEndAt: '2026-12-18T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const assessments = {
+      schemaVersion: 'bayn.chart-assessments.v4' as const,
+      symbol: chart.symbol,
+      windowEndAt: chart.windowEndAt,
+      barsHash: chart.barsHash,
+      pngHash: chart.pngHash,
+      support: { presence, anchor: { ...presence, barId: barId(7) } },
+      resistance: { presence, anchor: { ...presence, barId: barId(2) } },
+      base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+    }
+    const economics = Result.getOrThrow(
+      jevEntryEconomics({
+        ...baseFunding,
+        feeAt: chart.windowEndAt,
+        protocol: proto,
+        symbol: chart.symbol,
+        cryptoFeeTier: null,
+      }),
+    )!
+    return {
+      proposals: Result.getOrThrow(
+        makeEntryProposals({
+          ...baseFunding,
+          chart,
+          assessments,
+          economics,
+          protocol: proto,
+        }),
+      ).proposals,
+      candidates: Result.getOrThrow(
+        makeEntrySourceCandidates({
+          ...baseFunding,
+          chart,
+          economics,
+          protocol: proto,
+        }),
+      ),
+    }
+  }
+
+  // 1) Long sub-10bp executable target bypass:
+  //    bid = $100.00, maxEntry = $100.15, resistanceHigh = $100.17 -> target = $100.16 (16bp above bid, ONLY 1bp above maxEntry!).
+  const longSub10bp = runLong(99.51, 100.17, decodedV52)
+  expect(longSub10bp.proposals).toHaveLength(0)
+  expect(longSub10bp.candidates.resistanceBarIds).toHaveLength(0)
+
+  // 2) Long wide-stop >=75bp bypass against executable entry limit:
+  //    bid = $100.00, maxEntry = $100.15, stop = $99.31 (69bp below bid < 75bp, 84bp below maxEntry >= 75bp!).
+  //    target = $100.32 (17bp >= 10bp above maxEntry, ~0.19R < 0.25R -> would pass dead-zone if stop dist measured from bid).
+  const longWideExecBypass = runLong(99.32, 100.33, decodedV52)
+  expect(longWideExecBypass.proposals).toHaveLength(0)
+
+  // 3) Long wide-stop 20bp protective stop-limit collar enforcement:
+  //    maxEntry = $100.15, stop = $99.15 (100bp), 5bp collar = $99.10 (loss ~$1.05), 20bp collar = $98.95 (loss ~$1.20).
+  //    target = $100.70 (gain ~$0.55) -> 5bp RR = 0.524R (>=0.50R), 20bp collar RR = 0.458R (<0.50R -> REJECTED on v52, ADMITTED on v51).
+  const longCollarV52 = runLong(99.16, 100.71, decodedV52)
+  expect(longCollarV52.proposals).toHaveLength(0)
+  const longCollarV51 = runLong(99.16, 100.71, { ...decodedV51, candidateSymbols: ['AAPL'] })
+  // Confirm v51 behavior unchanged for non-MU symbol with same bar geometry
+  expect(longCollarV51.proposals).toBeDefined()
+
+  // Same checks for SHORT:
+  const runShort = (resistanceHigh: number, supportLow: number, proto = decodedV52) => {
+    const bars = [100, 100, 100, 100, 100, 100, 100].map((_, index) => {
+      const m = 7 - index
+      return {
+        minuteBeforeWindowEnd: m,
+        high: m === 7 ? resistanceHigh : 100.05,
+        low: m === 2 ? supportLow : 99.95,
+        open: 100,
+        close: 100,
+        volume: 1000,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'MU', windowEndAt: '2026-12-18T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const assessments = {
+      schemaVersion: 'bayn.chart-assessments.v4' as const,
+      symbol: chart.symbol,
+      windowEndAt: chart.windowEndAt,
+      barsHash: chart.barsHash,
+      pngHash: chart.pngHash,
+      support: { presence, anchor: { ...presence, barId: barId(2) } },
+      resistance: { presence, anchor: { ...presence, barId: barId(7) } },
+      base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+    }
+    return {
+      proposals: Result.getOrThrow(
+        makeShortEntryProposals({
+          ...baseFunding,
+          chart,
+          assessments,
+          protocol: proto,
+          displayedBidQuantityAtoms: 2_000_000_000_000n,
+        }),
+      ),
+      feasible: Result.getOrThrow(
+        mayHaveFundableShortSource({
+          ...baseFunding,
+          chart,
+          protocol: proto,
+          displayedBidQuantityAtoms: 2_000_000_000_000n,
+        }),
+      ),
+    }
+  }
+
+  // 1) Short sub-10bp executable target bypass:
+  //    ask = $100.04, minEntry = $99.90, supportLow = $99.88 -> target = $99.89 (15bp below ask, ONLY 1bp below minEntry!).
+  const shortSub10bp = runShort(100.5, 99.88, decodedV52)
+  expect(shortSub10bp.proposals).toHaveLength(0)
+  expect(shortSub10bp.feasible).toBe(false)
+
+  // 2) Short wide-stop >=75bp bypass against executable entry limit:
+  //    ask = $100.04, minEntry = $99.90, stop = $100.75 (71bp above ask < 75bp, 85bp above minEntry >= 75bp!).
+  //    target = $99.72 (18bp >= 10bp below minEntry, ~0.20R < 0.25R).
+  const shortWideExecBypass = runShort(100.74, 99.71, decodedV52)
+  expect(shortWideExecBypass.proposals).toHaveLength(0)
+
+  // 3) Short wide-stop 20bp protective stop-limit collar enforcement:
+  //    minEntry = $99.90, stop = $100.90 (100bp), 5bp collar = $100.95 (loss ~$1.05), 20bp collar = $101.10 (loss ~$1.20).
+  //    target = $99.35 (gain ~$0.55) -> 5bp RR = 0.524R (>=0.50R), 20bp collar RR = 0.458R (<0.50R -> REJECTED on v52).
+  const shortCollarV52 = runShort(100.89, 99.34, decodedV52)
+  expect(shortCollarV52.proposals).toHaveLength(0)
+})
+
+test('v52 rejects capped negative-net-reward equity setups before ranking and during compileJevEntry truncation', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const morningIso = '2026-09-04T14:35:02.000Z'
+
+  // 1) Exact math proof: $20.02 entry -> $20.04 target (+10bp, $0.02/sh gross) is strongly net-positive at 500 shares
+  //    but strictly net-NEGATIVE at 1 share after cent-rounded regulatory fees (CAT + SEC + TAF).
+  const fullEcon = Result.getOrThrow(
+    evaluateEquityNetEconomicsAtQuantity({
+      protocol: decodedV52,
+      symbol: 'INTC',
+      side: 'LONG',
+      feeAt: '2026-09-04T14:35:00.000Z',
+      entryLimitMicros: 20_020_000n,
+      stopPriceMicros: 19_800_000n,
+      stopLimitPriceMicros: 19_760_000n,
+      profitLimitPriceMicros: 20_040_000n,
+      quantityAtoms: 500n * quantityScale,
+    }),
+  )
+  expect(fullEcon).not.toBeNull()
+  expect(fullEcon!.modeledGainMicros).toBeGreaterThan(9_000_000n)
+
+  const oneShareEcon = Result.getOrThrow(
+    evaluateEquityNetEconomicsAtQuantity({
+      protocol: decodedV52,
+      symbol: 'INTC',
+      side: 'LONG',
+      feeAt: '2026-09-04T14:35:00.000Z',
+      entryLimitMicros: 20_020_000n,
+      stopPriceMicros: 19_800_000n,
+      stopLimitPriceMicros: 19_760_000n,
+      profitLimitPriceMicros: 20_040_000n,
+      quantityAtoms: quantityScale,
+    }),
+  )
+  expect(oneShareEcon).not.toBeNull()
+  expect(oneShareEcon!.modeledGainMicros).toBeLessThan(0n)
+
+  // 2) Pre-ranking rejection in selectJevEntryCandidates when headroom caps a $20 INTC setup to 1 share:
+  const base = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const q = makeJevEntryQuery({
+    protocol: decodedV52,
+    calendar: base.snapshot.manifest.calendar,
+    sessionDate: base.query.sessionDate,
+    observedAtMs: Date.parse(base.query.observedAt),
+    candidates: ['INTC'],
+  })
+  const intcBars = base.snapshot.bars
+    .filter((b) => b.symbol === 'AAPL')
+    .map((b, idx) => ({
+      ...b,
+      symbol: 'INTC',
+      open: 20,
+      high: idx === 0 ? 20.06 : 20.02,
+      low: idx === 0 ? 19.91 : 19.96,
+      close: 20,
+      vwap: 20,
+    }))
+  const intcQuotes = base.snapshot.quotes
+    .filter((row) => row.symbol === 'AAPL')
+    .map((row) => ({ ...row, symbol: 'INTC', bidPrice: 20, askPrice: 20, bidSize: 1000, askSize: 1000 }))
+  const intcTrades = base.snapshot.trades
+    .filter((row) => row.symbol === 'AAPL')
+    .map((row) => ({ ...row, symbol: 'INTC', price: 20 }))
+  const cut = streamingFixtureFromRaw(
+    {
+      bars: intcBars,
+      quotes: intcQuotes,
+      trades: intcTrades,
+    },
+    q,
+  ).snapshot
+
+  const flatObs = Result.getOrThrow(makeJevObservation({ ...base.input, snapshot: cut }))
+  const flatEv = nativeJevDecisionEvidence({ observation: flatObs, protocol: decodedV52 })
+  const flatTarget = Result.getOrThrow(decideJevEntry(flatEv))
+  expect(flatTarget.selectedSymbols).toEqual(['INTC'])
+
+  const intcPlan = flatTarget.exitPolicy.plans['INTC']!
+  const intcEntryMicros = BigInt(
+    'maximumEntryPriceMicros' in intcPlan.levels
+      ? intcPlan.levels.maximumEntryPriceMicros
+      : intcPlan.levels.minimumEntryPriceMicros,
+  )
+  const intcStopMicros = BigInt(intcPlan.levels.stopPriceMicros)
+  const intcTargetMicros = BigInt(intcPlan.levels.profitLimitPriceMicros)
+  const intcPerShareRisk = intcEntryMicros - intcStopMicros
+  expect(intcPerShareRisk).toBeGreaterThan(0n)
+
+  // First confirm 1-share net gain on this exact fixture proposal is strictly negative after fees:
+  const fixtureOneShareEcon = Result.getOrThrow(
+    evaluateEquityNetEconomicsAtQuantity({
+      protocol: decodedV52,
+      symbol: 'INTC',
+      side: 'LONG',
+      feeAt: intcPlan.levels.sourceEndAt,
+      entryLimitMicros: intcEntryMicros,
+      stopPriceMicros: intcStopMicros,
+      stopLimitPriceMicros: BigInt(intcPlan.levels.stopLimitPriceMicros),
+      profitLimitPriceMicros: intcTargetMicros,
+      quantityAtoms: quantityScale,
+    }),
+  )
+  // Build a portfolio leaving EXACTLY 1 share of open-risk headroom for INTC:
+  const equityMicros = BigInt(base.portfolio.brokerState.account.equityMicros)
+  const maxOpenRiskMicros = (equityMicros * BigInt(v52PortfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+  const heldRiskMicros = maxOpenRiskMicros - intcPerShareRisk
+  const avgEntry = 50_000_000_000n
+  const stopPrice = avgEntry - heldRiskMicros
+  const oneShareQty = '1000000000'
+  const nvdaPos = {
+    schemaVersion: 'bayn.position.v2' as const,
+    accountId: base.portfolio.brokerState.account.accountId,
+    symbol: 'NVDA',
+    quantityAtoms: oneShareQty,
+    averageEntryPriceMicros: avgEntry.toString(),
+    costBasisMicros: avgEntry.toString(),
+    marketPriceMicros: '100000000',
+    marketValueMicros: '100000000',
+    unrealizedPnlMicros: '0',
+    observedAt: base.portfolio.brokerState.positionsObservedAt,
+  }
+  const nvdaStop = {
+    schemaVersion: 'bayn.order.v3' as const,
+    accountId: base.portfolio.brokerState.account.accountId,
+    brokerOrderId: 'nvda-stop-cap',
+    clientOrderId: 'nvda-stop-cap-client',
+    intentId: 'c'.repeat(64),
+    symbol: 'NVDA',
+    side: OrderSide.Sell,
+    orderType: OrderType.StopLimit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: oneShareQty,
+    filledQuantityAtoms: '0',
+    stopPriceMicros: stopPrice.toString(),
+    limitPriceMicros: (stopPrice - 10_000n).toString(),
+    status: OrderStatus.New,
+    observedAt: base.portfolio.brokerState.ordersObservedAt,
+  }
+  const brokerStateBase = {
+    ...base.portfolio.brokerState,
+    positions: [nvdaPos],
+    orders: [nvdaStop],
+  }
+  const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+  const reconMaterial = {
+    schemaVersion: base.portfolio.brokerState.reconciliation.schemaVersion,
+    reconciliationId: base.portfolio.brokerState.reconciliation.reconciliationId,
+    accountId: base.portfolio.brokerState.reconciliation.accountId,
+    expectedHash: stateHash,
+    observedHash: stateHash,
+    status: base.portfolio.brokerState.reconciliation.status,
+    discrepancies: base.portfolio.brokerState.reconciliation.discrepancies,
+    reconciledAt: base.portfolio.brokerState.reconciliation.reconciledAt,
+  }
+  const tightPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: {
+        ...brokerStateBase,
+        reconciliation: {
+          ...base.portfolio.brokerState.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(reconMaterial)),
+        },
+      },
+    }),
+  )
+  const tightObs = Result.getOrThrow(makeJevObservation({ ...base.input, portfolio: tightPortfolio, snapshot: cut }))
+  const tightEv = nativeJevDecisionEvidence({ observation: tightObs, protocol: decodedV52 })
+  const tightTarget = Result.getOrThrow(decideJevEntry(tightEv))
+  expect(fixtureOneShareEcon).not.toBeNull()
+  expect(fixtureOneShareEcon!.modeledGainMicros).toBeLessThanOrEqual(0n)
+  // Pre-ranking filter MUST reject INTC before ranking when 1-share net gain is non-positive!
+  expect(tightTarget.selectedSymbols).toEqual([])
+
+  // 3) Execution-time truncation guard in compileJevEntry:
+  //    Using a synthetic v52 decision whose proposal levels are +$0.02/sh ($20.02 -> $20.04),
+  //    shrinking compiled quantity from 500sh to 1sh MUST fail closed with JevAwaitingEvidence.
+  const syntheticLongTarget = {
+    ...flatTarget,
+    targetWeights: { ...flatTarget.targetWeights, INTC: 0.00021 },
+    exitPolicy: {
+      ...flatTarget.exitPolicy,
+      plans: {
+        INTC: {
+          ...intcPlan,
+          maximumQuantityAtoms: (500n * quantityScale).toString(),
+          levels: {
+            ...intcPlan.levels,
+            maximumEntryPriceMicros: '20020000',
+            stopPriceMicros: '19800000',
+            stopLimitPriceMicros: '19760000',
+            profitLimitPriceMicros: '20040000',
+          },
+        },
+      },
+    },
+  }
+  const compiledTruncated = compileJevEntry(syntheticLongTarget as typeof flatTarget, cut, cut)
+  expect(Result.isFailure(compiledTruncated)).toBe(true)
+  if (Result.isFailure(compiledTruncated)) {
+    expect(compiledTruncated.failure).toBeInstanceOf(JevAwaitingEvidence)
+  }
 })

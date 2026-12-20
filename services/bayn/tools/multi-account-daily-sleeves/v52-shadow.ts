@@ -10,6 +10,7 @@ import { candidateJevProtocolV52Document, candidateJevProtocolV52Identity } from
 import { shortCoverCostMicros } from '@/src/jev/short-entry'
 import {
   equityAlphaFilterPolicyForProtocol,
+  protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
   v52CandidateSymbols,
   v52EntryCutoffMinutesBeforeClose,
@@ -28,6 +29,7 @@ export type V52ShadowGate = (typeof gates)[number]
 const v52CandidateSet = new Set<string>(v52CandidateSymbols)
 const controlPrograms = [jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
 const rrSlippageBps = rewardRiskStopLimitSlippageBps(candidateJevProtocolV52Document)
+const execStopSlippageBps = protectiveStopLimitSlippageBps(candidateJevProtocolV52Document)
 const alphaFilterPolicy = equityAlphaFilterPolicyForProtocol(candidateJevProtocolV52Document)
 
 const rule = {
@@ -43,6 +45,7 @@ const rule = {
   excludedRewardRiskMinInclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
   excludedRewardRiskMaxExclusiveBps: alphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
   rewardRiskStopLimitSlippageBps: rrSlippageBps,
+  protectiveStopLimitSlippageBps: execStopSlippageBps,
   entryCutoffMinutesBeforeClose: v52EntryCutoffMinutesBeforeClose,
   candidateSymbols: v52CandidateSymbols,
   morningWindow: {
@@ -117,7 +120,11 @@ const evaluateModeledRewardRiskPayoffs = (input: {
   readonly stopMicros: bigint
   readonly targetMicros: bigint
   readonly feeAt: string
-}): { readonly modeledGainMicros: bigint; readonly modeledLossMicros: bigint } | null => {
+}): {
+  readonly modeledGainMicros: bigint
+  readonly modeledLossMicros: bigint
+  readonly executableStopModeledLossMicros: bigint
+} | null => {
   const { symbol, side, quantityAtoms, entryLimitMicros, stopMicros, targetMicros, feeAt } = input
   if (quantityAtoms <= 0n || entryLimitMicros <= 0n || stopMicros <= 0n || targetMicros <= 0n) return null
   const notionalMicros = (entryLimitMicros * quantityAtoms + quantityScale - 1n) / quantityScale
@@ -134,9 +141,16 @@ const evaluateModeledRewardRiskPayoffs = (input: {
       (stopMicros * BigInt(10_000 - rrSlippageBps) + 9_999n) / 10_000n,
       'UP',
     )
+    const execStopLimit = quantizeInstrumentPriceMicros(
+      symbol,
+      (stopMicros * BigInt(10_000 - execStopSlippageBps) + 9_999n) / 10_000n,
+      'UP',
+    )
     if (
       rrStopLimit <= 0n ||
       rrStopLimit > stopMicros ||
+      execStopLimit <= 0n ||
+      execStopLimit > stopMicros ||
       stopMicros >= entryLimitMicros ||
       targetMicros <= entryLimitMicros
     )
@@ -148,6 +162,16 @@ const evaluateModeledRewardRiskPayoffs = (input: {
       quantityAtoms,
       limitPriceMicros: rrStopLimit,
     })
+    const execStopValue =
+      execStopLimit === rrStopLimit
+        ? stopValue
+        : jevExitLimitValue({
+            protocol: candidateJevProtocolV52Document,
+            feeAt,
+            symbol,
+            quantityAtoms,
+            limitPriceMicros: execStopLimit,
+          })
     const targetValue = jevExitLimitValue({
       protocol: candidateJevProtocolV52Document,
       feeAt,
@@ -155,15 +179,23 @@ const evaluateModeledRewardRiskPayoffs = (input: {
       quantityAtoms,
       limitPriceMicros: targetMicros,
     })
-    if (Result.isFailure(entryFees) || Result.isFailure(stopValue) || Result.isFailure(targetValue)) return null
+    if (
+      Result.isFailure(entryFees) ||
+      Result.isFailure(stopValue) ||
+      Result.isFailure(execStopValue) ||
+      Result.isFailure(targetValue)
+    )
+      return null
     const acquisitionCostMicros = notionalMicros + entryFees.success.cashMicros
-    if (stopValue.success.conservativeNetMicros <= 0n) return null
+    if (stopValue.success.conservativeNetMicros <= 0n || execStopValue.success.conservativeNetMicros <= 0n) return null
     const modeledGainMicros = targetValue.success.conservativeNetMicros - acquisitionCostMicros
     const modeledLossMicros = acquisitionCostMicros - stopValue.success.conservativeNetMicros
-    if (modeledGainMicros <= 0n || modeledLossMicros <= 0n) return null
+    const executableStopModeledLossMicros = acquisitionCostMicros - execStopValue.success.conservativeNetMicros
+    if (modeledGainMicros <= 0n || modeledLossMicros <= 0n || executableStopModeledLossMicros <= 0n) return null
     return {
       modeledGainMicros,
       modeledLossMicros,
+      executableStopModeledLossMicros,
     }
   }
 
@@ -179,7 +211,18 @@ const evaluateModeledRewardRiskPayoffs = (input: {
     (stopMicros * BigInt(10_000 + rrSlippageBps)) / 10_000n,
     'DOWN',
   )
-  if (targetMicros >= entryLimitMicros || stopMicros <= entryLimitMicros || rrStopLimit < stopMicros) return null
+  const execStopLimit = quantizeInstrumentPriceMicros(
+    symbol,
+    (stopMicros * BigInt(10_000 + execStopSlippageBps)) / 10_000n,
+    'DOWN',
+  )
+  if (
+    targetMicros >= entryLimitMicros ||
+    stopMicros <= entryLimitMicros ||
+    rrStopLimit < stopMicros ||
+    execStopLimit < stopMicros
+  )
+    return null
   const stopCover = shortCoverCostMicros({
     protocol: candidateJevProtocolV52Document,
     symbol,
@@ -187,6 +230,16 @@ const evaluateModeledRewardRiskPayoffs = (input: {
     quantityAtoms,
     priceMicros: rrStopLimit,
   })
+  const execStopCover =
+    execStopLimit === rrStopLimit
+      ? stopCover
+      : shortCoverCostMicros({
+          protocol: candidateJevProtocolV52Document,
+          symbol,
+          feeAt,
+          quantityAtoms,
+          priceMicros: execStopLimit,
+        })
   const targetCover = shortCoverCostMicros({
     protocol: candidateJevProtocolV52Document,
     symbol,
@@ -194,15 +247,23 @@ const evaluateModeledRewardRiskPayoffs = (input: {
     quantityAtoms,
     priceMicros: targetMicros,
   })
-  if (Result.isFailure(entryFees) || Result.isFailure(stopCover) || Result.isFailure(targetCover)) return null
+  if (
+    Result.isFailure(entryFees) ||
+    Result.isFailure(stopCover) ||
+    Result.isFailure(execStopCover) ||
+    Result.isFailure(targetCover)
+  )
+    return null
   const proceeds = notionalMicros - entryFees.success.cashMicros
   if (proceeds <= 0n) return null
   const modeledGainMicros = proceeds - targetCover.success
   const modeledLossMicros = stopCover.success - proceeds
-  if (modeledGainMicros <= 0n || modeledLossMicros <= 0n) return null
+  const executableStopModeledLossMicros = execStopCover.success - proceeds
+  if (modeledGainMicros <= 0n || modeledLossMicros <= 0n || executableStopModeledLossMicros <= 0n) return null
   return {
     modeledGainMicros,
     modeledLossMicros,
+    executableStopModeledLossMicros,
   }
 }
 
@@ -317,6 +378,7 @@ export const measureV52Shadow = (
           !evaluateModeledRewardRiskDeadZoneGate({
             modeledGainMicros: payoffs.modeledGainMicros,
             modeledLossMicros: payoffs.modeledLossMicros,
+            executableStopModeledLossMicros: payoffs.executableStopModeledLossMicros,
             ...(alphaFilterPolicy.minimumModeledRewardRiskBps === undefined
               ? {}
               : { minimumModeledRewardRiskBps: alphaFilterPolicy.minimumModeledRewardRiskBps }),

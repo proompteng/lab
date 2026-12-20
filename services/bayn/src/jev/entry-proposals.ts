@@ -8,7 +8,7 @@ import {
   rewardRiskStopLimitSlippageBps,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
-import { usesTimedAlphaFilter } from './protocol-features'
+import { isJevProtocolV52, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
@@ -170,6 +170,7 @@ export const hasRequiredRewardRiskRatio = (
     readonly referencePriceMicros: bigint
     readonly stopDistanceMicros: bigint
     readonly targetDistanceMicros: bigint
+    readonly executableStopModeledLossMicros?: bigint
   },
 ): boolean => {
   if (usesTimedAlphaFilter(protocol)) {
@@ -240,6 +241,7 @@ const fundProposalPrices = (input: ProposalFundingInput) =>
         : yield* jevExitLimitValue({ ...liquidation, limitPriceMicros: rrStopLimit })
     const rewardRiskModeledLoss = acquisition - rrStopValue.conservativeNetMicros
     const modeledGain = targetValue.conservativeNetMicros - acquisition
+    const executableEntryMicros = BigInt(economics.maximumEntryPriceMicros)
     if (
       stopValue.conservativeNetMicros <= 0n ||
       modeledLoss <= 0n ||
@@ -247,9 +249,10 @@ const fundProposalPrices = (input: ProposalFundingInput) =>
       rewardRiskModeledLoss <= 0n ||
       modeledGain <= 0n ||
       !hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, rewardRiskModeledLoss, 'long', {
-        referencePriceMicros: bidMicros,
-        stopDistanceMicros: bidMicros - stop,
-        targetDistanceMicros: target - bidMicros,
+        referencePriceMicros: executableEntryMicros,
+        stopDistanceMicros: executableEntryMicros - stop,
+        targetDistanceMicros: target - executableEntryMicros,
+        ...(isJevProtocolV52(protocol) ? { executableStopModeledLossMicros: modeledLoss } : {}),
       })
     )
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
@@ -750,6 +753,7 @@ const completeOptInTargetFunding = (
   alphaEvaluator?: (candidate: {
     readonly modeledGainMicros: bigint
     readonly modeledLossMicros: bigint
+    readonly executableStopModeledLossMicros?: bigint | undefined
     readonly plannedTargetQuantityAtoms: bigint
     readonly displayedBidQuantityAtoms: bigint
     readonly referencePriceMicros?: bigint | undefined
@@ -779,8 +783,9 @@ const completeOptInTargetFunding = (
     if (modeledGain <= 0n) {
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded, targetTooLow: true } as const
     }
-    const stopDistanceMicros = stopFunding.plannedEntryMicros - stopFunding.stopPriceMicros
-    const targetDistanceMicros = target - stopFunding.plannedEntryMicros
+    const executableEntryMicros = stopFunding.maximumEntryPriceMicros
+    const stopDistanceMicros = executableEntryMicros - stopFunding.stopPriceMicros
+    const targetDistanceMicros = target - executableEntryMicros
     const crypto = instrumentMarket(symbol) === MarketKind.Crypto
     if (usesTimedAlphaFilter(protocol) && !crypto) {
       const evaluateAlpha =
@@ -799,9 +804,10 @@ const completeOptInTargetFunding = (
       const alphaDecision = yield* evaluateAlpha({
         modeledGainMicros: modeledGain,
         modeledLossMicros: stopFunding.rewardRiskModeledLoss,
+        ...(isJevProtocolV52(protocol) ? { executableStopModeledLossMicros: stopFunding.modeledLoss } : {}),
         plannedTargetQuantityAtoms: stopFunding.maximumQuantityAtoms,
         displayedBidQuantityAtoms: 0n,
-        referencePriceMicros: stopFunding.plannedEntryMicros,
+        referencePriceMicros: executableEntryMicros,
         stopDistanceMicros,
         targetDistanceMicros,
       })
@@ -848,6 +854,7 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
     (candidate: {
       readonly modeledGainMicros: bigint
       readonly modeledLossMicros: bigint
+      readonly executableStopModeledLossMicros?: bigint | undefined
       readonly plannedTargetQuantityAtoms: bigint
       readonly displayedBidQuantityAtoms: bigint
       readonly referencePriceMicros?: bigint | undefined

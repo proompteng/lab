@@ -18,6 +18,7 @@ import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
 import { OrderStatus, OrderType } from '../execution/contracts'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { quantityScale } from '../quantity'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
@@ -45,11 +46,14 @@ import {
 import { JevCandidatePlanStatus } from './batch'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevExitLimitValue } from './liquidation-economics'
+import { evaluateModeledRewardRiskDeadZoneGate } from './intraday-alpha-filter'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { evaluateEquityNetEconomicsAtQuantity } from './proposal-net-economics'
 import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
 import {
+  equityAlphaFilterPolicyForProtocol,
   targetExtensionMultiplierBpsForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
   v52PortfolioRiskPolicy,
@@ -471,11 +475,11 @@ export const selectJevEntryCandidates = (
           ? maxPortfolioGrossMicros - heldGrossMicros
           : 0n
         : 0n
-    const headroomForCandidate = (
+    const headroomSharesForCandidate = (
       direction: 'LONG' | 'SHORT',
       proposal: (typeof eligible)[number]['proposal'],
-    ): number => {
-      if (!v52Concurrent || equityMicros <= 0n) return 1
+    ): { readonly allowedShares: bigint; readonly entryPriceMicros: bigint } => {
+      if (!v52Concurrent || equityMicros <= 0n) return { allowedShares: 0n, entryPriceMicros: 0n }
       const netHeadroomMicros =
         direction === 'LONG'
           ? maxPortfolioNetMicros > heldNetMicros
@@ -485,7 +489,7 @@ export const selectJevEntryCandidates = (
             ? maxPortfolioNetMicros + heldNetMicros
             : 0n
       const exposureHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
-      if (exposureHeadroomMicros <= 0n) return 0
+      if (exposureHeadroomMicros <= 0n) return { allowedShares: 0n, entryPriceMicros: 0n }
       const levels = nativeEntryProposalExitPlan(proposal).levels
       const entryPriceMicros =
         'minimumEntryPriceMicros' in levels
@@ -495,11 +499,15 @@ export const selectJevEntryCandidates = (
       const perShareRiskMicros = isShortEntryProposal(proposal)
         ? stopPriceMicros - entryPriceMicros
         : entryPriceMicros - stopPriceMicros
-      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return { allowedShares: 0n, entryPriceMicros: 0n }
       const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
       const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
       const allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
-      if (allowedShares < 1n) return 0
+      return { allowedShares: allowedShares >= 1n ? allowedShares : 0n, entryPriceMicros }
+    }
+    const weightForAllowedShares = (allowedShares: bigint, entryPriceMicros: bigint): number => {
+      if (!v52Concurrent || equityMicros <= 0n) return 1
+      if (allowedShares < 1n || entryPriceMicros <= 0n) return 0
       const targetNotionalMicros = allowedShares * entryPriceMicros
       // Ceiling in billionths preserves exact whole-share affordability (including 1-share edge cases)
       // while guarding strictly below (allowedShares + 1) * entryPriceMicros so rounding never grants an extra share.
@@ -510,18 +518,78 @@ export const selectJevEntryCandidates = (
         reconstructedCeil < (allowedShares + 1n) * entryPriceMicros ? ceilBillionths : floorBillionths
       return Number(weightBillionths) / Number(WEIGHT_SCALE)
     }
-    const filteredEligible = v52Concurrent
-      ? eligible.filter((candidate) => {
-          if (heldSymbols.has(candidate.symbol)) return false
-          const direction = isShortEntryProposal(candidate.proposal) ? 'SHORT' : 'LONG'
-          const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
-          if (cluster !== undefined) {
-            const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
-            if (existingCount >= v52PortfolioRiskPolicy.maxSameDirectionPerCluster) return false
+    const v52FilterPolicy = v52Concurrent ? equityAlphaFilterPolicyForProtocol(observation.protocol) : undefined
+    const filteredEligible: (typeof eligible)[number][] = []
+    if (v52Concurrent && v52FilterPolicy !== undefined) {
+      for (const candidate of eligible) {
+        if (heldSymbols.has(candidate.symbol)) continue
+        const direction = isShortEntryProposal(candidate.proposal) ? 'SHORT' : 'LONG'
+        const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
+        if (cluster !== undefined) {
+          const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
+          if (existingCount >= v52PortfolioRiskPolicy.maxSameDirectionPerCluster) continue
+        }
+        if (equityMicros <= 0n) {
+          filteredEligible.push(candidate)
+          continue
+        }
+        const { allowedShares, entryPriceMicros } = headroomSharesForCandidate(direction, candidate.proposal)
+        if (allowedShares < 1n || entryPriceMicros <= 0n) continue
+        const proposalShares = BigInt(candidate.proposal.funding.maximumQuantityAtoms) / quantityScale
+        const cappedShares = allowedShares < proposalShares ? allowedShares : proposalShares
+        if (cappedShares < 1n) continue
+        if (cappedShares < proposalShares) {
+          const cappedEcon = yield* evaluateEquityNetEconomicsAtQuantity({
+            protocol: observation.protocol,
+            symbol: candidate.symbol,
+            side: direction,
+            feeAt: candidate.proposal.sourceEndAt,
+            entryLimitMicros: entryPriceMicros,
+            stopPriceMicros: BigInt(candidate.proposal.stopPriceMicros),
+            stopLimitPriceMicros: BigInt(candidate.proposal.stopLimitPriceMicros),
+            profitLimitPriceMicros: BigInt(candidate.proposal.profitLimitPriceMicros),
+            quantityAtoms: cappedShares * quantityScale,
+          })
+          if (
+            cappedEcon === null ||
+            cappedEcon.modeledGainMicros <= 0n ||
+            cappedEcon.modeledLossMicros <= 0n ||
+            cappedEcon.rewardRiskModeledLossMicros <= 0n
+          ) {
+            continue
           }
-          return headroomForCandidate(direction, candidate.proposal) > 0
-        })
-      : eligible
+          const rrGate = evaluateModeledRewardRiskDeadZoneGate({
+            modeledGainMicros: cappedEcon.modeledGainMicros,
+            modeledLossMicros: cappedEcon.rewardRiskModeledLossMicros,
+            executableStopModeledLossMicros: cappedEcon.modeledLossMicros,
+            ...(v52FilterPolicy.minimumModeledRewardRiskBps === undefined
+              ? {}
+              : { minimumModeledRewardRiskBps: v52FilterPolicy.minimumModeledRewardRiskBps }),
+            ...(v52FilterPolicy.minimumTargetDistanceBps === undefined
+              ? {}
+              : { minimumTargetDistanceBps: v52FilterPolicy.minimumTargetDistanceBps }),
+            ...(v52FilterPolicy.wideStopMinimumRewardRiskGate === undefined
+              ? {}
+              : { wideStopMinimumRewardRiskGate: v52FilterPolicy.wideStopMinimumRewardRiskGate }),
+            referencePriceMicros: cappedEcon.referencePriceMicros,
+            stopDistanceMicros: cappedEcon.stopDistanceMicros,
+            targetDistanceMicros: cappedEcon.targetDistanceMicros,
+            excludedMinInclusiveBps: v52FilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: v52FilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+          })
+          if (!rrGate.admitted) continue
+          filteredEligible.push({
+            ...candidate,
+            modeledGainMicros: cappedEcon.modeledGainMicros,
+            modeledLossMicros: cappedEcon.modeledLossMicros,
+          })
+          continue
+        }
+        filteredEligible.push(candidate)
+      }
+    } else {
+      filteredEligible.push(...eligible)
+    }
     // In v52 concurrent disjoint mode, each autonomous cycle owns one symbol (enabling native per-cycle
     // BE20, jev-exit-target.v5, and residual stop recovery), while up to 4 disjoint cycles run concurrently.
     const perCycleLimit = v52Concurrent ? 1 : observation.protocol.maximumPositions
@@ -537,8 +605,9 @@ export const selectJevEntryCandidates = (
           Result.map((exitPlan) => {
             const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
             const rawWeight = proposal.funding.maximumTargetWeight
+            const headroom = headroomSharesForCandidate(direction, proposal)
             const cappedWeight = v52Concurrent
-              ? Math.min(rawWeight, headroomForCandidate(direction, proposal))
+              ? Math.min(rawWeight, weightForAllowedShares(headroom.allowedShares, headroom.entryPriceMicros))
               : rawWeight
             return {
               symbol,
