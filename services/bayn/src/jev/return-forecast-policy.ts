@@ -40,7 +40,10 @@ const isUniqueClusters = (clusters: readonly JevReturnForecastCluster[]): boolea
 export const JevReturnForecastPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-return-forecast-policy.v1'),
   volatilityLookbackDays: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
-  multiDayReversalEndLagDays: PositiveIntegerSchema.check(Schema.isGreaterThanOrEqualTo(2), Schema.isLessThanOrEqualTo(60)),
+  multiDayReversalEndLagDays: PositiveIntegerSchema.check(
+    Schema.isGreaterThanOrEqualTo(2),
+    Schema.isLessThanOrEqualTo(60),
+  ),
   entryDecisionMinute: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(120)),
   entryFillDelayMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(30)),
   exitMinutesBeforeClose: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
@@ -183,7 +186,9 @@ export const hashJevReturnForecastPolicy = (input: unknown): Result.Result<strin
   decodeJevReturnForecastPolicy(input).pipe(
     Result.flatMap((policy) =>
       canonicalHashV1Result(policy).pipe(
-        Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Jev return forecast policy', cause })),
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash Jev return forecast policy', cause }),
+        ),
       ),
     ),
   )
@@ -356,7 +361,12 @@ export const evaluateSectorMatchedReturnForecast = (
     }
 
     const scores: JevReturnForecastFactorScore[] = []
-    const selectedPairs: Array<{ readonly symbol: string; readonly cluster: JevReturnForecastCluster; readonly side: JevReturnForecastSide; readonly compositeScore: number }> = []
+    const selectedPairs: Array<{
+      readonly symbol: string
+      readonly cluster: JevReturnForecastCluster
+      readonly side: JevReturnForecastSide
+      readonly compositeScore: number
+    }> = []
 
     for (const cluster of policy.activeClusters) {
       const items = grouped.get(cluster) ?? []
@@ -485,7 +495,9 @@ export const evaluateSectorMatchedReturnForecast = (
     }
 
     const decisionHash = yield* canonicalHashV1Result(material).pipe(
-      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Jev return forecast decision', cause })),
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Unable to hash Jev return forecast decision', cause }),
+      ),
     )
 
     return Object.freeze({

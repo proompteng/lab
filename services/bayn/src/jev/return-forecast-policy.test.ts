@@ -27,7 +27,12 @@ const makeSymbolInput = (
     readonly vol?: number
     readonly omitBarZero?: boolean
     readonly includeFutureBars?: boolean
-    readonly extraBars?: readonly { readonly minute: number; readonly open: number; readonly close: number; readonly volume: number }[]
+    readonly extraBars?: readonly {
+      readonly minute: number
+      readonly open: number
+      readonly close: number
+      readonly volume: number
+    }[]
   } = {},
 ): JevReturnForecastSymbolInput => {
   const prevGap = opts.prevGap ?? 0
