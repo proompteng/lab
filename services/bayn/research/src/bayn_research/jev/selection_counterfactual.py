@@ -304,6 +304,7 @@ class Proposal:
     scores: ProposalScores
     ew_session_return_bps: float | None
     ew_15m_return_bps: float | None
+    proposal_id: str = ""
 
     @property
     def v49_accepted(self) -> bool:
@@ -312,6 +313,15 @@ class Proposal:
     @property
     def hidden_gate_rejected(self) -> bool:
         return self.rejection is not None and self.scores.v49_score_pass
+
+    def score_pass_for(self, protocol: str) -> bool:
+        return self.scores.v49_score_pass if protocol == PROTOCOL_V49 else self.scores.v47_score_pass
+
+    def accepted_for(self, protocol: str) -> bool:
+        return self.rejection is None and self.score_pass_for(protocol)
+
+    def hidden_gate_rejected_for(self, protocol: str) -> bool:
+        return self.rejection is not None and self.score_pass_for(protocol)
 
 
 @dataclass(frozen=True)
@@ -576,6 +586,14 @@ def _build_proposal(
         raise ValueError(f"Proposal present without Jev answers on {sym} at {row['decided']}")
     scores = _parse_proposal_scores(answers, setup)
 
+    raw_pid = p.get("proposalId")
+    if raw_pid is None:
+        proposal_id = ""
+    else:
+        proposal_id = str(raw_pid)
+        if len(proposal_id) != 64 or any(ch not in "0123456789abcdef" for ch in proposal_id):
+            raise ValueError(f"Invalid proposalId on {sym} at {row['decided']}: {proposal_id!r}")
+
     return Proposal(
         protocol=str(row["protocol"]),
         session=str(row["session"]),
@@ -605,6 +623,7 @@ def _build_proposal(
         scores=scores,
         ew_session_return_bps=ew_sess,
         ew_15m_return_bps=ew_15m,
+        proposal_id=proposal_id,
     )
 
 
@@ -668,7 +687,8 @@ def load_decisions(
 def tie_break_key(p: Proposal, primary_desc: float | int) -> tuple[Any, ...]:
     """Exact tie-break matching ``compareSupportedEntryCandidates`` in ``src/jev/decision.ts``."""
     structural_support = min(p.scores.setup_noul, p.scores.stop_noul)
-    return (-primary_desc, -structural_support, p.modeled_loss_micros, p.symbol, p.setup)
+    final_tie = p.proposal_id if p.proposal_id else p.setup
+    return (-primary_desc, -structural_support, p.modeled_loss_micros, p.symbol, final_tie)
 
 
 def ev_proxy_score(p: Proposal) -> float:
@@ -826,8 +846,8 @@ def simulate_proposal(
             break
 
         if proposal.side == "LONG":
-            # 1. Open gap through stop (post-entry bars only)
-            if not is_entry_bar and bar.open_micros <= cur_stop:
+            # 1. Open gap through stop (active on entry bar too — never assign an impossible stop fill above open)
+            if bar.open_micros <= cur_stop:
                 exit_px = min(bar.open_micros, cur_stop)
                 gap_through_limit = bar.open_micros < cur_stop_limit
                 exit_min = m
@@ -852,7 +872,7 @@ def simulate_proposal(
                     cur_stop, cur_stop_limit, armed = _be30_update(fill_px, "LONG", cur_stop, cur_stop_limit)
                     be30_armed = be30_armed or armed
         else:
-            if not is_entry_bar and bar.open_micros >= cur_stop:
+            if bar.open_micros >= cur_stop:
                 exit_px = max(bar.open_micros, cur_stop)
                 gap_through_limit = bar.open_micros > cur_stop_limit
                 exit_min = m
@@ -1087,6 +1107,21 @@ def _breakeven_bps(net0_micros: int, turnover_micros: int) -> float | None:
     return round((net0_micros * BPS_SCALE) / turnover_micros, 3)
 
 
+INCOMPLETE_PRICING_STATUSES = frozenset({"UNPRICED_MISSING_BAR", "MISSING_ENTRY_BAR"})
+OPEN_EXIT_REASONS = frozenset({"MAX_HOLD", "FLATTEN_CLOSE", "STOP_GAP", "BE30_STOP_GAP"})
+
+
+def _slot_free_decided_min(exit_min: int, exit_reason: str) -> int:
+    """Earliest cut.decided_min at which a capital slot exit is causally known.
+
+    Open-boundary exits (MAX_HOLD, FLATTEN_CLOSE, STOP_GAP, BE30_STOP_GAP) occur at
+    ``exit_min:00`` so a cut decided inside ``exit_min`` (e.g., ``exit_min:05``) knows
+    the slot is free. Intrabar exits (STOP, BE30_STOP, TARGET) have unknown sub-minute
+    timing and only become causally known once bar ``exit_min`` completes (``exit_min + 1``).
+    """
+    return exit_min if exit_reason in OPEN_EXIT_REASONS else exit_min + 1
+
+
 def replay_policy(
     cuts: Sequence[Cut],
     sessions: Sequence[str],
@@ -1109,7 +1144,7 @@ def replay_policy(
     exit_reasons: collections.Counter[str] = collections.Counter()
 
     for sess in sessions:
-        busy_until = -1
+        slot_free_decided_min = -1
         cooldown_until: dict[tuple[str, str], int] = {}
         trades: list[TradeResult] = []
         sess_slot_occupied = 0
@@ -1118,7 +1153,7 @@ def replay_policy(
         sess_unpriced = 0
 
         for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
-            if cut.entry_min <= busy_until:
+            if cut.decided_min < slot_free_decided_min:
                 if any(policy.predicate(p) for p in cut.proposals):
                     sess_slot_occupied += 1
                 continue
@@ -1127,7 +1162,7 @@ def replay_policy(
             for p in cut.proposals:
                 if not policy.predicate(p):
                     continue
-                if cfg.post_stop_cooldown_minutes > 0 and cooldown_until.get((p.symbol, p.side), -1) > cut.entry_min:
+                if cfg.post_stop_cooldown_minutes > 0 and cooldown_until.get((p.symbol, p.side), -1) > cut.decided_min:
                     blocked_by_cd = True
                     continue
                 eligible.append(p)
@@ -1141,11 +1176,12 @@ def replay_policy(
                 trades.append(res)
                 all_trades.append(res)
                 assert res.exit_min is not None and res.exit_reason is not None
-                busy_until = res.exit_min
+                slot_free_decided_min = _slot_free_decided_min(res.exit_min, res.exit_reason)
                 exit_reasons[res.exit_reason] += 1
                 if cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
-                    cooldown_until[(chosen.symbol, chosen.side)] = res.exit_min + cfg.post_stop_cooldown_minutes
-            elif res.status == "UNPRICED_MISSING_BAR":
+                    cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
+                    cooldown_until[(chosen.symbol, chosen.side)] = cd_start + cfg.post_stop_cooldown_minutes
+            elif res.status in INCOMPLETE_PRICING_STATUSES:
                 sess_unpriced += 1
                 unpriced_exits += 1
                 sess_unfill[res.status] += 1
@@ -1360,38 +1396,47 @@ def weighted_interval_oracle(
     bars: Mapping[tuple[str, int], Bar],
     cfg: SimConfig,
 ) -> dict[str, Any]:
-    """Exact 1-slot non-overlapping (next.entry_min > prev.exit_min) hindsight oracle.
+    """Exact 1-slot non-overlapping hindsight oracle matching causal decision-time slot availability.
 
-    Uses per-trade approximate regulatory fees inside the DP because session-level
-    rounding differs by at most ~$0.01/trade (disclosed explicitly).
+    Uses ``next.decided_min >= _slot_free_decided_min(prev.exit_min, prev.exit_reason)``
+    and per-trade approximate regulatory fees inside the DP (session rounding differs by ~$0.01/trade).
     """
     by_sess: dict[str, list[TradeResult]] = {s: [] for s in sessions}
+    incomplete_by_sess: collections.Counter[str] = collections.Counter()
     for p in proposals:
         res = simulate_proposal(p, bars, cfg)
         if res.status == "FILLED":
             by_sess[p.session].append(res)
+        elif res.status in INCOMPLETE_PRICING_STATUSES:
+            incomplete_by_sess[p.session] += 1
 
     out_sessions: list[dict[str, Any]] = []
     for sess in sessions:
         filled = by_sess[sess]
-        sess_res: dict[str, Any] = {"session": sess, "fillable_proposals": len(filled)}
+        sess_res: dict[str, Any] = {
+            "session": sess,
+            "fillable_proposals": len(filled),
+            "incomplete_pricing_proposals": incomplete_by_sess[sess],
+        }
         for bps in (0, 1):
             scored: list[tuple[int, int, int, TradeResult]] = []
             for t in filled:
-                assert t.entry_min is not None and t.exit_min is not None
+                assert t.exit_min is not None and t.exit_reason is not None
                 net = (
                     (t.gross_micros or 0)
                     - (t.reg_fee_approx_micros or 0)
                     - stress_cost_micros(t.turnover_micros or 0, bps)
                 )
                 if net > 0:
-                    scored.append((t.exit_min, t.entry_min, net, t))
+                    free_at = _slot_free_decided_min(t.exit_min, t.exit_reason)
+                    scored.append((free_at, t.proposal.decided_min, net, t))
             scored.sort(key=lambda x: (x[0], x[1]))
-            ends = [x[0] for x in scored]
+            free_times = [x[0] for x in scored]
             dp = [0] * (len(scored) + 1)
             cnt = [0] * (len(scored) + 1)
-            for i, (_end, start, net, _t) in enumerate(scored, start=1):
-                j = bisect.bisect_left(ends, start)
+            for i, (_free_at, start_decided, net, _t) in enumerate(scored, start=1):
+                # Compatible iff prev.free_at <= start_decided -> bisect_right
+                j = bisect.bisect_right(free_times, start_decided)
                 take = dp[j] + net
                 if take > dp[i - 1]:
                     dp[i] = take
@@ -1407,9 +1452,10 @@ def weighted_interval_oracle(
     tot1 = round(sum(s["net_1bp_usd"] for s in out_sessions), 2)
     return {
         "note": (
-            "Exact non-overlapping 1-slot DP (next.entry_min > prev.exit_min) "
+            "Exact causal non-overlapping 1-slot DP (next.decided_min >= free_at) "
             "with per-trade regulatory fee approximation."
         ),
+        "incomplete_pricing_proposals_total": sum(incomplete_by_sess.values()),
         "per_session": out_sessions,
         "total_net_0bp_usd": tot0,
         "total_net_1bp_usd": tot1,
@@ -1477,6 +1523,7 @@ def proposal_census(
     cuts: Sequence[Cut],
     bars: Mapping[tuple[str, int], Bar],
     cfg: SimConfig,
+    protocol: str = PROTOCOL_V49,
 ) -> dict[str, Any]:
     status_counts: collections.Counter[str] = collections.Counter()
     filled: list[tuple[Proposal, int, int]] = []
@@ -1503,9 +1550,9 @@ def proposal_census(
     }
 
     by_gate = {
-        "v49_accepted": _bucket_summary([x for x in filled if x[0].v49_accepted]),
-        "hidden_gate_rejected": _bucket_summary([x for x in filled if x[0].hidden_gate_rejected]),
-        "score_rejected": _bucket_summary([x for x in filled if not x[0].scores.v49_score_pass]),
+        "protocol_accepted": _bucket_summary([x for x in filled if x[0].accepted_for(protocol)]),
+        "hidden_gate_rejected": _bucket_summary([x for x in filled if x[0].hidden_gate_rejected_for(protocol)]),
+        "score_rejected": _bucket_summary([x for x in filled if not x[0].score_pass_for(protocol)]),
     }
     by_side = {side: _bucket_summary([x for x in filled if x[0].side == side]) for side in ("LONG", "SHORT")}
     by_setup = {
@@ -1996,7 +2043,7 @@ def reconcile_observed_tape(
     sim_trades_by_key: dict[tuple[str, str], TradeResult] = {}
     sim_status_by_key: dict[tuple[str, str], str] = {}
     for sess in sessions:
-        busy_until = -1
+        slot_free_decided_min = -1
         cooldown_until: dict[tuple[str, str], int] = {}
         for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
             if observed.protocol == PROTOCOL_V49:
@@ -2007,12 +2054,12 @@ def reconcile_observed_tape(
                 continue
             chosen = min(acc, key=lambda p: tie_break_key(p, p.scores.composite_rank))
             key = (cut.decided, chosen.symbol)
-            if cut.entry_min <= busy_until:
+            if cut.decided_min < slot_free_decided_min:
                 sim_status_by_key[key] = "SLOT_OCCUPIED"
                 continue
             if (
                 primary_cfg.post_stop_cooldown_minutes > 0
-                and cooldown_until.get((chosen.symbol, chosen.side), -1) > cut.entry_min
+                and cooldown_until.get((chosen.symbol, chosen.side), -1) > cut.decided_min
             ):
                 sim_status_by_key[key] = "COOLDOWN_BLOCKED"
                 continue
@@ -2021,9 +2068,10 @@ def reconcile_observed_tape(
             if res.status == "FILLED":
                 sim_trades_by_key[key] = res
                 assert res.exit_min is not None and res.exit_reason is not None
-                busy_until = res.exit_min
+                slot_free_decided_min = _slot_free_decided_min(res.exit_min, res.exit_reason)
                 if primary_cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
-                    cooldown_until[(chosen.symbol, chosen.side)] = res.exit_min + primary_cfg.post_stop_cooldown_minutes
+                    cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
+                    cooldown_until[(chosen.symbol, chosen.side)] = cd_start + primary_cfg.post_stop_cooldown_minutes
 
     obs_by_key = {t.key: t for t in observed.trips}
     matched_keys = sorted(set(obs_by_key) & set(sim_trades_by_key))
@@ -2385,7 +2433,7 @@ def evaluate_cohort(
         "oracles": oracles,
         "sensitivity": sensitivity,
         "observed_calibration": observed_calibration,
-        "census": proposal_census(cuts, bars, primary_cfg),
+        "census": proposal_census(cuts, bars, primary_cfg, protocol=protocol),
         "multi_symbol_accepted_cuts": multi_symbol_cuts_table(cuts, bars, primary_cfg)
         if protocol == PROTOCOL_V49
         else [],
@@ -2444,12 +2492,14 @@ def run_analysis(
                 observed_tape=observed_tape,
             )
 
+    all_props_loaded = [p for clist in by_protocol.values() for c in clist for p in c.proposals]
     inputs_meta: dict[str, Any] = {
         "decisions_sha256": dec_digest,
         "ohlcv_sha256": ohlcv_digest,
         "universe": universe,
         "bar_count": len(bars),
         "protocols": {k: len(v) for k, v in sorted(by_protocol.items())},
+        "proposal_ids_present": bool(all_props_loaded) and all(bool(p.proposal_id) for p in all_props_loaded),
     }
     if observed_tape is not None:
         inputs_meta["observed_sha256"] = observed_tape.sha256

@@ -37,6 +37,7 @@ from bayn_research.jev.selection_counterfactual import (
     simulate_proposal,
     spearman_corr,
     stress_cost_micros,
+    tie_break_key,
     units_half_ceil_6,
     v47_confirmed,
     weighted_interval_oracle,
@@ -84,6 +85,7 @@ def _make_proposal(
     selected_row: bool = False,
     rejection: str | None = None,
     ew_sess: float | None = 25.0,
+    proposal_id: str = "",
 ) -> Proposal:
     dec_m = _min_of(decided)
     closes_m = _min_of(f"{session}T21:00:00Z")
@@ -152,6 +154,7 @@ def _make_proposal(
         scores=scores,
         ew_session_return_bps=ew_sess,
         ew_15m_return_bps=10.0,
+        proposal_id=proposal_id,
     )
 
 
@@ -449,8 +452,8 @@ def test_one_slot_overlap_and_post_stop_cooldown() -> None:
         stop_limit=100.55,
         target=99.50,
     )
-    # Cut 5 fires 16 min after p1 exit -> AAPL LONG cooldown expired, allowed again
-    p5 = _make_proposal(decided="2026-12-16T15:18:05.000Z", symbol="AAPL", side="LONG")
+    # Cut 5 fires 15 full minutes after p1's exit bar (15:03) completes at 15:04 -> cooldown expired
+    p5 = _make_proposal(decided="2026-12-16T15:19:05.000Z", symbol="AAPL", side="LONG")
 
     m1 = p1.entry_min
     bars = {
@@ -1018,3 +1021,130 @@ def test_observed_calibration_exact_identities_and_screen_survival(tmp_path: Pat
     assert long_sc["proxy_comparison"]["survives_1bp_both_fee_bases"] is True
     assert long_sc["full_posted_fees_basis"]["fees_micros"] == posted_fee
     assert long_sc["kept_trade_reg_fees_basis"]["fees_micros"] < posted_fee
+
+
+def test_five_codex_review_regressions() -> None:
+    from dataclasses import replace
+
+    from bayn_research.jev.selection_counterfactual import PolicySpec, proposal_census
+
+    # 1. #4990614119: entry bar opens past protective stop -> STOP_GAP at open (never profitable stop fill!)
+    p_long = _make_proposal(entry=100.00, stop=99.50, stop_limit=99.45, target=100.60, shares=100)
+    bars_gap_long = {("AAPL", p_long.entry_min): _make_bar("AAPL", p_long.entry_min, 99.00, 99.20, 98.90, 99.10)}
+    res_gl = simulate_proposal(p_long, bars_gap_long, SimConfig())
+    assert res_gl.exit_reason == "STOP_GAP"
+    assert res_gl.exit_price_micros == 99_000_000
+    assert res_gl.gross_micros == 0
+    assert res_gl.stop_limit_breached_gap is True
+
+    # Under strict_trade_through_at_limit (fills at limit $100.00, exits at open $99.00 -> -$100 loss, never +$0!)
+    res_gl_strict = simulate_proposal(
+        p_long,
+        bars_gap_long,
+        SimConfig(entry_fill_mode="strict_trade_through_at_limit", stop_fill_mode="stop_limit_conservative"),
+    )
+    assert res_gl_strict.exit_reason == "STOP_GAP"
+    assert res_gl_strict.exit_price_micros == 99_000_000
+    assert res_gl_strict.gross_micros == -100_000_000
+
+    # Symmetric SHORT entry gap above stop
+    p_short = _make_proposal(side="SHORT", entry=100.00, stop=100.50, stop_limit=100.55, target=99.40, shares=100)
+    bars_gap_short = {("AAPL", p_short.entry_min): _make_bar("AAPL", p_short.entry_min, 101.00, 101.20, 100.80, 101.10)}
+    res_gs = simulate_proposal(p_short, bars_gap_short, SimConfig())
+    assert res_gs.exit_reason == "STOP_GAP"
+    assert res_gs.exit_price_micros == 101_000_000
+    assert res_gs.gross_micros == 0
+    assert res_gs.stop_limit_breached_gap is True
+
+    # 2. #4990614124: missing entry bar marks replay complete_net_available=False (never zero return!)
+    spec_all = PolicySpec("all", "all", lambda _x: True, lambda x: tie_break_key(x, x.scores.composite_rank))
+    cut_missing = Cut(
+        PROTOCOL_V49,
+        "2026-12-16",
+        p_long.decided,
+        p_long.decided_min,
+        p_long.entry_min,
+        p_long.closes_min,
+        (),
+        (p_long,),
+    )
+    out_missing = replay_policy([cut_missing], ["2026-12-16"], spec_all, {}, SimConfig())
+    assert out_missing["complete_net_available"] is False
+    assert out_missing["by_stress_bps"]["1"]["complete_net_available"] is False
+    assert out_missing["per_session"][0]["unfillable_counts"] == {"MISSING_ENTRY_BAR": 1}
+
+    # 3. #4990614127: v47 census uses v47 dual-0.70 gate (setup=0.75, stop=0.68 is score_rejected, NOT hidden_gate!)
+    p_v47 = _make_proposal(
+        protocol=PROTOCOL_V47,
+        session="2026-12-14",
+        decided="2026-12-14T15:00:05.000Z",
+        setup_noul=0.75,
+        stop_noul=0.68,
+        rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+    )
+    bars_v47 = {
+        ("AAPL", p_v47.entry_min): _make_bar("AAPL", p_v47.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("AAPL", p_v47.entry_min + 1): _make_bar("AAPL", p_v47.entry_min + 1, 100.05, 100.70, 100.00, 100.65),
+    }
+    cut_v47 = Cut(
+        PROTOCOL_V47, "2026-12-14", p_v47.decided, p_v47.decided_min, p_v47.entry_min, p_v47.closes_min, (), (p_v47,)
+    )
+    cen_v47 = proposal_census([cut_v47], bars_v47, SimConfig(), protocol=PROTOCOL_V47)
+    assert cen_v47["by_gate"]["hidden_gate_rejected"]["n"] == 0
+    assert cen_v47["by_gate"]["score_rejected"]["n"] == 1
+
+    # 4. #4990614130: intrabar exit in minute m does NOT free slot for a decision made at m:05
+    p_first = _make_proposal(decided="2026-12-16T15:00:05.000Z", symbol="AAPL", target=100.50, stop=99.50)
+    # p_first enters at 15:01, exits intrabar at TARGET during 15:02
+    p_same_min = _make_proposal(decided="2026-12-16T15:02:05.000Z", symbol="NVDA", target=100.50, stop=99.50)
+    p_next_min = _make_proposal(decided="2026-12-16T15:03:05.000Z", symbol="MSFT", target=100.50, stop=99.50)
+    m1 = p_first.entry_min  # 15:01
+    bars_slot = {
+        ("AAPL", m1): _make_bar("AAPL", m1, 100.00, 100.10, 99.90, 100.05),
+        ("AAPL", m1 + 1): _make_bar("AAPL", m1 + 1, 100.05, 100.60, 100.00, 100.55),  # TARGET intrabar in 15:02
+        ("NVDA", p_same_min.entry_min): _make_bar("NVDA", p_same_min.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("NVDA", p_same_min.entry_min + 1): _make_bar("NVDA", p_same_min.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+        ("MSFT", p_next_min.entry_min): _make_bar("MSFT", p_next_min.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("MSFT", p_next_min.entry_min + 1): _make_bar("MSFT", p_next_min.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+    }
+    cuts_slot = [
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_first.decided,
+            p_first.decided_min,
+            p_first.entry_min,
+            p_first.closes_min,
+            (),
+            (p_first,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_same_min.decided,
+            p_same_min.decided_min,
+            p_same_min.entry_min,
+            p_same_min.closes_min,
+            (),
+            (p_same_min,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_next_min.decided,
+            p_next_min.decided_min,
+            p_next_min.entry_min,
+            p_next_min.closes_min,
+            (),
+            (p_next_min,),
+        ),
+    ]
+    out_slot = replay_policy(cuts_slot, ["2026-12-16"], spec_all, bars_slot, SimConfig())
+    assert out_slot["slot_occupied_skips"] == 1
+    assert out_slot["trades_filled"] == 2  # p_first and p_next_min (p_same_min blocked!)
+
+    # 5. #4990614131: proposalId wins final tie-break over setup name
+    p_base = _make_proposal(symbol="AAPL", setup="BASE_BREAKOUT", proposal_id="f" * 64)
+    p_supp = replace(p_base, setup="SUPPORT_RECOVERY", proposal_id="0" * 64)
+    # Alphabetically BASE_BREAKOUT < SUPPORT_RECOVERY, but proposalId 000.. < fff.. MUST win!
+    assert min([p_base, p_supp], key=lambda x: tie_break_key(x, x.scores.composite_rank)).proposal_id == "0" * 64
