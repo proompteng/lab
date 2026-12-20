@@ -7,10 +7,13 @@ import { JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
 import {
   alpacaEntryProtectionMethod,
   decidePositionProtection,
+  entryBracketProtection,
   positionProtectionMachine,
   protectionLookupAllowed,
+  resolveEntryBracketProtection,
   type ProtectionOrderState,
 } from './position-protection'
+import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 
 const fixture = nativeJevFixture(JevPurpose.Manage)
 if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected a held position')
@@ -232,4 +235,57 @@ test('lookup is due only after the consistency delay, and arm/terminal decisions
       expect(current.can(check)).toBe(false)
     }
   }
+})
+
+test('resolveEntryBracketProtection preserves static terms when omitted and adapts only stopLimitPriceMicros for LONG and SHORT', () => {
+  const staticLong = entryBracketProtection('AAPL', '5000000000', observedAt, plan)
+  expect(Result.getOrThrow(resolveEntryBracketProtection('AAPL', '5000000000', observedAt, plan))).toEqual(staticLong)
+
+  const adaptiveLong = Result.getOrThrow(
+    resolveEntryBracketProtection('AAPL', '5000000000', observedAt, plan, {
+      priorBarRangeBps: 40,
+      displayedSpreadBps: 2,
+    }),
+  )
+  expect(adaptiveLong?._tag).toBe('Bracket')
+  expect(adaptiveLong?.stopPriceMicros).toBe(plan.levels.stopPriceMicros)
+  expect(adaptiveLong?.profitLimitPriceMicros).toBe(plan.levels.profitLimitPriceMicros)
+  expect(BigInt(adaptiveLong!.stopLimitPriceMicros)).toBeLessThanOrEqual(BigInt(adaptiveLong!.stopPriceMicros))
+  expect(adaptiveLong?.stopLimitPriceMicros).not.toBe(plan.levels.stopLimitPriceMicros)
+
+  const opening = Result.getOrThrow(shortNativeEntryFixture('jev-native-test'))
+  const shortPlan = opening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan === undefined) throw new Error('Expected short exit plan')
+  const staticShort = entryBracketProtection('AAPL', '-5000000000', observedAt, shortPlan)
+  expect(Result.getOrThrow(resolveEntryBracketProtection('AAPL', '-5000000000', observedAt, shortPlan))).toEqual(
+    staticShort,
+  )
+  const adaptiveShort = Result.getOrThrow(
+    resolveEntryBracketProtection('AAPL', '-5000000000', observedAt, shortPlan, {
+      priorBarRangeBps: 20,
+      displayedSpreadBps: 50,
+    }),
+  )
+  expect(adaptiveShort?._tag).toBe('EquityShortBracket')
+  expect(adaptiveShort?.stopPriceMicros).toBe(shortPlan.levels.stopPriceMicros)
+  expect(adaptiveShort?.profitLimitPriceMicros).toBe(shortPlan.levels.profitLimitPriceMicros)
+  expect(BigInt(adaptiveShort!.stopLimitPriceMicros)).toBeGreaterThanOrEqual(BigInt(adaptiveShort!.stopPriceMicros))
+
+  // Fails closed on invalid policy or non-whole/extended-hours returns undefined.
+  expect(
+    Result.isFailure(
+      resolveEntryBracketProtection('AAPL', '5000000000', observedAt, plan, {
+        priorBarRangeBps: -1,
+        displayedSpreadBps: 2,
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.getOrThrow(
+      resolveEntryBracketProtection('AAPL', '500000000', observedAt, plan, {
+        priorBarRangeBps: 40,
+        displayedSpreadBps: 2,
+      }),
+    ),
+  ).toBeUndefined()
 })

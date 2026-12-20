@@ -33,6 +33,12 @@ import {
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../schemas'
 import { isBracketProtection, isEquityShortProtection, isStopProtection } from './contracts'
+import {
+  defaultAdaptiveStopCollarPolicy,
+  deriveAdaptiveStopLimitCollar,
+  type AdaptiveStopCollarContext,
+  type AdaptiveStopCollarPolicy,
+} from './exit-pricing'
 
 export type BreakevenRatchetErrorReason =
   | 'UNSUPPORTED_MARKET'
@@ -72,6 +78,7 @@ export interface BreakevenRatchetPlanInput {
   readonly limitSlippageBps: number
   readonly policy: CausalRatchetPolicy
   readonly ratchetKey?: string
+  readonly adaptiveStopCollar?: AdaptiveStopCollarContext
 }
 
 export type BreakevenRatchetHoldReason = 'POLICY_DISABLED' | 'NO_TIGHTENING_REQUIRED'
@@ -343,6 +350,30 @@ export const planCausalBreakevenStopRatchet = (
       } satisfies BreakevenRatchetPlan
     }
 
+    let limitSlippageBps = input.limitSlippageBps
+    if (input.adaptiveStopCollar !== undefined) {
+      const collar = yield* deriveAdaptiveStopLimitCollar(
+        {
+          symbol: input.symbol,
+          positionSide: toProfitabilitySide(input.side),
+          stopPriceMicros: targetStopPriceMicros,
+          priorBarRangeBps: input.adaptiveStopCollar.priorBarRangeBps,
+          displayedSpreadBps: input.adaptiveStopCollar.displayedSpreadBps,
+        },
+        input.adaptiveStopCollar.policy ?? defaultAdaptiveStopCollarPolicy,
+      ).pipe(
+        Result.mapError(
+          (cause) =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: `adaptive stop collar failed: ${cause.message}`,
+              field: 'adaptiveStopCollar',
+            }),
+        ),
+      )
+      limitSlippageBps = collar.effectiveCollarBps
+    }
+
     const replaceInput: StopLegReplaceRequestInput = {
       brokerOrderId: input.brokerOrderId,
       symbol: input.symbol,
@@ -352,7 +383,7 @@ export const planCausalBreakevenStopRatchet = (
       ...(input.takeProfitLimitPriceMicros === undefined
         ? {}
         : { takeProfitLimitPriceMicros: input.takeProfitLimitPriceMicros }),
-      limitSlippageBps: input.limitSlippageBps,
+      limitSlippageBps,
       currentClientOrderId: input.currentClientOrderId,
       ...(input.existingClientOrderIds === undefined ? {} : { existingClientOrderIds: input.existingClientOrderIds }),
       ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
@@ -538,6 +569,7 @@ export interface BreakevenRatchetExecutionConfig {
   readonly policy: CausalRatchetPolicy
   readonly limitSlippageBps: number
   readonly maxQuoteAgeMs: number
+  readonly adaptiveStopCollarPolicy?: AdaptiveStopCollarPolicy
 }
 
 /** Default v45 behavior: atomic breakeven stop-ratchet is explicitly opt-in and disabled by default. */
@@ -650,6 +682,7 @@ export interface ExecuteProtectionGroupRatchetInput {
   readonly exitPending?: boolean
   readonly ratchetKey?: string
   readonly timeoutMs?: number
+  readonly priorBarRangeBps?: number
 }
 
 export type ProtectionGroupRatchetOutcome =
@@ -879,6 +912,20 @@ export const executeProtectionGroupBreakevenRatchet = (
 
     const existingClientOrderIds = collectExistingClientOrderIds(parent, profitLeg, activeStopLeg, priorLineage)
     const currentMarketPriceMicros = short ? input.marketQuote.askPriceMicros : input.marketQuote.bidPriceMicros
+    const adaptiveStopCollar: AdaptiveStopCollarContext | undefined =
+      config.adaptiveStopCollarPolicy !== undefined && input.priorBarRangeBps !== undefined
+        ? (() => {
+            const twiceMid = input.marketQuote.bidPriceMicros + input.marketQuote.askPriceMicros
+            const spreadBpsBig =
+              (2n * (input.marketQuote.askPriceMicros - input.marketQuote.bidPriceMicros) * 10_000n) / twiceMid
+            const displayedSpreadBps = Number(spreadBpsBig > 10_000n ? 10_000n : spreadBpsBig)
+            return {
+              policy: config.adaptiveStopCollarPolicy,
+              priorBarRangeBps: input.priorBarRangeBps,
+              displayedSpreadBps,
+            }
+          })()
+        : undefined
 
     const execution: ExecuteBreakevenRatchetInput = {
       brokerOrderId: activeStopLeg.brokerOrderId,
@@ -897,6 +944,7 @@ export const executeProtectionGroupBreakevenRatchet = (
       expectedQuantityAtoms: expectedGroup.quantityAtoms,
       parentBrokerOrderId: parent.brokerOrderId,
       priorTakeProfitLeg: profitLeg,
+      ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
       ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     }

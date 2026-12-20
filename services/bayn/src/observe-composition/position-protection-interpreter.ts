@@ -32,6 +32,13 @@ import {
   protectionLookupAllowed,
   type ProtectionOrderState,
 } from '../execution/position-protection'
+import {
+  resolveProtectiveStopLimitPrices,
+  type AdaptiveStopCollarContext,
+  type AdaptiveStopCollarPolicy,
+  type ProtectiveStopLimitResolution,
+} from '../execution/exit-pricing'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { canonicalHashV1Result } from '../hash'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
@@ -117,6 +124,7 @@ export const advancePositionProtection = (request: {
   readonly closeDue: boolean
   readonly closeExpiresAt: string
   readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
+  readonly adaptiveStopCollar?: AdaptiveStopCollarContext
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
@@ -285,6 +293,42 @@ export const advancePositionProtection = (request: {
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
+      const protocolAdaptivePolicy =
+        'adaptiveStopCollarPolicy' in protocol
+          ? (protocol as { readonly adaptiveStopCollarPolicy?: AdaptiveStopCollarPolicy }).adaptiveStopCollarPolicy
+          : undefined
+      const effectiveAdaptiveCollar =
+        request.adaptiveStopCollar === undefined
+          ? undefined
+          : {
+              ...request.adaptiveStopCollar,
+              ...(request.adaptiveStopCollar.policy !== undefined
+                ? {}
+                : protocolAdaptivePolicy !== undefined
+                  ? { policy: protocolAdaptivePolicy }
+                  : {}),
+            }
+      let resolvedAdaptiveStop: ProtectiveStopLimitResolution | undefined
+      if (!fillAnchored && effectiveAdaptiveCollar !== undefined && instrumentMarket(symbol) === MarketKind.Equity) {
+        resolvedAdaptiveStop = yield* Effect.fromResult(
+          resolveProtectiveStopLimitPrices({
+            symbol,
+            positionSide: short ? 'SHORT' : 'LONG',
+            stopPriceMicros: prices.stopPriceMicros,
+            staticStopLimitPriceMicros: prices.stopLimitPriceMicros,
+            adaptive: effectiveAdaptiveCollar,
+          }),
+        ).pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({
+              message: `Adaptive stop-limit collar failed for ${symbol}: ${cause.message}`,
+              cause,
+              failure: 'contract',
+            }),
+          ),
+        )
+        prices = { ...prices, stopLimitPriceMicros: resolvedAdaptiveStop.stopLimitPriceMicros }
+      }
       if (fillAnchored && manageOpenPosition) {
         const portfolio = yield* JevPositionStore.pipe(
           Effect.flatMap((store) =>
@@ -719,6 +763,13 @@ export const advancePositionProtection = (request: {
           stopPrice > 0n &&
           stopCollarAdverseMicros >= 0n &&
           stopCollarAdverseMicros * 10_000n <= stopPrice * allowedStopCollarBps
+        const preSealedAdaptiveStopCollar =
+          action.method === 'STOP_LIMIT' &&
+          !fillAnchored &&
+          resolvedAdaptiveStop?.effectiveCollarBps != null &&
+          limit === BigInt(resolvedAdaptiveStop.stopLimitPriceMicros) &&
+          stopPrice > 0n &&
+          stopCollarAdverseMicros >= 0n
         const riskState: State = {
           ...facts.state,
           brokerMode: BrokerMode.Execution,
@@ -742,7 +793,7 @@ export const advancePositionProtection = (request: {
           // Protocols whose sealed protective stop-limit collar exceeds the entry slippage cap (v51/v52 20 bps)
           // are validated above against protectiveStopLimitSlippageBps(protocol).
           referencePriceMicros:
-            action.method === 'OCO' || fillAnchored || preSealedProtocolStopCollar
+            action.method === 'OCO' || fillAnchored || preSealedProtocolStopCollar || preSealedAdaptiveStopCollar
               ? limit.toString()
               : prices.stopPriceMicros,
           expectedExecutionPriceMicros: limit.toString(),
