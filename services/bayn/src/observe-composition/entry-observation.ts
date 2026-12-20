@@ -10,7 +10,11 @@ import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
 import { prepareJevDecisionEvidence, prepareRestoredJevDecisionEvidence } from '../jev/decision'
-import { candidateJevProtocolV52Document, defaultJevProtocolDocument } from '../jev/protocol'
+import {
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
+  defaultJevProtocolDocument,
+} from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
 import { jevStalePricingSymbols } from '../jev/trading-signals'
 import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
@@ -250,7 +254,8 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV52Document.schemaVersion ||
+  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV53Document.schemaVersion ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV52Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === defaultJevProtocolDocument.schemaVersion
     ? observeChartEntry(
         {
