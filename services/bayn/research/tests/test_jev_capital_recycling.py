@@ -799,3 +799,69 @@ def test_invalid_prev_range_and_quote_500ms_replacement_fail_closed(tmp_path: Pa
     )
     assert rep_next.replacements == 0
     assert rep_next.n_trades == 2
+
+
+def test_quote_500ms_monitors_entry_bar_close_without_same_minute_leak(tmp_path: Path) -> None:
+    (tmp_path / "sip").mkdir()
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [93000.0, 0.0]}))
+    day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 10000] for m in range(390)} for sym in V52_SYMBOLS}
+    # Entry bar 10 closes at 98.0 (strictly below 99.0 stop after 10.208 quoted fill at 100.0).
+    day_obj["NVDA"]["10"] = [100.0, 100.2, 97.9, 98.0, 10000]
+    (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    sigs = [
+        [
+            "2026-11-03",
+            10.2,
+            "NVDA",
+            1,
+            "BASE_BREAKOUT",
+            100.0,
+            99.0,
+            101.0,
+            1.0,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            101.0,
+            100.0,
+            93000.0,
+            93000.0,
+            [[100, 99.9, 100.0, 500, 500], [250, 99.9, 100.0, 500, 500], [500, 99.9, 100.0, 500, 500], None, None],
+        ],
+        [
+            "2026-11-03",
+            10.5,
+            "AMD",
+            1,
+            "BASE_BREAKOUT",
+            100.0,
+            99.0,
+            101.0,
+            1.0,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            101.0,
+            100.0,
+            93000.0,
+            93000.0,
+            [[100, 99.9, 100.0, 500, 500], [250, 99.9, 100.0, 500, 500], [500, 99.9, 100.0, 500, 500], None, None],
+        ],
+    ]
+    (tmp_path / "signals.json").write_text(json.dumps(sigs))
+    rep = run_signal_stream_replacement_replay(
+        tmp_path, max_slots=1, allow_replace=False, entry_mode="quote_500ms", slip_bps=0.0
+    )
+    # AMD at 10.5 must NOT see bar 10's close yet (slot still occupied), and NVDA must exit on STOP at 98.0.
+    assert rep.n_trades == 1
+    assert rep.total_net_usd < -500.0

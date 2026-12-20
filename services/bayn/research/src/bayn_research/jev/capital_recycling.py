@@ -893,9 +893,32 @@ def run_signal_stream_replacement_replay(
                     b = bars.get(str(m))
                     if b is None:
                         continue
-                    bo, bh, bl = b[0], b[1], b[2]
+                    bo, bh, bl, bc = b[0], b[1], b[2], b[3]
                     stop = float(p["stop"])
                     tgt = float(p["tgt"])
+                    if bool(p["entry_close_only"]) and m == int(p["ent_m"]):
+                        # In quote_500ms mode, only the entry bar's close is provably after the quoted fill.
+                        if bc > 0:
+                            if int(p["side"]) == 1:
+                                if bc <= stop:
+                                    close_p(p, m, bc * (1.0 - slip_bps / 1e4), "STOP")
+                                    closed = True
+                                    break
+                                if bc >= tgt:
+                                    close_p(p, m, tgt, "TGT")
+                                    closed = True
+                                    break
+                            else:
+                                if bc >= stop:
+                                    close_p(p, m, bc * (1.0 + slip_bps / 1e4), "STOP")
+                                    closed = True
+                                    break
+                                if bc <= tgt:
+                                    close_p(p, m, tgt, "TGT")
+                                    closed = True
+                                    break
+                        p["last_m"] = m
+                        continue
                     if int(p["side"]) == 1:
                         if bo <= stop:
                             close_p(p, m, bo * (1.0 - slip_bps / 1e4), "STOP")
@@ -969,7 +992,7 @@ def run_signal_stream_replacement_replay(
                 decision_m = math.floor(t_q)
                 completed_m = decision_m - 1
                 evict_bar_m = decision_m
-                first_monitor_m = decision_m + 1
+                first_monitor_m = decision_m
                 b = bars.get(str(decision_m))
                 if b is None or b[4] <= 0:
                     continue
@@ -1046,6 +1069,7 @@ def run_signal_stream_replacement_replay(
                     "side": side,
                     "ent_m": decision_m,
                     "last_m": first_monitor_m - 1,
+                    "entry_close_only": entry_mode == "quote_500ms",
                     "end_m": min(max_m - 5, decision_m + hold_min),
                     "ent_px": ent_px,
                     "stop": stop,
