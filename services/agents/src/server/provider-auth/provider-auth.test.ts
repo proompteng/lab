@@ -1806,6 +1806,55 @@ spec:
       metadata: { name: 'codex-worker-abcde', namespace: 'agents' },
       spec: { serviceAccountName: 'codex-auto-ontology-runner' },
     })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'agents-controllers-a1b2c3d4-xyz12', namespace: 'agents' },
+      spec: { serviceAccountName: 'agents-sa' },
+    })
+
+    // With zero Ofz-protected providers in the namespace, control-plane Pods still deny service accounts
+    // and anonymous callers while preserving non-system operator exec/port-forward access.
+    for (const deniedCaller of [AGENTS_CONTROLLER_SA, 'system:serviceaccount:agents:codex-auto-ontology-runner', '']) {
+      for (const subResource of ['exec', 'portforward']) {
+        expect(
+          (
+            await evaluateProviderAdmissionReview(
+              review({
+                uid: `manifest-cp-deny-${deniedCaller || 'anon'}-${subResource}`,
+                operation: 'CONNECT',
+                namespace: 'agents',
+                name: 'agents-controllers-a1b2c3d4-xyz12',
+                resource: { group: '', version: 'v1', resource: 'pods' },
+                subResource,
+                userInfo: { username: deniedCaller },
+              }),
+              deps,
+            )
+          ).response?.allowed,
+        ).toBe(false)
+      }
+    }
+    for (const operator of ['oidc:greg', 'admin']) {
+      for (const subResource of ['exec', 'portforward']) {
+        expect(
+          (
+            await evaluateProviderAdmissionReview(
+              review({
+                uid: `manifest-cp-allow-${operator}-${subResource}`,
+                operation: 'CONNECT',
+                namespace: 'agents',
+                name: 'agents-controllers-a1b2c3d4-xyz12',
+                resource: { group: '', version: 'v1', resource: 'pods' },
+                subResource,
+                userInfo: { username: operator },
+              }),
+              deps,
+            )
+          ).response?.allowed,
+        ).toBe(true)
+      }
+    }
 
     // Service accounts and anonymous principals are denied interactive access to ALL Ultra Pods regardless of name.
     for (const target of ['swarm-research-worker-1-abcde', 'custom-pvc-only-pod-xyz12', 'custom-owned-job-qwert']) {

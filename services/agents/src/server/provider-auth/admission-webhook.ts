@@ -1222,7 +1222,13 @@ const handlePodSubresourceReview = async (
 
   if (isReservedControlPlaneServiceAccount(sa)) {
     if (protectedProviders.size === 0) {
-      throw new ProviderAuthorizationError(403, 'Interactive access to Agents control-plane Pods is restricted')
+      if (!username || username.startsWith('system:')) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Service accounts may not interactively access Agents control-plane Pods',
+        )
+      }
+      return
     }
     for (const entry of protectedProviders.values()) {
       await authorizePrincipalPermission(
