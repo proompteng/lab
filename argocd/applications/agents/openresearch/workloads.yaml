@@ -96,3 +96,18 @@ spec:
       port: 443
       targetPort: dashboard
       protocol: TCP
+---
+# Retain the previous evidence volume unmounted. No workload uses it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: research-library
+  namespace: openresearch
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=confirm,Delete=false
+spec:
+  storageClassName: rook-ceph-block
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi

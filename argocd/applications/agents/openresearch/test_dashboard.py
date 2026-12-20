@@ -8,11 +8,16 @@ ROOT = Path(__file__).resolve().parent
 
 
 def test_direct_dashboard():
-    storage, deployment, service = yaml.safe_load_all(
+    storage, deployment, service, retained = yaml.safe_load_all(
         (ROOT / "workloads.yaml").read_text()
     )
     pod = deployment["spec"]["template"]["spec"]
     assert not pod["automountServiceAccountToken"]
+    assert retained["metadata"]["name"] == "research-library"
+    assert all(
+        v.get("persistentVolumeClaim", {}).get("claimName") != "research-library"
+        for v in pod["volumes"]
+    )
     (app,) = pod["containers"]
     assert app["command"] == [
         "orx",
