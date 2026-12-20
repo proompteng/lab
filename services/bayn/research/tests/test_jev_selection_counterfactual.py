@@ -617,6 +617,20 @@ def _write_synthetic_dataset(tmp_path: Path, *, mutate_future_ohlcv: bool = Fals
     )
 
 
+@pytest.mark.parametrize("field", ["sourceEndAt", "completedAt"])
+def test_reject_evidence_after_decision_within_same_minute(tmp_path: Path, field: str) -> None:
+    decisions, ohlcv, _, digest = _write_synthetic_dataset(tmp_path / "future", mutate_future_ohlcv=False)
+    _, bars, universe = load_ohlcv(ohlcv, expected_sha256=digest)
+    rows = [json.loads(line) for line in decisions.read_text().splitlines()]
+    row = next(row for row in rows if row["selected"] and row["proposals"])
+    assert row["decided"] == "2026-12-16T15:00:05.000Z"
+    evidence = row if field == "completedAt" else row["proposals"][0]
+    evidence[field] = "2026-12-16T15:00:05.001Z"
+    decisions.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match=field):
+        load_decisions(decisions, bars, universe, expected_sha256=hashlib.sha256(decisions.read_bytes()).hexdigest())
+
+
 def test_strict_causality_and_protocol_segregation(tmp_path: Path) -> None:
     d1, o1, d1_sha, o1_sha = _write_synthetic_dataset(tmp_path / "clean", mutate_future_ohlcv=False)
     d2, o2, d2_sha, o2_sha = _write_synthetic_dataset(tmp_path / "mutated", mutate_future_ohlcv=True)

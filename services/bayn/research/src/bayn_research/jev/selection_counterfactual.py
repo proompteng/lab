@@ -617,6 +617,10 @@ def _build_proposal(
     dec_dt = parse_utc_timestamp(str(row["decided"]))
     closes_dt = parse_utc_timestamp(str(row["closes"]))
     src_end_dt = parse_utc_timestamp(str(p["sourceEndAt"]))
+    if src_end_dt > dec_dt:
+        raise ValueError(f"sourceEndAt follows decision on {sym} at {row['decided']}")
+    if not row.get("completedAt") or parse_utc_timestamp(str(row["completedAt"])) > dec_dt:
+        raise ValueError(f"Missing or future completedAt on {sym} at {row['decided']}")
     dec_min = minute_epoch(dec_dt)
     # Never trade inside the partial decision candle.
     entry_min = dec_min + 1
@@ -624,9 +628,6 @@ def _build_proposal(
     flatten_min = closes_min - FLATTEN_BEFORE_CLOSE_MINUTES
     src_end_min = minute_epoch(src_end_dt)
     last_completed_min = src_end_min - 1
-    if last_completed_min >= dec_min:
-        # Fallback to strictly prior bar before the decision candle if sourceEndAt aligns to dec_min+1
-        last_completed_min = dec_min - 1
 
     cache_key = (str(row["session"]), last_completed_min, dec_min, entry_min)
     if cache_key not in tape_cache:
