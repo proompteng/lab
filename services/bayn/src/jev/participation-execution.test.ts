@@ -867,4 +867,60 @@ describe('simulateExitParticipationExecution', () => {
     expect(gapAtOpen.slices).toHaveLength(1)
     expect(gapAtOpen.slices[0]).toMatchObject({ source: 'stop-bar', shares: '300', priceMicros: '98470450' })
   })
+
+  test('evaluates opening adverse-reversal abort before later intrabar stops on passive bar 2', () => {
+    const fullAbortAtOpen = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 300n,
+          protectiveStopPriceMicros: 99_000_000n,
+          bars: [
+            bar(1, 100_000_000n, 100_000_000n, 99_920_000n, 99_930_000n, 5_000n),
+            bar(2, 99_900_000n, 99_950_000n, 98_500_000n, 98_800_000n, 5_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(fullAbortAtOpen.escalatedReason).toBe('ADVERSE_REVERSAL')
+    expect(fullAbortAtOpen.stopTriggeredDuringExit).toBe(false)
+    expect(fullAbortAtOpen.passiveFilledShares).toBe('0')
+    expect(fullAbortAtOpen.marketableFilledShares).toBe('300')
+    expect(fullAbortAtOpen.slices).toHaveLength(1)
+    expect(fullAbortAtOpen.slices[0]).toMatchObject({
+      source: 'marketable-bar',
+      barIndex: 1,
+      shares: '300',
+      priceMicros: '99870030',
+    })
+
+    const partialAbortThenStop = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 500n,
+          protectiveStopPriceMicros: 99_000_000n,
+          bars: [
+            bar(1, 100_000_000n, 100_000_000n, 99_920_000n, 99_930_000n, 5_000n),
+            bar(2, 99_900_000n, 99_950_000n, 98_500_000n, 98_800_000n, 2_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(partialAbortThenStop.stopTriggeredDuringExit).toBe(true)
+    expect(partialAbortThenStop.escalatedReason).toBe('PROTECTIVE_STOP')
+    expect(partialAbortThenStop.slices).toHaveLength(2)
+    expect(partialAbortThenStop.slices[0]).toMatchObject({
+      source: 'marketable-bar',
+      barIndex: 1,
+      shares: '200',
+      priceMicros: '99870030',
+    })
+    expect(partialAbortThenStop.slices[1]).toMatchObject({
+      source: 'stop-bar',
+      barIndex: 1,
+      shares: '300',
+      priceMicros: '98970300',
+    })
+  })
 })

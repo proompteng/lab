@@ -982,9 +982,9 @@ export const simulateExitParticipationExecution = (
         break
       }
 
-      const stopHit =
-        stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
-      if (stopHit) {
+      const openGappedThroughStop =
+        stopPrice !== undefined && (isLong ? bar.openPriceMicros <= stopPrice : bar.openPriceMicros >= stopPrice)
+      if (openGappedThroughStop) {
         fillStop(index, bar)
         stage2StartIndex = data.bars.length
         brokeForAbort = true
@@ -999,6 +999,15 @@ export const simulateExitParticipationExecution = (
           brokeForAbort = true
           break
         }
+      }
+
+      const intrabarStopHit =
+        stopPrice !== undefined && (isLong ? bar.lowPriceMicros <= stopPrice : bar.highPriceMicros >= stopPrice)
+      if (intrabarStopHit) {
+        fillStop(index, bar)
+        stage2StartIndex = data.bars.length
+        brokeForAbort = true
+        break
       }
 
       const passiveLimit = quantizeInstrumentPriceMicros(data.symbol, bar.openPriceMicros, isLong ? 'UP' : 'DOWN')
