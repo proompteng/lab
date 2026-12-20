@@ -32,6 +32,15 @@ import {
   type MacroSwingGrowthShadowReport,
   type MacroSwingGrowthShadowTrack,
 } from './macro-swing-growth-shadow'
+import {
+  learnV4Shadow,
+  v4ShadowKey,
+  v4ShadowPolicy,
+  v4ShadowService,
+  type V4ShadowDay,
+  type V4ShadowSessionReceipt,
+  type V4ShadowTrack,
+} from './v4-shadow'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -210,6 +219,7 @@ export interface ScorecardRecord {
   readonly pressureDay?: PressureResult | null
   readonly v51ShadowDay?: V51ShadowDay | null
   readonly v52ShadowDay?: V52ShadowDay | null
+  readonly v4ShadowDay?: V4ShadowDay | null
   readonly error?: string
 }
 
@@ -225,6 +235,7 @@ export interface DailySleevesStatus {
   readonly pressure: PressureStatus | null
   readonly v51Shadow: V51ShadowStatus | null
   readonly v52Shadow: V52ShadowStatus | null
+  readonly v4Shadow: V4ShadowStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
   readonly latestSwingGrowth?: SleeveReceiptRecord | null
@@ -838,16 +849,48 @@ interface ScorecardRefresh {
   readonly error: string | null
 }
 
+const v4SessionInputSerde = restate.serde.json.schema<{ session: string }>({
+  type: 'object',
+  additionalProperties: false,
+  required: ['session'],
+  properties: { session: { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' } },
+})
+
+const v4ReceiptOutputSerde = restate.serde.json.schema<V4ShadowSessionReceipt | null>({
+  type: ['object', 'null'],
+})
+
+const readV4ShadowReceipt = async (
+  ctx: restate.ObjectContext,
+  sessionDate: string,
+): Promise<V4ShadowSessionReceipt | null> => {
+  if (typeof ctx.genericCall !== 'function') return null
+  try {
+    return await ctx.genericCall<{ session: string }, V4ShadowSessionReceipt | null>({
+      service: v4ShadowService,
+      method: 'dayReceipt',
+      key: v4ShadowKey,
+      parameter: { session: sessionDate },
+      inputSerde: v4SessionInputSerde,
+      outputSerde: v4ReceiptOutputSerde,
+    })
+  } catch {
+    return null
+  }
+}
+
 const scorecardReceipts = (
   sessionDate: string,
   core: SleeveReceiptRecord | null,
   canary: SleeveReceiptRecord | null,
   v3: SleeveReceiptRecord | null,
+  v4Shadow: V4ShadowSessionReceipt | null = null,
 ): DailyReceipts => ({
   sessionDate,
   ...(core?.receipt === undefined ? {} : { core: core.receipt }),
   ...(canary?.receipt === undefined ? {} : { canary: canary.receipt }),
   ...(v3?.receipt === undefined ? {} : { v3: v3.receipt }),
+  ...(v4Shadow === null ? {} : { v4Shadow }),
 })
 
 const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record: ScorecardRecord) => {
@@ -901,6 +944,7 @@ const executeDailySession = async (
 
   const latestCanary = await stagePaperOpening(ctx, 'canary', runtime.canary, bootstrapEmptyBook, signal)
   const latestV3 = await stagePaperOpening(ctx, 'v3', runtime.v3, bootstrapEmptyBook, signal)
+  const v4ShadowReceipt = await readV4ShadowReceipt(ctx, sessionDate)
 
   const nowIso = new Date(await ctx.date.now()).toISOString()
   let latestSwingGrowth: SleeveReceiptRecord | null = null
@@ -932,7 +976,8 @@ const executeDailySession = async (
 
   const latestScorecard = await ctx.run(
     'daily-scorecard',
-    () => runtime.runScorecard(scorecardReceipts(sessionDate, latestCore, latestCanary, latestV3), signal),
+    () =>
+      runtime.runScorecard(scorecardReceipts(sessionDate, latestCore, latestCanary, latestV3, v4ShadowReceipt), signal),
     { maxRetryAttempts: 1 },
   )
   storeScorecard(ctx, sessionDate, latestScorecard)
@@ -1189,6 +1234,57 @@ const settleV52Shadow = async (
   }
 }
 
+type V4ShadowStatus =
+  | NonNullable<ReturnType<typeof learnV4Shadow>>['report']
+  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
+const v4ShadowTrackKey = 'v4Shadow:' + v4ShadowPolicy.hash
+const settleV4Shadow = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const intraday = record.intraday
+  if (intraday == null) return
+  try {
+    const day = record.v4ShadowDay
+    const complete =
+      day != null &&
+      day.date === intraday.date &&
+      day.controlNetMicros === intraday.netRealizedMicros &&
+      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+    const stored = complete ? await ctx.get<V4ShadowTrack>(v4ShadowTrackKey) : null
+    if (
+      stored !== null &&
+      (typeof stored !== 'object' ||
+        !Array.isArray(stored.observations) ||
+        typeof stored.lastFrozenAt !== 'string' ||
+        typeof stored.historyHash !== 'string')
+    ) {
+      throw new Error('corrupted v4Shadow track')
+    }
+    const result = complete ? learnV4Shadow(stored, day, frozenAt, revision) : null
+    if (result !== null) ctx.set(v4ShadowTrackKey, result.track)
+    const status: V4ShadowStatus = result?.report ?? {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: complete ? 'continuity' : 'evidence',
+    }
+    ctx.set('latestV4Shadow', status)
+    ctx.set(v4ShadowTrackKey + ':' + intraday.date, status)
+  } catch {
+    const status: V4ShadowStatus = {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: 'evidence',
+    }
+    ctx.set('latestV4Shadow', status)
+    ctx.set(v4ShadowTrackKey + ':' + intraday.date, status)
+  }
+}
+
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
@@ -1234,6 +1330,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       service: shadowService,
       method: 'ensureScheduled',
       key: shadowKey,
+      parameter: {},
+      inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
+    })
+    ctx.genericSend({
+      service: v4ShadowService,
+      method: 'ensureScheduled',
+      key: v4ShadowKey,
       parameter: {},
       inputSerde: restate.serde.json.schema<Record<string, never>>({ type: 'object', additionalProperties: false }),
     })
@@ -1343,6 +1446,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<MacroSwingGrowthShadowReport>(swingGrowthShadowKey + ':' + input.session)
     },
   ),
+  v4ShadowResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V4ShadowStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<V4ShadowStatus>(v4ShadowTrackKey + ':' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -1418,11 +1528,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const { retry, weekend, cutoff } = refreshWindow(start)
     if (now >= (Date.parse(refresh.dueAt) === weekend ? cutoff : start + 11 * hourMs)) return { skipped: true }
     const sessionDate = accountTradingDate(refresh.scheduledFor)
+    const v4ShadowReceipt = await readV4ShadowReceipt(ctx, sessionDate)
     const receipts = scorecardReceipts(
       sessionDate,
       await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore),
       await ctx.get<SleeveReceiptRecord>(stateKeys.latestCanary),
       await ctx.get<SleeveReceiptRecord>(stateKeys.latestV3),
+      v4ShadowReceipt,
     )
     const signal = ctx.request().attemptCompletedSignal
     const record = await ctx.run('refresh-scorecard', () => runtime.runScorecard(receipts, signal), {
@@ -1436,6 +1548,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
       await settleV51Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settleV52Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settleV4Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = finished < retry ? retry : weekend
     if (error !== null && retryAt !== null && finished < retryAt) {
@@ -1478,6 +1591,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       pressure: await ctx.get<PressureStatus>('latestPressure'),
       v51Shadow: await ctx.get<V51ShadowStatus>('latestV51Shadow'),
       v52Shadow: await ctx.get<V52ShadowStatus>('latestV52Shadow'),
+      v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
       ...(latestSwingGrowth === null ? {} : { latestSwingGrowth }),
