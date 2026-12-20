@@ -1,8 +1,9 @@
 import { brokerObservationPostgresFixture } from './broker-observation-postgres.test-support'
 import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Layer, Logger, References } from 'effect'
+import { Clock, Effect, Layer, Logger, Metric, References } from 'effect'
 import { HttpClient } from 'effect/http'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import type { ApplicationPlan } from '../app'
@@ -93,7 +94,7 @@ await mock.module('../db/broker-observations', () => ({
 }))
 
 const { acquireBrokerObservationRuntime } = await import('./broker-observation-runtime')
-const polls = await Effect.runPromise(
+const { polls, metrics } = await Effect.runPromise(
   Effect.scoped(
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse('2026-10-14T14:00:00.000Z'))
@@ -112,7 +113,7 @@ const polls = await Effect.runPromise(
         )
         polls.push(result.poll)
       }
-      return polls
+      return { polls, metrics: yield* PrometheusMetrics.format() }
     }),
   ).pipe(
     Effect.provideService(ValkeyCache, {
@@ -120,10 +121,11 @@ const polls = await Effect.runPromise(
       putAll: () =>
         currentFailure === undefined ? Effect.die('missing failure fixture') : Effect.fail(currentFailure),
     }),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
     Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
     Effect.provide(TestClock.layer()),
   ),
 )
 process.stdout.write(
-  `PUBLICATION_RESULT=${JSON.stringify({ polls, logs, retainedCauses, invalidations, publications })}\n`,
+  `PUBLICATION_RESULT=${JSON.stringify({ polls, logs, retainedCauses, invalidations, publications, metrics })}\n`,
 )

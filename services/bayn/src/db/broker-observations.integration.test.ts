@@ -4537,4 +4537,174 @@ describePostgres('Durable per-account broker observations', () => {
       yield* Effect.promise(() => obsHandlers.capture(makeCtx('capture-probe-1'), captureDelivery!.parameter))
       expect({ quotaWaits, reservedClaims }).toEqual({ quotaWaits: 0, reservedClaims: 1 })
     }))
+
+  test('BE30 stop ratchets and native protection cancels fence pre-mutation cuts as pending observations instead of NO_ADMISSIBLE_CUT', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket: first } = yield* publishFresh(store)
+      const reqAt = utcInstantFromEpochMillis(Date.parse(first.startedAt) + 1)
+      const validUntil = utcInstantFromEpochMillis(Date.parse(reqAt) + 5_000)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const be30IntentId = 'a'.repeat(64)
+      const cancelIntentId = 'b'.repeat(64)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${reqAt})`
+      for (const [intentId, clientOrderId] of [
+        [be30IntentId, 'be30-client-1'],
+        [cancelIntentId, 'cancel-client-1'],
+      ] as const) {
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+          decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+          created_at, updated_at
+        ) VALUES (
+          ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+          ${intentId}, ${'4'.repeat(64)}, ${accountId}, ${clientOrderId}, 'NVDA', 'BUY', 'LIMIT',
+          'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${reqAt}::timestamptz, ${reqAt}::timestamptz
+        )`
+      }
+      const be30Command = {
+        schemaVersion: 'bayn.jev-be30.v1',
+        intentId: be30IntentId,
+        accountId,
+        requestHash: 'c'.repeat(64),
+        replacementClientOrderId: 'be30-replace-1',
+        stopPriceMicros: '100050000',
+        stopLimitPriceMicros: '100000000',
+        validUntil,
+        snapshot: { protection: { identity: { brokerOrderId: 'be30-stop-order-1' } } },
+      }
+      yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+        VALUES (${be30IntentId}, ${accountId}, ${'d'.repeat(64)}, ${sql.json(be30Command)}, ${reqAt}::timestamptz)`
+
+      const beforeInvalidate = yield* Effect.flip(store.readState)
+      expect(beforeInvalidate.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(beforeInvalidate.observationFailure).toBeUndefined()
+
+      yield* store.invalidate
+      const afterInvalidate = yield* Effect.flip(store.readState)
+      expect(afterInvalidate.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(afterInvalidate.observationFailure).toBeUndefined()
+
+      yield* advanceToTicket(first, 2_000)
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        ${reqAt}::timestamptz + interval '1010 milliseconds' - clock_timestamp())))`
+      const { ticket: second } = yield* publishFresh(store)
+      expect(yield* store.readState).toEqual(observedBrokerState(snapshot(second)))
+
+      const cancelAt = utcInstantFromEpochMillis(Date.parse(second.startedAt) + 1)
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${cancelIntentId}, ${accountId}, 'cancel-stop-order-1', ${cancelAt}::timestamptz, false)`
+      yield* store.invalidate
+      const afterCancelInvalidate = yield* Effect.flip(store.readState)
+      expect(afterCancelInvalidate.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(afterCancelInvalidate.observationFailure).toBeUndefined()
+    }))
+
+  test('BE30 and native cancel enforce mutationConsistencyDelayMs in begin/publish and activity events fence publish/availableProjection', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const be30IntentId = 'a'.repeat(64)
+      const cancelIntentId = 'b'.repeat(64)
+      const setupAt = utcInstantFromEpochMillis(Date.now())
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${setupAt})`
+      for (const [intentId, clientOrderId] of [
+        [be30IntentId, 'be30-delay-client'],
+        [cancelIntentId, 'cancel-delay-client'],
+      ] as const) {
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+          decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+          created_at, updated_at
+        ) VALUES (
+          ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+          ${intentId}, ${'4'.repeat(64)}, ${accountId}, ${clientOrderId}, 'NVDA', 'BUY', 'LIMIT',
+          'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${setupAt}::timestamptz, ${setupAt}::timestamptz
+        )`
+      }
+
+      // 1. In-flight capture claimed before a BE30 command cannot publish, and begin() waits mutationConsistencyDelayMs.
+      const beforeBe30 = yield* claim(store)
+      yield* advanceToTicket(beforeBe30)
+      const be30At = utcInstantFromEpochMillis(Date.parse(beforeBe30.startedAt) + 10)
+      const be30ValidUntil = utcInstantFromEpochMillis(Date.parse(be30At) + 5_000)
+      const be30Command = {
+        schemaVersion: 'bayn.jev-be30.v1',
+        intentId: be30IntentId,
+        accountId,
+        requestHash: 'c'.repeat(64),
+        replacementClientOrderId: 'be30-delay-replace',
+        stopPriceMicros: '100050000',
+        stopLimitPriceMicros: '100000000',
+        validUntil: be30ValidUntil,
+        snapshot: { protection: { identity: { brokerOrderId: 'be30-delay-stop-1' } } },
+      }
+      yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+        VALUES (${be30IntentId}, ${accountId}, ${'d'.repeat(64)}, ${sql.json(be30Command)}, ${be30At}::timestamptz)`
+      expect(yield* store.publish(beforeBe30, snapshot(beforeBe30), 0)).toBeUndefined()
+
+      const be30Begin = yield* store.begin(`be30-delay-${randomUUID()}`, 0)
+      expect(be30Begin.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+      if (be30Begin.status === BrokerObservationClaimStatus.QuotaWait) {
+        expect(be30Begin.nextPollNotBeforeMs).toBeGreaterThanOrEqual(Date.parse(be30At) + 1_000)
+      }
+
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        ${be30At}::timestamptz + interval '1020 milliseconds' - clock_timestamp())))`
+
+      // 2. In-flight capture claimed before a native protection cancel cannot publish, and begin() waits mutationConsistencyDelayMs.
+      const beforeCancel = yield* claim(store)
+      yield* advanceToTicket(beforeCancel)
+      const cancelAt = utcInstantFromEpochMillis(Date.parse(beforeCancel.startedAt) + 10)
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${cancelIntentId}, ${accountId}, 'cancel-delay-stop-1', ${cancelAt}::timestamptz, false)`
+      expect(yield* store.publish(beforeCancel, snapshot(beforeCancel), 0)).toBeUndefined()
+
+      const cancelBegin = yield* store.begin(`cancel-delay-${randomUUID()}`, 0)
+      expect(cancelBegin.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+      if (cancelBegin.status === BrokerObservationClaimStatus.QuotaWait) {
+        expect(cancelBegin.nextPollNotBeforeMs).toBeGreaterThanOrEqual(Date.parse(cancelAt) + 1_000)
+      }
+
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        ${cancelAt}::timestamptz + interval '1020 milliseconds' - clock_timestamp())))`
+
+      // 3. In-flight capture claimed before broker_activity_events cannot publish.
+      const beforeActivity = yield* claim(store)
+      yield* advanceToTicket(beforeActivity)
+      const act1 = activityEvent(10, 10, 'fill')
+      yield* sql`INSERT INTO broker_activity_events (
+        account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+        ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+      ) VALUES (
+        ${accountId}, ${act1.sourceEventId}, ${act1.eventId}, ${act1.contentHash}, ${revision},
+        ${act1.refId}, NULL, ${act1.activityType}, ${act1.session.sessionId}, ${act1.session.requestId},
+        ${act1.receivedAt}::timestamptz, clock_timestamp() + interval '5 milliseconds', ${act1.activityJson}
+      )`
+      expect(yield* store.publish(beforeActivity, snapshot(beforeActivity), 0)).toBeUndefined()
+
+      // 4. Newer broker_activity_events row with available = true is rejected by availableProjection as ObservationPending.
+      yield* sql`SELECT pg_sleep(0.02)`
+      const { ticket: published } = yield* publishFresh(store)
+      expect(yield* store.readState).toEqual(observedBrokerState(snapshot(published)))
+      const act2 = activityEvent(11, 11, 'fill')
+      yield* sql`INSERT INTO broker_activity_events (
+        account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+        ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+      ) VALUES (
+        ${accountId}, ${act2.sourceEventId}, ${act2.eventId}, ${act2.contentHash}, ${revision},
+        ${act2.refId}, NULL, ${act2.activityType}, ${act2.session.sessionId}, ${act2.session.requestId},
+        ${act2.receivedAt}::timestamptz, clock_timestamp() + interval '5 milliseconds', ${act2.activityJson}
+      )`
+      yield* sql`SELECT pg_sleep(0.01)`
+      const afterActivity = yield* Effect.flip(store.readState)
+      expect(afterActivity.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(afterActivity.observationFailure).toBeUndefined()
+    }))
 })

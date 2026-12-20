@@ -15,7 +15,8 @@ import { BrokerEnvironment, BrokerProvider } from '../identity'
 import { makePassMarketCalendarRead, withPassMarketCalendarRead } from './calendar-cache'
 import { BrokerReadErrorKind } from './failures'
 import { make } from './http'
-import { BrokerRead } from './model'
+import { BrokerRead, OrderCollection, SortDirection } from './model'
+import { orderResponse } from './order-response.fixture'
 import { makeBrokerObservationBudget } from './poll-budget'
 
 const connection = Result.getOrThrow(
@@ -293,6 +294,63 @@ const makeScriptedClient = (attempts: readonly AttemptSpec[]) => {
   })
   return { client, stats, events: events as readonly string[] }
 }
+
+const historyQuery = {
+  status: OrderCollection.All,
+  direction: SortDirection.Descending,
+  limit: 500,
+  until: '2026-12-18T15:00:03.631Z',
+}
+
+test('a slow nested history retry can finish inside the original three-attempt header budget', async () => {
+  const { client, stats } = makeScriptedClient([
+    stall(),
+    resp({ afterMs: 9_999, body: JSON.stringify([orderResponse]), headers: { 'x-request-id': 'slow-page' } }),
+  ])
+  await run(
+    Effect.gen(function* () {
+      const budget = yield* makeBrokerObservationBudget
+      yield* budget.beginCapture
+      const startedAt = yield* Clock.currentTimeMillis
+      const broker = yield* make(connection).pipe(Effect.provideService(HttpClient.HttpClient, budget.decorate(client)))
+      const pending = yield* broker.orders(historyQuery).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(5_000)
+      expect(stats).toMatchObject({ calls: 2, canceled: 1, maxInFlight: 1 })
+      yield* TestClock.adjust(5_000)
+      expect(stats.calls).toBe(2)
+      yield* TestClock.adjust(4_999)
+      const result = yield* Fiber.join(pending)
+      expect(result.evidence.requestId).toBe('slow-page')
+      expect(result.value.map((order) => order.brokerOrderId)).toEqual([orderResponse.id])
+      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_200)
+    }),
+    client,
+  )
+})
+
+test.each([
+  ['history', historyQuery, 30_000, 15_000, 2, BrokerReadErrorKind.Transport],
+  ['short read', historyQuery, 12_000, 12_000, 2, BrokerReadErrorKind.Timeout],
+  ['open orders', { status: OrderCollection.Open, limit: 500 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
+  ['health probe', { status: OrderCollection.All, limit: 1 }, 30_000, 15_000, 3, BrokerReadErrorKind.Transport],
+] as const)(
+  'bounds %s attempts and cancels the stalled transport at its deadline',
+  async (_name, query, timeoutMs, deadline, calls, kind) => {
+    const { client, stats } = makeScriptedClient([stall()])
+    await run(
+      Effect.gen(function* () {
+        const broker = yield* make({ ...connection, operationTimeoutMs: timeoutMs })
+        const pending = yield* broker.orders(query).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(deadline - 1)
+        expect(stats).toMatchObject({ calls, canceled: calls - 1, inFlight: 1 })
+        yield* TestClock.adjust(1)
+        expect(yield* Fiber.join(pending)).toMatchObject({ operation: 'orders', kind, retryable: true })
+        expect(stats).toMatchObject({ calls, canceled: calls, inFlight: 0 })
+      }),
+      client,
+    )
+  },
+)
 
 interface CalendarRunOpts {
   readonly retryAttempts?: number

@@ -17,8 +17,10 @@ import {
   evaluateModeledRewardRiskDeadZoneGate,
   evaluateSetupEligibilityGate,
   evaluateTimedPostStopCooldownGate,
+  floor50TimedCooldownIntradayAlphaFilterPolicy,
   intradayAlphaFilterPolicyHash,
   timedCooldownIntradayAlphaFilterPolicy,
+  v51TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 
 describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
@@ -33,6 +35,42 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
     expect(timedHash).toMatch(/^[a-f0-9]{64}$/)
     expect(defaultIntradayAlphaFilterPolicyHash).not.toBe(timedHash)
     expect(Result.getOrThrow(intradayAlphaFilterPolicyHash(decodedDefault))).toBe(defaultIntradayAlphaFilterPolicyHash)
+
+    const decodedFloor50 = Result.getOrThrow(
+      decodeIntradayAlphaFilterPolicy(floor50TimedCooldownIntradayAlphaFilterPolicy),
+    )
+    expect(decodedFloor50).toEqual(floor50TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 1_900n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(false)
+    expect(
+      evaluateModeledRewardRiskDeadZoneGate({
+        modeledGainMicros: 5_000n,
+        modeledLossMicros: 10_000n,
+        excludedMinInclusiveBps: decodedFloor50.excludedModeledRewardRiskMinInclusiveBps,
+        excludedMaxExclusiveBps: decodedFloor50.excludedModeledRewardRiskMaxExclusiveBps,
+      }).admitted,
+    ).toBe(true)
+
+    const decodedV51 = Result.getOrThrow(decodeIntradayAlphaFilterPolicy(v51TimedCooldownIntradayAlphaFilterPolicy))
+    expect(decodedV51).toEqual(v51TimedCooldownIntradayAlphaFilterPolicy)
+    expect(
+      [499n, 500n, 2_499n, 2_500n, 4_999n, 5_000n].map(
+        (gain) =>
+          evaluateModeledRewardRiskDeadZoneGate({
+            modeledGainMicros: gain,
+            modeledLossMicros: 10_000n,
+            minimumModeledRewardRiskBps: decodedV51.minimumModeledRewardRiskBps,
+            excludedMinInclusiveBps: decodedV51.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: decodedV51.excludedModeledRewardRiskMaxExclusiveBps,
+          }).admitted,
+      ),
+    ).toEqual([false, true, true, false, false, true])
   })
 
   it('rejects malformed policies (unsorted or duplicate setups, inverted RR bounds, out-of-range fields)', () => {
@@ -67,6 +105,14 @@ describe('intraday alpha filter (Dec 11 EOD 10-session empirical gate)', () => {
           ...defaultIntradayAlphaFilterPolicy,
           excludedModeledRewardRiskMinInclusiveBps: 6_000,
           excludedModeledRewardRiskMaxExclusiveBps: 5_000,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeIntradayAlphaFilterPolicy({
+          ...defaultIntradayAlphaFilterPolicy,
+          minimumModeledRewardRiskBps: 2_501,
         }),
       ),
     ).toBe(true)

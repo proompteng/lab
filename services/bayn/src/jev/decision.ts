@@ -1,4 +1,9 @@
-import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import {
+  isJevProtocolV48,
+  isJevProtocolV52,
+  usesTimedAlphaFilter,
+  usesRetainedObstructionNoul,
+} from './protocol-features'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
@@ -38,7 +43,9 @@ import {
 import { JevCandidatePlanStatus } from './batch'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
+import { tradeAnchoredEntryPolicyForProtocol, v52PortfolioRiskPolicy } from './v47-equity-policy'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
   observation: JevObservationSchema,
@@ -60,13 +67,31 @@ type SupportedEntryCandidate = {
 }
 
 const EV_PROBABILITY_SCALE = 10_000n
+const MAX_COMPOSITE_RR_CAP_MULTIPLE = 2n
 
 const compareSupportedEntryCandidates = (
   left: SupportedEntryCandidate,
   right: SupportedEntryCandidate,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
+    if (rankCompositeByRewardRisk) {
+      const leftGain = left.modeledGainMicros
+      const rightGain = right.modeledGainMicros
+      const leftScorable = leftGain !== undefined && leftGain > 0n && left.modeledLossMicros > 0n
+      const rightScorable = rightGain !== undefined && rightGain > 0n && right.modeledLossMicros > 0n
+      if (leftScorable !== rightScorable) return leftScorable ? -1 : 1
+      if (leftScorable && rightScorable) {
+        const leftMaxGain = left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const rightMaxGain = right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const leftCappedGain = leftGain > leftMaxGain ? leftMaxGain : leftGain
+        const rightCappedGain = rightGain > rightMaxGain ? rightMaxGain : rightGain
+        const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
+        const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
+        if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
+      }
+    }
     if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
   } else if (
     rankByModeledExpectedValue &&
@@ -96,10 +121,11 @@ export const selectJevEntryCandidatesFromSupported = <Candidate extends Supporte
   candidates: readonly Candidate[],
   maximumPositions: number,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   const selected: Candidate[] = []
   for (const candidate of candidates.toSorted((left, right) =>
-    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue),
+    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue, rankCompositeByRewardRisk),
   )) {
     if (selected.some((entry) => entry.symbol === candidate.symbol)) continue
     selected.push(candidate)
@@ -247,7 +273,11 @@ export const selectJevEntryCandidates = (
       }
       const quoteExclusion =
         usesTimedAlphaFilter(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
-          ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
+          ? yield* jevTradeAnchoredQuoteExclusion({
+              snapshot: observation.snapshot,
+              symbol,
+              policy: tradeAnchoredEntryPolicyForProtocol(observation.protocol),
+            })
           : yield* jevEntryQuoteExclusion(quote)
       if (quoteExclusion !== null) continue
       for (const {
@@ -280,17 +310,81 @@ export const selectJevEntryCandidates = (
         })
       }
     }
+    const v52Concurrent = isJevProtocolV52(observation.protocol)
+    const heldPositions =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+        : []
+    const heldSymbols = new Set(heldPositions.map((position) => position.symbol))
+    const openPositions = heldSymbols.size
+    if (v52Concurrent && openPositions >= observation.protocol.maximumPositions) {
+      return { entryPlanRejections, selected: [] }
+    }
+    const equityMicros =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? BigInt(observation.portfolio.brokerState.account.equityMicros)
+        : 0n
+    let heldGrossWeight = 0
+    let heldNetWeight = 0
+    const heldClusterDirectionCounts = new Map<string, number>()
+    if (v52Concurrent && equityMicros > 0n) {
+      for (const position of heldPositions) {
+        const mv = BigInt(position.marketValueMicros)
+        const absMv = mv < 0n ? -mv : mv
+        const direction = BigInt(position.quantityAtoms) < 0n ? 'SHORT' : 'LONG'
+        const weight = Number(absMv) / Number(equityMicros)
+        heldGrossWeight += weight
+        heldNetWeight += direction === 'SHORT' ? -weight : weight
+        const cluster = portfolioRiskClusterForSymbol(position.symbol)
+        if (cluster !== undefined) {
+          const key = `${cluster}:${direction}`
+          heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
+        }
+      }
+    }
+    const maxPortfolioGrossWeight = v52PortfolioRiskPolicy.maxPortfolioGrossWeightBps / 10_000
+    const maxPortfolioNetWeight = v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps / 10_000
+    const remainingGrossHeadroom = v52Concurrent ? Math.max(0, maxPortfolioGrossWeight - heldGrossWeight) : 1
+    const headroomForDirection = (direction: 'LONG' | 'SHORT'): number => {
+      if (!v52Concurrent) return 1
+      const netHeadroom =
+        direction === 'LONG'
+          ? Math.max(0, maxPortfolioNetWeight - heldNetWeight)
+          : Math.max(0, maxPortfolioNetWeight + heldNetWeight)
+      return Math.min(remainingGrossHeadroom, netHeadroom)
+    }
+    const filteredEligible = v52Concurrent
+      ? eligible.filter((candidate) => {
+          if (heldSymbols.has(candidate.symbol)) return false
+          const direction = isShortEntryProposal(candidate.proposal) ? 'SHORT' : 'LONG'
+          const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
+          if (cluster !== undefined) {
+            const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
+            if (existingCount >= v52PortfolioRiskPolicy.maxSameDirectionPerCluster) return false
+          }
+          return headroomForDirection(direction) > 0
+        })
+      : eligible
+    // In v52 concurrent disjoint mode, each autonomous cycle owns one symbol (enabling native per-cycle
+    // BE20, jev-exit-target.v5, and residual stop recovery), while up to 3 disjoint cycles run concurrently.
+    const perCycleLimit = v52Concurrent ? 1 : observation.protocol.maximumPositions
     return {
       entryPlanRejections,
       selected: selectJevEntryCandidatesFromSupported(
-        eligible,
-        observation.protocol.maximumPositions,
+        filteredEligible,
+        perCycleLimit,
         usesRetainedObstructionNoul(observation.protocol),
-      ).map(({ symbol, proposal }) => ({
-        symbol,
-        weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),
-        exitPlan: nativeEntryProposalExitPlan(proposal),
-      })),
+        v52Concurrent,
+      ).map(({ symbol, proposal }) => {
+        const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
+        const rawWeight = proposal.funding.maximumTargetWeight
+        const cappedWeight = v52Concurrent ? Math.min(rawWeight, headroomForDirection(direction)) : rawWeight
+        return {
+          symbol,
+          weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),
+          exitPlan: nativeEntryProposalExitPlan(proposal),
+        }
+      }),
     }
   })
 

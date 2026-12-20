@@ -312,7 +312,7 @@ test('raw chart and Jev provider calls bind their parent through the committed s
       if (
         disposition.status !== 'READY' ||
         completion.jev.status !== 'RECEIVED' ||
-        disposition.visual.response.model !== 'jev-1.14.0'
+        disposition.visual.response.model !== fixture.protocol.model
       )
         throw Error('Fixture requires both provider stages')
       const visual = Result.getOrThrow(

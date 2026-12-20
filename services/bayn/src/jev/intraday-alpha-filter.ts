@@ -78,12 +78,13 @@ export const IntradayAlphaFilterPolicySchema = Schema.Struct({
     }),
   ),
   minimumShortBidDepthCoverageBps: CoverageBpsSchema,
+  minimumModeledRewardRiskBps: Schema.optionalKey(ModeledRrMinBpsSchema),
   excludedModeledRewardRiskMinInclusiveBps: ModeledRrMinBpsSchema,
   excludedModeledRewardRiskMaxExclusiveBps: ModeledRrMaxBpsSchema,
   postStopCooldownMs: CooldownMsSchema,
 }).check(
-  Schema.makeFilter((policy) =>
-    policy.excludedModeledRewardRiskMinInclusiveBps < policy.excludedModeledRewardRiskMaxExclusiveBps
+  Schema.makeFilter((policy) => [
+    ...(policy.excludedModeledRewardRiskMinInclusiveBps < policy.excludedModeledRewardRiskMaxExclusiveBps
       ? []
       : [
           {
@@ -91,8 +92,17 @@ export const IntradayAlphaFilterPolicySchema = Schema.Struct({
             issue:
               'excludedModeledRewardRiskMinInclusiveBps must be strictly less than excludedModeledRewardRiskMaxExclusiveBps',
           },
-        ],
-  ),
+        ]),
+    ...(policy.minimumModeledRewardRiskBps === undefined ||
+    policy.minimumModeledRewardRiskBps <= policy.excludedModeledRewardRiskMinInclusiveBps
+      ? []
+      : [
+          {
+            path: ['minimumModeledRewardRiskBps'],
+            issue: 'minimumModeledRewardRiskBps cannot exceed excludedModeledRewardRiskMinInclusiveBps',
+          },
+        ]),
+  ]),
 )
 export type IntradayAlphaFilterPolicy = typeof IntradayAlphaFilterPolicySchema.Type
 
@@ -133,6 +143,17 @@ export const timedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy =
   postStopCooldownMs: 900_000,
 })
 
+export const floor50TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...timedCooldownIntradayAlphaFilterPolicy,
+  excludedModeledRewardRiskMinInclusiveBps: 0,
+  excludedModeledRewardRiskMaxExclusiveBps: 5_000,
+})
+
+export const v51TimedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy = Object.freeze({
+  ...timedCooldownIntradayAlphaFilterPolicy,
+  minimumModeledRewardRiskBps: 500,
+})
+
 export const defaultIntradayAlphaFilterPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultIntradayAlphaFilterPolicy),
 )
@@ -160,6 +181,7 @@ export const ModeledRewardRiskDeadZoneEvaluationSchema = Schema.Struct({
   admitted: Schema.Boolean,
   rejectionReason: Schema.NullOr(Schema.Enum(IntradayAlphaFilterRejectionReason)),
   modeledRewardRiskBpsFloor: Schema.NullOr(UnsignedMicrosSchema),
+  minimumModeledRewardRiskBps: Schema.optionalKey(ModeledRrMinBpsSchema),
   excludedMinInclusiveBps: ModeledRrMinBpsSchema,
   excludedMaxExclusiveBps: ModeledRrMaxBpsSchema,
 })
@@ -287,15 +309,19 @@ export const evaluateSetupEligibilityGate = (input: {
 export const evaluateModeledRewardRiskDeadZoneGate = (input: {
   readonly modeledGainMicros: bigint
   readonly modeledLossMicros: bigint
+  readonly minimumModeledRewardRiskBps?: number | undefined
   readonly excludedMinInclusiveBps?: number
   readonly excludedMaxExclusiveBps?: number
 }): ModeledRewardRiskDeadZoneEvaluation => {
+  const minFloorBps = input.minimumModeledRewardRiskBps
   const minBps =
     input.excludedMinInclusiveBps ?? defaultIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps
   const maxBps =
     input.excludedMaxExclusiveBps ?? defaultIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps
-
+  const optionalFloor = minFloorBps === undefined ? {} : { minimumModeledRewardRiskBps: minFloorBps }
   if (
+    (minFloorBps !== undefined &&
+      (!isValidNonNegativeBps(minFloorBps, MAX_MODELED_REWARD_RISK_BPS) || minFloorBps > minBps)) ||
     !isValidNonNegativeBps(minBps, MAX_MODELED_REWARD_RISK_BPS) ||
     !isValidPositiveBps(maxBps, MAX_MODELED_REWARD_RISK_BPS) ||
     minBps >= maxBps
@@ -308,26 +334,27 @@ export const evaluateModeledRewardRiskDeadZoneGate = (input: {
       excludedMaxExclusiveBps: defaultIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
     }
   }
-
   if (input.modeledGainMicros <= 0n || input.modeledLossMicros <= 0n) {
     return {
       admitted: false,
       rejectionReason: IntradayAlphaFilterRejectionReason.InvalidCandidate,
       modeledRewardRiskBpsFloor: null,
+      ...optionalFloor,
       excludedMinInclusiveBps: minBps,
       excludedMaxExclusiveBps: maxBps,
     }
   }
-
   const scaledGain = input.modeledGainMicros * BPS_SCALE
   const modeledRewardRiskBpsFloor = scaledGain / input.modeledLossMicros
+  const belowMinimumFloor = minFloorBps !== undefined && scaledGain < input.modeledLossMicros * BigInt(minFloorBps)
   const inDeadZone =
-    scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps)
-
+    belowMinimumFloor ||
+    (scaledGain >= input.modeledLossMicros * BigInt(minBps) && scaledGain < input.modeledLossMicros * BigInt(maxBps))
   return {
     admitted: !inDeadZone,
     rejectionReason: inDeadZone ? IntradayAlphaFilterRejectionReason.ModeledRewardRiskInDeadZone : null,
     modeledRewardRiskBpsFloor: modeledRewardRiskBpsFloor.toString(),
+    ...optionalFloor,
     excludedMinInclusiveBps: minBps,
     excludedMaxExclusiveBps: maxBps,
   }
@@ -435,6 +462,9 @@ export const evaluateIntradayAlphaFilter = (
     const modeledRewardRiskGate = evaluateModeledRewardRiskDeadZoneGate({
       modeledGainMicros: BigInt(candidate.modeledGainMicros),
       modeledLossMicros: BigInt(candidate.modeledLossMicros),
+      ...(policy.minimumModeledRewardRiskBps === undefined
+        ? {}
+        : { minimumModeledRewardRiskBps: policy.minimumModeledRewardRiskBps }),
       excludedMinInclusiveBps: policy.excludedModeledRewardRiskMinInclusiveBps,
       excludedMaxExclusiveBps: policy.excludedModeledRewardRiskMaxExclusiveBps,
     })

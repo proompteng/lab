@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import { jevModel, retainedJevModel } from './jev/contract'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, stableU128, stableU64 } from './hash'
@@ -25,6 +24,7 @@ import {
   type DecodedInferenceCostRequest,
   type InferenceCostEvidence,
 } from './inference-costs'
+import { JevRequestSchema } from './jev/contract'
 import type { LedgerAccountRecord, LedgerTransferRecord } from './ledger-plan/model'
 import { transferMetadataMatches } from './ledger-plan/verification'
 import {
@@ -44,6 +44,28 @@ export const inferenceExpenseCoverageFrom = '2026-10-05'
 export const inferenceExpenseRateCard = {
   schemaVersion: 'bayn.inference-rate-card.v1',
   rates: [
+    {
+      provider: 'typesafe',
+      model: 'jev-1.16.0',
+      currency: 'USD',
+      source:
+        'TypeSafe Jev 1.16 introductory rate through December 31 UTC, https://docs.typesafe.ai/models, verified 2026-12-19.',
+      effectiveFrom: '2026-12-16T00:00:00.000Z',
+      effectiveUntil: '2027-01-01T00:00:00.000Z',
+      inputMicrosPerMillionTokens: '21000',
+      outputMicrosPerMillionTokens: '0',
+    },
+    {
+      provider: 'typesafe',
+      model: 'jev-1.16.0',
+      currency: 'USD',
+      source:
+        'TypeSafe Jev 1.16 standard rate from January 1 UTC, https://docs.typesafe.ai/models, verified 2026-12-19.',
+      effectiveFrom: '2027-01-01T00:00:00.000Z',
+      effectiveUntil: '9999-12-31T23:59:59.999Z',
+      inputMicrosPerMillionTokens: '42000',
+      outputMicrosPerMillionTokens: '0',
+    },
     {
       provider: 'typesafe',
       model: 'jev-1.14.0',
@@ -360,7 +382,7 @@ const decodeQuoteWithRateHasher = (
         )
       if (
         quote.rate !== null &&
-        quote.rate.provider !== (line.model === jevModel || line.model === retainedJevModel ? 'typesafe' : 'openai')
+        quote.rate.provider !== (Schema.is(JevRequestSchema.fields.model)(line.model) ? 'typesafe' : 'openai')
       )
         return yield* Result.fail(new InferenceCostError({ message: 'Stage tariff belongs to another provider' }))
     }

@@ -5,6 +5,7 @@ import { canonicalHashV1Result, sha256 } from '../hash'
 import { nativeReplayPolicyIdentity, nativeReplayPolicyManifest } from '../intraday-replay/native-policy'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
+import { retainedJevProtocolV47Document, retainedJevProtocolV49Document } from '../jev/protocol'
 import { loadSharedJevProtocol } from '../strategy'
 import { intradayAlphaPromptsHash, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { makeRepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
@@ -13,6 +14,7 @@ import { frozenControlOrigin, frozenDeployedControlIdentity } from './frozen-con
 import {
   ResearchStrategyEngine,
   makeResearchStrategyBinding,
+  nativeJevPolicyPrompts,
   researchStrategyEngineMatchesRole,
   researchStrategyInferenceModels,
   researchStrategyPolicyMaterial,
@@ -45,6 +47,18 @@ const frozen = Result.getOrThrow(
 )
 
 describe('explicit research engine binding', () => {
+  test('historical and active composite research reproduce their own chart and entry prompt hashes', () => {
+    for (const parameters of [retainedJevProtocolV47Document, retainedJevProtocolV49Document, protocol]) {
+      const candidate = Result.getOrThrow(
+        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters }),
+      )
+      expect(Result.getOrThrow(canonicalHashV1Result(researchStrategyPolicyMaterial(candidate).prompts))).toBe(
+        parameters.entryQuestionPolicyHash,
+      )
+      expect(nativeJevPolicyPrompts(parameters, true)).toMatchObject({ model: parameters.model })
+    }
+  })
+
   test('retains every legacy native strategy identity without redefining the candidate role', () => {
     for (const [policy, binding] of [
       [JevResearchPolicy.Candidate, jev],

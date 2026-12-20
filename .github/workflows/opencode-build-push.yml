@@ -31,6 +31,8 @@ on:
       - nix/images/opencode.nix
       - nix/images/opencode-cli.nix
       - nix/images/antigravity-cli.nix
+      - nix/images/openresearch-cli.nix
+      - nix/images/openresearch.json
       - nix/images/opencode-validation-tools.nix
       - nix/packages/relay.nix
       - nix/images/bayn-runtime-root.nix

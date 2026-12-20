@@ -1,12 +1,20 @@
 import { expect, test } from 'bun:test'
 import { Effect, Option, Result, Schema } from 'effect'
 
+import { makeRuntimeProvenanceResult } from '../contracts'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { makeIntradayCycleDraft, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
+import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
 import { quantityScale } from '../quantity'
+import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { makeJevStrategyRuntime, supportsConcurrentDisjointPositions } from '../strategy'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { JevBatchPlanVersion, JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import { verifyJevBatchAdmission } from './batch-admission.test-support'
 import { buildChartJevRequest } from './chart-questions'
 import { makeCompositeEntryJudgmentRequest } from './composite-questions'
@@ -19,21 +27,57 @@ import {
   entryEvaluationRequestFixture,
   fixtureEntryAnswers,
 } from './entry-inference.test-support'
-import { hasRequiredRewardRiskRatio, meetsMinimumProtectiveStopDistance } from './entry-proposals'
+import { makeNativeChartEvidence } from './chart-evidence'
+import { jevEntryEconomics } from './entry-economics'
+import { hasRequiredRewardRiskRatio, makeEntryProposals, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
+import { makeJevObservation } from './observation'
 import { makeJevEntryQuery } from './observation-query'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
+  candidateJevProtocolV51Document,
+  candidateJevProtocolV51Identity,
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV52Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
 } from './protocol'
-import { compileJevEntry } from './runtime'
+import { decodeJevPortfolio, JevPurpose } from './portfolio'
+import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
-import { equityMacroContext, equityRiskParityMode, v47RiskParityPolicy, MacroContextSchema } from './v47-equity-policy'
+import { makeJevTradingSignalBatch } from './trading-signals'
+import {
+  bePolicyForProtocol,
+  equityMacroContext,
+  equityRiskParityMode,
+  protectiveStopLimitSlippageBps,
+  rewardRiskStopLimitSlippageBps,
+  tradeAnchoredEntryPolicyForProtocol,
+  v47RiskParityPolicy,
+  v51CandidateSymbols,
+  v51EntryCutoffMinutesBeforeClose,
+  v51EquityPolicyHash,
+  v51IntradayExecutionModel,
+  v51ProtectiveStopLimitSlippageBps,
+  v52Be20Policy,
+  v52CandidateSymbols,
+  v52EntryCutoffMinutesBeforeClose,
+  v52EquityPolicyHash,
+  v52IntradayExecutionModel,
+  v52MaximumGrossWeight,
+  v52MaximumPositions,
+  v52MaximumSymbolWeight,
+  v52PortfolioRiskPolicy,
+  v52RiskParityPolicy,
+  v52TradeAnchoredEntryPolicy,
+  MacroContextSchema,
+} from './v47-equity-policy'
 
 const hash = (x: unknown) => Result.getOrThrow(canonicalHashV1Result(x))
 const funding = {
@@ -49,6 +93,7 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
   const { chart, assessments, proposal } = obstructionFixture(short, condition === 'PRESENT' ? [103, 103] : [103, 104])
   const prepared = Result.getOrThrow(
     makeCompositeEntryJudgmentRequest({
+      model: protocol.model,
       chart,
       assessments,
       proposals: [proposal],
@@ -91,7 +136,7 @@ const judgment = (short: boolean, condition: 'PRESENT' | 'ABSENT' | 'UNKNOWN') =
   return { chart, proposal, request, evaluate }
 }
 
-test('v49 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
+test('v50 cannot regain the continuous market, admit a mismatched policy, or amplify a tailwind', () => {
   expect(protocol.marketProfiles.map((m) => m.feed)).toEqual(['iex'])
   expect(protocol.universe.includes('SPY')).toBe(true)
   expect(protocol.candidateSymbols.some((s) => s.includes('/') || String(s) === 'SPY')).toBe(false)
@@ -173,7 +218,7 @@ for (const short of [false, true]) {
     expect(isSideInPostStopCooldown(stopped, 'AAPL', side, expired)).toBe(false)
     expect(isSideInPostStopCooldown([{ symbol: 'AAPL', side }], 'AAPL', side, expired)).toBe(true)
   })
-  test(side + ' v49 admits a jointly confirmed setup only with an intact protective stop', () => {
+  test(side + ' v50 admits a jointly confirmed setup only with an intact protective stop', () => {
     const { evaluate, request, proposal } = judgment(short, 'ABSENT')
     expect(evaluate(0.8, 0.6).supported).toHaveLength(1)
     expect(evaluate(0.8, 0.599999).supported).toHaveLength(0)
@@ -299,7 +344,7 @@ for (const [bps, regime, shares] of [
   ['stale', 'BENCHMARK_UNAVAILABLE', 56],
 ] as const)
   test(
-    'v49 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
+    'v50 reproduces causal SPY ' + bps + ' through chart, judgment, target and executable quantity',
     () => {
       const source = nativeJevFixture()
       const { snapshot } = source
@@ -352,7 +397,7 @@ for (const [bps, regime, shares] of [
     30_000,
   )
 
-test('v49 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
+test('v50 keeps IEX trade anchoring for a 40-share print and a wide quote at the inclusive ten-second boundary', () => {
   const { snapshot, query, protocol: compiled } = nativeJevFixture()
   const q = makeJevEntryQuery({
     protocol: compiled,
@@ -402,7 +447,7 @@ test('v49 keeps IEX trade anchoring for a 40-share print and a wide quote at the
   expect(() => source(10_001)).toThrow('No candidate has complete raw data')
 }, 30_000)
 
-test('v49 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
+test('v50 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
   const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z')
   const evidence = nativeJevDecisionEvidence(warmup)
   const { plan, preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
@@ -426,7 +471,7 @@ test('v49 spends no inference slots before the fifth bar and rearms on the next 
   expect(Result.getOrThrow(decideJevEntry(ready)).selectedSymbols).toEqual(['AAPL'])
 })
 
-test('a missing interior minute excludes only that v49 symbol and leaves the v46 batch unchanged', () => {
+test('a missing interior minute excludes only that v50 symbol and leaves the v46 batch unchanged', () => {
   for (const doc of [protocol, retainedJevProtocolV46Document]) {
     const source = nativeJevFixture(undefined, undefined, undefined, { ...doc, candidateSymbols: ['AAPL', 'AMZN'] })
     const { snapshot } = streamingFixtureFromRaw(
@@ -450,3 +495,894 @@ test('a missing interior minute excludes only that v49 symbol and leaves the v46
     }
   }
 })
+
+test('v51 enforces decoupled 5bp R:R with 0.05R micro-floor + [0.25, 0.50) dead-zone, 60m pre-close cutoff, 20bp broker stop-limit collar, and MU exclusion without altering v49/v50 hashes', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  expect(decodedV51.schemaVersion).toBe('bayn.jev.protocol.v51')
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(v51EntryCutoffMinutesBeforeClose)
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(60)
+  expect(decodedV51.model).toBe('jev-1.16.0')
+  expect(protocol.entryCutoffMinutesBeforeClose).toBe(5)
+  expect(protocol.candidateSymbols).toContain('MU')
+  expect(decodedV51.maximumEntryLimitSlippageBps).toBe(5)
+  expect(protectiveStopLimitSlippageBps(decodedV51)).toBe(v51ProtectiveStopLimitSlippageBps)
+  expect(protectiveStopLimitSlippageBps(protocol)).toBe(5)
+  expect(rewardRiskStopLimitSlippageBps(decodedV51)).toBe(5)
+  expect(rewardRiskStopLimitSlippageBps(protocol)).toBe(5)
+  expect(decodedV51.equityPolicyHash).toBe(v51EquityPolicyHash)
+  expect(decodedV51.executionModel).toEqual(v51IntradayExecutionModel)
+  expect(decodedV51.executionModel.order.submissionCutoffBeforeCloseMs).toBe(60 * 60_000)
+  expect(decodedV51.candidateSymbols).toEqual(v51CandidateSymbols)
+  expect(decodedV51.candidateSymbols.includes('MU')).toBe(false)
+  expect(candidateJevProtocolV51Identity.parameterHash).toBe(hash(candidateJevProtocolV51Document))
+
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
+  for (const direction of ['long', 'short'] as const) {
+    expect(
+      [100n, 499n, 500n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
+        hasRequiredRewardRiskRatio(candidateJevProtocolV51Document, MarketKind.Equity, gain, 10_000n, direction),
+      ),
+    ).toEqual([false, false, true, true, false, false, true])
+  }
+
+  for (const invalid of [
+    { ...candidateJevProtocolV51Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV51Document, executionModel: protocol.executionModel },
+    { ...candidateJevProtocolV51Document, equityPolicyHash: protocol.equityPolicyHash },
+    { ...candidateJevProtocolV51Document, candidateSymbols: protocol.candidateSymbols },
+    { ...protocol, entryCutoffMinutesBeforeClose: 60 as const },
+    { ...protocol, executionModel: v51IntradayExecutionModel },
+    { ...protocol, equityPolicyHash: v51EquityPolicyHash },
+  ]) {
+    expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
+  }
+
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const calendar = native.snapshot.manifest.calendar
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  if (v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+    throw new Error('Expected v3 cycle execution policy')
+  }
+  const sessionDate = native.snapshot.manifest.sessionDate
+  const session = calendar.sessions.find((entry) => entry.date === sessionDate)!
+  const v51CutoffIso = new Date(Date.parse(session.closeAt) - 60 * 60_000).toISOString()
+  const beforeCutoffIso = new Date(Date.parse(v51CutoffIso) - 1_000).toISOString()
+  const postCutoffManageIso = new Date(Date.parse(v51CutoffIso) + 61_000).toISOString()
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, beforeCutoffIso)?.date).toBe(sessionDate)
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, v51CutoffIso)).toBeUndefined()
+
+  const v51Draft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v51ExecutionPolicy,
+      },
+      calendar,
+      session,
+      1,
+    ),
+  )
+  expect(v51Draft.window.submissionCutoffAt).toBe(v51CutoffIso)
+  expect(Result.isSuccess(jevObservationQuery(v51Draft, decodedV51, calendar, beforeCutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(Result.isFailure(jevObservationQuery(v51Draft, decodedV51, calendar, v51CutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(
+    Result.isSuccess(
+      jevPricingQuery(
+        v51Draft,
+        decodedV51,
+        calendar,
+        postCutoffManageIso,
+        ['NVDA'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    ),
+  ).toBe(true)
+
+  const evaluateLongTarget = (targetHigh: number, targetProtocol = decodedV51) => {
+    const bars = [101, 101, 101, 101, 101, targetHigh, 101].map((high, index) => {
+      const minuteBeforeWindowEnd = 7 - index
+      return {
+        minuteBeforeWindowEnd,
+        high,
+        low: minuteBeforeWindowEnd === 7 ? 97 : 99,
+        open: 100,
+        close: 100,
+        volume: 100,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt: '2026-11-24T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const presence = { status: 'ASSESSED', probability: 0.9 } as const
+    const absent = { status: 'NOT_IDENTIFIED' } as const
+    const assessments = {
+      schemaVersion: 'bayn.chart-assessments.v4' as const,
+      symbol: chart.symbol,
+      windowEndAt: chart.windowEndAt,
+      barsHash: chart.barsHash,
+      pngHash: chart.pngHash,
+      support: { presence, anchor: { ...presence, barId: barId(7) } },
+      resistance: { presence, anchor: { ...presence, barId: barId(2) } },
+      base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+    }
+    const base = {
+      chart,
+      protocol: targetProtocol,
+      bidMicros: 100_000_000n,
+      askMicros: 100_020_000n,
+      capitalMicros: '100000000000',
+    }
+    const economics = Result.getOrThrow(
+      jevEntryEconomics({ ...base, feeAt: chart.windowEndAt, symbol: chart.symbol, cryptoFeeTier: null }),
+    )!
+    return Result.getOrThrow(makeEntryProposals({ ...base, assessments, economics })).proposals
+  }
+
+  // Micro-target (~0.02R < 0.05R): v50 admits, v51 rejects
+  expect(evaluateLongTarget(100.18, protocol)).toHaveLength(1)
+  expect(evaluateLongTarget(100.18, decodedV51)).toHaveLength(0)
+  // Core [0.05R, 0.25R) winner (~0.055R): v51 admits and binds 20bp protective stop-limit ($96.80 vs v50 $96.95)
+  expect(evaluateLongTarget(100.32, decodedV51)[0]?.stopLimitPriceMicros).toBe('96800000')
+  expect(evaluateLongTarget(100.32, protocol)[0]?.stopLimitPriceMicros).toBe('96950000')
+  // Decoupled 0.50R boundary ($101.75 -> ~5140 bps at 5bp ref, which would fall into [2500, 5000) if coupled to 20bp): v51 admits
+  expect(evaluateLongTarget(101.75, decodedV51)[0]?.stopLimitPriceMicros).toBe('96800000')
+
+  const evaluateShortTarget = (supportLow: number, targetProtocol = decodedV51) => {
+    const bars = [100, 100, 100, 100, 100, 100, 100].map((_, index) => {
+      const minuteBeforeWindowEnd = 7 - index
+      return {
+        minuteBeforeWindowEnd,
+        high: minuteBeforeWindowEnd === 7 ? 103 : 101,
+        low: minuteBeforeWindowEnd === 2 ? supportLow : 99.5,
+        open: 100,
+        close: 100,
+        volume: 100,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt: '2026-11-24T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const presence = { status: 'ASSESSED', probability: 0.9 } as const
+    const absent = { status: 'NOT_IDENTIFIED' } as const
+    return Result.getOrThrow(
+      makeShortEntryProposals({
+        chart,
+        protocol: targetProtocol,
+        bidMicros: 100_000_000n,
+        askMicros: 100_020_000n,
+        capitalMicros: '100000000000',
+        displayedBidQuantityAtoms: 250_000_000_000n,
+        assessments: {
+          schemaVersion: 'bayn.chart-assessments.v4' as const,
+          symbol: chart.symbol,
+          windowEndAt: chart.windowEndAt,
+          barsHash: chart.barsHash,
+          pngHash: chart.pngHash,
+          support: { presence, anchor: { ...presence, barId: barId(2) } },
+          resistance: { presence, anchor: { ...presence, barId: barId(7) } },
+          base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+        },
+      }),
+    )
+  }
+
+  expect(evaluateShortTarget(99.82, protocol)).toHaveLength(1)
+  expect(evaluateShortTarget(99.82, decodedV51)).toHaveLength(0)
+  expect(evaluateShortTarget(99.7, decodedV51)[0]?.stopLimitPriceMicros).toBe('103210000')
+  expect(evaluateShortTarget(99.7, protocol)[0]?.stopLimitPriceMicros).toBe('103060000')
+  expect(evaluateShortTarget(98.3, decodedV51)[0]?.stopLimitPriceMicros).toBe('103210000')
+})
+
+test('dormant reward-weighted composite ranking preserves strict weak ordering across all permutations with unscorable candidates', () => {
+  const pair = [
+    {
+      symbol: 'AAPL',
+      proposalId: 'aapl-low-rr',
+      structuralSupport: 0.75,
+      compositeRank: 18_000_000n,
+      modeledGainMicros: 5_100n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'NVDA',
+      proposalId: 'nvda-high-rr',
+      structuralSupport: 0.75,
+      compositeRank: 17_500_000n,
+      modeledGainMicros: 16_700n,
+      modeledLossMicros: 10_000n,
+    },
+  ] as const
+  expect(selectJevEntryCandidatesFromSupported(pair, 1, false)[0]?.symbol).toBe('AAPL')
+  expect(selectJevEntryCandidatesFromSupported(pair, 1, false, true)[0]?.symbol).toBe('NVDA')
+
+  const a = {
+    symbol: 'AAPL',
+    proposalId: 'a-low-rr',
+    structuralSupport: 0.75,
+    compositeRank: 20_000_000n,
+    modeledGainMicros: 5_100n,
+    modeledLossMicros: 10_000n,
+  }
+  const b = {
+    symbol: 'MSFT',
+    proposalId: 'b-unscorable',
+    structuralSupport: 0.75,
+    compositeRank: 15_000_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const c = {
+    symbol: 'NVDA',
+    proposalId: 'c-high-rr',
+    structuralSupport: 0.75,
+    compositeRank: 12_000_000n,
+    modeledGainMicros: 20_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const permutations = [
+    [a, b, c],
+    [a, c, b],
+    [b, a, c],
+    [b, c, a],
+    [c, a, b],
+    [c, b, a],
+  ] as const
+  for (const permutation of permutations) {
+    expect(selectJevEntryCandidatesFromSupported(permutation, 3, false, true).map(({ symbol }) => symbol)).toEqual([
+      'NVDA',
+      'AAPL',
+      'MSFT',
+    ])
+  }
+})
+
+test('v51 keeps a valid 09:30-12:00 ET entry window on 210m early-close sessions under its 60m cutoff while v50 stays locked', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  const v50ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (
+    v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3' ||
+    v50ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3'
+  ) {
+    throw new Error('Expected v3 cycle execution policies')
+  }
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const earlyCloseSession = {
+    date: '2026-11-27',
+    openAt: '2026-11-27T14:30:00.000Z',
+    closeAt: '2026-11-27T18:00:00.000Z',
+  }
+  const earlyCalendar = {
+    ...native.snapshot.manifest.calendar,
+    sessions: [earlyCloseSession],
+    providerSessions: [
+      {
+        date: earlyCloseSession.date,
+        regularOpenAt: earlyCloseSession.openAt,
+        regularCloseAt: earlyCloseSession.closeAt,
+        sessionOpenAt: earlyCloseSession.openAt,
+        sessionCloseAt: earlyCloseSession.closeAt,
+      },
+    ],
+  }
+  const beforeCutoffEarlyIso = '2026-11-27T16:59:59.000Z'
+  const cutoffEarlyIso = '2026-11-27T17:00:00.000Z'
+  expect(selectIntradayExecutionSession(earlyCalendar, v51ExecutionPolicy, beforeCutoffEarlyIso)?.date).toBe(
+    '2026-11-27',
+  )
+  expect(selectIntradayExecutionSession(earlyCalendar, v51ExecutionPolicy, cutoffEarlyIso)).toBeUndefined()
+  const v51EarlyDraft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v51ExecutionPolicy,
+      },
+      earlyCalendar,
+      earlyCloseSession,
+      1,
+    ),
+  )
+  expect(v51EarlyDraft.window.submissionCutoffAt).toBe(cutoffEarlyIso)
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(v51EarlyDraft, decodedV51, earlyCalendar, beforeCutoffEarlyIso, JevPurpose.Entry),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(jevObservationQuery(v51EarlyDraft, decodedV51, earlyCalendar, cutoffEarlyIso, JevPurpose.Entry)),
+  ).toBe(true)
+  expect(selectIntradayExecutionSession(earlyCalendar, v50ExecutionPolicy, cutoffEarlyIso)?.date).toBe('2026-11-27')
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(
+    Result.isSuccess(
+      makeIntradayCycleDraft(
+        {
+          cycleBindingId: native.draft.identity.qualificationRunId,
+          strategyName: 'jev',
+          strategyProtocolHash: '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a',
+          accountId: native.draft.identity.accountId,
+          executionPolicy: v50ExecutionPolicy,
+        },
+        earlyCalendar,
+        earlyCloseSession,
+        1,
+      ),
+    ),
+  ).toBe(true)
+})
+
+test('v52 enforces 3-slot concurrent disjoint cycles, 16 streaming candidates, BE20, IEX stub recovery, 12:00 ET cutoff, 36bp/40% sizing, decoupled 5bp R:R dead-zone filter, reward-weighted ranking, and 20bp stop collar without altering v49/v50/v51 hashes', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  expect(decodedV52.schemaVersion).toBe('bayn.jev.protocol.v52')
+  expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(v52EntryCutoffMinutesBeforeClose)
+  expect(decodedV52.entryCutoffMinutesBeforeClose).toBe(240)
+  expect(decodedV52.maximumPositions).toBe(v52MaximumPositions)
+  expect(decodedV52.maximumPositions).toBe(3)
+  expect(decodedV52.maximumGrossWeight).toBe(v52MaximumGrossWeight)
+  expect(decodedV52.maximumSymbolWeight).toBe(v52MaximumSymbolWeight)
+  expect(equityRiskParityMode(decodedV52)).toEqual({ mode: 'risk-parity', policy: v52RiskParityPolicy })
+  expect(equityRiskParityMode(decodedV51)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
+  expect(equityRiskParityMode(protocol)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
+  expect(bePolicyForProtocol(decodedV52)).toEqual(v52Be20Policy)
+  expect(bePolicyForProtocol(decodedV51).ratchet.triggerBps).toBe(30)
+  expect(bePolicyForProtocol(protocol).ratchet.triggerBps).toBe(30)
+  expect(tradeAnchoredEntryPolicyForProtocol(decodedV52)).toEqual(v52TradeAnchoredEntryPolicy)
+  expect(tradeAnchoredEntryPolicyForProtocol(decodedV51).maximumDisplayedIexSpreadBps).toBe(50)
+  expect(tradeAnchoredEntryPolicyForProtocol(protocol).maximumDisplayedIexSpreadBps).toBe(50)
+  expect(v52PortfolioRiskPolicy.maxConcurrentPositions).toBe(3)
+  expect(v52PortfolioRiskPolicy.maxSameDirectionPerCluster).toBe(1)
+  expect(v52PortfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps).toBe(7_000)
+  expect(decodedV52.model).toBe('jev-1.16.0')
+  expect(decodedV52.maximumEntryLimitSlippageBps).toBe(5)
+  expect(protectiveStopLimitSlippageBps(decodedV52)).toBe(v51ProtectiveStopLimitSlippageBps)
+  expect(rewardRiskStopLimitSlippageBps(decodedV52)).toBe(5)
+  expect(decodedV52.equityPolicyHash).toBe(v52EquityPolicyHash)
+  expect(decodedV52.executionModel).toEqual(v52IntradayExecutionModel)
+  expect(decodedV52.executionModel.order.submissionCutoffBeforeCloseMs).toBe(240 * 60_000)
+  expect(decodedV52.candidateSymbols).toEqual(v52CandidateSymbols)
+  expect(decodedV52.candidateSymbols).toHaveLength(16)
+  expect(decodedV52.candidateSymbols.includes('MU')).toBe(false)
+  expect(decodedV52.candidateSymbols).toContain('AMD')
+  expect(decodedV52.candidateSymbols).toContain('AVGO')
+  expect(decodedV52.candidateSymbols).toContain('QQQ')
+  expect(decodedV52.candidateSymbols).toContain('SMH')
+  expect(decodedV52.candidateSymbols).toContain('IWM')
+  expect(candidateJevProtocolV52Identity.parameterHash).toBe(hash(candidateJevProtocolV52Document))
+
+  // v49, v50, and v51 hashes remain 100% locked.
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
+  expect(candidateJevProtocolV51Identity.parameterHash).toBe(
+    'fcffb624369480e4de56ea52016a7722f805641ab1bec1c130da1c9647c31c2a',
+  )
+
+  const provenanceFor = (p: typeof decodedV52 | typeof protocol) =>
+    Result.getOrThrow(
+      makeRuntimeProvenanceResult({
+        sourceRevision: 'a'.repeat(40),
+        image: { repository: 'ghcr.io/proompteng/bayn', digest: `sha256:${'b'.repeat(64)}` },
+        strategy: {
+          name: 'jev',
+          behaviorHash: candidateJevProtocolV52Identity.behaviorHash,
+          parameterHash: hash(p),
+          parameterSchemaVersion: p.schemaVersion,
+        },
+      }),
+    )
+  expect(supportsConcurrentDisjointPositions(makeJevStrategyRuntime(decodedV52, provenanceFor(decodedV52)))).toBe(true)
+  expect(supportsConcurrentDisjointPositions(makeJevStrategyRuntime(decodedV51, provenanceFor(decodedV51)))).toBe(false)
+  expect(supportsConcurrentDisjointPositions(makeJevStrategyRuntime(protocol, provenanceFor(protocol)))).toBe(false)
+
+  // Reward-weighted composite ranking selects high-R:R winners (1.67R NVDA) over marginally higher-rank micro-R:R (0.51R AAPL).
+  const compositeCandidates = [
+    {
+      symbol: 'AAPL',
+      proposalId: 'aapl-low-rr',
+      structuralSupport: 0.75,
+      compositeRank: 18_000_000n,
+      modeledGainMicros: 5_100n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'NVDA',
+      proposalId: 'nvda-high-rr',
+      structuralSupport: 0.75,
+      compositeRank: 17_500_000n,
+      modeledGainMicros: 16_700n,
+      modeledLossMicros: 10_000n,
+    },
+  ] as const
+  expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, false)[0]?.symbol).toBe('AAPL')
+  expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, true)[0]?.symbol).toBe('NVDA')
+
+  for (const direction of ['long', 'short'] as const) {
+    expect(
+      [100n, 499n, 500n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
+        hasRequiredRewardRiskRatio(candidateJevProtocolV52Document, MarketKind.Equity, gain, 10_000n, direction),
+      ),
+    ).toEqual([false, false, true, true, false, false, true])
+  }
+
+  for (const invalid of [
+    { ...candidateJevProtocolV52Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV52Document, entryCutoffMinutesBeforeClose: 60 as const },
+    { ...candidateJevProtocolV52Document, maximumPositions: 1 as const },
+    { ...candidateJevProtocolV52Document, maximumGrossWeight: 0.2, maximumSymbolWeight: 0.2 },
+    { ...candidateJevProtocolV52Document, executionModel: protocol.executionModel },
+    { ...candidateJevProtocolV52Document, equityPolicyHash: protocol.equityPolicyHash },
+    { ...candidateJevProtocolV52Document, equityPolicyHash: v51EquityPolicyHash },
+    { ...candidateJevProtocolV52Document, candidateSymbols: protocol.candidateSymbols },
+    { ...candidateJevProtocolV52Document, marketProfiles: protocol.marketProfiles },
+    { ...protocol, entryCutoffMinutesBeforeClose: 240 as const },
+    { ...protocol, maximumPositions: 3 as const },
+    { ...protocol, executionModel: v52IntradayExecutionModel },
+    { ...protocol, equityPolicyHash: v52EquityPolicyHash },
+  ]) {
+    expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
+  }
+
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const calendar = native.snapshot.manifest.calendar
+  const v52ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
+  if (v52ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+    throw new Error('Expected intraday v3 cycle execution policy')
+  }
+  const sessionDate = native.snapshot.manifest.sessionDate
+  const session = calendar.sessions.find((entry) => entry.date === sessionDate)!
+  const v52CutoffIso = new Date(Date.parse(session.closeAt) - 240 * 60_000).toISOString()
+  const beforeCutoffIso = new Date(Date.parse(v52CutoffIso) - 1_000).toISOString()
+  const postCutoffManageIso = new Date(Date.parse(v52CutoffIso) + 61_000).toISOString()
+  expect(selectIntradayExecutionSession(calendar, v52ExecutionPolicy, beforeCutoffIso)?.date).toBe(sessionDate)
+  expect(selectIntradayExecutionSession(calendar, v52ExecutionPolicy, v52CutoffIso)).toBeUndefined()
+  const v52Draft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV52Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v52ExecutionPolicy,
+      },
+      calendar,
+      session,
+      1,
+    ),
+  )
+  expect(v52Draft.window.submissionCutoffAt).toBe(v52CutoffIso)
+  expect(Result.isSuccess(jevObservationQuery(v52Draft, decodedV52, calendar, beforeCutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(Result.isFailure(jevObservationQuery(v52Draft, decodedV52, calendar, v52CutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(v52Draft, decodedV52, calendar, postCutoffManageIso, JevPurpose.Manage, ['AAPL']),
+    ),
+  ).toBe(true)
+})
+
+test('v52 skips 210m early-close sessions under its 240m cutoff while v50 and v51 remain admissible', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const v52ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV52.executionModel))
+  if (v52ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+    throw new Error('Expected v3 cycle execution policy')
+  }
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const earlyCloseSession = {
+    date: '2026-11-27',
+    openAt: '2026-11-27T14:30:00.000Z',
+    closeAt: '2026-11-27T18:00:00.000Z',
+  }
+  const earlyCalendar = {
+    ...native.snapshot.manifest.calendar,
+    sessions: [earlyCloseSession],
+    providerSessions: [
+      {
+        date: earlyCloseSession.date,
+        regularOpenAt: earlyCloseSession.openAt,
+        regularCloseAt: earlyCloseSession.closeAt,
+        sessionOpenAt: earlyCloseSession.openAt,
+        sessionCloseAt: earlyCloseSession.closeAt,
+      },
+    ],
+  }
+  const middayEarlyIso = '2026-11-27T15:00:00.000Z'
+  expect(selectIntradayExecutionSession(earlyCalendar, v52ExecutionPolicy, middayEarlyIso)).toBeUndefined()
+  const v52EarlyDraft = makeIntradayCycleDraft(
+    {
+      cycleBindingId: native.draft.identity.qualificationRunId,
+      strategyName: 'jev',
+      strategyProtocolHash: candidateJevProtocolV52Identity.protocolHash,
+      accountId: native.draft.identity.accountId,
+      executionPolicy: v52ExecutionPolicy,
+    },
+    earlyCalendar,
+    earlyCloseSession,
+    1,
+  )
+  expect(Result.isFailure(v52EarlyDraft)).toBe(true)
+  if (Result.isFailure(v52EarlyDraft)) {
+    expect(v52EarlyDraft.failure.reason).toBe('submission-window')
+  }
+})
+
+test('v52 reward-weighted composite ranking preserves strict weak ordering across all permutations with unscorable candidates', () => {
+  const candidates = [
+    {
+      symbol: 'AAPL',
+      proposalId: 'aapl-unscorable',
+      structuralSupport: 0.9,
+      compositeRank: 90_000_000n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'NVDA',
+      proposalId: 'nvda-high-rr',
+      structuralSupport: 0.8,
+      compositeRank: 18_000_000n,
+      modeledGainMicros: 15_000n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'META',
+      proposalId: 'meta-low-rr',
+      structuralSupport: 0.85,
+      compositeRank: 20_000_000n,
+      modeledGainMicros: 6_000n,
+      modeledLossMicros: 10_000n,
+    },
+  ] as const
+  const permutations = [
+    [candidates[0], candidates[1], candidates[2]],
+    [candidates[0], candidates[2], candidates[1]],
+    [candidates[1], candidates[0], candidates[2]],
+    [candidates[1], candidates[2], candidates[0]],
+    [candidates[2], candidates[0], candidates[1]],
+    [candidates[2], candidates[1], candidates[0]],
+  ] as const
+  for (const permutation of permutations) {
+    const ordered = selectJevEntryCandidatesFromSupported(permutation, 3, false, true).map((c) => c.symbol)
+    expect(ordered).toEqual(['NVDA', 'META', 'AAPL'])
+  }
+})
+
+test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster cap, net/gross headroom, and co-held management', () => {
+  const morningIso = '2026-09-04T14:35:02.000Z'
+  const source = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const decodedV52 = source.protocol
+  if (source.portfolio.purpose !== JevPurpose.Entry) throw new Error('Expected entry portfolio')
+  const baseState = source.portfolio.brokerState
+  const accountId = baseState.account.accountId
+  const observedAt = baseState.positionsObservedAt
+
+  const makeHeldBrokerState = (
+    heldPositions: readonly {
+      readonly symbol: string
+      readonly quantityAtoms: string
+      readonly marketValueMicros: string
+      readonly costBasisMicros: string
+      readonly protectionIntentId: string
+    }[],
+  ) => {
+    const positions = heldPositions.map((held) => ({
+      schemaVersion: 'bayn.position.v2' as const,
+      accountId,
+      symbol: held.symbol,
+      quantityAtoms: held.quantityAtoms,
+      averageEntryPriceMicros: '100000000',
+      costBasisMicros: held.costBasisMicros,
+      marketPriceMicros: '100000000',
+      marketValueMicros: held.marketValueMicros,
+      unrealizedPnlMicros: '0',
+      observedAt,
+    }))
+    const orders = heldPositions.map((held, index) => ({
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: `prot-${index}`,
+      clientOrderId: `prot-client-${index}`,
+      intentId: held.protectionIntentId,
+      symbol: held.symbol,
+      side: BigInt(held.quantityAtoms) < 0n ? OrderSide.Buy : OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: (BigInt(held.quantityAtoms) < 0n
+        ? -BigInt(held.quantityAtoms)
+        : BigInt(held.quantityAtoms)
+      ).toString(),
+      filledQuantityAtoms: '0',
+      limitPriceMicros: '99000000',
+      stopPriceMicros: '99200000',
+      status: OrderStatus.New,
+      observedAt,
+    }))
+    const material = {
+      account: { ...baseState.account, equityMicros: '100000000000', cashMicros: '60000000000' },
+      positions,
+      positionsObservedAt: baseState.positionsObservedAt,
+      orders,
+      ordersObservedAt: baseState.ordersObservedAt,
+      accountingHash: baseState.accountingHash,
+    }
+    const expectedHash = Result.getOrThrow(reconciledStateHash(material))
+    return {
+      ...material,
+      unknownOrderCount: 0 as const,
+      reconciliation: {
+        ...baseState.reconciliation,
+        expectedHash,
+        observedHash: expectedHash,
+        contentHash: Result.getOrThrow(canonicalHashV1Result(material)),
+      },
+    }
+  }
+
+  // 1. Co-held LONG NVDA (40%, SEMICONDUCTORS) with resting protection is rejected in flat mode, admitted in concurrent disjoint mode.
+  const nvdaHeldState = makeHeldBrokerState([
+    {
+      symbol: 'NVDA',
+      quantityAtoms: '400000000000',
+      marketValueMicros: '40000000000',
+      costBasisMicros: '40000000000',
+      protectionIntentId: '1'.repeat(64),
+    },
+  ])
+  expect(Result.isFailure(decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState: nvdaHeldState }))).toBe(true)
+  const concurrentEntryPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: nvdaHeldState,
+    }),
+  )
+  expect(concurrentEntryPortfolio.purpose).toBe(JevPurpose.Entry)
+
+  // 2. Batch preparation skips already-held symbol (NVDA) before inference, and skips all when 3 slots full.
+  const obsWithNvdaHeld = Result.getOrThrow(
+    makeJevObservation({ ...source.input, portfolio: concurrentEntryPortfolio }),
+  )
+  const expiresAt = new Date(
+    Date.parse(source.observation.payload.observedAt) + decodedV52.inferenceValidityMs,
+  ).toISOString()
+  const batchNvdaHeld = Result.getOrThrow(
+    makeJevTradingSignalBatch({
+      observation: obsWithNvdaHeld.payload,
+      expiresAt,
+      planVersion: JevBatchPlanVersion.V8,
+    }),
+  )
+  expect(batchNvdaHeld.candidates.find((c) => c.symbol === 'NVDA')).toMatchObject({
+    status: JevCandidatePlanStatus.Excluded,
+    reason: JevEntryExclusion.ConcurrentPositionOccupied,
+  })
+  expect(batchNvdaHeld.candidates.find((c) => c.symbol === 'AAPL')?.status).toBe(JevCandidatePlanStatus.Requested)
+
+  // 3. When 3 disjoint positions are held, all candidates are excluded with ConcurrentPositionOccupied.
+  const threeHeldState = makeHeldBrokerState([
+    {
+      symbol: 'NVDA',
+      quantityAtoms: '300000000000',
+      marketValueMicros: '30000000000',
+      costBasisMicros: '30000000000',
+      protectionIntentId: '1'.repeat(64),
+    },
+    {
+      symbol: 'META',
+      quantityAtoms: '300000000000',
+      marketValueMicros: '30000000000',
+      costBasisMicros: '30000000000',
+      protectionIntentId: '2'.repeat(64),
+    },
+    {
+      symbol: 'QQQ',
+      quantityAtoms: '-300000000000',
+      marketValueMicros: '-30000000000',
+      costBasisMicros: '-30000000000',
+      protectionIntentId: '3'.repeat(64),
+    },
+  ])
+  const threeHeldPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: threeHeldState,
+    }),
+  )
+  const obsFull = Result.getOrThrow(makeJevObservation({ ...source.input, portfolio: threeHeldPortfolio }))
+  const batchFull = Result.getOrThrow(
+    makeJevTradingSignalBatch({
+      observation: obsFull.payload,
+      expiresAt,
+      planVersion: JevBatchPlanVersion.V8,
+    }),
+  )
+  expect(
+    batchFull.candidates.every(
+      (c) => c.status === JevCandidatePlanStatus.Excluded && c.reason === JevEntryExclusion.ConcurrentPositionOccupied,
+    ),
+  ).toBe(true)
+
+  // 4. Full decideJevEntry on co-held NVDA (SEMICONDUCTORS 40%) selects 1 non-SEMICONDUCTORS symbol capped at <= 30% net headroom.
+  const nvdaHeldEvidence = nativeJevDecisionEvidence({
+    observation: obsWithNvdaHeld,
+    protocol: decodedV52,
+  })
+  const nvdaHeldTarget = Result.getOrThrow(decideJevEntry(nvdaHeldEvidence))
+  expect(nvdaHeldTarget.selectedSymbols).toHaveLength(1)
+  const chosenSymbol = nvdaHeldTarget.selectedSymbols[0]!
+  expect(chosenSymbol).not.toBe('NVDA')
+  expect(portfolioRiskClusterForSymbol(chosenSymbol)).not.toBe('SEMICONDUCTORS')
+  expect(Math.abs(nvdaHeldTarget.targetWeights[chosenSymbol] ?? 0)).toBeLessThanOrEqual(0.300001)
+
+  // 5. LONG AAPL (40%, MEGACAP_TECH) + LONG NVDA (30%, SEMICONDUCTORS) hits 70% LONG net cap -> blocks further LONG entries.
+  const netCappedState = makeHeldBrokerState([
+    {
+      symbol: 'AAPL',
+      quantityAtoms: '400000000000',
+      marketValueMicros: '40000000000',
+      costBasisMicros: '40000000000',
+      protectionIntentId: '1'.repeat(64),
+    },
+    {
+      symbol: 'NVDA',
+      quantityAtoms: '300000000000',
+      marketValueMicros: '30000000000',
+      costBasisMicros: '30000000000',
+      protectionIntentId: '2'.repeat(64),
+    },
+  ])
+  const netCappedPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: netCappedState,
+    }),
+  )
+  const obsNetCapped = Result.getOrThrow(makeJevObservation({ ...source.input, portfolio: netCappedPortfolio }))
+  const netCappedEvidence = nativeJevDecisionEvidence({
+    observation: obsNetCapped,
+    protocol: decodedV52,
+  })
+  expect(Result.getOrThrow(decideJevEntry(netCappedEvidence)).selectedSymbols).toEqual([])
+
+  // 6. Manage isolation: co-held NVDA + resting NVDA protection fails without concurrentDisjointPositions, succeeds with it.
+  const manageSource = nativeJevFixture(JevPurpose.Manage, morningIso, undefined, candidateJevProtocolV52Document)
+  if (manageSource.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected manage portfolio')
+  const manageBase = manageSource.portfolio.brokerState
+  const coHeldMaterial = {
+    account: manageBase.account,
+    positions: [
+      ...manageBase.positions,
+      {
+        schemaVersion: 'bayn.position.v2' as const,
+        accountId: manageBase.account.accountId,
+        symbol: 'NVDA',
+        quantityAtoms: '300000000000',
+        averageEntryPriceMicros: '100000000',
+        costBasisMicros: '30000000000',
+        marketPriceMicros: '100000000',
+        marketValueMicros: '30000000000',
+        unrealizedPnlMicros: '0',
+        observedAt: manageBase.positionsObservedAt,
+      },
+    ],
+    positionsObservedAt: manageBase.positionsObservedAt,
+    orders: [
+      ...manageBase.orders,
+      {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: manageBase.account.accountId,
+        brokerOrderId: 'nvda-prot-1',
+        clientOrderId: 'nvda-prot-client-1',
+        intentId: '9'.repeat(64),
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: '300000000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '99000000',
+        stopPriceMicros: '99200000',
+        status: OrderStatus.New,
+        observedAt: manageBase.ordersObservedAt,
+      },
+    ],
+    ordersObservedAt: manageBase.ordersObservedAt,
+    accountingHash: manageBase.accountingHash,
+  }
+  const coHeldHash = Result.getOrThrow(reconciledStateHash(coHeldMaterial))
+  const coHeldManageBrokerState = {
+    ...coHeldMaterial,
+    unknownOrderCount: 0 as const,
+    reconciliation: {
+      ...manageBase.reconciliation,
+      expectedHash: coHeldHash,
+      observedHash: coHeldHash,
+      contentHash: Result.getOrThrow(canonicalHashV1Result(coHeldMaterial)),
+    },
+  }
+  const { brokerState: _oldState, ...managePortfolioBase } = manageSource.portfolio
+  expect(Result.isFailure(decodeJevPortfolio({ ...managePortfolioBase, brokerState: coHeldManageBrokerState }))).toBe(
+    true,
+  )
+  expect(
+    Result.isSuccess(
+      decodeJevPortfolio({
+        ...managePortfolioBase,
+        concurrentDisjointPositions: true,
+        brokerState: coHeldManageBrokerState,
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('v52 outside-envelope trade-anchored recovery clamps passive quote side so compiled reference prices satisfy bid <= ask', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const morningIso = '2026-09-04T14:35:02.000Z'
+  const {
+    snapshot,
+    query,
+    input: baseInput,
+  } = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const q = makeJevEntryQuery({
+    protocol: decodedV52,
+    calendar: snapshot.manifest.calendar,
+    sessionDate: query.sessionDate,
+    observedAtMs: Date.parse(query.observedAt),
+    candidates: ['AAPL'],
+  })
+  const eventAt = new Date(Date.parse(q.observedAt) - 2_000).toISOString()
+  const bars = snapshot.bars
+    .filter((bar) => bar.symbol === 'AAPL')
+    .map((bar) =>
+      Date.parse(bar.eventAt) === Date.parse(q.rangeEndAt) - 60_000 ? { ...bar, high: 102, close: 102 } : bar,
+    )
+  // Stale IEX quote sits ABOVE the fresh trade (bid 102.10 / ask 102.30 vs trade & bar close 102.00 -> long limit 102.06 < bid 102.10!).
+  const quotes = snapshot.quotes
+    .filter((quote) => quote.symbol === 'AAPL')
+    .map((quote) => ({
+      ...quote,
+      bidPrice: 102.1,
+      askPrice: 102.3,
+      eventAt,
+      ingestedAt: eventAt,
+    }))
+  const trades = snapshot.trades
+    .filter((trade) => trade.symbol === 'AAPL')
+    .map((trade) => ({
+      ...trade,
+      price: 102,
+      eventAt,
+      ingestedAt: eventAt,
+      size: 40,
+    }))
+  const cut = streamingFixtureFromRaw({ bars, quotes, trades }, q).snapshot
+  const observation = Result.getOrThrow(makeJevObservation({ ...baseInput, snapshot: cut }))
+  const evidence = nativeJevDecisionEvidence({ observation, protocol: decodedV52 })
+  const target = Result.getOrThrow(decideJevEntry(evidence))
+  expect(target.selectedSymbols).toEqual(['AAPL'])
+  const plan = Result.getOrThrow(compileJevEntry(target, cut, cut))
+  expect(plan.tradeAnchoredDecisions?.['AAPL']).toMatchObject({
+    admitted: true,
+    anchorPriceMicros: '102000000',
+    entryLimitPriceMicros: '102060000',
+  })
+  expect(plan.askPriceMicros['AAPL']).toBe('102060000')
+  expect(plan.bidPriceMicros['AAPL']).toBe('102060000')
+  expect(plan.priceMicros['AAPL']).toBe('102060000')
+  expect(BigInt(plan.bidPriceMicros['AAPL']!)).toBeLessThanOrEqual(BigInt(plan.askPriceMicros['AAPL']!))
+}, 30_000)

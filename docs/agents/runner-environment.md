@@ -28,6 +28,18 @@ and their ELF dependencies are resolved at build time. The image provides fonts 
 cache path and `PLATFORM_UI_CHROMIUM`. Browser downloads are disabled. Update both architecture hashes and the version
 contract when changing the checkout's Playwright dependency. A checkout with a different version fails acceptance.
 
+## OpenResearch
+
+The AgentRun image used by AGY and Codex, AnyPi, Agent Shell, OpenCode and the Hermes toolchain
+ship [OpenResearch](https://github.com/alphaXiv/OpenResearch). The Linux archives share the version and
+SHA-256 pins in [openresearch.json](../../nix/images/openresearch.json). Image builds disable runtime
+updates and analytics. Use `orx skill` for the guide, `orx skill orx-lit-review` for the literature workflow,
+`orx discover keyword "order execution" --limit 3` to search and `orx paper 1706.03762` to read a report.
+
+`orx projects --json` lists the local store. A runner's home may disappear after the job. Keep durable
+evidence in private artifact storage, verify its digest on readback and record the source revision.
+Never expose the unauthenticated dashboard on a runner's network interface.
+
 ## Acceptance
 
 Run `agentrun-acceptance --smoke` to verify executable availability, library loading in a new uv virtual environment,

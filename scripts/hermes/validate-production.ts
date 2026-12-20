@@ -1011,6 +1011,7 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   )
 
   const expectedToolchainPackages = `tools = [
+    (import ./openresearch-cli.nix { inherit pkgs; })
     nodejs
     bun
     go

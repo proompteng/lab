@@ -96,6 +96,53 @@ export const withBrokerTransportCoverage =
 const elapsed = (start: bigint | undefined, end: bigint) =>
   start === undefined ? 0 : Math.max(0, Number(end - start) / 1_000_000)
 
+export interface BrokerTransportCounters {
+  readonly attempts: number
+  readonly started: number
+}
+
+export interface BrokerTransportAttemptSnapshot {
+  readonly attempts: number
+  readonly started: number
+  readonly headersReceived: boolean
+  readonly preDispatchMs: number
+  readonly responseWaitMs: number
+}
+
+const currentObservation: Effect.Effect<Observation | null> = Effect.gen(function* () {
+  const options = yield* NodeHttpClient.UndiciOptions
+  const opaque: unknown = Object.getOwnPropertyDescriptor(options, 'opaque')?.value
+  return typeof opaque === 'object' && opaque !== null ? (observations.get(opaque) ?? null) : null
+}).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(null))))
+
+export const currentBrokerTransportCounters: Effect.Effect<BrokerTransportCounters> = currentObservation.pipe(
+  Effect.map((observation) =>
+    observation === null
+      ? { attempts: 0, started: 0 }
+      : { attempts: observation.attempts, started: observation.started },
+  ),
+  Effect.catchCause((cause) =>
+    Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed({ attempts: 0, started: 0 }),
+  ),
+)
+
+export const snapshotBrokerTransportAttempt: Effect.Effect<BrokerTransportAttemptSnapshot | undefined> =
+  currentObservation.pipe(
+    Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(null))),
+    Effect.map((observation) => {
+      if (observation === null) return undefined
+      const end = observation.now()
+      return {
+        attempts: observation.attempts,
+        started: observation.started,
+        headersReceived: observation.headersAt !== undefined,
+        preDispatchMs: elapsed(observation.attemptAt, observation.startedAt ?? end),
+        responseWaitMs:
+          observation.startedAt === undefined ? 0 : elapsed(observation.startedAt, observation.headersAt ?? end),
+      }
+    }),
+  )
+
 /** Pre-dispatch includes pool wait and connection setup; it is not a DNS, CONNECT or TLS latency measurement. */
 export const withBrokerTransportDiagnostics =
   (operation: BrokerReadOperation | MutationOperation | 'REPLACE') =>

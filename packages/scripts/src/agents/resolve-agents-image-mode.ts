@@ -68,6 +68,8 @@ const DEPENDENCY_EXACT_PATHS = new Set([
 ])
 
 const ALL_IMAGE_EXACT_PATHS = new Set([
+  'nix/images/openresearch-cli.nix',
+  'nix/images/openresearch.json',
   'patches/effect@4.1.4.patch',
   'services/agents/package.json',
   'services/agents/scripts/apply_patch.py',
