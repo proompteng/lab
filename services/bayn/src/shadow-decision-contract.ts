@@ -1144,16 +1144,19 @@ const streamingPricingEvidenceIssues = (
             const expectedPricingBarMs = Date.parse(snapshot.manifest.rangeEndAt) - 60_000
             const rangeEndAt = anchoredTarget.evidence.observation.manifest['rangeEndAt']
             const expectedDecisionBarMs = typeof rangeEndAt === 'string' ? Date.parse(rangeEndAt) - 60_000 : NaN
-            const decisionTrades =
-              snapshot.trades.length > 0
-                ? snapshot.trades
-                : yield* decodeIntradayTradeRows(anchoredTarget.evidence.observation.rows.trades).pipe(
-                    Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))),
-                  )
-            let latestTrade: (typeof decisionTrades)[number] | undefined
-            for (const trade of decisionTrades) {
+            let latestTrade: (typeof snapshot.trades)[number] | undefined
+            for (const trade of snapshot.trades) {
               if (trade.symbol !== symbol) continue
               if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+            }
+            if (latestTrade === undefined) {
+              const decisionTrades = yield* decodeIntradayTradeRows(
+                anchoredTarget.evidence.observation.rows.trades,
+              ).pipe(Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))))
+              for (const trade of decisionTrades) {
+                if (trade.symbol !== symbol) continue
+                if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+              }
             }
             if (latestTrade === undefined)
               return yield* Result.fail(new JevContractError({ message: `Missing fresh trade for ${symbol}` }))

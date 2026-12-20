@@ -14,6 +14,7 @@ import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
@@ -42,10 +43,16 @@ import {
 } from './trading-signals'
 import { JevCandidatePlanStatus } from './batch'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
+import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
-import { tradeAnchoredEntryPolicyForProtocol, v52PortfolioRiskPolicy } from './v47-equity-policy'
+import {
+  targetExtensionMultiplierBpsForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+  v52PortfolioRiskPolicy,
+} from './v47-equity-policy'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
   observation: JevObservationSchema,
@@ -235,9 +242,75 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
 
+const exitPlanForProtocol = (
+  protocol: JevProtocolMaterial,
+  proposal: NativeEntryProposal,
+): Result.Result<JevFundedExitPlan | ShortFundedExitPlan, JevContractError> =>
+  Result.gen(function* () {
+    const basePlan = nativeEntryProposalExitPlan(proposal)
+    const multiplierBps = BigInt(targetExtensionMultiplierBpsForProtocol(protocol))
+    if (multiplierBps === 10_000n) return basePlan
+    if (isShortEntryProposal(proposal)) {
+      const shortPlan = basePlan as ShortFundedExitPlan
+      const entryRef = BigInt(proposal.minimumEntryPriceMicros)
+      const origTarget = BigInt(proposal.profitLimitPriceMicros)
+      const rawExtended = entryRef - ((entryRef - origTarget) * multiplierBps) / 10_000n
+      if (rawExtended <= 0n) return shortPlan
+      const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'UP')
+      const extendedTarget = quantized > 0n && quantized < origTarget ? quantized : origTarget
+      if (extendedTarget === origTarget) return shortPlan
+      const coverCost = yield* shortCoverCostMicros({
+        protocol,
+        symbol: proposal.symbol,
+        feeAt: proposal.sourceEndAt,
+        quantityAtoms: BigInt(proposal.funding.maximumQuantityAtoms),
+        priceMicros: extendedTarget,
+      })
+      const extendedTargetPnl = BigInt(proposal.funding.saleNetProceedsMicros) - coverCost
+      if (extendedTargetPnl <= 0n) return shortPlan
+      return {
+        ...shortPlan,
+        levels: {
+          ...shortPlan.levels,
+          profitLimitPriceMicros: extendedTarget.toString(),
+        },
+        estimatedTargetPnlMicros: extendedTargetPnl.toString(),
+      } satisfies ShortFundedExitPlan
+    }
+    const longPlan = basePlan as JevFundedExitPlan
+    const entryRef = BigInt(proposal.maximumEntryPriceMicros)
+    const origTarget = BigInt(proposal.profitLimitPriceMicros)
+    const rawExtended = entryRef + ((origTarget - entryRef) * multiplierBps) / 10_000n
+    const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'DOWN')
+    const extendedTarget = quantized > origTarget ? quantized : origTarget
+    if (extendedTarget === origTarget) return longPlan
+    const targetValue = yield* jevExitLimitValue({
+      protocol,
+      feeAt: proposal.sourceEndAt,
+      symbol: proposal.symbol,
+      quantityAtoms: BigInt(proposal.funding.receivedQuantityAtoms),
+      limitPriceMicros: extendedTarget,
+    })
+    if (targetValue.conservativeNetMicros <= BigInt(proposal.funding.acquisitionCostMicros)) return longPlan
+    return {
+      ...longPlan,
+      levels: {
+        ...longPlan.levels,
+        profitLimitPriceMicros: extendedTarget.toString(),
+      },
+      estimatedTargetNetMicros: targetValue.conservativeNetMicros.toString(),
+    } satisfies JevFundedExitPlan
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Extended exit target could not be priced', cause }),
+    ),
+  )
+
 export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
-    readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion' | 'maximumPositions'>
+    readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
   },
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
@@ -366,25 +439,33 @@ export const selectJevEntryCandidates = (
         })
       : eligible
     // In v52 concurrent disjoint mode, each autonomous cycle owns one symbol (enabling native per-cycle
-    // BE20, jev-exit-target.v5, and residual stop recovery), while up to 3 disjoint cycles run concurrently.
+    // BE20, jev-exit-target.v5, and residual stop recovery), while up to 4 disjoint cycles run concurrently.
     const perCycleLimit = v52Concurrent ? 1 : observation.protocol.maximumPositions
+    const ranked = selectJevEntryCandidatesFromSupported(
+      filteredEligible,
+      perCycleLimit,
+      usesRetainedObstructionNoul(observation.protocol),
+      v52Concurrent,
+    )
+    const selected = yield* Result.all(
+      ranked.map(({ symbol, proposal }) =>
+        exitPlanForProtocol(observation.protocol, proposal).pipe(
+          Result.map((exitPlan) => {
+            const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
+            const rawWeight = proposal.funding.maximumTargetWeight
+            const cappedWeight = v52Concurrent ? Math.min(rawWeight, headroomForDirection(direction)) : rawWeight
+            return {
+              symbol,
+              weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),
+              exitPlan,
+            }
+          }),
+        ),
+      ),
+    )
     return {
       entryPlanRejections,
-      selected: selectJevEntryCandidatesFromSupported(
-        filteredEligible,
-        perCycleLimit,
-        usesRetainedObstructionNoul(observation.protocol),
-        v52Concurrent,
-      ).map(({ symbol, proposal }) => {
-        const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
-        const rawWeight = proposal.funding.maximumTargetWeight
-        const cappedWeight = v52Concurrent ? Math.min(rawWeight, headroomForDirection(direction)) : rawWeight
-        return {
-          symbol,
-          weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),
-          exitPlan: nativeEntryProposalExitPlan(proposal),
-        }
-      }),
+      selected,
     }
   })
 

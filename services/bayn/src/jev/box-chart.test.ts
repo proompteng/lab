@@ -130,3 +130,49 @@ test('v52 selects the highest resistance high inside a multi-candle resistance b
   const v52Assessed = Result.getOrThrow(chartAssessmentsFromBoxes(v52Source, v52Prepared, raw))
   expect(v52Assessed.resistance.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[0]?.id, probability: 0.93 })
 })
+
+test('v52 uses trade-anchored reference for bidGuide/candidates, requires wick-in-box anchors, and clips bars.at(-1) from base boxes', () => {
+  const v52Protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const projection = candleProjection(chart.bars)
+
+  // 1. Wide stale IEX bid ($101.00) vs fresh trade ($105.00): v52 uses freshTrade for bidGuide & candidate filtering
+  const wideBidFunding = {
+    ...source.funding,
+    bidMicros: '101000000',
+    askMicros: '108000000',
+    tradeAnchoredContext: {
+      feed: 'iex',
+      observedAt: '2026-11-06T16:00:02.000Z',
+      quote: { bidPriceMicros: '101000000', askPriceMicros: '108000000', eventAt: '2026-11-06T16:00:01.000Z' },
+      freshTrade: { priceMicros: '105000000', eventAt: '2026-11-06T16:00:01.000Z' },
+    },
+  }
+  const v52WideSource = { chart, protocol: v52Protocol, funding: wideBidFunding }
+  const v52WidePrepared = Result.getOrThrow(buildChartJevRequest(v52WideSource))
+  const v52ExpectedPrepared = Result.getOrThrow(
+    buildChartJevRequest({ chart, protocol: v52Protocol, funding: source.funding }),
+  )
+  expect(v52WidePrepared.request.state).toEqual(v52ExpectedPrepared.request.state)
+
+  // 2. Wick-in-box anchor check: box tightly around bar 1's high (106) excludes tall bar 0 whose high (112) lies way above the box
+  const bar1HighY = projection.bars[1]!.high
+  const tightResistanceBox = {
+    top: (bar1HighY - 2) / projection.height,
+    bottom: (bar1HighY + 12) / projection.height,
+    left: (projection.bars[0]!.x - 2) / projection.width,
+    right: (projection.bars[1]!.x + 2) / projection.width,
+  }
+  const rawWick = response()
+  rawWick.answers.resistance_region.box = tightResistanceBox
+  const assessedWick = Result.getOrThrow(chartAssessmentsFromBoxes(v52WideSource, v52WidePrepared, rawWick))
+  expect(assessedWick.resistance.anchor).toEqual({ status: 'ASSESSED', barId: chart.bars[1]?.id, probability: 0.93 })
+
+  // 3. Base box overlapping bars.at(-1) (index 5) clips index 5 in v52 and recovers the valid base window [2, 3]
+  const rawBase = response()
+  rawBase.answers.base_region.box = boxFor(2, 5)
+  const legacyBase = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, rawBase))
+  expect(legacyBase.base.last.status).toBe('NOT_IDENTIFIED')
+  const v52Base = Result.getOrThrow(chartAssessmentsFromBoxes(v52WideSource, v52WidePrepared, rawBase))
+  expect(v52Base.base.first).toEqual({ status: 'ASSESSED', barId: chart.bars[2]?.id, probability: 0.94 })
+  expect(v52Base.base.last).toEqual({ status: 'ASSESSED', barId: chart.bars[3]?.id, probability: 0.94 })
+})
