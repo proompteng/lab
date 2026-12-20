@@ -47,7 +47,15 @@ spec:
         - name: dashboard
           image: agents-codex-runner
           # Turin mounts its driver libraries here. Preserve the runner image's Nix library paths.
-          command: [/bin/bash, -ec, 'export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"; exec "$@"', --]
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              export LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH"
+              agy mcp add agents-shell /usr/local/bin/agents-shell-mcp-bridge
+              codex mcp add agents-shell -- /usr/local/bin/agents-shell-mcp-bridge
+              exec "$@"
+            - --
           args: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
           workingDir: /workspace
           env:
@@ -66,10 +74,12 @@ spec:
             httpGet:
               path: /api/health
               port: dashboard
-            timeoutSeconds: 5
+            timeoutSeconds: 12
+            periodSeconds: 15
+            failureThreshold: 3
           resources:
-            requests: {cpu: 100m, memory: 256Mi, nvidia.com/gpu: "1"}
-            limits: {cpu: "2", memory: 4Gi, nvidia.com/gpu: "1"}
+            requests: {cpu: "1", memory: 1Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "8", memory: 6Gi, nvidia.com/gpu: "1"}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -77,10 +87,19 @@ spec:
               drop: [ALL]
           volumeMounts:
             - {name: workspace, mountPath: /workspace}
+            - {name: agents-shell, mountPath: /var/run/secrets/agents-shell, readOnly: true}
             - {name: colab, mountPath: /var/run/secrets/agents-colab-mcp, readOnly: true}
             - {name: compute, mountPath: /usr/local/bin/orx-colab, subPath: orx-colab, readOnly: true}
             - {name: tmp, mountPath: /tmp}
       volumes:
+        - name: agents-shell
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: agents.proompteng.ai/agents-shell
+                  expirationSeconds: 3600
+                  path: token
         - name: colab
           projected:
             defaultMode: 0440

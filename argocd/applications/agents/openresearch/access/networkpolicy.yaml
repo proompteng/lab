@@ -47,6 +47,17 @@ spec:
               app.kubernetes.io/instance: agents
       ports:
         - {port: 8080, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-shell
+              app.kubernetes.io/instance: agents
+              app.kubernetes.io/component: agents-shell
+      ports:
+        - {port: 8080, protocol: TCP}
   ingress:
     - from:
         - namespaceSelector:
