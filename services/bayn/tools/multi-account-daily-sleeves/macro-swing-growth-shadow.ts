@@ -73,6 +73,7 @@ export interface MacroSwingGrowthShadowReceipt {
   readonly weights: readonly number[]
   readonly signalOpens: readonly number[]
   readonly signalCloses: readonly number[]
+  readonly priorSignalCloses: readonly number[]
   readonly receiptSha256: string
 }
 
@@ -98,6 +99,7 @@ export interface MacroSwingGrowthShadowTrack {
   readonly lastFrozenAt: string
   readonly lastRevision: string
   readonly lastSignalSession: string
+  readonly expectedExecutionSession: string
   readonly lastWeights: readonly number[]
   readonly lastCloses: readonly number[]
   readonly cash: number
@@ -221,8 +223,10 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
   const grossWeight = etfWeight + growthStockWeight
   const cashWeight = Math.max(0, 1 - grossWeight)
   const latestBars = bars[bars.length - 1]!
+  const priorBars = bars[bars.length - 2]!
   const signalOpens = latestBars.map((row) => row.open)
   const signalCloses = latestBars.map((row) => row.close)
+  const priorSignalCloses = priorBars.map((row) => row.close)
 
   const material = {
     schemaVersion: 'bayn.macro-swing-growth-shadow-receipt.v1' as const,
@@ -241,6 +245,7 @@ export const runMacroSwingGrowthShadow = Effect.fn('macro-swing-growth.shadow')(
     weights: signal.weights,
     signalOpens,
     signalCloses,
+    priorSignalCloses,
   }
   const receiptSha256 = yield* Effect.fromResult(canonicalHashV1Result(material)).pipe(
     Effect.mapError(
@@ -277,8 +282,10 @@ export const learnMacroSwingGrowthShadow = (
     receipt.weights.length !== macroSwingUniverse.length ||
     receipt.signalOpens.length !== macroSwingUniverse.length ||
     receipt.signalCloses.length !== macroSwingUniverse.length ||
+    receipt.priorSignalCloses.length !== macroSwingUniverse.length ||
     receipt.signalOpens.some((open) => !Number.isFinite(open) || open <= 0) ||
-    receipt.signalCloses.some((close) => !Number.isFinite(close) || close <= 0)
+    receipt.signalCloses.some((close) => !Number.isFinite(close) || close <= 0) ||
+    receipt.priorSignalCloses.some((close) => !Number.isFinite(close) || close <= 0)
   ) {
     return null
   }
@@ -331,6 +338,7 @@ export const learnMacroSwingGrowthShadow = (
       lastFrozenAt: frozenAt,
       lastRevision: revision,
       lastSignalSession: receipt.signalSession,
+      expectedExecutionSession: receipt.executionSession,
       lastWeights: receipt.weights,
       lastCloses: receipt.signalCloses,
       cash: 1,
@@ -365,13 +373,23 @@ export const learnMacroSwingGrowthShadow = (
     return { track, report }
   }
 
+  // Fail closed on missed trading sessions: do not silently execute stale weights on a later open
+  // or compress a multi-session gap into a single daily observation.
+  if (receipt.signalSession !== prior.expectedExecutionSession) {
+    return null
+  }
+
   // Execute prior.lastWeights at this session's open (receipt.signalOpens) using the 6-pass self-financing
   // fixed-point cost solver matching replayMacroSwingGrowthReturns, then mark to market at receipt.signalCloses.
+  // Reconcile persisted shares to the new BarAdjustment.All basis via prior.lastCloses / receipt.priorSignalCloses
+  // so splits and dividends preserve exact economic continuity.
   const oneWayCostRate = shadowCostRoundTripBps / 20_000
   const target = prior.lastWeights
   const held = macroSwingUniverse.map((_, i) => {
     const q = prior.shares[i] ?? 0
-    return q === 0 ? 0 : q * receipt.signalOpens[i]!
+    if (q === 0) return 0
+    const adjustmentRatio = prior.lastCloses[i]! / receipt.priorSignalCloses[i]!
+    return q * adjustmentRatio * receipt.signalOpens[i]!
   })
   const before = held.reduce((total, value) => total + value, prior.cash)
   const afterCosts = (capital: number) =>
@@ -403,7 +421,7 @@ export const learnMacroSwingGrowthShadow = (
   const dailyGrossReturn = grossNav / prior.nav - 1
   const dailyTurnover = before > 0 ? target.reduce((sum, w, i) => sum + Math.abs(w * post - held[i]!), 0) / before : 0
 
-  const prevSpy = prior.lastCloses[asset.SPY]!
+  const prevSpy = receipt.priorSignalCloses[asset.SPY]!
   const nextSpy = receipt.signalCloses[asset.SPY]!
   const spyDailyReturn = nextSpy / prevSpy - 1
   const nextSpyNav = prior.spyNav * (1 + spyDailyReturn)
@@ -445,6 +463,7 @@ export const learnMacroSwingGrowthShadow = (
     lastFrozenAt: frozenAt,
     lastRevision: revision,
     lastSignalSession: receipt.signalSession,
+    expectedExecutionSession: receipt.executionSession,
     lastWeights: receipt.weights,
     lastCloses: receipt.signalCloses,
     cash: nextCash,

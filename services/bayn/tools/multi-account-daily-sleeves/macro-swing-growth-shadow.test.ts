@@ -21,6 +21,7 @@ const makeSwingReceipt = (overrides: {
   weights: readonly number[]
   signalOpens?: readonly number[]
   signalCloses: readonly number[]
+  priorSignalCloses?: readonly number[]
   receiptSha256: string
 }): MacroSwingGrowthShadowReceipt => ({
   schemaVersion: 'bayn.macro-swing-growth-shadow-receipt.v1',
@@ -40,6 +41,7 @@ const makeSwingReceipt = (overrides: {
   weights: overrides.weights,
   signalOpens: overrides.signalOpens ?? overrides.signalCloses,
   signalCloses: overrides.signalCloses,
+  priorSignalCloses: overrides.priorSignalCloses ?? overrides.signalCloses,
   receiptSha256: overrides.receiptSha256,
 })
 
@@ -81,6 +83,7 @@ describe('macro-swing-growth-shadow', () => {
       weights,
       signalOpens: opens2,
       signalCloses: closes2,
+      priorSignalCloses: baseCloses,
       receiptSha256: '2'.repeat(64),
     })
     const s2 = learnMacroSwingGrowthShadow(s1!.track, r2, '2026-12-16T01:20:00.000Z', 'rev1')
@@ -97,6 +100,7 @@ describe('macro-swing-growth-shadow', () => {
       weights,
       signalOpens: opens3,
       signalCloses: closes3,
+      priorSignalCloses: closes2,
       receiptSha256: '3'.repeat(64),
     })
     const s3 = learnMacroSwingGrowthShadow(s2!.track, r3, '2026-12-17T01:20:00.000Z', 'rev1')
@@ -119,12 +123,13 @@ describe('macro-swing-growth-shadow', () => {
     // Advance 258 more sessions (>252) to verify Sharpe activates and CAGR uses unbounded totalSessions
     let track = s3!.track
     let lastReport = s3!.report
+    let prevCloses: readonly number[] = closes3
     const startMs = Date.parse('2026-12-17T00:00:00.000Z')
-    for (let step = 1; step <= 258; step++) {
+    for (let step = 0; step < 258; step++) {
       const sessionDate = new Date(startMs + step * 86_400_000).toISOString().slice(0, 10)
       const execDate = new Date(startMs + (step + 1) * 86_400_000).toISOString().slice(0, 10)
-      const openFactor = 1 + step * 0.0004
-      const closeFactor = 1 + step * 0.0005
+      const openFactor = 1 + (step + 1) * 0.0004
+      const closeFactor = 1 + (step + 1) * 0.0005
       const opens = macroSwingUniverse.map((_, idx) => (idx === 8 ? 106.5 * openFactor : 101.4 * openFactor))
       const closes = macroSwingUniverse.map((_, idx) => (idx === 8 ? 106.5 * closeFactor : 101.4 * closeFactor))
       const rec = makeSwingReceipt({
@@ -133,12 +138,14 @@ describe('macro-swing-growth-shadow', () => {
         weights,
         signalOpens: opens,
         signalCloses: closes,
+        priorSignalCloses: prevCloses,
         receiptSha256: String(step % 10).repeat(64),
       })
       const next = learnMacroSwingGrowthShadow(track, rec, `${execDate}T01:20:00.000Z`, 'rev1')
       expect(next).not.toBeNull()
       track = next!.track
       lastReport = next!.report
+      prevCloses = closes
     }
     expect(track.observations.length).toBe(252)
     expect(track.totalSessions).toBe(260)
@@ -146,6 +153,47 @@ describe('macro-swing-growth-shadow', () => {
     expect(lastReport.annualizedSharpe).not.toBeNull()
     expect(lastReport.annualizedCagr).not.toBeNull()
     expect(lastReport.annualizedCagr!).toBeCloseTo(track.nav ** (252 / 260) - 1, 12)
+
+    // Missed session must fail closed (never execute stale weights on a later open)
+    const skipped = learnMacroSwingGrowthShadow(
+      track,
+      makeSwingReceipt({
+        signalSession: '2027-09-15',
+        executionSession: '2027-09-16',
+        weights,
+        signalOpens: prevCloses,
+        signalCloses: prevCloses,
+        priorSignalCloses: prevCloses,
+        receiptSha256: '9'.repeat(64),
+      }),
+      '2027-09-16T01:20:00.000Z',
+      'rev1',
+    )
+    expect(skipped).toBeNull()
+
+    // 2-for-1 split in BarAdjustment.All basis must preserve exact NAV continuity (zero fictitious loss)
+    const splitPriorCloses = prevCloses.map((c, idx) => (idx === 8 ? c / 2 : c))
+    const splitNextSession = track.expectedExecutionSession
+    const splitExecSession = new Date(Date.parse(`${splitNextSession}T00:00:00.000Z`) + 86_400_000)
+      .toISOString()
+      .slice(0, 10)
+    const splitRes = learnMacroSwingGrowthShadow(
+      track,
+      makeSwingReceipt({
+        signalSession: splitNextSession,
+        executionSession: splitExecSession,
+        weights,
+        signalOpens: splitPriorCloses,
+        signalCloses: splitPriorCloses,
+        priorSignalCloses: splitPriorCloses,
+        receiptSha256: '8'.repeat(64),
+      }),
+      `${splitExecSession}T01:20:00.000Z`,
+      'rev1',
+    )
+    expect(splitRes).not.toBeNull()
+    expect(splitRes!.track.observations[splitRes!.track.observations.length - 1]!.dailyGrossReturn).toBeCloseTo(0, 12)
+    expect(splitRes!.report.latestDailyNetReturn).toBeCloseTo(0, 5)
   })
 
   test('buildDailyMetaAllocationPlan applies CPPI drawdown guard and two-tier water-filling', () => {

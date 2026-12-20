@@ -165,7 +165,11 @@ export const planRebalance = (
     const intendedNonShyWeight = strategic.reduce((sum, input) => {
       if (!input.inSleeve || input.symbol === 'SHY') return sum
       const current = input.currentWeight ?? 0
-      const trade = bootstrap ? input.weight > 0 : outsideDriftBand(input.weight, input.currentWeight, input.held)
+      const trade = bootstrap
+        ? input.weight > 0
+        : idleCashShortfall
+          ? input.weight > current
+          : outsideDriftBand(input.weight, input.currentWeight, input.held)
       return sum + (trade ? input.weight : current)
     }, 0)
     const sweepTargetWeight = Math.max(0, 1 - excludedTargetWeight - intendedNonShyWeight)
