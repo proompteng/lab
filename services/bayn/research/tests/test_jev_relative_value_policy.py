@@ -380,6 +380,42 @@ def test_clean_loader_never_backfills_bar_zero_from_prior_day(tmp_path: Path) ->
     assert day2.closes["AMD"][1] == 153.0
 
 
+def test_clean_loader_preserves_missing_execution_opens(tmp_path: Path) -> None:
+    (tmp_path / "sip").mkdir()
+    # 30-minute session where AMD bar 11 is missing on SIP while bar 10 and bars 12..29 exist.
+    sip: dict[str, dict[str, list[float]]] = {sym: {} for sym in (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL)}
+    for m in range(30):
+        for sym in sip:
+            if sym == "AMD" and m == 11:
+                continue
+            px = 98.0 if (sym == "AMD" and m >= 10) else 100.0
+            sip[sym][str(m)] = [px, px, px, px, 50_000.0]
+    (tmp_path / "sip" / "2026-10-01.json").write_text(json.dumps(sip))
+
+    loaded = load_clean_feed_sessions(tmp_path, "sip", (*DEFAULT_SEMI_UNIVERSE, DEFAULT_SEMI_HEDGE_SYMBOL))
+    day = loaded[0]
+    assert day.opens["AMD"][11] is None
+    assert day.closes["AMD"][11] == 98.0
+    assert day.volumes["AMD"][11] == 0.0
+
+    # Simulator must skip minute 11 (missing open) and minute 12 (zero prior volume), filling at minute 13.
+    res = simulate_relative_value_session(
+        date=day.date,
+        policy=V52_SEMI_LAGGARD_CONVERGENCE_POLICY,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=day.closes,
+        signal_first_open=day.first_open,
+        exec_opens=day.opens,
+        exec_volumes=day.volumes,
+        session_length=day.session_length,
+        slippage_bps_per_side=2.0,
+    )
+    assert all(f.minute != 11 for f in res.fills)
+    assert all(f.minute != 12 for f in res.fills if f.symbol == "AMD")
+    amd_entry = next(f for f in res.fills if f.symbol == "AMD" and f.delta_shares > 0)
+    assert amd_entry.minute == 13
+
+
 def test_post_cap_portfolio_limits_and_pending_exit_retry() -> None:
     policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
     session = _flat_session("2026-10-05", length=60, volume=50_000.0)

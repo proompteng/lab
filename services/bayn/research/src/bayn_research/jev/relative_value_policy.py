@@ -355,10 +355,12 @@ def load_clean_feed_sessions(
     *,
     dates: Sequence[str] | None = None,
 ) -> list[CleanFeedSession]:
-    """Load raw 1m bar JSON files with strictly causal within-day forward fill.
+    """Load raw 1m bar JSON files with strictly causal within-day signal close forward fill.
 
-    Bar 0 is never backfilled from prior sessions. Each symbol's ``first_open`` is the open price
-    of the first observed bar in that session.
+    Bar 0 is never backfilled from prior sessions. Missing bar opens stay ``None`` so execution
+    never fabricates fill prices on unobserved bars, while closes forward-fill within-session
+    after the first observed bar. Each symbol's ``first_open`` is the open price of the first
+    observed bar in that session.
     """
     sip_dir = data_dir / "sip"
     feed_dir = data_dir / feed
@@ -394,7 +396,6 @@ def load_clean_feed_sessions(
                         f_open = o_arr[m]
                         seen = True
                 elif seen:
-                    o_arr[m] = c_arr[m - 1]
                     c_arr[m] = c_arr[m - 1]
 
             opens[sym] = o_arr
