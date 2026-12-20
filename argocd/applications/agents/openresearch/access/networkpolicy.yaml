@@ -87,7 +87,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: openresearch-private
+  name: research-owner
   namespace: openresearch
 spec:
   podSelector:
@@ -102,8 +102,8 @@ spec:
           podSelector:
             matchLabels:
               tailscale.com/managed: "true"
-              tailscale.com/parent-resource: openresearch-private
+              tailscale.com/parent-resource: openresearch-tailscale
               tailscale.com/parent-resource-ns: openresearch
-              tailscale.com/parent-resource-type: svc
+              tailscale.com/parent-resource-type: ingress
       ports:
-        - {port: 4791, protocol: TCP}
+        - {port: 8081, protocol: TCP}

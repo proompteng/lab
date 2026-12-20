@@ -223,6 +223,10 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
+  - name: openresearch-ingress
+    namespace: openresearch
+    files:
+      - openresearch/haproxy.cfg
   - name: research-library
     namespace: openresearch
     files:

@@ -1,15 +1,10 @@
 # Shared OpenResearch
 
-The cluster runs the unmodified [OpenResearch release](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its dashboard, API and terminal use the upstream private network mode. Project files and the native database persist on the `research-workspace` volume. No HTTP gateway, Ingress, Kubernetes credentials or GPU devices are attached to the dashboard.
+[OpenResearch](https://openresearch.ide-newton.ts.net/) runs the official `orx up` application with the Tailscale Ingress used by Grafana. The project files and native database persist on the `research-workspace` volume.
 
-The Tailscale LoadBalancer forwards TCP 443 directly to the application on 4791. The existing `tag:private` grant limits connections to the owner. OpenResearch has no dashboard login. Keep the dedicated proxy pod selector and the private tag in place. Use the numeric Tailscale IPv4 address with explicit HTTP over the encrypted tailnet. OpenResearch rejects DNS hostnames.
+OpenResearch only accepts localhost and private IP addresses. Its terminal has no login. The ingress NetworkPolicy restricts access to the Tailscale proxy for this hostname. HAProxy checks the Tailscale login and browser origin before forwarding requests to the loopback listener. The dashboard has no cluster credentials or GPU devices.
 
-```sh
-ip=$(kubectl --context galactic-tailscale -n openresearch get svc openresearch-private -o jsonpath='{.status.loadBalancer.ingress[?(@.ip)].ip}')
-printf 'http://%s:443/\n' "$ip"
-```
-
-For local browser features requiring a secure context, use the existing Kubernetes connection over Tailscale from the owner's Mac. Leave port 4791 free for the local app. Forward the native dashboard and the internal evidence endpoint in separate terminals.
+For direct diagnostics use Kubernetes port forwarding on the owner's Mac. Leave port 4791 free for the local app. Forward the native dashboard and the internal evidence endpoint in separate terminals.
 
 ```sh
 kubectl --context galactic-tailscale -n openresearch port-forward --address 127.0.0.1 deployment/openresearch 4792:4791
@@ -59,6 +54,6 @@ The importer checks input bytes, records immutable snapshots, reads them back an
 
 ## Release and recovery
 
-Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. After Argo CD sync, check the dashboard HTML, `/api/health`, `/api/projects`, static assets and a project terminal through the tunnel. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain both volumes and the namespace. Recover each database from a consistent volume snapshot with its sole writer stopped.
+Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. After Argo CD sync, check the dashboard HTML, `/api/health`, `/api/projects`, static assets and a project terminal through the Tailscale URL. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain both volumes and the namespace. Recover each database from a consistent volume snapshot with its sole writer stopped.
 
 Run `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU starter tests use synthetic inputs and strict kubeconform validation. They do not establish GPU availability.

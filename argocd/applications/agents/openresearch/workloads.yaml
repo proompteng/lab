@@ -132,10 +132,7 @@ spec:
       containers:
         - name: dashboard
           image: agents-codex-runner
-          command: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
-          ports:
-            - name: dashboard
-              containerPort: 4791
+          command: [orx, up, --no-browser, --host, "127.0.0.1", --port, "4791"]
           workingDir: /workspace
           env:
             - name: HOME
@@ -159,7 +156,29 @@ spec:
           volumeMounts:
             - {name: workspace, mountPath: /workspace}
             - {name: tmp, mountPath: /tmp}
+        - name: ingress
+          image: haproxy:3.5.0-alpine@sha256:74094db2855f3ed2186c22eefd87335c15f5b791497f1fc3d3a69fee97dfef09
+          command: [haproxy, -db, -f, /usr/local/etc/haproxy/haproxy.cfg]
+          ports:
+            - name: proxy
+              containerPort: 8081
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: ingress, mountPath: /usr/local/etc/haproxy, readOnly: true}
       volumes:
+        - name: ingress
+          configMap:
+            name: openresearch-ingress
         - name: workspace
           persistentVolumeClaim:
             claimName: research-workspace
@@ -170,19 +189,36 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: openresearch-private
+  name: openresearch
   namespace: openresearch
-  annotations:
-    tailscale.com/hostname: openresearch
-    tailscale.com/tags: tag:private
 spec:
-  type: LoadBalancer
-  loadBalancerClass: tailscale
-  allocateLoadBalancerNodePorts: false
   selector:
     app.kubernetes.io/name: openresearch
   ports:
-    - name: dashboard
-      port: 443
-      targetPort: dashboard
-      protocol: TCP
+    - name: owner
+      port: 8081
+      targetPort: proxy
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openresearch-tailscale
+  namespace: openresearch
+  annotations:
+    tailscale.com/tags: tag:k8s
+spec:
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - openresearch.ide-newton.ts.net
+  rules:
+    - host: openresearch.ide-newton.ts.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: openresearch
+                port:
+                  name: owner
