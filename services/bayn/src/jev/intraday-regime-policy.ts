@@ -328,8 +328,7 @@ export const computeCausalIntradayBreadthSnapshot = (input: {
     const barDurationMs = input.barDurationMs ?? v52BreadthRegimeOverlayPolicy.barDurationMs
     const openBreadthWeightBps = input.openBreadthWeightBps ?? v52BreadthRegimeOverlayPolicy.openBreadthWeightBps
     const vwapBreadthWeightBps = input.vwapBreadthWeightBps ?? v52BreadthRegimeOverlayPolicy.vwapBreadthWeightBps
-    const minimumUniverseSymbols =
-      input.minimumUniverseSymbols ?? v52BreadthRegimeOverlayPolicy.minimumUniverseSymbols
+    const minimumUniverseSymbols = input.minimumUniverseSymbols ?? v52BreadthRegimeOverlayPolicy.minimumUniverseSymbols
     const minimumWarmupMinutes = input.minimumWarmupMinutes ?? v52BreadthRegimeOverlayPolicy.minimumWarmupMinutes
 
     if (

@@ -52,12 +52,7 @@ const makeBar = (
   }
 }
 
-const makeUniverseBars = (
-  bullCount: number,
-  bearCount: number,
-  tieCount = 0,
-  minuteCount = 6,
-): IntradayRegimeBar[] => {
+const makeUniverseBars = (bullCount: number, bearCount: number, tieCount = 0, minuteCount = 6): IntradayRegimeBar[] => {
   const bars: IntradayRegimeBar[] = []
   const total = bullCount + bearCount + tieCount
   for (let idx = 0; idx < total; idx += 1) {
@@ -332,9 +327,7 @@ describe('intraday breadth regime adaptation policy', () => {
     expect(flipLong.shouldExit).toBe(true)
     expect(flipLong.reason).toBe(IntradayRegimeFlipExitReason.RegimeFlipExit)
     expect(
-      Result.getOrThrow(
-        Schema.decodeUnknownResult(IntradayRegimeFlipExitDecisionSchema, strictParseOptions)(flipLong),
-      ),
+      Result.getOrThrow(Schema.decodeUnknownResult(IntradayRegimeFlipExitDecisionSchema, strictParseOptions)(flipLong)),
     ).toEqual(flipLong)
 
     const shortAllowed = Result.getOrThrow(
