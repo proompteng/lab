@@ -476,4 +476,28 @@ describe('Jev capital recycling policy', () => {
     expect(resEntryStop.trades[0]?.exitMinute).toBe(15)
     expect(resEntryStop.peakGrossNotionalMicros).toBe(resEntryStop.trades[0]!.entryNotionalMicros)
   })
+
+  test('restricts candidate admission to v52RecyclingStockSymbols and ignores ETFs', () => {
+    const etfBars = buildLinearBars(0, 389, 110, 115, 100_000n)
+    const stockBars = buildLinearBars(0, 389, 102, 104, 100_000n)
+    const res = simulateMultiWaveCapitalRecyclingSession(
+      {
+        ...v52MorningControlRecyclingPolicy,
+        waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15], holdMinutes: 60 }],
+      },
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [
+          makeSym('QQQ', 100, 101, 99, etfBars),
+          makeSym('SMH', 100, 99, 101, etfBars), // ETF with inverted range is ignored
+          makeSym('IWM', 100, 101, 99, etfBars),
+          makeSym('AAPL', 100, 103, 100, stockBars),
+        ],
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    expect(res.trades.map((t) => t.symbol)).toEqual(['AAPL'])
+  })
 })

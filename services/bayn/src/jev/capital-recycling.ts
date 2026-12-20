@@ -144,6 +144,8 @@ export const v52RecyclingStockSymbols = Object.freeze([
   'TSLA',
 ] as const)
 
+const v52RecyclingStockSymbolSet: ReadonlySet<string> = new Set(v52RecyclingStockSymbols)
+
 export const defaultPositionReplacementPolicy: PositionReplacementPolicy = Object.freeze({
   enabled: true,
   minIncumbentAgeMinutes: 5,
@@ -506,6 +508,7 @@ export const simulateMultiWaveCapitalRecyclingSession = (
   const symbolByName = new Map<string, SymbolSessionInput>()
   const iexCloseCaches = new Map<string, Map<number, bigint>>()
   for (const symInput of session.symbols) {
+    if (!v52RecyclingStockSymbolSet.has(symInput.symbol)) continue
     if (
       symInput.prevDayCloseMicros > 0n &&
       (symInput.prevDayLowMicros <= 0n || symInput.prevDayHighMicros < symInput.prevDayLowMicros)
@@ -581,6 +584,7 @@ export const simulateMultiWaveCapitalRecyclingSession = (
     }
     const candidates: Array<{ absMoveBps: bigint; side: CapitalRecyclingSide; symbol: string }> = []
     for (const symInput of session.symbols) {
+      if (!v52RecyclingStockSymbolSet.has(symInput.symbol)) continue
       if (symInput.prevDayCloseMicros <= 0n) continue
       const cache = iexCloseCaches.get(symInput.symbol)
       if (cache === undefined) continue
