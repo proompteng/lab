@@ -76,6 +76,7 @@ LONG_SETUPS = frozenset({"BASE_BREAKOUT", "SUPPORT_RECOVERY"})
 SHORT_SETUPS = frozenset({"RESISTANCE_REJECTION", "BASE_BREAKDOWN", "ORB30_BREAKDOWN_SHORT"})
 STOP_EXIT_REASONS = frozenset({"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"})
 UNPRICED_STATUSES = frozenset({"MISSING_ENTRY_BAR", "UNPRICED_MISSING_HOLD_BAR", "UNPRICED_ZERO_VOLUME_HOLD_BAR"})
+PENDING_NONFILL_STATUSES = frozenset({"UNFILLABLE", "INSUFFICIENT_VOLUME"})
 
 DATA_LIMITATIONS = (
     "Operational sample window is strictly in-sample diagnostic evidence; no out-of-sample or forward claims.",
@@ -1433,6 +1434,24 @@ KEY_SENSITIVITY_SCREENS = frozenset(
 # ---------------------------------------------------------------------------
 
 
+def _trade_decided_dt(trade: ExecutedTrade) -> datetime:
+    if trade.decided:
+        return parse_utc_timestamp(trade.decided)
+    return datetime.fromtimestamp(trade.decided_min * 60, tz=UTC)
+
+
+def _trade_entry_dt(trade: ExecutedTrade) -> datetime:
+    if trade.entry_dt is not None:
+        return trade.entry_dt
+    return datetime.fromtimestamp(trade.entry_min * 60, tz=UTC)
+
+
+def _trade_free_at_dt(trade: ExecutedTrade) -> datetime:
+    if trade.free_at_dt is not None:
+        return trade.free_at_dt
+    return datetime.fromtimestamp(trade.free_at_min * 60, tz=UTC)
+
+
 def _assert_non_overlapping(trades: Sequence[ExecutedTrade], label: str) -> bool:
     by_sess: dict[str, list[ExecutedTrade]] = collections.defaultdict(list)
     for tr in trades:
@@ -1440,25 +1459,16 @@ def _assert_non_overlapping(trades: Sequence[ExecutedTrade], label: str) -> bool
     for sess, st in by_sess.items():
         st_sorted = sorted(
             st,
-            key=lambda t: (
-                t.entry_dt if t.entry_dt is not None else datetime.fromtimestamp(t.entry_min * 60, tz=UTC),
-                t.entry_min,
-                t.decided_min,
-                t.symbol,
-            ),
+            key=lambda t: (_trade_entry_dt(t), _trade_decided_dt(t), t.entry_min, t.decided_min, t.symbol),
         )
         for prev_t, cur_t in itertools.pairwise(st_sorted):
-            if prev_t.free_at_dt is not None and cur_t.entry_dt is not None:
-                if cur_t.entry_dt < prev_t.free_at_dt:
-                    raise AssertionError(
-                        f"Wall-clock slot overlap in {label} on {sess}: "
-                        f"{prev_t.symbol} exit={prev_t.free_at_dt.isoformat()} "
-                        f"vs {cur_t.symbol} entry={cur_t.entry_dt.isoformat()}"
-                    )
-            elif cur_t.entry_min < prev_t.free_at_min:
+            prev_free_dt = _trade_free_at_dt(prev_t)
+            cur_entry_dt = _trade_entry_dt(cur_t)
+            if cur_entry_dt < prev_free_dt:
                 raise AssertionError(
-                    f"Slot overlap in {label} on {sess}: {prev_t.symbol} [{prev_t.entry_min},{prev_t.free_at_min}) "
-                    f"vs {cur_t.symbol} [{cur_t.entry_min},{cur_t.free_at_min})"
+                    f"Slot overlap in {label} on {sess}: "
+                    f"{prev_t.symbol} free_at={prev_free_dt.isoformat()} "
+                    f"vs {cur_t.symbol} entry={cur_entry_dt.isoformat()}"
                 )
     return True
 
@@ -1546,7 +1556,12 @@ def _summarize_trades(
         st = by_sess.get(sess, ())
         posted = None
         if posted_fees_by_day is not None and is_observed_realized:
-            posted = posted_fees_by_day[sess]
+            if sess in posted_fees_by_day:
+                posted = posted_fees_by_day[sess]
+            elif not st:
+                posted = 0
+            else:
+                raise ValueError(f"Missing feesMicrosByDay entry for observed session {sess} with {len(st)} trips")
         daily.append(
             _session_metrics(
                 session_date=sess,
@@ -1837,6 +1852,64 @@ def _is_in_cooldown(
     return dec_min < cd[0]
 
 
+def _window_overlaps_incumbent_for_strict_retain(
+    *,
+    cand_prop: Proposal,
+    cand_free_min: int,
+    cand_exit_min: int | None,
+    cand_exit_reason: str | None,
+    inc_selected: Sequence[Proposal],
+    inc_observed_by_key: Mapping[tuple[str, str, str], ObservedTrip] | None,
+    inc_sim_by_key: Mapping[tuple[str, str, str], TradeResult] | None,
+    post_stop_cooldown_minutes: int = 0,
+) -> bool:
+    """Return True if occupying [cand_prop.decided_dt, cand_free_min) overlaps or cools down any incumbent."""
+    cand_dec_min = cand_prop.decided_min
+    cand_dec_dt = cand_prop.decided_dt
+    cand_cd_end = (
+        cand_free_min + post_stop_cooldown_minutes
+        if (post_stop_cooldown_minutes > 0 and cand_exit_reason in STOP_EXIT_REASONS and cand_exit_min is not None)
+        else None
+    )
+    for sel in inc_selected:
+        if sel.session != cand_prop.session:
+            continue
+        # Block if any incumbent decision falls inside candidate's occupied window [decided_dt, free_at_min)
+        if cand_dec_dt <= sel.decided_dt and sel.decided_min < cand_free_min:
+            return True
+        if (
+            cand_cd_end is not None
+            and cand_exit_min is not None
+            and sel.symbol == cand_prop.symbol
+            and sel.side == cand_prop.side
+            and cand_dec_dt <= sel.decided_dt
+            and sel.decided_min < cand_cd_end
+        ):
+            return True
+        if inc_observed_by_key is not None:
+            obs = inc_observed_by_key.get((sel.decided, sel.symbol, sel.side))
+            if obs is not None and obs.obs_entry_min < cand_free_min and cand_dec_dt < obs.last_exit_dt:
+                return True
+        if inc_sim_by_key is not None:
+            sres = inc_sim_by_key.get(sel.receipt_key)
+            if sres is not None:
+                if (
+                    sres.status == "FILLED"
+                    and sres.entry_min is not None
+                    and sres.free_at_min is not None
+                    and sres.entry_min < cand_free_min
+                    and cand_dec_min < sres.free_at_min
+                ):
+                    return True
+                if (
+                    sres.status in PENDING_NONFILL_STATUSES
+                    and sel.decided_min < cand_free_min
+                    and cand_dec_min < sel.entry_min + 1
+                ):
+                    return True
+    return False
+
+
 def _overlaps_incumbent_for_strict_retain(
     candidate_res: TradeResult,
     inc_selected: Sequence[Proposal],
@@ -1847,48 +1920,16 @@ def _overlaps_incumbent_for_strict_retain(
 ) -> bool:
     """Return True if entering candidate_res would overlap or cool down ANY known incumbent decision."""
     assert candidate_res.free_at_min is not None
-    cand_dec_min = candidate_res.proposal.decided_min
-    cand_dec_dt = candidate_res.proposal.decided_dt
-    cand_free_min = candidate_res.free_at_min
-    cand_cd_end = (
-        cand_free_min + post_stop_cooldown_minutes
-        if (
-            post_stop_cooldown_minutes > 0
-            and candidate_res.exit_reason in STOP_EXIT_REASONS
-            and candidate_res.exit_min is not None
-        )
-        else None
+    return _window_overlaps_incumbent_for_strict_retain(
+        cand_prop=candidate_res.proposal,
+        cand_free_min=candidate_res.free_at_min,
+        cand_exit_min=candidate_res.exit_min,
+        cand_exit_reason=candidate_res.exit_reason,
+        inc_selected=inc_selected,
+        inc_observed_by_key=inc_observed_by_key,
+        inc_sim_by_key=inc_sim_by_key,
+        post_stop_cooldown_minutes=post_stop_cooldown_minutes,
     )
-    for sel in inc_selected:
-        if sel.session != candidate_res.proposal.session:
-            continue
-        # Block if any incumbent decision falls inside candidate's occupied window [decided_min, free_at_min)
-        if cand_dec_min <= sel.decided_min < cand_free_min:
-            return True
-        if (
-            cand_cd_end is not None
-            and candidate_res.exit_min is not None
-            and sel.symbol == candidate_res.proposal.symbol
-            and sel.side == candidate_res.proposal.side
-            and candidate_res.exit_min <= sel.decided_min < cand_cd_end
-        ):
-            return True
-        if inc_observed_by_key is not None:
-            obs = inc_observed_by_key.get((sel.decided, sel.symbol, sel.side))
-            if obs is not None and obs.obs_entry_min < cand_free_min and cand_dec_dt < obs.last_exit_dt:
-                return True
-        if inc_sim_by_key is not None:
-            sres = inc_sim_by_key.get(sel.receipt_key)
-            if (
-                sres is not None
-                and sres.status == "FILLED"
-                and sres.entry_min is not None
-                and sres.free_at_min is not None
-                and sres.entry_min < cand_free_min
-                and cand_dec_min < sres.free_at_min
-            ):
-                return True
-    return False
 
 
 def replay_screen(
@@ -1989,6 +2030,7 @@ def replay_screen(
         slot_free_at_min = -1
         slot_free_at_dt: datetime | None = None
         slot_owner: str | None = None
+        slot_is_pending = False
         slot_state_unknown = False
         session_ok = True
         cooldown_until: dict[tuple[str, str], tuple[int, datetime | None, str]] = {}
@@ -2009,7 +2051,7 @@ def replay_screen(
             # Exact causal occupancy check at decision time:
             # - After a realized observed trip (exact UTC last_exit_dt known), compare dec_dt < slot_free_at_dt
             #   for both incumbent and additive cuts (additive enters at dec_min + 1 >= obs_free_at_min).
-            # - After a 1-minute simulated trade, use conservative dec_min < slot_free_at_min.
+            # - After a 1-minute simulated trade or pending entry attempt, use conservative dec_min < slot_free_at_min.
             if slot_free_at_dt is not None and mode != "additive_standalone_empty_cuts":
                 slot_occupied = dec_dt < slot_free_at_dt
             else:
@@ -2019,7 +2061,7 @@ def replay_screen(
                 if slot_occupied:
                     if slot_owner == "ADDITIVE":
                         counters["incumbent_displaced_by_additive"] += 1
-                        _record_displacement(inc_prop, "SLOT_OCCUPIED")
+                        _record_displacement(inc_prop, "PENDING_ENTRY_SLOT" if slot_is_pending else "SLOT_OCCUPIED")
                     else:
                         counters["incumbent_skipped_slot_occupied_by_incumbent"] += 1
                     continue
@@ -2056,6 +2098,7 @@ def replay_screen(
                     slot_free_at_min = obs_tr.obs_free_at_min
                     slot_free_at_dt = obs_tr.last_exit_dt
                     slot_owner = "INCUMBENT"
+                    slot_is_pending = False
                     if obs_tr.inferred_stop_exit and cfg.post_stop_cooldown_minutes > 0:
                         _record_cooldown(
                             cooldown_until,
@@ -2073,12 +2116,19 @@ def replay_screen(
                         continue
                     if sres.status != "FILLED":
                         counters[f"incumbent_{sres.status.lower()}"] += 1
+                        if sres.status in PENDING_NONFILL_STATUSES:
+                            slot_free_at_min = inc_prop.entry_min + 1
+                            slot_free_at_dt = None
+                            slot_owner = "INCUMBENT"
+                            slot_is_pending = True
+                            counters["incumbent_pending_slot_reserved"] += 1
                         continue
                     ex = _sim_to_executed(sres, "INCUMBENT_SIM")
                     executed.append(ex)
                     slot_free_at_min = ex.free_at_min
                     slot_free_at_dt = None
                     slot_owner = "INCUMBENT"
+                    slot_is_pending = False
                     if ex.exit_reason in STOP_EXIT_REASONS and cfg.post_stop_cooldown_minutes > 0:
                         _record_cooldown(
                             cooldown_until,
@@ -2123,6 +2173,26 @@ def replay_screen(
                 session_ok = False
                 continue
             if ares.status != "FILLED":
+                if ares.status in PENDING_NONFILL_STATUSES:
+                    if is_strict_retain and _window_overlaps_incumbent_for_strict_retain(
+                        cand_prop=chosen,
+                        cand_free_min=chosen.entry_min + 1,
+                        cand_exit_min=None,
+                        cand_exit_reason=None,
+                        inc_selected=sess_selected,
+                        inc_observed_by_key=obs_by_key if uses_obs_incumbent else None,
+                        inc_sim_by_key=inc_sim_by_receipt if not uses_obs_incumbent else None,
+                        post_stop_cooldown_minutes=cfg.post_stop_cooldown_minutes,
+                    ):
+                        counters["additive_blocked_would_displace_incumbent"] += 1
+                        continue
+                    counters[f"additive_{ares.status.lower()}"] += 1
+                    slot_free_at_min = chosen.entry_min + 1
+                    slot_free_at_dt = None
+                    slot_owner = "ADDITIVE"
+                    slot_is_pending = True
+                    counters["additive_pending_slot_reserved"] += 1
+                    continue
                 counters[f"additive_{ares.status.lower()}"] += 1
                 continue
 
@@ -2143,6 +2213,7 @@ def replay_screen(
             slot_free_at_min = ex.free_at_min
             slot_free_at_dt = None
             slot_owner = "ADDITIVE"
+            slot_is_pending = False
             if ex.exit_reason in STOP_EXIT_REASONS and cfg.post_stop_cooldown_minutes > 0:
                 _record_cooldown(
                     cooldown_until,
@@ -2199,34 +2270,27 @@ def _is_stop_trade(trade: ExecutedTrade) -> bool:
     return trade.exit_reason in STOP_EXIT_REASONS or trade.exit_reason == "OBSERVED_STOP_INFERRED"
 
 
-def _trade_decided_dt(trade: ExecutedTrade) -> datetime:
-    if trade.decided:
-        return parse_utc_timestamp(trade.decided)
-    return datetime.fromtimestamp(trade.decided_min * 60, tz=UTC)
-
-
 def _trade_stop_cooldown_conflict(prev: ExecutedTrade, cur: ExecutedTrade, cooldown_minutes: int) -> bool:
     """Return True if a stop exit on ``prev`` places ``cur`` inside its post-stop cooldown window."""
     if cooldown_minutes <= 0 or not _is_stop_trade(prev):
         return False
     if prev.symbol != cur.symbol or prev.side != cur.side:
         return False
-    if prev.free_at_dt is not None:
-        return prev.free_at_dt <= _trade_decided_dt(cur) < prev.free_at_dt + timedelta(minutes=cooldown_minutes)
-    return prev.free_at_min <= cur.decided_min < prev.free_at_min + cooldown_minutes
+    prev_free_dt = _trade_free_at_dt(prev)
+    return prev_free_dt <= _trade_decided_dt(cur) < prev_free_dt + timedelta(minutes=cooldown_minutes)
 
 
 def _solve_wis_1slot_relaxed(ordered: Sequence[ExecutedTrade], bps_per_side: int) -> tuple[int, list[ExecutedTrade]]:
     """Exact O(n log n) 1-slot weighted interval scheduling DP (no post-stop cooldown)."""
     if not ordered:
         return 0, []
-    ends = [c.free_at_min for c in ordered]
+    ends = [_trade_free_at_dt(c) for c in ordered]
     n = len(ordered)
     dp = [0] * (n + 1)
     take = [False] * n
     for i, item in enumerate(ordered):
-        # Compatible predecessor must have free_at_min <= item.decided_min (causal non-overlap at decision time)
-        j = bisect.bisect_right(ends, item.decided_min, 0, i)
+        # Compatible predecessor must have exact release timestamp <= item decision timestamp
+        j = bisect.bisect_right(ends, _trade_decided_dt(item), 0, i)
         val_take = dp[j] + item.net_approx_micros(bps_per_side)
         if val_take > dp[i]:
             dp[i + 1] = val_take
@@ -2240,7 +2304,7 @@ def _solve_wis_1slot_relaxed(ordered: Sequence[ExecutedTrade], bps_per_side: int
         if take[idx - 1]:
             item = ordered[idx - 1]
             chosen.append(item)
-            idx = bisect.bisect_right(ends, item.decided_min, 0, idx - 1)
+            idx = bisect.bisect_right(ends, _trade_decided_dt(item), 0, idx - 1)
         else:
             idx -= 1
     chosen.reverse()
@@ -2263,7 +2327,15 @@ def _solve_wis_1slot(
         return []
     ordered = sorted(
         positive,
-        key=lambda c: (c.free_at_min, c.entry_min, c.decided_min, c.symbol, c.side, c.setup, c.origin),
+        key=lambda c: (
+            _trade_free_at_dt(c),
+            _trade_decided_dt(c),
+            c.entry_min,
+            c.symbol,
+            c.side,
+            c.setup,
+            c.origin,
+        ),
     )
     if post_stop_cooldown_minutes <= 0:
         _, chosen = _solve_wis_1slot_relaxed(ordered, bps_per_side)
@@ -2336,8 +2408,7 @@ def compute_hindsight_oracles(
             continue
         empty_cut_unpriced_by_sess[p.session] += 1
         inside_obs = any(
-            obs.session == p.session and obs.obs_entry_min <= p.decided_min < obs.obs_free_at_min
-            for obs in observed_trips
+            obs.session == p.session and obs.decided_dt <= p.decided_dt < obs.last_exit_dt for obs in observed_trips
         )
         if not inside_obs:
             strict_retain_unpriced_by_sess[p.session] += 1
@@ -2422,7 +2493,7 @@ def compute_hindsight_oracles(
                 )
                 full_sess = sorted(
                     list(by_sess_fixed.get(sess, ())) + picked,
-                    key=lambda t: (t.entry_min, t.decided_min, t.symbol),
+                    key=lambda t: (_trade_entry_dt(t), _trade_decided_dt(t), t.symbol),
                 )
                 if bps == 1:
                     chosen_1bp.extend(full_sess)
