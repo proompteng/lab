@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, hasCompositeEntryProtocol } from './protocol-features'
-import { decodeJevResponse, jevModel, prepareJevRequest } from './contract'
+import { hasEquityShortProtocol, hasCompositeEntryProtocol, usesJev116 } from './protocol-features'
+import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import type { Anchor, ChartAssessments } from './chart-assessments'
@@ -38,7 +38,7 @@ const definitions = {
 const instructions =
   'Read the completed one-minute candlesticks in chart. Older bars are on the left. The lower histogram is volume, not price. Locate structures only in the upper price plot. Labels below the plot are minutes before windowEndAt and identify the same source bars. The image and source table represent identical observations. Judge visible structure independently of fees and capital. Do not predict prices or invent a setup.'
 export const chartQuestionPolicy = {
-  model: jevModel,
+  model: retainedJevModelV49,
   transport: 'jev-presence-and-source-bound-box.v1',
   mapping: 'rendered-candle-body-and-wick-overlap.v2',
   coordinateReportingHalfStep: 0.005,
@@ -47,7 +47,7 @@ export const chartQuestionPolicy = {
   definitions,
   absenceAtMost: entryJudgmentThresholds.negativeAtMost,
 }
-export const compositeChartQuestionPolicy = {
+export const retainedCompositeChartQuestionPolicy = {
   ...chartQuestionPolicy,
   transport: 'jev-image-only-presence-and-source-bound-box.v1',
   instructions:
@@ -72,8 +72,14 @@ export const compositeChartQuestionPolicy = {
   },
 } as const
 
+export const compositeChartQuestionPolicy = { ...retainedCompositeChartQuestionPolicy, model: jevModel } as const
+
 export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
-  hasCompositeEntryProtocol(protocol) ? compositeChartQuestionPolicy : chartQuestionPolicy
+  usesJev116(protocol)
+    ? compositeChartQuestionPolicy
+    : hasCompositeEntryProtocol(protocol)
+      ? retainedCompositeChartQuestionPolicy
+      : chartQuestionPolicy
 
 export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) =>
   Object.fromEntries(

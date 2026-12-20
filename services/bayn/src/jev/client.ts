@@ -1,3 +1,4 @@
+import { constants, zstdCompressSync } from 'node:zlib'
 import { Cause, Clock, Context, Data, Effect, Layer, Redacted, Result, Schema, Stream } from 'effect'
 import { HttpClient, HttpClientRequest } from 'effect/http'
 
@@ -13,12 +14,11 @@ import {
   JevInferenceSchema,
   JevResponseSchema,
   jevModel,
+  retainedJevModelV49,
 } from './contract'
 
-const failedResponseUsageSchema = Schema.Struct({
-  model: JevResponseSchema.fields.model,
-  usage: JevResponseSchema.fields.usage,
-})
+const minimumCompressionBytes = 1024
+const compressionOptions = { params: { [constants.ZSTD_c_compressionLevel]: 1, [constants.ZSTD_c_windowLog]: 17 } }
 const maximumFailureBodyBytes = 8192
 const inferenceTraceHeaders = new Set([
   'retry-after',
@@ -51,7 +51,11 @@ export class JevClient extends Context.Service<
   { readonly evaluate: (request: unknown, budgetMs: number) => Effect.Effect<JevInference, JevError> }
 >()('@proompteng/bayn/JevClient') {}
 
-export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+const pinnedJevClient = (
+  key: Redacted.Redacted<string>,
+  timeoutMs: number,
+  model: typeof jevModel | typeof retainedJevModelV49,
+) =>
   Layer.effect(
     JevClient,
     Effect.gen(function* () {
@@ -67,6 +71,10 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
           message: 'Jev requires a key and a 1-10000ms timeout',
         })
       }
+      const failedResponseUsageSchema = Schema.Struct({
+        model: Schema.Literal(model),
+        usage: JevResponseSchema.fields.usage,
+      })
       const evaluate = (input: unknown, budgetMs: number): Effect.Effect<JevInference, JevError> =>
         Effect.gen(function* () {
           if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0 || budgetMs > 10_000)
@@ -82,27 +90,41 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
             ),
           )
           const { requestHash } = prepared
-          if (prepared.request.model !== jevModel)
+          if (prepared.request.model !== model)
             return yield* new JevError({
               failure: JevFailure.Request,
-              message: 'New inference requires the current pinned Jev model',
+              message: 'Jev request differs from the pinned client model',
               requestHash,
             })
           const started = yield* Clock.currentTimeMillis
           let failureHttpStatus: number | undefined
           let providerDiagnostics: JevProviderDiagnostics | undefined
           return yield* Effect.gen(function* () {
+            const json = Buffer.from(prepared.body)
+            const compressed =
+              json.byteLength < minimumCompressionBytes
+                ? undefined
+                : yield* Effect.try({
+                    try: () => zstdCompressSync(json, compressionOptions),
+                    catch: (cause) =>
+                      new JevError({
+                        failure: JevFailure.Request,
+                        message: 'Jev request compression failed',
+                        requestHash,
+                        cause: Redacted.make(cause),
+                      }),
+                  })
             const request = HttpClientRequest.post(jevEndpoint).pipe(
               HttpClientRequest.bearerToken(key),
-              HttpClientRequest.bodyText(prepared.body, 'application/json'),
+              HttpClientRequest.bodyUint8Array(compressed ?? json, 'application/json'),
+              HttpClientRequest.setHeaders({
+                ...(compressed === undefined ? {} : { 'Content-Encoding': 'zstd' }),
+                ...(prepared.request.assets === undefined ? {} : { 'TypeSafe-Danger-Zone-Images': 'true' }),
+              }),
               HttpClientRequest.acceptJson,
             )
             const response = yield* http
-              .execute(
-                prepared.request.assets === undefined
-                  ? request
-                  : HttpClientRequest.setHeader(request, 'TypeSafe-Danger-Zone-Images', 'true'),
-              )
+              .execute(request)
               .pipe(
                 Effect.provideService(
                   HttpClient.TracerHeaderFilter,
@@ -219,3 +241,15 @@ export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number)
       return { evaluate }
     }),
   )
+
+export const JevClientForModelLive = (
+  key: Redacted.Redacted<string>,
+  timeoutMs: number,
+  model: typeof jevModel | typeof retainedJevModelV49,
+) => pinnedJevClient(key, timeoutMs, model)
+
+export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+  pinnedJevClient(key, timeoutMs, jevModel)
+
+export const V48ShadowJevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
+  pinnedJevClient(key, timeoutMs, retainedJevModelV49)

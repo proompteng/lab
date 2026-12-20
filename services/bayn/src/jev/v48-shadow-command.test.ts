@@ -1,12 +1,15 @@
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { ConfigProvider, Deferred, Effect, Fiber, Option, Result, Sink, Stdio, Stream } from 'effect'
+import { ConfigProvider, Deferred, Effect, Fiber, Option, Redacted, Result, Sink, Stdio, Stream } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { runControlStudyCommand } from '../control-study-command'
-import { JevFailure } from './contract'
+import { JevClient, V48ShadowJevClientLive } from './client'
+import { JevFailure, jevModel } from './contract'
 import { v48DeterministicCoreIdentity, v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import { runPreparedV48Cut } from './v48-runtime'
 import { makeV48EntryClient, makeV48FeedBridge } from './v48-shadow-command'
-import { acknowledgment, clientFor, v48Cut, openFor, prepare, runCut } from './v48.test-support'
+import { acknowledgment, atCut, clientFor, feedFor, v48Cut, openFor, prepare, runCut } from './v48.test-support'
 
 const io = (lines: string[], input: string[] = []) =>
   Stdio.layerTest({
@@ -123,6 +126,61 @@ test('the isolated feed bridge poisons after an interrupted or malformed exchang
     }).pipe(Effect.scoped, Effect.provide(io(badOutput, ['not-json', JSON.stringify(delayedAck)]))),
   )
   expect(badOutput).toHaveLength(1)
+})
+
+const shadowTransport = (body: unknown, status: number) => {
+  let calls = 0
+  const http = HttpClient.make((request) => {
+    calls++
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body), { status })))
+  })
+  const layer = V48ShadowJevClientLive(Redacted.make('shadow-test'), protocol.jev.maxBudgetMs)
+  return { layer, http, calls: () => calls }
+}
+
+test('an eligible v48 cut dispatches only its frozen shadow model and reproduces the reference decision', async () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  const request = prepared.document.batch!.request
+  expect(request.model).toBe('jev-1.14.0')
+  const expected = await Effect.runPromise(clientFor(cut).evaluate(request))
+  const transport = shadowTransport(expected.response, 200)
+  const receipts: string[] = []
+  const result = await Effect.runPromise(
+    atCut(
+      cut.source.observedAt,
+      runPreparedV48Cut(prepared, feedFor(cut), (_, inference) =>
+        Effect.sync(() => {
+          receipts.push(inference.responseHash)
+        }),
+      ).pipe(Effect.provide(transport.layer), Effect.provideService(HttpClient.HttpClient, transport.http)),
+    ),
+  )
+  expect(transport.calls()).toBe(1)
+  expect(receipts).toEqual([expected.responseHash])
+  expect(result).toEqual(await runCut(cut))
+})
+
+test('the v48 transport rejects active model requests and only meters failures from its own model', async () => {
+  const request = prepare(v48Cut()).document.batch!.request
+  for (const model of [protocol.model, jevModel]) {
+    const usage = { model, usage: { input_tokens: 12, output_tokens: 3 } }
+    const transport = shadowTransport(usage, 529)
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* JevClient
+        const active = yield* Effect.result(client.evaluate({ ...request, model: jevModel }, protocol.jev.maxBudgetMs))
+        expect(active).toMatchObject({ _tag: 'Failure', failure: { failure: JevFailure.Request } })
+        return yield* Effect.result(client.evaluate(request, protocol.jev.maxBudgetMs))
+      }).pipe(Effect.provide(transport.layer), Effect.provideService(HttpClient.HttpClient, transport.http)),
+    )
+    expect(transport.calls()).toBe(1)
+    if (Result.isSuccess(result)) throw new Error('Unexpected shadow response')
+    expect(result.failure.status).toBe(529)
+    expect(result.failure.rejectedResponse && Redacted.value(result.failure.rejectedResponse)).toEqual(
+      model === protocol.model ? usage : undefined,
+    )
+  }
 })
 
 test('entry client clamps backward clock steps to the requested budget and rejects expired or out-of-range budgets', async () => {

@@ -41,7 +41,11 @@ const clusterBySymbol = Object.freeze({
   SPY: 'BROAD_INDEX',
 } as const)
 type PortfolioRiskSymbol = keyof typeof clusterBySymbol
+export type PortfolioRiskCluster = (typeof clusterBySymbol)[PortfolioRiskSymbol]
 const universeSize = Object.keys(clusterBySymbol).length
+
+export const portfolioRiskClusterForSymbol = (symbol: string): PortfolioRiskCluster | undefined =>
+  Object.hasOwn(clusterBySymbol, symbol) ? clusterBySymbol[symbol as PortfolioRiskSymbol] : undefined
 
 export const PortfolioRiskSymbolSchema = Schema.String.pipe(
   Schema.refine((symbol): symbol is PortfolioRiskSymbol => Object.hasOwn(clusterBySymbol, symbol), {

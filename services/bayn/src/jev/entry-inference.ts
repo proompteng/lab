@@ -419,6 +419,7 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
     }
     const jev = yield* composite !== undefined
       ? makeCompositeEntryJudgmentRequest({
+          model: input.protocol.model,
           chart,
           assessments,
           proposals: nativeEvaluation.proposals,

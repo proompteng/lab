@@ -92,7 +92,7 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94"
+              value: "7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY

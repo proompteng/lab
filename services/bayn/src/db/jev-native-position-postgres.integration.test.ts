@@ -91,6 +91,7 @@ describeNativeJevPostgres((postgres) => {
   test.each([
     { reason: JevExitReason.ProfitTarget, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.ProtectiveStop, delayMs: 0, measuredSql: false },
+    { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.ProfitTarget, delayMs: 500, measuredSql: false },
     { reason: JevExitReason.ProfitTarget, delayMs: 15_000, measuredSql: false },
     { reason: JevExitReason.ProfitTarget, delayMs: 50, measuredSql: true },
@@ -100,7 +101,10 @@ describeNativeJevPostgres((postgres) => {
     async ({ reason, delayMs, measuredSql }) => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          const { portfolio, managed } = yield* seedManagedPosition({ nativeProtection: 'strategy' })
+          const { portfolio, managed } = yield* seedManagedPosition({
+            nativeProtection: 'strategy',
+            ...(reason === JevExitReason.MaximumHold ? { heldMinutes: 44.5 } : {}),
+          })
           const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
           const input = {
             cycle,
@@ -272,6 +276,12 @@ describeNativeJevPostgres((postgres) => {
           const started = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, management.target)
           expect(started._tag).toBe('New')
           if (started._tag !== 'New') throw new Error('Expected a new native protection cancellation command')
+          if (reason === JevExitReason.MaximumHold) {
+            expect(management.target.evidence.maximumHoldExitAt).toBe(observedAt)
+            expect(
+              yield* sql`SELECT exit_target FROM native_protection_cancel_commands WHERE intent_id = ${intentId}`,
+            ).toEqual([{ exit_target: management.target }])
+          }
           const pendingBeforeFreshObservation = yield* store.beginProtectionCancel(
             intentId,
             brokerOrderId,

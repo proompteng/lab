@@ -32,7 +32,7 @@ spec:
             kubernetes.io/arch: arm64
           containers:
             - name: clickhouse-keeper
-              image: mirror.gcr.io/clickhouse/clickhouse-keeper:26.8.66.20@sha256:1e2c5a139a44675403cf910b4d527f5b186f8c477a6984a0c333d58680166c30
+              image: mirror.gcr.io/clickhouse/clickhouse-keeper:26.11.21.36@sha256:89fd7d7b72ef0dbd69d74853ea98e4f3999513d5f4904fbdd34ded56c774ec93
               resources:
                 requests:
                   cpu: 250m

@@ -72,6 +72,7 @@ targets:
       - argocd/applications/hermes/**
       - argocd/applications/kargo/stages.yaml
       - argocd/applications/kube-router/**
+      - argocd/applications/agents/atuin/server.yaml
       - argocd/applications/buzz/networkpolicy.yaml
       - argocd/applications/devbox/network-policy.yaml
       - argocd/applications/froussard/approval-networkpolicy.yaml
@@ -93,6 +94,7 @@ targets:
       - argocd/applications/proompteng/admin-network-policy.yaml
       - argocd/applications/relay/network-policy.yaml
       - argocd/applications/restate/networkpolicy.yaml
+      - argocd/applications/saigak/networkpolicy.yaml
       - argocd/applications/temporal/upgrade/cassandra-31119-backup.yaml
       - argocd/applications/temporal/upgrade/cassandra-4112-backup.yaml
       - argocd/applications/temporal/upgrade/cassandra-4112-v2-backup.yaml
@@ -255,6 +257,8 @@ targets:
       - nix/images/relativize-bun-cache.sh
       - patches/effect@4.1.4.patch
       - nix/images/antigravity-cli.nix
+      - nix/images/openresearch-cli.nix
+      - nix/images/openresearch.json
       - nix/images/openai-codex-cli.nix
       - nix/images/agentrun-tools.nix
       - nix/images/agentrun-bayn-uv.sh

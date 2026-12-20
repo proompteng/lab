@@ -11,6 +11,7 @@ import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarg
 import { Effect, Option } from 'effect'
 
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
+import { OrderStatus as BrokerOrderStatus, OrderType as BrokerOrderType } from '../broker/alpaca/model'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   intentPlanSchemaVersion,
@@ -39,7 +40,7 @@ import {
   decideJevExit,
   oppositeAlphaBandCrossed,
   JevExitReason,
-  jevMaximumHoldDueAt,
+  jevMaximumHoldSchedule,
   type JevExitTarget,
 } from '../jev/exit'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -97,6 +98,11 @@ type ProtectionAdvance =
   | { readonly _tag: 'Ready'; readonly exitTarget?: JevExitTarget }
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
+
+const maximumHoldWakeAt = (details: {
+  readonly maximumHoldDueAt?: string
+  readonly maximumHoldExitAt?: string
+}): string | undefined => details.maximumHoldExitAt ?? details.maximumHoldDueAt
 
 /** One account writer owns entry settlement, native coverage, cancellation and residual liquidation. */
 export const advancePositionProtection = (request: {
@@ -273,6 +279,8 @@ export const advancePositionProtection = (request: {
           marketData: input.intradayMarketData,
           symbol,
         })
+        if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION')
+          return { _tag: 'Step', step: { _tag: 'Wait', observedAt, ...management.details } } as const
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
@@ -358,39 +366,152 @@ export const advancePositionProtection = (request: {
         }
       }
       let protection: ProtectionOrderState = { _tag: 'Absent' }
-      const stop = open.find((order) => order.orderType === OrderType.StopLimit)
-      if (stop !== undefined && stop.intentId !== undefined) {
-        const owner = protective.find((record) => record.intent.intentId === stop.intentId)
-        if (owner !== undefined && owner.intent.protection !== undefined)
-          protection = {
-            _tag: 'Armed',
-            intentId: stop.intentId,
-            method: isBracketProtection(owner.intent.protection)
-              ? 'BRACKET'
-              : isOcoProtection(owner.intent.protection)
-                ? 'OCO'
-                : 'STOP_LIMIT',
-            quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
-            stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
-            stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
-            profitLimitPriceMicros: isStopProtection(owner.intent.protection)
-              ? null
-              : BigInt(
-                  open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
-                    ?.limitPriceMicros ?? '0',
-                ),
-          }
-      }
+      const exitRequested = request.closeDue || management._tag === 'Exit'
       if (new Set(open.map(({ intentId }) => intentId)).size > 1) {
         protection = { _tag: 'Overlapping' }
-      } else if (protection._tag === 'Absent' && open.length > 0) {
-        const orphan = open[0]
-        if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
-        const owner = protective.find(({ intent }) => intent.intentId === orphan.intentId)
-        protection = {
-          _tag: 'Orphaned',
-          intentId: orphan.intentId,
-          bracketOwner: isBracketProtection(owner?.intent.protection),
+      } else if (open.length > 0) {
+        const ownerId = open[0]?.intentId
+        const owner =
+          ownerId === undefined ? undefined : protective.find((record) => record.intent.intentId === ownerId)
+        let orphanBracket = false
+        if (owner !== undefined && isBracketProtection(owner.intent.protection)) {
+          const bracketParent = state.orders.find(
+            (order) => order.clientOrderId === owner.intent.clientOrderId && order.parentBrokerOrderId === undefined,
+          )
+          const rawBracketGroup = reconciliation.protectionGroups?.find(
+            (candidate) => candidate.intentId === owner.intent.intentId && candidate.symbol === symbol,
+          )
+          const rawParent = rawBracketGroup?.parent.value
+          const openIds = new Set(open.map((order) => order.brokerOrderId))
+          const rawOpenLegs = (rawParent?.legs ?? []).filter((leg) => openIds.has(leg.brokerOrderId))
+          const rawProfit = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.Limit)
+          const rawStop = rawOpenLegs.find((leg) => leg.orderType === BrokerOrderType.StopLimit)
+          const openProfit = open.find(
+            (order) => order.intentId === owner.intent.intentId && order.orderType === OrderType.Limit,
+          )
+          const bracketParentNotFilled =
+            (bracketParent !== undefined && bracketParent.status !== OrderStatus.Filled) ||
+            (rawParent !== undefined && rawParent.status !== BrokerOrderStatus.Filled)
+          const hasRawOpenLegs = rawParent !== undefined && rawOpenLegs.length === open.length
+          const rawProfitHeld = rawProfit?.status === BrokerOrderStatus.Held
+          const rawAllOpenLegsHeld = hasRawOpenLegs && rawOpenLegs.every((leg) => leg.status === BrokerOrderStatus.Held)
+          const rawLegPendingCancel = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingCancel)
+          const rawLegPendingReplace = rawOpenLegs.some((leg) => leg.status === BrokerOrderStatus.PendingReplace)
+          const rawProfitNonActivePending =
+            rawProfit !== undefined &&
+            !rawProfitHeld &&
+            rawProfit.status !== BrokerOrderStatus.New &&
+            rawProfit.status !== BrokerOrderStatus.PartiallyFilled &&
+            rawProfit.status !== BrokerOrderStatus.Accepted
+          const rawStopNonActivePending =
+            rawStop !== undefined &&
+            rawStop.status !== BrokerOrderStatus.Held &&
+            rawStop.status !== BrokerOrderStatus.New &&
+            rawStop.status !== BrokerOrderStatus.PartiallyFilled &&
+            rawStop.status !== BrokerOrderStatus.Accepted
+          if (rawProfitHeld || (bracketParentNotFilled && rawAllOpenLegsHeld)) {
+            yield* Effect.logInfo('Held bracket orders are not active protection coverage').pipe(
+              Effect.annotateLogs({
+                cycleId: cycle.identity.cycleId,
+                symbol,
+                intentId: owner.intent.intentId,
+                parentStatus: rawParent?.status ?? bracketParent?.status ?? 'missing',
+                profitStatus: rawProfit?.status ?? openProfit?.status ?? 'missing',
+                exitRequested,
+              }),
+            )
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
+          } else if (bracketParentNotFilled) {
+            orphanBracket = true
+          } else if (rawLegPendingCancel) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo('Bracket protection leg has cancellation pending').pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  profitStatus: rawProfit?.status ?? 'missing',
+                  stopStatus: rawStop?.status ?? 'missing',
+                }),
+              )
+              return wait('PROTECTION_CANCEL_PENDING')
+            }
+          } else if (rawLegPendingReplace || rawProfitNonActivePending || rawStopNonActivePending) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo('Bracket protection leg has pending broker transition').pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  profitStatus: rawProfit?.status ?? 'missing',
+                  stopStatus: rawStop?.status ?? 'missing',
+                }),
+              )
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
+          } else if (!hasRawOpenLegs && openProfit?.status === OrderStatus.Pending) {
+            if (exitRequested || inventory <= 0n) {
+              orphanBracket = true
+            } else {
+              yield* Effect.logInfo(
+                'Bracket take-profit has normalized Pending status without raw protection group evidence',
+              ).pipe(
+                Effect.annotateLogs({
+                  cycleId: cycle.identity.cycleId,
+                  symbol,
+                  intentId: owner.intent.intentId,
+                  parentStatus: rawParent?.status ?? bracketParent?.status ?? 'missing',
+                  profitStatus: openProfit.status,
+                }),
+              )
+              return wait('PROTECTION_AWAITING_RECONCILIATION')
+            }
+          }
+        }
+        const stop = open.find((order) => order.orderType === OrderType.StopLimit)
+        if (orphanBracket && owner !== undefined) {
+          protection = {
+            _tag: 'Orphaned',
+            intentId: owner.intent.intentId,
+            bracketOwner: true,
+          }
+        } else if (stop !== undefined && stop.intentId !== undefined) {
+          if (owner !== undefined && owner.intent.protection !== undefined)
+            protection = {
+              _tag: 'Armed',
+              intentId: stop.intentId,
+              method: isBracketProtection(owner.intent.protection)
+                ? 'BRACKET'
+                : isOcoProtection(owner.intent.protection)
+                  ? 'OCO'
+                  : 'STOP_LIMIT',
+              quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
+              stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
+              stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
+              profitLimitPriceMicros: isStopProtection(owner.intent.protection)
+                ? null
+                : BigInt(
+                    open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
+                      ?.limitPriceMicros ?? '0',
+                  ),
+            }
+        }
+        if (protection._tag === 'Absent') {
+          const orphan = open[0]
+          if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
+          protection = {
+            _tag: 'Orphaned',
+            intentId: orphan.intentId,
+            bracketOwner: isBracketProtection(owner?.intent.protection),
+          }
         }
       }
       const group =
@@ -462,9 +583,9 @@ export const advancePositionProtection = (request: {
                   undefined,
                 )
             : undefined
-        const maximumHoldDueAt =
+        const schedule =
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
-            ? jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes)
+            ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
         yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
           Effect.annotateLogs({
@@ -478,9 +599,7 @@ export const advancePositionProtection = (request: {
           _tag: 'Wait',
           details: {
             waitReason: 'JEV_POSITION_HELD',
-            ...(maximumHoldDueAt === undefined
-              ? {}
-              : { maximumHoldDueAt, maximumHoldEvaluatedAt: management.target.observedAt }),
+            ...(schedule === undefined ? {} : { ...schedule, maximumHoldEvaluatedAt: management.target.observedAt }),
           },
         }
       }
@@ -663,13 +782,12 @@ export const advancePositionProtection = (request: {
       if (action._tag === 'Wait' && management._tag === 'Wait') {
         if (pendingWait === undefined) {
           pendingWait = management
-        } else if (
-          pendingWait._tag === 'Wait' &&
-          management.details.maximumHoldDueAt !== undefined &&
-          (pendingWait.details.maximumHoldDueAt === undefined ||
-            management.details.maximumHoldDueAt < pendingWait.details.maximumHoldDueAt)
-        ) {
-          pendingWait = management
+        } else if (pendingWait._tag === 'Wait') {
+          const candidateWakeAt = maximumHoldWakeAt(management.details)
+          const currentWakeAt = maximumHoldWakeAt(pendingWait.details)
+          if (candidateWakeAt !== undefined && (currentWakeAt === undefined || candidateWakeAt < currentWakeAt)) {
+            pendingWait = management
+          }
         }
       }
     }
@@ -680,12 +798,16 @@ export const advancePositionProtection = (request: {
 
     const planSymbols = new Set(planEntries.map(([symbol]) => symbol))
     const allowedUniverse = new Set(protocol.universe)
-    const isConcurrentAlphaTarget = isIntradayAlphaTarget(target)
+    const isConcurrentDisjointTarget =
+      isIntradayAlphaTarget(target) ||
+      (target.schemaVersion === 'bayn.jev-entry-target.v7' &&
+        target.evidence?.observation?.protocol.maximumPositions !== undefined &&
+        target.evidence.observation.protocol.maximumPositions > 1)
     if (
       state.positions.some(
         (position) =>
           BigInt(position.quantityAtoms) !== 0n &&
-          (planSymbols.has(position.symbol) || !isConcurrentAlphaTarget || !allowedUniverse.has(position.symbol)),
+          (planSymbols.has(position.symbol) || !isConcurrentDisjointTarget || !allowedUniverse.has(position.symbol)),
       )
     )
       return yield* mutationRunnerError({

@@ -46,6 +46,7 @@ export enum JevEntryExclusion {
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
   IncompleteObstructionWindow = 'incomplete-obstruction-window',
+  ConcurrentPositionOccupied = 'concurrent-position-occupied',
 }
 
 export enum JevBatchPlanVersion {
@@ -405,7 +406,8 @@ export const usablePreparedJevBatchInferences = (
           (candidate.reason === JevEntryExclusion.Spread ||
             candidate.reason === JevEntryExclusion.DisplayedSize ||
             candidate.reason === JevEntryExclusion.PostStopCooldown ||
-            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow),
+            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow ||
+            candidate.reason === JevEntryExclusion.ConcurrentPositionOccupied),
       )
     )
       return yield* invalid('No Jev candidate has usable inference evidence', JevAvailabilityReason.NoUsableCandidates)
@@ -453,7 +455,7 @@ const hashJevBatchQuestionSet = (
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
             : hasCompositeEntryProtocol(protocol)
-              ? compositeEntryJudgmentPolicy
+              ? { ...compositeEntryJudgmentPolicy, model: protocol.model }
               : hasRiskSymmetryProtocol(protocol)
                 ? {
                     ...symmetricEntryJudgmentPolicy,

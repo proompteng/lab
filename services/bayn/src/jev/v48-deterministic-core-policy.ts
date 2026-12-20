@@ -8,7 +8,7 @@ import { intradayJevPolicy } from '../strategy/deterministic-intraday-core/jev/q
 import { intradayLimits, intradayRisk, sleeves } from '../strategy/deterministic-intraday-core/model'
 import { catchupGroups } from '../strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '../strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
-import { jevModel } from './contract'
+import { retainedJevModelV49 } from './contract'
 import { defaultCrossAssetLeadLagPolicy } from './cross-asset-alpha-signal'
 import { v48EquityMarketProfile } from './markets'
 import { v45CandidateHold45Breakeven30Policy } from './profitability-policy'
@@ -29,7 +29,7 @@ export const makeV48DeterministicCoreProtocol = () =>
     inputDefinition: 'bayn.jev-intraday-cut.v1',
     entrySignalPolicy: 'deterministic-intraday-core',
     entrySelectionPolicy: 'single-batch-jev-improver',
-    model: jevModel,
+    model: retainedJevModelV49,
     entryQuestionPolicyHash: Result.getOrThrow(canonicalHashV1Result(intradayJevPolicy)),
     jev: intradayJevPolicy,
     chart: { maximumAssets: intradayJevPolicy.maxPng, encoding: 'PNG_UP_RLE_V1', windowMinutes: 120 },

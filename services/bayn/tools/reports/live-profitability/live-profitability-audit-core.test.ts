@@ -1007,7 +1007,7 @@ test('an unavailable consolidated feed leaves the exact PAPER audit intact and f
       orderChurn: [],
       windowFilledIntents: { overall: 0, byStrategySymbol: [] },
     },
-    daily: { intradayAccountId: 'intraday-paper', date: healthy.date },
+    daily: { intradayAccountId: 'intraday-paper', date: healthy.date, strategyProtocol: null },
   }
   const run = (date: string) =>
     Effect.runPromise(
