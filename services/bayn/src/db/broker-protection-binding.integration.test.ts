@@ -1,7 +1,8 @@
+import net from 'node:net'
 import { expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import type { ObjectContext, RunOptions } from '@restatedev/restate-sdk'
-import { Effect, Layer, Option, Redacted, Result, Schema } from 'effect'
+import { Effect, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import type { ApplicationPlan } from '../app'
@@ -43,6 +44,9 @@ const entryExecutionId = '55555555-5555-4555-8555-555555555555'
 const assetId = '88888888-8888-4888-8888-888888888888'
 const childClientId = 'broker-generated-stop-child'
 const takeProfitClientId = 'broker-generated-tp-child'
+// Match jev-native-postgres.test-support.ts (5_000ms -> 2_500ms PG connect/statement timeout).
+// 250ms shrinks PgConnection connectTimeout to 125ms and races real PostgreSQL startup under shard load.
+const brokerRuntimeOperationTimeoutMs = 5_000
 
 const formatScaledDecimal = (raw: string, scale: number): string => {
   const digits = raw.padStart(scale + 1, '0')
@@ -304,6 +308,67 @@ const retainProtectionIdentity = (
     )
     return { intentId, protection: intent.protection }
   })
+
+const openGatedPostgresProxy = async (targetUrl: string) => {
+  const target = new URL(targetUrl)
+  const targetHost = target.hostname.replace(/^\[|\]$/g, '') || '127.0.0.1'
+  const targetPort = Number(target.port || '5432')
+  let opened = false
+  let connected = false
+  const firstConnection = Promise.withResolvers<void>()
+  const sockets = new Set<net.Socket>()
+  const pending: net.Socket[] = []
+  const forward = (client: net.Socket) => {
+    if (client.destroyed) return
+    const upstream = net.connect(targetPort, targetHost)
+    sockets.add(upstream)
+    upstream.on('close', () => sockets.delete(upstream))
+    upstream.on('error', () => client.destroy())
+    client.on('error', () => upstream.destroy())
+    client.pipe(upstream)
+    upstream.pipe(client)
+  }
+  const server = net.createServer((client) => {
+    sockets.add(client)
+    client.on('close', () => sockets.delete(client))
+    if (!connected) {
+      connected = true
+      firstConnection.resolve()
+    }
+    if (opened) forward(client)
+    else pending.push(client)
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  const address = server.address()
+  if (address === null || typeof address === 'string') {
+    server.close()
+    throw new Error('Expected a TCP listener address for the gated PostgreSQL proxy')
+  }
+  const proxied = new URL(targetUrl)
+  proxied.hostname = '127.0.0.1'
+  proxied.port = String(address.port)
+  return {
+    url: proxied.toString(),
+    firstConnection: firstConnection.promise,
+    open: () => {
+      if (opened) return
+      opened = true
+      for (const client of pending.splice(0)) forward(client)
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        pending.length = 0
+        for (const socket of sockets) socket.destroy()
+        server.close(() => resolve())
+      }),
+  }
+}
 
 const seedProtectionIdentity = (observedAt: string, conflict?: ProtectionIdentityConflict) =>
   Effect.flatMap(seedProtectionIntent, (binding) => retainProtectionIdentity(binding, observedAt, conflict))
@@ -619,7 +684,7 @@ describeNativeJevPostgres((postgres) => {
 
             const { runtime } = yield* acquireBrokerObservationRuntime({
               config: {
-                operationTimeoutMs: 250,
+                operationTimeoutMs: brokerRuntimeOperationTimeoutMs,
                 alpaca: {
                   expectedAccountId: replayAccountId,
                   environment: BrokerEnvironment.Sandbox,
@@ -641,7 +706,7 @@ describeNativeJevPostgres((postgres) => {
                 sourceRevision: revision,
                 maxAgeMs: 60_000,
                 freshnessLeadMs: 30_000,
-                operationTimeoutMs: 250,
+                operationTimeoutMs: brokerRuntimeOperationTimeoutMs,
               },
               runtime,
             )
@@ -1080,7 +1145,7 @@ describeNativeJevPostgres((postgres) => {
 
               const { runtime } = yield* acquireBrokerObservationRuntime({
                 config: {
-                  operationTimeoutMs: 250,
+                  operationTimeoutMs: brokerRuntimeOperationTimeoutMs,
                   alpaca: {
                     expectedAccountId: replayAccountId,
                     environment: BrokerEnvironment.Sandbox,
@@ -1248,4 +1313,228 @@ describeNativeJevPostgres((postgres) => {
         ),
       ),
   )
+
+  test(
+    'proves 125ms connectTimeout fails under delayed PG handshake while 5000ms succeeds across TestClock jumps',
+    async () => {
+    const setup = await postgres.runtime.runPromise(
+      atObservation(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const seeded = yield* seedProtectionIntent
+          const cache = valkeyFixture().cache
+          const store = makeBrokerObservationStore(sql, replayAccountId, revision, 60_000, cache)
+          yield* store.activate(0)
+          const identity = Result.getOrThrow(
+            makeBrokerIdentity({
+              schemaVersion: 'bayn.broker-identity.v2',
+              provider: BrokerProvider.Alpaca,
+              environment: BrokerEnvironment.Sandbox,
+              accountId: replayAccountId,
+            }),
+          )
+          const sessionId = 'delayed-handshake-regression-session'
+          const baseMs = Date.parse('2026-12-07T14:50:08.000Z')
+          const atMs = (offsetMs: number) => utcInstantFromEpochMillis(baseMs + offsetMs)
+          const session = {
+            identityHash: identity.identityHash,
+            accountId: replayAccountId,
+            environment: BrokerEnvironment.Sandbox as const,
+            credentialHash: '2'.repeat(64),
+            sessionId,
+            sourceRevision: revision,
+            verifiedAt: atMs(0),
+            authenticatedAt: atMs(1),
+            subscribedAt: atMs(2),
+          }
+          yield* store.recordNotification({
+            _tag: 'SessionReady',
+            schemaVersion: 'bayn.broker-notification.v1',
+            eventId: sha256(`${identity.identityHash}\n${sessionId}\nready`),
+            receivedAt: atMs(5),
+            session,
+          })
+          const initialClaim = yield* store.begin(`initial-${sessionId}`, 0)
+          if (initialClaim.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Expected claim')
+          yield* TestClock.setTime(Date.parse(initialClaim.ticket.startedAt) + 10)
+          expect(
+            yield* store.publish(
+              initialClaim.ticket,
+              observedBrokerSnapshotFixture(replayAccountId, initialClaim.ticket.startedAt),
+              0,
+            ),
+          ).toBeDefined()
+          yield* (yield* store.readForReconciliation).complete
+
+          const qty = formatScaledDecimal(seeded.intent.quantity_atoms, 9)
+          const profitLimit = formatScaledDecimal(seeded.intent.protection.profitLimitPriceMicros, 6)
+          const frameJson = JSON.stringify({
+            stream: 'trade_updates',
+            data: {
+              event: 'new',
+              timestamp: atMs(400),
+              order: {
+                id: takeProfitChildId,
+                client_order_id: takeProfitClientId,
+                created_at: atMs(360),
+                updated_at: '2026-12-07T14:50:08.400000000Z',
+                submitted_at: atMs(362),
+                filled_at: null,
+                expired_at: null,
+                canceled_at: null,
+                failed_at: null,
+                replaced_at: null,
+                replaced_by: null,
+                replaces: null,
+                asset_id: assetId,
+                symbol: 'AAPL',
+                asset_class: 'us_equity',
+                notional: null,
+                qty,
+                filled_qty: '0',
+                filled_avg_price: null,
+                order_class: 'bracket',
+                order_type: 'limit',
+                type: 'limit',
+                side: 'sell',
+                time_in_force: 'day',
+                limit_price: profitLimit,
+                stop_price: null,
+                status: 'new',
+                extended_hours: false,
+                legs: null,
+                trail_percent: null,
+                trail_price: null,
+                hwm: null,
+                group_id: bracketGroupId,
+                group_role: 'take_profit',
+              },
+            },
+          })
+          const adversarial: BrokerNotification = {
+            _tag: 'TradeUpdate',
+            schemaVersion: 'bayn.broker-notification.v1',
+            eventId: sha256(`${identity.identityHash}\n${frameJson}`),
+            session,
+            receivedAt: atMs(400),
+            frameJson,
+          }
+          yield* store.recordNotification(adversarial)
+          return { cache, identity, adversarial, startedAtMs: Date.parse(initialClaim.ticket.startedAt) + 10 }
+        }),
+      ),
+    )
+
+    const makePlan = (url: string, operationTimeoutMs: number) =>
+      ({
+        config: {
+          operationTimeoutMs,
+          alpaca: {
+            expectedAccountId: replayAccountId,
+            environment: BrokerEnvironment.Sandbox,
+            baseUrl: 'https://paper-api.alpaca.markets',
+            key: Redacted.make('test-key'),
+            secret: Redacted.make('test-secret'),
+            identity: setup.identity,
+            retryAttempts: 0,
+            timeoutMs: 250,
+          },
+          postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+          build: { sourceRevision: revision },
+        },
+      }) as unknown as ApplicationPlan
+
+    // 1. Reproduce the CI failure deterministically with operationTimeoutMs: 250 (125ms PG connectTimeout).
+    const timeoutProxy = await openGatedPostgresProxy(postgres.url)
+    try {
+      const backlogWarnings: string[] = []
+      const backlogFailed = Promise.withResolvers<void>()
+      const captureLogger = Logger.make(({ message, cause }) => {
+        const text = Array.isArray(message) ? message.map(String).join(' ') : String(message)
+        const rendered = `${text} | ${String(cause)}`
+        if (rendered.includes('Broker source projection backlog observation failed')) {
+          backlogWarnings.push(rendered)
+          if (rendered.includes('PgConnection: Connection timed out')) backlogFailed.resolve()
+        }
+      })
+      const failure = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(setup.startedAtMs)
+            const { runtime } = yield* acquireBrokerObservationRuntime(makePlan(timeoutProxy.url, 250)).pipe(
+              Effect.provide(Layer.succeed(ValkeyCache, setup.cache)),
+            )
+            const controller = new AbortController()
+            const projectResult = yield* Effect.tryPromise(() =>
+              runtime.project(controller.signal, setup.adversarial.eventId),
+            ).pipe(Effect.result)
+            let timer: ReturnType<typeof setTimeout> | undefined
+            try {
+              yield* Effect.promise(() =>
+                Promise.race([
+                  backlogFailed.promise,
+                  new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, 2_000)
+                  }),
+                ]),
+              )
+            } finally {
+              if (timer !== undefined) clearTimeout(timer)
+            }
+            return projectResult
+          }),
+        ).pipe(
+          Effect.provide(TestClock.layer()),
+          Effect.provideService(Logger.CurrentLoggers, new Set([captureLogger])),
+        ),
+      )
+      expect(Result.isFailure(failure)).toBe(true)
+      if (Result.isFailure(failure)) {
+        expect(failure.failure.cause).toMatchObject({
+          _tag: 'DatabaseError',
+          failure: 'unavailable',
+          persistenceFailure: 'connectivity',
+          operation: 'connect',
+        })
+        expect(String(failure.failure.cause)).toContain('PgConnection: Connection timed out')
+      }
+      expect(backlogWarnings.some((entry) => entry.includes('PgConnection: Connection timed out'))).toBe(true)
+    } finally {
+      await timeoutProxy.close()
+    }
+
+    // 2. Verify brokerRuntimeOperationTimeoutMs (5_000ms -> 2_500ms connectTimeout) survives both a >125ms
+    //    real handshake stall and a +60_000ms virtual TestClock jump without timing out.
+    const liveProxy = await openGatedPostgresProxy(postgres.url)
+    try {
+      const receipt = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(setup.startedAtMs)
+            const { runtime } = yield* acquireBrokerObservationRuntime(
+              makePlan(liveProxy.url, brokerRuntimeOperationTimeoutMs),
+            ).pipe(Effect.provide(Layer.succeed(ValkeyCache, setup.cache)))
+            const controller = new AbortController()
+            const pending = runtime.project(controller.signal, setup.adversarial.eventId)
+            try {
+              yield* Effect.promise(() => liveProxy.firstConnection)
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 200)))
+              yield* TestClock.adjust(60_000)
+            } finally {
+              liveProxy.open()
+            }
+            return yield* Effect.promise(() => pending)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+      expect(receipt).toEqual({
+        _tag: 'ReconcileRequired',
+        eventId: setup.adversarial.eventId,
+        observedAt: setup.adversarial.receivedAt,
+        reason: BrokerStreamReconciliationReason.MissingIntent,
+      })
+    } finally {
+      await liveProxy.close()
+    }
+  })
 })
