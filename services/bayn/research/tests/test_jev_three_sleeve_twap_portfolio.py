@@ -777,3 +777,44 @@ def test_walk_book_impact_applies_to_protective_liquidations() -> None:
     assert res_low.max_slice_to_depth_ratio is not None
     assert res_low.max_slice_to_depth_ratio > 2.0
     assert res_high.daily_results[7].slip_cost_usd > res_low.daily_results[7].slip_cost_usd
+
+
+def test_depth_cap_enforced_on_protective_liquidations() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_sides = {t.symbol: t.side for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE}
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        side = morn_sides.get(sym, 0)
+        if side != 0:
+            ep = smap[2].open
+            for m in range(2, 10):
+                mutated[m] = Bar1m(ep, ep * 1.001, ep * 0.999, ep, 50_000.0)
+            stop_px = ep * (1.0 - side * 0.03)
+            for m in range(10, 20):
+                mutated[m] = Bar1m(stop_px, stop_px * 1.001, stop_px * 0.999, stop_px, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+    pol = replace(
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        min_stop_bps=150.0,
+        max_stop_bps=150.0,
+        morning_min_warmup_days=7,
+        midday_enabled=False,
+        power_hour_enabled=False,
+    )
+    p50 = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
+
+    res = run_replay(
+        tapes,
+        pol,
+        ExecutionModelConfig(depth_stress_mode="p50", include_trade_details=True),
+        p50_depth_table=p50,
+    )
+    assert res.max_slice_to_depth_ratio is not None
+    assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert all(t.stopped_out for t in morn_trades)
+    assert all(t.exit_end_minute > t.stop_minute for t in morn_trades if t.stop_minute is not None)

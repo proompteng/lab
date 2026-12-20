@@ -831,6 +831,8 @@ class _ActiveLegState:
     first_exit_set: bool = False
     stopped_out: bool = False
     stop_minute: int | None = None
+    liquidating: bool = False
+    liquidating_from: int = 0
     gross_pnl_usd: float = 0.0
     slip_cost_usd: float = 0.0
     sell_notional_usd: float = 0.0
@@ -911,10 +913,23 @@ def _execute_sleeve_twap(
                 max_slice_ratio = ratio if max_slice_ratio is None else max(max_slice_ratio, ratio)
 
     def _close_protective(leg: _ActiveLegState, raw_px: float, minute: int) -> None:
-        slice_notional = leg.pos_shares * raw_px
-        _record_slice_ratio(leg.symbol, slice_notional)
-        eff_slip = _effective_slip(leg.symbol, slice_notional, base_bps=config.stop_slip_bps)
-        _close_shares(leg, leg.pos_shares, raw_px, eff_slip, minute)
+        sh_out = leg.pos_shares
+        if (
+            sh_out > 0
+            and config.depth_stress_mode in ("p50", "p25")
+            and active_depth_table
+            and leg.symbol in active_depth_table
+        ):
+            max_depth_sh = int(active_depth_table[leg.symbol] // raw_px) if raw_px > 0.0 else 0
+            sh_out = min(sh_out, max_depth_sh)
+        if sh_out > 0:
+            slice_notional = sh_out * raw_px
+            _record_slice_ratio(leg.symbol, slice_notional)
+            eff_slip = _effective_slip(leg.symbol, slice_notional, base_bps=config.stop_slip_bps)
+            _close_shares(leg, sh_out, raw_px, eff_slip, minute)
+        if leg.pos_shares > 0:
+            leg.liquidating = True
+            leg.liquidating_from = max(leg.liquidating_from, minute + 1)
 
     def _close_shares(leg: _ActiveLegState, sh_out: int, raw_px: float, slip_bps: float, minute: int) -> None:
         raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
@@ -996,6 +1011,10 @@ def _execute_sleeve_twap(
             active_bars[idx] = bar
             op = bar.open
             if leg.pos_shares > 0:
+                if leg.liquidating:
+                    if m >= leg.liquidating_from:
+                        _close_protective(leg, op, m)
+                    continue
                 avg_fill_ep = leg.entry_cost_fill / leg.total_entry_filled
                 stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
                 gap_hit = (op <= stop_px) if leg.side == 1 else (op >= stop_px)
@@ -1007,11 +1026,13 @@ def _execute_sleeve_twap(
         # Contemporaneous portfolio halt check at bar open before adding new entry slices
         if not halted and _check_and_handle_halt(m, "open"):
             halted = True
-            break
+            if all(leg.done for leg in legs):
+                break
+            continue
 
         # Pass 2: execute scheduled entry/exit TWAP slices and intrabar protective stops
         for idx, leg in enumerate(legs):
-            if leg.done or idx not in active_bars:
+            if leg.done or leg.liquidating or halted or idx not in active_bars:
                 continue
             bar = active_bars[idx]
             op = bar.open
@@ -1117,7 +1138,8 @@ def _execute_sleeve_twap(
         # Contemporaneous portfolio halt check at bar close
         if not halted and _check_and_handle_halt(m, "close"):
             halted = True
-            break
+            if all(leg.done for leg in legs):
+                break
 
     # Fail closed if any leg could not exit by session end (never fabricate historical fills)
     for leg in legs:
