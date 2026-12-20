@@ -10,22 +10,24 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import io
 import itertools
 import json
 import math
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 
 from bayn_research.intraday.quotes import MatchStatus, TopOfBook
+from bayn_research.jev.study_io import read_evidence, write_verified
 
 __all__ = [
     "ALLOWED_SIP_QUOTE_CONDITIONS",
@@ -179,27 +181,54 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_verified_text(path: Path, text: str) -> str:
-    """Write UTF-8 text and verify the SHA-256 digest on disk readback."""
-    payload = text.encode("utf-8")
-    expected = hashlib.sha256(payload).hexdigest()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    actual = sha256_file(path)
-    if actual != expected:
-        raise OSError(f"readback sha256 mismatch for {path}: expected {expected}, got {actual}")
-    return actual
+def write_verified_text(path: Path, text: str, *, inputs: Iterable[Path | None] = ()) -> str:
+    """Atomically write UTF-8 text via ``study_io.write_verified`` with alias protection and readback SHA-256."""
+    return write_verified(path, text.encode("utf-8"), inputs=inputs)
 
 
-def _verify_optional_sha256(path: Path, expected: str | None, label: str) -> str:
-    actual = sha256_file(path)
-    if expected is not None:
-        norm = expected.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", norm):
-            raise ValueError(f"{label} expected sha256 must be 64 lowercase hex characters")
-        if actual != norm:
-            raise ValueError(f"{label} sha256 mismatch: expected {norm}, got {actual}")
-    return actual
+def _normalize_expected_sha256(expected: str | None, label: str) -> str | None:
+    if expected is None:
+        return None
+    norm = expected.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", norm):
+        raise ValueError(f"{label} expected sha256 must be 64 lowercase hex characters")
+    return norm
+
+
+def _read_verified_json(path: Path, expected_sha256: str | None, label: str) -> tuple[Any, str]:
+    """Read and hash a JSON file from a single byte buffer via ``study_io.read_evidence``."""
+    norm = _normalize_expected_sha256(expected_sha256, label)
+    payload, digest = read_evidence(path, norm)
+    return json.loads(payload.decode("utf-8")), digest
+
+
+class _HashingStream(io.RawIOBase):
+    """Non-seekable single-open stream wrapper hashing exact bytes read from the underlying handle."""
+
+    def __init__(self, raw_fh: io.RawIOBase) -> None:
+        self._fh = raw_fh
+        self._hasher = hashlib.sha256()
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def readinto(self, b: Any) -> int:
+        n = self._fh.readinto(b)
+        if n:
+            self._hasher.update(memoryview(b)[:n])
+        return n
+
+    def drain(self) -> None:
+        buf = bytearray(1 << 20)
+        while self.readinto(buf):
+            pass
+
+    @property
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
 
 
 def parse_iso_utc_ns(value: str) -> int:
@@ -1309,14 +1338,8 @@ def compute_q4_2026_session_fees_micros(trips: Sequence[ObservedTrip]) -> dict[s
     return out
 
 
-def _read_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
 def load_selected_decisions(path: Path, expected_sha256: str | None = None) -> tuple[tuple[SelectedDecision, ...], str]:
-    digest = _verify_optional_sha256(path, expected_sha256, "selected.json")
-    raw = _read_json(path)
+    raw, digest = _read_verified_json(path, expected_sha256, "selected.json")
     if not isinstance(raw, list) or not raw:
         raise ValueError("selected.json must be a non-empty JSON array")
     rows: list[SelectedDecision] = []
@@ -1388,8 +1411,8 @@ def load_submitted_orders(
     expected_sha256: str | None = None,
 ) -> tuple[tuple[SubmittedOrder, ...], dict[tuple[str, int], SubmittedOrder], str]:
     """Load actual durable SUBMIT_STARTED requests and broker receipts; fail closed on any invariant error."""
-    digest = _verify_optional_sha256(path, expected_sha256, "submitted.json")
-    raw = _read_json(path)
+    digest: str
+    raw, digest = _read_verified_json(path, expected_sha256, "submitted.json")
     if not isinstance(raw, list):
         raise ValueError("submitted.json must be a JSON array")
 
@@ -1532,8 +1555,7 @@ def load_observed_tape(
     submitted: Mapping[tuple[str, int], SubmittedOrder] | Sequence[SubmittedOrder],
     expected_sha256: str | None = None,
 ) -> tuple[ObservedTape, str]:
-    digest = _verify_optional_sha256(path, expected_sha256, "observed.json")
-    raw = _read_json(path)
+    raw, digest = _read_verified_json(path, expected_sha256, "observed.json")
     if not isinstance(raw, Mapping):
         raise ValueError("observed.json must be a JSON object")
     protocol = _require_nonempty_str(raw.get("protocol"), "observed.protocol")
@@ -1684,10 +1706,84 @@ def load_observed_tape(
     ), digest
 
 
-def _open_ndjson_text(path: Path):
-    if path.suffix == ".gz":
-        return gzip.open(path, "rt", encoding="utf-8")
-    return path.open("r", encoding="utf-8")
+def _parse_snippet_stream(
+    handle: TextIO,
+    selected_by_key: Mapping[tuple[str, int], SelectedDecision],
+) -> dict[tuple[str, int], QuoteSnippet]:
+    snippets: dict[tuple[str, int], QuoteSnippet] = {}
+    seen_proposal_ids: set[str] = set()
+    seen_decision_ids: set[str] = set()
+    for line_no, raw_line in enumerate(handle, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        if not isinstance(item, Mapping):
+            raise ValueError(f"snippets line {line_no} must be a JSON object")
+        symbol = _require_nonempty_str(item.get("symbol"), f"snippets[{line_no}].symbol").upper()
+        decided = _require_nonempty_str(item.get("decided"), f"snippets[{line_no}].decided")
+        decided_ns = parse_iso_utc_ns(decided)
+        key = (symbol, decided_ns)
+        sel = selected_by_key.get(key)
+        if sel is None:
+            raise ValueError(f"snippet line {line_no} unmatched in selected.json: {symbol} @ {decided}")
+        if key in snippets:
+            raise ValueError(f"duplicate snippet line {line_no} for {symbol} @ {decided}")
+        proposal_id = _optional_nonempty_str(item.get("proposalId"), f"snippets[{line_no}].proposalId")
+        decision_id = _optional_nonempty_str(item.get("decisionId"), f"snippets[{line_no}].decisionId")
+        if proposal_id is not None:
+            if proposal_id in seen_proposal_ids:
+                raise ValueError(f"duplicate snippet proposalId: {proposal_id}")
+            if sel.proposal_id is not None and proposal_id != sel.proposal_id:
+                raise ValueError(
+                    f"snippet proposalId mismatch for {symbol} @ {decided}: {proposal_id} vs {sel.proposal_id}"
+                )
+            seen_proposal_ids.add(proposal_id)
+        if decision_id is not None:
+            if decision_id in seen_decision_ids:
+                raise ValueError(f"duplicate snippet decisionId: {decision_id}")
+            if sel.decision_id is not None and decision_id != sel.decision_id:
+                raise ValueError(
+                    f"snippet decisionId mismatch for {symbol} @ {decided}: {decision_id} vs {sel.decision_id}"
+                )
+            seen_decision_ids.add(decision_id)
+        start_ns = _require_exact_int(item.get("startNs"), f"snippets[{line_no}].startNs", minimum=0)
+        end_ns = _require_exact_int(item.get("endNs"), f"snippets[{line_no}].endNs", minimum=1)
+        if not (start_ns <= decided_ns < end_ns):
+            raise ValueError(
+                f"snippet bounds invalid for {symbol} @ {decided}: startNs={start_ns}, "
+                f"decidedNs={decided_ns}, endNs={end_ns}"
+            )
+        raw_quotes = item.get("quotes")
+        if not isinstance(raw_quotes, list):
+            raise ValueError(f"snippets[{line_no}].quotes must be a list")
+        parsed_quotes: list[tuple[int, int, int, int, int, tuple[str, ...]]] = []
+        for q_idx, q_row in enumerate(raw_quotes):
+            if not isinstance(q_row, list) or len(q_row) != 6:
+                raise ValueError(f"snippets[{line_no}].quotes[{q_idx}] must be a 6-element list")
+            t_ns = _require_exact_int(q_row[0], f"snippets[{line_no}].quotes[{q_idx}][0]", minimum=0)
+            if not (start_ns <= t_ns < end_ns):
+                raise ValueError(
+                    f"snippet quote timestamp out of bounds for {symbol} @ {decided}: "
+                    f"timeNs={t_ns} not in [{start_ns}, {end_ns})"
+                )
+            bp = _require_exact_int(q_row[1], f"snippets[{line_no}].quotes[{q_idx}][1]")
+            ap = _require_exact_int(q_row[2], f"snippets[{line_no}].quotes[{q_idx}][2]")
+            bs = _require_exact_int(q_row[3], f"snippets[{line_no}].quotes[{q_idx}][3]")
+            a_s = _require_exact_int(q_row[4], f"snippets[{line_no}].quotes[{q_idx}][4]")
+            conds = _normalize_conditions(q_row[5])
+            parsed_quotes.append((t_ns, bp, ap, bs, a_s, conds))
+        snippets[key] = QuoteSnippet(
+            symbol=symbol,
+            decided=decided,
+            decided_ns=decided_ns,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            quotes=tuple(parsed_quotes),
+            proposal_id=proposal_id,
+            decision_id=decision_id,
+        )
+    return snippets
 
 
 def load_quote_snippets(
@@ -1695,82 +1791,32 @@ def load_quote_snippets(
     selected: Sequence[SelectedDecision],
     expected_sha256: str | None = None,
 ) -> tuple[dict[tuple[str, int], QuoteSnippet], str]:
-    digest = _verify_optional_sha256(path, expected_sha256, "snippets")
+    """Stream-parse NDJSON/gzip snippets and verify SHA-256 over the exact bytes read in one open."""
+    norm_sha = _normalize_expected_sha256(expected_sha256, "snippets")
     selected_by_key = {s.key: s for s in selected}
-    snippets: dict[tuple[str, int], QuoteSnippet] = {}
-    seen_proposal_ids: set[str] = set()
-    seen_decision_ids: set[str] = set()
-    with _open_ndjson_text(path) as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            item = json.loads(line)
-            if not isinstance(item, Mapping):
-                raise ValueError(f"snippets line {line_no} must be a JSON object")
-            symbol = _require_nonempty_str(item.get("symbol"), f"snippets[{line_no}].symbol").upper()
-            decided = _require_nonempty_str(item.get("decided"), f"snippets[{line_no}].decided")
-            decided_ns = parse_iso_utc_ns(decided)
-            key = (symbol, decided_ns)
-            sel = selected_by_key.get(key)
-            if sel is None:
-                raise ValueError(f"snippet line {line_no} unmatched in selected.json: {symbol} @ {decided}")
-            if key in snippets:
-                raise ValueError(f"duplicate snippet line {line_no} for {symbol} @ {decided}")
-            proposal_id = _optional_nonempty_str(item.get("proposalId"), f"snippets[{line_no}].proposalId")
-            decision_id = _optional_nonempty_str(item.get("decisionId"), f"snippets[{line_no}].decisionId")
-            if proposal_id is not None:
-                if proposal_id in seen_proposal_ids:
-                    raise ValueError(f"duplicate snippet proposalId: {proposal_id}")
-                if sel.proposal_id is not None and proposal_id != sel.proposal_id:
-                    raise ValueError(
-                        f"snippet proposalId mismatch for {symbol} @ {decided}: {proposal_id} vs {sel.proposal_id}"
-                    )
-                seen_proposal_ids.add(proposal_id)
-            if decision_id is not None:
-                if decision_id in seen_decision_ids:
-                    raise ValueError(f"duplicate snippet decisionId: {decision_id}")
-                if sel.decision_id is not None and decision_id != sel.decision_id:
-                    raise ValueError(
-                        f"snippet decisionId mismatch for {symbol} @ {decided}: {decision_id} vs {sel.decision_id}"
-                    )
-                seen_decision_ids.add(decision_id)
-            start_ns = _require_exact_int(item.get("startNs"), f"snippets[{line_no}].startNs", minimum=0)
-            end_ns = _require_exact_int(item.get("endNs"), f"snippets[{line_no}].endNs", minimum=1)
-            if not (start_ns <= decided_ns < end_ns):
-                raise ValueError(
-                    f"snippet bounds invalid for {symbol} @ {decided}: startNs={start_ns}, "
-                    f"decidedNs={decided_ns}, endNs={end_ns}"
-                )
-            raw_quotes = item.get("quotes")
-            if not isinstance(raw_quotes, list):
-                raise ValueError(f"snippets[{line_no}].quotes must be a list")
-            parsed_quotes: list[tuple[int, int, int, int, int, tuple[str, ...]]] = []
-            for q_idx, q_row in enumerate(raw_quotes):
-                if not isinstance(q_row, list) or len(q_row) != 6:
-                    raise ValueError(f"snippets[{line_no}].quotes[{q_idx}] must be a 6-element list")
-                t_ns = _require_exact_int(q_row[0], f"snippets[{line_no}].quotes[{q_idx}][0]", minimum=0)
-                if not (start_ns <= t_ns < end_ns):
-                    raise ValueError(
-                        f"snippet quote timestamp out of bounds for {symbol} @ {decided}: "
-                        f"timeNs={t_ns} not in [{start_ns}, {end_ns})"
-                    )
-                bp = _require_exact_int(q_row[1], f"snippets[{line_no}].quotes[{q_idx}][1]")
-                ap = _require_exact_int(q_row[2], f"snippets[{line_no}].quotes[{q_idx}][2]")
-                bs = _require_exact_int(q_row[3], f"snippets[{line_no}].quotes[{q_idx}][3]")
-                a_s = _require_exact_int(q_row[4], f"snippets[{line_no}].quotes[{q_idx}][4]")
-                conds = _normalize_conditions(q_row[5])
-                parsed_quotes.append((t_ns, bp, ap, bs, a_s, conds))
-            snippets[key] = QuoteSnippet(
-                symbol=symbol,
-                decided=decided,
-                decided_ns=decided_ns,
-                start_ns=start_ns,
-                end_ns=end_ns,
-                quotes=tuple(parsed_quotes),
-                proposal_id=proposal_id,
-                decision_id=decision_id,
-            )
+    with path.open("rb", buffering=0) as raw:
+        hs = _HashingStream(raw)
+        buf = io.BufferedReader(hs)
+        try:
+            if path.suffix == ".gz":
+                with (
+                    gzip.GzipFile(fileobj=buf, mode="rb") as gz,
+                    io.TextIOWrapper(gz, encoding="utf-8") as handle,
+                ):
+                    snippets = _parse_snippet_stream(handle, selected_by_key)
+            else:
+                with io.TextIOWrapper(buf, encoding="utf-8") as handle:
+                    snippets = _parse_snippet_stream(handle, selected_by_key)
+        except Exception:
+            if norm_sha is not None:
+                hs.drain()
+                if hs.hexdigest != norm_sha:
+                    raise ValueError(f"SHA-256 mismatch for {path}") from None
+            raise
+        hs.drain()
+        digest = hs.hexdigest
+    if norm_sha is not None and digest != norm_sha:
+        raise ValueError(f"SHA-256 mismatch for {path}")
     missing = set(selected_by_key) - set(snippets)
     if missing:
         sample = sorted(missing)[:5]
@@ -4437,6 +4483,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.max_quote_age_ms < 0:
         raise ValueError("--max-quote-age-ms must be >= 0")
+    input_paths = (args.selected, args.observed, args.submitted, args.snippets)
+    resolved_inputs = {p.resolve() for p in input_paths}
+    output_paths = [p for p in (args.output, args.summary_md, args.sha256sums) if p is not None]
+    if any(p.resolve() in resolved_inputs for p in output_paths):
+        raise ValueError("report output must be distinct from every input")
+    if len({p.resolve() for p in output_paths}) != len(output_paths):
+        raise ValueError("output paths must be distinct from each other")
     result = run_study(
         selected_path=args.selected,
         observed_path=args.observed,
@@ -4450,14 +4503,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_causality_check=bool(args.verify_causality),
     )
     saved_digests: list[tuple[str, str]] = []
-    out_sha = write_verified_text(args.output, json.dumps(result.report, sort_keys=True, indent=2) + "\n")
+    out_sha = write_verified_text(
+        args.output,
+        json.dumps(result.report, sort_keys=True, indent=2, allow_nan=False) + "\n",
+        inputs=input_paths,
+    )
     saved_digests.append((out_sha, args.output.name))
     if args.summary_md is not None:
-        md_sha = write_verified_text(args.summary_md, result.summary_md + "\n")
+        md_sha = write_verified_text(
+            args.summary_md,
+            result.summary_md + "\n",
+            inputs=(*input_paths, args.output),
+        )
         saved_digests.append((md_sha, args.summary_md.name))
     if args.sha256sums is not None:
         sums_text = "".join(f"{digest}  {name}\n" for digest, name in saved_digests)
-        write_verified_text(args.sha256sums, sums_text)
+        write_verified_text(
+            args.sha256sums,
+            sums_text,
+            inputs=(*input_paths, args.output, args.summary_md),
+        )
     if (
         args.verify_causality
         and result.report["causality_verification"] is not None

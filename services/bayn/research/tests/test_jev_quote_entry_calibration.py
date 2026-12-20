@@ -717,7 +717,7 @@ def test_fail_closed_validation(tmp_path: Path):
     )
 
     # SHA-256 mismatch (selected & submitted)
-    with pytest.raises(ValueError, match="sha256 mismatch"):
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
         run_study(
             selected_path=sel_p,
             observed_path=obs_p,
@@ -725,7 +725,7 @@ def test_fail_closed_validation(tmp_path: Path):
             snippets_path=snip_p,
             selected_sha256="0" * 64,
         )
-    with pytest.raises(ValueError, match=r"submitted\.json sha256 mismatch"):
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
         run_study(
             selected_path=sel_p,
             observed_path=obs_p,
@@ -1471,13 +1471,17 @@ def test_matching_ids_and_readback_digest_verification(tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="decisionId mismatch"):
         load_quote_snippets(snip_bad_id, sel)
 
-    # Simulated readback corruption raises OSError
+    # Simulated readback corruption raises OSError via study_io.write_verified
     target = tmp_path / "verify_fail.txt"
-    monkeypatch.setattr(
-        "bayn_research.jev.quote_entry_calibration.sha256_file",
-        lambda _p: "0" * 64,
-    )
-    with pytest.raises(OSError, match="readback sha256 mismatch"):
+    orig_read_bytes = Path.read_bytes
+
+    def _corrupt_read_bytes(self: Path) -> bytes:
+        if self.resolve() == target.resolve():
+            return b"corrupted"
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _corrupt_read_bytes)
+    with pytest.raises(OSError, match="SHA-256 readback mismatch"):
         write_verified_text(target, "hello\n")
 
 
@@ -2078,3 +2082,241 @@ def test_four_stage_drift_skips_orders_outside_snippet_coverage(tmp_path: Path):
     ).report
     assert rep["causality_verification"]["passed"] is True
     assert rep["entry_cost_decomposition"]["paired_valid_all_stages_filled_count"] == 0
+
+
+def test_single_byte_source_and_changed_path_toctou_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    d_iso = "2026-12-15T15:00:00Z"
+    d_ns = parse_iso_utc_ns(d_iso)
+    sel_rows = [
+        {
+            "session": "2026-12-15",
+            "decided": d_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 10,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 200_500_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+    ]
+    sub_rows = [
+        _make_submitted_row(decided=d_iso, shares=10, filled_shares=10, fill_count=1, outcome="FILLED"),
+    ]
+    obs_obj = {
+        "protocol": "bayn.jev.protocol.v49",
+        "trips": [
+            {
+                "symbol": "AAPL",
+                "side": "LONG",
+                "decided": d_iso,
+                "placed": d_iso,
+                "firstFillAt": d_iso,
+                "lastEntryAt": d_iso,
+                "firstExitAt": d_iso,
+                "lastExitAt": d_iso,
+                "shares": 10,
+                "entryMicros": 2_000_000_000,
+                "exitMicros": 2_001_000_000,
+            }
+        ],
+        "feesMicrosByDay": {"2026-12-15": 60_000},
+    }
+    snip_line = json.dumps(
+        {
+            "symbol": "AAPL",
+            "decided": d_iso,
+            "startNs": d_ns - NS_PER_SEC,
+            "endNs": d_ns + 60 * NS_PER_SEC,
+            "quotes": [[d_ns, 199_990_000, 200_000_000, 100, 100, ["R"]]],
+        }
+    )
+    sel_p, obs_p, sub_p, snip_plain_p = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_obj,
+        submitted_rows=sub_rows,
+        snippet_rows=[json.loads(snip_line)],
+        gzip_snippets=False,
+    )
+    # Multi-member gzip file to exercise streaming EOF draining across members.
+    snip_gz_p = tmp_path / "snippets_multi.ndjson.gz"
+    snip_gz_p.write_bytes(gzip.compress((snip_line + "\n").encode("utf-8")) + gzip.compress(b"\n"))
+
+    expected_shas = {p: sha256_file(p) for p in (sel_p, obs_p, sub_p, snip_plain_p, snip_gz_p)}
+
+    # 1) Mutate JSON files immediately after the single Path.read_bytes call:
+    #    parsed data and returned digest MUST still reflect original bytes (zero re-open!).
+    orig_read_bytes = Path.read_bytes
+    read_counts: dict[Path, int] = {}
+
+    def _mutating_read_bytes(self: Path) -> bytes:
+        data = orig_read_bytes(self)
+        resolved = self.resolve()
+        read_counts[resolved] = read_counts.get(resolved, 0) + 1
+        if resolved in (sel_p.resolve(), sub_p.resolve(), obs_p.resolve()):
+            self.write_bytes(b"TAMPERED_AFTER_FIRST_READ")
+        return data
+
+    # 2) Mutate snippet files (plain + multi-member gz) immediately after the single Path.open:
+    #    open stream MUST parse and hash the original inode bytes exactly once!
+    orig_open = Path.open
+    open_counts: dict[Path, int] = {}
+
+    def _mutating_open(self: Path, *args, **kwargs):
+        resolved = self.resolve()
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if resolved in (snip_plain_p.resolve(), snip_gz_p.resolve()) and "r" in mode:
+            open_counts[resolved] = open_counts.get(resolved, 0) + 1
+            fh = orig_open(self, *args, **kwargs)
+            # Replace path via unlink + raw write so the open fd holds original bytes while path changes.
+            self.unlink()
+            with orig_open(self, "wb") as replacement:
+                replacement.write(b"TAMPERED_REPLACED_PATH")
+            return fh
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", _mutating_read_bytes)
+    monkeypatch.setattr(Path, "open", _mutating_open)
+
+    sel, sel_sha = load_selected_decisions(sel_p, expected_shas[sel_p])
+    assert sel_sha == expected_shas[sel_p]
+    assert len(sel) == 1
+    assert read_counts[sel_p.resolve()] == 1
+
+    subs, sub_map, sub_sha = load_submitted_orders(sub_p, sel, expected_shas[sub_p])
+    assert sub_sha == expected_shas[sub_p]
+    assert len(subs) == 1
+    assert read_counts[sub_p.resolve()] == 1
+
+    obs, obs_sha = load_observed_tape(obs_p, sel, sub_map, expected_shas[obs_p])
+    assert obs_sha == expected_shas[obs_p]
+    assert len(obs.trips) == 1
+    assert read_counts[obs_p.resolve()] == 1
+
+    snips_plain, plain_sha = load_quote_snippets(snip_plain_p, sel, expected_shas[snip_plain_p])
+    assert plain_sha == expected_shas[snip_plain_p]
+    assert len(snips_plain) == 1
+    assert open_counts[snip_plain_p.resolve()] == 1
+
+    snips_gz, gz_sha = load_quote_snippets(snip_gz_p, sel, expected_shas[snip_gz_p])
+    assert gz_sha == expected_shas[snip_gz_p]
+    assert len(snips_gz) == 1
+    assert open_counts[snip_gz_p.resolve()] == 1
+
+    # Restore original methods and confirm stale expected SHA-256 now fails closed with ValueError.
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_selected_decisions(sel_p, expected_shas[sel_p])
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_submitted_orders(sub_p, sel, expected_shas[sub_p])
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_observed_tape(obs_p, sel, sub_map, expected_shas[obs_p])
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_quote_snippets(snip_plain_p, sel, expected_shas[snip_plain_p])
+    # Corrupted gzip bytes with stale expected SHA-256 must report SHA-256 mismatch (not raw BadGzipFile).
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_quote_snippets(snip_gz_p, sel, expected_shas[snip_gz_p])
+
+
+def test_output_input_alias_and_output_collision_protection(tmp_path: Path):
+    d_iso = "2026-12-15T15:00:00Z"
+    d_ns = parse_iso_utc_ns(d_iso)
+    sel_rows = [
+        {
+            "session": "2026-12-15",
+            "decided": d_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 10,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 200_500_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+    ]
+    sub_rows = [
+        _make_submitted_row(
+            decided=d_iso,
+            shares=10,
+            filled_shares=0,
+            fill_count=0,
+            outcome="CANCELED",
+            cancel_started_at="2026-12-15T15:00:09Z",
+        )
+    ]
+    obs_obj = {"protocol": "bayn.jev.protocol.v49", "trips": [], "feesMicrosByDay": {}}
+    snip_rows = [
+        {
+            "symbol": "AAPL",
+            "decided": d_iso,
+            "startNs": d_ns - NS_PER_SEC,
+            "endNs": d_ns + 60 * NS_PER_SEC,
+            "quotes": [[d_ns, 199_990_000, 200_000_000, 100, 100, ["R"]]],
+        }
+    ]
+    sel_p, obs_p, sub_p, snip_p = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_obj,
+        submitted_rows=sub_rows,
+        snippet_rows=snip_rows,
+        gzip_snippets=False,
+    )
+    orig_bytes = {p: p.read_bytes() for p in (sel_p, obs_p, sub_p, snip_p)}
+
+    base_args = [
+        "--selected",
+        str(sel_p),
+        "--observed",
+        str(obs_p),
+        "--submitted",
+        str(sub_p),
+        "--snippets",
+        str(snip_p),
+    ]
+    out_p = tmp_path / "out.json"
+    md_p = tmp_path / "out.md"
+    sums_p = tmp_path / "SHA256SUMS.txt"
+
+    # Direct and symlink input-alias collisions for every output flag
+    for inp in (sel_p, obs_p, sub_p, snip_p):
+        alias = tmp_path / f"alias_{inp.name}"
+        alias.symlink_to(inp)
+        for target_path in (inp, alias):
+            with pytest.raises(ValueError, match="report output must be distinct from every input"):
+                main([*base_args, "--output", str(target_path), "--summary-md", str(md_p), "--sha256sums", str(sums_p)])
+            with pytest.raises(ValueError, match="report output must be distinct from every input"):
+                main(
+                    [*base_args, "--output", str(out_p), "--summary-md", str(target_path), "--sha256sums", str(sums_p)]
+                )
+            with pytest.raises(ValueError, match="report output must be distinct from every input"):
+                main([*base_args, "--output", str(out_p), "--summary-md", str(md_p), "--sha256sums", str(target_path)])
+
+    # Direct write_verified_text symlink alias rejection
+    sel_alias = tmp_path / "direct_alias.json"
+    sel_alias.symlink_to(sel_p)
+    with pytest.raises(ValueError, match="report output must be distinct from every input"):
+        write_verified_text(sel_alias, "overwrite", inputs=[sel_p])
+
+    # Output-to-output collisions (direct and via symlink)
+    out_alias = tmp_path / "out_alias.json"
+    out_alias.symlink_to(out_p)
+    for bad_md, bad_sums in (
+        (out_p, sums_p),
+        (out_alias, sums_p),
+        (md_p, out_p),
+        (md_p, out_alias),
+        (md_p, md_p),
+    ):
+        with pytest.raises(ValueError, match="output paths must be distinct from each other"):
+            main([*base_args, "--output", str(out_p), "--summary-md", str(bad_md), "--sha256sums", str(bad_sums)])
+
+    # Verify zero inputs were modified and zero outputs were written on rejected calls
+    for p, content in orig_bytes.items():
+        assert p.read_bytes() == content
+    assert not out_p.exists()
+    assert not md_p.exists()
+    assert not sums_p.exists()
