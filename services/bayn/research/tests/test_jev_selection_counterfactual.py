@@ -86,6 +86,8 @@ def _make_proposal(
     rejection: str | None = None,
     ew_sess: float | None = 25.0,
     proposal_id: str = "",
+    judgment_supported: bool | None = None,
+    judgment_rejection: str | None = None,
 ) -> Proposal:
     dec_m = _min_of(decided)
     closes_m = _min_of(f"{session}T21:00:00Z")
@@ -155,6 +157,8 @@ def _make_proposal(
         ew_session_return_bps=ew_sess,
         ew_15m_return_bps=10.0,
         proposal_id=proposal_id,
+        judgment_supported=judgment_supported,
+        judgment_rejection=judgment_rejection,
     )
 
 
@@ -673,7 +677,9 @@ def test_exact_bootstrap_loso_oracle_and_cli(tmp_path: Path) -> None:
     assert report["schema_version"] == "bayn.jev-selection-counterfactual-report.v1"
     assert PROTOCOL_V49 in report["cohorts"]
     assert PROTOCOL_V47 in report["cohorts"]
-    assert len(report["limitations"]) == 6
+    assert len(report["limitations"]) == 8
+    assert any("judgmentSupported/judgmentRejection" in msg for msg in report["limitations"])
+    assert any("TARGET_GAP" in msg and "bar.open_micros" in msg for msg in report["limitations"])
     assert report["cohorts"][PROTOCOL_V49]["reproduction"]["matched_cuts"] == 1
     assert report["evidence_classification"]["is_simulated_proxy"] is True
     assert report["evidence_classification"]["is_executable_or_realized_earnings"] is False
@@ -1674,3 +1680,532 @@ def test_incomplete_pricing_locks_slot_across_policy_and_calibration_keeping_unf
     assert out_unf["per_session"][0]["unknown_slot_skips"] == 0
     assert out_unf["per_session"][0]["trades_filled"] == 1
     assert out_unf["trades_filled"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 7. Proposal-level qualification (#90 / Codex #4990653000) & sibling tests
+# ---------------------------------------------------------------------------
+
+
+def _two_setup_answers(
+    *,
+    sr_setup: float,
+    sr_stop: float,
+    bb_setup: float,
+    bb_stop: float,
+    exh: float = 0.10,
+) -> dict:
+    ans = _answers_dict(sr_setup, sr_stop, exh)
+    ans["equity_base_breakout_confirmed"] = {"type": "noul", "noul": bb_setup}
+    ans["equity_base_breakout_stop_invalidates"] = {"type": "noul", "noul": bb_stop}
+    ans["equity_base_breakout_setup_cleanliness"] = {"type": "score", "score": 3.0}
+    ans["equity_base_breakout_momentum_conviction"] = {"type": "score", "score": 2.5}
+    ans["equity_base_breakout_path_clarity"] = {"type": "score", "score": 3.5}
+    return ans
+
+
+def _make_ohlcv_window(path: Path) -> Path:
+    rows = []
+    for sess in ("2026-12-14", "2026-12-16"):
+        open_dt = datetime.fromisoformat(f"{sess}T14:30:00+00:00")
+        for sym in SYMBOLS:
+            for offset in range(60):
+                dt = open_dt + timedelta(minutes=offset)
+                # Entry bars (offset 31 and 41) touch 100.00; next bar hits 101.10 cleanly
+                if offset in (32, 42):
+                    o, h, lo, c = 100.05, 101.20, 99.95, 101.10
+                else:
+                    o, h, lo, c = 100.00, 100.20, 99.90, 100.05
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "at": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "open": o,
+                        "high": h,
+                        "low": lo,
+                        "close": c,
+                        "volume": 50_000,
+                    }
+                )
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    return path
+
+
+def test_proposal_level_qualification_siblings_and_tiebreaks(tmp_path: Path) -> None:
+    ohlcv_path = _make_ohlcv_window(tmp_path / "ohlcv.json")
+    dec_rows: list[dict] = []
+
+    # Cut 1 (v49, 15:00:05): AAPL has TWO score-passing siblings on the same selected row:
+    # - Sibling A (SUPPORT_RECOVERY): HIGHER composite_rank (0.90, 0.70), smaller proposalId 000..0,
+    #   higher target 101.00, but OBSTRUCTED (judgmentSupported=False, OBJECTIVE_OBSTRUCTED).
+    # - Sibling B (BASE_BREAKOUT): LOWER composite_rank (0.80, 0.65), larger proposalId fff..f,
+    #   target 100.60, SUPPORTED (judgmentSupported=True, None).
+    dec1 = "2026-12-16T15:00:05.000Z"
+    src1 = "2026-12-16T15:00:00.000Z"
+    sib_a = {
+        **_long_proposal_dict("AAPL", src1, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
+        "proposalId": "0" * 64,
+        "judgmentSupported": False,
+        "judgmentRejection": "OBJECTIVE_OBSTRUCTED",
+    }
+    sib_b = {
+        **_long_proposal_dict("AAPL", src1, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60, shares=100),
+        "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
+        "proposalId": "f" * 64,
+        "judgmentSupported": True,
+        "judgmentRejection": None,
+    }
+    for sym in SYMBOLS:
+        if sym == "AAPL":
+            dec_rows.append(
+                _make_raw_row(
+                    protocol=PROTOCOL_V49,
+                    session="2026-12-16",
+                    decided=dec1,
+                    symbol=sym,
+                    selected=True,
+                    rejection=None,
+                    visual_status="READY",
+                    proposals=[sib_a, sib_b],
+                    answers=_two_setup_answers(sr_setup=0.90, sr_stop=0.70, bb_setup=0.80, bb_stop=0.65),
+                )
+            )
+        else:
+            dec_rows.append(_make_raw_row(protocol=PROTOCOL_V49, session="2026-12-16", decided=dec1, symbol=sym))
+
+    # Cut 2 (v49, 15:10:05): NVDA has TWO supported siblings with identical scores & loss -> proposalId tie-break!
+    dec2 = "2026-12-16T15:10:05.000Z"
+    src2 = "2026-12-16T15:10:00.000Z"
+    tie_hi = {
+        **_long_proposal_dict("NVDA", src2, entry=100.00, stop=99.50, stop_limit=99.45, target=100.80, shares=100),
+        "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
+        "proposalId": "2" * 64,
+        "judgmentSupported": True,
+        "judgmentRejection": None,
+    }
+    tie_lo = {
+        **_long_proposal_dict("NVDA", src2, entry=100.00, stop=99.50, stop_limit=99.45, target=100.40, shares=100),
+        "proposalId": "1" * 64,
+        "judgmentSupported": True,
+        "judgmentRejection": None,
+    }
+    for sym in SYMBOLS:
+        if sym == "NVDA":
+            dec_rows.append(
+                _make_raw_row(
+                    protocol=PROTOCOL_V49,
+                    session="2026-12-16",
+                    decided=dec2,
+                    symbol=sym,
+                    selected=True,
+                    rejection=None,
+                    visual_status="READY",
+                    proposals=[tie_hi, tie_lo],
+                    answers=_two_setup_answers(sr_setup=0.80, sr_stop=0.65, bb_setup=0.80, bb_stop=0.65),
+                )
+            )
+        else:
+            dec_rows.append(_make_raw_row(protocol=PROTOCOL_V49, session="2026-12-16", decided=dec2, symbol=sym))
+
+    # Cut 3 (v47, 15:00:05): MSFT has two score-passing siblings (one OBJECTIVE_OBSTRUCTED, one supported)
+    dec_v47 = "2026-12-14T15:00:05.000Z"
+    src_v47 = "2026-12-14T15:00:00.000Z"
+    v47_obs = {
+        **_long_proposal_dict("MSFT", src_v47, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
+        "proposalId": "a" * 64,
+        "judgmentSupported": False,
+        "judgmentRejection": "OBJECTIVE_OBSTRUCTED",
+    }
+    v47_ok = {
+        **_long_proposal_dict("MSFT", src_v47, entry=100.00, stop=99.50, stop_limit=99.45, target=100.55, shares=100),
+        "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
+        "proposalId": "b" * 64,
+        "judgmentSupported": True,
+        "judgmentRejection": None,
+    }
+    for sym in SYMBOLS:
+        if sym == "MSFT":
+            dec_rows.append(
+                _make_raw_row(
+                    protocol=PROTOCOL_V47,
+                    session="2026-12-14",
+                    decided=dec_v47,
+                    symbol=sym,
+                    selected=True,
+                    rejection=None,
+                    visual_status="READY",
+                    proposals=[v47_obs, v47_ok],
+                    answers=_two_setup_answers(sr_setup=0.90, sr_stop=0.80, bb_setup=0.75, bb_stop=0.75),
+                )
+            )
+        else:
+            dec_rows.append(_make_raw_row(protocol=PROTOCOL_V47, session="2026-12-14", decided=dec_v47, symbol=sym))
+
+    dec_path = tmp_path / "decisions-qualified.ndjson"
+    dec_path.write_text("\n".join(json.dumps(r) for r in dec_rows) + "\n", encoding="utf-8")
+
+    # Observed tape matches Sibling B (gain $60, loss $50) and NVDA tie_lo (gain $40, loss $50)
+    obs_path = tmp_path / "observed.json"
+    obs_path.write_text(
+        json.dumps(
+            {
+                "protocol": PROTOCOL_V49,
+                "feesMicrosByDay": {"2026-12-16": 440_000},
+                "trips": [
+                    {
+                        "symbol": "AAPL",
+                        "side": "LONG",
+                        "decided": dec1,
+                        "placed": "2026-12-16T15:00:06.000Z",
+                        "firstFillAt": "2026-12-16T15:01:02.000Z",
+                        "lastEntryAt": "2026-12-16T15:01:02.000Z",
+                        "firstExitAt": "2026-12-16T15:02:02.000Z",
+                        "lastExitAt": "2026-12-16T15:02:02.000Z",
+                        "shares": 100,
+                        "entryMicros": 10_000_000_000,
+                        "exitMicros": 10_060_000_000,
+                        "planRewardMicros": 60_000_000,
+                        "planRiskMicros": 50_000_000,
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "decided": dec2,
+                        "placed": "2026-12-16T15:10:06.000Z",
+                        "firstFillAt": "2026-12-16T15:11:02.000Z",
+                        "lastEntryAt": "2026-12-16T15:11:02.000Z",
+                        "firstExitAt": "2026-12-16T15:12:02.000Z",
+                        "lastExitAt": "2026-12-16T15:12:02.000Z",
+                        "shares": 100,
+                        "entryMicros": 10_000_000_000,
+                        "exitMicros": 10_040_000_000,
+                        "planRewardMicros": 40_000_000,
+                        "planRiskMicros": 50_000_000,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_analysis(dec_path, ohlcv_path, observed_path=obs_path)
+    assert report["inputs"]["proposal_ids_present"] is True
+    assert report["inputs"]["proposal_qualification_present"] is True
+
+    v49 = report["cohorts"][PROTOCOL_V49]
+    repro = v49["reproduction"]
+    assert repro["matched_cuts"] == 2
+    assert repro["hidden_gate_rejected_count"] == 1
+    hg = repro["hidden_gate_rejected_rows"][0]
+    assert hg["symbol"] == "AAPL"
+    assert hg["proposal_id"] == "0" * 64
+    assert hg["rejection"] is None
+    assert hg["judgment_rejection"] == "OBJECTIVE_OBSTRUCTED"
+
+    pols = {p["name"]: p for p in v49["policies"]}
+    # Supported siblings only: AAPL Sibling B (+$60) + NVDA tie_lo (+$40) = +$100.00
+    assert pols["actual_recorded"]["gross_usd"] == 100.0
+    assert pols["accepted_reproduced"]["gross_usd"] == 100.0
+    # accepted_rank_gain_usd still excludes obstructed Sibling A (+$100) and picks tie_hi (+$80) on NVDA -> $140
+    assert pols["accepted_rank_gain_usd"]["gross_usd"] == 140.0
+    # Unqualified score_gate_only / all_funded pick obstructed Sibling A (+$100) + tie_lo (+$40) = $140
+    assert pols["score_gate_only"]["gross_usd"] == 140.0
+    assert pols["all_funded_composite_rank"]["gross_usd"] == 140.0
+
+    # Census segregates Sibling A into hidden_gate_rejected and Sibling B + NVDA siblings into protocol_accepted
+    cen = v49["census"]
+    assert cen["by_gate"]["protocol_accepted"]["n"] == 3
+    assert cen["by_gate"]["hidden_gate_rejected"]["n"] == 1
+
+    # Observed calibration matched Sibling B and NVDA tie_lo with zero gross gap
+    cal = v49["observed_calibration"]
+    assert cal["proxy_vs_observed_headline"]["exact_identity_verified"] is True
+    assert cal["proxy_vs_observed_headline"]["gross_gap_usd"] == 0.0
+
+    # v47 sibling qualification also keeps only v47_ok (+$55) and logs v47_obs
+    v47 = report["cohorts"][PROTOCOL_V47]
+    assert v47["reproduction"]["matched_cuts"] == 1
+    assert v47["reproduction"]["hidden_gate_rejected_count"] == 1
+    assert v47["reproduction"]["hidden_gate_rejected_rows"][0]["proposal_id"] == "a" * 64
+    v47_pols = {p["name"]: p for p in v47["policies"]}
+    assert v47_pols["actual_recorded"]["gross_usd"] == 55.0
+    assert v47_pols["score_gate_only"]["gross_usd"] == 100.0
+
+
+def test_proposal_qualification_validation_and_ambiguity_fail_closed(tmp_path: Path) -> None:
+    ohlcv_path = _make_ohlcv_window(tmp_path / "ohlcv.json")
+    _, bars, universe = load_ohlcv(ohlcv_path)
+    dec = "2026-12-16T15:00:05.000Z"
+    src = "2026-12-16T15:00:00.000Z"
+
+    def _write_cut(
+        name: str,
+        *,
+        protocol: str = PROTOCOL_V49,
+        session: str = "2026-12-16",
+        decided: str = dec,
+        proposals: list[dict],
+        answers: dict,
+        rejection: str | None = None,
+        selected: bool = True,
+        extra_ready_row: dict | None = None,
+    ) -> Path:
+        rows = []
+        for sym in SYMBOLS:
+            if sym == "AAPL":
+                rows.append(
+                    _make_raw_row(
+                        protocol=protocol,
+                        session=session,
+                        decided=decided,
+                        symbol=sym,
+                        selected=selected,
+                        rejection=rejection,
+                        visual_status="READY",
+                        proposals=proposals,
+                        answers=answers,
+                    )
+                )
+            elif extra_ready_row is not None and sym == extra_ready_row["symbol"]:
+                rows.append(extra_ready_row)
+            else:
+                rows.append(_make_raw_row(protocol=protocol, session=session, decided=decided, symbol=sym))
+        p = tmp_path / f"{name}.ndjson"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    base_a = {
+        **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
+        "proposalId": "0" * 64,
+    }
+    base_b = {
+        **_long_proposal_dict("AAPL", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60, shares=100),
+        "source": {"setup": "BASE_BREAKOUT", "targetBasis": "OBSERVED_RESISTANCE"},
+        "proposalId": "f" * 64,
+    }
+    pass_ans = _two_setup_answers(sr_setup=0.90, sr_stop=0.70, bb_setup=0.80, bb_stop=0.65)
+    sr_fail_ans = _two_setup_answers(sr_setup=0.20, sr_stop=0.70, bb_setup=0.80, bb_stop=0.65)
+
+    # 1. Ambiguous legacy multi-sibling row (rejection=None, 2 score-passing, no judgmentSupported)
+    with pytest.raises(ValueError, match="Ambiguous sibling proposal qualification"):
+        load_decisions(_write_cut("ambig_legacy", proposals=[base_a, base_b], answers=pass_ans), bars, universe)
+
+    # 2. Partial qualification fields
+    with pytest.raises(ValueError, match="Partial proposal qualification"):
+        load_decisions(
+            _write_cut("partial_js", proposals=[{**base_a, "judgmentSupported": True}], answers=pass_ans),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="Partial proposal qualification"):
+        load_decisions(
+            _write_cut("partial_jr", proposals=[{**base_a, "judgmentRejection": None}], answers=pass_ans),
+            bars,
+            universe,
+        )
+
+    # 3. Type & enum mismatches
+    with pytest.raises(ValueError, match="boolean judgmentSupported"):
+        load_decisions(
+            _write_cut(
+                "non_bool",
+                proposals=[{**base_a, "judgmentSupported": 1, "judgmentRejection": None}],
+                answers=pass_ans,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="non-null judgmentRejection"):
+        load_decisions(
+            _write_cut(
+                "supp_with_rej",
+                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": "OBJECTIVE_OBSTRUCTED"}],
+                answers=pass_ans,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="invalid judgmentRejection"):
+        load_decisions(
+            _write_cut(
+                "unsupp_null",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": None}],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="invalid judgmentRejection"):
+        load_decisions(
+            _write_cut(
+                "unsupp_bad_enum",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": "BAD_REASON"}],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+
+    # 4. Score-gate disagreements
+    with pytest.raises(ValueError, match="disagrees with failing"):
+        load_decisions(
+            _write_cut(
+                "supp_fail_gate",
+                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}],
+                answers=sr_fail_ans,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="disagrees with score gate reason"):
+        load_decisions(
+            _write_cut(
+                "wrong_score_reason",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": "OBJECTIVE_OBSTRUCTED"}],
+                answers=sr_fail_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="invalid hidden-gate reason"):
+        load_decisions(
+            _write_cut(
+                "setup_unsupp_on_pass",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": "SETUP_UNSUPPORTED"}],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    v47_dec = "2026-12-14T15:00:05.000Z"
+    v47_src = "2026-12-14T15:00:00.000Z"
+    v47_prop = {
+        **_long_proposal_dict("AAPL", v47_src, entry=100.00, stop=99.50, stop_limit=99.45, target=101.00, shares=100),
+        "proposalId": "c" * 64,
+        "judgmentSupported": False,
+        "judgmentRejection": "INVALIDATION_UNSUPPORTED",
+    }
+    with pytest.raises(ValueError, match="invalid hidden-gate reason"):
+        load_decisions(
+            _write_cut(
+                "v47_invalidation_on_pass",
+                protocol=PROTOCOL_V47,
+                session="2026-12-14",
+                decided=v47_dec,
+                proposals=[v47_prop],
+                answers=_answers_dict(0.80, 0.80),
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+
+    # 5. Row-level disagreements
+    with pytest.raises(ValueError, match="disagrees with supported proposal"):
+        load_decisions(
+            _write_cut(
+                "row_rej_with_supp",
+                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="expected row rejection"):
+        load_decisions(
+            _write_cut(
+                "row_null_no_supp",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": "OBJECTIVE_OBSTRUCTED"}],
+                answers=pass_ans,
+                rejection=None,
+                selected=False,
+            ),
+            bars,
+            universe,
+        )
+    with pytest.raises(ValueError, match="zero supported proposals"):
+        load_decisions(
+            _write_cut(
+                "selected_no_supp",
+                proposals=[{**base_a, "judgmentSupported": False, "judgmentRejection": "OBJECTIVE_OBSTRUCTED"}],
+                answers=pass_ans,
+                rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+                selected=True,
+            ),
+            bars,
+            universe,
+        )
+
+    # 6. Mixed coverage across rows in the same file
+    nvda_unqual = _make_raw_row(
+        protocol=PROTOCOL_V49,
+        session="2026-12-16",
+        decided=dec,
+        symbol="NVDA",
+        selected=False,
+        rejection=None,
+        visual_status="READY",
+        proposals=[
+            {
+                **_long_proposal_dict("NVDA", src, entry=100.00, stop=99.50, stop_limit=99.45, target=100.60),
+                "proposalId": "d" * 64,
+            }
+        ],
+        answers=_answers_dict(0.85, 0.70),
+    )
+    with pytest.raises(ValueError, match="Mixed proposal-level qualification coverage"):
+        load_decisions(
+            _write_cut(
+                "mixed_rows",
+                proposals=[{**base_a, "judgmentSupported": True, "judgmentRejection": None}],
+                answers=pass_ans,
+                extra_ready_row=nvda_unqual,
+            ),
+            bars,
+            universe,
+        )
+
+    # 7. Duplicate proposalId within a cut
+    with pytest.raises(ValueError, match="Duplicate proposalId"):
+        load_decisions(
+            _write_cut(
+                "dup_pid",
+                proposals=[
+                    {**base_a, "judgmentSupported": True, "judgmentRejection": None},
+                    {**base_b, "proposalId": "0" * 64, "judgmentSupported": True, "judgmentRejection": None},
+                ],
+                answers=pass_ans,
+            ),
+            bars,
+            universe,
+        )
+
+    # Unambiguous legacy contrasts load cleanly
+    _, legacy_one_pass = load_decisions(
+        _write_cut("legacy_one_pass", proposals=[base_a, base_b], answers=sr_fail_ans), bars, universe
+    )
+    assert len(legacy_one_pass[PROTOCOL_V49][0].proposals) == 2
+
+    _, legacy_all_rej = load_decisions(
+        _write_cut(
+            "legacy_all_rej",
+            proposals=[base_a, base_b],
+            answers=pass_ans,
+            rejection="UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS",
+            selected=False,
+        ),
+        bars,
+        universe,
+    )
+    assert len(legacy_all_rej[PROTOCOL_V49][0].proposals) == 2
