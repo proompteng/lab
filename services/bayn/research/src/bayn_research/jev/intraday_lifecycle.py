@@ -438,7 +438,11 @@ def load_bar_sessions(
 
     iex_dates = {p.stem for p in iex_dir.glob("*.json")}
     sip_dates = {p.stem for p in sip_dir.glob("*.json")}
-    common_dates = sorted(iex_dates & sip_dates)
+    if iex_dates != sip_dates:
+        only_iex = sorted(iex_dates - sip_dates)
+        only_sip = sorted(sip_dates - iex_dates)
+        raise ValueError(f"Unmatched feed dates between iex/ and sip/: only_iex={only_iex}, only_sip={only_sip}")
+    common_dates = sorted(iex_dates)
     if not common_dates:
         raise ValueError(f"No matching YYYY-MM-DD.json sessions found in {iex_dir} and {sip_dir}")
 
@@ -949,14 +953,15 @@ def run_lifecycle_replay(
                         continue
                     sym_sig = sig_bars_map.get(sym, {})
                     c_now = _causal_close_at(sym_sig, sig_m3)
-                    c_open0 = _causal_close_at(sym_sig, 0)
-                    if c_now is None or c_open0 is None or c_open0 <= 0.0 or prev1_c[sym] <= 0.0 or prev2_c[sym] <= 0.0:
+                    open_bar = sym_sig.get(0)
+                    open0 = open_bar.open if open_bar is not None else None
+                    if c_now is None or open0 is None or open0 <= 0.0 or prev1_c[sym] <= 0.0 or prev2_c[sym] <= 0.0:
                         continue
                     vol = _trailing_volatility(daily_range, d_idx, sym, pol)
                     ext = (
                         pol.power_hour_weight_prev_close * (c_now / prev1_c[sym] - 1.0)
                         + pol.power_hour_weight_prev2_close * (c_now / prev2_c[sym] - 1.0)
-                        + pol.power_hour_weight_session_open * (c_now / c_open0 - 1.0)
+                        + pol.power_hour_weight_session_open * (c_now / open0 - 1.0)
                     )
                     scores_3.append((ext / vol, sym))
                 sel_3 = _select_dollar_neutral_pairs(
@@ -1020,7 +1025,7 @@ def run_lifecycle_replay(
         if r14_vals:
             recent14_stats = _compute_period_stats("recent14_jev", r14_vals)
 
-    d1418_vals = [s.net_pnl_usd for s in session_summaries if s.date >= "2026-12-14"]
+    d1418_vals = [s.net_pnl_usd for s in session_summaries if "2026-12-14" <= s.date <= "2026-12-18"]
     dec14_18_stats = _compute_period_stats("dec14_18", d1418_vals) if d1418_vals else None
 
     monthly_buckets: dict[str, list[float]] = defaultdict(list)
@@ -1053,7 +1058,12 @@ def run_lifecycle_replay(
     )
 
 
-def _mutate_future_session(session: BarSession, cutoff_minute: int, scale: float = 1.75) -> BarSession:
+def _mutate_future_session(
+    session: BarSession,
+    cutoff_minute: int,
+    scale: float = 1.75,
+    volume_scale: float = 0.01,
+) -> BarSession:
     """Multiply prices and volumes at minutes >= cutoff_minute to verify zero lookahead leakage."""
 
     def _scale_map(bar_map: Mapping[str, Mapping[int, Bar1m]]) -> dict[str, dict[int, Bar1m]]:
@@ -1061,7 +1071,7 @@ def _mutate_future_session(session: BarSession, cutoff_minute: int, scale: float
         for sym, bars in bar_map.items():
             out[sym] = {
                 m: (
-                    Bar1m(b.open * scale, b.high * scale, b.low * scale, b.close * scale, b.volume * 0.01)
+                    Bar1m(b.open * scale, b.high * scale, b.low * scale, b.close * scale, b.volume * volume_scale)
                     if m >= cutoff_minute
                     else b
                 )
@@ -1101,11 +1111,10 @@ def run_causality_perturbation_check(
             for t in base.trades
             if t.date == target_date and t.sleeve == sleeve_name
         )
+        # Signal invariance: mutate prices from nominal entry_m onward while preserving volume so
+        # delayed entries still observe legitimate prior-bar volume.
         perturbed_sessions = list(sessions)
-        perturbed_sessions[target_idx] = _mutate_future_session(sessions[target_idx], entry_m)
-        # Keep bar volume strictly identical at exit bar so only entry_price/signals/shares are checked.
-        # Entry fills use bar.open at entry_m, so compare symbol, side, and entry_minute here and
-        # check shares using entry_m + 1 mutation as well.
+        perturbed_sessions[target_idx] = _mutate_future_session(sessions[target_idx], entry_m, volume_scale=1.0)
         pert_sig = run_lifecycle_replay(perturbed_sessions, policy, config)
         pert_legs_sig = sorted(
             (t.symbol, t.side, t.entry_minute)
@@ -1116,8 +1125,12 @@ def run_causality_perturbation_check(
         if pert_legs_sig != base_sig:
             mismatches += 1
 
+        # Share invariance: mutate both prices and volumes strictly after the actual delayed entry bar.
+        actual_entry_m = entry_m + config.entry_delay_minutes
         perturbed_after_open = list(sessions)
-        perturbed_after_open[target_idx] = _mutate_future_session(sessions[target_idx], entry_m + 1)
+        perturbed_after_open[target_idx] = _mutate_future_session(
+            sessions[target_idx], actual_entry_m + 1, volume_scale=0.01
+        )
         pert_sh = run_lifecycle_replay(perturbed_after_open, policy, config)
         pert_legs_sh = sorted(
             (t.symbol, t.side, t.shares, t.entry_minute)

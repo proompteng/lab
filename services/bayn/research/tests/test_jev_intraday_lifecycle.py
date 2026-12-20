@@ -383,3 +383,62 @@ def test_build_json_payload_preserves_custom_config_and_result_sha(tmp_path: Pat
 
     pinned = build_json_payload(data_dir, config=custom_cfg, skip_stress=True, result_commit_sha="abc123")
     assert pinned["hashes"]["result_commit_sha"] == "abc123"
+
+
+def test_load_bar_sessions_rejects_unmatched_feed_dates(tmp_path: Path) -> None:
+    sessions = [_build_synthetic_session("2026-10-01"), _build_synthetic_session("2026-10-02")]
+    data_dir = tmp_path / "unmatched"
+    _write_bar_only_dir(data_dir, sessions)
+    (data_dir / "sip" / "2026-10-02.json").unlink()
+    with pytest.raises(ValueError, match="Unmatched feed dates"):
+        load_bar_sessions(data_dir)
+
+
+def test_power_hour_uses_session_open_price_not_first_bar_close() -> None:
+    d0 = _build_synthetic_session("2026-10-01")
+    d1 = _build_synthetic_session("2026-10-02")
+    d2 = _build_synthetic_session("2026-10-05")
+
+    # Give AAPL and AMD bar[0].open MUCH lower than bar[0].close so (c339/open0 - 1) is strongly positive
+    # (making AAPL & AMD SHORT candidates under reversion), while (c339/close0 - 1) would stay 0.0.
+    iex_mod = dict(d2.iex_bars)
+    for sym in ("AAPL", "AMD"):
+        s_bars = dict(iex_mod[sym])
+        b0 = s_bars[0]
+        s_bars[0] = Bar1m(open=b0.close * 0.85, high=b0.high, low=b0.close * 0.84, close=b0.close, volume=b0.volume)
+        iex_mod[sym] = s_bars
+    d2_mod = BarSession(date=d2.date, session_minutes=d2.session_minutes, iex_bars=iex_mod, sip_bars=d2.sip_bars)
+
+    pol = IntradayLifecyclePolicy(opening_enabled=False, mid_morning_enabled=False, power_hour_enabled=True)
+    rep = run_lifecycle_replay([d0, d1, d2_mod], pol, LifecycleExecutionConfig())
+    shorts = sorted(t.symbol for t in rep.trades if t.side == -1)
+    assert shorts == ["AAPL", "AMD"]
+
+
+def test_dec14_18_window_excludes_dates_after_dec18() -> None:
+    sessions = [
+        _build_synthetic_session("2026-12-10"),
+        _build_synthetic_session("2026-12-11"),
+        _build_synthetic_session("2026-12-14"),
+        _build_synthetic_session("2026-12-18"),
+        _build_synthetic_session("2026-12-21"),
+    ]
+    rep = run_lifecycle_replay(sessions, IntradayLifecyclePolicy(), LifecycleExecutionConfig())
+    assert rep.dec14_18_stats is not None
+    assert rep.dec14_18_stats.days == 2
+
+
+def test_causality_check_handles_nonzero_entry_delay() -> None:
+    drifts = [
+        {sym: (idx - 7) * 0.004 for idx, sym in enumerate(SINGLE_NAME_SYMBOLS)},
+        {sym: (7 - idx) * 0.005 for idx, sym in enumerate(SINGLE_NAME_SYMBOLS)},
+        {sym: (idx - 6) * 0.003 for idx, sym in enumerate(SINGLE_NAME_SYMBOLS)},
+        {sym: (idx % 5 - 2) * 0.006 for idx, sym in enumerate(SINGLE_NAME_SYMBOLS)},
+    ]
+    sessions = [_build_synthetic_session(f"2026-08-0{i + 1}", intraday_drift=d) for i, d in enumerate(drifts)]
+    for delay in (1, 2):
+        res = run_causality_perturbation_check(
+            sessions, IntradayLifecyclePolicy(), LifecycleExecutionConfig(entry_delay_minutes=delay)
+        )
+        assert res["passed"] is True
+        assert res["mismatches"] == 0
