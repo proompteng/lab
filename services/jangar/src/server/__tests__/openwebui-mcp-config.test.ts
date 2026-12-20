@@ -1,7 +1,8 @@
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { type AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -237,17 +238,17 @@ describe('Open WebUI and Codex OpenResearch MCP configuration', () => {
                 result: {
                   tools: [
                     {
-                      name: 'search_papers',
+                      name: 'openresearch_search',
                       description: 'Search OpenResearch papers',
                       inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
                     },
                     {
-                      name: 'read_paper',
+                      name: 'openresearch_paper',
                       description: 'Read an OpenResearch paper',
                       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
                     },
                     {
-                      name: 'contribute_evidence',
+                      name: 'research_contribute',
                       description: 'Contribute evidence to OpenResearch',
                       inputSchema: { type: 'object', properties: { claim: { type: 'string' } }, required: ['claim'] },
                     },
@@ -265,7 +266,7 @@ describe('Open WebUI and Codex OpenResearch MCP configuration', () => {
       const responsesServer = http.createServer((req: IncomingMessage, res: ServerResponse) => {
         void (async () => {
           const body = await readRequestBody(req)
-          if (body.trim()) {
+          if (req.url === '/v1/responses' && body.trim()) {
             const parsed = JSON.parse(body) as { tools?: CapturedTool[] }
             capturedTools = (parsed.tools ?? []).flatMap((tool) => {
               const label = tool.name ?? tool.type
@@ -296,6 +297,7 @@ describe('Open WebUI and Codex OpenResearch MCP configuration', () => {
         })()
       })
 
+      const home = mkdtempSync(resolve(tmpdir(), 'openresearch-client-'))
       let child: ChildProcessWithoutNullStreams | null = null
       try {
         const mcpPort = await listenServer(mcpServer)
@@ -321,7 +323,11 @@ describe('Open WebUI and Codex OpenResearch MCP configuration', () => {
         }
         args.push('--ask-for-approval', 'never', '--model', clientOptions.defaultModel, 'app-server')
 
-        child = spawn(clientOptions.binaryPath, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+        child = spawn(clientOptions.binaryPath, args, {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { PATH: process.env.PATH, CODEX_HOME: home, HOME: home },
+          cwd: home,
+        })
         const pendingMessages: JsonRpcMessage[] = []
         const listeners = new Set<(msg: JsonRpcMessage) => void>()
         let buffer = ''
@@ -430,6 +436,7 @@ describe('Open WebUI and Codex OpenResearch MCP configuration', () => {
           child.kill()
         }
         await Promise.all([closeServer(mcpServer), closeServer(responsesServer)])
+        rmSync(home, { recursive: true, force: true })
       }
     },
     15_000,
