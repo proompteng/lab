@@ -4,6 +4,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from bayn_research.jev.paired_twap_strategy import (
     CASH_COLLATERAL_PAIRED_TWAP_POLICY,
     MICROS,
@@ -195,7 +197,7 @@ def test_paired_volume_cap_and_leg_stop_halt() -> None:
     assert not any(t["sleeve"] == "FINAL_HOUR_REVERSION" for t in halted["trades"])
 
 
-def test_effective_dated_q3_vs_q4_fees() -> None:
+def test_effective_dated_q3_q4_2027_fees_and_bounds() -> None:
     q3 = calculate_paired_twap_fees_micros(
         date="2026-09-30",
         sell_notional_micros=50_000_000_000,
@@ -208,6 +210,97 @@ def test_effective_dated_q3_vs_q4_fees() -> None:
         sell_order_shares=[1_000],
         total_shares=2_000,
     )
+    y2027 = calculate_paired_twap_fees_micros(
+        date="2027-01-04",
+        sell_notional_micros=50_000_000_000,
+        sell_order_shares=[1_000],
+        total_shares=2_000,
+    )
     assert q3["tafMicros"] == 200_000
     assert q4["tafMicros"] == 0
+    assert y2027["tafMicros"] == 200_000
     assert q3["totalMicros"] - q4["totalMicros"] == 200_000
+    assert y2027["totalMicros"] == q3["totalMicros"]
+
+    for bad_date in ("2026-06-30", "2029-01-01"):
+        with pytest.raises(ValueError, match="Unsupported equity fee schedule date"):
+            calculate_paired_twap_fees_micros(
+                date=bad_date,
+                sell_notional_micros=1_000_000,
+                sell_order_shares=[1],
+                total_shares=2,
+            )
+
+
+def test_risk_controls_during_slicing_and_causal_halt() -> None:
+    # Stop during entry slicing (m=12)
+    symbols, pc, bars = _build_synthetic_universe(390)
+    bars["NVDA"][12] = _make_bar(105.0, low=90.0)
+    r_entry = simulate_paired_twap_session(
+        date="2026-10-15",
+        opening_equity_micros=EQ0,
+        session_length_minutes=390,
+        symbols=symbols,
+        prior_close_by_symbol_micros=pc,
+        trigger_bars_by_symbol=bars,
+        execution_bars_by_symbol=bars,
+    )
+    assert r_entry["receipt"]["legStops"] + r_entry["receipt"]["halts"] >= 1
+    nvda_entry = next(t for t in r_entry["trades"] if t["symbol"] == "NVDA")
+    assert nvda_entry["sliceCount"] == 1
+    assert nvda_entry["exitMinute"] == 13
+
+    # Stop during exit slicing (m=118)
+    s2, pc2, b2 = _build_synthetic_universe(390)
+    b2["NVDA"][118] = _make_bar(108.0, low=90.0)
+    r_exit = simulate_paired_twap_session(
+        date="2026-10-15",
+        opening_equity_micros=EQ0,
+        session_length_minutes=390,
+        symbols=s2,
+        prior_close_by_symbol_micros=pc2,
+        trigger_bars_by_symbol=b2,
+        execution_bars_by_symbol=b2,
+    )
+    assert r_exit["receipt"]["legStops"] + r_exit["receipt"]["halts"] >= 1
+    nvda_exit = next(t for t in r_exit["trades"] if t["symbol"] == "NVDA")
+    assert nvda_exit["exitMinute"] == 119
+    assert nvda_exit["exitReason"] != "TWAP_EXIT"
+
+    # Halt at m=25 must not depend on m=26 open (NVDA drops to $98 at m=25 -> 3% drawdown halt queued for m=26 open)
+    results = []
+    for next_open in (98.0, 105.0):
+        sh, pch, bh = _build_synthetic_universe(390)
+        p98 = round(98.0 * MICROS)
+        bh["NVDA"][25] = (round(105.0 * MICROS), round(105.0 * MICROS), p98, p98, 100_000)
+        bh["NVDA"][26] = _make_bar(next_open)
+        results.append(
+            simulate_paired_twap_session(
+                date="2026-10-15",
+                opening_equity_micros=EQ0,
+                session_length_minutes=390,
+                symbols=sh,
+                prior_close_by_symbol_micros=pch,
+                trigger_bars_by_symbol=bh,
+                execution_bars_by_symbol=bh,
+            )
+        )
+    for res in results:
+        assert res["receipt"]["halts"] == 1
+        assert not any(t["sleeve"] == "FINAL_HOUR_REVERSION" for t in res["trades"])
+        assert all(t["exitMinute"] == 26 for t in res["trades"])
+
+
+def test_fails_closed_on_truncated_exit_bars() -> None:
+    symbols, pc, bars = _build_synthetic_universe(390)
+    truncated = {s: {m: b for m, b in m_map.items() if m <= 12} for s, m_map in bars.items()}
+    with pytest.raises(RuntimeError, match="unclosed pair"):
+        simulate_paired_twap_session(
+            date="2026-10-15",
+            opening_equity_micros=EQ0,
+            session_length_minutes=390,
+            symbols=symbols,
+            prior_close_by_symbol_micros=pc,
+            trigger_bars_by_symbol=truncated,
+            execution_bars_by_symbol=truncated,
+        )

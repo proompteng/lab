@@ -25,6 +25,10 @@ SEC_SELL_DENOMINATOR = 10_000_000 * CENT_MICROS
 TAF_SELL_PER_SHARE_MICROS = 195
 TAF_MAX_PER_ORDER_MICROS = 9_790_000
 CAT_PER_SHARE_MICROS = 3
+FEE_SCHEDULE_MIN_DATE = "2026-07-01"
+FEE_SCHEDULE_MAX_DATE_EXCLUSIVE = "2029-01-01"
+Q4_2026_START = "2026-10-01"
+Q4_2026_END_EXCLUSIVE = "2027-01-01"
 
 CLUSTER_BY_SYMBOL: dict[str, str] = {
     "AMD": "SEMICONDUCTORS",
@@ -81,8 +85,14 @@ def calculate_paired_twap_fees_micros(
     sell_order_shares: list[int],
     total_shares: int,
 ) -> dict[str, int]:
+    if date < FEE_SCHEDULE_MIN_DATE or date >= FEE_SCHEDULE_MAX_DATE_EXCLUSIVE:
+        raise ValueError(
+            f"Unsupported equity fee schedule date {date}; "
+            f"supported range is [{FEE_SCHEDULE_MIN_DATE}, {FEE_SCHEDULE_MAX_DATE_EXCLUSIVE})"
+        )
     sec_micros = ceil_div(sell_notional_micros * SEC_SELL_NUMERATOR, SEC_SELL_DENOMINATOR) * CENT_MICROS
-    if date >= "2026-10-01":
+    is_zero_taf_q4 = Q4_2026_START <= date < Q4_2026_END_EXCLUSIVE
+    if is_zero_taf_q4:
         taf_micros = 0
     else:
         taf_raw = sum(min(sh * TAF_SELL_PER_SHARE_MICROS, TAF_MAX_PER_ORDER_MICROS) for sh in sell_order_shares)
@@ -229,6 +239,11 @@ def simulate_paired_twap_session(
 
     Each bar tuple is `(open_micros, high_micros, low_micros, close_micros, volume)`.
     """
+    if date < FEE_SCHEDULE_MIN_DATE or date >= FEE_SCHEDULE_MAX_DATE_EXCLUSIVE:
+        raise ValueError(
+            f"Unsupported equity fee schedule date {date}; "
+            f"supported range is [{FEE_SCHEDULE_MIN_DATE}, {FEE_SCHEDULE_MAX_DATE_EXCLUSIVE})"
+        )
     if opening_equity_micros <= 0:
         raise ValueError("opening_equity_micros must be positive")
     if session_length_minutes <= 0:
@@ -320,243 +335,295 @@ def simulate_paired_twap_session(
         leg_target_micros = min(sym_cap_micros, gross_cap_micros // (2 * n_pairs))
         slice_target_micros = leg_target_micros // policy.slice_count
 
-        open_pairs: list[dict[str, Any]] = []
-        for pair_idx in range(n_pairs):
-            ls = longs[pair_idx]
-            ss = shorts[pair_idx]
-            l_map = execution_bars_by_symbol.get(ls, {})
-            s_map = execution_bars_by_symbol.get(ss, {})
+        pairs: list[dict[str, Any]] = [
+            {
+                "sleeve": sleeve_name,
+                "pairIndex": pair_idx,
+                "longSymbol": longs[pair_idx],
+                "shortSymbol": shorts[pair_idx],
+                "entryMinute": em0,
+                "totalLongShares": 0,
+                "totalShortShares": 0,
+                "totalLongCostMicros": 0,
+                "totalShortProceedsMicros": 0,
+                "remLongShares": 0,
+                "remShortShares": 0,
+                "remLongCostMicros": 0,
+                "remShortProceedsMicros": 0,
+                "cumLongExitProceedsMicros": 0,
+                "cumShortExitCostMicros": 0,
+                "cumLongExitShares": 0,
+                "cumShortExitShares": 0,
+                "entrySlices": 0,
+                "stopped": False,
+                "pendingExit": None,
+                "lastExitReason": "TWAP_EXIT",
+                "done": False,
+            }
+            for pair_idx in range(n_pairs)
+        ]
 
-            sh_l = 0
-            cost_l = 0
-            sh_s = 0
-            cost_s = 0
-            filled_slices = 0
-
-            for sl in range(policy.slice_count):
-                m_sl = em0 + sl
-                bl = l_map.get(m_sl)
-                bs = s_map.get(m_sl)
-                if bl is None or bs is None:
-                    continue
-                ep_l = apply_adverse_slippage(bl[0], "BUY", policy.slippage_bps_per_side)
-                ep_s = apply_adverse_slippage(bs[0], "SELL", policy.slippage_bps_per_side)
-                if ep_l <= 0 or ep_s <= 0:
-                    continue
-                pv_sum_l = 0
-                pv_cnt_l = 0
-                pv_sum_s = 0
-                pv_cnt_s = 0
-                for m in range(max(0, m_sl - 5), m_sl):
-                    pbl = l_map.get(m)
-                    if pbl is not None:
-                        pv_sum_l += pbl[4]
-                        pv_cnt_l += 1
-                    pbs = s_map.get(m)
-                    if pbs is not None:
-                        pv_sum_s += pbs[4]
-                        pv_cnt_s += 1
-                if pv_cnt_l == 0 or pv_cnt_s == 0:
-                    continue
-                cap_sh_l = (pv_sum_l * policy.prior_5m_vol_cap_bps) // (pv_cnt_l * BPS)
-                cap_sh_s = (pv_sum_s * policy.prior_5m_vol_cap_bps) // (pv_cnt_s * BPS)
-                sl_l = min(slice_target_micros // ep_l, cap_sh_l)
-                sl_s = min(slice_target_micros // ep_s, cap_sh_s)
-                paired_notional = min(sl_l * ep_l, sl_s * ep_s)
-                sl_l = paired_notional // ep_l
-                sl_s = paired_notional // ep_s
-                if sl_l > 0 and sl_s > 0:
-                    sh_l += sl_l
-                    cost_l += sl_l * ep_l
-                    sh_s += sl_s
-                    cost_s += sl_s * ep_s
-                    filled_slices += 1
-
-            if sh_l <= 0 or sh_s <= 0:
-                continue
-            max_sym_micros = max(max_sym_micros, cost_l, cost_s)
-            open_pairs.append(
-                {
-                    "sleeve": sleeve_name,
-                    "pairIndex": pair_idx,
-                    "longSymbol": ls,
-                    "shortSymbol": ss,
-                    "longShares": sh_l,
-                    "shortShares": sh_s,
-                    "longEntryMicros": ceil_div(cost_l, sh_l),
-                    "shortEntryMicros": cost_s // sh_s,
-                    "longCostMicros": cost_l,
-                    "shortCostMicros": cost_s,
-                    "notionalMicros": cost_l + cost_s,
-                    "entryMinute": em0,
-                    "sliceCount": filled_slices,
-                    "closed": False,
-                }
-            )
-
-        if not open_pairs:
-            continue
-
-        sleeve_gross = sum(p["notionalMicros"] for p in open_pairs)
-        sleeve_net_abs = abs(sum(p["longCostMicros"] - p["shortCostMicros"] for p in open_pairs))
-        max_gross_micros = max(max_gross_micros, sleeve_gross)
-        max_net_micros = max(max_net_micros, sleeve_net_abs)
-
-        def close_pair(pair: dict[str, Any], xp_l: int, xp_s: int, exit_m: int, reason: str) -> None:
-            nonlocal realized_gross_micros, sell_notional_micros, total_shares
-            pnl_l = pair["longShares"] * (xp_l - pair["longEntryMicros"])
-            pnl_s = pair["shortShares"] * (pair["shortEntryMicros"] - xp_s)
-            realized_gross_micros += pnl_l + pnl_s
-            sell_notional_micros += pair["longShares"] * xp_l + pair["shortShares"] * pair["shortEntryMicros"]
-            sell_order_shares.extend([pair["longShares"], pair["shortShares"]])
-            total_shares += 2 * pair["longShares"] + 2 * pair["shortShares"]
-            pair["closed"] = True
+        def emit_pair_trades(p: dict[str, Any], exit_minute: int) -> None:
+            entry_l = ceil_div(p["totalLongCostMicros"], p["totalLongShares"])
+            entry_s = p["totalShortProceedsMicros"] // p["totalShortShares"]
+            exit_l = p["cumLongExitProceedsMicros"] // p["cumLongExitShares"]
+            exit_s = ceil_div(p["cumShortExitCostMicros"], p["cumShortExitShares"])
+            pnl_l = p["cumLongExitProceedsMicros"] - p["totalLongCostMicros"]
+            pnl_s = p["totalShortProceedsMicros"] - p["cumShortExitCostMicros"]
             trades.append(
                 {
-                    "sleeve": pair["sleeve"],
-                    "pairIndex": pair["pairIndex"],
-                    "symbol": pair["longSymbol"],
+                    "sleeve": p["sleeve"],
+                    "pairIndex": p["pairIndex"],
+                    "symbol": p["longSymbol"],
                     "side": "LONG",
-                    "entryMinute": pair["entryMinute"],
-                    "exitMinute": exit_m,
-                    "shares": str(pair["longShares"]),
-                    "entryPriceMicros": str(pair["longEntryMicros"]),
-                    "exitPriceMicros": str(xp_l),
-                    "exitReason": reason,
+                    "entryMinute": p["entryMinute"],
+                    "exitMinute": exit_minute,
+                    "shares": str(p["totalLongShares"]),
+                    "entryPriceMicros": str(entry_l),
+                    "exitPriceMicros": str(exit_l),
+                    "exitReason": p["lastExitReason"],
                     "grossPnlMicros": str(pnl_l),
-                    "sliceCount": pair["sliceCount"],
+                    "sliceCount": p["entrySlices"],
                 }
             )
             trades.append(
                 {
-                    "sleeve": pair["sleeve"],
-                    "pairIndex": pair["pairIndex"],
-                    "symbol": pair["shortSymbol"],
+                    "sleeve": p["sleeve"],
+                    "pairIndex": p["pairIndex"],
+                    "symbol": p["shortSymbol"],
                     "side": "SHORT",
-                    "entryMinute": pair["entryMinute"],
-                    "exitMinute": exit_m,
-                    "shares": str(pair["shortShares"]),
-                    "entryPriceMicros": str(pair["shortEntryMicros"]),
-                    "exitPriceMicros": str(xp_s),
-                    "exitReason": reason,
+                    "entryMinute": p["entryMinute"],
+                    "exitMinute": exit_minute,
+                    "shares": str(p["totalShortShares"]),
+                    "entryPriceMicros": str(entry_s),
+                    "exitPriceMicros": str(exit_s),
+                    "exitReason": p["lastExitReason"],
                     "grossPnlMicros": str(pnl_s),
-                    "sliceCount": pair["sliceCount"],
+                    "sliceCount": p["entrySlices"],
                 }
             )
+            p["done"] = True
+
+        def execute_pair_exit_slice(
+            p: dict[str, Any],
+            ex_l: int,
+            ex_s: int,
+            xp_l: int,
+            xp_s: int,
+            minute: int,
+            reason: str,
+        ) -> None:
+            nonlocal realized_gross_micros, sell_notional_micros, total_shares
+            basis_l = (
+                p["remLongCostMicros"]
+                if ex_l == p["remLongShares"]
+                else (p["remLongCostMicros"] * ex_l) // p["remLongShares"]
+            )
+            basis_s = (
+                p["remShortProceedsMicros"]
+                if ex_s == p["remShortShares"]
+                else (p["remShortProceedsMicros"] * ex_s) // p["remShortShares"]
+            )
+            proceeds_l = ex_l * xp_l
+            cost_s = ex_s * xp_s
+            realized_gross_micros += proceeds_l - basis_l + (basis_s - cost_s)
+            sell_notional_micros += proceeds_l + basis_s
+            sell_order_shares.extend([ex_l, ex_s])
+            total_shares += 2 * ex_l + 2 * ex_s
+
+            p["remLongShares"] -= ex_l
+            p["remLongCostMicros"] -= basis_l
+            p["remShortShares"] -= ex_s
+            p["remShortProceedsMicros"] -= basis_s
+            p["cumLongExitProceedsMicros"] += proceeds_l
+            p["cumShortExitCostMicros"] += cost_s
+            p["cumLongExitShares"] += ex_l
+            p["cumShortExitShares"] += ex_s
+            p["lastExitReason"] = reason
+
+            if p["remLongShares"] == 0 and p["remShortShares"] == 0:
+                p["pendingExit"] = None
+                emit_pair_trades(p, minute)
 
         exit_start = eff_xm - policy.slice_count + 1
-        for m in range(em0 + policy.slice_count - 1, exit_start):
-            if all(p["closed"] for p in open_pairs):
+        entry_end_exclusive = em0 + policy.slice_count
+
+        # Single strictly chronological minute loop covering entry slicing, holding, exit slicing,
+        # and any queued post-eff_xm stop liquidation through session close.
+        for m in range(em0, session_length_minutes):
+            if m >= entry_end_exclusive and all(p["done"] or p["remLongShares"] == 0 for p in pairs):
                 break
-            open_mtm_micros = 0
-            for p in open_pairs:
-                if p["closed"]:
+
+            # 1. Execute queued stop/halt exits from minute m-1 at bar m open.
+            for p in pairs:
+                if p["done"] or p["pendingExit"] is None or p["remLongShares"] <= 0:
                     continue
                 bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
                 bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
                 if bl is None or bs is None:
                     continue
-                l_stop_px = (p["longEntryMicros"] * (BPS - policy.catastrophic_leg_stop_bps)) // BPS
-                s_stop_px = ceil_div(p["shortEntryMicros"] * (BPS + policy.catastrophic_leg_stop_bps), BPS)
-                leg_hit = bl[2] <= l_stop_px or bs[1] >= s_stop_px
+                xp_l = apply_adverse_slippage(bl[0], "SELL", policy.stop_slippage_bps)
+                xp_s = apply_adverse_slippage(bs[0], "BUY", policy.stop_slippage_bps)
+                execute_pair_exit_slice(p, p["remLongShares"], p["remShortShares"], xp_l, xp_s, m, p["pendingExit"])
 
-                if intrabar_pair_stress:
-                    mtm_check = p["longShares"] * (bl[2] - p["longEntryMicros"]) + p["shortShares"] * (
-                        p["shortEntryMicros"] - bs[1]
-                    )
-                else:
-                    mtm_check = p["longShares"] * (bl[3] - p["longEntryMicros"]) + p["shortShares"] * (
-                        p["shortEntryMicros"] - bs[3]
-                    )
-                pair_hit = -mtm_check * BPS >= policy.pair_stop_bps * p["notionalMicros"]
+            # 2. Entry slicing during [em0, em0 + slice_count) while session is active.
+            if not halted and em0 <= m < entry_end_exclusive:
+                for p in pairs:
+                    if p["done"] or p["stopped"]:
+                        continue
+                    l_map = execution_bars_by_symbol.get(p["longSymbol"], {})
+                    s_map = execution_bars_by_symbol.get(p["shortSymbol"], {})
+                    bl = l_map.get(m)
+                    bs = s_map.get(m)
+                    if bl is None or bs is None:
+                        continue
+                    ep_l = apply_adverse_slippage(bl[0], "BUY", policy.slippage_bps_per_side)
+                    ep_s = apply_adverse_slippage(bs[0], "SELL", policy.slippage_bps_per_side)
+                    if ep_l <= 0 or ep_s <= 0:
+                        continue
+                    pv_sum_l = 0
+                    pv_cnt_l = 0
+                    pv_sum_s = 0
+                    pv_cnt_s = 0
+                    for k in range(max(0, m - 5), m):
+                        pbl = l_map.get(k)
+                        if pbl is not None:
+                            pv_sum_l += pbl[4]
+                            pv_cnt_l += 1
+                        pbs = s_map.get(k)
+                        if pbs is not None:
+                            pv_sum_s += pbs[4]
+                            pv_cnt_s += 1
+                    if pv_cnt_l == 0 or pv_cnt_s == 0:
+                        continue
+                    cap_sh_l = (pv_sum_l * policy.prior_5m_vol_cap_bps) // (pv_cnt_l * BPS)
+                    cap_sh_s = (pv_sum_s * policy.prior_5m_vol_cap_bps) // (pv_cnt_s * BPS)
+                    sl_l = min(slice_target_micros // ep_l, cap_sh_l)
+                    sl_s = min(slice_target_micros // ep_s, cap_sh_s)
+                    paired_notional = min(sl_l * ep_l, sl_s * ep_s)
+                    sl_l = paired_notional // ep_l
+                    sl_s = paired_notional // ep_s
+                    if sl_l > 0 and sl_s > 0:
+                        add_cost_l = sl_l * ep_l
+                        add_proc_s = sl_s * ep_s
+                        p["totalLongShares"] += sl_l
+                        p["totalShortShares"] += sl_s
+                        p["totalLongCostMicros"] += add_cost_l
+                        p["totalShortProceedsMicros"] += add_proc_s
+                        p["remLongShares"] += sl_l
+                        p["remShortShares"] += sl_s
+                        p["remLongCostMicros"] += add_cost_l
+                        p["remShortProceedsMicros"] += add_proc_s
+                        p["entrySlices"] += 1
+                        max_sym_micros = max(max_sym_micros, p["remLongCostMicros"], p["remShortProceedsMicros"])
 
-                if leg_hit or pair_hit:
-                    xm = min(m + 1, eff_xm)
-                    bxl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(xm)
-                    bxs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(xm)
-                    base_xl = bxl[0] if bxl is not None else bl[3]
-                    base_xs = bxs[0] if bxs is not None else bs[3]
-                    close_pair(
-                        p,
-                        apply_adverse_slippage(base_xl, "SELL", policy.stop_slippage_bps),
-                        apply_adverse_slippage(base_xs, "BUY", policy.stop_slippage_bps),
-                        xm,
-                        "LEG_STOP" if leg_hit else "PAIR_STOP",
+                active_gross = sum(
+                    p["remLongCostMicros"] + p["remShortProceedsMicros"]
+                    for p in pairs
+                    if not p["done"] and p["remLongShares"] > 0
+                )
+                active_net_abs = abs(
+                    sum(
+                        p["remLongCostMicros"] - p["remShortProceedsMicros"]
+                        for p in pairs
+                        if not p["done"] and p["remLongShares"] > 0
                     )
-                    if leg_hit:
-                        leg_stops += 1
-                    else:
-                        pair_stops += 1
-                else:
-                    open_mtm_micros += p["longShares"] * (bl[3] - p["longEntryMicros"]) + p["shortShares"] * (
-                        p["shortEntryMicros"] - bs[3]
-                    )
+                )
+                max_gross_micros = max(max_gross_micros, active_gross)
+                max_net_micros = max(max_net_micros, active_net_abs)
+
+            # 3. Scheduled TWAP exit slicing from exit_start onward for non-stopped pairs.
+            if m >= exit_start:
+                rem_slices = max(1, eff_xm - m + 1)
+                for p in pairs:
+                    if p["done"] or p["pendingExit"] is not None or p["remLongShares"] <= 0:
+                        continue
+                    bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
+                    bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
+                    if bl is None or bs is None:
+                        continue
+                    ex_l = p["remLongShares"] if rem_slices == 1 else ceil_div(p["remLongShares"], rem_slices)
+                    ex_s = p["remShortShares"] if rem_slices == 1 else ceil_div(p["remShortShares"], rem_slices)
+                    xp_l = apply_adverse_slippage(bl[0], "SELL", policy.slippage_bps_per_side)
+                    xp_s = apply_adverse_slippage(bs[0], "BUY", policy.slippage_bps_per_side)
+                    execute_pair_exit_slice(p, ex_l, ex_s, xp_l, xp_s, m, "TWAP_EXIT")
+
+            # 4. End of minute m: compute synchronized MTM equity strictly from bar m data FIRST,
+            # before queuing any next-minute (m+1) stop or session-halt exits.
+            active_pairs = [p for p in pairs if not p["done"] and p["remLongShares"] > 0]
+            open_mtm_micros = 0
+            for p in active_pairs:
+                bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
+                bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
+                if bl is None or bs is None:
+                    continue
+                open_mtm_micros += (
+                    p["remLongShares"] * bl[3]
+                    - p["remLongCostMicros"]
+                    + (p["remShortProceedsMicros"] - p["remShortShares"] * bs[3])
+                )
 
             cur_eq_micros = opening_equity_micros + realized_gross_micros + open_mtm_micros
             if cur_eq_micros > peak_eq_micros:
                 peak_eq_micros = cur_eq_micros
-            if (peak_eq_micros - cur_eq_micros) * BPS >= policy.session_drawdown_halt_bps * peak_eq_micros:
+            if (
+                not halted
+                and (peak_eq_micros - cur_eq_micros) * BPS >= policy.session_drawdown_halt_bps * peak_eq_micros
+            ):
                 halted = True
                 halts += 1
-                xm = min(m + 1, eff_xm)
-                for p in open_pairs:
-                    if p["closed"]:
-                        continue
-                    bxl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(xm)
-                    bxs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(xm)
-                    bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
-                    bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
-                    base_xl = bxl[0] if bxl is not None else (bl[3] if bl is not None else p["longEntryMicros"])
-                    base_xs = bxs[0] if bxs is not None else (bs[3] if bs is not None else p["shortEntryMicros"])
-                    close_pair(
-                        p,
-                        apply_adverse_slippage(base_xl, "SELL", policy.stop_slippage_bps),
-                        apply_adverse_slippage(base_xs, "BUY", policy.stop_slippage_bps),
-                        xm,
-                        "SESSION_HALT",
-                    )
-                break
-
-        for p in open_pairs:
-            if p["closed"]:
+                for p in active_pairs:
+                    p["stopped"] = True
+                    if p["pendingExit"] is None:
+                        p["pendingExit"] = "SESSION_HALT"
                 continue
-            xl_sum = 0
-            xs_sum = 0
-            xc = 0
-            for sl in range(policy.slice_count):
-                m_sl = exit_start + sl
-                bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m_sl)
-                bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m_sl)
-                if bl is not None and bs is not None:
-                    xl_sum += apply_adverse_slippage(bl[0], "SELL", policy.slippage_bps_per_side)
-                    xs_sum += apply_adverse_slippage(bs[0], "BUY", policy.slippage_bps_per_side)
-                    xc += 1
-            if xc > 0:
-                close_pair(p, xl_sum // xc, ceil_div(xs_sum, xc), eff_xm, "TWAP_EXIT")
-            else:
-                found = False
-                for m in range(eff_xm, em0 - 1, -1):
-                    bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
-                    bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
-                    if bl is not None and bs is not None:
-                        close_pair(
-                            p,
-                            apply_adverse_slippage(bl[3], "SELL", policy.slippage_bps_per_side),
-                            apply_adverse_slippage(bs[3], "BUY", policy.slippage_bps_per_side),
-                            m,
-                            "FALLBACK_EXIT",
-                        )
-                        found = True
-                        break
-                if not found:
-                    raise RuntimeError(f"Session {date} ended with unclosed pair {p['longSymbol']}/{p['shortSymbol']}")
 
-        post_eq = opening_equity_micros + realized_gross_micros
-        if post_eq > peak_eq_micros:
-            peak_eq_micros = post_eq
-        if not halted and (peak_eq_micros - post_eq) * BPS >= policy.session_drawdown_halt_bps * peak_eq_micros:
-            halted = True
-            halts += 1
+            if not active_pairs:
+                continue
+
+            for p in active_pairs:
+                if p["pendingExit"] is not None:
+                    continue
+                bl = execution_bars_by_symbol.get(p["longSymbol"], {}).get(m)
+                bs = execution_bars_by_symbol.get(p["shortSymbol"], {}).get(m)
+                if bl is None or bs is None:
+                    continue
+                entry_l = ceil_div(p["remLongCostMicros"], p["remLongShares"])
+                entry_s = p["remShortProceedsMicros"] // p["remShortShares"]
+                l_stop_px = (entry_l * (BPS - policy.catastrophic_leg_stop_bps)) // BPS
+                s_stop_px = ceil_div(entry_s * (BPS + policy.catastrophic_leg_stop_bps), BPS)
+                leg_hit = bl[2] <= l_stop_px or bs[1] >= s_stop_px
+
+                if intrabar_pair_stress:
+                    mtm_check = (
+                        p["remLongShares"] * bl[2]
+                        - p["remLongCostMicros"]
+                        + (p["remShortProceedsMicros"] - p["remShortShares"] * bs[1])
+                    )
+                else:
+                    mtm_check = (
+                        p["remLongShares"] * bl[3]
+                        - p["remLongCostMicros"]
+                        + (p["remShortProceedsMicros"] - p["remShortShares"] * bs[3])
+                    )
+                pair_notional = p["remLongCostMicros"] + p["remShortProceedsMicros"]
+                pair_hit = -mtm_check * BPS >= policy.pair_stop_bps * pair_notional
+
+                if leg_hit:
+                    p["pendingExit"] = "LEG_STOP"
+                    p["stopped"] = True
+                    leg_stops += 1
+                elif pair_hit:
+                    p["pendingExit"] = "PAIR_STOP"
+                    p["stopped"] = True
+                    pair_stops += 1
+
+        # Fail closed if any entered position remains unclosed at session end (never backdate exits).
+        for p in pairs:
+            if not p["done"] and (p["remLongShares"] > 0 or p["remShortShares"] > 0):
+                raise RuntimeError(
+                    f"Session {date} ended with unclosed pair {p['longSymbol']}/{p['shortSymbol']} in {sleeve_name}"
+                )
 
     fees = calculate_paired_twap_fees_micros(
         date=date,

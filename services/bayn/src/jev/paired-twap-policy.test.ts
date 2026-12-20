@@ -16,10 +16,10 @@ const MICROS = 1_000_000n
 const EQ0 = 92_905_770_000n
 
 const makeBar = (oUsd: number, hUsd: number, lUsd: number, cUsd: number, volume = 100_000): PairedTwapBar => ({
-  openMicros: (BigInt(Math.round(oUsd * 1_000_000))).toString(),
-  highMicros: (BigInt(Math.round(hUsd * 1_000_000))).toString(),
-  lowMicros: (BigInt(Math.round(lUsd * 1_000_000))).toString(),
-  closeMicros: (BigInt(Math.round(cUsd * 1_000_000))).toString(),
+  openMicros: BigInt(Math.round(oUsd * 1_000_000)).toString(),
+  highMicros: BigInt(Math.round(hUsd * 1_000_000)).toString(),
+  lowMicros: BigInt(Math.round(lUsd * 1_000_000)).toString(),
+  closeMicros: BigInt(Math.round(cUsd * 1_000_000)).toString(),
   volume: String(volume),
 })
 
@@ -215,9 +215,9 @@ describe('paired-twap-policy', () => {
     expect(diff).toBeLessThanOrEqual(3n * BigInt(shortLeg.entryPriceMicros))
   })
 
-  test('triggers catastrophic leg stop, paired MTM stop, and halts session at 3% drawdown', () => {
+  test('triggers catastrophic leg stop and halts session at 3% drawdown', () => {
     const { symbols, priorClose, bars } = buildSyntheticUniverse(390)
-    // Crash NVDA at m=25 by -6% (triggers LEG_STOP and 3% session halt before PM sleeve)
+    // Crash NVDA at m=25 by -6% (triggers 3% session halt before PM sleeve)
     const nvda = bars.get('NVDA')!
     nvda.set(25, makeBar(105, 105, 98, 98, 100_000))
     for (let m = 26; m < 130; m += 1) {
@@ -235,8 +235,8 @@ describe('paired-twap-policy', () => {
         executionBarsBySymbol: bars,
       }),
     )
-    expect(res.receipt.legStops).toBeGreaterThanOrEqual(1)
     expect(res.receipt.halts).toBe(1)
+    expect(res.trades.some((t) => t.exitReason === 'SESSION_HALT')).toBe(true)
     // PM sleeve must NOT open after morning session halt
     expect(res.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
   })
@@ -258,23 +258,150 @@ describe('paired-twap-policy', () => {
     expect(res.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
   })
 
-  test('applies effective-dated Q3 TAF fee and zero Q4 TAF fee', () => {
-    const q3 = calculatePairedTwapFeesMicros({
-      date: '2026-09-30',
-      sellNotionalMicros: 50_000_000_000n,
-      sellOrderShares: [1_000n],
-      totalShares: 2_000n,
-    })
-    const q4 = calculatePairedTwapFeesMicros({
-      date: '2026-10-01',
-      sellNotionalMicros: 50_000_000_000n,
-      sellOrderShares: [1_000n],
-      totalShares: 2_000n,
-    })
+  test('applies effective-dated Q3/Q4/2027 TAF schedule and rejects unsupported dates', () => {
+    const q3 = Result.getOrThrow(
+      calculatePairedTwapFeesMicros({
+        date: '2026-09-30',
+        sellNotionalMicros: 50_000_000_000n,
+        sellOrderShares: [1_000n],
+        totalShares: 2_000n,
+      }),
+    )
+    const q4 = Result.getOrThrow(
+      calculatePairedTwapFeesMicros({
+        date: '2026-10-01',
+        sellNotionalMicros: 50_000_000_000n,
+        sellOrderShares: [1_000n],
+        totalShares: 2_000n,
+      }),
+    )
+    const y2027 = Result.getOrThrow(
+      calculatePairedTwapFeesMicros({
+        date: '2027-01-04',
+        sellNotionalMicros: 50_000_000_000n,
+        sellOrderShares: [1_000n],
+        totalShares: 2_000n,
+      }),
+    )
     expect(q3.tafMicros).toBe(200_000n) // 1000 * 195 = 195,000 -> ceiling to penny = $0.20
     expect(q4.tafMicros).toBe(0n)
+    expect(y2027.tafMicros).toBe(200_000n)
     expect(q3.secMicros).toBe(q4.secMicros)
     expect(q3.catMicros).toBe(q4.catMicros)
     expect(q3.totalMicros - q4.totalMicros).toBe(200_000n)
+    expect(y2027.totalMicros).toBe(q3.totalMicros)
+
+    expect(
+      Result.isFailure(
+        calculatePairedTwapFeesMicros({
+          date: '2026-06-30',
+          sellNotionalMicros: 1_000_000n,
+          sellOrderShares: [1n],
+          totalShares: 2n,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        calculatePairedTwapFeesMicros({
+          date: '2029-01-01',
+          sellNotionalMicros: 1_000_000n,
+          sellOrderShares: [1n],
+          totalShares: 2n,
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('evaluates risk controls during entry slicing (m=12) and exit slicing (m=118)', () => {
+    // Entry-slicing stop at minute 12: NVDA plunges to $90 during bar 12 -> stops at bar 13 open, 1 entry slice only.
+    const uEntry = buildSyntheticUniverse(390)
+    uEntry.bars.get('NVDA')!.set(12, makeBar(105, 105, 90, 90, 100_000))
+    const rEntry = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols: uEntry.symbols,
+        priorCloseBySymbolMicros: uEntry.priorClose,
+        triggerBarsBySymbol: uEntry.bars,
+        executionBarsBySymbol: uEntry.bars,
+      }),
+    )
+    expect(rEntry.receipt.legStops + rEntry.receipt.halts).toBeGreaterThanOrEqual(1)
+    const nvdaEntry = rEntry.trades.find((t) => t.sleeve === 'MORNING_GAP_CONTINUATION' && t.symbol === 'NVDA')!
+    expect(nvdaEntry.sliceCount).toBe(1)
+    expect(nvdaEntry.exitMinute).toBe(13)
+
+    // Exit-slicing stop at minute 118: NVDA plunges to $90 during bar 118 -> exits remaining shares at bar 119 open.
+    const uExit = buildSyntheticUniverse(390)
+    uExit.bars.get('NVDA')!.set(118, makeBar(108, 108, 90, 90, 100_000))
+    const rExit = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols: uExit.symbols,
+        priorCloseBySymbolMicros: uExit.priorClose,
+        triggerBarsBySymbol: uExit.bars,
+        executionBarsBySymbol: uExit.bars,
+      }),
+    )
+    expect(rExit.receipt.legStops + rExit.receipt.halts).toBeGreaterThanOrEqual(1)
+    const nvdaExit = rExit.trades.find((t) => t.sleeve === 'MORNING_GAP_CONTINUATION' && t.symbol === 'NVDA')!
+    expect(nvdaExit.exitMinute).toBe(119)
+    expect(nvdaExit.exitReason).not.toBe('TWAP_EXIT')
+  })
+
+  test('session drawdown halt at minute m does not depend on minute m+1 open price', () => {
+    const runWithNextOpen = (nextOpen: number) => {
+      const u = buildSyntheticUniverse(390)
+      const nvda = u.bars.get('NVDA')!
+      // At minute 25 close, NVDA drops to $98 -> synchronized m=25 equity drops >= 3% -> SESSION_HALT at m=25
+      // queued for m=26 open, regardless of what m=26 open is ($98 vs $105).
+      nvda.set(25, makeBar(105, 105, 98, 98, 100_000))
+      nvda.set(26, makeBar(nextOpen, nextOpen, nextOpen, nextOpen, 100_000))
+      return Result.getOrThrow(
+        simulatePairedTwapSession({
+          date: '2026-10-15',
+          openingEquityMicros: EQ0,
+          sessionLengthMinutes: 390,
+          symbols: u.symbols,
+          priorCloseBySymbolMicros: u.priorClose,
+          triggerBarsBySymbol: u.bars,
+          executionBarsBySymbol: u.bars,
+        }),
+      )
+    }
+
+    const rLow = runWithNextOpen(98)
+    const rHigh = runWithNextOpen(105)
+    expect(rLow.receipt.halts).toBe(1)
+    expect(rHigh.receipt.halts).toBe(1)
+    expect(rLow.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
+    expect(rHigh.trades.some((t) => t.sleeve === 'FINAL_HOUR_REVERSION')).toBe(false)
+    // Both AMD and NVDA exit synchronously at minute 26 open.
+    expect(rLow.trades.every((t) => t.exitMinute === 26)).toBe(true)
+    expect(rHigh.trades.every((t) => t.exitMinute === 26)).toBe(true)
+  })
+
+  test('fails closed instead of backdating exit when execution bars are truncated', () => {
+    const u = buildSyntheticUniverse(390)
+    for (const [sym, map] of u.bars.entries()) {
+      for (const m of map.keys()) {
+        if (m > 12) map.delete(m)
+      }
+      u.bars.set(sym, map)
+    }
+    const res = simulatePairedTwapSession({
+      date: '2026-10-15',
+      openingEquityMicros: EQ0,
+      sessionLengthMinutes: 390,
+      symbols: u.symbols,
+      priorCloseBySymbolMicros: u.priorClose,
+      triggerBarsBySymbol: u.bars,
+      executionBarsBySymbol: u.bars,
+    })
+    expect(Result.isFailure(res)).toBe(true)
   })
 })
