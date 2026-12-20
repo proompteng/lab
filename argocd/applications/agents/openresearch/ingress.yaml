@@ -1,0 +1,59 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: openresearch
+  namespace: openresearch
+spec:
+  entryPoints: [webresearch]
+  routes:
+    - kind: Rule
+      # Validate the browser origin before translating it for orx. Top-level
+      # navigation can omit Origin, but writes and WebSockets must supply it.
+      match: >-
+        Host(`openresearch.ide-newton.ts.net`) &&
+        Header(`Tailscale-User-Login`, `gregkonush@github`) &&
+        (Header(`Origin`, `https://openresearch.ide-newton.ts.net`) ||
+        ((Method(`GET`) || Method(`HEAD`)) && !HeaderRegexp(`Origin`, `.+`) && !HeaderRegexp(`Upgrade`, `.+`)))
+      middlewares:
+        - name: openresearch-origin
+      services:
+        - name: openresearch
+          port: 4791
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: openresearch-origin
+  namespace: openresearch
+spec:
+  headers:
+    customRequestHeaders:
+      Host: "127.0.0.1:4791"
+      Origin: "http://127.0.0.1:4791"
+      Tailscale-User-Login: ""
+---
+# Release the old LoadBalancer name before the operator provisions HTTPS.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openresearch
+  namespace: traefik
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+    tailscale.com/tags: tag:private
+spec:
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - openresearch.ide-newton.ts.net
+  rules:
+    - host: openresearch.ide-newton.ts.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: traefik-openresearch
+                port:
+                  name: webresearch

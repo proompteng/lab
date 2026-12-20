@@ -83,17 +83,14 @@ metadata:
   name: openresearch
   namespace: openresearch
   annotations:
-    tailscale.com/hostname: openresearch
-    tailscale.com/tags: tag:private
+    argocd.argoproj.io/sync-wave: "-2"
 spec:
-  type: LoadBalancer
-  loadBalancerClass: tailscale
-  allocateLoadBalancerNodePorts: false
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: openresearch
   ports:
     - name: dashboard
-      port: 443
+      port: 4791
       targetPort: dashboard
       protocol: TCP
 ---
