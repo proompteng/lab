@@ -20,7 +20,7 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -730,7 +730,7 @@ def _build_1m_validation(
             else:
                 end_m = min(mb1, entry_m + eff_hold_1m + 1)
                 has_gap = False
-                for m in range(entry_m, end_m):
+                for m in range(entry_m - 1, end_m):
                     o, h, low_p, c = (float(p1.ohlcvw[ti1, si1, m, k]) for k in range(4))
                     v = float(p1.volume[ti1, si1, m])
                     if not _is_valid_bar(o, h, low_p, c, v):
@@ -738,7 +738,7 @@ def _build_1m_validation(
                         break
                 if has_gap:
                     bucket = "UNPRICED_1M_DATA_GAP"
-                elif orig_max_hold_bars is not None and entry_m + eff_hold_1m < mb1:
+                elif entry_m + eff_hold_1m < mb1:
                     bucket = "COVERED_FULL_45M"
                 else:
                     bucket = "COVERED_PARTIAL_WINDOW"
@@ -997,43 +997,50 @@ def _build_1m_validation(
         for ti, dt in enumerate(p5.dates)
     }
 
-    # Precompute 5m proposals mapped to 1m symbol indices strictly at minute = 5 * b5 + 4
-    mapped_1m_props: dict[tuple[str, int], list[SignalProposal]] = {}
-    for ti5, dt in enumerate(p5.dates):
-        if dt in early_close_dates or dt not in p1_dates:
-            continue
-        mb5 = int(p5.max_bars[ti5])
-        t_idx_5 = tradable_5_overlap[dt]
-        if not t_idx_5:
-            continue
-        for b5 in range(min(mb5 - 1, 14)):
-            view5 = _make_session_view(p5, ti5, b5, t_idx_5)
-            props5 = cached_5m_signal(view5)
-            if not props5:
-                continue
-            mapped = [
-                SignalProposal(
-                    symbol_index=p1_syms[p5.symbols[p.symbol_index]],
-                    side=p.side,
-                    stop_price=p.stop_price,
-                    target_price=p.target_price,
-                    score=p.score,
-                    tie_breaker=p.tie_breaker,
-                    dollar_volume=p.dollar_volume,
-                    max_hold_bars=_map_hold_bars_to_1m(p.max_hold_bars, bar_min_5),
-                    tag=p.tag,
-                )
-                for p in props5
-                if p5.symbols[p.symbol_index] in p1_syms
-            ]
-            if mapped:
-                mapped_1m_props[(dt, (b5 + 1) * bar_min_5 - 1)] = mapped
+    # Exclude unmatched sessions from both scores while preserving prior-session signal history.
+    paired = (p5_dates.keys() & p1_dates.keys()) - set(early_close_dates)
+    paired = {day for day in paired if p1.max_bars[p1_dates[day]] == p1.full_bars}
+    exclude_5m = tuple(sorted(p5_dates.keys() - paired))
+    exclude_1m = tuple(sorted(p1_dates.keys() - paired))
+    invalid_mapped: set[tuple[str, int, int]] = set()
 
-    def signal_on_1m(view: SessionView) -> list[SignalProposal]:
-        return mapped_1m_props.get((view.session_date, view.bar_index), [])
+    def mapped_proposals(view: SessionView, *, late: bool = False) -> list[SignalProposal]:
+        day = view.session_date
+        minute = view.bar_index
+        if day not in paired or (minute + 1) % bar_min_5:
+            return []
+        bar = (minute + 1) // bar_min_5 - 1
+        limit = max(1, (view.max_bars - 5) // bar_min_5) if late else 14
+        if bar >= min(limit, int(p5.max_bars[p5_dates[day]]) - 1) or not tradable_5_overlap[day]:
+            return []
+        source = _make_session_view(p5, p5_dates[day], bar, tradable_5_overlap[day])
+        mapped = []
+        for proposal in cached_5m_signal(source):
+            index = p1_syms[p5.symbols[proposal.symbol_index]]
+            close = float(view.close[index, minute])
+            lo, hi = sorted((proposal.stop_price, proposal.target_price))
+            if (
+                index not in view.tradable_indices
+                or not lo < close < hi
+                or not _is_valid_bar(
+                    float(view.open[index, minute]),
+                    float(view.high[index, minute]),
+                    float(view.low[index, minute]),
+                    close,
+                    float(view.volume[index, minute]),
+                )
+            ):
+                invalid_mapped.add((day, minute, index))
+                continue
+            mapped.append(
+                replace(
+                    proposal, symbol_index=index, max_hold_bars=_map_hold_bars_to_1m(proposal.max_hold_bars, bar_min_5)
+                )
+            )
+        return mapped
 
     overlap_head_to_head: dict[str, Any] = {}
-    if overlap_syms:
+    if overlap_syms and paired:
         h2h_specs: tuple[tuple[str, OneSlotReplayConfig, OneSlotReplayConfig], ...] = (
             (
                 "overlap_base_0m",
@@ -1050,7 +1057,7 @@ def _build_1m_validation(
                     max_stop_risk_usd=max_stop_risk_usd,
                     max_hold_minutes=max_hold_minutes,
                     allowed_symbols=overlap_syms,
-                    exclude_sessions=early_close_dates,
+                    exclude_sessions=exclude_1m,
                     no_new_entry_last_minutes=overlap_cutoff_1m_min,
                     truncated_window_panel=True,
                     stress_bps_per_side=stress_bps,
@@ -1077,7 +1084,7 @@ def _build_1m_validation(
                     min_effective_stop_bps=None,
                     protective_stop_limit_collar_bps=None,
                     allowed_symbols=overlap_syms,
-                    exclude_sessions=early_close_dates,
+                    exclude_sessions=exclude_1m,
                     no_new_entry_last_minutes=overlap_cutoff_1m_min,
                     truncated_window_panel=True,
                     stress_bps_per_side=stress_bps,
@@ -1106,7 +1113,7 @@ def _build_1m_validation(
                     min_effective_stop_bps=15.0,
                     price_tick_size_usd=0.01,
                     allowed_symbols=overlap_syms,
-                    exclude_sessions=early_close_dates,
+                    exclude_sessions=exclude_1m,
                     no_new_entry_last_minutes=overlap_cutoff_1m_min,
                     truncated_window_panel=True,
                     stress_bps_per_side=stress_bps,
@@ -1127,7 +1134,7 @@ def _build_1m_validation(
                     max_stop_risk_usd=max_stop_risk_usd,
                     max_hold_minutes=max_hold_minutes,
                     allowed_symbols=overlap_syms,
-                    exclude_sessions=early_close_dates,
+                    exclude_sessions=exclude_1m,
                     no_new_entry_last_minutes=overlap_cutoff_1m_min,
                     truncated_window_panel=True,
                     stress_bps_per_side=stress_bps,
@@ -1149,7 +1156,7 @@ def _build_1m_validation(
                     max_hold_minutes=max_hold_minutes,
                     entry_delay_bars=1,
                     allowed_symbols=overlap_syms,
-                    exclude_sessions=early_close_dates,
+                    exclude_sessions=exclude_1m,
                     no_new_entry_last_minutes=max(1, overlap_cutoff_1m_min - 1),
                     truncated_window_panel=True,
                     stress_bps_per_side=stress_bps,
@@ -1158,10 +1165,14 @@ def _build_1m_validation(
         )
         for label, cfg5, cfg1 in h2h_specs:
             r5 = run_one_slot_replay(
-                p5, cached_5m_signal, cfg5, strategy_name=label, rules_hash=baseline_report["rules_hash"]
+                p5,
+                cached_5m_signal,
+                replace(cfg5, exclude_sessions=exclude_5m),
+                strategy_name=label,
+                rules_hash=baseline_report["rules_hash"],
             )
             r1 = run_one_slot_replay(
-                p1, signal_on_1m, cfg1, strategy_name=label, rules_hash=baseline_report["rules_hash"]
+                p1, mapped_proposals, cfg1, strategy_name=label, rules_hash=baseline_report["rules_hash"]
             )
             overlap_head_to_head[label] = {
                 "core_5m": _compact_scenario_summary(r5),
@@ -1174,42 +1185,15 @@ def _build_1m_validation(
             max_stop_risk_usd=max_stop_risk_usd,
             max_hold_minutes=max_hold_minutes,
             allowed_symbols=overlap_syms,
-            exclude_sessions=early_close_dates,
+            exclude_sessions=exclude_1m,
             no_new_entry_last_minutes=5,
             truncated_window_panel=True,
             stress_bps_per_side=stress_bps,
         )
         # Map late signals too just for the truncated-window check
-        late_props: dict[tuple[str, int], list[SignalProposal]] = {}
-        for ti5, dt in enumerate(p5.dates):
-            if dt in early_close_dates or dt not in p1_dates:
-                continue
-            mb5 = int(p5.max_bars[ti5])
-            t_idx_5 = tradable_5_overlap[dt]
-            if not t_idx_5:
-                continue
-            for b5 in range(min(mb5 - 1, max(1, (int(p1.max_bars[p1_dates[dt]]) - 5) // bar_min_5))):
-                props5 = cached_5m_signal(_make_session_view(p5, ti5, b5, t_idx_5))
-                mapped = [
-                    SignalProposal(
-                        symbol_index=p1_syms[p5.symbols[p.symbol_index]],
-                        side=p.side,
-                        stop_price=p.stop_price,
-                        target_price=p.target_price,
-                        score=p.score,
-                        tie_breaker=p.tie_breaker,
-                        dollar_volume=p.dollar_volume,
-                        max_hold_bars=_map_hold_bars_to_1m(p.max_hold_bars, bar_min_5),
-                        tag=p.tag,
-                    )
-                    for p in props5
-                    if p5.symbols[p.symbol_index] in p1_syms
-                ]
-                if mapped:
-                    late_props[(dt, (b5 + 1) * bar_min_5 - 1)] = mapped
         trunc_rep = run_one_slot_replay(
             p1,
-            lambda v: late_props.get((v.session_date, v.bar_index), []),
+            lambda v: mapped_proposals(v, late=True),
             trunc_cfg,
             strategy_name="truncated_window_guard_check",
             rules_hash=baseline_report["rules_hash"],
@@ -1229,6 +1213,8 @@ def _build_1m_validation(
         "missing_symbol_trade_counts": dict(sorted(missing_symbol_counts.items())),
         "paired_trade_audit": paired_results,
         "overlap_head_to_head": overlap_head_to_head,
+        "shared_full_sessions": len(paired),
+        "invalid_mapped_decision_count": len(invalid_mapped),
         "truncated_window_guard_check": truncated_check,
         "_per_trade_1m": per_trade_1m,
         "_trade_coverage": trade_coverage,
@@ -1571,6 +1557,8 @@ def run_falsification_study(
     verify_causality: bool = True,
 ) -> dict[str, Any]:
     """Run the complete causal friction, v50 protective, hold-time, and 1m cross-resolution falsification."""
+    if not {0.0, 1.0, 2.0, 5.0}.issubset(stress_bps):
+        raise ValueError("stress_bps must include 0, 1, 2 and 5 for the report")
     strategy_name = str(signal_source["strategy_name"])
     rules_hash = str(signal_source["rules_hash"])
     uncached_fn = signal_builder()

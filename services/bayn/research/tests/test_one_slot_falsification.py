@@ -862,3 +862,38 @@ def test_unpriced_baseline_session_does_not_crash_falsification_report() -> None
     assert "Incomplete Baseline Sessions" in md
     assert "2022-06-13" in md
     assert "n/a" in md
+
+
+@pytest.mark.parametrize("missing_decision", [False, True])
+def test_comparison_uses_shared_dates_and_valid_decision_closes(missing_decision: bool) -> None:
+    five = _make_panel(*_flat_bars(2, 1, 78, 100.0), symbols=("TSLA",), dates=("2022-06-13", "2022-06-14"))
+    candles, volume = _flat_bars(2, 1, 120, 100.0)
+    if missing_decision:
+        candles[0, 0, 19, :] = np.nan
+    one = _make_panel(candles, volume, symbols=("TSLA",), dates=("2022-06-14", "2022-06-15"), bar_minutes=1)
+    report = falsif.run_falsification_study(
+        five,
+        lambda: _single_shot_signal(3, max_hold_bars=None),
+        signal_source={"source_kind": "test", "strategy_name": "paired", "rules_hash": "s"},
+        open_1m_panel=one,
+        verify_causality=False,
+        n_boot=2,
+    )["open_1m_validation"]
+    pair = report["overlap_head_to_head"]["overlap_base_0m"]
+    assert pair["core_5m"]["evaluated_sessions"] == pair["open_1m"]["evaluated_sessions"] == 1
+    assert pair["open_1m"]["priced_trades_count"] == (0 if missing_decision else 1)
+    assert report["baseline_trade_coverage_buckets"]["UNSUPPORTED_DATE"]["count"] == 1
+    key = "UNPRICED_1M_DATA_GAP" if missing_decision else "COVERED_FULL_45M"
+    assert report["baseline_trade_coverage_buckets"][key]["count"] == 1
+    assert report["invalid_mapped_decision_count"] == int(missing_decision)
+
+
+def test_stress_columns_required_before_signal_initialization() -> None:
+    five = _make_panel(*_flat_bars(1, 1, 78, 100.0), symbols=("TSLA",))
+    with pytest.raises(ValueError, match="stress_bps"):
+        falsif.run_falsification_study(
+            five,
+            lambda: pytest.fail("ran before validation"),
+            signal_source={"strategy_name": "test", "rules_hash": "s"},
+            stress_bps=(0.0, 5.0),
+        )
