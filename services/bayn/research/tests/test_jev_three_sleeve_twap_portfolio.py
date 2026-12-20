@@ -615,12 +615,19 @@ def test_depth_cap_enforced_per_slice_on_price_jump() -> None:
     tapes[7] = replace(target_tape, sip_bars=new_sip)
     p50_depths = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
 
+    pol = replace(
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        morning_min_warmup_days=7,
+        midday_enabled=False,
+        power_hour_enabled=False,
+    )
     res = run_replay(
         tapes,
-        V53_THREE_SLEEVE_TWAP5_POLICY,
+        pol,
         ExecutionModelConfig(depth_stress_mode="p50", slip_bps=0.0, include_trade_details=True),
         p50_depth_table=p50_depths,
     )
+    assert res.stopped_trades == 0
     assert res.max_slice_to_depth_ratio is not None
     assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6
 
@@ -646,12 +653,19 @@ def test_depth_cap_enforced_on_scheduled_exit_slices() -> None:
     tapes[7] = replace(target_tape, sip_bars=new_sip)
     p50_depths = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
 
+    pol = replace(
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        morning_min_warmup_days=7,
+        midday_enabled=False,
+        power_hour_enabled=False,
+    )
     res = run_replay(
         tapes,
-        V53_THREE_SLEEVE_TWAP5_POLICY,
+        pol,
         ExecutionModelConfig(depth_stress_mode="p50", slip_bps=0.0, include_trade_details=True),
         p50_depth_table=p50_depths,
     )
+    assert res.stopped_trades == 0
     assert res.max_slice_to_depth_ratio is not None
     assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6
     morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
@@ -713,3 +727,53 @@ def test_paper_comparison_restricts_to_observed_replay_dates(tmp_path: Path) -> 
     assert math.isclose(ds["recent_14_paper_total_usd"], 200.0, abs_tol=1e-9)
     assert math.isclose(ds["recent_14_paper_per_day_usd"], 200.0, abs_tol=1e-9)
     assert report["primary"]["periods"]["recent_14_jev"]["days"] == 1
+
+
+def test_walk_book_impact_applies_to_protective_liquidations() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # Trigger protective stop at m=10 after all 5 entry slices fill (~$20k position vs $4k depth)
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_sides = {t.symbol: t.side for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE}
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        side = morn_sides.get(sym, 0)
+        if side != 0:
+            ep = smap[2].open
+            for m in range(2, 10):
+                mutated[m] = Bar1m(ep, ep * 1.001, ep * 0.999, ep, 50_000.0)
+            stop_bar = (
+                Bar1m(ep, ep * 1.001, ep * 0.97, ep, 50_000.0)
+                if side == 1
+                else Bar1m(ep, ep * 1.03, ep * 0.999, ep, 50_000.0)
+            )
+            mutated[10] = stop_bar
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+    pol = replace(V53_THREE_SLEEVE_TWAP5_POLICY, min_stop_bps=150.0, max_stop_bps=150.0)
+    p50 = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
+
+    res_low = run_replay(
+        tapes,
+        pol,
+        ExecutionModelConfig(
+            depth_stress_mode="walk",
+            walk_impact_bps_per_excess_depth=2.0,
+            include_trade_details=True,
+        ),
+        p50_depth_table=p50,
+    )
+    res_high = run_replay(
+        tapes,
+        pol,
+        ExecutionModelConfig(
+            depth_stress_mode="walk",
+            walk_impact_bps_per_excess_depth=100.0,
+            include_trade_details=True,
+        ),
+        p50_depth_table=p50,
+    )
+    assert res_low.max_slice_to_depth_ratio is not None
+    assert res_low.max_slice_to_depth_ratio > 2.0
+    assert res_high.daily_results[7].slip_cost_usd > res_low.daily_results[7].slip_cost_usd

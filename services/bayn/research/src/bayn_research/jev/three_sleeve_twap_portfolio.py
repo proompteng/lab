@@ -893,13 +893,28 @@ def _execute_sleeve_twap(
     if not legs:
         return [], 0.0, 0, [], None, False
 
-    def _effective_slip(sym: str, notional_slice: float) -> float:
+    def _effective_slip(sym: str, notional_slice: float, base_bps: float | None = None) -> float:
+        slip = config.slip_bps if base_bps is None else base_bps
         if config.depth_stress_mode == "walk" and walk_ref_depth_table and sym in walk_ref_depth_table:
             ref_d = walk_ref_depth_table[sym]
             if ref_d > 0.0:
                 excess = max(0.0, notional_slice / ref_d - 1.0)
-                return config.slip_bps + config.walk_impact_bps_per_excess_depth * excess
-        return config.slip_bps
+                return slip + config.walk_impact_bps_per_excess_depth * excess
+        return slip
+
+    def _record_slice_ratio(sym: str, slice_notional: float) -> None:
+        nonlocal max_slice_ratio
+        if walk_ref_depth_table and sym in walk_ref_depth_table:
+            ref_d = walk_ref_depth_table[sym]
+            if ref_d > 0.0:
+                ratio = slice_notional / ref_d
+                max_slice_ratio = ratio if max_slice_ratio is None else max(max_slice_ratio, ratio)
+
+    def _close_protective(leg: _ActiveLegState, raw_px: float, minute: int) -> None:
+        slice_notional = leg.pos_shares * raw_px
+        _record_slice_ratio(leg.symbol, slice_notional)
+        eff_slip = _effective_slip(leg.symbol, slice_notional, base_bps=config.stop_slip_bps)
+        _close_shares(leg, leg.pos_shares, raw_px, eff_slip, minute)
 
     def _close_shares(leg: _ActiveLegState, sh_out: int, raw_px: float, slip_bps: float, minute: int) -> None:
         raw_avg_ep = leg.entry_cost_raw / leg.total_entry_filled
@@ -949,7 +964,7 @@ def _execute_sleeve_twap(
             cur_bar = leg.sip_bars.get(minute)
             if cur_bar is not None and cur_bar.is_valid():
                 liq_px = cur_bar.open if field == "open" else cur_bar.close
-                _close_shares(leg, leg.pos_shares, liq_px, config.stop_slip_bps, minute)
+                _close_protective(leg, liq_px, minute)
             else:
                 resolved = _first_valid_sip_bar(leg.sip_bars, minute, session_minutes)
                 if resolved is None:
@@ -957,7 +972,7 @@ def _execute_sleeve_twap(
                         f"Unavailable halt exit bar for {leg.symbol} on {date_str} at/after minute {minute}"
                     )
                 actual_m, rbar = resolved
-                _close_shares(leg, leg.pos_shares, rbar.open, config.stop_slip_bps, actual_m)
+                _close_protective(leg, rbar.open, actual_m)
         return True
 
     for m in range(entry_start_minute, session_minutes):
@@ -985,7 +1000,7 @@ def _execute_sleeve_twap(
                 stop_px = avg_fill_ep * (1.0 - leg.side * leg.stop_dist)
                 gap_hit = (op <= stop_px) if leg.side == 1 else (op >= stop_px)
                 if gap_hit:
-                    _close_shares(leg, leg.pos_shares, op, config.stop_slip_bps, m)
+                    _close_protective(leg, op, m)
                     leg.stopped_out = True
                     leg.stop_minute = m
 
@@ -1095,7 +1110,7 @@ def _execute_sleeve_twap(
                 hit = (bar.low <= stop_px) if leg.side == 1 else (bar.high >= stop_px)
                 if hit:
                     raw_exit = min(stop_px, op) if leg.side == 1 else max(stop_px, op)
-                    _close_shares(leg, leg.pos_shares, raw_exit, config.stop_slip_bps, m)
+                    _close_protective(leg, raw_exit, m)
                     leg.stopped_out = True
                     leg.stop_minute = m
 
