@@ -977,12 +977,13 @@ const makeRecoveryFirstCycleDriverEffect = (
           result.maximumHoldDueAt !== undefined
         ) {
           const maximumHoldExitAt = result.maximumHoldExitAt ?? result.maximumHoldDueAt
+          const maximumHoldCycleId = result.maximumHoldCycleId ?? result.cycle.identity.cycleId
           const sameWindow =
-            previousTrack?.cycleId === result.cycle.identity.cycleId &&
+            previousTrack?.cycleId === maximumHoldCycleId &&
             previousTrack.maximumHoldDueAt === result.maximumHoldDueAt &&
             previousTrack.maximumHoldExitAt === maximumHoldExitAt
           const nextTrack: TimedExitWindowTrack = {
-            cycleId: result.cycle.identity.cycleId,
+            cycleId: maximumHoldCycleId,
             maximumHoldDueAt: result.maximumHoldDueAt,
             maximumHoldExitAt,
             windowMissLogged: sameWindow ? previousTrack.windowMissLogged : false,

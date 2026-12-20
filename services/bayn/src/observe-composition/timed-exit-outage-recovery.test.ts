@@ -1842,8 +1842,22 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     expect(stripped.maximumHoldDueAt).toBe(tPlus10s)
     expect(stripped.maximumHoldExitAt).toBeUndefined()
     expect('maximumHoldExitAt' in stripped).toBe(false)
+    expect(stripped.maximumHoldCycleId).toBe(cycleA.identity.cycleId)
 
-    // 3. mergeEarliestHeldTiming keeps result unchanged when result already wakes earlier
+    // 3. mergeEarliestHeldTiming preserves unbound admission cycle identity while recording deadline-owning held cycle ID
+    const admissionWait = {
+      outcome: 'RECOVERED' as const,
+      action: 'WAITING' as const,
+      waitReason: 'AWAITING_SUBMISSION_OPEN' as const,
+      observedAt: nowAt,
+      cycle: cycleB,
+    }
+    const mergedAdmission = mergeEarliestHeldTiming(admissionWait, heldDue10sNoExit)
+    expect(mergedAdmission.cycle).toBe(cycleB)
+    expect(mergedAdmission.maximumHoldCycleId).toBe(cycleA.identity.cycleId)
+    expect(mergedAdmission.maximumHoldDueAt).toBe(tPlus10s)
+
+    // 4. mergeEarliestHeldTiming keeps result unchanged when result already wakes earlier
     expect(mergeEarliestHeldTiming(heldDue10sNoExit, waitB)).toBe(heldDue10sNoExit)
   })
 
@@ -2068,6 +2082,205 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       cycleId: f.baseCycle.identity.cycleId,
       recoveredAfterDeadline: true,
       deadlineOverrunMs: 5_000,
+    })
+  })
+
+  test('tracks deadline-owning held cycle across merged admission wait and admission terminalization', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const heldCycle = f.baseCycle
+    const admissionCycle: AutonomousCycle = {
+      ...f.baseCycle,
+      identity: {
+        ...f.baseCycle.identity,
+        cycleId: '3'.repeat(64),
+      },
+      bindings: {},
+    }
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    const dueMs = Date.parse(f.maximumHoldDueAt)
+    const logs = makeLogCapture()
+    const restrictions: string[] = []
+    let unavailable = false
+    let activeCycles: readonly AutonomousCycle[] = [heldCycle, admissionCycle]
+    let currentAt = utcInstantFromEpochMillis(exitWindowMs - 5_000)
+    let passCalls = 0
+
+    const passSpy = spyOn(executionCycleModule, 'runRecoveryFirstCyclePass').mockImplementation(() =>
+      Effect.sync(() => {
+        passCalls += 1
+        if (passCalls === 1) {
+          const heldWait = {
+            outcome: 'RECOVERED' as const,
+            action: 'WAITING' as const,
+            waitReason: 'JEV_POSITION_HELD' as const,
+            observedAt: currentAt,
+            cycle: heldCycle,
+            maximumHoldDueAt: f.maximumHoldDueAt,
+            ...(f.schedule.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: f.schedule.maximumHoldExitAt }),
+            maximumHoldEvaluatedAt: currentAt,
+          }
+          const admissionWait = {
+            outcome: 'RECOVERED' as const,
+            action: 'WAITING' as const,
+            waitReason: 'AWAITING_SUBMISSION_OPEN' as const,
+            observedAt: currentAt,
+            cycle: admissionCycle,
+          }
+          return mergeEarliestHeldTiming(admissionWait, heldWait)
+        }
+        if (passCalls === 2) {
+          activeCycles = [heldCycle]
+          return {
+            outcome: 'RECOVERED' as const,
+            action: 'NO_TRADE' as const,
+            observedAt: currentAt,
+            cycle: admissionCycle,
+          }
+        }
+        activeCycles = []
+        return {
+          outcome: 'RECOVERED' as const,
+          action: 'COMPLETED' as const,
+          observedAt: currentAt,
+          cycle: heldCycle,
+        }
+      }),
+    )
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(currentAt))
+          const driver = yield* Effect.fromResult(
+            makeRecoveryFirstCycleDriver(
+              makeDriverInput(noMarketData),
+              { cycleBindingId: generationHash, recordPass: () => Effect.void },
+              makePreparation(),
+              policy,
+              { _tag: 'Mutation', executionProgram: makeTestProgram() },
+              () => Effect.die(new Error('unexpected buildDecision')),
+              'mutation autonomous cycle loop',
+            ),
+          ).pipe(Effect.flatten)
+
+          // Pass 1: merged admission wait carries heldCycle's deadline and maximumHoldCycleId
+          expect((yield* driver.advance).observation).toMatchObject({
+            result: 'SUCCESS',
+            waitReason: 'AWAITING_SUBMISSION_OPEN',
+          })
+
+          // Pass 2: admission cycle terminalizes -> must NOT clear heldCycle's track
+          yield* TestClock.setTime(exitWindowMs - 2_000)
+          currentAt = utcInstantFromEpochMillis(exitWindowMs - 2_000)
+          expect((yield* driver.advance).observation).toMatchObject({
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'NO_TRADE',
+          })
+
+          // Pass 3: broker fails during execution window -> Warn must name heldCycle (NOT admissionCycle)
+          unavailable = true
+          yield* TestClock.setTime(exitWindowMs + 5_000)
+          currentAt = utcInstantFromEpochMillis(exitWindowMs + 5_000)
+          expect((yield* driver.advance).observation).toMatchObject({
+            result: 'FAILURE',
+            operation: 'reconcile',
+            brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+          })
+
+          // Pass 4: broker still unavailable past hard deadline -> Error must name heldCycle
+          yield* TestClock.setTime(dueMs + 3_000)
+          currentAt = utcInstantFromEpochMillis(dueMs + 3_000)
+          expect((yield* driver.advance).observation).toMatchObject({
+            result: 'FAILURE',
+            operation: 'reconcile',
+            brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+          })
+
+          // Pass 5: broker recovers and heldCycle completes -> Info recovery names heldCycle and clears track
+          unavailable = false
+          yield* TestClock.setTime(dueMs + 6_000)
+          currentAt = utcInstantFromEpochMillis(dueMs + 6_000)
+          expect((yield* driver.advance).observation).toMatchObject({
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'COMPLETED',
+          })
+          expect(passCalls).toBe(3)
+          expect(restrictions).toEqual([])
+        }).pipe(
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => currentAt,
+              (at) =>
+                unavailable
+                  ? Effect.fail(
+                      new BrokerReadError({
+                        operation: 'preflight',
+                        kind: BrokerReadErrorKind.Timeout,
+                        retryable: true,
+                        observationFailure: 'NO_ADMISSIBLE_CUT',
+                        message: 'missing cut for held cycle after admission closed',
+                      }),
+                    )
+                  : Effect.succeed({
+                      value: makeBrokerAccount(at),
+                      evidence: { requestId: 'acct', status: 200, contentHash: '1'.repeat(64), observedAt: at },
+                    }),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => activeCycles),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              (at) => Effect.succeed(makeReconciliationAt(at)),
+              (reason) => restrictions.push(reason),
+            )(() => currentAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          withFixtureIntentStore({}),
+          withFixtureMutationStore({}),
+          Effect.provideService(JevPositionStore, {
+            read: () => Effect.die(new Error('unexpected JevPositionStore.read')),
+          }),
+          Effect.provide(logs.layer),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+    } finally {
+      passSpy.mockRestore()
+    }
+
+    const windowMisses = logs.entries.filter(
+      (e) => e.message === 'Jev timed exit window missed due to unavailable broker observation',
+    )
+    const deadlineMisses = logs.entries.filter(
+      (e) => e.message === 'Jev timed exit hard deadline missed due to unavailable broker observation',
+    )
+    const recoveries = logs.entries.filter(
+      (e) => e.message === 'Jev timed exit observation recovered after missed window',
+    )
+    expect(windowMisses).toHaveLength(1)
+    expect(windowMisses[0]?.level).toBe('Warn')
+    expect(windowMisses[0]?.annotations).toMatchObject({
+      cycleId: heldCycle.identity.cycleId,
+      reason: 'NO_ADMISSIBLE_CUT',
+    })
+    expect(deadlineMisses).toHaveLength(1)
+    expect(deadlineMisses[0]?.level).toBe('Error')
+    expect(deadlineMisses[0]?.annotations).toMatchObject({
+      cycleId: heldCycle.identity.cycleId,
+      reason: 'NO_ADMISSIBLE_CUT',
+      deadlineOverrunMs: 3_000,
+    })
+    expect(recoveries).toHaveLength(1)
+    expect(recoveries[0]?.annotations).toMatchObject({
+      cycleId: heldCycle.identity.cycleId,
+      recoveredAfterDeadline: true,
+      deadlineOverrunMs: 6_000,
     })
   })
 })
