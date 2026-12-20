@@ -1256,4 +1256,33 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
   )
   expect(fromEmptyCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Fail)
   expect(fromEmptyCh.scorecard.sessions[0]?.sip.blockingChecks).toContain('sip-universe')
+
+  // 3) Configured ClickHouse outage preserves structured unavailable reason on intraday.sipShadow
+  const fromFailedCh = await Effect.runPromise(
+    TestClock.setTime(Date.parse('2026-11-27T19:00:00.000Z')).pipe(
+      Effect.andThen(scorePaperDay({ sessionDate: healthy.date }, data)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
+          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
+          BAYN_CLICKHOUSE_USERNAME: 'reader',
+          BAYN_CLICKHOUSE_PASSWORD: 'secret',
+        }),
+      ),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        makeHttp(() => new Response('secret-password-marker', { status: 500 })),
+      ),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- pure mock test clock
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+  expect(fromFailedCh.scorecard.sessions[0]?.sip.gate).toBe(Gate.Incomplete)
+  expect(fromFailedCh.intraday).toMatchObject({
+    sipShadow: { status: 'unavailable', reason: expect.stringContaining('HTTP 500') },
+  })
+  expect(JSON.stringify(fromFailedCh.intraday)).not.toContain('secret-password-marker')
 })

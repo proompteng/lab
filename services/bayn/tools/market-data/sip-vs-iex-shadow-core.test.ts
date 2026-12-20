@@ -667,9 +667,15 @@ describe('SIP parity CLI boundary', () => {
       if (url.searchParams.get('param_sipTopic') === sipTopics.bars) return new Response(jsonl(fixture.bars))
       return new Response(jsonl(fixture.quotes))
     })
-    const report = await http.apply(
-      readSipShadowParityReport({ ...early, openAt: '2026-11-27T14:30:00.000Z', closeAt: '2026-11-27T18:00:00.000Z' }),
-    ).pipe(Effect.runPromise)
+    const report = await http
+      .apply(
+        readSipShadowParityReport({
+          ...early,
+          openAt: '2026-11-27T14:30:00.000Z',
+          closeAt: '2026-11-27T18:00:00.000Z',
+        }),
+      )
+      .pipe(Effect.runPromise)
     expect(seenQueries).toHaveLength(2)
     for (const sql of seenQueries) expect(sql).toContain('toString(')
     expect(seenQueries[0]).toContain("toString(coalesce(event_ts_exact, event_ts), 'UTC')")
@@ -681,7 +687,7 @@ describe('SIP parity CLI boundary', () => {
     expect(Result.isSuccess(decoded)).toBe(true)
   })
 
-  test('tryReadSipShadowParityReport makes zero HTTP calls without config, returns report when configured, and fails closed to null on HTTP errors', async () => {
+  test('tryReadSipShadowParityReport distinguishes unconfigured, ok, and unavailable archive failures without leaking secrets', async () => {
     const session = { ...early, openAt: '2026-11-27T14:30:00.000Z', closeAt: '2026-11-27T18:00:00.000Z' }
     const unconfigured = harness(
       () => {
@@ -689,16 +695,25 @@ describe('SIP parity CLI boundary', () => {
       },
       ConfigProvider.layer(ConfigProvider.fromUnknown({})),
     )
-    expect(await Effect.runPromise(unconfigured.apply(tryReadSipShadowParityReport(session)))).toBeNull()
+    expect(await Effect.runPromise(unconfigured.apply(tryReadSipShadowParityReport(session)))).toEqual({
+      status: 'unconfigured',
+    })
     expect(unconfigured.calls).toEqual([])
 
     const emptyRows = harness(() => new Response(''))
-    const failingReport = await Effect.runPromise(emptyRows.apply(tryReadSipShadowParityReport(session)))
-    expect(failingReport).not.toBeNull()
-    expect(failingReport?.gate.pass).toBe(false)
-    expect(failingReport?.universe.observedCount).toBe(0)
+    const failingResult = await Effect.runPromise(emptyRows.apply(tryReadSipShadowParityReport(session)))
+    expect(failingResult.status).toBe('ok')
+    if (failingResult.status === 'ok') {
+      expect(failingResult.report.gate.pass).toBe(false)
+      expect(failingResult.report.universe.observedCount).toBe(0)
+    }
 
     const erroring = harness(() => new Response('secret-password-marker', { status: 500 }))
-    expect(await Effect.runPromise(erroring.apply(tryReadSipShadowParityReport(session)))).toBeNull()
+    const unavailable = await Effect.runPromise(erroring.apply(tryReadSipShadowParityReport(session)))
+    expect(unavailable.status).toBe('unavailable')
+    if (unavailable.status === 'unavailable') {
+      expect(unavailable.reason).toContain('HTTP 500')
+      expect(unavailable.reason).not.toContain('secret-password-marker')
+    }
   })
 })

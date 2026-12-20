@@ -958,11 +958,7 @@ test('paperSessionSipBars enforces the 16-minute SIP embargo, skips HTTP without
       ],
     },
   }
-  const runAt = async (
-    nowIso: string,
-    handler: MockHandler,
-    env: Readonly<Record<string, string>> = defaultEnv,
-  ) =>
+  const runAt = async (nowIso: string, handler: MockHandler, env: Readonly<Record<string, string>> = defaultEnv) =>
     runWithMock(
       TestClock.setTime(Date.parse(nowIso)).pipe(
         Effect.andThen(paperSessionSipBars(session)),
@@ -980,9 +976,13 @@ test('paperSessionSipBars enforces the 16-minute SIP embargo, skips HTTP without
   if (Exit.isSuccess(embargoed.exit)) expect(embargoed.exit.value).toEqual([])
   expect(embargoed.requests).toHaveLength(0)
 
-  const unconfigured = await runAt('2026-12-18T21:20:00.000Z', () => {
-    throw new Error('must not contact network without credentials')
-  }, {})
+  const unconfigured = await runAt(
+    '2026-12-18T21:20:00.000Z',
+    () => {
+      throw new Error('must not contact network without credentials')
+    },
+    {},
+  )
   expect(Exit.isFailure(unconfigured.exit)).toBe(true)
   expect(unconfigured.requests).toHaveLength(0)
 

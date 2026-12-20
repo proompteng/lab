@@ -308,8 +308,7 @@ export const extractJevReceiptObservabilityRow = (
   const funding = innerReq !== null && isRecord(innerReq['funding']) ? innerReq['funding'] : null
   const protocol = innerReq !== null && isRecord(innerReq['protocol']) ? innerReq['protocol'] : null
   const numericalState = innerReq !== null && isRecord(innerReq['numericalState']) ? innerReq['numericalState'] : null
-  const sessionState =
-    numericalState !== null && isRecord(numericalState['session']) ? numericalState['session'] : null
+  const sessionState = numericalState !== null && isRecord(numericalState['session']) ? numericalState['session'] : null
   const candidateState =
     numericalState !== null && isRecord(numericalState['candidate']) ? numericalState['candidate'] : null
   const quoteState = candidateState !== null && isRecord(candidateState['quote']) ? candidateState['quote'] : null
@@ -340,8 +339,7 @@ export const extractJevReceiptObservabilityRow = (
   const jevStatus = jev !== null ? asString(jev['status']) : null
   const jevModel = response !== null ? asString(response['model']) : null
   const jevStartedAt =
-    (inference !== null ? asString(inference['startedAt']) : null) ??
-    (rec !== null ? asString(rec['startedAt']) : null)
+    (inference !== null ? asString(inference['startedAt']) : null) ?? (rec !== null ? asString(rec['startedAt']) : null)
   const jevCompletedAt =
     (inference !== null ? asString(inference['completedAt']) : null) ??
     (completion !== null ? asString(completion['completedAt']) : null) ??
@@ -528,6 +526,16 @@ export const readJevReceiptObservability = (sql: PgClient.PgClient, accountId: s
             FROM intraday_candidate_observations obs
             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(obs.payload #> '{rows,quotes}', '[]'::jsonb)) q
             WHERE obs.cycle_id = req.cycle_id
+              AND obs.observed_at = (req.payload->>'observedAt')::timestamptz
+              AND obs.payload->>'authorityGenerationHash' = req.authority_generation_hash
+              AND obs.payload->>'observedAt' = req.payload->>'observedAt'
+              AND obs.payload->'manifest'->>'observedAt' = req.payload->>'observedAt'
+              AND obs.payload->'manifest'->>'snapshotId' = req.snapshot_id
+              AND obs.payload->'manifest'->'candidateSymbols' ? req.symbol
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(COALESCE(obs.payload->'manifest'->'candidateExclusions', '[]'::jsonb)) AS excluded
+                WHERE excluded->>'symbol' = req.symbol
+              )
               AND q->>'symbol' = req.symbol
               AND (q->>'event_at')::timestamptz <= (req.payload->>'observedAt')::timestamptz
           ) AS "observationQuotes",
@@ -536,6 +544,16 @@ export const readJevReceiptObservability = (sql: PgClient.PgClient, accountId: s
             FROM intraday_candidate_observations obs
             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(obs.payload #> '{rows,bars}', '[]'::jsonb)) b
             WHERE obs.cycle_id = req.cycle_id
+              AND obs.observed_at = (req.payload->>'observedAt')::timestamptz
+              AND obs.payload->>'authorityGenerationHash' = req.authority_generation_hash
+              AND obs.payload->>'observedAt' = req.payload->>'observedAt'
+              AND obs.payload->'manifest'->>'observedAt' = req.payload->>'observedAt'
+              AND obs.payload->'manifest'->>'snapshotId' = req.snapshot_id
+              AND obs.payload->'manifest'->'candidateSymbols' ? req.symbol
+              AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(COALESCE(obs.payload->'manifest'->'candidateExclusions', '[]'::jsonb)) AS excluded
+                WHERE excluded->>'symbol' = req.symbol
+              )
               AND b->>'symbol' = req.symbol
               AND b->>'market_session' = 'pre'
               AND (b->>'event_at')::timestamptz <= (req.payload->>'observedAt')::timestamptz

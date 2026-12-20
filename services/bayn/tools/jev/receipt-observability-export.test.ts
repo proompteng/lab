@@ -300,7 +300,8 @@ describe('Jev receipt observability exporter', () => {
       const layer = Layer.mergeAll(
         NodeFileSystem.layer,
         Stdio.layerTest({
-          stdout: () => Sink.forEach((chunk: string | Uint8Array) => Effect.sync(() => void output.push(String(chunk)))),
+          stdout: () =>
+            Sink.forEach((chunk: string | Uint8Array) => Effect.sync(() => void output.push(String(chunk)))),
         }),
       )
       await Effect.runPromise(
@@ -339,6 +340,12 @@ describe('Jev receipt observability exporter', () => {
     )
     const rows = await Effect.runPromise(readJevReceiptObservability(sql, 'paper-account', '2026-12-18'))
     expect(queries[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+    expect(queries[3]).toContain("obs.observed_at = (req.payload->>'observedAt')::timestamptz")
+    expect(queries[3]).toContain("obs.payload->>'authorityGenerationHash' = req.authority_generation_hash")
+    expect(queries[3]).toContain("obs.payload->'manifest'->>'observedAt' = req.payload->>'observedAt'")
+    expect(queries[3]).toContain("obs.payload->'manifest'->>'snapshotId' = req.snapshot_id")
+    expect(queries[3]).toContain("obs.payload->'manifest'->'candidateSymbols' ? req.symbol")
+    expect(queries[3]).toContain('candidateExclusions')
     expect(rows).toHaveLength(1)
     expect(rows[0]?.displayedBidShares).toBe(75)
     expect(rows[0]?.compositeEvidenceVersion).toBe('bayn.jev-proposal-evidence.v3')

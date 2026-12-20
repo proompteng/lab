@@ -258,17 +258,31 @@ export const readSipShadowParityReport = (
     return yield* readArchive(validated, options?.timeout ?? '20 minutes')
   }).pipe(redactHttpHeaders)
 
+export type OptionalSipShadowParityResult =
+  | { readonly status: 'unconfigured' }
+  | { readonly status: 'ok'; readonly report: ShadowParityReport }
+  | { readonly status: 'unavailable'; readonly reason: string }
+
 export const tryReadSipShadowParityReport = (
   session: typeof ShadowSessionSchema.Type,
   options?: { readonly timeout?: Duration.Input },
-): Effect.Effect<ShadowParityReport | null, never, HttpClient.HttpClient> =>
+): Effect.Effect<OptionalSipShadowParityResult, never, HttpClient.HttpClient> =>
   hasClickhouseConfig.pipe(
     Effect.flatMap((configured) =>
       configured
-        ? readSipShadowParityReport(session, { timeout: options?.timeout ?? '45 seconds' })
-        : Effect.succeed(null),
+        ? readSipShadowParityReport(session, { timeout: options?.timeout ?? '45 seconds' }).pipe(
+            Effect.map((report): OptionalSipShadowParityResult => ({ status: 'ok', report })),
+          )
+        : Effect.succeed<OptionalSipShadowParityResult>({ status: 'unconfigured' }),
     ),
-    Effect.orElseSucceed(() => null),
+    Effect.catch(
+      (error): Effect.Effect<OptionalSipShadowParityResult> =>
+        Effect.succeed({
+          status: 'unavailable',
+          reason:
+            error._tag === 'ShadowParityError' ? error.message : `SIP shadow parity reader failed (${error._tag})`,
+        }),
+    ),
   )
 
 const maxFixtureBytes = 64 * 1024 * 1024

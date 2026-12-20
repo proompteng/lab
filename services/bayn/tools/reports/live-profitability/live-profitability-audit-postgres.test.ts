@@ -623,7 +623,9 @@ test('readMarket normalizes bar event_at to UTC milliseconds without truncating 
     ),
   )
   const evidence = Result.getOrThrow(
-    decodeAuditInput(await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox))),
+    decodeAuditInput(
+      await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)),
+    ),
   )
   const barQuery = queries.find((statement) => statement.includes("'{rows,bars}'"))
   expect(barQuery).toBeDefined()

@@ -1,4 +1,5 @@
 import { Clock, Effect } from 'effect'
+import type { HttpClient } from 'effect/http'
 import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeProfitability,
@@ -61,20 +62,52 @@ const enrichSessionSipBars = (session: AuditSession) => {
   )
 }
 
-const resolveSipShadowReceipt = (receipts: DailyReceipts, session: AuditSession) => {
-  if (receipts.sip !== undefined) return Effect.succeed(receipts.sip)
-  if (session.calendar === null) return Effect.succeed(null)
+type ResolvedSipShadow =
+  | { readonly status: 'provided'; readonly receipt: unknown }
+  | { readonly status: 'ok'; readonly receipt: unknown }
+  | { readonly status: 'pending'; readonly receipt: null }
+  | { readonly status: 'unconfigured'; readonly receipt: null }
+  | { readonly status: 'unavailable'; readonly receipt: null; readonly reason: string }
+
+const resolveSipShadowReceipt = (
+  receipts: DailyReceipts,
+  session: AuditSession,
+): Effect.Effect<ResolvedSipShadow, never, HttpClient.HttpClient> => {
+  if (receipts.sip !== undefined) {
+    return Effect.succeed({ status: 'provided', receipt: receipts.sip })
+  }
+  if (session.calendar === null) {
+    return Effect.succeed({ status: 'unconfigured', receipt: null })
+  }
   const calendar = session.calendar
   return Clock.currentTimeMillis.pipe(
-    Effect.flatMap((now) =>
-      Date.parse(calendar.closeAt) > now
-        ? Effect.succeed(null)
-        : tryReadSipShadowParityReport({
-            date: session.date,
-            openAt: calendar.openAt,
-            closeAt: calendar.closeAt,
-          }),
-    ),
+    Effect.flatMap((now): Effect.Effect<ResolvedSipShadow, never, HttpClient.HttpClient> => {
+      if (Date.parse(calendar.closeAt) > now) {
+        return Effect.succeed({ status: 'pending', receipt: null })
+      }
+      return tryReadSipShadowParityReport({
+        date: session.date,
+        openAt: calendar.openAt,
+        closeAt: calendar.closeAt,
+      }).pipe(
+        Effect.tap((outcome) =>
+          outcome.status === 'unavailable'
+            ? Effect.logWarning('SIP shadow parity archive read failed', {
+                sessionDate: session.date,
+                reason: outcome.reason,
+              })
+            : Effect.void,
+        ),
+        Effect.map(
+          (outcome): ResolvedSipShadow =>
+            outcome.status === 'ok'
+              ? { status: 'ok', receipt: outcome.report }
+              : outcome.status === 'unavailable'
+                ? { status: 'unavailable', receipt: null, reason: outcome.reason }
+                : { status: 'unconfigured', receipt: null },
+        ),
+      )
+    }),
   )
 }
 
@@ -123,7 +156,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
         macroCore: atMostOne(receipts.core),
         macroCanary: atMostOne(receipts.canary),
         macroV3: atMostOne(receipts.v3),
-        ...(sipShadow === null || sipShadow === undefined ? {} : { sip: [sipShadow] }),
+        ...(sipShadow.receipt === null || sipShadow.receipt === undefined ? {} : { sip: [sipShadow.receipt] }),
       },
       daily,
     ),
@@ -157,6 +190,9 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       tradedNotionalMicros,
     })),
     sip: yield* compareFills(session),
+    ...(sipShadow.status === 'unavailable'
+      ? { sipShadow: { status: 'unavailable' as const, reason: sipShadow.reason } }
+      : {}),
   }
   const pressureDay =
     overnightCash !== null && session.calendar !== null && clocks?.nextOpen != null
