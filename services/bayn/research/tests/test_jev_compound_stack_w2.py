@@ -14,8 +14,10 @@ import pytest
 from bayn_research.jev.compound_stack_w2 import (
     V54_CANDIDATE_SYMBOLS,
     CompoundReplayConfig,
+    _run_compound_loso,
     compute_adaptive_stop_collar_bps,
     evaluate_flow_exhaustion_gate,
+    filter_v54_proposals,
     passes_v54_structural,
     precompute_causal_breadth,
     replay_compound_portfolio,
@@ -23,7 +25,7 @@ from bayn_research.jev.compound_stack_w2 import (
     simulate_compound_outcome,
     simulate_passive_first_timed_exit,
 )
-from bayn_research.jev.jev_metalabel_calibration import JevProposalRecord, MinuteBar
+from bayn_research.jev.jev_metalabel_calibration import FittedMetaLabelModel, JevProposalRecord, MinuteBar
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -105,10 +107,13 @@ def test_v54_structural_filter_parity() -> None:
     assert not passes_v54_structural(_proposal(stop_price=99.10, target_price=100.15, modeled_rr=0.19))
     assert passes_v54_structural(_proposal(stop_price=99.10, target_price=100.45, modeled_rr=0.50))
 
-    # Target floor >= 10bp, breakdown exclusions, morning cutoff 150m.
+    # Target floor >= 10bp, breakdown exclusions, morning cutoff 150m, and 17-symbol v54 universe.
     assert not passes_v54_structural(_proposal(stop_price=99.5, target_price=100.08, modeled_rr=0.60))
     assert not passes_v54_structural(_proposal(setup="BASE_BREAKDOWN"))
     assert not passes_v54_structural(_proposal(decision_minute=150.0))
+    assert not passes_v54_structural(_proposal(symbol="SPY"))
+    filtered = filter_v54_proposals({"2026-11-10": [_proposal(symbol="NVDA"), _proposal(symbol="SPY")]}, ["2026-11-10"])
+    assert [p.symbol for p in filtered["2026-11-10"]] == ["NVDA"]
 
 
 def test_exit_modes_be20_unchoked_and_close_trail_causality() -> None:
@@ -283,6 +288,80 @@ def test_passive_first_timed_exit_and_adaptive_stop_collar() -> None:
     assert compute_adaptive_stop_collar_bps(_bar(100.0, 100.20, 99.80, 100.0), 2.0) == pytest.approx(30.0)
     assert compute_adaptive_stop_collar_bps(_bar(100.0, 100.05, 99.95, 100.0), 10.0) == pytest.approx(15.0)
     assert compute_adaptive_stop_collar_bps(_bar(100.0, 101.00, 99.00, 100.0), 40.0) == pytest.approx(35.0)
+
+
+def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
+    # 1) P1: Passive-first exit enforces 10% bar-volume participation cap across partial slices.
+    bars_partial = {
+        45: _bar(100.00, 100.05, 99.95, 100.02, volume=500.0),  # 10% cap = 50 shares passive @ 100.00
+        46: _bar(99.90, 99.95, 99.85, 99.92, volume=1000.0),  # abort >8bp -> 50 shares marketable @ 99.90*(1-2bp)
+    }
+    px_p, ex_p, reason_p, stop_p = simulate_passive_first_timed_exit(bars_partial, 45, 1, 99.0, 2.0, target_shares=100)
+    expected_vwap = 0.5 * 100.00 + 0.5 * (99.90 * (1.0 - 2.0 / 10_000.0))
+    assert not stop_p and ex_p == 46 and reason_p == "TIME_PASSIVE_PARTIAL"
+    assert px_p == pytest.approx(expected_vwap)
+
+    # Insufficient volume through session end returns INCOMPLETE_EXIT (never silently drops shares).
+    bars_thin = {45: _bar(100.00, 100.05, 99.95, 100.02, volume=10.0)}
+    _, _, reason_thin, _ = simulate_passive_first_timed_exit(
+        bars_thin, 45, 1, 99.0, 2.0, target_shares=100, max_session_minute=45
+    )
+    assert reason_thin == "INCOMPLETE_EXIT"
+
+    # simulate_compound_outcome must propagate INCOMPLETE_EXIT instead of overwriting via forward scan.
+    p_thin = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=105.0)
+    comp_thin_bars = _flat_bars(100.0, volume=10.0)
+    out_thin, skip_thin = simulate_compound_outcome(
+        p_thin,
+        comp_thin_bars,
+        CompoundReplayConfig(
+            exit_mode="v54_be20_45m",
+            max_holding_minutes=45,
+            enable_passive_timed_exit=True,
+            slippage_bps_per_side=2.0,
+        ),
+        target_shares=10_000,
+    )
+    assert skip_thin == "INCOMPLETE_EXIT" and out_thin is not None and out_thin.exit_reason == "INCOMPLETE_EXIT"
+
+    # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
+    d = "2026-11-10"
+    syms = sorted(V54_CANDIDATE_SYMBOLS)[:10]
+    rth_zero = {}
+    for idx, sym in enumerate(syms):
+        b = _flat_bars(100.0, volume=10_000.0)
+        if idx == 0:
+            b[0] = _bar(100.0, 100.0, 100.0, 100.0, volume=0.0)
+        rth_zero[(sym, d)] = b
+    snaps_zero = precompute_causal_breadth(rth_zero, [d], universe_symbols=frozenset(syms), min_universe_symbols=10)
+    assert not snaps_zero[(d, 10)].sufficient
+    assert snaps_zero[(d, 10)].observed_symbols == 9
+
+    # 3) P2: LOSO excludes the same symbol from both candidate and control replays.
+    b_nvda = _flat_bars(100.0, volume=100_000.0)
+    b_nvda[12] = _bar(100.0, 101.60, 99.95, 101.55, volume=100_000.0)
+    b_amd = _flat_bars(100.0, volume=100_000.0)
+    b_amd[12] = _bar(100.0, 100.05, 99.40, 99.45, volume=100_000.0)
+    rth_loso = {("NVDA", d): b_nvda, ("AMD", d): b_amd}
+    props_loso = {
+        d: [
+            _proposal(proposal_id="n1", symbol="NVDA", decision_minute=10.5, stop_price=99.5, target_price=101.0),
+            _proposal(proposal_id="a1", symbol="AMD", decision_minute=10.5, stop_price=99.5, target_price=101.0),
+        ]
+    }
+    cfg_loso = CompoundReplayConfig(exit_mode="unchoked_session", max_holding_minutes=385, slippage_bps_per_side=0.0)
+    loso = _run_compound_loso(
+        props_loso,
+        [d],
+        rth_loso,
+        lambda _d, _p: 1.0,
+        cfg_loso,
+        cfg_loso,
+        flow_admitted=None,
+        breadth_map=None,
+    )
+    # With identical cand and ctrl policies, every LOSO delta MUST be identically 0.0.
+    assert loso["minDeltaUsd"] == 0.0
 
 
 def test_reg_t_4x_buying_power_and_short_collateral() -> None:
@@ -481,4 +560,23 @@ def test_end_to_end_synthetic_study_and_output_schema(tmp_path: Path) -> None:
     assert "S2_alt" in m1["ladderResults"]["2"]
     assert "S2_alt" in m1["antiOverfit"]["fullLadderCscvS8"]["arms"]
     assert m1["v55Blueprint"]["selectedMinimalDofArm"] in {"S1", "S1b", "S2", "S3", "S4", "S5"}
+    # 4) P2: frozenLastFoldParams reconstructs the exact unrounded model hash.
+    scorer = m1["v55Blueprint"]["metaLabelScorer"]
+    fp = scorer["frozenLastFoldParams"]
+    rebuilt = FittedMetaLabelModel(
+        feature_set=scorer["featureSet"],
+        means=tuple(fp["means"]),
+        stds=tuple(fp["stds"]),
+        weights=tuple(fp["weights"]),
+        intercept=fp["intercept"],
+        target_extension_multiplier=scorer["targetExtensionMultiplier"],
+        rr_cap=scorer["rrCap"],
+        cost_ref_bps=scorer["costRefBps"],
+        min_stop_bps=scorer["minStopBps"],
+        ev_scale=scorer["evScale"],
+        max_multiplier=scorer["maxMultiplier"],
+        train_sessions=fp["trainSessions"],
+        train_examples=fp["trainExamples"],
+    )
+    assert rebuilt.canonical_hash() == fp["canonicalHash"]
     assert "VERDICT:" in proof1

@@ -86,10 +86,12 @@ TIMED_EXIT_REASONS: frozenset[str] = frozenset(
         "TIME",
         "TIME_DELAYED",
         "TIME_PASSIVE",
+        "TIME_PASSIVE_PARTIAL",
         "TIME_PASSIVE_ABORT",
         "TIME_PASSIVE_TIMEOUT",
         "REGIME_FLIP",
         "REGIME_FLIP_PASSIVE",
+        "REGIME_FLIP_PASSIVE_PARTIAL",
         "REGIME_FLIP_PASSIVE_ABORT",
         "REGIME_FLIP_PASSIVE_TIMEOUT",
     }
@@ -125,10 +127,11 @@ def passes_v54_structural(
     *,
     morning_cutoff_minutes: float = 150.0,
 ) -> bool:
-    """Exact parity with ``v54TimedCooldownIntradayAlphaFilterPolicy`` (DZ20 + wideStop90)."""
+    """Exact parity with ``v54TimedCooldownIntradayAlphaFilterPolicy`` (DZ20 + wideStop90 + 17-symbol universe)."""
     filter_rr = proposal.modeled_rr if proposal.modeled_rr is not None else proposal.raw_rr
     return (
-        proposal.decision_minute < morning_cutoff_minutes
+        proposal.symbol in V54_CANDIDATE_SYMBOLS
+        and proposal.decision_minute < morning_cutoff_minutes
         and proposal.setup not in EXCLUDED_BREAKDOWN_SETUPS
         and proposal.target_bps >= 10.0
         and not (0.20 <= filter_rr < 0.50)
@@ -273,7 +276,8 @@ def precompute_causal_breadth(
         sym_states: list[tuple[Mapping[int, MinuteBar], list[float]]] = []
         for sym in sorted(universe_symbols):
             bars = rth_bars.get((sym, session_date))
-            if bars is not None and 0 in bars and bars[0].open > 0.0:
+            # Match intraday-regime-policy.ts: discard zero-volume bars before requiring session-open bar 0.
+            if bars is not None and 0 in bars and bars[0].open > 0.0 and bars[0].volume > 0.0:
                 sym_states.append((bars, [bars[0].open, bars[0].open, 0.0, 0.0]))
 
         for m in range(max_minute + 1):
@@ -353,6 +357,8 @@ def simulate_passive_first_timed_exit(
     stop_price: float,
     slippage_bps_per_side: float,
     *,
+    target_shares: int = 1,
+    bar_participation_cap_rate: float = 0.10,
     base_reason: str = "TIME",
     is_ratcheted: bool = False,
     ratcheted_reason: str = "BE_STOP",
@@ -364,11 +370,17 @@ def simulate_passive_first_timed_exit(
 ) -> tuple[float, int, str, bool]:
     """Causal bar-level parity with ``passiveFirstEscalatingExitPolicy`` (#17457).
 
-    Returns ``(exit_price, exit_minute, exit_reason, is_stop)``.
-    Checks protective stop precedence BEFORE passive fills, enforces strict penny
-    trade-through, aborts on >8bp adverse open drift, and escalates to marketable
-    exit after ``max_passive_bars`` (<=120s).
+    Returns ``(vwap_exit_price, exit_minute, exit_reason, is_stop)``.
+    Enforces ``bar_participation_cap_rate`` (default 10% matching ``barParticipationCapBps=1000``)
+    per slice across passive and escalated marketable bars, checks protective stop precedence
+    BEFORE passive fills, enforces strict penny trade-through, aborts on >8bp adverse open drift,
+    and returns ``INCOMPLETE_EXIT`` if shares remain unfilled after ``max_session_minute``.
     """
+    if target_shares <= 0:
+        raise ValueError(f"target_shares must be positive, got {target_shares!r}")
+    if not (0.0 < bar_participation_cap_rate <= 1.0):
+        raise ValueError(f"bar_participation_cap_rate must lie in (0, 1], got {bar_participation_cap_rate!r}")
+
     slip = slippage_bps_per_side / BPS_SCALE
     anchor_bar = bars.get(start_minute)
     if anchor_bar is None or anchor_bar.volume <= 0.0:
@@ -384,38 +396,73 @@ def simulate_passive_first_timed_exit(
     anchor_open = anchor_bar.open
     stop_reason = ratcheted_reason if is_ratcheted else "STOP"
     stop_gap_reason = ratcheted_gap_reason if is_ratcheted else "STOP_GAP"
-    last_bar = anchor_bar
+
+    remaining = target_shares
+    filled = 0
+    passive_filled = 0
+    marketable_filled = 0
+    notional_sum = 0.0
     last_m = start_minute
+    stage2_start_m = start_minute
+    escalated_reason = "NONE"
+    stop_triggered = False
+    final_stop_reason = stop_reason
+
+    def _finalize(exit_m: int, reason: str, is_stop: bool) -> tuple[float, int, str, bool]:
+        if filled <= 0:
+            return anchor_open, exit_m, "INCOMPLETE_EXIT", False
+        return notional_sum / filled, exit_m, reason, is_stop
+
+    def _fill_stop(exit_m: int, raw_stop_px: float, reason: str) -> None:
+        nonlocal remaining, filled, marketable_filled, notional_sum, last_m, stop_triggered, final_stop_reason
+        if remaining <= 0:
+            return
+        slipped = raw_stop_px * (1.0 - direction * slip)
+        take = remaining
+        remaining = 0
+        filled += take
+        marketable_filled += take
+        notional_sum += take * slipped
+        last_m = exit_m
+        stop_triggered = True
+        final_stop_reason = reason
 
     passive_checked = 0
     m = start_minute
-    while m <= max_session_minute and passive_checked < max_passive_bars:
+    while m <= max_session_minute and passive_checked < max_passive_bars and remaining > 0:
         bar = bars.get(m)
         if bar is None or bar.volume <= 0.0:
             m += 1
             continue
         elapsed_end_ms = (m - start_minute + 1) * 60_000
         if elapsed_end_ms > max_passive_bars * 60_000:
+            escalated_reason = "TIMEOUT"
+            stage2_start_m = m
             break
 
-        last_bar = bar
         last_m = m
 
         # 1) Open gap-through stop precedence.
         if (direction == 1 and bar.open <= stop_price) or (direction == -1 and bar.open >= stop_price):
-            return bar.open * (1.0 - direction * slip), m, stop_gap_reason, True
+            _fill_stop(m, bar.open, stop_gap_reason)
+            stage2_start_m = max_session_minute + 1
+            break
 
-        # 2) Adverse open drift abort (>8bp vs anchor open) -> immediate marketable exit.
+        # 2) Adverse open drift abort (>8bp vs anchor open) -> escalate remaining shares immediately.
         if passive_checked > 0:
             adv_bps = direction * (anchor_open - bar.open) / anchor_open * BPS_SCALE
             if adv_bps > adverse_abort_bps + 1e-12:
-                return bar.open * (1.0 - direction * slip), m, f"{base_reason}_PASSIVE_ABORT", False
+                escalated_reason = "ADVERSE_REVERSAL"
+                stage2_start_m = m
+                break
 
         # 3) Intrabar stop hit BEFORE passive fill.
         if (direction == 1 and bar.low <= stop_price) or (direction == -1 and bar.high >= stop_price):
-            return stop_price * (1.0 - direction * slip), m, stop_reason, True
+            _fill_stop(m, stop_price, stop_reason)
+            stage2_start_m = max_session_minute + 1
+            break
 
-        # 4) Strict trade-through of penny-quantized resting passive limit at bar open.
+        # 4) Strict trade-through of penny-quantized resting passive limit capped by participation rate.
         passive_limit = _quantize_penny(bar.open, "UP" if direction == 1 else "DOWN", tick_usd)
         traded_through = (
             (bar.high >= passive_limit + tick_usd - 1e-12)
@@ -423,20 +470,58 @@ def simulate_passive_first_timed_exit(
             else (bar.low <= passive_limit - tick_usd + 1e-12)
         )
         if traded_through:
-            return passive_limit, m, f"{base_reason}_PASSIVE", False
+            bar_cap = math.floor(bar.volume * bar_participation_cap_rate)
+            if bar_cap > 0:
+                take = min(remaining, bar_cap)
+                remaining -= take
+                filled += take
+                passive_filled += take
+                notional_sum += take * passive_limit
 
         passive_checked += 1
+        stage2_start_m = m + 1
         m += 1
 
-    # Timeout escalation: marketable at next nonzero bar open, else last inspected bar close.
-    for fm in range(last_m + 1, max_session_minute + 1):
-        fb = bars.get(fm)
-        if fb is not None and fb.volume > 0.0:
-            if (direction == 1 and fb.open <= stop_price) or (direction == -1 and fb.open >= stop_price):
-                return fb.open * (1.0 - direction * slip), fm, stop_gap_reason, True
-            return fb.open * (1.0 - direction * slip), fm, f"{base_reason}_PASSIVE_TIMEOUT", False
+    if not stop_triggered and remaining > 0 and escalated_reason == "NONE":
+        escalated_reason = "TIMEOUT"
 
-    return last_bar.close * (1.0 - direction * slip), last_m, f"{base_reason}_PASSIVE_TIMEOUT", False
+    # Phase 2: marketable multi-slice escalation capped by bar_participation_cap_rate per bar.
+    if not stop_triggered and remaining > 0:
+        for fm in range(stage2_start_m, max_session_minute + 1):
+            if remaining <= 0:
+                break
+            fb = bars.get(fm)
+            if fb is None or fb.volume <= 0.0:
+                continue
+            last_m = fm
+            if (direction == 1 and fb.open <= stop_price) or (direction == -1 and fb.open >= stop_price):
+                _fill_stop(fm, fb.open, stop_gap_reason)
+                break
+            bar_cap = math.floor(fb.volume * bar_participation_cap_rate)
+            if bar_cap > 0:
+                take = min(remaining, bar_cap)
+                fill_px = fb.open * (1.0 - direction * slip)
+                remaining -= take
+                filled += take
+                marketable_filled += take
+                notional_sum += take * fill_px
+            if remaining > 0 and (
+                (direction == 1 and fb.low <= stop_price) or (direction == -1 and fb.high >= stop_price)
+            ):
+                _fill_stop(fm, stop_price, stop_reason)
+                break
+
+    if stop_triggered:
+        return _finalize(last_m, final_stop_reason, True)
+    if remaining > 0:
+        return _finalize(last_m, "INCOMPLETE_EXIT", False)
+    if marketable_filled == 0:
+        return _finalize(last_m, f"{base_reason}_PASSIVE", False)
+    if passive_filled > 0:
+        return _finalize(last_m, f"{base_reason}_PASSIVE_PARTIAL", False)
+    if escalated_reason == "ADVERSE_REVERSAL":
+        return _finalize(last_m, f"{base_reason}_PASSIVE_ABORT", False)
+    return _finalize(last_m, f"{base_reason}_PASSIVE_TIMEOUT", False)
 
 
 @dataclass(frozen=True)
@@ -522,6 +607,7 @@ def simulate_compound_outcome(
     *,
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
     fixed_collar_bps: float = 20.0,
+    target_shares: int = 1,
 ) -> tuple[CompoundTradeOutcome | None, str | None]:
     """Strictly causal next-bar-open fill and exit simulator for all W2 ladder rungs."""
     if bars is None:
@@ -566,6 +652,7 @@ def simulate_compound_outcome(
     ratcheted_gap_reason = "TRAIL_STOP_GAP" if cfg.exit_mode == "close_trail_uncapped" else "BE_STOP_GAP"
 
     flip_exit_due = False
+    passive_incomplete = False
     exit_price: float | None = None
     exit_minute = m_ent
     exit_reason = "TIME"
@@ -616,11 +703,16 @@ def simulate_compound_outcome(
                     d_sign,
                     cur_stop,
                     cfg.slippage_bps_per_side,
+                    target_shares=target_shares,
                     base_reason=base_r,
                     is_ratcheted=ratcheted,
                     ratcheted_reason=ratcheted_reason,
                     ratcheted_gap_reason=ratcheted_gap_reason,
                 )
+                if exit_reason == "INCOMPLETE_EXIT":
+                    exit_price = None
+                    passive_incomplete = True
+                    break
                 if is_stop:
                     raw_px = bars[exit_minute].open if "GAP" in exit_reason else cur_stop
                     _record_stop_collar(exit_minute, raw_px, cur_stop)
@@ -696,7 +788,7 @@ def simulate_compound_outcome(
                 if aligned is not None and aligned < cfg.breadth_flip_exit_bps:
                     flip_exit_due = True
 
-    if exit_price is None:
+    if exit_price is None and not passive_incomplete:
         # Never backdate: scan forward up to minute 389 (even when end_min == 385).
         for fm in range(end_min + 1, 390):
             bar = bars.get(fm)
@@ -895,7 +987,9 @@ def replay_compound_portfolio(
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
     exclude_symbol: str | None = None,
     only_direction: int | None = None,
-    outcome_cache: dict[tuple[str, str, int, str, int], tuple[CompoundTradeOutcome | None, str | None]] | None = None,
+    outcome_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] | None = (
+        None
+    ),
 ) -> CompoundReplayResult:
     """Strict two-phase causal portfolio replay supporting all Wave 1 & Wave 2 levers."""
     daily_pnl: dict[str, float] = {}
@@ -979,11 +1073,38 @@ def replay_compound_portfolio(
                     if halted:
                         skip_counts["HALTED_BEFORE_EXEC"] += 1
                         continue
-                    cache_key = (_sd, pe.symbol, pe.entry_minute, pe.proposal.proposal_id, pe.direction)
+                    bars = rth_bars.get((pe.symbol, _sd))
+                    entry_bar = bars.get(pe.entry_minute) if bars is not None else None
+                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
+                    if entry_bar is not None and entry_bar.open > 0.0 and entry_bar.volume > 0.0:
+                        est_fill_in = entry_bar.open * (1.0 + pe.direction * cfg.slippage_bps_per_side / BPS_SCALE)
+                        plan_stop_dec_pre = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
+                        eff_stop_dec_pre = abs(_dec(est_fill_in) - _dec(pe.proposal.stop_price_usd))
+                        sizing_stop_dec_pre = max(plan_stop_dec_pre, eff_stop_dec_pre)
+                        exit_shares = min(
+                            pe.planned_shares,
+                            _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec_pre),
+                            _floor_div_shares(min(pe.trade_notional_cap, pe.notional_usd), est_fill_in),
+                            max_part_shares,
+                        )
+                    else:
+                        exit_shares = pe.planned_shares
+
+                    if cfg.enable_passive_timed_exit and exit_shares < 1:
+                        skip_counts["EXEC_NO_CAPACITY"] += 1
+                        continue
+
+                    cache_key = (
+                        _sd,
+                        pe.symbol,
+                        pe.entry_minute,
+                        pe.proposal.proposal_id,
+                        pe.direction,
+                        exit_shares if cfg.enable_passive_timed_exit else 0,
+                    )
                     if outcome_cache is not None and cache_key in outcome_cache:
                         outcome, skip_reason = outcome_cache[cache_key]
                     else:
-                        bars = rth_bars.get((pe.symbol, _sd))
                         exec_proposal = (
                             pe.proposal
                             if pe.proposal.entry_minute == pe.entry_minute
@@ -994,6 +1115,7 @@ def replay_compound_portfolio(
                             bars,
                             cfg,
                             breadth_by_date_minute=breadth_by_date_minute,
+                            target_shares=max(1, exit_shares),
                         )
                         if outcome_cache is not None:
                             outcome_cache[cache_key] = (outcome, skip_reason)
@@ -1004,7 +1126,6 @@ def replay_compound_portfolio(
                     plan_stop_dec = abs(_dec(pe.proposal.entry_proxy_usd) - _dec(pe.proposal.stop_price_usd))
                     eff_stop_dec = abs(_dec(outcome.fill_price_usd) - _dec(pe.proposal.stop_price_usd))
                     sizing_stop_dec = max(plan_stop_dec, eff_stop_dec)
-                    max_part_shares = math.floor(pe.prior_bar_volume * cfg.max_participation_rate)
                     shares = min(
                         pe.planned_shares,
                         _floor_div_shares(min(pe.trade_risk_budget, pe.risk_usd), sizing_stop_dec),
@@ -1407,8 +1528,8 @@ def _run_compound_loso(
     symbols = sorted({p.symbol for d in eval_dates for p in proposals_by_date.get(d, ())})
     if not symbols:
         return {"symbolsTested": 0, "minSymbol": None, "minTotalUsd": 0.0, "minDailyUsd": 0.0, "minDeltaUsd": 0.0}
-    cand_cache: dict[tuple[str, str, int, str, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
-    ctrl_cache: dict[tuple[str, str, int, str, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
+    cand_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
+    ctrl_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
     totals: dict[str, float] = {}
     deltas: dict[str, float] = {}
     for sym in symbols:
@@ -1429,6 +1550,7 @@ def _run_compound_loso(
             rth_bars,
             _unit_multiplier,
             ctrl_cfg,
+            exclude_symbol=sym,
             outcome_cache=ctrl_cache,
         ).replay
         totals[sym] = rc.total_pnl_usd
@@ -1459,7 +1581,7 @@ def _run_compound_permutation(
     n_draws: int = 1_000,
     seed: int = 42,
 ) -> dict[str, float]:
-    cache: dict[tuple[str, str, int, str, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
+    cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] = {}
     obs = replay_compound_portfolio(
         proposals_by_date,
         eval_dates,
@@ -2089,10 +2211,10 @@ def run_w2_fullstack_study(
             "evScale": last_cal_model.ev_scale,
             "maxMultiplier": last_cal_model.max_multiplier,
             "frozenLastFoldParams": {
-                "means": [round(v, 6) for v in last_cal_model.means],
-                "stds": [round(v, 6) for v in last_cal_model.stds],
-                "weights": [round(v, 6) for v in last_cal_model.weights],
-                "intercept": round(last_cal_model.intercept, 6),
+                "means": [float(v) for v in last_cal_model.means],
+                "stds": [float(v) for v in last_cal_model.stds],
+                "weights": [float(v) for v in last_cal_model.weights],
+                "intercept": float(last_cal_model.intercept),
                 "trainSessions": last_cal_model.train_sessions,
                 "trainExamples": last_cal_model.train_examples,
                 "canonicalHash": last_cal_model.canonical_hash(),
