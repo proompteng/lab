@@ -9,7 +9,7 @@ import {
 } from './validate-production'
 
 const coverageSources = ['preflightHook', 'coverageProbe'] as const
-const optionalPolicyNamespaces = ['tengri', 'relay', 'glitchtip', 'jangar', 'openresearch', 'openresearch-jobs']
+const optionalPolicyNamespaces = ['tengri', 'relay', 'glitchtip', 'jangar', 'openresearch']
 
 function copy(files: ProductionFiles): ProductionFiles {
   return { ...files }

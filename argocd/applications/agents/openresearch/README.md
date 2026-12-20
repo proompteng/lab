@@ -1,6 +1,6 @@
 # Shared OpenResearch
 
-[Open the dashboard](https://openresearch.ide-newton.ts.net/) or [search prior work](https://openresearch.ide-newton.ts.net/research/). The owner enters through Tailscale. The CLI uses OpenResearch v0.2.32. The dashboard stores the working Git project and native run database on a dedicated volume. The separate library stores searchable records on another volume. An experiment in the native database becomes shared when its operator contributes a plan and report.
+[Search prior work](https://openresearch.ide-newton.ts.net/research/). The owner enters through Tailscale. The library stores searchable records on its own volume. AgentRun providers and standalone services use the internal MCP endpoint. The GPU starter is available for validation. This release has no dashboard terminal, job permissions or GPU launches.
 
 ## Work from the last result
 
@@ -23,8 +23,6 @@ Use a project ID per independent line of research. Search the history before all
 
 ## Operator procedures
 
-Only the owner dashboard has a projected job token. It can stage a committed source archive and control Jobs in `openresearch-jobs`. The namespace permits at most two GPU allocations. Turin shares a physical card. Check headroom before assigning even one slot. Jobs receive no Kubernetes token or network access. Treat the shared run environment as visible to every experiment. Keep secrets out of scripts and use no broker credentials. See the [starter](starter/README.md).
-
 The library has no cluster credentials. Use a trusted local shell with the verified cluster context for administrative commands. For example, after inspecting the review artifact for a predictive candidate use
 
 ```sh
@@ -45,6 +43,6 @@ The importer checks input bytes, records immutable snapshots, reads them back an
 
 ## Release and recovery
 
-Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. Verify the dashboard, library, NetworkPolicies and both volumes after Argo CD sync. Check that the owner can reach the dashboard and that other identities get denied. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain the two volumes and both namespaces. Recover each database from a consistent volume snapshot with its sole writer stopped.
+Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. Verify the owner proxy, library, NetworkPolicies and volume after Argo CD sync. Confirm Tailscale access as owner and denial for other identities. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain the volume and namespace. Recover the database from a consistent volume snapshot with its sole writer stopped.
 
-Run `python3 -B -m unittest test_library` and `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU tests use synthetic inputs and strict kubeconform validation. Runtime acceptance requires actual CUDA output.
+Run `python3 -B -m unittest test_library` and `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU tests use synthetic inputs and strict kubeconform validation. The separate owner rollout requires actual CUDA output for acceptance.

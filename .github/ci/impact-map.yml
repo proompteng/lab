@@ -82,7 +82,6 @@ targets:
       - argocd/applications/keycloak/network-policy.yaml
       - argocd/applications/ofz/control-plane/network-policy.yaml
       - argocd/applications/agents/openresearch/access/networkpolicy.yaml
-      - argocd/applications/agents/openresearch/jobs/networkpolicy.yaml
       - argocd/applications/opencode/networkpolicy.yaml
       - argocd/applications/opencode/research.yaml
       - argocd/applications/paperless/network.yaml

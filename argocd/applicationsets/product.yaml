@@ -215,22 +215,6 @@ spec:
                     argocd.argoproj.io/sync-options: Prune=false,Delete=false
                 automation: manual
                 enabled: "true"
-              - name: openresearch-jobs
-                path: argocd/applications/agents/openresearch/jobs
-                namespace: openresearch-jobs
-                targetRevision: kargo/agents
-                annotations:
-                  argocd.argoproj.io/sync-wave: "5"
-                  kargo.akuity.io/authorized-stage: agents-release:agents
-                managedNamespaceMetadata:
-                  labels:
-                    pod-security.kubernetes.io/enforce: restricted
-                    pod-security.kubernetes.io/audit: restricted
-                    pod-security.kubernetes.io/warn: restricted
-                  annotations:
-                    argocd.argoproj.io/sync-options: Prune=false,Delete=false
-                automation: manual
-                enabled: "true"
               - name: atuin
                 path: argocd/applications/agents/atuin
                 namespace: atuin

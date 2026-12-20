@@ -30,7 +30,7 @@ const agentsSafetySelector = {
 const retiredSafetyNamespace = 'bayn'
 const safetyNamespaces = [...trafficNeutralSafetyNamespaces, retiredSafetyNamespace]
 const enforcedNamespaces = ['hermes']
-const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch', 'openresearch-jobs']
+const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch']
 const retiredSafetySelector = {
   'network-policy.proompteng.ai/retired-rollout-policy': retiredSafetyNamespace,
 }
@@ -51,7 +51,6 @@ export const productionPaths = {
   keycloakPolicies: 'argocd/applications/keycloak/network-policy.yaml',
   ofzPolicies: 'argocd/applications/ofz/control-plane/network-policy.yaml',
   researchPolicies: 'argocd/applications/agents/openresearch/access/networkpolicy.yaml',
-  researchJobsPolicies: 'argocd/applications/agents/openresearch/jobs/networkpolicy.yaml',
   opencodePolicies: 'argocd/applications/opencode/networkpolicy.yaml',
   opencodeResearchPolicies: 'argocd/applications/opencode/research.yaml',
   paperlessPolicies: 'argocd/applications/paperless/network.yaml',
@@ -100,7 +99,6 @@ export const reviewedPolicySources = {
   ofz: ['ofzPolicies'],
   opencode: ['opencodePolicies', 'opencodeResearchPolicies', 'kargoSmokePolicies'],
   openresearch: ['researchPolicies'],
-  'openresearch-jobs': ['researchJobsPolicies'],
   paperless: ['paperlessPolicies'],
   pelican: ['pelicanPolicies'],
   proompteng: ['proomptengPolicies', 'platformAdminPolicies', 'kargoSmokePolicies'],
