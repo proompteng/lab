@@ -38,6 +38,7 @@ import {
   type JevExitTarget,
 } from '../jev/exit'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../jev/portfolio'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import {
   compileJevEntry,
   JevAwaitingEvidence,
@@ -94,7 +95,7 @@ import {
   type ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
 import { strictParseOptions } from '../schemas'
-import { currentUtcInstant } from '../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import {
   planTargets,
@@ -337,6 +338,8 @@ type ObservePlannerPreparation = {
 type ObservePlannerOverrides = {
   readonly allocationCapitalMicros?: string
   readonly targetWeights?: RuntimeStrategyDecision['targetWeights']
+  readonly maximumSymbolWeight?: number
+  readonly maximumGrossWeight?: number
   readonly submissionCutoffAt?: string
   readonly entrySizingControl?: ReplayEntrySizingControl
   readonly freshAnchorControl?: ReplayFreshAnchorControl
@@ -686,6 +689,26 @@ export const readObserveDecisionFacts = <R>(
   BrokerRead | R
 > =>
   Effect.gen(function* () {
+    const checkedAt = yield* currentUtcInstant
+    const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
+    if (Date.parse(checkedAt) >= admissionExpiresAt) {
+      yield* Effect.logInfo('Entry admission expired before broker reconciliation; skipping pre-inference reads').pipe(
+        Effect.annotateLogs({
+          cycleId: input.cycle.identity.cycleId,
+          checkedAt,
+          admissionExpiresAt: utcInstantFromEpochMillis(admissionExpiresAt),
+        }),
+      )
+      return yield* new ObserveDecisionAwaitingSignal({
+        message: 'Entry admission expired before reconciliation',
+        readiness: {
+          reason: DecisionReadinessReason.NoEligibleCandidate,
+          message: 'The unused entry lease has expired',
+        },
+        observedAt: checkedAt,
+        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+      })
+    }
     const reconciliation = yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError))
     const evaluatedAt = yield* currentUtcInstant
     yield* Effect.fromResult(
@@ -992,12 +1015,26 @@ const compileObserveStrategyDecision = <R>(
       decision.selectedSymbols.length === 0 &&
       (hasCoHeldPositions ||
         admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
-    )
+    ) {
+      const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
+        ? undefined
+        : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
+      // signal window's inference interval; executionAdvanceDeadline already schedules the
+      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
+      const availableAt =
+        nextWindowDueMs !== undefined &&
+        nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
+        admissionExpiresAt > Date.parse(decision.decidedAt)
+          ? utcInstantFromEpochMillis(admissionExpiresAt)
+          : undefined
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
         readiness: DecisionReadinessReason.NoEligibleCandidate,
+        ...(availableAt === undefined ? {} : { availableAt }),
         entryAbstention: decision,
       })
+    }
     const pricingReconciliation =
       decision.selectedSymbols.length === 0 || input.reconcileForPricing === undefined
         ? undefined
@@ -1203,6 +1240,10 @@ export const prepareObservePlanner = <R>(
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
             ...commonPlannerInput,
+            ...(overrides.maximumSymbolWeight === undefined
+              ? {}
+              : { maximumSymbolWeight: overrides.maximumSymbolWeight }),
+            ...(overrides.maximumGrossWeight === undefined ? {} : { maximumGrossWeight: overrides.maximumGrossWeight }),
             referencePrices: boundPrices.success,
             precision: {
               quantityIncrementAtoms: input.executionModel.precision.quantityIncrementAtoms,
@@ -1585,9 +1626,25 @@ export function buildStrategyCycleDecision<R>(
         })
       }
     }
+    const weightValues = Object.values(planningTargetWeights)
+    const maxAbsPlanningWeight = weightValues.reduce((max, weight) => Math.max(max, Math.abs(weight)), 0)
+    const grossPlanningWeight = weightValues.reduce((sum, weight) => sum + Math.abs(weight), 0)
+    const leveragedBounds =
+      (maxAbsPlanningWeight > 1 || grossPlanningWeight > 1 + 1e-12) &&
+      input.strategy.definition.name === 'jev' &&
+      input.strategy.definition.holdingPeriod === 'INTRADAY'
+        ? (() => {
+            const protocol = strategyTradingProtocol(input.strategy)
+            return {
+              ...(protocol.maximumSymbolWeight > 1 ? { maximumSymbolWeight: protocol.maximumSymbolWeight } : {}),
+              ...(protocol.maximumGrossWeight > 1 ? { maximumGrossWeight: protocol.maximumGrossWeight } : {}),
+            }
+          })()
+        : {}
     const plannerPreparation = yield* Effect.fromResult(
       prepareObservePlanner(input, facts, compiled, {
         targetWeights: planningTargetWeights,
+        ...leveragedBounds,
         ...(allocationCapitalMicros === undefined
           ? {}
           : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
