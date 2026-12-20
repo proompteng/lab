@@ -33,12 +33,17 @@ import {
   intradayAlphaBenchmarkSymbol,
   intradayAlphaCandidateSymbols,
   intradayAlphaNoiseAreaSymbols,
+  intradayAlphaV4CandidateSymbols,
   intradayAlphaEquityMarketProfile,
 } from './policy'
 import { resolveAlphaRegularSession } from './signals'
 
 export const IntradayAlphaObservationSchema = Schema.Struct({
-  schemaVersion: Schema.Literals(['bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3']),
+  schemaVersion: Schema.Literals([
+    'bayn.intraday-alpha-observation.v2',
+    'bayn.intraday-alpha-observation.v3',
+    'bayn.intraday-alpha-observation.v4',
+  ]),
   cycleId: Sha256Schema,
   authorityGenerationHash: Sha256Schema,
   observedAt: UtcInstantSchema,
@@ -54,7 +59,8 @@ export const isIntradayAlphaObservation = (payload: {
   readonly schemaVersion: string
 }): payload is IntradayAlphaObservation =>
   payload.schemaVersion === 'bayn.intraday-alpha-observation.v2' ||
-  payload.schemaVersion === 'bayn.intraday-alpha-observation.v3'
+  payload.schemaVersion === 'bayn.intraday-alpha-observation.v3' ||
+  payload.schemaVersion === 'bayn.intraday-alpha-observation.v4'
 
 const fail = (message: string, cause?: unknown) =>
   Result.fail(new JevContractError({ message, ...(cause === undefined ? {} : { cause }) }))
@@ -126,7 +132,12 @@ const verifyAlphaObservation = (observation: IntradayAlphaObservation, snapshot:
         !ordered(observation.rows.trades, snapshot.trades))
     )
       return yield* fail('Pure ETF observation rows must match the canonical market cut order')
-    const expectedCandidates = pureEtf ? intradayAlphaNoiseAreaSymbols : intradayAlphaCandidateSymbols
+    const expectedCandidates =
+      observation.schemaVersion === 'bayn.intraday-alpha-observation.v4'
+        ? intradayAlphaV4CandidateSymbols
+        : pureEtf
+          ? intradayAlphaNoiseAreaSymbols
+          : intradayAlphaCandidateSymbols
     if (
       pureEtf &&
       (trailingBaseline.lookbackSessions !== 14 ||

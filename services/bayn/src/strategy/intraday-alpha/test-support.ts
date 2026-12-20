@@ -36,6 +36,7 @@ import {
   intradayAlphaEquityMarketProfile,
   makeIntradayAlphaPolicy,
   makePureEtfPolicy,
+  type IntradayAlphaPolicy,
 } from './policy'
 import { makeIntradayAlphaEntryQuery } from './runtime'
 
@@ -165,11 +166,12 @@ export const makeAlphaStreamingSnapshot = (input: {
   readonly quoteBidSize?: number
   readonly quoteAskSize?: number
   readonly pureEtf?: boolean
+  readonly policy?: IntradayAlphaPolicy
   readonly prematureSymbol?: string
   readonly nanosecondOpeningBarTimestamp?: boolean
   readonly snapshotCalendar?: typeof calendar
 }) => {
-  const activePolicy = input.pureEtf === true ? makePureEtfPolicy(protocol) : policy
+  const activePolicy = input.policy ?? (input.pureEtf === true ? makePureEtfPolicy(protocol) : policy)
   const effectiveCalendar = input.snapshotCalendar ?? calendar
   const session = effectiveCalendar.providerSessions[0]
   if (session === undefined) throw new Error('Expected a fixture session')

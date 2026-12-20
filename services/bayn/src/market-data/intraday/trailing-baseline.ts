@@ -26,6 +26,7 @@ export const pureEtfCheckpointMinutes = Object.freeze([30, 60, 90, 120, 150, 180
 export const SymbolTrailingBaselineSchema = Schema.Struct({
   priorSessions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
   prevClose: Schema.Finite.check(Schema.isGreaterThan(0)),
+  prev2Close: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
   atr14Ratio: Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(0.5)),
   sessionVolatility: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
   avgSwingByCheckpoint: Schema.optionalKey(
@@ -87,6 +88,7 @@ export interface TrailingBaselineQuery {
   readonly lookbackSessions: number
   readonly minimumSessions: number
   readonly checkpointMinutesFromOpen?: readonly number[]
+  readonly includePrev2Close?: true
   readonly sourceContract: TrailingBaselineSourceContract
 }
 
@@ -109,31 +111,32 @@ export class TrailingBaselineInsufficientCoverage extends Data.TaggedError('Trai
 }> {}
 
 /** Preparation readiness only; regular-session signals retain their existing per-symbol exclusions. */
-export const trailingBaselineCoversQuery = (query: TrailingBaselineQuery, baseline: IntradayAlphaTrailingBaseline) =>
-  query.symbols.every((symbol) => {
-    const value = baseline.symbols[symbol]
-    return (
-      value !== undefined &&
-      value.priorSessions >= query.minimumSessions &&
-      Number.isFinite(value.prevClose) &&
-      value.prevClose > 0 &&
-      Number.isFinite(value.atr14Ratio) &&
-      value.atr14Ratio > 0 &&
-      value.atr14Ratio <= 0.5 &&
-      (query.checkpointMinutesFromOpen === undefined || value.sessionVolatility !== undefined)
-    )
-  }) &&
-  query.noiseAreaSymbols.every((symbol) =>
-    (query.checkpointMinutesFromOpen ?? noiseAreaCheckpointMinutes).every((minute) => {
-      const swing = baseline.symbols[symbol]?.avgSwingByCheckpoint?.[String(minute)]
+export const trailingBaselineCoversQuery = (query: TrailingBaselineQuery, baseline: IntradayAlphaTrailingBaseline) => {
+  const strictPureEtf = query.checkpointMinutesFromOpen !== undefined && query.includePrev2Close !== true
+  return (
+    query.symbols.every((symbol) => {
+      const value = baseline.symbols[symbol]
       return (
-        swing !== undefined &&
-        Number.isFinite(swing) &&
-        (query.checkpointMinutesFromOpen === undefined ? swing > 0 : swing >= 0) &&
-        swing <= 0.5
+        value !== undefined &&
+        value.priorSessions >= query.minimumSessions &&
+        Number.isFinite(value.prevClose) &&
+        value.prevClose > 0 &&
+        (query.includePrev2Close !== true ||
+          (value.prev2Close !== undefined && Number.isFinite(value.prev2Close) && value.prev2Close > 0)) &&
+        Number.isFinite(value.atr14Ratio) &&
+        value.atr14Ratio > 0 &&
+        value.atr14Ratio <= 0.5 &&
+        (!strictPureEtf || value.sessionVolatility !== undefined)
       )
-    }),
+    }) &&
+    query.noiseAreaSymbols.every((symbol) =>
+      (query.checkpointMinutesFromOpen ?? noiseAreaCheckpointMinutes).every((minute) => {
+        const swing = baseline.symbols[symbol]?.avgSwingByCheckpoint?.[String(minute)]
+        return swing !== undefined && Number.isFinite(swing) && (strictPureEtf ? swing >= 0 : swing > 0) && swing <= 0.5
+      }),
+    )
   )
+}
 
 export interface IntradayTrailingBaselineService {
   readonly load: (query: TrailingBaselineQuery) => Effect.Effect<IntradayAlphaTrailingBaseline, OperationalError>
@@ -166,12 +169,13 @@ export const buildTrailingBaseline = (input: {
   readonly lookbackSessions: number
   readonly minimumSessions: number
   readonly checkpointMinutesFromOpen?: readonly number[]
+  readonly includePrev2Close?: true
   readonly historySessions?: typeof MarketCalendarObservationSchema.fields.sessions.Type
   readonly dailyRows: readonly PriorSessionDailySummary[]
   readonly checkpointRows: readonly PriorSessionCheckpointSummary[]
 }): Result.Result<IntradayAlphaTrailingBaseline, OperationalError> => {
   const { sessionDate, lookbackSessions, minimumSessions, historySessions } = input
-  const pureEtf = input.checkpointMinutesFromOpen !== undefined
+  const pureEtf = input.checkpointMinutesFromOpen !== undefined && input.includePrev2Close !== true
   const history = historySessions ?? []
   const sessions = new Map(
     history.map((session) => [session.date, (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000]),
@@ -282,7 +286,9 @@ export const buildTrailingBaseline = (input: {
       ? Math.sqrt(returns.reduce((sum, value) => sum + (value - meanReturn) ** 2, 0) / (returns.length - 1))
       : undefined
     const prevClose = round6(latest.close)
-    if (atr14Ratio <= 0 || atr14Ratio > 0.5 || prevClose <= 0) continue
+    const prior2 = input.includePrev2Close === true && window.length >= 2 ? window.at(-2) : undefined
+    const prev2Close = prior2 === undefined ? undefined : round6(prior2.close)
+    if (atr14Ratio <= 0 || atr14Ratio > 0.5 || prevClose <= 0 || (prev2Close !== undefined && prev2Close <= 0)) continue
 
     let avgSwingByCheckpoint: Record<string, number> | undefined
     if (noiseSet.has(symbol)) {
@@ -317,6 +323,7 @@ export const buildTrailingBaseline = (input: {
     symbolBaselines[symbol] = {
       priorSessions: Math.min(lookbackSessions, trRatios.length),
       prevClose,
+      ...(prev2Close === undefined ? {} : { prev2Close }),
       atr14Ratio,
       ...(sessionVolatility === undefined ? {} : { sessionVolatility }),
       ...(avgSwingByCheckpoint === undefined ? {} : { avgSwingByCheckpoint }),
@@ -405,7 +412,7 @@ export const makeClickhouseTrailingBaseline = (
       const sortedSymbols = [...new Set(query.symbols)].sort()
       const sortedNoise = [...new Set(query.noiseAreaSymbols)].sort()
       const { provider, feed, sourceTopic, universeId } = query.sourceContract
-      const cacheKey = `${query.sessionDate}|${query.lookbackSessions}|${query.minimumSessions}|${provider}|${feed}|${sourceTopic}|${universeId ?? ''}|${sortedSymbols.join(',')}|${sortedNoise.join(',')}|${query.checkpointMinutesFromOpen?.join(',') ?? ''}`
+      const cacheKey = `${query.sessionDate}|${query.lookbackSessions}|${query.minimumSessions}|${provider}|${feed}|${sourceTopic}|${universeId ?? ''}|${sortedSymbols.join(',')}|${sortedNoise.join(',')}|${query.checkpointMinutesFromOpen?.join(',') ?? ''}|${query.includePrev2Close === true ? '1' : '0'}`
       const cached = cache.get(cacheKey)
       if (cached !== undefined) {
         if (
@@ -425,7 +432,7 @@ export const makeClickhouseTrailingBaseline = (
         })
       const startedAt = yield* currentUtcInstant
 
-      const pureEtf = query.checkpointMinutesFromOpen !== undefined
+      const pureEtf = query.checkpointMinutesFromOpen !== undefined && query.includePrev2Close !== true
       const historySessions =
         pureEtf && preparationWindow?.loadHistorySessions !== undefined
           ? yield* preparationWindow.loadHistorySessions
@@ -660,6 +667,7 @@ export const makeClickhouseTrailingBaseline = (
         ...(query.checkpointMinutesFromOpen === undefined
           ? {}
           : { checkpointMinutesFromOpen: query.checkpointMinutesFromOpen }),
+        ...(query.includePrev2Close === true ? { includePrev2Close: true as const } : {}),
         ...(historySessions === undefined ? {} : { historySessions }),
         dailyRows,
         checkpointRows,
@@ -691,6 +699,7 @@ export const makeClickhouseTrailingBaseline = (
           ...(query.checkpointMinutesFromOpen === undefined
             ? {}
             : { checkpointMinutesFromOpen: pureEtfCheckpointMinutes }),
+          ...(query.includePrev2Close === true ? { includePrev2Close: true as const } : {}),
           sourceContract: { provider, feed, sourceTopic, universeId },
         },
         startedAt,

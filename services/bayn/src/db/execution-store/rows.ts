@@ -247,6 +247,7 @@ export const AuthorityGenerationRow = Schema.Struct({
       'bayn.intraday-alpha-policy.v1',
       'bayn.intraday-alpha-policy.v2',
       'bayn.intraday-alpha-policy.v3',
+      'bayn.intraday-alpha-policy.v4',
     ]),
   ),
   account_id: Schema.NullOr(NonEmptyString),
