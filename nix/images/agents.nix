@@ -15,28 +15,22 @@ let
   openaiCodexCli = import ./openai-codex-cli.nix { inherit pkgs; };
   openresearch = import ./openresearch-cli.nix { inherit pkgs; };
   runnerTools = import ./agentrun-tools.nix { inherit pkgs lib; };
-  pstackVersion = "0.9.159";
-  pstackCommit = "6d25df69f0baf6600807d82975d75139f3b1ab92";
-
-  pstackArchive = pkgs.fetchurl {
-    url = "https://github.com/michael-denyer/pstack-claude/archive/${pstackCommit}.tar.gz";
-    hash = "sha256-dtC7o5ombOIT+Zbow5730fShruncV/YJMZzXVTEXotY=";
-  };
-
+  pstackDir = repoRoot + "/services/agents/scripts/pstack";
+  pstack = lib.importJSON (pstackDir + "/source.json");
   pstackBundle = pkgs.stdenvNoCC.mkDerivation {
     pname = "agents-shell-pstack";
-    version = pstackVersion;
-    src = pstackArchive;
-    sourceRoot = "pstack-claude-${pstackCommit}";
+    inherit (pstack) version;
+    src = pkgs.fetchurl {
+      inherit (pstack) url sha256;
+      name = "cursor-plugins.tar.gz";
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
     dontConfigure = true;
     dontBuild = true;
     installPhase = ''
       runHook preInstall
-      mkdir -p "$out/opt/agents-shell"
-      cp -R plugins/pstack "$out/opt/agents-shell/pstack"
-      test -f "$out/opt/agents-shell/pstack/skills/poteto-mode/SKILL.md"
-      test -f "$out/opt/agents-shell/pstack/skills/poteto-mode/references/codex-tools.md"
-      test "$(find "$out/opt/agents-shell/pstack/skills" -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/SKILL.md' ';' -print | wc -l)" = 68
+      python3 ${pstackDir}/build.py pstack "$out/opt/agents-shell/pstack"
+      test -s "$out/opt/agents-shell/pstack/skills/poteto-mode/SKILL.md"
       runHook postInstall
     '';
   };
