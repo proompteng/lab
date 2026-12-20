@@ -19,6 +19,7 @@ from bayn_research.jev.afternoon_power_hour import (
     SessionTape,
     bootstrap_daily_mean,
     bootstrap_paired_delta,
+    build_evaluation_report,
     calculate_q4_2026_equity_fees,
     load_jevdata_bundle,
     resolve_session_window,
@@ -26,7 +27,6 @@ from bayn_research.jev.afternoon_power_hour import (
     select_power_hour_targets,
     simulate_bundle,
     simulate_session,
-    simulate_v52_morning_signals,
 )
 
 _SYMS = ("AAPL", "AMD", "AMZN", "AVGO", "COHR", "GOOGL", "INTC", "META", "MRVL", "MSFT", "MU", "NFLX", "NVDA", "TSLA")
@@ -57,7 +57,7 @@ def _make_divergent_session(
     *,
     date: str = "2026-11-10",
     session_minutes: int = 390,
-    opening_equity: float = 92_905.77,
+    opening_equity: float = 95_000.0,
     volume: float = 10_000.0,
 ) -> SessionTape:
     """Create a session where winners/losers are cleanly separated before entry."""
@@ -129,14 +129,17 @@ def test_zero_volume_entry_bar_and_downward_participation_cap() -> None:
     # Zero volume on entry bar -> skipped.
     b0 = sip_copy[low_sym][330]
     sip_copy[low_sym][330] = replace(b0, volume=0.0)
-    # Thin entry bar (40 shares -> 25% cap = 10 shares).
-    b1 = sip_copy[high_sym][330]
-    sip_copy[high_sym][330] = replace(b1, volume=40.0)
+    # A thin completed bar caps the order even if the entry minute later trades heavily.
+    b1 = sip_copy[high_sym][329]
+    sip_copy[high_sym][329] = replace(b1, volume=40.0)
 
     res = simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
     by_sym = {leg.symbol: leg for leg in res.legs}
     assert low_sym not in by_sym
     assert by_sym[high_sym].shares == 10
+    sip_copy[high_sym][330] = replace(sip_copy[high_sym][330], volume=20.0)
+    again = simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
+    assert again.legs == res.legs
 
 
 def test_early_close_stand_down_and_relative_scheduling() -> None:
@@ -206,7 +209,7 @@ def test_effective_dated_fees_match_fees_ts_and_additive_frontier() -> None:
 
 
 def test_execution_price_notional_cap_enforced_when_sip_exceeds_iex() -> None:
-    session = _make_divergent_session(opening_equity=92_905.77, volume=50_000.0)
+    session = _make_divergent_session(opening_equity=95_000.0, volume=50_000.0)
     history = _uniform_history()
     # Inflate SIP prices 10% above IEX from entry minute onward.
     sip_inflated = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
@@ -239,42 +242,6 @@ def test_missing_flatten_bar_never_backdates_exit() -> None:
         simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
 
 
-def test_morning_short_rejects_zero_or_missing_bid_depth() -> None:
-    session = _make_divergent_session(date="2026-11-24", volume=50_000.0)
-    # Row with zero displayed bid depth must be rejected.
-    row_zero = [
-        "2026-11-24",
-        60.0,
-        "NVDA",
-        -1,
-        "RESISTANCE_REJECTION",
-        100.0,
-        100.5,
-        99.0,
-        2.0,
-        0.0,
-        0.9,
-        0.9,
-        "UNKNOWN",
-        1.5,
-        0.0,
-        "v44",
-        100.0,
-        100.0,
-        92_905.77,
-        92_905.77,
-        [],
-    ]
-    res_zero = simulate_v52_morning_signals({"2026-11-24": session}, [row_zero])
-    assert res_zero["2026-11-24"] == 0.0
-
-    # Row with sufficient displayed bid depth is admitted and produces non-zero P&L.
-    row_ok = list(row_zero)
-    row_ok[14] = 5_000.0
-    res_ok = simulate_v52_morning_signals({"2026-11-24": session}, [row_ok])
-    assert res_ok["2026-11-24"] != 0.0
-
-
 def test_scheduled_session_minutes_ignores_missing_final_bar(tmp_path: Path) -> None:
     assert scheduled_nyse_session_minutes("2026-11-27") == 210
     assert scheduled_nyse_session_minutes("2026-12-24") == 210
@@ -286,13 +253,13 @@ def test_scheduled_session_minutes_ignores_missing_final_bar(tmp_path: Path) -> 
     bars_389 = {str(m): [100.0, 100.1, 99.9, 100.0, 1000.0] for m in range(389)}
     (tmp_path / "iex" / "2026-12-11.json").write_text(json.dumps({"NVDA": bars_389}), encoding="utf-8")
     (tmp_path / "sip" / "2026-12-11.json").write_text(json.dumps({"NVDA": bars_389}), encoding="utf-8")
-    tapes, _, _ = load_jevdata_bundle(tmp_path)
+    tapes = load_jevdata_bundle(tmp_path)
     assert len(tapes) == 1
     assert tapes[0].session_minutes == 390
 
 
 def test_risk_policy_v6_bounds_and_cluster_neutral() -> None:
-    session = _make_divergent_session(opening_equity=92_905.77, volume=50_000.0)
+    session = _make_divergent_session(opening_equity=95_000.0, volume=50_000.0)
     history = _uniform_history()
 
     res_v6 = simulate_session(session, history, POWER_HOUR_V6_SCALE_POLICY)
@@ -340,3 +307,26 @@ def test_non_overlap_invariant_with_v52_morning_cutoff() -> None:
     ph_entry_minute, _ = resolve_session_window(390, POWER_HOUR_V52_SCALE_POLICY) or (0, 0)
     assert ph_entry_minute == 330
     assert ph_entry_minute > v52_morning_latest_exit_minute
+
+
+def test_account_delta_requires_all_and_only_replayed_dates(tmp_path: Path) -> None:
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sip").mkdir()
+    for day in ("2026-12-10", "2026-12-11"):
+        (tmp_path / "sip" / f"{day}.json").write_text("{}")
+        (tmp_path / "iex" / f"{day}.json").write_text("{}")
+    meta = {"2026-12-09": [100000, -10000], "2026-12-10": [90000, 0], "2026-12-11": [90000, None]}
+    path = tmp_path / "sessions.json"
+    path.write_text(json.dumps(meta))
+    incomplete = build_evaluation_report(load_jevdata_bundle(tmp_path), dev_end=None)
+    assert incomplete["matched_recorded_dates"] == 1
+    assert incomplete["recorded_paper_net_usd"] is None
+    assert incomplete["delta_vs_recorded_paper"] is None
+
+    meta["2026-12-11"][1] = 12
+    path.write_text(json.dumps(meta))
+    matched = build_evaluation_report(load_jevdata_bundle(tmp_path), dev_end=None)
+    assert matched["matched_recorded_dates"] == 2
+    assert matched["recorded_paper_net_usd"] == 12
+    assert matched["delta_vs_recorded_paper"]["ph_v52_150x_2bp"] == -12
+    assert "combined_v52_am_plus_power_hour" not in matched

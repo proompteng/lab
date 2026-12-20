@@ -44,10 +44,9 @@ V52_SINGLE_NAME_EQUITIES: tuple[str, ...] = (
 SEMICONDUCTOR_CLUSTER: tuple[str, ...] = ("AMD", "AVGO", "COHR", "INTC", "MRVL", "MU", "NVDA")
 MEGACAP_TECH_CLUSTER: tuple[str, ...] = ("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NFLX", "TSLA")
 
-DEFAULT_ACCOUNT_EQUITY_USD = 92_905.77
+DEFAULT_ACCOUNT_EQUITY_USD = 100_000.0
 _BPS_SCALE = 10_000.0
 _TRADING_DAYS_PER_YEAR = 252.0
-_EXCLUDED_SETUPS = frozenset({"BASE_BREAKDOWN", "ORB30_BREAKDOWN_SHORT"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +74,7 @@ class PowerHourPolicy:
     protective_stop_bps: float | None = 250.0
     prior_volume_participation_cap: float = 0.15
     prior_volume_lookback_minutes: int = 5
-    entry_bar_volume_cap: float = 0.25
+    last_completed_bar_volume_cap: float = 0.25
     slippage_bps_per_side: float = 2.0
     entry_delay_minutes: int = 0
 
@@ -121,8 +120,8 @@ class PowerHourPolicy:
             raise ValueError("prior_volume_participation_cap must be in (0, 1]")
         if self.prior_volume_lookback_minutes < 1:
             raise ValueError("prior_volume_lookback_minutes must be >= 1")
-        if not (0.0 < self.entry_bar_volume_cap <= 1.0):
-            raise ValueError("entry_bar_volume_cap must be in (0, 1]")
+        if not (0.0 < self.last_completed_bar_volume_cap <= 1.0):
+            raise ValueError("last_completed_bar_volume_cap must be in (0, 1]")
         if not math.isfinite(self.slippage_bps_per_side) or self.slippage_bps_per_side < 0.0:
             raise ValueError("slippage_bps_per_side must be finite and non-negative")
         if self.entry_delay_minutes < 0:
@@ -173,7 +172,7 @@ class SessionTape:
 
     date: str
     opening_equity: float
-    recorded_pnl: float
+    recorded_pnl: float | None
     session_minutes: int
     iex_bars: Mapping[str, Mapping[int, Bar1m]]
     sip_bars: Mapping[str, Mapping[int, Bar1m]]
@@ -564,7 +563,12 @@ def simulate_session(
         remaining_gross = max(0.0, target_gross - gross_used)
         leg_cap_usd = min(target.target_notional, max_leg_usd, remaining_gross)
         exec_cap_shares = int(leg_cap_usd // entry_price)
-        shares = min(target.planned_shares, int(entry_bar.volume * policy.entry_bar_volume_cap), exec_cap_shares)
+        # Execution may reduce an order for price drift. Its volume budget is known before the fill.
+        prior_bar = bars.get(exec_entry_minute - 1)
+        if prior_bar is None or not math.isfinite(prior_bar.volume) or prior_bar.volume <= 0:
+            continue
+        prior_cap = int(prior_bar.volume * policy.last_completed_bar_volume_cap)
+        shares = min(target.planned_shares, prior_cap, exec_cap_shares)
         if shares <= 0:
             continue
 
@@ -828,165 +832,6 @@ def simulate_bundle(sessions: Sequence[SessionTape], policy: PowerHourPolicy) ->
     return summarize_results(results, policy.policy_hash())
 
 
-def simulate_v52_morning_signals(
-    sessions_by_date: Mapping[str, SessionTape],
-    signals_rows: Sequence[Sequence[Any]],
-    *,
-    max_entry_minute: int = 150,
-    slippage_bps: float = 2.0,
-) -> dict[str, float]:
-    """Stateful causal replay of historical Jev proposals under v52 morning rules.
-
-    Enforces 4 slots, 50% max symbol weight, 45bp risk budget, 150% gross, 100% net,
-    15m post-stop same-symbol same-side cooldown, BE20 ratchet, 1.5x target extension,
-    45m max hold, v52 structural alpha filters, and short 90% displayed bid-depth gate.
-    """
-    by_date: dict[str, list[Sequence[Any]]] = defaultdict(list)
-    for row in signals_rows:
-        by_date[str(row[0])].append(row)
-
-    slip = slippage_bps / _BPS_SCALE
-    daily_pnl: dict[str, float] = {}
-    for date_str, session in sorted(sessions_by_date.items()):
-        daily_pnl[date_str] = 0.0
-        if session.session_minutes < 390:
-            # v52 240-minute pre-close cutoff blocks all entries on 210m early closes.
-            continue
-        flatten_m = session.session_minutes - 6
-        day_rows = sorted(by_date.get(date_str, []), key=lambda r: (float(r[1]), str(r[2])))
-        eq = session.opening_equity
-        open_pos: list[tuple[int, str, int, float]] = []
-        cooldown: dict[tuple[str, int], int] = {}
-        pnl_sum = 0.0
-        sell_notional_micros = 0
-        total_shares_both_sides = 0
-        sell_order_shares: list[int] = []
-
-        for r in day_rows:
-            mins = float(r[1])
-            if mins >= max_entry_minute:
-                continue
-            sym = str(r[2])
-            side = int(r[3])
-            setup = str(r[4])
-            ref = float(r[5])
-            stop = float(r[6])
-            tgt = float(r[7])
-            mod_rr = float(r[8])
-            bid_sh = float(r[14]) if r[14] is not None else 0.0
-
-            if setup in _EXCLUDED_SETUPS or ref <= 0.0:
-                continue
-            stop_dist = abs(ref - stop)
-            tgt_dist = abs(tgt - ref)
-            stop_bps = stop_dist / ref * _BPS_SCALE
-            tgt_bps = tgt_dist / ref * _BPS_SCALE
-            if tgt_bps < 10.0 or (0.25 <= mod_rr < 0.50) or (stop_bps >= 75.0 and mod_rr < 0.50):
-                continue
-
-            entry_m = int(mins) + 1
-            if entry_m > flatten_m:
-                continue
-            open_pos = [p for p in open_pos if p[0] >= entry_m]
-            if len(open_pos) >= 4 or any(p[1] == sym for p in open_pos):
-                continue
-            if cooldown.get((sym, side), -1) > entry_m:
-                continue
-
-            bars = session.sip_bars.get(sym)
-            if not bars:
-                continue
-            eb = bars.get(entry_m)
-            if eb is None or not math.isfinite(eb.open) or eb.open <= 0.0 or eb.volume <= 0.0:
-                continue
-            if stop_dist <= 0.0 or tgt_dist <= 0.0:
-                continue
-
-            notional = min(eq * 0.50, eq * 0.0045 / (stop_dist / ref))
-            cur_gross = sum(p[3] for p in open_pos)
-            cur_net = sum(p[2] * p[3] for p in open_pos)
-            if cur_gross + notional > eq * 1.50:
-                notional = max(0.0, eq * 1.50 - cur_gross)
-            if abs(cur_net + side * notional) > eq * 1.00:
-                continue
-
-            entry_px = eb.open * (1.0 + side * slip)
-            if not math.isfinite(entry_px) or entry_px <= 0.0:
-                continue
-            prior_vol = _prior_average_volume(session, sym, entry_m - 1, 5)
-            exec_cap_shares = int(min(eq * 0.50, max(0.0, eq * 1.50 - cur_gross)) // entry_px)
-            shares = min(int(notional // ref), int(prior_vol * 0.15), int(eb.volume * 0.25), exec_cap_shares)
-            if shares <= 0 or abs(cur_net + side * shares * entry_px) > eq * 1.00:
-                continue
-            # Matches alpha-gates.ts::evaluateShortDisplayedBidDepthGate: reject nonpositive/missing depth.
-            if side == -1 and (not math.isfinite(bid_sh) or bid_sh <= 0.0 or bid_sh * 10_000 < shares * 9_000):
-                continue
-
-            cur_stop = entry_px - side * stop_dist
-            eff_tgt = entry_px + side * (tgt_dist * 1.5)
-            deadline_m = min(entry_m + 44, flatten_m)
-            peak = entry_px
-            exit_px: float | None = None
-            exit_m = deadline_m
-            stopped = False
-
-            for m in range(entry_m, deadline_m + 1):
-                bar = bars.get(m)
-                if bar is None or not math.isfinite(bar.open):
-                    continue
-                if (side == 1 and bar.open <= cur_stop) or (side == -1 and bar.open >= cur_stop):
-                    exit_px = bar.open * (1.0 - side * slip)
-                    exit_m = m
-                    stopped = True
-                    break
-                if (side == 1 and bar.low <= cur_stop) or (side == -1 and bar.high >= cur_stop):
-                    exit_px = cur_stop * (1.0 - side * slip)
-                    exit_m = m
-                    stopped = True
-                    break
-                if (side == 1 and bar.high >= eff_tgt) or (side == -1 and bar.low <= eff_tgt):
-                    exit_px = eff_tgt
-                    exit_m = m
-                    break
-                peak = max(peak, bar.high) if side == 1 else min(peak, bar.low)
-                if side * (peak - entry_px) / entry_px * _BPS_SCALE >= 20.0:
-                    cur_stop = max(cur_stop, entry_px) if side == 1 else min(cur_stop, entry_px)
-
-            if exit_px is None:
-                # Causal flatten: try deadline_m, else strictly forward to session close (never backdate).
-                for xm in range(deadline_m, session.session_minutes):
-                    bar = bars.get(xm)
-                    if bar is not None and math.isfinite(bar.close) and bar.close > 0.0:
-                        exit_px = bar.close * (1.0 - side * slip)
-                        exit_m = xm
-                        break
-                if exit_px is None:
-                    raise ValueError(f"Missing flatten bar for {sym} on {date_str} at/after minute {deadline_m}")
-
-            sell_notional = (entry_px if side == -1 else exit_px) * shares
-            pnl_sum += side * (exit_px - entry_px) * shares
-            sell_notional_micros += round(sell_notional * MICROS_PER_DOLLAR)
-            total_shares_both_sides += 2 * shares
-            sell_order_shares.append(shares)
-            open_pos.append((exit_m, sym, side, shares * entry_px))
-            if stopped:
-                cooldown[(sym, side)] = exit_m + 15
-
-        if sell_order_shares:
-            session_fees = (
-                calculate_session_fees_micros(
-                    session_date=date_str,
-                    sell_notional_micros=sell_notional_micros,
-                    total_shares_both_sides=total_shares_both_sides,
-                    sell_order_shares=sell_order_shares,
-                )["total_micros"]
-                / MICROS_PER_DOLLAR
-            )
-            pnl_sum -= session_fees
-        daily_pnl[date_str] = pnl_sum
-    return daily_pnl
-
-
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     idx = (len(sorted_vals) - 1) * q
     lo = math.floor(idx)
@@ -1054,14 +899,14 @@ def load_jevdata_bundle(
     *,
     default_equity: float = DEFAULT_ACCOUNT_EQUITY_USD,
     session_minutes_by_date: Mapping[str, int] | None = None,
-) -> tuple[list[SessionTape], dict[str, tuple[float, float]], list[list[Any]]]:
-    """Load private ``/tmp/jevdata`` directory into typed ``SessionTape`` objects."""
+) -> list[SessionTape]:
+    """Load market sessions with optional account returns from the same dates."""
     sessions_path = data_dir / "sessions.json"
-    sessions_meta: dict[str, tuple[float, float]] = {}
+    sessions_meta: dict[str, tuple[float, float | None]] = {}
     if sessions_path.exists():
         raw_meta = json.loads(sessions_path.read_text(encoding="utf-8"))
         for d, pair in raw_meta.items():
-            sessions_meta[str(d)] = (float(pair[0]), float(pair[1]))
+            sessions_meta[str(d)] = (float(pair[0]), None if pair[1] is None else float(pair[1]))
 
     iex_dir = data_dir / "iex"
     sip_dir = data_dir / "sip"
@@ -1074,7 +919,7 @@ def load_jevdata_bundle(
         sip_raw = json.loads(sip_path.read_text(encoding="utf-8")) if sip_path.exists() else {}
         iex_bars, _ = _parse_bar_map(iex_raw)
         sip_bars, _ = _parse_bar_map(sip_raw)
-        eq, rec_pnl = sessions_meta.get(d, (default_equity, 0.0))
+        eq, rec_pnl = sessions_meta.get(d, (default_equity, None))
         sess_mins = (
             session_minutes_by_date[d]
             if session_minutes_by_date is not None and d in session_minutes_by_date
@@ -1091,11 +936,7 @@ def load_jevdata_bundle(
             )
         )
 
-    signals_path = data_dir / "signals.json"
-    signals_rows: list[list[Any]] = []
-    if signals_path.exists():
-        signals_rows = json.loads(signals_path.read_text(encoding="utf-8"))
-    return tapes, sessions_meta, signals_rows
+    return tapes
 
 
 def _compact_summary(summary: ReplaySummary, *, include_breakdowns: bool = False) -> dict[str, Any]:
@@ -1133,8 +974,6 @@ def _compact_summary(summary: ReplaySummary, *, include_breakdowns: bool = False
 
 def build_evaluation_report(
     tapes: Sequence[SessionTape],
-    sessions_meta: Mapping[str, tuple[float, float]],
-    signals_rows: Sequence[Sequence[Any]],
     *,
     dev_end: str | None = "2026-11-13",
 ) -> dict[str, Any]:
@@ -1176,7 +1015,8 @@ def build_evaluation_report(
         [r.net_pnl for r in full_summaries["ph_v52_150x_2bp"].daily_results],
         [r.net_pnl for r in full_summaries["ctrl_v4_1330_150x"].daily_results],
     )
-    recorded_total = sum(v[1] for v in sessions_meta.values()) if sessions_meta else 0.0
+    recorded = [t.recorded_pnl for t in tapes if t.recorded_pnl is not None]
+    recorded_total = sum(recorded) if tapes and len(recorded) == len(tapes) else None
     ph_v6_total = full_summaries["ph_v6_195x_2bp"].total_net_pnl
     ph_v52_total = full_summaries["ph_v52_150x_2bp"].total_net_pnl
 
@@ -1184,10 +1024,12 @@ def build_evaluation_report(
         "schema_version": "bayn.jev-afternoon-power-hour-report.v1",
         "date_range": [tapes[0].date, tapes[-1].date] if tapes else [],
         "equity_sessions": len(tapes),
-        "calendar_dates": len(sessions_meta),
+        "matched_recorded_dates": len(recorded),
         "dev_end": dev_end,
-        "recorded_paper_net_usd": round(recorded_total, 2),
-        "delta_vs_recorded_paper": {
+        "recorded_paper_net_usd": None if recorded_total is None else round(recorded_total, 2),
+        "delta_vs_recorded_paper": None
+        if recorded_total is None
+        else {
             "ph_v52_150x_2bp": round(ph_v52_total - recorded_total, 2),
             "ph_v6_195x_2bp": round(ph_v6_total - recorded_total, 2),
         },
@@ -1196,32 +1038,6 @@ def build_evaluation_report(
         },
         "variants": out_variants,
     }
-
-    if signals_rows:
-        v44_tapes = {t.date: t for t in tapes if t.date >= "2026-11-24"}
-        if v44_tapes:
-            am_by_day = simulate_v52_morning_signals(v44_tapes, signals_rows, max_entry_minute=150)
-            ph150_map = {r.date: r.net_pnl for r in full_summaries["ph_v52_150x_2bp"].daily_results}
-            ph195_map = {r.date: r.net_pnl for r in full_summaries["ph_v6_195x_2bp"].daily_results}
-            dates_v44 = sorted(v44_tapes.keys())
-            am_tot = sum(am_by_day[d] for d in dates_v44)
-            ph150_tot = sum(ph150_map.get(d, 0.0) for d in dates_v44)
-            ph195_tot = sum(ph195_map.get(d, 0.0) for d in dates_v44)
-            rec_tot = sum(sessions_meta.get(d, (0.0, 0.0))[1] for d in dates_v44)
-            n_v44 = len(dates_v44)
-            report["combined_v52_am_plus_power_hour"] = {
-                "dates": [dates_v44[0], dates_v44[-1]],
-                "sessions": n_v44,
-                "recorded_paper_total": round(rec_tot, 2),
-                "v52_am_total": round(am_tot, 2),
-                "v52_am_per_day": round(am_tot / n_v44, 2),
-                "ph_v52_150x_total": round(ph150_tot, 2),
-                "ph_v6_195x_total": round(ph195_tot, 2),
-                "combined_150x_total": round(am_tot + ph150_tot, 2),
-                "combined_150x_per_day": round((am_tot + ph150_tot) / n_v44, 2),
-                "combined_195x_total": round(am_tot + ph195_tot, 2),
-                "combined_195x_per_day": round((am_tot + ph195_tot) / n_v44, 2),
-            }
 
     return report
 
@@ -1235,8 +1051,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     dev_end = None if str(args.dev_end).lower() == "none" else str(args.dev_end)
-    tapes, sessions_meta, signals_rows = load_jevdata_bundle(args.data_dir, default_equity=args.default_equity)
-    report = build_evaluation_report(tapes, sessions_meta, signals_rows, dev_end=dev_end)
+    tapes = load_jevdata_bundle(args.data_dir, default_equity=args.default_equity)
+    report = build_evaluation_report(tapes, dev_end=dev_end)
     rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.json_out is not None:
         args.json_out.write_text(rendered, encoding="utf-8")
