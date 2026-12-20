@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import exchange_calendars as xcals
 import numpy as np
 import pytest
 
+import bayn_research.intraday.open_microstructure_study as study_mod
+from bayn_research.harness._storage import canonical
 from bayn_research.intraday.open_microstructure import (
     HARNESS_RT_BPS,
     MAX_HOLD_MINUTES,
@@ -874,3 +877,340 @@ def test_freeze_rejects_mismatched_committed_parameters(tmp_path: Path) -> None:
             unconstrained_diagnostic_arms=(),
             panel_loader=synth_loader,
         )
+
+
+def test_persisted_artifact_readback_verifies_digests_and_fails_on_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p1, p5, digests = _synthetic_year_files(tmp_path)
+
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    clean_dir = tmp_path / "clean"
+    res = run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=clean_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    assert res["freeze_sha256"] == hashlib.sha256((clean_dir / "freeze.json").read_bytes()).hexdigest()
+    assert res["study_results_sha256"] == hashlib.sha256((clean_dir / "study_results.json").read_bytes()).hexdigest()
+    assert res["summary_md_sha256"] == hashlib.sha256((clean_dir / "summary.md").read_bytes()).hexdigest()
+
+    orig_read_bytes = Path.read_bytes
+    for target_name in ("freeze.json", "study_results.json", "summary.md"):
+        corrupt_dir = tmp_path / f"corrupt_{target_name.replace('.', '_')}"
+
+        def corrupt_read(self: Path, *, _target: str = target_name) -> bytes:
+            data = orig_read_bytes(self)
+            if self.name == _target:
+                return data + b"!"
+            return data
+
+        monkeypatch.setattr(Path, "read_bytes", corrupt_read)
+        with pytest.raises(OSError, match="readback verification failed"):
+            run_study(
+                open_1m_path=p1,
+                core_5m_path=p5,
+                out_dir=corrupt_dir,
+                discovery_end="2021-06-30",
+                validation_start="2021-07-01",
+                n_eff=8,
+                verify_causality=False,
+                arms=subset,
+                unconstrained_diagnostic_arms=(),
+                panel_loader=synth_loader,
+            )
+        monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+
+def test_idempotent_rerun_embeds_authoritative_freeze_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p1, p5, digests = _synthetic_year_files(tmp_path)
+
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    timestamps = [
+        datetime(2026, 12, 20, 0, 0, 1, tzinfo=UTC),
+        datetime(2026, 12, 20, 0, 5, 0, tzinfo=UTC),
+    ]
+    call_idx = {"i": 0}
+
+    class _FakeDatetime:
+        @staticmethod
+        def now(tz=None):
+            val = timestamps[min(call_idx["i"], len(timestamps) - 1)]
+            call_idx["i"] += 1
+            return val
+
+    monkeypatch.setattr(study_mod, "datetime", _FakeDatetime)
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    out_dir = tmp_path / "idempotent_freeze"
+
+    res1 = run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    freeze_path = out_dir / "freeze.json"
+    freeze_bytes_1 = freeze_path.read_bytes()
+    assert res1["freeze_reused_idempotent"] is False
+
+    res2 = run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    assert res2["freeze_reused_idempotent"] is True
+    assert freeze_path.read_bytes() == freeze_bytes_1
+    authoritative = json.loads(freeze_bytes_1)
+    report2 = json.loads((out_dir / "study_results.json").read_bytes())
+    assert report2["freeze"] == authoritative
+    assert report2["freeze"]["frozen_at_utc"] == "2026-12-20T00:00:01+00:00"
+    assert report2["generated_at_utc"] == "2026-12-20T00:05:00+00:00"
+    expected_sha = hashlib.sha256(canonical(report2["freeze"])).hexdigest()
+    assert expected_sha == report2["freeze_sha256"] == res2["freeze_sha256"] == res1["freeze_sha256"]
+
+
+def test_singleton_family_validation_before_replay_and_with_valid_dispersion(tmp_path: Path) -> None:
+    p1, p5, digests = _synthetic_year_files(tmp_path)
+    loader_calls = {"n": 0}
+
+    def counting_loader(path: str, catalog_name: str) -> DevPanel:
+        loader_calls["n"] += 1
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
+
+    singleton = (V50_ELIGIBLE_ARMS[0],)
+
+    # Singleton with n_eff > 1 and no dispersion must fail BEFORE loading panels
+    with pytest.raises(ValueError, match="singleton family"):
+        run_study(
+            open_1m_path=p1,
+            core_5m_path=p5,
+            out_dir=tmp_path / "bad_single",
+            discovery_end="2021-06-30",
+            validation_start="2021-07-01",
+            n_eff=32,
+            verify_causality=False,
+            arms=singleton,
+            unconstrained_diagnostic_arms=(),
+            panel_loader=counting_loader,
+        )
+    assert loader_calls["n"] == 0
+
+    # Invalid dispersion mappings must fail BEFORE loading panels
+    first_bp = HARNESS_RT_BPS[0]
+    base_disp = {bp: 0.05 for bp in HARNESS_RT_BPS}
+    for bad_disp in (
+        {HARNESS_RT_BPS[0]: 0.05, HARNESS_RT_BPS[1]: 0.05},  # missing tiers
+        {**base_disp, first_bp: -0.01},  # negative
+        {**base_disp, first_bp: float("nan")},  # NaN
+        {**base_disp, first_bp: True},  # bool
+    ):
+        with pytest.raises(ValueError, match="invalid discovery_trial_daily_sharpe_std"):
+            run_study(
+                open_1m_path=p1,
+                core_5m_path=p5,
+                out_dir=tmp_path / "bad_disp",
+                discovery_end="2021-06-30",
+                validation_start="2021-07-01",
+                n_eff=8,
+                verify_causality=False,
+                arms=singleton,
+                unconstrained_diagnostic_arms=(),
+                discovery_trial_daily_sharpe_std=bad_disp,
+                panel_loader=counting_loader,
+            )
+    assert loader_calls["n"] == 0
+
+    # Valid dispersion for singleton n_eff=8 completes cleanly and binds dispersion in freeze.json
+    valid_disp = {bp: 0.05 for bp in HARNESS_RT_BPS}
+    disp_dir = tmp_path / "singleton_disp"
+    run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=disp_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=singleton,
+        unconstrained_diagnostic_arms=(),
+        discovery_trial_daily_sharpe_std=valid_disp,
+        panel_loader=counting_loader,
+    )
+    report_disp = json.loads((disp_dir / "study_results.json").read_bytes())
+    dsr = report_disp["discovery"]["harness"]["tiers"]["2bp_rt"]["arms"][singleton[0].name]["dsr"]
+    assert isinstance(dsr, float)
+    freeze_disp = json.loads((disp_dir / "freeze.json").read_bytes())
+    assert freeze_disp["study_parameters"]["discovery_trial_daily_sharpe_std"] == {
+        f"{bp:g}": 0.05 for bp in HARNESS_RT_BPS
+    }
+
+    # Changing dispersion against existing freeze.json must fail closed
+    changed_disp = {bp: 0.1 for bp in HARNESS_RT_BPS}
+    with pytest.raises(FileExistsError, match="different decision"):
+        run_study(
+            open_1m_path=p1,
+            core_5m_path=p5,
+            out_dir=disp_dir,
+            discovery_end="2021-06-30",
+            validation_start="2021-07-01",
+            n_eff=8,
+            verify_causality=False,
+            arms=singleton,
+            unconstrained_diagnostic_arms=(),
+            discovery_trial_daily_sharpe_std=changed_disp,
+            panel_loader=counting_loader,
+        )
+
+    # Singleton with n_eff=1 (no dispersion required) completes cleanly
+    n1_dir = tmp_path / "singleton_n1"
+    run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=n1_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=1,
+        verify_causality=False,
+        arms=singleton,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=counting_loader,
+    )
+    report_n1 = json.loads((n1_dir / "study_results.json").read_bytes())
+    assert report_n1["discovery"]["harness"]["n_eff"] == 1
+
+
+def test_scheduled_exit_uses_valid_open_and_positive_volume_without_hlc_and_preserves_unknown_state() -> None:
+    symbols = ("NVDA", "AMZN", "QQQ")
+    arm = ArmSpec(
+        name="SCHED_EXIT_OPEN",
+        panel="open-1m",
+        mode="hybrid",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=45,
+        vwap_thr_bps=150.0,
+        stop_bps=250.0,
+        max_hold_min=45,
+        target_price_offset_bps=200.0,
+        min_dec_bar=10,
+        max_dec_bar=55,
+        max_trades_day=3,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+    )
+
+    # 1) Exact #4990675116 45m deadline (entry=1, deadline=46) for LONG & SHORT with H/L/C = NaN
+    for side, open_exit, expected_reason, expected_px in (
+        (1, 100.5, "TIME", 100.5),
+        (1, 103.0, "TARGET", 102.0),
+        (1, 96.0, "GAP_STOP", 96.0),
+        (1, 97.5, "STOP", 97.5),
+        (-1, 99.5, "TIME", 99.5),
+        (-1, 97.0, "TARGET", 98.0),
+        (-1, 104.0, "GAP_STOP", 104.0),
+        (-1, 102.5, "STOP", 102.5),
+    ):
+        panel_nan_hlc = _make_panel(("2022-06-10",), symbols, num_bars=60, bar_minutes=1)
+        panel_full = _make_panel(("2022-06-10",), symbols, num_bars=60, bar_minutes=1)
+        for panel in (panel_nan_hlc, panel_full):
+            if side == 1:
+                panel.ohlcvw[0, 0, 0, :] = [102.0, 102.2, 99.8, 100.0, 101.0]
+            else:
+                panel.ohlcvw[0, 0, 0, :] = [98.0, 100.2, 97.8, 100.0, 99.0]
+            panel.ohlcvw[0, 0, 1:46, :] = [100.0, 100.3, 99.7, 100.1, 100.0]
+            panel.ohlcvw[0, 0, 47:, :] = [101.5, 101.8, 101.2, 101.6, 101.5]
+        panel_nan_hlc.ohlcvw[0, 0, 46, :] = [open_exit, np.nan, np.nan, np.nan, np.nan]
+        panel_full.ohlcvw[0, 0, 46, :] = [open_exit, open_exit, open_exit, open_exit, open_exit]
+
+        r_nan = replay_arm(panel_nan_hlc, arm)
+        r_full = replay_arm(panel_full, arm)
+        assert r_nan.complete_net_available is True
+        assert r_nan.unpriced_exit_count == 0
+        assert len(r_nan.trades) == 1
+        tr = r_nan.trades[0]
+        assert (tr.entry_bar, tr.exit_bar, tr.exit_reason, tr.exit_px) == (
+            1,
+            46,
+            expected_reason,
+            pytest.approx(expected_px),
+        )
+        assert r_nan.trades[0] == r_full.trades[0]
+
+    # 2) EOD scheduled exit (last_exit_bar=46) with valid open + positive volume and H/L/C = NaN
+    p_eod = _make_panel(("2022-06-10",), symbols, num_bars=47, bar_minutes=1)
+    p_eod.ohlcvw[0, 0, 0, :] = [102.0, 102.2, 99.8, 100.0, 101.0]
+    p_eod.ohlcvw[0, 0, 1:46, :] = [100.0, 100.3, 99.7, 100.1, 100.0]
+    p_eod.ohlcvw[0, 0, 46, :] = [100.8, np.nan, np.nan, np.nan, np.nan]
+    r_eod = replay_arm(p_eod, arm)
+    assert r_eod.complete_net_available is True
+    assert r_eod.trades[0].exit_bar == 46
+    assert r_eod.trades[0].exit_reason == "EOD_FLAT"
+    assert r_eod.trades[0].exit_px == pytest.approx(100.8)
+
+    # 3) Zero volume, missing open, or corrupt OHLC on deadline bar preserves unknown state and blocks reentry
+    for bad_case in ("zero_vol", "nan_open", "open_gt_high", "low_gt_high"):
+        p_bad = _make_panel(("2022-06-10",), symbols, num_bars=60, bar_minutes=1)
+        p_bad.ohlcvw[0, 0, 0, :] = [102.0, 102.2, 99.8, 100.0, 101.0]
+        p_bad.ohlcvw[0, 0, 1:46, :] = [100.0, 100.3, 99.7, 100.1, 100.0]
+        if bad_case == "zero_vol":
+            p_bad.ohlcvw[0, 0, 46, :] = [100.5, np.nan, np.nan, np.nan, np.nan]
+            p_bad.volume[0, 0, 46] = 0.0
+        elif bad_case == "nan_open":
+            p_bad.ohlcvw[0, 0, 46, :] = [np.nan, 100.8, 100.2, 100.5, 100.5]
+        elif bad_case == "open_gt_high":
+            p_bad.ohlcvw[0, 0, 46, :] = [101.0, 100.5, np.nan, np.nan, np.nan]
+        else:
+            p_bad.ohlcvw[0, 0, 46, :] = [100.5, 100.6, 100.9, np.nan, np.nan]
+        p_bad.ohlcvw[0, 0, 47:, :] = [101.5, 101.8, 101.2, 101.6, 101.5]
+        p_bad.ohlcvw[0, 1, 48:52, :] = [97.0, 97.4, 96.8, 97.1, 97.1]
+
+        r_bad = replay_arm(p_bad, arm)
+        assert r_bad.complete_net_available is False
+        assert r_bad.unpriced_exit_count == 1
+        assert len(r_bad.trades) == 0
+        assert r_bad.execution_gaps["unpriced_missing_hold_bar"] == 1
+        assert r_bad.execution_gaps["unknown_slot_occupancy_after_hold_gap"] >= 1
+        assert r_bad.tier_metrics["1"]["total_net_usd"] is None
+        assert r_bad.summary_dict()["total_gross_usd"] is None
+
+    # 4) Prior mid-hold gap (bar 20 NaN) followed by valid-open deadline bar (46) stays unknown
+    p_prior = _make_panel(("2022-06-10",), symbols, num_bars=60, bar_minutes=1)
+    p_prior.ohlcvw[0, 0, 0, :] = [102.0, 102.2, 99.8, 100.0, 101.0]
+    p_prior.ohlcvw[0, 0, 1:46, :] = [100.0, 100.3, 99.7, 100.1, 100.0]
+    p_prior.ohlcvw[0, 0, 20, :] = np.nan
+    p_prior.volume[0, 0, 20] = np.nan
+    p_prior.ohlcvw[0, 0, 46, :] = [100.5, np.nan, np.nan, np.nan, np.nan]
+    p_prior.ohlcvw[0, 1, 48:52, :] = [97.0, 97.4, 96.8, 97.1, 97.1]
+
+    r_prior = replay_arm(p_prior, arm)
+    assert r_prior.complete_net_available is False
+    assert r_prior.unpriced_exit_count == 1
+    assert len(r_prior.trades) == 0
+    assert r_prior.execution_gaps["unpriced_missing_hold_bar"] == 1
+    assert r_prior.execution_gaps["unknown_slot_occupancy_after_hold_gap"] >= 1

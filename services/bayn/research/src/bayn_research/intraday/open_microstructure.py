@@ -904,6 +904,28 @@ def _is_valid_bar(open_p: float, high_p: float, low_p: float, close_p: float, vo
     )
 
 
+def _is_valid_open_for_scheduled_exit(open_p: float, high_p: float, low_p: float, close_p: float, vol: float) -> bool:
+    """Validate an open-price scheduled exit bar without requiring subsequent H/L/C."""
+    if not (math.isfinite(open_p) and open_p > 0.0 and math.isfinite(vol) and vol > 0.0):
+        return False
+    for px in (high_p, low_p, close_p):
+        if math.isinf(px) or (math.isfinite(px) and px <= 0.0):
+            return False
+    high_fin = math.isfinite(high_p)
+    low_fin = math.isfinite(low_p)
+    close_fin = math.isfinite(close_p)
+    tol = _OHLC_TOLERANCE_REL * max(abs(high_p) if high_fin else abs(open_p), 1.0)
+    if high_fin and high_p < open_p - tol:
+        return False
+    if low_fin and low_p > open_p + tol:
+        return False
+    if high_fin and low_fin and low_p > high_p + tol:
+        return False
+    if high_fin and close_fin and high_p < close_p - tol:
+        return False
+    return not (low_fin and close_fin and low_p > close_p + tol)
+
+
 def _side_summary(
     trades: list[TradeRecord],
     side: int,
@@ -1164,24 +1186,57 @@ def _replay_session_bars(
             bar_hidden = missing_day is not None and bool(missing_day[si, b])
             o_b, h_b, l_b, c_b = opens[si, b], highs[si, b], lows[si, b], closes[si, b]
             v_b = vol_day[si, b]
+            is_scheduled_exit_bar = b >= pos["deadline_bar"] or b >= last_exit_bar
+            open_ok = (not bar_hidden) and _is_valid_open_for_scheduled_exit(o_b, h_b, l_b, c_b, v_b)
             bar_ok = (not bar_hidden) and _is_valid_bar(o_b, h_b, l_b, c_b, v_b)
-            if not bar_ok:
+            if slot_state_unknown:
+                # An earlier hold gap already rendered stop/target/trailing execution and slot
+                # occupancy unknown; never fabricate a fill or release the slot on a later bar
+                # (including a deadline bar with a valid open).
+                if bar_ok or (is_scheduled_exit_bar and open_ok):
+                    pos["resumed_after_missing_hold_bar"] = True
+                else:
+                    pos["missing_bars_during_hold"] += 1
+                    gaps["hold_missing_bar_gap"] += 1
+            elif is_scheduled_exit_bar:
+                if not open_ok:
+                    pos["missing_bars_during_hold"] += 1
+                    if pos["first_missing_hold_bar"] is None:
+                        pos["first_missing_hold_bar"] = b
+                    gaps["hold_missing_bar_gap"] += 1
+                    slot_state_unknown = True
+                else:
+                    # Scheduled TIME/EOD exit executes at bar open: rely only on valid open + positive
+                    # volume (never subsequent intrabar H/L/C).
+                    stop = pos["stop_px"]
+                    targ = pos["target_px"]
+                    open_stop_gap = o_b < stop if side == 1 else o_b > stop
+                    open_target_hit = targ is not None and (o_b >= targ if side == 1 else o_b <= targ)
+                    if open_stop_gap:
+                        ex_px, reason = o_b, "GAP_STOP"
+                        gaps["gap_stop_exits"] += 1
+                    elif o_b == stop:
+                        ex_px, reason = o_b, "STOP"
+                    elif open_target_hit and targ is not None:
+                        ex_px, reason = targ, "TARGET"
+                    else:
+                        ex_px = o_b
+                        reason = "TIME" if pos["deadline_bar"] < last_exit_bar else "EOD_FLAT"
+                    _close_trade(pos, b, ex_px, reason)
+                    pos = None
+            elif not bar_ok:
                 pos["missing_bars_during_hold"] += 1
                 if pos["first_missing_hold_bar"] is None:
                     pos["first_missing_hold_bar"] = b
                 gaps["hold_missing_bar_gap"] += 1
                 slot_state_unknown = True
-            elif slot_state_unknown:
-                # Valid prices resumed after an unobserved hold bar: exit execution and slot
-                # occupancy during the gap are unknown; never fabricate a fill or release the slot.
-                pos["resumed_after_missing_hold_bar"] = True
             else:
                 ex_px: float | None = None
                 reason: str | None = None
                 stop = pos["stop_px"]
                 targ = pos["target_px"]
 
-                # 3a) Observable open-of-bar chronology (checked before deadline and intrabar collisions).
+                # 3a) Observable open-of-bar chronology (checked before intrabar collisions).
                 #     Check stop before target so any degenerate stop>=target configuration stays conservative.
                 open_stop_gap = o_b < stop if side == 1 else o_b > stop
                 open_target_hit = targ is not None and (o_b >= targ if side == 1 else o_b <= targ)
@@ -1192,11 +1247,7 @@ def _replay_session_bars(
                     ex_px, reason = o_b, "STOP"
                 elif open_target_hit and targ is not None:
                     ex_px, reason = targ, "TARGET"
-                # 3b) Deadline / EOD flatten at bar open (o_b strictly inside bracket).
-                elif b >= pos["deadline_bar"] or b >= last_exit_bar:
-                    ex_px = o_b
-                    reason = "TIME" if pos["deadline_bar"] < last_exit_bar else "EOD_FLAT"
-                # 3c) Intrabar checks (o_b strictly inside bracket; simultaneous touches are adverse-first).
+                # 3b) Intrabar checks (o_b strictly inside bracket; simultaneous touches are adverse-first).
                 else:
                     stop_hit = l_b <= stop if side == 1 else h_b >= stop
                     target_hit = targ is not None and (h_b >= targ if side == 1 else l_b <= targ)

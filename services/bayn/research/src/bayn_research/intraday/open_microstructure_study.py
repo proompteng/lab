@@ -14,7 +14,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from bayn_research.intraday.dataset import session_date
 
 from .open_microstructure import (
     DISCOVERY_END_DATE,
+    HARNESS_RT_BPS,
     MAX_HOLD_MINUTES,
     MAX_SLOT_WEIGHT,
     MIN_EFFECTIVE_STOP_BPS,
@@ -129,7 +131,54 @@ def _select_discovery_winner(
     return fallback[0][1], False, evaluations
 
 
-def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tuple[bytes, bool]:
+def _verify_readback(path: Path, expected_bytes: bytes) -> tuple[bytes, str]:
+    """Read back persisted bytes and verify exact content + SHA-256 against expected bytes."""
+    persisted = path.read_bytes()
+    expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+    persisted_sha = hashlib.sha256(persisted).hexdigest()
+    if persisted != expected_bytes or persisted_sha != expected_sha:
+        raise OSError(
+            f"readback verification failed for {path}: expected sha256={expected_sha}, got sha256={persisted_sha}"
+        )
+    return persisted, persisted_sha
+
+
+def _write_and_verify_artifact(path: Path, payload: bytes, *, exclusive: bool = False) -> tuple[bytes, str]:
+    """Write artifact bytes (optionally create-only) and verify persisted bytes by readback."""
+    mode = "xb" if exclusive else "wb"
+    with path.open(mode) as stream:
+        stream.write(payload)
+    return _verify_readback(path, payload)
+
+
+def _normalize_trial_dispersion(
+    dispersion: Mapping[float, float] | None,
+) -> dict[float, float] | None:
+    """Validate optional per-cost-tier trial daily Sharpe dispersion mapping."""
+    if dispersion is None:
+        return None
+    if not isinstance(dispersion, Mapping):
+        raise ValueError("invalid discovery_trial_daily_sharpe_std: expected mapping keyed by HARNESS_RT_BPS")
+    expected_keys = set(HARNESS_RT_BPS)
+    actual_keys = set(dispersion.keys())
+    if actual_keys != expected_keys or any(isinstance(k, bool) for k in dispersion):
+        raise ValueError(
+            f"invalid discovery_trial_daily_sharpe_std: expected exact tier keys {sorted(expected_keys)}, "
+            f"got {sorted(str(k) for k in actual_keys)}"
+        )
+    normalized: dict[float, float] = {}
+    for bp in HARNESS_RT_BPS:
+        raw = dispersion[bp]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"invalid discovery_trial_daily_sharpe_std[{bp!r}]: expected non-bool finite float >= 0")
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"invalid discovery_trial_daily_sharpe_std[{bp!r}]: expected finite value >= 0, got {val}")
+        normalized[float(bp)] = val
+    return normalized
+
+
+def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tuple[bytes, str, dict[str, Any], bool]:
     """Create freeze.json atomically or verify idempotent equality; never overwrite a different decision."""
     if freeze_path.exists():
         existing_bytes = freeze_path.read_bytes()
@@ -139,6 +188,9 @@ def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tu
             raise FileExistsError(f"existing {freeze_path} is not valid JSON; refusing to overwrite") from exc
         if not isinstance(existing_doc, dict):
             raise FileExistsError(f"existing {freeze_path} is not a JSON object; refusing to overwrite")
+        frozen_at = existing_doc.get("frozen_at_utc")
+        if not isinstance(frozen_at, str) or not frozen_at.strip():
+            raise FileExistsError(f"existing {freeze_path} lacks valid frozen_at_utc; refusing to overwrite")
         existing_sem = {k: existing_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
         new_sem = {k: freeze_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
         if existing_sem != new_sem:
@@ -148,12 +200,13 @@ def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tu
                 f"(locked_arm={existing_doc.get('locked_arm')!r} vs {freeze_doc.get('locked_arm')!r}; "
                 f"differing_fields={diff_keys}); refusing to overwrite"
             )
-        return existing_bytes, True
+        verified_bytes, freeze_sha = _verify_readback(freeze_path, existing_bytes)
+        return verified_bytes, freeze_sha, existing_doc, True
 
     freeze_bytes = canonical(freeze_doc)
-    with freeze_path.open("xb") as stream:
-        stream.write(freeze_bytes)
-    return freeze_bytes, False
+    verified_bytes, freeze_sha = _write_and_verify_artifact(freeze_path, freeze_bytes, exclusive=True)
+    authoritative_doc = json.loads(verified_bytes)
+    return verified_bytes, freeze_sha, authoritative_doc, False
 
 
 def _fmt_opt(val: Any, fmt: str, fallback: str = "n/a") -> str:
@@ -336,6 +389,7 @@ def run_study(
     unconstrained_diagnostic_arms: Sequence[ArmSpec] = UNCONSTRAINED_DIAGNOSTIC_ARMS,
     analysis_kind: str = DEFAULT_ANALYSIS_KIND,
     validation_previously_observed: bool = True,
+    discovery_trial_daily_sharpe_std: Mapping[float, float] | None = None,
     panel_loader: PanelLoader | None = None,
 ) -> dict[str, Any]:
     """Execute the Discovery -> immutable Freeze -> Validation study and persist artifacts."""
@@ -347,8 +401,14 @@ def run_study(
         )
     if not arms:
         raise ValueError("require at least one selection-eligible arm")
-    if n_eff < len(arms):
-        raise ValueError(f"n_eff ({n_eff}) must be >= number of selection-eligible arms ({len(arms)})")
+    if type(n_eff) is not int or n_eff < len(arms):
+        raise ValueError(f"n_eff ({n_eff}) must be an int >= number of selection-eligible arms ({len(arms)})")
+    normalized_disc_std = _normalize_trial_dispersion(discovery_trial_daily_sharpe_std)
+    if len(arms) == 1 and n_eff > 1 and normalized_disc_std is None:
+        raise ValueError(
+            "singleton family with n_eff > 1 requires discovery_trial_daily_sharpe_std across all "
+            "HARNESS_RT_BPS tiers (or set n_eff=1)"
+        )
     arm_names = [arm.name for arm in arms]
     if len(set(arm_names)) != len(arm_names):
         raise ValueError("selection-eligible arm names must be unique")
@@ -392,6 +452,7 @@ def run_study(
         [disc_results[a.name] for a in arms],
         disc_5m,
         n_eff=n_eff,
+        trial_daily_sharpe_std=normalized_disc_std,
         seed=seed,
     )
     disc_oc = {
@@ -414,6 +475,9 @@ def run_study(
         "min_effective_stop_bps": MIN_EFFECTIVE_STOP_BPS,
         "n_eff": n_eff,
         "seed": seed,
+        "discovery_trial_daily_sharpe_std": None
+        if normalized_disc_std is None
+        else {f"{bp:g}": val for bp, val in normalized_disc_std.items()},
         "harness_reference": "cash",
         "harness_groups": 10,
         "harness_purge": 5,
@@ -434,12 +498,12 @@ def run_study(
         "selection_evaluations": gate_evals,
     }
     disc_hash = hashlib.sha256(canonical(disc_payload)).hexdigest()
-    frozen_at = datetime.now(UTC).isoformat()
+    run_generated_at = datetime.now(UTC).isoformat()
     freeze_doc = {
         "schema": "bayn.open-microstructure.freeze.v3",
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
-        "frozen_at_utc": frozen_at,
+        "frozen_at_utc": run_generated_at,
         "dataset_digests": dataset_digests,
         "split_bounds": split_bounds,
         "study_parameters": study_parameters,
@@ -453,7 +517,9 @@ def run_study(
         "discovery_gate_passed": gate_passed,
         "selection_evaluations": gate_evals,
     }
-    freeze_bytes, freeze_reused = _write_or_verify_freeze(out_path / "freeze.json", freeze_doc)
+    _, freeze_sha, authoritative_freeze_doc, freeze_reused = _write_or_verify_freeze(
+        out_path / "freeze.json", freeze_doc
+    )
 
     # --- Phase 3: VALIDATION (ZERO RETUNING; labeled if previously observed) ---
     val_results: dict[str, ArmResult] = {}
@@ -505,9 +571,9 @@ def run_study(
         "schema": "bayn.open-microstructure.study-report.v3",
         "analysis_kind": analysis_kind,
         "validation_previously_observed": validation_previously_observed,
-        "generated_at_utc": frozen_at,
+        "generated_at_utc": run_generated_at,
         "family_sha256": fam_hash,
-        "freeze_sha256": hashlib.sha256(freeze_bytes).hexdigest(),
+        "freeze_sha256": freeze_sha,
         "freeze_reused_idempotent": freeze_reused,
         "datasets": {
             "open_1m": {
@@ -525,7 +591,7 @@ def run_study(
                 "meta_masked_sessions": panel_5m.meta_masked_sessions,
             },
         },
-        "freeze": freeze_doc,
+        "freeze": authoritative_freeze_doc,
         "discovery": {
             "sessions": disc_5m.num_sessions,
             "start_date": disc_5m.dates[0],
@@ -555,8 +621,7 @@ def run_study(
     }
 
     report_bytes = canonical(report)
-    (out_path / "study_results.json").write_bytes(report_bytes)
-    report_sha = hashlib.sha256(report_bytes).hexdigest()
+    _, report_sha = _write_and_verify_artifact(out_path / "study_results.json", report_bytes)
 
     md = _render_summary_markdown(
         report,
@@ -568,8 +633,7 @@ def run_study(
         unconstrained_val,
     )
     md_bytes = md.encode("utf-8")
-    (out_path / "summary.md").write_bytes(md_bytes)
-    md_sha = hashlib.sha256(md_bytes).hexdigest()
+    _, md_sha = _write_and_verify_artifact(out_path / "summary.md", md_bytes)
 
     return {
         "out_dir": str(out_path),
@@ -580,7 +644,7 @@ def run_study(
         "causality_all_passed": causality_ok,
         "all_complete_net_available": all_complete,
         "freeze_reused_idempotent": freeze_reused,
-        "freeze_sha256": report["freeze_sha256"],
+        "freeze_sha256": freeze_sha,
         "study_results_sha256": report_sha,
         "summary_md_sha256": md_sha,
     }
