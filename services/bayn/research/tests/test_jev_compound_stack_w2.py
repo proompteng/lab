@@ -364,7 +364,7 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert skip_half is None and out_half is not None
     assert out_half.exit_reason == "TIME"
-    assert out_half.exit_minute == 205
+    assert out_half.exit_minute == 204
 
     # 6) P2: BE20 directional penny quantization (LONG rounds UP: 100.01*1.0005=100.060005 -> 100.07).
     bars_be_q = _flat_bars(100.01)
@@ -449,6 +449,18 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     assert out_tgt_q.exit_reason == "TARGET"
     assert out_tgt_q.exit_minute == 12
     assert out_tgt_q.exit_price_usd == pytest.approx(101.51)
+
+    # 11) P2: Completed-bar holding deadline closes at minute 60 close ($100), not minute 61 open ($103).
+    bars_dl = _flat_bars(100.0, start_m=0, end_m=70)
+    bars_dl[61] = _bar(103.0, 103.5, 102.5, 103.0)
+    p_dl = _proposal(decision_minute=15.5, entry_proxy=100.0, stop_price=95.0, target_price=110.0)
+    out_dl, skip_dl = simulate_compound_outcome(
+        p_dl, bars_dl, CompoundReplayConfig(exit_mode="v54_be20_45m", max_holding_minutes=45, slippage_bps_per_side=0.0)
+    )
+    assert skip_dl is None and out_dl is not None
+    assert out_dl.exit_reason == "TIME"
+    assert out_dl.exit_minute == 60
+    assert out_dl.exit_price_usd == pytest.approx(100.0)
 
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"

@@ -797,6 +797,14 @@ def simulate_compound_outcome(
             exit_reason = "TARGET"
             break
 
+        # 5b) Match exit-economics.ts:423-425 completed-bar holding deadline (non-passive exits).
+        if not cfg.enable_passive_timed_exit and m + 1 >= end_min:
+            exit_price = bar.close * (1.0 - d_sign * _effective_timed_slip())
+            exit_minute = m
+            exit_reason = "TIME"
+            is_stop = False
+            break
+
         # 6) Causal end-of-bar ratchet update (protects m+1 onward only).
         bar_fav = bar.high if d_sign == 1 else bar.low
         if (d_sign == 1 and bar_fav > peak_fav) or (d_sign == -1 and bar_fav < peak_fav):
@@ -1883,8 +1891,20 @@ def run_w2_fullstack_study(
     buying_power_usd = float(live_state.get("account1BuyingPowerUsd", equity_usd * 4.0))
     reconciled_baseline = ledger.get("reconciledBaseline", {})
 
-    bars_path = bundle_dir / "live-ch" / "iex_1m_bars_20260824_20261218.tsv.gz"
-    receipts_path = bundle_dir / "live-pg" / "jev_completed_receipts.tsv.gz"
+    bars_rel = "live-ch/iex_1m_bars_20260824_20261218.tsv.gz"
+    receipts_rel = "live-pg/jev_completed_receipts.tsv.gz"
+    bars_path = bundle_dir / bars_rel
+    receipts_path = bundle_dir / receipts_rel
+    if verify_manifest:
+        manifest_obj = json.loads((bundle_dir / "MANIFEST.json").read_text(encoding="utf-8"))
+        expected_by_path = {entry["path"]: entry["sha256"] for entry in manifest_obj.get("files", ())}
+        for rel_path, file_path in ((bars_rel, bars_path), (receipts_rel, receipts_path)):
+            exp_sha = expected_by_path.get(rel_path)
+            if not exp_sha:
+                raise ValueError(f"Missing MANIFEST.json digest entry for {rel_path}")
+            actual_sha = _sha256_file(file_path)
+            if actual_sha != exp_sha:
+                raise ValueError(f"{rel_path} SHA mismatch: {actual_sha} != {exp_sha}")
     rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap = load_iex_bars(bars_path)
     all_proposals = load_jev_receipts(receipts_path, rth_bars, pre_bars, prev_rth_close, qqq_cum_vwap)
     if all_proposals:
