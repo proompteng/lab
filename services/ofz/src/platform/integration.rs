@@ -1104,6 +1104,10 @@ async fn workspace_administration(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL, SpiceDB and TLS Kubernetes fixture from test-control.sh platform"]
 async fn platform_policy_and_both_clients_execute_through_relay() {
+    Box::pin(exercise_platform_and_clients()).await;
+}
+
+async fn exercise_platform_and_clients() {
     let (admin, database, native, humans) = setup().await;
     let connection = admin.pool.get().await.unwrap();
     let mut administrators = Vec::new();
@@ -4084,6 +4088,58 @@ fn agent_provider_authorization<'a>(
         );
         assert_eq!(auto_decision.issuer_human_id, seeded_human);
 
+        // The API uses the owner's delegated grant, never a human binding for a service account.
+        let mut api_run = req(p::AgentProviderStage::RunAdmission, "create");
+        api_run.resource_name = "private-ultra-test".into();
+        api_run.resource_uid = Uuid::new_v4().to_string();
+        api_run.agent_ref = "agy-ultra".into();
+        api_run.model = "gemini-4-neon".into();
+        api_run.principal = Some(p::AgentProviderPrincipal {
+            issuer_namespace: "agents-api".into(),
+            principal: "system:serviceaccount:agents:agents-sa".into(),
+        });
+        let mut other = api_run.clone();
+        other.provider_account = "other-account".into();
+        assert!(
+            !Box::pin(agent_providers::authorize(
+                database, native, ADMISSION, other
+            ))
+            .await
+            .unwrap()
+            .decision
+            .unwrap()
+            .allowed
+        );
+        let grant = Box::pin(agent_providers::authorize(
+            database,
+            native,
+            ADMISSION,
+            api_run.clone(),
+        ))
+        .await
+        .unwrap();
+        assert!(grant.decision.unwrap().allowed);
+        assert_eq!(grant.issuer_human_id, seeded_human);
+        assert!(!grant.grant_id.is_empty());
+        let mut launch = req(p::AgentProviderStage::LaunchRecheck, "launch");
+        launch.run_name = api_run.resource_name.clone();
+        launch.run_uid = api_run.resource_uid.clone();
+        launch.agent_ref = api_run.agent_ref.clone();
+        launch.model = api_run.model.clone();
+        assert!(
+            Box::pin(agent_providers::authorize(
+                database,
+                native,
+                CONTROLLERS,
+                launch.clone()
+            ))
+            .await
+            .unwrap()
+            .decision
+            .unwrap()
+            .allowed
+        );
+
         // Shared service accounts (including Argo CD) and generic admin must remain remediated,
         // denied on authorization, and rejected when enabling bindings.
         for forbidden_principal in [
@@ -4163,6 +4219,31 @@ fn agent_provider_authorization<'a>(
         .await
         .unwrap();
         assert!(disabled.decision.unwrap().allowed);
+        launch.operation_id = Uuid::new_v4().to_string();
+        assert_eq!(
+            Box::pin(agent_providers::authorize(
+                database,
+                native,
+                CONTROLLERS,
+                launch
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            Code::PermissionDenied
+        );
+        api_run.operation_id = Uuid::new_v4().to_string();
+        api_run.resource_uid = Uuid::new_v4().to_string();
+        assert!(
+            !Box::pin(agent_providers::authorize(
+                database, native, ADMISSION, api_run
+            ))
+            .await
+            .unwrap()
+            .decision
+            .unwrap()
+            .allowed
+        );
         let revoked_delegate = Box::pin(mutations::execute(
             database,
             native,

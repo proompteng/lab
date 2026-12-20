@@ -30,6 +30,55 @@ pub(crate) fn is_forbidden_human_principal(principal: &str) -> bool {
         || principal.eq_ignore_ascii_case("admin")
 }
 
+// Only the admission service may attest this workload. It is never a human
+// principal binding. Keep the submitting service in the grant and audit trail.
+const PRIVATE_API: &str = "system:serviceaccount:agents:agents-sa";
+
+fn private_ultra_submission(request: &proto::AuthorizeAgentProviderRequest) -> bool {
+    request.action == "create"
+        && request.namespace == "agents"
+        && request.agent_ref == "agy-ultra"
+        && request.provider_resource_id == "agents/agy-ultra"
+        && request.provider_account == "personal-google-ai"
+        && request
+            .principal
+            .as_ref()
+            .is_some_and(|p| p.issuer_namespace == "agents-api" && p.principal == PRIVATE_API)
+}
+
+async fn private_ultra_issuer(connection: &tokio_postgres::Client) -> Result<String, Status> {
+    let registry = registry::configured()?;
+    let resource = registry
+        .resource_workspace("agents.provider", "agents/agy-ultra")?
+        .resources
+        .iter()
+        .find(|r| r.kind == "agents.provider" && r.id == "agents/agy-ultra")
+        .ok_or_else(|| Status::permission_denied("Ultra provider is not registered"))?;
+    let [owner] = resource.initial_owner_grants.as_slice() else {
+        return Err(Status::permission_denied(
+            "Ultra requires a single registered owner",
+        ));
+    };
+    let owner_id = policy::github_human_id(&owner.github_id)?;
+    let binding = registry
+        .initial_principal_bindings
+        .iter()
+        .find(|b| b.issuer_namespace == "kubernetes" && b.github_id == owner.github_id)
+        .ok_or_else(|| Status::permission_denied("Ultra owner binding is not configured"))?;
+    let (bound, _) = resolve_principal(
+        connection,
+        Some(&proto::AgentProviderPrincipal {
+            issuer_namespace: binding.issuer_namespace.clone(),
+            principal: binding.principal.clone(),
+        }),
+    )
+    .await?;
+    if bound != owner_id {
+        return Err(Status::permission_denied("Ultra owner binding has changed"));
+    }
+    Ok(owner_id)
+}
+
 fn valid_namespace(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 63
@@ -1309,34 +1358,45 @@ async fn authorize_run_admission(
         });
     }
 
-    // Standalone AgentRun CREATE: verified human principal required (never controller SA!).
-    let (human_id, principal_name) =
-        match resolve_principal(&connection, request.principal.as_ref()).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
-                let decision = record_decision(
-                    database,
-                    native,
-                    DecisionAudit {
-                        peer,
-                        context: &context,
-                        operation_id: &request.operation_id,
-                        platform_action: "agents.provider.run.create",
-                        resources,
-                        target: &format!("run:{}/{}", request.namespace, request.resource_uid),
-                        checks: &[],
-                        initial_state: state,
-                        allowed: false,
-                        revision: String::new(),
-                        valid_until: state.now_ms,
-                    },
-                )
-                .await?;
-                return Ok(denied_response(decision, error.message()));
-            }
-        };
-    let checks = provider_checks(&request.provider_resource_id, &human_id, &["use"])?;
+    let delegated = private_ultra_submission(&request);
+    let issuer = if delegated {
+        private_ultra_issuer(&connection)
+            .await
+            .map(|id| (id, PRIVATE_API.to_owned()))
+    } else {
+        resolve_principal(&connection, request.principal.as_ref()).await
+    };
+    let (human_id, principal_name) = match issuer {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+            let decision = record_decision(
+                database,
+                native,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.run.create",
+                    resources,
+                    target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: state.now_ms,
+                },
+            )
+            .await?;
+            return Ok(denied_response(decision, error.message()));
+        }
+    };
+    let permissions: &[&str] = if delegated {
+        &["use", "delegate"]
+    } else {
+        &["use"]
+    };
+    let checks = provider_checks(&request.provider_resource_id, &human_id, permissions)?;
     let (allowed, revision) = native.check(&checks).await?;
     let target = serde_json::to_string(&(
         "standalone_run_admission",
@@ -1399,7 +1459,7 @@ async fn authorize_run_admission(
     } else {
         let existing = connection
             .query_opt(
-                "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
+                "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation,originating_principal FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
                 &[
                     &request.namespace,
                     &request.resource_uid,
@@ -1411,6 +1471,7 @@ async fn authorize_run_admission(
             .map_err(sql_error)?;
         let grant_id = if let Some(row) = existing {
             if row.get::<_, String>(1) != human_id
+                || row.get::<_, String>(5) != principal_name
                 || row.get::<_, bool>(3)
                 || row.get::<_, i64>(4) as u64 != state.recovery_generation
             {
@@ -2093,7 +2154,7 @@ async fn authorize_launch_recheck(
     } else {
         let row = connection
             .query_opt(
-                "SELECT id,resource_name,issuer_human_id,allowed_agents,allowed_models,expires_at_ms,recovery_generation,revoked FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
+                "SELECT id,resource_name,issuer_human_id,allowed_agents,allowed_models,expires_at_ms,recovery_generation,revoked,originating_principal FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
                 &[
                     &request.namespace,
                     &request.run_uid,
@@ -2131,7 +2192,9 @@ async fn authorize_launch_recheck(
         let allowed_agents: Vec<String> = store::decode(row.get(3))?;
         let allowed_models: Vec<String> = store::decode(row.get(4))?;
         let grant_expires = row.get::<_, i64>(5) as u64;
+        let delegated = row.get::<_, String>(8) == PRIVATE_API;
         let valid = row.get::<_, String>(1) == request.run_name
+            && (!delegated || private_ultra_issuer(&connection).await? == row.get::<_, String>(2))
             && !row.get::<_, bool>(7)
             && row.get::<_, i64>(6) as u64 == state.recovery_generation
             && grant_expires > state.now_ms
@@ -2176,7 +2239,11 @@ async fn authorize_launch_recheck(
             row.get(0),
             row.get(2),
             grant_expires,
-            vec!["use"],
+            if delegated {
+                vec!["use", "delegate"]
+            } else {
+                vec!["use"]
+            },
             "standalone-grant".into(),
         )
     };
