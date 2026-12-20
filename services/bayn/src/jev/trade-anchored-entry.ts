@@ -462,6 +462,107 @@ export const evaluateTradeAnchoredQuoteAnchor = (input: {
   }
 }
 
+const cachedTradeAnchoredPolicies = new WeakMap<
+  object,
+  { readonly policy: TradeAnchoredEntryPolicy; readonly policyHash: string }
+>()
+
+const decodeCachedPolicySync = (
+  input: unknown,
+): { readonly policy: TradeAnchoredEntryPolicy; readonly policyHash: string } => {
+  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+    const cached = cachedTradeAnchoredPolicies.get(input)
+    if (cached !== undefined) return cached
+  }
+  const policy = decodePolicySync(input)
+  const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+  const entry = { policy, policyHash }
+  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+    cachedTradeAnchoredPolicies.set(input, entry)
+  }
+  return entry
+}
+
+const computeTradeAnchoredEntryLimit = (
+  symbol: string,
+  side: TradeAnchoredEntrySide,
+  bid: bigint,
+  ask: bigint,
+  anchor: bigint,
+  policy: TradeAnchoredEntryPolicy,
+): { readonly entryLimit: bigint; readonly clampedToDisplayedQuote: boolean } => {
+  const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
+  if (side === TradeAnchoredEntrySide.Long) {
+    const rawLimit = (anchor * (BPS + offsetBps)) / BPS
+    const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'UP')
+    if (ask >= anchor && quantizedLimit > ask) {
+      return {
+        entryLimit: quantizeInstrumentPriceMicros(symbol, ask, 'DOWN'),
+        clampedToDisplayedQuote: true,
+      }
+    }
+    return { entryLimit: quantizedLimit, clampedToDisplayedQuote: false }
+  }
+  const rawLimit = (anchor * (BPS - offsetBps)) / BPS
+  const quantizedLimit = quantizeInstrumentPriceMicros(symbol, rawLimit, 'DOWN')
+  if (bid <= anchor && quantizedLimit < bid) {
+    return {
+      entryLimit: quantizeInstrumentPriceMicros(symbol, bid, 'UP'),
+      clampedToDisplayedQuote: true,
+    }
+  }
+  return { entryLimit: quantizedLimit, clampedToDisplayedQuote: false }
+}
+
+const evaluateTradeAnchoredBracketPrices = (
+  side: TradeAnchoredEntrySide,
+  anchor: bigint,
+  entryLimit: bigint,
+  policy: TradeAnchoredEntryPolicy,
+  stop: bigint,
+  takeProfit: bigint,
+):
+  | {
+      readonly admitted: false
+      readonly rejectionReason: TradeAnchoredEntryRejectionReason
+      readonly effectiveStopDistanceBpsMicros?: string
+    }
+  | {
+      readonly admitted: true
+      readonly effectiveStopDistanceBpsMicros: string
+    } => {
+  const validBracketOrder =
+    stop > 0n && takeProfit > 0n && (side === TradeAnchoredEntrySide.Long ? stop < takeProfit : stop > takeProfit)
+  if (!validBracketOrder) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.InvalidBracketPrices }
+  }
+  const crossesTakeProfit =
+    side === TradeAnchoredEntrySide.Long
+      ? entryLimit >= takeProfit || anchor >= takeProfit
+      : entryLimit <= takeProfit || anchor <= takeProfit
+  if (crossesTakeProfit) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit }
+  }
+  const stopDistAtLimit = side === TradeAnchoredEntrySide.Long ? entryLimit - stop : stop - entryLimit
+  const stopDistAtAnchor = side === TradeAnchoredEntrySide.Long ? anchor - stop : stop - anchor
+  if (stopDistAtLimit <= 0n || stopDistAtAnchor <= 0n) {
+    return { admitted: false, rejectionReason: TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop }
+  }
+  // Enforce the minimum stop distance at the tightest (worst-case) fill across [anchor, entryLimit].
+  const limitStopIsTighter = stopDistAtLimit * anchor <= stopDistAtAnchor * entryLimit
+  const worstStopDistance = limitStopIsTighter ? stopDistAtLimit : stopDistAtAnchor
+  const worstStopReference = limitStopIsTighter ? entryLimit : anchor
+  const effectiveStopDistanceBpsMicros = asBpsMicrosString(worstStopDistance, worstStopReference)
+  if (worstStopDistance * BPS < BigInt(policy.minimumEffectiveStopDistanceBps) * worstStopReference) {
+    return {
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum,
+      effectiveStopDistanceBpsMicros,
+    }
+  }
+  return { admitted: true, effectiveStopDistanceBpsMicros }
+}
+
 const evaluateDecoded = (
   observation: TradeAnchoredEntryObservation,
   policy: TradeAnchoredEntryPolicy,
@@ -493,31 +594,14 @@ const evaluateDecoded = (
   }
 
   const anchorPriceMicros = anchor.toString()
-  const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
-
-  let entryLimit: bigint
-  let clampedToDisplayedQuote: boolean
-  if (observation.side === TradeAnchoredEntrySide.Long) {
-    const rawLimit = (anchor * (BPS + offsetBps)) / BPS
-    const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'UP')
-    if (ask >= anchor && quantizedLimit > ask) {
-      entryLimit = quantizeInstrumentPriceMicros(observation.symbol, ask, 'DOWN')
-      clampedToDisplayedQuote = true
-    } else {
-      entryLimit = quantizedLimit
-      clampedToDisplayedQuote = false
-    }
-  } else {
-    const rawLimit = (anchor * (BPS - offsetBps)) / BPS
-    const quantizedLimit = quantizeInstrumentPriceMicros(observation.symbol, rawLimit, 'DOWN')
-    if (bid <= anchor && quantizedLimit < bid) {
-      entryLimit = quantizeInstrumentPriceMicros(observation.symbol, bid, 'UP')
-      clampedToDisplayedQuote = true
-    } else {
-      entryLimit = quantizedLimit
-      clampedToDisplayedQuote = false
-    }
-  }
+  const { entryLimit, clampedToDisplayedQuote } = computeTradeAnchoredEntryLimit(
+    observation.symbol,
+    observation.side,
+    bid,
+    ask,
+    anchor,
+    policy,
+  )
 
   if (entryLimit <= 0n) {
     return {
@@ -532,60 +616,19 @@ const evaluateDecoded = (
   }
 
   const entryLimitPriceMicros = entryLimit.toString()
-
-  const crossesTakeProfit =
-    observation.side === TradeAnchoredEntrySide.Long
-      ? entryLimit >= takeProfit || anchor >= takeProfit
-      : entryLimit <= takeProfit || anchor <= takeProfit
-  if (crossesTakeProfit) {
+  const bracket = evaluateTradeAnchoredBracketPrices(observation.side, anchor, entryLimit, policy, stop, takeProfit)
+  if (!bracket.admitted) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit, {
+      decision: rejectDecision(policyHash, observation, bracket.rejectionReason, {
         anchorPriceMicros,
         entryLimitPriceMicros,
+        ...(bracket.effectiveStopDistanceBpsMicros === undefined
+          ? {}
+          : { effectiveStopDistanceBpsMicros: bracket.effectiveStopDistanceBpsMicros }),
         displayedIexSpreadBpsMicros,
         tradeToCloseDriftBpsMicros,
         clampedToDisplayedQuote,
       }),
-      baselineStarved: wideIexSpread,
-    }
-  }
-
-  const stopDistAtLimit = observation.side === TradeAnchoredEntrySide.Long ? entryLimit - stop : stop - entryLimit
-  const stopDistAtAnchor = observation.side === TradeAnchoredEntrySide.Long ? anchor - stop : stop - anchor
-  if (stopDistAtLimit <= 0n || stopDistAtAnchor <= 0n) {
-    return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop, {
-        anchorPriceMicros,
-        entryLimitPriceMicros,
-        displayedIexSpreadBpsMicros,
-        tradeToCloseDriftBpsMicros,
-        clampedToDisplayedQuote,
-      }),
-      baselineStarved: wideIexSpread,
-    }
-  }
-
-  // Enforce the minimum stop distance at the tightest (worst-case) fill across [anchor, entryLimit].
-  const limitStopIsTighter = stopDistAtLimit * anchor <= stopDistAtAnchor * entryLimit
-  const worstStopDistance = limitStopIsTighter ? stopDistAtLimit : stopDistAtAnchor
-  const worstStopReference = limitStopIsTighter ? entryLimit : anchor
-  const effectiveStopDistanceBpsMicros = asBpsMicrosString(worstStopDistance, worstStopReference)
-
-  if (worstStopDistance * BPS < BigInt(policy.minimumEffectiveStopDistanceBps) * worstStopReference) {
-    return {
-      decision: rejectDecision(
-        policyHash,
-        observation,
-        TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum,
-        {
-          anchorPriceMicros,
-          entryLimitPriceMicros,
-          effectiveStopDistanceBpsMicros,
-          displayedIexSpreadBpsMicros,
-          tradeToCloseDriftBpsMicros,
-          clampedToDisplayedQuote,
-        },
-      ),
       baselineStarved: wideIexSpread,
     }
   }
@@ -600,13 +643,82 @@ const evaluateDecoded = (
       rejectionReason: null,
       anchorPriceMicros,
       entryLimitPriceMicros,
-      effectiveStopDistanceBpsMicros,
+      effectiveStopDistanceBpsMicros: bracket.effectiveStopDistanceBpsMicros,
       displayedIexSpreadBpsMicros,
       tradeToCloseDriftBpsMicros,
       recoveredFromWideIexSpread: wideIexSpread,
       clampedToDisplayedQuote,
     }),
     baselineStarved: wideIexSpread,
+  }
+}
+
+export interface TradeAnchoredBracketEvaluation {
+  readonly admitted: boolean
+  readonly rejectionReason: TradeAnchoredEntryRejectionReason | null
+  readonly anchorPriceMicros: string | null
+  readonly entryLimitPriceMicros: string | null
+}
+
+/**
+ * Prepares a per-symbol bracket evaluator by validating policy, feed, quote/trade freshness,
+ * spread ceiling, trade-to-bar-close drift, and clamped entry limit once, avoiding repeated
+ * schema decoding and policy hashing across candidate (stop, takeProfit) pairs.
+ */
+export const prepareTradeAnchoredBracketEvaluator = (input: {
+  readonly observation: unknown
+  readonly side: TradeAnchoredEntrySide
+  readonly policy?: unknown
+}): ((stop: bigint, takeProfit: bigint) => TradeAnchoredBracketEvaluation) => {
+  const { policy } = decodeCachedPolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
+  const observation = decodeQuoteAnchorObservationSync(input.observation)
+  const preBracket = evaluatePreBracketAnchor(observation, policy)
+  if (!preBracket.admitted) {
+    const failed: TradeAnchoredBracketEvaluation = {
+      admitted: false,
+      rejectionReason: preBracket.rejectionReason,
+      anchorPriceMicros: null,
+      entryLimitPriceMicros: null,
+    }
+    return () => failed
+  }
+  const { bid, ask, anchor } = preBracket
+  const anchorPriceMicros = anchor.toString()
+  const { entryLimit } = computeTradeAnchoredEntryLimit(observation.symbol, input.side, bid, ask, anchor, policy)
+  if (entryLimit <= 0n) {
+    return (stop: bigint, takeProfit: bigint) => {
+      const validBracketOrder =
+        stop > 0n &&
+        takeProfit > 0n &&
+        (input.side === TradeAnchoredEntrySide.Long ? stop < takeProfit : stop > takeProfit)
+      return {
+        admitted: false,
+        rejectionReason: validBracketOrder
+          ? TradeAnchoredEntryRejectionReason.EntryLimitNonPositive
+          : TradeAnchoredEntryRejectionReason.InvalidBracketPrices,
+        anchorPriceMicros: validBracketOrder ? anchorPriceMicros : null,
+        entryLimitPriceMicros: null,
+      }
+    }
+  }
+  const entryLimitPriceMicros = entryLimit.toString()
+  return (stop: bigint, takeProfit: bigint) => {
+    const bracket = evaluateTradeAnchoredBracketPrices(input.side, anchor, entryLimit, policy, stop, takeProfit)
+    if (!bracket.admitted) {
+      const isInvalidBracket = bracket.rejectionReason === TradeAnchoredEntryRejectionReason.InvalidBracketPrices
+      return {
+        admitted: false,
+        rejectionReason: bracket.rejectionReason,
+        anchorPriceMicros: isInvalidBracket ? null : anchorPriceMicros,
+        entryLimitPriceMicros: isInvalidBracket ? null : entryLimitPriceMicros,
+      }
+    }
+    return {
+      admitted: true,
+      rejectionReason: null,
+      anchorPriceMicros,
+      entryLimitPriceMicros,
+    }
   }
 }
 
@@ -619,8 +731,7 @@ export const evaluateTradeAnchoredEntryPrice = (input: {
   readonly observation: unknown
   readonly policy?: unknown
 }): TradeAnchoredEntryDecision => {
-  const policy = decodePolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
+  const { policy, policyHash } = decodeCachedPolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
   const observation = decodeObservationSync(input.observation)
-  const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
   return evaluateDecoded(observation, policy, policyHash).decision
 }

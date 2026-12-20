@@ -103,7 +103,7 @@ spec:
                     ' >/dev/null
                   ;;
                 hermes)
-                  expected_hermes_policy_hash=cf265d482f24ddcac4f564c65f57ebb949ce4311ae68ef174a6a149fdb46d951
+                  expected_hermes_policy_hash=bfeb4503d73ed6e5cd59550e0f11dc0d38cad66a167c1cb7237f059e093116e3
                   actual_hermes_policy_hash=$(
                     kubectl -n "$namespace" get networkpolicies.networking.k8s.io -o json |
                       jq -cS '[.items[] | {name: .metadata.name, spec: .spec}] | sort_by(.name)' |
@@ -151,8 +151,8 @@ spec:
                   keycloak) expected_reviewed_policy_hash=f684292a357941c6a41c29f41a8d8af5471dd7f47b08f729193c28a1d66a71d5 ;;
                   observability) expected_reviewed_policy_hash=bc98480fcfafda9fc71b8707689995fabf8aeecd02621d53cd4cb33c3dd4d38d ;;
                   ofz) expected_reviewed_policy_hash=c754c3f2531c48e155a689ef99fbafd1e68f6698bfa5cc9fe3a3f3720a23b18a ;;
-                  opencode) expected_reviewed_policy_hash=acc3d92e77feef8c6d07dde54b0daf3026adf9efb7c89a87759c5015e5261c48 ;;
-                  openresearch) expected_reviewed_policy_hash=6c3de41a51205113d42dd30978bf17228a6ee8d8383d2d545e9c336a15a61829 ;;
+                  opencode) expected_reviewed_policy_hash=6860e71208d1a0df41aab4dfb1fec73225b4b5b8a2bdaf595753fe97da14a849 ;;
+                  openresearch) expected_reviewed_policy_hash=1215d3f5ba28f32f93e19c6f01146bd9d667bb860bfd1015bd7ea965d97be01a ;;
                   paperless) expected_reviewed_policy_hash=174d06c341da8f594d157ec41b3b2a3c66e98443f15243c29a73f3c54effca99 ;;
                   pelican) expected_reviewed_policy_hash=d67eb7e0bb254c9ce30e2338ca2ab4bbf6b2d802d0f56a54543b270c7b0bb959 ;;
                   proompteng) expected_reviewed_policy_hash=b869ee0dcb75f3071ce3bedeed428e281dd9cc1d49a469a62041ce395bf74e73 ;;
