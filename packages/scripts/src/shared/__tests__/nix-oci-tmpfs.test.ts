@@ -51,9 +51,6 @@ describe('Nix OCI build runner storage', () => {
   it('publishes OpenCode on large amd64 and warm arm64 runners', () => {
     const publication = readWorkflow('opencode-build-push.yml')
     expect(callerTmpfs('opencode-build-push.yml', 'image')).toBe(false)
-    const client = 'argocd/applications/agents/openresearch/research.py'
-    expect(publication.toJS().on.push.paths).toContain(client)
-    expect(readWorkflow('opencode-ci.yml').toJS().on.pull_request.paths).toContain(client)
     expect(publication.getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBe(true)
     expect(readWorkflow('opencode-ci.yml').getIn(['jobs', 'image', 'with', 'amd64_tmpfs_large'])).toBeUndefined()
   })

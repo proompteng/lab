@@ -316,7 +316,7 @@ jobs:
           sudo mv kubeconform /usr/local/bin/
           kubeconform -v
 
-      - name: Test shared research evidence and GPU job contracts
+      - name: Test direct OpenResearch access
         working-directory: argocd/applications/agents/openresearch
         run: |
           python3 -m venv "$RUNNER_TEMP/orx-test"

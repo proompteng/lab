@@ -7,10 +7,7 @@ import { type CodexClientConfig, resolveCodexClientConfig } from './runtime-tool
 type Factory = (options: { defaultModel: string }) => CodexAppServerClient
 type JsonValue = number | string | boolean | JsonValue[] | { [key: string]: JsonValue | undefined } | null
 
-export const buildCodexMcpServers = (
-  config: CodexClientConfig,
-  env: Record<string, string | undefined> = process.env,
-) => {
+const buildMcpServers = (config: CodexClientConfig) => {
   const servers: Record<string, { [key: string]: JsonValue | undefined }> = {
     memories: {
       url: config.agentsMcpUrl,
@@ -18,29 +15,27 @@ export const buildCodexMcpServers = (
     atlas: {
       url: config.atlasMcpUrl,
     },
-    openresearch: {
-      url: config.openresearchMcpUrl,
-    },
   }
-  if (env.ALPACA_API_KEY && env.ALPACA_SECRET_KEY) {
+  if (process.env.ALPACA_API_KEY && process.env.ALPACA_SECRET_KEY) {
     servers.alpaca = {
-      command: env.ALPACA_MCP_SERVER_COMMAND ?? '/usr/local/bin/alpaca-mcp-server',
+      command: process.env.ALPACA_MCP_SERVER_COMMAND ?? '/usr/local/bin/alpaca-mcp-server',
       env: {
-        ALPACA_API_KEY: env.ALPACA_API_KEY,
-        ALPACA_SECRET_KEY: env.ALPACA_SECRET_KEY,
-        ALPACA_PAPER_TRADE: env.ALPACA_PAPER_TRADE ?? 'true',
-        ...(env.ALPACA_TOOLSETS ? { ALPACA_TOOLSETS: env.ALPACA_TOOLSETS } : {}),
+        ALPACA_API_KEY: process.env.ALPACA_API_KEY,
+        ALPACA_SECRET_KEY: process.env.ALPACA_SECRET_KEY,
+        ALPACA_PAPER_TRADE: process.env.ALPACA_PAPER_TRADE ?? 'true',
+        ...(process.env.ALPACA_TOOLSETS ? { ALPACA_TOOLSETS: process.env.ALPACA_TOOLSETS } : {}),
       },
     }
   }
   return servers
 }
 
-export const buildCodexClientOptions = (
-  options: { defaultModel: string },
-  env: Record<string, string | undefined> = process.env,
-) => {
-  const config = resolveCodexClientConfig(env)
+const defaultFactory: Factory = (options) => {
+  if (shouldUseMockCodexClient()) {
+    return new MockCodexAppServerClient() as unknown as CodexAppServerClient
+  }
+
+  const config = resolveCodexClientConfig()
   const flamingo = config.flamingo?.model === options.defaultModel ? config.flamingo : null
   const provider = flamingo ? 'flamingo' : 'openai'
   const cliConfigOverrides = ['mcp_servers={}', 'notify=[]', `model_provider=${JSON.stringify(provider)}`]
@@ -55,7 +50,7 @@ export const buildCodexClientOptions = (
       'features.apps=false',
     )
   }
-  return {
+  return new CodexAppServerClient({
     binaryPath: config.binaryPath,
     cliConfigOverrides,
     defaultModel: options.defaultModel,
@@ -64,17 +59,9 @@ export const buildCodexClientOptions = (
       model_provider: provider,
       'features.rmcp_client': true,
       web_search: flamingo ? 'disabled' : 'live',
-      mcp_servers: buildCodexMcpServers(config, env),
+      mcp_servers: buildMcpServers(config),
     },
-  }
-}
-
-const defaultFactory: Factory = (options) => {
-  if (shouldUseMockCodexClient()) {
-    return new MockCodexAppServerClient() as unknown as CodexAppServerClient
-  }
-
-  return new CodexAppServerClient(buildCodexClientOptions(options))
+  })
 }
 
 let factory: Factory = defaultFactory
