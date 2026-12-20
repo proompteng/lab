@@ -192,8 +192,8 @@ const doubleBits = (value: number): string => {
   return binary64.getBigUint64(0).toString(16).padStart(16, '0')
 }
 
-export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, MarketFeatureFailure> =>
-  marketFeatureHash([
+export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, MarketFeatureFailure> => {
+  const fields = [
     bar.provider,
     bar.universeId,
     bar.universeSymbolHash,
@@ -213,7 +213,21 @@ export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, M
     doubleBits(bar.volume),
     bar.vwap === null ? 'null' : doubleBits(bar.vwap),
     bar.tradeCount ?? 'null',
-  ])
+  ]
+  if (!fields.every((field) => typeof field === 'string' && field.isWellFormed())) return marketFeatureHash(fields)
+  return Result.try({
+    try: () => sha256(JSON.stringify(fields)),
+    catch: (cause) =>
+      failure('hash', 'feature content is not canonical', {
+        _tag: 'CanonicalJsonFailure',
+        path: '$',
+        reason: 'sha256-failed',
+        actualType: 'canonical-json',
+        operation: 'sha256',
+        cause,
+      }),
+  })
+}
 
 export const featureMatchesBars = (
   feature: RollingMarketFeature,

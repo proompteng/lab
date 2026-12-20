@@ -112,7 +112,10 @@ def install(home):
         (folder / "pin.json").write_text(json.dumps(pin, indent=2) + "\n")
         (folder / "pin.json").replace(data / "pin.json")
         for name in (*COMMANDS.values(), "checks.py", "probe.py", "snapshot.py"):
-            shutil.copyfile(HERE / name, folder / name)
+            source = HERE
+            if name in ("practice.py", "trajectories.py"):
+                source = HERE.parents[1] / "agents/scripts"
+            shutil.copyfile(source / name, folder / name)
             (folder / name).chmod(0o755)
             (folder / name).replace(data / name)
         for name, source in COMMANDS.items():

@@ -44,7 +44,7 @@ export const createKubectlTools = (): EffectTool[] => [
     name: 'kubectl_admin',
     title: 'Run admin kubectl',
     description:
-      'Run kubectl exec (including read-only diagnostics) or authorized administration. Pass argv after kubectl. No repo session.',
+      'Use target_probe first for tools or SQL columns. Run kubectl exec (including read-only diagnostics) or authorized administration. Pass argv after kubectl. No repo session.',
     inputSchema: CliInputSchema,
     outputSchema: CommandResultSchema,
     annotations: destructiveAnnotations,
