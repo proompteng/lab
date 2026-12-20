@@ -1302,11 +1302,24 @@ export const makeBrokerObservationStore = (
           return yield* sql`
     WITH owner AS (
       SELECT account_id, generation,
-        GREATEST(next_poll_not_before, (
-          SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
-          FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-          WHERE intent.account_id = broker_observations.account_id
-        )) AS next_poll_not_before,
+        GREATEST(
+          next_poll_not_before,
+          (
+            SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+            WHERE intent.account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM jev_be30_commands
+            WHERE account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(requested_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM native_protection_cancel_commands
+            WHERE account_id = broker_observations.account_id
+          )
+        ) AS next_poll_not_before,
         clock_timestamp() AS checked_at FROM broker_observations
       WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
     ), pending_protection AS (
@@ -1425,9 +1438,28 @@ export const makeBrokerObservationStore = (
               WHERE account_id = ${accountId} AND generation = ${ticket.generation}
             )
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM jev_be30_commands
+          WHERE account_id = ${accountId}
+            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_commands
+          WHERE account_id = ${accountId}
+            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
         AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
           AND observed_at > ${ticket.startedAt}::timestamptz)
         AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
+          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
+            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
+        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
           AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
             WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
       RETURNING account_id
@@ -1520,6 +1552,8 @@ export const makeBrokerObservationStore = (
         AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
           AND observed_at > completed_at)
         AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
+          AND recorded_at > notification_fence_at)
+        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
           AND recorded_at > notification_fence_at)
         AND (${intentId}::text IS NULL OR NOT EXISTS (
           SELECT 1 FROM (

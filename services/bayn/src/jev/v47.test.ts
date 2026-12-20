@@ -659,3 +659,143 @@ test('v51 enforces decoupled 5bp R:R with 0.05R micro-floor + [0.25, 0.50) dead-
   expect(evaluateShortTarget(99.7, protocol)[0]?.stopLimitPriceMicros).toBe('103060000')
   expect(evaluateShortTarget(98.3, decodedV51)[0]?.stopLimitPriceMicros).toBe('103210000')
 })
+
+test('dormant reward-weighted composite ranking preserves strict weak ordering across all permutations with unscorable candidates', () => {
+  const pair = [
+    {
+      symbol: 'AAPL',
+      proposalId: 'aapl-low-rr',
+      structuralSupport: 0.75,
+      compositeRank: 18_000_000n,
+      modeledGainMicros: 5_100n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'NVDA',
+      proposalId: 'nvda-high-rr',
+      structuralSupport: 0.75,
+      compositeRank: 17_500_000n,
+      modeledGainMicros: 16_700n,
+      modeledLossMicros: 10_000n,
+    },
+  ] as const
+  expect(selectJevEntryCandidatesFromSupported(pair, 1, false)[0]?.symbol).toBe('AAPL')
+  expect(selectJevEntryCandidatesFromSupported(pair, 1, false, true)[0]?.symbol).toBe('NVDA')
+
+  const a = {
+    symbol: 'AAPL',
+    proposalId: 'a-low-rr',
+    structuralSupport: 0.75,
+    compositeRank: 20_000_000n,
+    modeledGainMicros: 5_100n,
+    modeledLossMicros: 10_000n,
+  }
+  const b = {
+    symbol: 'MSFT',
+    proposalId: 'b-unscorable',
+    structuralSupport: 0.75,
+    compositeRank: 15_000_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const c = {
+    symbol: 'NVDA',
+    proposalId: 'c-high-rr',
+    structuralSupport: 0.75,
+    compositeRank: 12_000_000n,
+    modeledGainMicros: 20_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const permutations = [
+    [a, b, c],
+    [a, c, b],
+    [b, a, c],
+    [b, c, a],
+    [c, a, b],
+    [c, b, a],
+  ] as const
+  for (const permutation of permutations) {
+    expect(selectJevEntryCandidatesFromSupported(permutation, 3, false, true).map(({ symbol }) => symbol)).toEqual([
+      'NVDA',
+      'AAPL',
+      'MSFT',
+    ])
+  }
+})
+
+test('v51 keeps a valid 09:30-12:00 ET entry window on 210m early-close sessions under its 60m cutoff while v50 stays locked', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  const v50ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (
+    v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3' ||
+    v50ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3'
+  ) {
+    throw new Error('Expected v3 cycle execution policies')
+  }
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const earlyCloseSession = {
+    date: '2026-11-27',
+    openAt: '2026-11-27T14:30:00.000Z',
+    closeAt: '2026-11-27T18:00:00.000Z',
+  }
+  const earlyCalendar = {
+    ...native.snapshot.manifest.calendar,
+    sessions: [earlyCloseSession],
+    providerSessions: [
+      {
+        date: earlyCloseSession.date,
+        regularOpenAt: earlyCloseSession.openAt,
+        regularCloseAt: earlyCloseSession.closeAt,
+        sessionOpenAt: earlyCloseSession.openAt,
+        sessionCloseAt: earlyCloseSession.closeAt,
+      },
+    ],
+  }
+  const beforeCutoffEarlyIso = '2026-11-27T16:59:59.000Z'
+  const cutoffEarlyIso = '2026-11-27T17:00:00.000Z'
+  expect(selectIntradayExecutionSession(earlyCalendar, v51ExecutionPolicy, beforeCutoffEarlyIso)?.date).toBe(
+    '2026-11-27',
+  )
+  expect(selectIntradayExecutionSession(earlyCalendar, v51ExecutionPolicy, cutoffEarlyIso)).toBeUndefined()
+  const v51EarlyDraft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v51ExecutionPolicy,
+      },
+      earlyCalendar,
+      earlyCloseSession,
+      1,
+    ),
+  )
+  expect(v51EarlyDraft.window.submissionCutoffAt).toBe(cutoffEarlyIso)
+  expect(
+    Result.isSuccess(
+      jevObservationQuery(v51EarlyDraft, decodedV51, earlyCalendar, beforeCutoffEarlyIso, JevPurpose.Entry),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(jevObservationQuery(v51EarlyDraft, decodedV51, earlyCalendar, cutoffEarlyIso, JevPurpose.Entry)),
+  ).toBe(true)
+  expect(selectIntradayExecutionSession(earlyCalendar, v50ExecutionPolicy, cutoffEarlyIso)?.date).toBe('2026-11-27')
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(
+    Result.isSuccess(
+      makeIntradayCycleDraft(
+        {
+          cycleBindingId: native.draft.identity.qualificationRunId,
+          strategyName: 'jev',
+          strategyProtocolHash: '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a',
+          accountId: native.draft.identity.accountId,
+          executionPolicy: v50ExecutionPolicy,
+        },
+        earlyCalendar,
+        earlyCloseSession,
+        1,
+      ),
+    ),
+  ).toBe(true)
+})

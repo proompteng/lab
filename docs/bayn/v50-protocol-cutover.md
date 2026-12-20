@@ -28,25 +28,40 @@ performance require new forward observations. The LIVE qualification gate stays 
 
 ## Separate v51 research candidate
 
-[PR #17381](https://github.com/proompteng/lab/pull/17381) staged a second strategy using the v50 name before
-either change had execution authority. The candidate now uses its own v51 identity and the same Jev 1.16.0 model
-as v50. It tests four changes together.
+The dormant `bayn.jev.protocol.v51` research candidate is kept separate from authorized v50 PAPER execution.
+It binds the same TypeSafe Jev 1.16.0 model and retains unchanged v50 risk limits (`18 bps` risk budget,
+`20%` gross/symbol weight). Alternative sizing experiments such as `36 bps` / `40%` (which also exceed the
+`$40,000` per-order and per-symbol notional cap above `$100,000` equity) are unauthorized research only and
+are excluded from executable protocol definitions.
 
-- Require modeled reward of at least 0.05 per unit of planned loss while retaining the `[0.25, 0.50)` dead-zone exclusion (`v51TimedCooldownIntradayAlphaFilterPolicy`), evaluated against the 5 basis point reference stop-limit decoupled from the 20 basis point broker protective collar.
-- Stop opening positions 60 minutes before the close (`v51IntradayExecutionModel`, `submissionCutoffBeforeCloseMs: 3_600_000`) so 45-minute holds clear the `15:55 ET` flatten window.
-- Place a 20 basis point protective limit offset on initial and BE30 replacement stops (`v51ProtectiveStopLimitSlippageBps = 20`).
-- Exclude MU from entries.
+- Require modeled reward of at least `0.05` per unit of planned loss while retaining the `[0.25, 0.50)` dead-zone
+  exclusion (`v51TimedCooldownIntradayAlphaFilterPolicy`), evaluated against the `5 bps` reference stop-limit
+  decoupled from the `20 bps` broker protective collar. Tradeoff: funding and initial stops remain conservative
+  at `20 bps`, but worst-case collar-fill loss can exceed the `5 bps` R:R denominator.
+- End new entries `60` minutes before the close (`v51IntradayExecutionModel`,
+  `submissionCutoffBeforeCloseMs: 3_600_000`) so `45`-minute holds clear the `15:55 ET` flatten window. On a
+  regular session the cutoff is `15:00 ET`; on a `210`-minute early-close session it leaves a valid
+  `09:30–12:00 ET` entry window (unlike a `240`-minute cutoff, which skips `210`-minute sessions entirely).
+  Position management continues through the execution window.
+- Place a `20 bps` protective limit offset on initial and BE30 replacement stops
+  (`v51ProtectiveStopLimitSlippageBps = 20`).
+- Exclude `MU` from entry candidates.
+- The strict-weak-ordering reward-weighted composite ranker helper (`rankCompositeByRewardRisk`) remains
+  dormant (default `false`) in `selectJevEntryCandidates` so v51 stays aligned with the paired shadow rules.
 
-The v50 trading protocol retains the five basis point protective limit offset, full candidate set, original
-reward and risk filter, and original entry cutoff. Its PostgreSQL admission and sealed mandate exclude the v51
-candidate. The observations that motivated the candidate come from the same five sessions used to design it.
-Evaluate each change on new sessions with fees and stressed costs before considering a separate mandate:
+The v50 PAPER protocol retains the `18 bps` risk budget, `20%` gross cap, `5 bps` protective limit offset, full
+candidate set, original reward and risk filter, and `5`-minute entry cutoff. Its PostgreSQL admission and sealed
+mandate exclude v51. Prior retrospective December sessions informed the hypothesis design and do not demonstrate
+future or live earnings.
 
 - `parameterSchemaVersion`: `bayn.jev.protocol.v51`
 - `equityPolicyHash`: `53c580ba1bd4498a0254ff131940f6410fa39bbdf170901c8894cab7089d1c6d`
 - `parameterHash`: `fcffb624369480e4de56ea52016a7722f805641ab1bec1c130da1c9647c31c2a`
 - `protocolHash`: `e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b`
-- Daily paired out-of-sample shadow attribution (`v51Shadow` in `BaynDailySleeves/daily/status` and
-  `BaynDailySleeves/daily/v51ShadowResult`) scores joint `v51` and isolated single-gate deltas
-  (`RR_EXCLUDED`, `PRE_CLOSE_60M_CUTOFF`, `EXCLUDED_SYMBOL`) plus `middayWindow` diagnostics using modeled net payoffs,
-  posted fees, and `1bp/side` stressed costs over a 20-session rolling track.
+- Paired shadow diagnostics (`v51Shadow` in `BaynDailySleeves/daily/status` and
+  `BaynDailySleeves/daily/v51ShadowResult`) score observed control episodes only
+  (`evaluationScope: 'observed-control-episode-filter-only'`, `simulatesReplacementEntries: false`,
+  `simulatesStopCollarFills: false`) across joint v51 and isolated single-gate deltas (`RR_EXCLUDED`,
+  `PRE_CLOSE_60M_CUTOFF`, `EXCLUDED_SYMBOL`) plus `middayWindow` diagnostics with posted fees and `1bp/side`
+  stressed costs over a 20-session rolling track. Incomplete, unpriced, or malformed evidence fails closed
+  (`blocked: 'evidence'`) without blocking normal scorecard settlement or submitting orders.

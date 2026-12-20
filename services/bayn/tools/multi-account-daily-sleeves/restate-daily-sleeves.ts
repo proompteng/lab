@@ -1014,24 +1014,46 @@ const settleV51Shadow = async (
   frozenAt: string,
   revision: string,
 ) => {
-  const day = record.v51ShadowDay
-  const intraday = record.intraday!
-  const complete =
-    day != null &&
-    day.date === intraday.date &&
-    day.paired.controlMicros === intraday.netRealizedMicros &&
-    !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
-    !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
-    !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
-  const result = complete ? learnV51Shadow(await ctx.get<V51ShadowTrack>(v51ShadowKey), day, frozenAt, revision) : null
-  if (result !== null) ctx.set(v51ShadowKey, result.track)
-  const status: V51ShadowStatus = result?.report ?? {
-    mode: 'shadow',
-    session: intraday.date,
-    blocked: complete ? 'continuity' : 'evidence',
+  const intraday = record.intraday
+  if (intraday == null) return
+  try {
+    const day = record.v51ShadowDay
+    const complete =
+      day != null &&
+      day.date === intraday.date &&
+      day.unpricedProtection === 0 &&
+      day.paired.controlMicros === intraday.netRealizedMicros &&
+      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+    const stored = complete ? await ctx.get<V51ShadowTrack>(v51ShadowKey) : null
+    if (
+      stored !== null &&
+      (typeof stored !== 'object' ||
+        !Array.isArray(stored.observations) ||
+        typeof stored.lastFrozenAt !== 'string' ||
+        typeof stored.historyHash !== 'string')
+    ) {
+      throw new Error('corrupted v51Shadow track')
+    }
+    const result = complete ? learnV51Shadow(stored, day, frozenAt, revision) : null
+    if (result !== null) ctx.set(v51ShadowKey, result.track)
+    const status: V51ShadowStatus = result?.report ?? {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: complete ? 'continuity' : 'evidence',
+    }
+    ctx.set('latestV51Shadow', status)
+    ctx.set(v51ShadowKey + ':' + intraday.date, status)
+  } catch {
+    const status: V51ShadowStatus = {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: 'evidence',
+    }
+    ctx.set('latestV51Shadow', status)
+    ctx.set(v51ShadowKey + ':' + intraday.date, status)
   }
-  ctx.set('latestV51Shadow', status)
-  ctx.set(v51ShadowKey + ':' + intraday.date, status)
 }
 
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {

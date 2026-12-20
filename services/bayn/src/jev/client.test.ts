@@ -5,8 +5,8 @@ import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result } from '../hash'
-import { JevClient, JevClientLive, JevError } from './client'
-import { JevFailure, jevEndpoint, jevModel, prepareJevRequest } from './contract'
+import { JevClient, JevClientForModelLive, JevClientLive, JevError } from './client'
+import { JevFailure, jevEndpoint, jevModel, prepareJevRequest, retainedJevModelV49 } from './contract'
 import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { retainedJevProtocolV49Document } from './protocol'
 import { requestFixture, responseFixture } from './test-support'
@@ -40,6 +40,42 @@ describe('Jev inference transport', () => {
     if (Result.isFailure(result)) expect(result.failure.failure).toBe(JevFailure.Request)
     expect(calls).toBe(0)
   })
+  test('JevClientForModelLive pins each client strictly to its requested model', async () => {
+    for (const [pinned, other] of [
+      [retainedJevModelV49, jevModel],
+      [jevModel, retainedJevModelV49],
+    ] as const) {
+      let calls = 0
+      const http = HttpClient.make((request) => {
+        calls += 1
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(request, new Response(JSON.stringify({ ...responseFixture(), model: pinned }))),
+        )
+      })
+      const ok = await Effect.runPromise(
+        JevClient.pipe(
+          Effect.flatMap((client) => client.evaluate({ ...requestFixture, model: pinned }, 1000)),
+          Effect.provide(JevClientForModelLive(key, 1000, pinned)),
+          Effect.provideService(HttpClient.HttpClient, http),
+        ),
+      )
+      expect(ok.response.model).toBe(pinned)
+      expect(calls).toBe(1)
+
+      const rejected = await Effect.runPromise(
+        JevClient.pipe(
+          Effect.flatMap((client) => client.evaluate({ ...requestFixture, model: other }, 1000)),
+          Effect.result,
+          Effect.provide(JevClientForModelLive(key, 1000, pinned)),
+          Effect.provideService(HttpClient.HttpClient, http),
+        ),
+      )
+      expect(Result.isFailure(rejected)).toBe(true)
+      if (Result.isFailure(rejected)) expect(rejected.failure.failure).toBe(JevFailure.Request)
+      expect(calls).toBe(1)
+    }
+  })
+
   test('retains the v49 request and response hashes without rebinding either to the active model', async () => {
     const request = entryEvaluationRequestFixture(
       '2026-12-18T15:00:32.000Z',

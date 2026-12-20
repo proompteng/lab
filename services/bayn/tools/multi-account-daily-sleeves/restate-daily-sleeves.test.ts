@@ -383,6 +383,140 @@ describe('overnight fee refresh', () => {
     expect(await handlers.v51ShadowResult(ctx, { session: 'invalid' })).toBeNull()
   })
 
+  test('v51Shadow isolates incompatible shadow inputs and same-day replays without blocking scorecard settlement or sending orders', async () => {
+    const baseIntraday = emptyDay(sessionDate, due)
+    const validDay = {
+      date: baseIntraday.date,
+      accountHash: 'a'.repeat(64),
+      controlCohort: jevPrograms.JEV_V50.cohort,
+      controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+      policy: v51ShadowPolicy.hash,
+      open: sessionDate + 'T14:30:00.000Z',
+      nextOpen: '2026-12-15T14:30:00.000Z',
+      evidenceHash: 'd'.repeat(64),
+      episodes: 1,
+      unpricedProtection: 0,
+      paired: {
+        skipped: 0,
+        controlMicros: '0',
+        shadowMicros: '0',
+        deltaMicros: '0',
+        stressedControlMicros: '0',
+        stressedShadowMicros: '0',
+        stressedDeltaMicros: '0',
+        controlTurnoverMicros: '0',
+        shadowTurnoverMicros: '0',
+        retainedBps: null,
+      },
+      byGate: v51ShadowPolicy.gates.map((gate) => ({
+        gate,
+        count: 0,
+        pnlMicros: '0',
+        units: '0',
+        standaloneDeltaMicros: '0',
+        standaloneStressedDeltaMicros: '0',
+      })),
+      middayWindow: { retainedEntries: 0, pnlMicros: '0', stressedPnlMicros: '0' },
+    }
+
+    const incompatibleCases = [
+      { name: 'null day', v51ShadowDay: null, expectedBlocked: 'evidence' as const },
+      {
+        name: 'unpriced protection',
+        v51ShadowDay: { ...validDay, unpricedProtection: 1 },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'mismatched date',
+        v51ShadowDay: { ...validDay, date: '2026-12-13' as const },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'mismatched controlMicros',
+        v51ShadowDay: { ...validDay, paired: { ...validDay.paired, controlMicros: '1' } },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'wrong policy hash',
+        v51ShadowDay: { ...validDay, policy: '0'.repeat(64) },
+        expectedBlocked: 'continuity' as const,
+      },
+    ]
+
+    for (const { v51ShadowDay, expectedBlocked } of incompatibleCases) {
+      const harness = start(async () => ({
+        ...first,
+        ranAt: due,
+        intraday: baseIntraday,
+        v51ShadowDay,
+      }))
+      await harness.handlers.ensureScheduled(harness.ctx)
+      const sendsBefore = harness.sends.length
+      harness.setNow(Date.parse(due))
+      expect((await harness.refresh()).error).toBeNull()
+      expect(harness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+      expect((await harness.handlers.status(harness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+      expect((await harness.handlers.status(harness.ctx)).v51Shadow).toEqual({
+        mode: 'shadow',
+        session: sessionDate,
+        blocked: expectedBlocked,
+      })
+      expect(harness.sends.slice(sendsBefore)).toHaveLength(0)
+    }
+
+    const corruptedHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v51ShadowDay: validDay,
+    }))
+    await corruptedHarness.handlers.ensureScheduled(corruptedHarness.ctx)
+    corruptedHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, {
+      observations: 'corrupted',
+      lastFrozenAt: 'invalid',
+      sourceRevision: 'bad',
+      historyHash: 'bad',
+    })
+    const corruptedSendsBefore = corruptedHarness.sends.length
+    corruptedHarness.setNow(Date.parse(due))
+    expect((await corruptedHarness.refresh()).error).toBeNull()
+    expect(corruptedHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).v51Shadow).toEqual({
+      mode: 'shadow',
+      session: sessionDate,
+      blocked: 'evidence',
+    })
+    expect(corruptedHarness.sends.slice(corruptedSendsBefore)).toHaveLength(0)
+
+    const priorTrack = {
+      observations: [validDay],
+      lastFrozenAt: '2026-12-14T22:00:00.000Z',
+      sourceRevision: 'a'.repeat(40),
+      historyHash: 'b'.repeat(64),
+    }
+    const replayHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v51ShadowDay: validDay,
+    }))
+    await replayHarness.handlers.ensureScheduled(replayHarness.ctx)
+    replayHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, priorTrack)
+    const replaySendsBefore = replayHarness.sends.length
+    replayHarness.setNow(Date.parse(due))
+    expect((await replayHarness.refresh()).error).toBeNull()
+    expect(replayHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+    expect(replayHarness.state.get('v51Shadow:' + v51ShadowPolicy.hash)).toEqual(priorTrack)
+    expect((await replayHarness.handlers.status(replayHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+    expect((await replayHarness.handlers.status(replayHarness.ctx)).v51Shadow).toEqual({
+      mode: 'shadow',
+      session: sessionDate,
+      blocked: 'continuity',
+    })
+    expect(replayHarness.sends.slice(replaySendsBefore)).toHaveLength(0)
+  })
+
   test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
     const day = emptyDay(sessionDate, due)
     for (const intraday of [

@@ -400,3 +400,374 @@ test('learnV51Shadow accumulates 20-session rolling history and archives cleanly
   expect(restarted?.report.rolling.pairedSessions).toBe(1)
   expect(restarted?.report.policyHash).toBe(v51ShadowPolicy.hash)
 })
+
+test('measureV51Shadow excludes missing or unpriceable protection from complete shadow evidence and learnV51Shadow rejects unpriced counts', () => {
+  const unpricedEntry: AuditSession = {
+    ...baseSession,
+    entries: baseSession.entries.map((entry) => (entry.id === 'e1' ? { ...entry, referenceMicros: null } : entry)),
+    orders: baseSession.orders.map((order) =>
+      order.id === 'o1-in' ? { ...order, type: OrderType.Market, limitMicros: null } : order,
+    ),
+  }
+  const missingStop: AuditSession = {
+    ...baseSession,
+    orders: baseSession.orders.filter((order) => order.id !== 'o1-sl'),
+  }
+  const missingTarget: AuditSession = {
+    ...baseSession,
+    orders: baseSession.orders.filter((order) => order.id !== 'o1-tp'),
+  }
+  const unpriceableLongGainCrossed: AuditSession = {
+    ...baseSession,
+    orders: baseSession.orders.map((order) =>
+      order.id === 'o1-tp' ? { ...order, limitMicros: '99990000', exitReferenceMicros: '99990000' } : order,
+    ),
+  }
+  const unpriceableLongGainAfterFees: AuditSession = {
+    ...baseSession,
+    orders: baseSession.orders.map((order) =>
+      order.id === 'o1-tp' ? { ...order, limitMicros: '100000100', exitReferenceMicros: '100000100' } : order,
+    ),
+  }
+  const unpriceableLongLoss: AuditSession = {
+    ...baseSession,
+    orders: baseSession.orders.map((order) =>
+      order.id === 'o1-sl'
+        ? { ...order, stopMicros: '100010000', limitMicros: '99960000', exitReferenceMicros: '100010000' }
+        : order,
+    ),
+  }
+  const shortBase: AuditSession = {
+    ...baseSession,
+    entries: [makeEntry('s1', 'AAPL', Sell, 40, 100)],
+    orders: [
+      {
+        id: 'os1-in',
+        entryId: 's1',
+        parentId: null,
+        symbol: 'AAPL',
+        side: Sell,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '100000000',
+        stopMicros: null,
+        exitReferenceMicros: null,
+        openedAt: '2026-12-18T15:40:01.000Z',
+        terminalAt: '2026-12-18T15:40:02.000Z',
+        protective: false,
+      },
+      {
+        id: 'os1-tp',
+        entryId: 's1',
+        parentId: 'os1-in',
+        symbol: 'AAPL',
+        side: Buy,
+        type: OrderType.Limit,
+        status: OrderStatus.Canceled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '100010000',
+        stopMicros: null,
+        exitReferenceMicros: '100010000',
+        openedAt: '2026-12-18T15:40:02.000Z',
+        terminalAt: '2026-12-18T15:50:00.000Z',
+        protective: true,
+      },
+      {
+        id: 'os1-sl',
+        entryId: 's1',
+        parentId: 'os1-in',
+        symbol: 'AAPL',
+        side: Buy,
+        type: OrderType.StopLimit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '101050000',
+        stopMicros: '101000000',
+        exitReferenceMicros: '101000000',
+        openedAt: '2026-12-18T15:40:02.000Z',
+        terminalAt: '2026-12-18T15:50:00.000Z',
+        protective: true,
+      },
+    ],
+    fills: [
+      fill('fs1-in', 'os1-in', 'AAPL', '2026-12-18T15:40:02.000Z', Sell, 40, 100, 0),
+      fill('fs1-out', 'os1-sl', 'AAPL', '2026-12-18T15:50:00.000Z', Buy, 40, 101, -40),
+    ],
+  }
+  const shortClocks = {
+    strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+    nextOpen,
+    available: new Map(shortBase.fills.map((f) => [f.id, f.at])),
+    decisions: new Map([['s1', '2026-12-18T15:40:00.000Z']]),
+  }
+  const unpriceableShortLoss: AuditSession = {
+    ...shortBase,
+    orders: shortBase.orders.map((order) =>
+      order.id === 'os1-tp'
+        ? { ...order, limitMicros: '99800000', exitReferenceMicros: '99800000' }
+        : order.id === 'os1-sl'
+          ? { ...order, stopMicros: '99990000', limitMicros: '100040000', exitReferenceMicros: '99990000' }
+          : order,
+    ),
+  }
+
+  for (const session of [
+    unpricedEntry,
+    missingStop,
+    missingTarget,
+    unpriceableLongGainCrossed,
+    unpriceableLongGainAfterFees,
+    unpriceableLongLoss,
+  ]) {
+    expect(measureV51Shadow('paper-account-1', session, episodesOf(session), clocks)).toBeNull()
+  }
+  expect(measureV51Shadow('paper-account-1', shortBase, episodesOf(shortBase), shortClocks)).toBeNull()
+  expect(
+    measureV51Shadow('paper-account-1', unpriceableShortLoss, episodesOf(unpriceableShortLoss), shortClocks),
+  ).toBeNull()
+
+  const validDay = measureV51Shadow('paper-account-1', baseSession, episodesOf(baseSession), clocks)!
+  expect(
+    learnV51Shadow(null, { ...validDay, unpricedProtection: 1 }, '2026-12-18T21:25:00.000Z', 'a'.repeat(40)),
+  ).toBeNull()
+})
+
+test('measureV51Shadow rejects partial days and learnV51Shadow rejects same-day replay', () => {
+  const episodes = episodesOf(baseSession)
+  const noExitEpisode = episodes.map((episode, index) => (index === 0 ? { ...episode, exited: [] } : episode))
+  expect(measureV51Shadow('paper-account-1', baseSession, noExitEpisode, clocks)).toBeNull()
+
+  const extraFillSession: AuditSession = {
+    ...baseSession,
+    fills: [...baseSession.fills, fill('f-extra', 'o1-in', 'NVDA', '2026-12-18T15:06:00.000Z', Buy, 1, 100, 0)],
+  }
+  const extraFillClocks = {
+    ...clocks,
+    available: new Map(extraFillSession.fills.map((f) => [f.id, f.at])),
+  }
+  expect(measureV51Shadow('paper-account-1', extraFillSession, episodes, extraFillClocks)).toBeNull()
+
+  const afterCloseSession: AuditSession = {
+    ...baseSession,
+    fills: baseSession.fills.map((f) => (f.id === 'f4-out' ? { ...f, at: '2026-12-18T21:00:00.000Z' } : f)),
+  }
+  const afterCloseClocks = {
+    ...clocks,
+    available: new Map(afterCloseSession.fills.map((f) => [f.id, f.at])),
+  }
+  expect(
+    measureV51Shadow('paper-account-1', afterCloseSession, episodesOf(afterCloseSession), afterCloseClocks),
+  ).toBeNull()
+
+  const day1 = measureV51Shadow('paper-account-1', baseSession, episodes, clocks)!
+  const first = learnV51Shadow(null, day1, '2026-12-18T21:25:00.000Z', 'a'.repeat(40))!
+  expect(learnV51Shadow(first.track, day1, '2026-12-18T21:30:00.000Z', 'a'.repeat(40))).toBeNull()
+})
+
+test('measureV51Shadow fails closed on incomplete session evidence or malformed numerics', () => {
+  const episodes = episodesOf(baseSession)
+  for (const incomplete of [
+    { ...baseSession, pendingFees: 1 },
+    { ...baseSession, missingFillEvents: 1 },
+    { ...baseSession, unverifiedDecisions: 1 },
+    { ...baseSession, postedFeeDebitMicros: 'not-a-number' },
+  ]) {
+    expect(measureV51Shadow('paper-account-1', incomplete, episodes, clocks)).toBeNull()
+  }
+})
+
+test('measureV51Shadow breaks simultaneous Limit TP ties deterministically regardless of order array order', () => {
+  const extraTp: AuditOrder = {
+    id: 'o1-tp-tight',
+    entryId: 'e1',
+    parentId: 'o1-in',
+    symbol: 'NVDA',
+    side: Sell,
+    type: OrderType.Limit,
+    status: OrderStatus.Canceled,
+    quantityAtoms: String(50n * 1_000_000_000n),
+    limitMicros: '100020000',
+    stopMicros: null,
+    exitReferenceMicros: '100020000',
+    openedAt: '2026-12-18T15:05:02.000Z',
+    terminalAt: '2026-12-18T15:10:00.000Z',
+    protective: true,
+  }
+  const forward: AuditSession = { ...baseSession, orders: [extraTp, ...baseSession.orders] }
+  const reversed: AuditSession = { ...baseSession, orders: [...baseSession.orders, extraTp] }
+  const dayForward = measureV51Shadow('paper-account-1', forward, episodesOf(forward), clocks)
+  const dayReversed = measureV51Shadow('paper-account-1', reversed, episodesOf(reversed), clocks)
+  expect(dayForward).not.toBeNull()
+  expect(dayReversed).not.toBeNull()
+  expect(dayForward?.evidenceHash).toBe(dayReversed?.evidenceHash)
+  expect(dayForward?.byGate).toEqual(dayReversed?.byGate)
+  expect(dayForward?.byGate.find((row) => row.gate === 'RR_EXCLUDED')?.count).toBe(1)
+})
+
+test('measureV51Shadow scores SHORT boundary R:R with 5bp stop-limit and cover fees', () => {
+  const shortSession: AuditSession = {
+    ...baseSession,
+    entries: [makeEntry('s1', 'AAPL', Sell, 40, 100)],
+    orders: [
+      {
+        id: 'os1-in',
+        entryId: 's1',
+        parentId: null,
+        symbol: 'AAPL',
+        side: Sell,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '100000000',
+        stopMicros: null,
+        exitReferenceMicros: null,
+        openedAt: '2026-12-18T15:40:01.000Z',
+        terminalAt: '2026-12-18T15:40:02.000Z',
+        protective: false,
+      },
+      {
+        id: 'os1-tp',
+        entryId: 's1',
+        parentId: 'os1-in',
+        symbol: 'AAPL',
+        side: Buy,
+        type: OrderType.Limit,
+        status: OrderStatus.Canceled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '99949800',
+        stopMicros: null,
+        exitReferenceMicros: '99949800',
+        openedAt: '2026-12-18T15:40:02.000Z',
+        terminalAt: '2026-12-18T15:50:00.000Z',
+        protective: true,
+      },
+      {
+        id: 'os1-sl',
+        entryId: 's1',
+        parentId: 'os1-in',
+        symbol: 'AAPL',
+        side: Buy,
+        type: OrderType.StopLimit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(40n * 1_000_000_000n),
+        limitMicros: '101050000',
+        stopMicros: '101000000',
+        exitReferenceMicros: '101000000',
+        openedAt: '2026-12-18T15:40:02.000Z',
+        terminalAt: '2026-12-18T15:50:00.000Z',
+        protective: true,
+      },
+    ],
+    fills: [
+      fill('fs1-in', 'os1-in', 'AAPL', '2026-12-18T15:40:02.000Z', Sell, 40, 100, 0),
+      fill('fs1-out', 'os1-sl', 'AAPL', '2026-12-18T15:50:00.000Z', Buy, 40, 101, -40),
+    ],
+  }
+  const shortClocks = {
+    strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+    nextOpen,
+    available: new Map(shortSession.fills.map((f) => [f.id, f.at])),
+    decisions: new Map([['s1', '2026-12-18T15:40:00.000Z']]),
+  }
+  const day = measureV51Shadow('paper-account-1', shortSession, episodesOf(shortSession), shortClocks)
+  expect(day?.paired.skipped).toBe(1)
+  expect(day?.byGate.find((row) => row.gate === 'RR_EXCLUDED')?.count).toBe(1)
+})
+
+test('measureV51Shadow applies 60m cutoff on 210m early-close sessions and omits midday diagnostics', () => {
+  const earlyCloseSession: AuditSession = {
+    ...baseSession,
+    calendar: { openAt: '2026-12-18T14:30:00.000Z', closeAt: '2026-12-18T18:00:00.000Z' },
+    entries: [makeEntry('ec1', 'NVDA', Buy, 50, 100), makeEntry('ec2', 'MSFT', Buy, 25, 100)],
+    orders: [
+      orders[0]!,
+      { ...orders[1]!, openedAt: '2026-12-18T16:59:02.000Z', terminalAt: '2026-12-18T17:10:00.000Z' },
+      { ...orders[2]!, openedAt: '2026-12-18T16:59:02.000Z', terminalAt: '2026-12-18T17:10:00.000Z' },
+      {
+        id: 'ec2-in',
+        entryId: 'ec2',
+        parentId: null,
+        symbol: 'MSFT',
+        side: Buy,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(25n * 1_000_000_000n),
+        limitMicros: '100000000',
+        stopMicros: null,
+        exitReferenceMicros: null,
+        openedAt: '2026-12-18T17:00:01.000Z',
+        terminalAt: '2026-12-18T17:00:02.000Z',
+        protective: false,
+      },
+      {
+        id: 'ec2-tp',
+        entryId: 'ec2',
+        parentId: 'ec2-in',
+        symbol: 'MSFT',
+        side: Sell,
+        type: OrderType.Limit,
+        status: OrderStatus.Filled,
+        quantityAtoms: String(25n * 1_000_000_000n),
+        limitMicros: '100200000',
+        stopMicros: null,
+        exitReferenceMicros: '100200000',
+        openedAt: '2026-12-18T17:00:02.000Z',
+        terminalAt: '2026-12-18T17:15:00.000Z',
+        protective: true,
+      },
+      {
+        id: 'ec2-sl',
+        entryId: 'ec2',
+        parentId: 'ec2-in',
+        symbol: 'MSFT',
+        side: Sell,
+        type: OrderType.StopLimit,
+        status: OrderStatus.Canceled,
+        quantityAtoms: String(25n * 1_000_000_000n),
+        limitMicros: '98950000',
+        stopMicros: '99000000',
+        exitReferenceMicros: '99000000',
+        openedAt: '2026-12-18T17:00:02.000Z',
+        terminalAt: '2026-12-18T17:15:00.000Z',
+        protective: true,
+      },
+    ].map((order) =>
+      order.id === 'o1-in'
+        ? { ...order, entryId: 'ec1', openedAt: '2026-12-18T16:59:01.000Z', terminalAt: '2026-12-18T16:59:02.000Z' }
+        : order.id === 'o1-tp' || order.id === 'o1-sl'
+          ? { ...order, entryId: 'ec1' }
+          : order,
+    ),
+    fills: [
+      fill('fec1-in', 'o1-in', 'NVDA', '2026-12-18T16:59:02.000Z', Buy, 50, 100, 0),
+      fill('fec1-out', 'o1-tp', 'NVDA', '2026-12-18T17:10:00.000Z', Sell, 50, 100.2, 10),
+      fill('fec2-in', 'ec2-in', 'MSFT', '2026-12-18T17:00:02.000Z', Buy, 25, 100, 0),
+      fill('fec2-out', 'ec2-tp', 'MSFT', '2026-12-18T17:15:00.000Z', Sell, 25, 100.2, 5),
+    ],
+  }
+  const earlyClocks = {
+    strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+    nextOpen,
+    available: new Map(earlyCloseSession.fills.map((f) => [f.id, f.at])),
+    decisions: new Map([
+      ['ec1', '2026-12-18T16:59:00.000Z'],
+      ['ec2', '2026-12-18T17:00:00.000Z'],
+    ]),
+  }
+  const day = measureV51Shadow('paper-account-1', earlyCloseSession, episodesOf(earlyCloseSession), earlyClocks)
+  expect(day?.paired.skipped).toBe(1)
+  expect(day?.byGate.find((row) => row.gate === 'PRE_CLOSE_60M_CUTOFF')?.count).toBe(1)
+  expect(day?.middayWindow.retainedEntries).toBe(0)
+})
+
+test('v51ShadowPolicy and learnV51Shadow report disclose episode-filter-only scope', () => {
+  const day = measureV51Shadow('paper-account-1', baseSession, episodesOf(baseSession), clocks)!
+  const learned = learnV51Shadow(null, day, '2026-12-18T21:25:00.000Z', 'a'.repeat(40))!
+  expect(v51ShadowPolicy.evaluationScope).toBe('observed-control-episode-filter-only')
+  expect(v51ShadowPolicy.simulatesReplacementEntries).toBe(false)
+  expect(v51ShadowPolicy.simulatesStopCollarFills).toBe(false)
+  expect(learned.report.evaluationScope).toBe('observed-control-episode-filter-only')
+  expect(learned.report.simulatesReplacementEntries).toBe(false)
+  expect(learned.report.simulatesStopCollarFills).toBe(false)
+})

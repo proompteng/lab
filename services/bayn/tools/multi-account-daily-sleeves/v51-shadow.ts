@@ -52,6 +52,9 @@ const rule = {
   historySessions: 20,
   gap: 'archive-and-restart-rolling',
   cost: 'retain-posted-fees-plus-1bp-each-side',
+  evaluationScope: 'observed-control-episode-filter-only',
+  simulatesReplacementEntries: false,
+  simulatesStopCollarFills: false,
 } as const
 
 export const v51ShadowPolicy = { ...rule, hash: digest(rule) }
@@ -96,7 +99,14 @@ const initialProtectiveTerms = (
       }
     } else if (order.type === OrderType.Limit && order.limitMicros !== null) {
       const limitMicros = BigInt(order.limitMicros)
-      if (initialTarget === null || before(order.openedAt, initialTarget.openedAt)) {
+      if (
+        initialTarget === null ||
+        before(order.openedAt, initialTarget.openedAt) ||
+        (order.openedAt === initialTarget.openedAt &&
+          (entrySide === OrderSide.Buy
+            ? limitMicros > initialTarget.limitMicros
+            : limitMicros < initialTarget.limitMicros))
+      ) {
         initialTarget = { openedAt: order.openedAt, limitMicros }
       }
     }
@@ -132,7 +142,13 @@ const evaluateModeledRewardRiskPayoffs = (input: {
       (stopMicros * BigInt(10_000 - rrSlippageBps) + 9_999n) / 10_000n,
       'UP',
     )
-    if (rrStopLimit <= 0n || rrStopLimit > stopMicros || stopMicros >= entryLimitMicros) return null
+    if (
+      rrStopLimit <= 0n ||
+      rrStopLimit > stopMicros ||
+      stopMicros >= entryLimitMicros ||
+      targetMicros <= entryLimitMicros
+    )
+      return null
     const stopValue = jevExitLimitValue({
       protocol: candidateJevProtocolV51Document,
       feeAt,
@@ -150,9 +166,12 @@ const evaluateModeledRewardRiskPayoffs = (input: {
     if (Result.isFailure(entryFees) || Result.isFailure(stopValue) || Result.isFailure(targetValue)) return null
     const acquisitionCostMicros = notionalMicros + entryFees.success.cashMicros
     if (stopValue.success.conservativeNetMicros <= 0n) return null
+    const modeledGainMicros = targetValue.success.conservativeNetMicros - acquisitionCostMicros
+    const modeledLossMicros = acquisitionCostMicros - stopValue.success.conservativeNetMicros
+    if (modeledGainMicros <= 0n || modeledLossMicros <= 0n) return null
     return {
-      modeledGainMicros: targetValue.success.conservativeNetMicros - acquisitionCostMicros,
-      modeledLossMicros: acquisitionCostMicros - stopValue.success.conservativeNetMicros,
+      modeledGainMicros,
+      modeledLossMicros,
     }
   }
 
@@ -186,9 +205,12 @@ const evaluateModeledRewardRiskPayoffs = (input: {
   if (Result.isFailure(entryFees) || Result.isFailure(stopCover) || Result.isFailure(targetCover)) return null
   const proceeds = notionalMicros - entryFees.success.cashMicros
   if (proceeds <= 0n) return null
+  const modeledGainMicros = proceeds - targetCover.success
+  const modeledLossMicros = stopCover.success - proceeds
+  if (modeledGainMicros <= 0n || modeledLossMicros <= 0n) return null
   return {
-    modeledGainMicros: proceeds - targetCover.success,
-    modeledLossMicros: stopCover.success - proceeds,
+    modeledGainMicros,
+    modeledLossMicros,
   }
 }
 
@@ -198,201 +220,203 @@ export const measureV51Shadow = (
   episodes: readonly ClosedEpisode[],
   clocks?: V51ShadowClocks,
 ) => {
-  const { calendar, date, fills, orders } = session
-  if (calendar === null || clocks === undefined || clocks.nextOpen === null || clocks.nextOpen.slice(0, 10) <= date)
-    return null
-  const control = controlPrograms.find((program) => program.strategyProtocol === clocks.strategyProtocol)
-  if (
-    control === undefined ||
-    session.entries.some((e) => e.sleeve !== control.cohort) ||
-    session.openingPositions.some((p) => p.quantityAtoms !== '0')
-  )
-    return null
-
-  const openMs = Date.parse(calendar.openAt)
-  const closeMs = Date.parse(calendar.closeAt)
-  const cutoffMs = closeMs - rule.entryCutoffMinutesBeforeClose * 60_000
-  const closed = new Set<string>()
-  const seen = new Set<string>()
-  const gateBuckets = new Map<V51ShadowGate, { count: number; pnl: bigint; units: bigint }>(
-    gates.map((gate) => [gate, { count: 0, pnl: 0n, units: 0n }]),
-  )
-
-  let totalUnits = 0n
-  let grossPnl = 0n
-  let skippedCount = 0
-  let skippedPnl = 0n
-  let skippedUnits = 0n
-  let unpricedProtection = 0
-  let middayRetainedEntries = 0
-  let middayRetainedPnl = 0n
-  let middayRetainedUnits = 0n
-  const rows = []
-
-  for (const { entry, entered, exited } of episodes) {
-    const { id, symbol, side } = entry
-    const decision = clocks.decisions.get(id)
-    const first = entered[0]
+  try {
+    const { calendar, date, fills, orders } = session
     if (
-      entry.sleeve !== control.cohort ||
-      closed.has(id) ||
-      first === undefined ||
-      exited.length === 0 ||
-      decision === undefined ||
-      before(decision, calendar.openAt) ||
-      !before(decision, first.at)
+      calendar === null ||
+      clocks === undefined ||
+      clocks.nextOpen === null ||
+      clocks.nextOpen.slice(0, 10) <= date ||
+      session.pendingFees !== 0 ||
+      session.missingFillEvents !== 0 ||
+      session.unverifiedDecisions !== 0
     )
       return null
-    closed.add(id)
+    const control = controlPrograms.find((program) => program.strategyProtocol === clocks.strategyProtocol)
+    if (
+      control === undefined ||
+      session.entries.some((e) => e.sleeve !== control.cohort) ||
+      session.openingPositions.some((p) => p.quantityAtoms !== '0')
+    )
+      return null
 
-    let pnl = 0n
-    let units = 0n
-    let enteredUnits = 0n
-    let enteredQtyAtoms = 0n
-    for (const fill of entered) {
-      const recorded = clocks.available.get(fill.id)
-      if (recorded == null || seen.has(fill.id) || fill.realizedMicros === null || !before(fill.at, calendar.closeAt))
+    const openMs = Date.parse(calendar.openAt)
+    const closeMs = Date.parse(calendar.closeAt)
+    const cutoffMs = closeMs - rule.entryCutoffMinutesBeforeClose * 60_000
+    const closed = new Set<string>()
+    const seen = new Set<string>()
+    const gateBuckets = new Map<V51ShadowGate, { count: number; pnl: bigint; units: bigint }>(
+      gates.map((gate) => [gate, { count: 0, pnl: 0n, units: 0n }]),
+    )
+
+    let totalUnits = 0n
+    let grossPnl = 0n
+    let skippedCount = 0
+    let skippedPnl = 0n
+    let skippedUnits = 0n
+    let unpricedProtection = 0
+    let middayRetainedEntries = 0
+    let middayRetainedPnl = 0n
+    let middayRetainedUnits = 0n
+    const rows = []
+
+    for (const { entry, entered, exited } of episodes) {
+      const { id, symbol, side } = entry
+      const decision = clocks.decisions.get(id)
+      const first = entered[0]
+      if (
+        entry.sleeve !== control.cohort ||
+        closed.has(id) ||
+        first === undefined ||
+        exited.length === 0 ||
+        decision === undefined ||
+        before(decision, calendar.openAt) ||
+        !before(decision, first.at)
+      )
         return null
-      seen.add(fill.id)
-      const q = BigInt(fill.quantityAtoms)
-      const p = BigInt(fill.priceAtoms)
-      pnl += BigInt(fill.realizedMicros) - BigInt(fill.feeMicros)
-      units += q * p
-      enteredUnits += q * p
-      enteredQtyAtoms += q
-    }
-    for (const fill of exited) {
-      const recorded = clocks.available.get(fill.id)
-      if (recorded == null || seen.has(fill.id) || fill.realizedMicros === null || !before(fill.at, calendar.closeAt))
-        return null
-      seen.add(fill.id)
-      pnl += BigInt(fill.realizedMicros) - BigInt(fill.feeMicros)
-      units += BigInt(fill.quantityAtoms) * BigInt(fill.priceAtoms)
-    }
+      closed.add(id)
 
-    const decisionMs = Date.parse(decision)
-    const matchedGates: V51ShadowGate[] = []
-    if (decisionMs >= cutoffMs) matchedGates.push('PRE_CLOSE_60M_CUTOFF')
-    if (!v51CandidateSet.has(symbol)) matchedGates.push('EXCLUDED_SYMBOL')
+      let pnl = 0n
+      let units = 0n
+      for (const fill of entered) {
+        const recorded = clocks.available.get(fill.id)
+        if (recorded == null || seen.has(fill.id) || fill.realizedMicros === null || !before(fill.at, calendar.closeAt))
+          return null
+        seen.add(fill.id)
+        pnl += BigInt(fill.realizedMicros) - BigInt(fill.feeMicros)
+        units += BigInt(fill.quantityAtoms) * BigInt(fill.priceAtoms)
+      }
+      for (const fill of exited) {
+        const recorded = clocks.available.get(fill.id)
+        if (recorded == null || seen.has(fill.id) || fill.realizedMicros === null || !before(fill.at, calendar.closeAt))
+          return null
+        seen.add(fill.id)
+        pnl += BigInt(fill.realizedMicros) - BigInt(fill.feeMicros)
+        units += BigInt(fill.quantityAtoms) * BigInt(fill.priceAtoms)
+      }
 
-    const entryOrder = orders.find((o) => o.id === first.orderId)
-    const entryLimitMicros =
-      entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
-        ? BigInt(entryOrder.limitMicros)
-        : entry.referenceMicros !== null
-          ? BigInt(entry.referenceMicros)
-          : enteredQtyAtoms > 0n
-            ? enteredUnits / (enteredQtyAtoms * 1_000n)
+      const decisionMs = Date.parse(decision)
+      const matchedGates: V51ShadowGate[] = []
+      if (decisionMs >= cutoffMs) matchedGates.push('PRE_CLOSE_60M_CUTOFF')
+      if (!v51CandidateSet.has(symbol)) matchedGates.push('EXCLUDED_SYMBOL')
+
+      const entryOrder = orders.find((o) => o.id === first.orderId)
+      const entryLimitMicros =
+        entryOrder?.limitMicros !== null && entryOrder?.limitMicros !== undefined
+          ? BigInt(entryOrder.limitMicros)
+          : entry.referenceMicros !== null
+            ? BigInt(entry.referenceMicros)
             : null
-    const { stopMicros, targetMicros } = initialProtectiveTerms(orders, id, side)
-    if (entryLimitMicros !== null && stopMicros !== null && targetMicros !== null) {
-      const payoffs = evaluateModeledRewardRiskPayoffs({
+      const { stopMicros, targetMicros } = initialProtectiveTerms(orders, id, side)
+      if (entryLimitMicros !== null && stopMicros !== null && targetMicros !== null) {
+        const payoffs = evaluateModeledRewardRiskPayoffs({
+          symbol,
+          side,
+          quantityAtoms: BigInt(entry.quantityAtoms),
+          entryLimitMicros,
+          stopMicros,
+          targetMicros,
+          feeAt: decision,
+        })
+        if (payoffs === null) {
+          unpricedProtection++
+        } else if (
+          !evaluateModeledRewardRiskDeadZoneGate({
+            modeledGainMicros: payoffs.modeledGainMicros,
+            modeledLossMicros: payoffs.modeledLossMicros,
+            ...(v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps === undefined
+              ? {}
+              : { minimumModeledRewardRiskBps: v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps }),
+            excludedMinInclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
+            excludedMaxExclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
+          }).admitted
+        ) {
+          matchedGates.push('RR_EXCLUDED')
+        }
+      } else {
+        unpricedProtection++
+      }
+
+      for (const gate of matchedGates) {
+        const bucket = gateBuckets.get(gate)!
+        bucket.count++
+        bucket.pnl += pnl
+        bucket.units += units
+      }
+      if (matchedGates.length > 0) {
+        skippedCount++
+        skippedPnl += pnl
+        skippedUnits += units
+      } else if (isMiddayDiagnosticWindow(openMs, closeMs, decisionMs)) {
+        middayRetainedEntries++
+        middayRetainedPnl += pnl
+        middayRetainedUnits += units
+      }
+      totalUnits += units
+      grossPnl += pnl
+      rows.push({
+        id,
         symbol,
         side,
-        quantityAtoms: BigInt(entry.quantityAtoms),
-        entryLimitMicros,
-        stopMicros,
-        targetMicros,
-        feeAt: decision,
+        decision,
+        matchedGates,
+        pnl: pnl.toString(),
+        units: units.toString(),
       })
-      if (payoffs === null) {
-        unpricedProtection++
-      } else if (
-        payoffs.modeledGainMicros <= 0n ||
-        payoffs.modeledLossMicros <= 0n ||
-        !evaluateModeledRewardRiskDeadZoneGate({
-          modeledGainMicros: payoffs.modeledGainMicros,
-          modeledLossMicros: payoffs.modeledLossMicros,
-          ...(v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps === undefined
-            ? {}
-            : { minimumModeledRewardRiskBps: v51TimedCooldownIntradayAlphaFilterPolicy.minimumModeledRewardRiskBps }),
-          excludedMinInclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMinInclusiveBps,
-          excludedMaxExclusiveBps: v51TimedCooldownIntradayAlphaFilterPolicy.excludedModeledRewardRiskMaxExclusiveBps,
-        }).admitted
-      ) {
-        matchedGates.push('RR_EXCLUDED')
-      }
-    } else {
-      unpricedProtection++
     }
 
-    for (const gate of matchedGates) {
-      const bucket = gateBuckets.get(gate)!
-      bucket.count++
-      bucket.pnl += pnl
-      bucket.units += units
-    }
-    if (matchedGates.length > 0) {
-      skippedCount++
-      skippedPnl += pnl
-      skippedUnits += units
-    } else if (isMiddayDiagnosticWindow(openMs, closeMs, decisionMs)) {
-      middayRetainedEntries++
-      middayRetainedPnl += pnl
-      middayRetainedUnits += units
-    }
-    totalUnits += units
-    grossPnl += pnl
-    rows.push({
-      id,
-      symbol,
-      side,
-      decision,
-      matchedGates,
-      pnl: pnl.toString(),
-      units: units.toString(),
-    })
-  }
+    if (seen.size !== fills.length || !fills.every((f) => seen.has(f.id)) || unpricedProtection > 0) return null
+    const controlNet = grossPnl - BigInt(session.postedFeeDebitMicros)
+    const delta = -skippedPnl
+    const shadowNet = controlNet + delta
+    const shadowUnits = totalUnits - skippedUnits
+    const stressedControl = controlNet - stress(totalUnits)
+    const stressedShadow = shadowNet - stress(shadowUnits)
 
-  if (seen.size !== fills.length || !fills.every((f) => seen.has(f.id))) return null
-  const controlNet = grossPnl - BigInt(session.postedFeeDebitMicros)
-  const delta = -skippedPnl
-  const shadowNet = controlNet + delta
-  const shadowUnits = totalUnits - skippedUnits
-  const stressedControl = controlNet - stress(totalUnits)
-  const stressedShadow = shadowNet - stress(shadowUnits)
-
-  return {
-    date,
-    accountHash: sha256(account),
-    controlCohort: control.cohort,
-    controlProtocol: control.strategyProtocol,
-    open: calendar.openAt,
-    nextOpen: clocks.nextOpen,
-    policy: v51ShadowPolicy.hash,
-    episodes: rows.length,
-    unpricedProtection,
-    evidenceHash: digest(rows.toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))),
-    paired: {
-      skipped: skippedCount,
-      controlMicros: controlNet.toString(),
-      shadowMicros: shadowNet.toString(),
-      deltaMicros: delta.toString(),
-      stressedControlMicros: stressedControl.toString(),
-      stressedShadowMicros: stressedShadow.toString(),
-      stressedDeltaMicros: (stressedShadow - stressedControl).toString(),
-      controlTurnoverMicros: (totalUnits / perMicro).toString(),
-      shadowTurnoverMicros: (shadowUnits / perMicro).toString(),
-      retainedBps: totalUnits === 0n ? null : Number((shadowUnits * 10_000n) / totalUnits),
-    },
-    byGate: gates.map((gate) => {
-      const bucket = gateBuckets.get(gate)!
-      const standaloneDelta = -bucket.pnl
-      const standaloneStressedShadow = controlNet + standaloneDelta - stress(totalUnits - bucket.units)
-      return {
-        gate,
-        count: bucket.count,
-        pnlMicros: bucket.pnl.toString(),
-        units: bucket.units.toString(),
-        standaloneDeltaMicros: standaloneDelta.toString(),
-        standaloneStressedDeltaMicros: (standaloneStressedShadow - stressedControl).toString(),
-      }
-    }),
-    middayWindow: {
-      retainedEntries: middayRetainedEntries,
-      pnlMicros: middayRetainedPnl.toString(),
-      stressedPnlMicros: (middayRetainedPnl - stress(middayRetainedUnits)).toString(),
-    },
+    return {
+      date,
+      accountHash: sha256(account),
+      controlCohort: control.cohort,
+      controlProtocol: control.strategyProtocol,
+      open: calendar.openAt,
+      nextOpen: clocks.nextOpen,
+      policy: v51ShadowPolicy.hash,
+      episodes: rows.length,
+      unpricedProtection,
+      evidenceHash: digest(rows.toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))),
+      paired: {
+        skipped: skippedCount,
+        controlMicros: controlNet.toString(),
+        shadowMicros: shadowNet.toString(),
+        deltaMicros: delta.toString(),
+        stressedControlMicros: stressedControl.toString(),
+        stressedShadowMicros: stressedShadow.toString(),
+        stressedDeltaMicros: (stressedShadow - stressedControl).toString(),
+        controlTurnoverMicros: (totalUnits / perMicro).toString(),
+        shadowTurnoverMicros: (shadowUnits / perMicro).toString(),
+        retainedBps: totalUnits === 0n ? null : Number((shadowUnits * 10_000n) / totalUnits),
+      },
+      byGate: gates.map((gate) => {
+        const bucket = gateBuckets.get(gate)!
+        const standaloneDelta = -bucket.pnl
+        const standaloneStressedShadow = controlNet + standaloneDelta - stress(totalUnits - bucket.units)
+        return {
+          gate,
+          count: bucket.count,
+          pnlMicros: bucket.pnl.toString(),
+          units: bucket.units.toString(),
+          standaloneDeltaMicros: standaloneDelta.toString(),
+          standaloneStressedDeltaMicros: (standaloneStressedShadow - stressedControl).toString(),
+        }
+      }),
+      middayWindow: {
+        retainedEntries: middayRetainedEntries,
+        pnlMicros: middayRetainedPnl.toString(),
+        stressedPnlMicros: (middayRetainedPnl - stress(middayRetainedUnits)).toString(),
+      },
+    }
+  } catch {
+    return null
   }
 }
 
@@ -444,6 +468,7 @@ export const learnV51Shadow = (
 ) => {
   if (
     day.policy !== v51ShadowPolicy.hash ||
+    day.unpricedProtection !== 0 ||
     day.open.slice(0, 10) !== day.date ||
     !before(day.open, frozenAt) ||
     !before(frozenAt, day.nextOpen)
@@ -484,6 +509,9 @@ export const learnV51Shadow = (
       candidateSchemaVersion: rule.candidateSchemaVersion,
       candidateProtocol: rule.candidateProtocol,
       policyHash: v51ShadowPolicy.hash,
+      evaluationScope: rule.evaluationScope,
+      simulatesReplacementEntries: rule.simulatesReplacementEntries,
+      simulatesStopCollarFills: rule.simulatesStopCollarFills,
       historyHash: track.historyHash,
       missedOpen,
       rotatedControlFrom,
