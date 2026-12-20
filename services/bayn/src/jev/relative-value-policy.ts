@@ -475,7 +475,8 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   let maxNetNotionalUsd = 0
   let maxSymbolNotionalUsd = 0
   let maxParticipationRate = 0
-  let pendingTargetWeights: Readonly<Record<string, number>> | null = null
+  const pendingOrders: Array<{ fillMinute: number; weights: Readonly<Record<string, number>> }> = []
+  let activeRetryWeights: Readonly<Record<string, number>> | null = null
   const fills: RelativeValueFill[] = []
 
   const updateExposureMaximaFromPrices = (
@@ -695,28 +696,33 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
   }
 
   const endMinute = sessionLength - policy.entryCutoffMinutesBeforeClose
-  const loopEnd = Math.max(endMinute, flattenMinute)
-  for (let t = policy.startMinute; t < loopEnd; t += policy.stepMinutes) {
-    markOpenPositionsAtMinute(t)
-    const allowNewEntries = t < endMinute
-    const fillMinute = t + delay
+  const loopEnd = Math.max(policy.startMinute, flattenMinute)
+  for (let m = policy.startMinute; m < loopEnd; m++) {
+    // Execute scheduled delayed orders when the simulation clock reaches their fill minute.
+    while (pendingOrders.length > 0 && pendingOrders[0]!.fillMinute <= m) {
+      activeRetryWeights = pendingOrders.shift()!.weights
+    }
+    if (activeRetryWeights !== null) {
+      const done = applyTargetWeights(activeRetryWeights, m, 'rebalance')
+      if (done) activeRetryWeights = null
+    }
+
+    // Mark open inventory strictly at the current simulation minute open.
+    markOpenPositionsAtMinute(m)
+
+    if ((m - policy.startMinute) % policy.stepMinutes !== 0) continue
+
+    const allowNewEntries = m < endMinute
+    const fillMinute = m + delay
     const barClose: Record<string, number | null> = {}
     for (const sym of allSyms) {
-      barClose[sym] = input.signalCloses[sym]?.[t] ?? null
+      barClose[sym] = input.signalCloses[sym]?.[m] ?? null
     }
     const lags = computeIntradaySectorResidualsBps(barClose, input.signalFirstOpen, input.betas, policy, signalMode)
     const eligibleSyms = policy.universe.filter((sym) => Object.hasOwn(lags, sym))
-    if (eligibleSyms.length === 0) {
-      if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
-        const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
-        if (done) pendingTargetWeights = null
-      }
-      continue
-    }
 
-    let changed = false
     if (signalMode === 'equal_weight_placebo') {
-      if (t === policy.startMinute && allowNewEntries) {
+      if (m === policy.startMinute && allowNewEntries && eligibleSyms.length > 0) {
         const placeboWeights: Record<string, number> = {}
         for (const sym of allSyms) placeboWeights[sym] = 0
         for (const sym of eligibleSyms) {
@@ -729,32 +735,32 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           for (const sym of Object.keys(placeboWeights)) {
             placeboWeights[sym] = placeboWeights[sym]! / sumAbs
           }
-          pendingTargetWeights = placeboWeights
           rotations += 1
           if (fillMinute < flattenMinute) {
-            const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
-            if (done) pendingTargetWeights = null
+            pendingOrders.push({ fillMinute, weights: placeboWeights })
           }
         }
-      } else if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
-        const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
-        if (done) pendingTargetWeights = null
       }
       continue
     }
 
+    let changed = false
     for (let k = 0; k < numTranches; k++) {
       const threshold = policy.entryThresholdsBps[k]!
       const cur = slots[k]
       if (cur != null) {
-        const age = t - cur.entryMinute
-        const curLag = lags[cur.symbol] ?? 0
-        if ((age >= policy.minHoldMinutes && curLag <= policy.exitThresholdBps) || age >= policy.maxHoldMinutes) {
+        const age = m - cur.entryMinute
+        const hasLag = Object.hasOwn(lags, cur.symbol)
+        const curLag = hasLag ? lags[cur.symbol]! : undefined
+        if (
+          (age >= policy.minHoldMinutes && curLag !== undefined && curLag <= policy.exitThresholdBps) ||
+          age >= policy.maxHoldMinutes
+        ) {
           slots[k] = null
           changed = true
         }
       }
-      if (allowNewEntries && slots[k] == null) {
+      if (allowNewEntries && slots[k] == null && eligibleSyms.length > 0) {
         const taken = policy.distinctSymbolsAcrossTranches
           ? new Set(slots.filter((s): s is RelativeValueSlot => s !== null).map((s) => s.symbol))
           : null
@@ -773,7 +779,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
         if (bestLag >= threshold) {
           slots[k] = {
             symbol: bestSym,
-            entryMinute: t,
+            entryMinute: m,
             beta: input.betas[bestSym] ?? 1,
           }
           changed = true
@@ -782,14 +788,12 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
       }
     }
 
-    if (changed) {
+    if (changed && fillMinute < flattenMinute) {
       const active = slots.filter((s): s is RelativeValueSlot => s !== null)
-      pendingTargetWeights = computeTargetWeights(active, input.betas, policy, hedgeMode)
-    }
-
-    if (pendingTargetWeights !== null && fillMinute < flattenMinute) {
-      const done = applyTargetWeights(pendingTargetWeights, fillMinute, 'rebalance')
-      if (done) pendingTargetWeights = null
+      pendingOrders.push({
+        fillMinute,
+        weights: computeTargetWeights(active, input.betas, policy, hedgeMode),
+      })
     }
   }
 

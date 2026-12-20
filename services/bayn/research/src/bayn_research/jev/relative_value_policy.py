@@ -569,7 +569,8 @@ def simulate_relative_value_session(
     max_net = 0.0
     max_sym = 0.0
     max_part = 0.0
-    pending_target_weights: dict[str, float] | None = None
+    pending_orders: list[tuple[int, dict[str, float]]] = []
+    active_retry_weights: dict[str, float] | None = None
     fills: list[FillRecord] = []
 
     def update_exposure_maxima(positions: Mapping[str, int], prices: Mapping[str, float]) -> None:
@@ -782,28 +783,31 @@ def simulate_relative_value_session(
         return fully_reached_target
 
     end_minute = session_length - policy.entry_cutoff_minutes_before_close
-    loop_end = max(end_minute, flatten_minute)
-    for t in range(policy.start_minute, loop_end, policy.step_minutes):
-        mark_open_positions(t)
-        allow_new_entries = t < end_minute
-        fill_minute = t + delay
+    loop_end = max(policy.start_minute, flatten_minute)
+    for m in range(policy.start_minute, loop_end):
+        # Execute scheduled delayed orders when the simulation clock reaches their fill minute.
+        while pending_orders and pending_orders[0][0] <= m:
+            active_retry_weights = pending_orders.pop(0)[1]
+        if active_retry_weights is not None and apply_target_weights(active_retry_weights, m, "rebalance"):
+            active_retry_weights = None
+
+        # Mark open inventory strictly at the current simulation minute open.
+        mark_open_positions(m)
+
+        if (m - policy.start_minute) % policy.step_minutes != 0:
+            continue
+
+        allow_new_entries = m < end_minute
+        fill_minute = m + delay
         bar_close: dict[str, float | None] = {
-            sym: (signal_closes[sym][t] if (sym in signal_closes and t < len(signal_closes[sym])) else None)
+            sym: (signal_closes[sym][m] if (sym in signal_closes and m < len(signal_closes[sym])) else None)
             for sym in all_syms
         }
         lags = compute_intraday_sector_residuals_bps(bar_close, signal_first_open, betas, policy, signal_mode)
         eligible = [sym for sym in policy.universe if sym in lags]
-        if not eligible:
-            if (
-                pending_target_weights is not None
-                and fill_minute < flatten_minute
-                and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
-            ):
-                pending_target_weights = None
-            continue
 
         if signal_mode == "equal_weight_placebo":
-            if t == policy.start_minute and allow_new_entries:
+            if m == policy.start_minute and allow_new_entries and eligible:
                 pw: dict[str, float] = {sym: 0.0 for sym in all_syms}
                 for sym in eligible:
                     bi = betas.get(sym, 1.0)
@@ -811,18 +815,9 @@ def simulate_relative_value_session(
                     pw[policy.hedge_symbol] -= bi / (1.0 + bi)
                 sum_abs = sum(abs(v) for v in pw.values())
                 if sum_abs > 0:
-                    pending_target_weights = {k: v / sum_abs for k, v in pw.items()}
                     rotations += 1
-                    if fill_minute < flatten_minute and apply_target_weights(
-                        pending_target_weights, fill_minute, "rebalance"
-                    ):
-                        pending_target_weights = None
-            elif (
-                pending_target_weights is not None
-                and fill_minute < flatten_minute
-                and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
-            ):
-                pending_target_weights = None
+                    if fill_minute < flatten_minute:
+                        pending_orders.append((fill_minute, {k: v / sum_abs for k, v in pw.items()}))
             continue
 
         changed = False
@@ -830,14 +825,15 @@ def simulate_relative_value_session(
             cur = slots[k]
             if cur is not None:
                 sym_cur, ent_m, _ = cur
-                age = t - ent_m
-                if (age >= policy.min_hold_minutes and lags.get(sym_cur, 0.0) <= policy.exit_threshold_bps) or (
-                    age >= policy.max_hold_minutes
-                ):
+                age = m - ent_m
+                cur_lag = lags.get(sym_cur)
+                if (
+                    age >= policy.min_hold_minutes and cur_lag is not None and cur_lag <= policy.exit_threshold_bps
+                ) or age >= policy.max_hold_minutes:
                     slots[k] = None
                     changed = True
 
-            if allow_new_entries and slots[k] is None:
+            if allow_new_entries and slots[k] is None and eligible:
                 if policy.distinct_symbols_across_tranches:
                     taken = {s[0] for s in slots if s is not None}
                     candidates = [sym for sym in eligible if sym not in taken]
@@ -848,20 +844,13 @@ def simulate_relative_value_session(
                 # Deterministic tie-break matching TS ascending lexicographical order.
                 best_sym = min(candidates, key=lambda sym: (-lags[sym], sym))
                 if lags[best_sym] >= threshold:
-                    slots[k] = (best_sym, t, betas.get(best_sym, 1.0))
+                    slots[k] = (best_sym, m, betas.get(best_sym, 1.0))
                     changed = True
                     rotations += 1
 
-        if changed:
+        if changed and fill_minute < flatten_minute:
             active = [s for s in slots if s is not None]
-            pending_target_weights = compute_target_weights(active, betas, policy, hedge_mode)
-
-        if (
-            pending_target_weights is not None
-            and fill_minute < flatten_minute
-            and apply_target_weights(pending_target_weights, fill_minute, "rebalance")
-        ):
-            pending_target_weights = None
+            pending_orders.append((fill_minute, compute_target_weights(active, betas, policy, hedge_mode)))
 
     apply_target_weights({}, flatten_minute, "eod_flatten")
 

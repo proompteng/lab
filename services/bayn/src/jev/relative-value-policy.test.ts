@@ -678,4 +678,99 @@ describe('Jev relative-value policy', () => {
     expect(res.endingShares['AMD']).toBe(0)
     expect(res.endingShares['SMH']).toBe(0)
   })
+
+  test('preserves unknown residuals, enforces maxHold without signals, and defers delayed fills on clock', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 60
+    const mkBase = () => {
+      const closes: Record<string, (number | null)[]> = {}
+      const opens: Record<string, (number | null)[]> = {}
+      const vols: Record<string, number[]> = {}
+      const firstOpens: Record<string, number> = {}
+      const betas: Record<string, number> = {}
+      for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+        closes[sym] = Array.from({ length: len }, () => 100)
+        opens[sym] = Array.from({ length: len }, () => 100)
+        vols[sym] = Array.from({ length: len }, () => 50_000)
+        firstOpens[sym] = 100
+        betas[sym] = 1.0
+      }
+      return { closes, opens, vols, firstOpens, betas }
+    }
+
+    // 1. Missing AMD signal close at minute 25 MUST NOT fabricate a convergence exit at minute 26.
+    const miss = mkBase()
+    for (let m = 10; m < 40; m++) {
+      miss.closes['AMD']![m] = 98
+      miss.opens['AMD']![m] = 98
+    }
+    miss.closes['AMD']![25] = null
+    const missRes = simulateCausalRelativeValueSession({
+      date: '2026-10-11',
+      policy,
+      betas: miss.betas,
+      signalCloses: miss.closes,
+      signalFirstOpen: miss.firstOpens,
+      execOpens: miss.opens,
+      execVolumes: miss.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(missRes.fills.some((f) => f.minute === 26)).toBe(false)
+    expect(missRes.fills.some((f) => f.minute === 27)).toBe(false)
+    const amdExitMiss = missRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    expect(amdExitMiss?.minute).toBe(41)
+
+    // 2. Benchmark outage from minute 20 onward MUST still enforce maxHoldMinutes=15 (entry at 10 -> exit signal at 25 -> fill at 26).
+    const outage = mkBase()
+    for (let m = 10; m < 20; m++) {
+      outage.closes['AMD']![m] = 98
+      outage.opens['AMD']![m] = 98
+    }
+    for (let m = 20; m < len; m++) {
+      outage.closes['SMH']![m] = null
+    }
+    const outageRes = simulateCausalRelativeValueSession({
+      date: '2026-10-12',
+      policy: { ...policy, maxHoldMinutes: 15 },
+      betas: outage.betas,
+      signalCloses: outage.closes,
+      signalFirstOpen: outage.firstOpens,
+      execOpens: outage.opens,
+      execVolumes: outage.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    const amdExitOutage = outageRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    expect(amdExitOutage?.minute).toBe(26)
+    expect(amdExitOutage?.reason).toBe('rebalance')
+
+    // 3. Delayed fills (delay=5m) MUST remain open until execution minute 25 so a +30% spike at minute 22 is marked!
+    const delayed = mkBase()
+    for (let m = 10; m < 20; m++) {
+      delayed.closes['AMD']![m] = 98
+      delayed.opens['AMD']![m] = 98
+    }
+    delayed.opens['AMD']![22] = 130
+    delayed.closes['AMD']![22] = 130
+    const delayedRes = simulateCausalRelativeValueSession({
+      date: '2026-10-13',
+      policy: { ...policy, executionDelayMinutes: 5 },
+      betas: delayed.betas,
+      signalCloses: delayed.closes,
+      signalFirstOpen: delayed.firstOpens,
+      execOpens: delayed.opens,
+      execVolumes: delayed.vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    // Entry signal at 10 -> fills at 15; exit signal at 20 -> fills at 25.
+    const amdEntryDelay = delayedRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares > 0)
+    const amdExitDelay = delayedRes.fills.find((f) => f.symbol === 'AMD' && f.deltaShares < 0)
+    expect(amdEntryDelay?.minute).toBe(15)
+    expect(amdExitDelay?.minute).toBe(25)
+    // AMD entered at 98 (918 shares) spikes to 130 ($119,340) while short SMH stays at $90,000 -> gross = $209,340!
+    expect(delayedRes.maxGrossNotionalUsd).toBe(209_340)
+    expect(delayedRes.maxSymbolNotionalUsd).toBe(119_340)
+  })
 })

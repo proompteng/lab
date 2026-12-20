@@ -616,3 +616,81 @@ def test_continues_processing_exits_after_entry_cutoff() -> None:
     assert all(f.symbol != "NVDA" for f in res.fills)
     assert res.ending_shares["AMD"] == 0
     assert res.ending_shares["SMH"] == 0
+
+
+def test_unknown_residual_max_hold_without_signals_and_delayed_fill_clock() -> None:
+    policy = V52_SEMI_LAGGARD_CONVERGENCE_POLICY
+    base = _flat_session("2026-10-11", length=60, volume=50_000.0)
+
+    # 1. Missing AMD signal close at minute 25 must NOT trigger a convergence exit.
+    miss_closes = copy.deepcopy(base.closes)
+    miss_opens = copy.deepcopy(base.opens)
+    for m in range(10, 40):
+        miss_closes["AMD"][m] = 98.0
+        miss_opens["AMD"][m] = 98.0
+    miss_closes["AMD"][25] = None  # type: ignore[assignment]
+    miss_res = simulate_relative_value_session(
+        date="2026-10-11",
+        policy=policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=miss_closes,
+        signal_first_open=base.first_open,
+        exec_opens=miss_opens,
+        exec_volumes=base.volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    assert all(f.minute not in (26, 27) for f in miss_res.fills)
+    assert next(f for f in miss_res.fills if f.symbol == "AMD" and f.delta_shares < 0).minute == 41
+
+    # 2. Benchmark outage from minute 20 onward still enforces max_hold_minutes=15 (exit at 26).
+    outage_closes = copy.deepcopy(base.closes)
+    outage_opens = copy.deepcopy(base.opens)
+    for m in range(10, 20):
+        outage_closes["AMD"][m] = 98.0
+        outage_opens["AMD"][m] = 98.0
+    for m in range(20, 60):
+        outage_closes["SMH"][m] = None  # type: ignore[assignment]
+    outage_policy = RelativeValuePolicy(**{**{f: getattr(policy, f) for f in policy.__slots__}, "max_hold_minutes": 15})
+    outage_res = simulate_relative_value_session(
+        date="2026-10-12",
+        policy=outage_policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=outage_closes,
+        signal_first_open=base.first_open,
+        exec_opens=outage_opens,
+        exec_volumes=base.volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    outage_exit = next(f for f in outage_res.fills if f.symbol == "AMD" and f.delta_shares < 0)
+    assert outage_exit.minute == 26
+    assert outage_exit.reason == "rebalance"
+
+    # 3. Delayed fills (5m) keep inventory open until execution minute 25 so a +30% spike at 22 is marked.
+    delayed_closes = copy.deepcopy(base.closes)
+    delayed_opens = copy.deepcopy(base.opens)
+    for m in range(10, 20):
+        delayed_closes["AMD"][m] = 98.0
+        delayed_opens["AMD"][m] = 98.0
+    delayed_opens["AMD"][22] = 130.0
+    delayed_closes["AMD"][22] = 130.0
+    delayed_policy = RelativeValuePolicy(
+        **{**{f: getattr(policy, f) for f in policy.__slots__}, "execution_delay_minutes": 5}
+    )
+    delayed_res = simulate_relative_value_session(
+        date="2026-10-13",
+        policy=delayed_policy,
+        betas={sym: 1.0 for sym in DEFAULT_SEMI_UNIVERSE},
+        signal_closes=delayed_closes,
+        signal_first_open=base.first_open,
+        exec_opens=delayed_opens,
+        exec_volumes=base.volumes,
+        session_length=60,
+        slippage_bps_per_side=2.0,
+    )
+    assert next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares > 0).minute == 15
+    assert next(f for f in delayed_res.fills if f.symbol == "AMD" and f.delta_shares < 0).minute == 25
+    # AMD entered at 98 (918 shares) spikes to 130 ($119,340) while short SMH stays at $90,000 -> gross = $209,340.
+    assert delayed_res.max_gross_notional_usd == 209_340.0
+    assert delayed_res.max_symbol_notional_usd == 119_340.0
