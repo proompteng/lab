@@ -1,0 +1,593 @@
+"""Pure-synthetic tests for causal Jev calibration, meta-labeling, and v53 replay."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pytest
+
+from bayn_research.jev.jev_metalabel_calibration import (
+    META_TICKER_CUTOFF_DATE,
+    FittedMetaLabelModel,
+    JevProposalRecord,
+    MinuteBar,
+    V53ReplayConfig,
+    calculate_effective_regulatory_fees,
+    compute_calibration_diagnostics,
+    compute_cscv_pbo,
+    fit_walk_forward_models,
+    is_symbol_masked,
+    load_iex_bars,
+    load_jev_receipts,
+    replay_v53_portfolio,
+    run_block_bootstrap,
+    run_loso_analysis,
+    run_permutation_test,
+    simulate_proposal_outcome,
+)
+
+NY_TZ = ZoneInfo("America/New_York")
+
+
+def _make_bar(open_px: float, high_px: float, low_px: float, close_px: float, volume: float = 10_000.0) -> MinuteBar:
+    return MinuteBar(open=open_px, high=high_px, low=low_px, close=close_px, volume=volume, vwap=close_px)
+
+
+def _flat_bars(
+    price: float = 100.0,
+    start_m: int = 0,
+    end_m: int = 389,
+    volume: float = 10_000.0,
+) -> dict[int, MinuteBar]:
+    return {m: _make_bar(price, price + 0.05, price - 0.05, price, volume) for m in range(start_m, end_m + 1)}
+
+
+def _make_proposal(
+    *,
+    proposal_id: str = "p1",
+    session_date: str = "2026-11-10",
+    decision_minute: float = 10.5,
+    symbol: str = "NVDA",
+    direction: int = 1,
+    setup: str = "SUPPORT_RECOVERY",
+    entry_proxy: float = 100.0,
+    stop_price: float = 99.5,
+    target_price: float = 101.0,
+    setup_noul: float = 0.78,
+    stop_noul: float = 0.74,
+    prior_bar_volume: float = 10_000.0,
+    dir_gap_bps: float = 50.0,
+    qqq_align_bps: float = 20.0,
+    pm_align_bps: float = 10.0,
+    pm_break: int | None = 1,
+) -> JevProposalRecord:
+    stop_bps = abs(entry_proxy - stop_price) / entry_proxy * 10_000.0
+    target_bps = abs(target_price - entry_proxy) / entry_proxy * 10_000.0
+    raw_rr = target_bps / stop_bps
+    return JevProposalRecord(
+        proposal_id=proposal_id,
+        session_date=session_date,
+        decision_minute=decision_minute,
+        entry_minute=math.floor(decision_minute) + 1,
+        symbol=symbol,
+        cluster="SEMICONDUCTORS" if symbol in ("NVDA", "AMD", "INTC") else "MEGACAP_TECH",
+        direction=direction,
+        setup=setup,
+        model_version="jev-1.14.0",
+        entry_proxy_usd=entry_proxy,
+        stop_price_usd=stop_price,
+        target_price_usd=target_price,
+        stop_bps=stop_bps,
+        target_bps=target_bps,
+        raw_rr=raw_rr,
+        spread_bps=2.0,
+        setup_noul=setup_noul,
+        stop_noul=stop_noul,
+        target_obstructed_noul=None,
+        p_min2=min(setup_noul, stop_noul),
+        prior_bar_volume=prior_bar_volume,
+        dir_gap_bps=dir_gap_bps,
+        qqq_align_bps=qqq_align_bps,
+        pm_align_bps=pm_align_bps,
+        pm_range_bps=40.0,
+        pm_volume=5_000.0,
+        pm_break=pm_break,
+        passes_v53_structural=True,
+        joint_confirm_sum=setup_noul + stop_noul,
+        stop_above_half=stop_noul > 0.50,
+    )
+
+
+def _write_gz_tsv(path: Path, header: list[str], rows: list[list[object]]) -> None:
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write("\t".join(header) + "\n")
+        for row in rows:
+            fh.write("\t".join(str(x) for x in row) + "\n")
+
+
+def test_meta_ticker_masking_and_effective_dated_fees() -> None:
+    assert is_symbol_masked("META", "2022-06-08")
+    assert is_symbol_masked("meta", "2019-01-02")
+    assert not is_symbol_masked("META", META_TICKER_CUTOFF_DATE)
+    assert not is_symbol_masked("AAPL", "2020-01-02")
+
+    # Q4 2026: FINRA TAF is $0 per fees.ts lines 59-61.
+    fee_q4_2026 = calculate_effective_regulatory_fees(1_000, 100_000.0, 101_000.0, 1, "2026-11-10")
+    expected_q4_2026 = 101_000.0 * (0.206 / 10_000.0) + 2_000 * 0.000003
+    assert fee_q4_2026 == pytest.approx(expected_q4_2026, rel=1e-12)
+
+    # 2027: FINRA TAF restored ($0.000195/sh, capped at $9.79).
+    fee_2027 = calculate_effective_regulatory_fees(1_000, 100_000.0, 101_000.0, 1, "2027-01-04")
+    assert fee_2027 == pytest.approx(expected_q4_2026 + 1_000 * 0.000195, rel=1e-12)
+
+    fee_2027_capped = calculate_effective_regulatory_fees(100_000, 1_000_000.0, 1_000_000.0, -1, "2027-01-04")
+    assert fee_2027_capped == pytest.approx(1_000_000.0 * (0.206 / 10_000.0) + 200_000 * 0.000003 + 9.79)
+
+    # 2023 schedule: CAT=0, TAF=$0.000145/sh max $7.27.
+    fee_2023 = calculate_effective_regulatory_fees(100, 10_000.0, 10_000.0, 1, "2023-03-15")
+    assert fee_2023 == pytest.approx(10_000.0 * (0.08 / 10_000.0) + 100 * 0.000145, rel=1e-12)
+
+
+def test_load_iex_bars_dedups_v3_and_requires_open_930(tmp_path: Path) -> None:
+    bars_path = tmp_path / "bars.tsv.gz"
+    header = [
+        "universe_id",
+        "feed",
+        "market_session",
+        "symbol",
+        "ts_utc",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "vwap",
+        "trade_count",
+    ]
+    d1_open = datetime(2026, 11, 10, 9, 30, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    d1_m1 = datetime(2026, 11, 10, 9, 31, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    d1_pre = datetime(2026, 11, 10, 9, 0, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta_old = datetime(2022, 6, 8, 9, 30, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [
+        # Duplicate at 09:30: v3 must win over v2.
+        ["torghut-core-equity-v2", "iex", "regular", "QQQ", d1_open, 500.0, 501.0, 499.0, 500.0, 1000, 500.0, 10],
+        ["torghut-core-equity-v3", "iex", "regular", "QQQ", d1_open, 502.0, 503.0, 501.0, 502.5, 2000, 502.0, 20],
+        ["torghut-core-equity-v3", "iex", "pre", "QQQ", d1_pre, 498.0, 501.0, 497.0, 500.0, 500, 499.0, 5],
+        # Missing 09:30 bar -> must be dropped (zero bar-0 backfill).
+        ["torghut-core-equity-v3", "iex", "regular", "AAPL", d1_m1, 200.0, 201.0, 199.0, 200.0, 500, 200.0, 5],
+        # META prior to 2022-06-09 -> unconditionally masked.
+        ["torghut-core-equity-v3", "iex", "regular", "META", meta_old, 190.0, 191.0, 189.0, 190.0, 500, 190.0, 5],
+    ]
+    _write_gz_tsv(bars_path, header, rows)
+    rth, pre, _prev, qqq_vwap = load_iex_bars(bars_path)
+
+    assert ("QQQ", "2026-11-10") in rth
+    assert rth[("QQQ", "2026-11-10")][0].open == pytest.approx(502.0)
+    assert rth[("QQQ", "2026-11-10")][0].volume == pytest.approx(2000.0)
+    assert ("QQQ", "2026-11-10") in pre
+    assert ("AAPL", "2026-11-10") not in rth
+    assert ("META", "2022-06-08") not in rth
+    assert ("2026-11-10", 0) in qqq_vwap
+
+
+def test_load_jev_receipts_uses_completed_at_and_both_schemas(tmp_path: Path) -> None:
+    bars_path = tmp_path / "bars.tsv.gz"
+    rec_path = tmp_path / "receipts.tsv.gz"
+    bar_hdr = [
+        "universe_id",
+        "feed",
+        "market_session",
+        "symbol",
+        "ts_utc",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "vwap",
+        "trade_count",
+    ]
+    bar_rows = []
+    base_ny = datetime(2026, 11, 10, 9, 30, tzinfo=NY_TZ)
+    for sym in ("NVDA", "QQQ"):
+        for m in range(20):
+            ts = (base_ny + timedelta(minutes=m)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            vol = 1234.0 if (sym == "NVDA" and m == 4) else 5000.0
+            bar_rows.append(
+                ["torghut-core-equity-v3", "iex", "regular", sym, ts, 100.0, 100.2, 99.8, 100.1, vol, 100.0, 10]
+            )
+    # Pre-market bar
+    ts_pre = datetime(2026, 11, 10, 8, 30, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    bar_rows.append(["torghut-core-equity-v3", "iex", "pre", "NVDA", ts_pre, 99.0, 99.5, 98.5, 99.2, 300.0, 99.0, 3])
+    _write_gz_tsv(bars_path, bar_hdr, bar_rows)
+
+    rec_hdr = [
+        "request_id",
+        "cycle_id",
+        "symbol",
+        "observed_at",
+        "bid_micros",
+        "ask_micros",
+        "capital_micros",
+        "disposition_status",
+        "jev_status",
+        "jev_model",
+        "jev_started_at",
+        "jev_completed_at",
+        "jev_answers_json",
+        "proposals_json",
+    ]
+    # observed_at at 09:34:55, jev_completed_at at 09:35:04 (dec_min = 5.067 -> last_completed_m = 4, entry_m = 6).
+    obs_ts = datetime(2026, 11, 10, 9, 34, 55, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    comp_ts = datetime(2026, 11, 10, 9, 35, 4, tzinfo=NY_TZ).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ans_v113 = json.dumps(
+        {
+            "support_recovery_confirmed": {"noul": 0.78, "type": "noul"},
+            "support_recovery_stop_invalidates": {"noul": 0.74, "type": "noul"},
+        }
+    )
+    ans_v114 = json.dumps(
+        {
+            "equity_support_recovery_confirmed": {"noul": 0.75, "type": "noul"},
+            "equity_support_recovery_stop_invalidates": {"noul": 0.72, "type": "noul"},
+        }
+    )
+    prop = json.dumps(
+        [
+            {
+                "proposalId": "abc",
+                "source": {"setup": "SUPPORT_RECOVERY"},
+                "stopPriceMicros": "99500000",
+                "profitLimitPriceMicros": "101000000",
+            }
+        ]
+    )
+    _write_gz_tsv(
+        rec_path,
+        rec_hdr,
+        [
+            [
+                "r1",
+                "c1",
+                "NVDA",
+                obs_ts,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.13.0",
+                obs_ts,
+                comp_ts,
+                ans_v113,
+                prop,
+            ],
+            [
+                "r2",
+                "c2",
+                "NVDA",
+                obs_ts,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.14.0",
+                obs_ts,
+                comp_ts,
+                ans_v114,
+                prop,
+            ],
+            # Crypto must be ignored.
+            [
+                "r3",
+                "c3",
+                "BTC/USD",
+                obs_ts,
+                99980000,
+                100000000,
+                93000000000,
+                "READY",
+                "RECEIVED",
+                "jev-1.14.0",
+                obs_ts,
+                comp_ts,
+                ans_v114,
+                prop,
+            ],
+        ],
+    )
+    rth, pre, prev, qqq = load_iex_bars(bars_path)
+    loaded = load_jev_receipts(rec_path, rth, pre, prev, qqq)
+    assert list(loaded.keys()) == ["2026-11-10"]
+    props = loaded["2026-11-10"]
+    assert len(props) == 2
+    assert all(p.entry_minute == 6 for p in props)
+    # Must read volume from last_completed_m=4 (1234.0), not m=3 or future m=6.
+    assert all(p.prior_bar_volume == pytest.approx(1234.0) for p in props)
+    assert {p.model_version for p in props} == {"jev-1.13.0", "jev-1.14.0"}
+    assert all(p.passes_joint_confirm(0.70) for p in props)
+    assert all(p.pm_break == 1 for p in props)
+
+
+def test_strict_two_phase_commitment_no_fallback_and_future_invariance() -> None:
+    d = "2026-11-10"
+    # Candidate #1 (NVDA) has higher score, candidate #2 (AMD) is valid.
+    c1 = _make_proposal(proposal_id="c1", symbol="NVDA", decision_minute=10.5, setup_noul=0.90, stop_noul=0.90)
+    c2 = _make_proposal(proposal_id="c2", symbol="AMD", decision_minute=10.5, setup_noul=0.72, stop_noul=0.72)
+
+    bars_a = {(sym, d): _flat_bars(100.0, volume=10_000.0) for sym in ("NVDA", "AMD")}
+    # Zero out NVDA execution bar (m=11). Candidate #1 MUST fail with ZERO_VOLUME_ENTRY_BAR
+    # and MUST NOT retroactively swap in candidate #2 when max_concurrent_positions=1.
+    bars_a[("NVDA", d)][11] = _make_bar(100.0, 100.0, 100.0, 100.0, volume=0.0)
+    cfg = V53ReplayConfig(max_concurrent_positions=1, slippage_bps_per_side=0.0)
+    commits_a: list[str] = []
+    res_a = replay_v53_portfolio(
+        {d: [c1, c2]},
+        [d],
+        bars_a,
+        lambda _d, _p: 1.0,
+        cfg,
+        commit_hook=lambda _sd, _t, cs: commits_a.extend(p.proposal_id for p in cs),
+    )
+    assert commits_a == ["c1"]
+    assert res_a.trade_count == 0
+    assert res_a.skip_counts.get("ZERO_VOLUME_ENTRY_BAR") == 1
+
+    # Mutate all future bars m >= 11: Phase 1 commitments MUST stay byte-identical.
+    bars_b = {
+        ("NVDA", d): _flat_bars(100.0, volume=10_000.0),
+        ("AMD", d): _flat_bars(100.0, volume=10_000.0),
+    }
+    bars_b[("NVDA", d)][11] = _make_bar(105.0, 110.0, 104.0, 109.0, volume=50_000.0)
+    commits_b: list[str] = []
+    replay_v53_portfolio(
+        {d: [c1, c2]},
+        [d],
+        bars_b,
+        lambda _d, _p: 1.0,
+        cfg,
+        commit_hook=lambda _sd, _t, cs: commits_b.extend(p.proposal_id for p in cs),
+    )
+    assert commits_a == commits_b
+
+
+def test_prior_bar_participation_cap_and_no_opposite_pending_credit() -> None:
+    d = "2026-11-10"
+    # Tiny prior_bar_volume=40 -> max 25% = 10 shares, even though future bar volume is huge (1_000_000).
+    p = _make_proposal(symbol="NVDA", decision_minute=10.5, prior_bar_volume=40.0)
+    bars = {("NVDA", d): _flat_bars(100.0, volume=1_000_000.0)}
+    cfg = V53ReplayConfig(slippage_bps_per_side=0.0, max_participation_rate=0.25)
+    res = replay_v53_portfolio({d: [p]}, [d], bars, lambda _d, _p: 1.5, cfg)
+    assert res.trade_count == 1
+    assert res.trades[0].shares == 10
+    plan_stop = abs(p.entry_proxy_usd - p.stop_price_usd)
+    eff_stop = abs(res.trades[0].fill_price_usd - p.stop_price_usd)
+    assert res.trades[0].risk_usd == pytest.approx(res.trades[0].shares * max(plan_stop, eff_stop))
+
+    # Unfilled opposite-side pending entry MUST NOT free up net-exposure headroom.
+    long_p = _make_proposal(
+        proposal_id="long1",
+        symbol="NVDA",
+        direction=1,
+        decision_minute=10.5,
+        stop_price=99.5,
+        prior_bar_volume=100_000.0,
+    )
+    short_p = _make_proposal(
+        proposal_id="short1",
+        symbol="AAPL",
+        direction=-1,
+        decision_minute=10.5,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    bars2 = {("NVDA", d): _flat_bars(100.0, volume=100_000.0), ("AAPL", d): _flat_bars(100.0, volume=100_000.0)}
+    cfg2 = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        max_gross_weight=2.0,
+        max_net_weight=1.0,
+        max_position_weight=0.80,
+        risk_budget_bps=50.0,
+        slippage_bps_per_side=0.0,
+    )
+    # Force long1 first, then short1 at same timestamp; short remains capped by cash/0.5 and 1.0x net.
+    res2 = replay_v53_portfolio({d: [long_p, short_p]}, [d], bars2, lambda _d, _p: 1.0, cfg2)
+    assert res2.trade_count == 2
+    assert sum(t.notional_usd for t in res2.trades) <= 200_000.0
+
+
+def test_exit_semantics_stop_before_target_be20_cooldown_and_no_backdate() -> None:
+    p = _make_proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.0)
+    # 1) Ambiguous bar touching both stop (99.0) and extended target (101.5) -> STOP wins.
+    bars = _flat_bars(100.0)
+    bars[11] = _make_bar(100.0, 102.0, 98.5, 101.8, 5_000.0)
+    out, reason = simulate_proposal_outcome(p, bars, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert reason is None and out is not None
+    assert out.exit_reason == "STOP"
+    assert out.exit_price_usd == pytest.approx(99.0)
+
+    # 2) Gap-through open on post-entry bar (m=12) fills at bar open.
+    bars_gap = _flat_bars(100.0)
+    bars_gap[12] = _make_bar(98.0, 99.5, 97.5, 98.5, 5_000.0)
+    out_gap, _ = simulate_proposal_outcome(p, bars_gap, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_gap is not None and out_gap.exit_reason == "STOP_GAP"
+    assert out_gap.exit_price_usd == pytest.approx(98.0)
+
+    # 3) Causal BE20 arms strictly AFTER bar completion (cannot trigger on arming bar m=11).
+    bars_be = _flat_bars(100.0)
+    bars_be[11] = _make_bar(100.0, 100.30, 99.90, 100.10, 5_000.0)  # +30bp arms BE20 after bar 11 completes
+    bars_be[12] = _make_bar(100.10, 100.15, 100.00, 100.02, 5_000.0)  # hits +5bp BE stop on bar 12
+    out_be, _ = simulate_proposal_outcome(p, bars_be, slippage_bps_per_side=0.0, be_trigger_bps=20.0, be_buffer_bps=5.0)
+    assert out_be is not None and out_be.exit_reason == "BE_STOP"
+    assert out_be.exit_minute == 12
+    assert out_be.is_stop is True
+    assert out_be.exit_price_usd == pytest.approx(100.05)
+
+    # 4) Post-stop cooldown triggered on BE_STOP (15m from exit_minute+1=13 -> blocked at 20.5, allowed at 29.0).
+    p_retry_blocked = _make_proposal(
+        proposal_id="p2", decision_minute=20.5, entry_proxy=100.0, stop_price=99.0, target_price=101.0
+    )
+    p_retry_ok = _make_proposal(
+        proposal_id="p3", decision_minute=29.0, entry_proxy=100.0, stop_price=99.0, target_price=101.0
+    )
+    res_cd = replay_v53_portfolio(
+        {"2026-11-10": [p, p_retry_blocked, p_retry_ok]},
+        ["2026-11-10"],
+        {("NVDA", "2026-11-10"): bars_be},
+        lambda _d, _p: 1.0,
+        V53ReplayConfig(slippage_bps_per_side=0.0, be_trigger_bps=20.0, post_stop_cooldown_minutes=15.0),
+    )
+    assert res_cd.trade_count == 2
+    assert res_cd.skip_counts.get("POST_STOP_COOLDOWN") == 1
+
+    # 5) Missing scheduled time-exit bar (m=56) MUST walk forward (never backdate to m=55).
+    bars_miss = {m: _make_bar(100.0, 100.05, 99.95, 100.0, 5_000.0) for m in range(11, 56)}
+    bars_miss[58] = _make_bar(100.40, 100.50, 100.35, 100.45, 5_000.0)
+    out_miss, _ = simulate_proposal_outcome(p, bars_miss, slippage_bps_per_side=0.0, be_trigger_bps=None)
+    assert out_miss is not None
+    assert out_miss.exit_reason == "TIME_DELAYED"
+    assert out_miss.exit_minute == 58
+    assert out_miss.exit_price_usd == pytest.approx(100.40)
+
+
+def test_short_collateral_segregation_caps_notional() -> None:
+    d = "2026-11-10"
+    # With 150% short collateral and $100k equity, max short notional from cash is 100k / 0.5 = 200k;
+    # capped by max_position_weight=0.8 -> $80k. With two shorts of $80k each (160k gross),
+    # 150% collateral = $240k against cash = $100k + $160k = $260k -> both fit!
+    # A third short of $80k requires $40k more net funding; only $20k available -> clamped to $40k.
+    s1 = _make_proposal(
+        proposal_id="s1",
+        symbol="AAPL",
+        direction=-1,
+        decision_minute=10.5,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    s2 = _make_proposal(
+        proposal_id="s2",
+        symbol="MSFT",
+        direction=-1,
+        decision_minute=10.5,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    s3 = _make_proposal(
+        proposal_id="s3",
+        symbol="AMZN",
+        direction=-1,
+        decision_minute=10.5,
+        stop_price=100.5,
+        target_price=99.0,
+        prior_bar_volume=100_000.0,
+    )
+    bars = {(sym, d): _flat_bars(100.0, volume=100_000.0) for sym in ("AAPL", "MSFT", "AMZN")}
+    cfg = V53ReplayConfig(
+        starting_equity_usd=100_000.0,
+        max_gross_weight=3.0,
+        max_net_weight=3.0,
+        max_position_weight=0.80,
+        max_same_dir_per_cluster=4,
+        risk_budget_bps=500.0,
+        max_open_risk_bps=2_000.0,
+        short_collateral_ratio=1.5,
+        slippage_bps_per_side=0.0,
+    )
+    res = replay_v53_portfolio({d: [s1, s2, s3]}, [d], bars, lambda _d, _p: 1.0, cfg)
+    assert res.trade_count == 3
+    total_short = sum(t.notional_usd for t in res.trades)
+    assert total_short <= 200_000.0 + 1e-6
+
+
+def test_walk_forward_model_recovers_planted_alpha_and_is_causal() -> None:
+    rng = np.random.default_rng(7)
+    dates = [f"2026-11-{day:02d}" for day in range(2, 16)]
+    all_props: dict[str, list[JevProposalRecord]] = {}
+    rth_bars: dict[tuple[str, str], dict[int, MinuteBar]] = {}
+
+    for d in dates:
+        day_props: list[JevProposalRecord] = []
+        for idx in range(12):
+            sym = f"S{idx}"
+            good = bool(idx % 2 == 0)
+            # Plant strong gap + QQQ alignment alpha while raw p_min2 is noisy.
+            gap = 120.0 if good else -120.0
+            qqq = 40.0 if good else -40.0
+            p_raw = float(rng.uniform(0.55, 0.85))
+            dec_min = 10.5 + idx * 2.0
+            entry_m = math.floor(dec_min) + 1
+            bars = _flat_bars(100.0, volume=10_000.0)
+            if good:
+                bars[entry_m + 1] = _make_bar(100.5, 102.0, 100.4, 101.8, 10_000.0)
+            else:
+                bars[entry_m + 1] = _make_bar(99.2, 99.3, 98.5, 98.7, 10_000.0)
+            rth_bars[(sym, d)] = bars
+            day_props.append(
+                _make_proposal(
+                    proposal_id=f"{d}_{sym}",
+                    session_date=d,
+                    decision_minute=dec_min,
+                    symbol=sym,
+                    setup_noul=p_raw,
+                    stop_noul=p_raw,
+                    dir_gap_bps=gap,
+                    qqq_align_bps=qqq,
+                )
+            )
+        all_props[d] = day_props
+
+    fit = fit_walk_forward_models(
+        all_props, rth_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_gap_qqq"
+    )
+    assert fit.oos_dates == tuple(dates[4:])
+    assert fit.cal_auc is not None and fit.cal_auc > 0.90
+    assert fit.cal_brier is not None and fit.raw_brier is not None and fit.cal_brier < fit.raw_brier
+
+    # Multiplier strictly bounded in [0.0, 1.5] and deterministic hash.
+    last_model = fit.models_by_date[dates[-1]]
+    assert isinstance(last_model, FittedMetaLabelModel)
+    assert len(last_model.canonical_hash()) == 64
+    for p in all_props[dates[-1]]:
+        dec = last_model.score_multiplier(p)
+        assert 0.0 <= dec.multiplier <= 1.5
+
+    # Purge check: mutating test day's bars MUST NOT change its fitted model hash.
+    mutated_bars = dict(rth_bars)
+    for idx in range(12):
+        mutated_bars[(f"S{idx}", dates[-1])] = _flat_bars(50.0, volume=10_000.0)
+    fit_mut = fit_walk_forward_models(
+        all_props, mutated_bars, dates, warmup_sessions=4, purge_sessions=1, feature_set="cal_gap_qqq"
+    )
+    assert fit_mut.models_by_date[dates[-1]].canonical_hash() == last_model.canonical_hash()
+
+    # Calibration diagnostics & anti-overfitting utilities smoke checks.
+    diag = compute_calibration_diagnostics(all_props, rth_bars, slippage_bps_per_side=2.0)
+    assert diag["totalEvaluated"] > 0
+    assert "reliabilityByProb" in diag and "byPmBreak" in diag
+
+    cscv = compute_cscv_pbo(
+        {"ctrl": [-1.0, 0.5, -2.0, 0.2, -1.5, 0.1, -0.8, -0.3], "cand": [2.0, 1.5, 2.5, 1.2, 1.8, 2.1, 1.9, 2.2]},
+        groups=8,
+    )
+    assert cscv["pbo"] == pytest.approx(0.0)
+
+    boot = run_block_bootstrap([2.0] * 10, [-1.0] * 10, n_draws=500, seed=1)
+    assert boot["pPositive"] == pytest.approx(1.0)
+
+    cfg = V53ReplayConfig(slippage_bps_per_side=2.0, be_trigger_bps=None)
+    mfn = lambda d, p: fit.models_by_date[d].score_multiplier(p).multiplier  # noqa: E731
+    perm = run_permutation_test(all_props, fit.oos_dates, rth_bars, mfn, cfg, n_draws=40, seed=1)
+    assert 0.0 < perm["pValue"] <= 1.0
+
+    loso = run_loso_analysis(all_props, fit.oos_dates[:4], rth_bars, mfn, cfg)
+    assert loso["symbolsTested"] == 12
