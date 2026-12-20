@@ -611,7 +611,7 @@ def _simulate_leg(
     for mm in range(entry_minute, exit_minute):
         bar = sym_bars.get(mm)
         if bar is None:
-            continue
+            raise ValueError(f"Missing execution bar for open position {symbol} on {session.date} at minute {mm}")
         if side > 0:
             if bar.open <= stop_price:
                 exit_raw = bar.open

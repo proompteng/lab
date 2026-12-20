@@ -191,6 +191,18 @@ def test_stop_semantics_gap_stop_intraday_stop_and_missing_exit() -> None:
     with pytest.raises(ValueError, match="Missing exit bar"):
         run_lifecycle_replay([d0, d1, d2_missing], pol, LifecycleExecutionConfig())
 
+    # Missing intraminute execution bar while a position is open must fail loud with ValueError.
+    aapl_gap_missing = dict(d2.sip_bars["AAPL"])
+    del aapl_gap_missing[10]
+    d2_gap_missing = BarSession(
+        date=d2.date,
+        session_minutes=d2.session_minutes,
+        iex_bars=d2.iex_bars,
+        sip_bars={**d2.sip_bars, "AAPL": aapl_gap_missing},
+    )
+    with pytest.raises(ValueError, match="Missing execution bar"):
+        run_lifecycle_replay([d0, d1, d2_gap_missing], pol, LifecycleExecutionConfig())
+
 
 def test_risk_limits_cluster_caps_and_daily_halt() -> None:
     d0 = _build_synthetic_session("2026-10-01")
@@ -349,7 +361,7 @@ def test_truncated_tail_does_not_shrink_session_minutes(tmp_path: Path) -> None:
     assert loaded[2].session_minutes == 390
 
     pol = IntradayLifecyclePolicy(opening_enabled=False, mid_morning_enabled=False, power_hour_enabled=True)
-    with pytest.raises(ValueError, match="Missing exit bar"):
+    with pytest.raises(ValueError, match="Missing execution bar"):
         run_lifecycle_replay(loaded, pol, LifecycleExecutionConfig())
 
 
