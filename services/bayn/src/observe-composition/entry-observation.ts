@@ -13,9 +13,11 @@ import { prepareJevDecisionEvidence, prepareRestoredJevDecisionEvidence } from '
 import {
   candidateJevProtocolV52Document,
   candidateJevProtocolV53Document,
+  candidateJevProtocolV54Document,
   defaultJevProtocolDocument,
 } from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
+import { JevAvailabilityReason, jevAvailabilityMessage } from '../jev/evidence'
 import { jevStalePricingSymbols } from '../jev/trading-signals'
 import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
 import type { IntradayAlphaTrailingBaseline } from '../market-data/intraday/trailing-baseline'
@@ -111,6 +113,38 @@ export const observeChartEntry = (
       version,
       { admissionDeadlineAt: context.admissionExpiresAt },
       loadEligibility,
+    ).pipe(
+      Effect.catchTag('JevAwaitingEvidence', (cause) =>
+        Effect.gen(function* () {
+          if (
+            cause.readiness === DecisionReadinessReason.InferenceUnavailable &&
+            cause.availableAt === undefined &&
+            cause.message === jevAvailabilityMessage(JevAvailabilityReason.InferenceFailed)
+          ) {
+            const nowMs = Date.parse(yield* currentUtcInstant)
+            const nextWindowDueMs = jevSignalDueAtMs(
+              Date.parse(context.query.rangeEndAt) + jevSignalIntervalMs,
+              context.observation.protocol,
+            )
+            const availableAt = nextWindowDueMs > nowMs ? utcInstantFromEpochMillis(nextWindowDueMs) : undefined
+            yield* Effect.logWarning('Jev entry batch failed; deferring market wakes until next signal window').pipe(
+              Effect.annotateLogs({
+                cycleId: context.observation.cycleId,
+                rangeEndAt: context.query.rangeEndAt,
+                admissionExpiresAt: utcInstantFromEpochMillis(context.admissionExpiresAt),
+                ...(availableAt === undefined ? {} : { availableAt }),
+              }),
+            )
+            return yield* new JevAwaitingEvidence({
+              message: cause.message,
+              readiness: cause.readiness,
+              ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+              ...(availableAt === undefined ? {} : { availableAt }),
+            })
+          }
+          return yield* cause
+        }),
+      ),
     )
     const { preparation } = evaluated
     const decision = yield* Effect.gen(function* () {
@@ -254,7 +288,8 @@ export const observeNativeEntry: EntryObservation = (context) => {
       )
     })
   }
-  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV53Document.schemaVersion ||
+  return context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV54Document.schemaVersion ||
+    context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV53Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === candidateJevProtocolV52Document.schemaVersion ||
     context.strategy.definition.parameters.schemaVersion === defaultJevProtocolDocument.schemaVersion
     ? observeChartEntry(

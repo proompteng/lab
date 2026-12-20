@@ -6,7 +6,7 @@ import { jevBehaviorHash, jevDocumentsByVersion } from '@/src/jev/protocol'
 import { isJevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
-const jevProgram = <V extends 49 | 50 | 51 | 52 | 53>(version: V) => {
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54>(version: V) => {
   const protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const]
   return {
     cohort: `JEV_V${version}` as const,
@@ -28,6 +28,7 @@ export const jevPrograms = {
   JEV_V51: jevProgram(51),
   JEV_V52: jevProgram(52),
   JEV_V53: jevProgram(53),
+  JEV_V54: jevProgram(54),
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 

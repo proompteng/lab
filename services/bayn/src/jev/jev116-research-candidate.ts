@@ -379,11 +379,19 @@ export const resolveFundedChartAssessmentsFromBoxes = (
       pngHash: chart.pngHash,
       support: {
         presence: supportPresence,
-        anchor: { status: 'ASSESSED', barId: sup.source.id, probability: supportRegion.answer.confidence },
+        anchor: {
+          status: 'ASSESSED',
+          barId: sup.source.id,
+          probability: supportRegion.answer.confidence ?? supportPresence.probability,
+        },
       },
       resistance: {
         presence: resistancePresence,
-        anchor: { status: 'ASSESSED', barId: res.source.id, probability: resistanceRegion.answer.confidence },
+        anchor: {
+          status: 'ASSESSED',
+          barId: res.source.id,
+          probability: resistanceRegion.answer.confidence ?? resistancePresence.probability,
+        },
       },
       base: { presence: basePresence, first: absent, last: absent },
     })
@@ -511,11 +519,19 @@ export const resolveFundedChartAssessmentsFromBoxes = (
     const supportAnchor: typeof Anchor.Type =
       chosenPair === undefined
         ? absent
-        : { status: 'ASSESSED', barId: chosenPair.sup.source.id, probability: supportRegion.answer.confidence }
+        : {
+            status: 'ASSESSED',
+            barId: chosenPair.sup.source.id,
+            probability: supportRegion.answer.confidence ?? supportPresence.probability,
+          }
     const resistanceAnchor: typeof Anchor.Type =
       chosenPair === undefined
         ? absent
-        : { status: 'ASSESSED', barId: chosenPair.res.source.id, probability: resistanceRegion.answer.confidence }
+        : {
+            status: 'ASSESSED',
+            barId: chosenPair.res.source.id,
+            probability: resistanceRegion.answer.confidence ?? resistancePresence.probability,
+          }
 
     const resolveBase = () => {
       if (basePresence.probability <= jev116ResearchCandidatePolicy.negativeAtMost) {
@@ -547,10 +563,11 @@ export const resolveFundedChartAssessmentsFromBoxes = (
       if (matchedWindow === undefined) {
         return { presence: basePresence, first: absent, last: absent }
       }
+      const baseBoxProbability = answer.confidence ?? basePresence.probability
       return {
         presence: basePresence,
-        first: { status: 'ASSESSED' as const, barId: matchedWindow.firstBarId, probability: answer.confidence },
-        last: { status: 'ASSESSED' as const, barId: matchedWindow.lastBarId, probability: answer.confidence },
+        first: { status: 'ASSESSED' as const, barId: matchedWindow.firstBarId, probability: baseBoxProbability },
+        last: { status: 'ASSESSED' as const, barId: matchedWindow.lastBarId, probability: baseBoxProbability },
       }
     }
 
@@ -1423,7 +1440,7 @@ export const evaluateJev116CandidateProposals = (input: {
         continue
       }
 
-      const scoreNorm = (s: { readonly score: number; readonly legend: Readonly<Record<string, string>> }) => {
+      const scoreNorm = (s: { readonly score: number; readonly legend: Readonly<Record<string, unknown>> }) => {
         const denom = Math.max(1, Object.keys(s.legend).length - 1)
         return Math.max(0, Math.min(1, s.score / denom))
       }

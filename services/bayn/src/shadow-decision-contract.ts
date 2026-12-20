@@ -1485,6 +1485,7 @@ const reconstructProposedPositionSequence = (
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v52' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v50'

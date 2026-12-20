@@ -1249,7 +1249,7 @@ const makeSyntheticProposal = (input: {
 
 const scoreAnswer = (
   probs: readonly [number, number, number, number, number],
-  legend: Readonly<Record<string, string>>,
+  legend: Extract<JevResponse['answers'][string], { readonly type: 'score' }>['legend'],
 ) => {
   const score = probs.reduce((sum, p, i) => sum + p * i, 0)
   return {
