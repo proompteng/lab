@@ -573,3 +573,251 @@ def test_dynamic_1m_panel_and_causality_verifier_and_cli(tmp_path: Path) -> None
     assert payload["causality_check"]["passed"] is True
     assert payload["totals"]["priced_trades_count"] == 1
     assert payload["sessions"][0]["trades"][0]["exit_reason"] == "EXIT_TAKE_PROFIT"
+
+
+def test_attribution_diagnostics_and_per_session_target_counts() -> None:
+    dates = ("2021-12-30", "2022-06-13")
+    prices = np.full((2, 2, 78, 5), np.nan, dtype=np.float32)
+    volumes = np.full((2, 2, 78), np.nan, dtype=np.float32)
+    for t in range(2):
+        for n in range(2):
+            _fill_base_5m(prices, volumes, t, n)
+    # Day 0: AAPL enters bar 7 (10:05 ET) at 100, hits target 103.50 at bar 8
+    prices[0, 0, 7] = [100.0, 100.5, 99.7, 100.2, 100.1]
+    prices[0, 0, 8] = [100.2, 104.0, 100.1, 103.8, 102.0]
+    # Day 1: AMZN enters bar 20 (11:10 ET) at 100, stops out at 99.50 at bar 21
+    prices[1, 1, 20] = [100.0, 100.3, 99.6, 100.1, 100.0]
+    prices[1, 1, 21] = [100.0, 100.1, 99.4, 99.5, 99.7]
+
+    panel = CompactPanel(
+        dates=dates,
+        symbols=("AAPL", "AMZN"),
+        max_bars=np.full(2, 78, dtype=np.int32),
+        open_px=np.full((2, 2), 100.0, dtype=np.float32),
+        ohlcvw=prices,
+        volume=volumes,
+        eligible_mask=np.ones((2, 2), dtype=bool),
+        bar_minutes=5,
+        sha256="b" * 64,
+    )
+
+    def sig(view: SessionView) -> list[SignalProposal]:
+        if view.day_index == 0 and view.bar_index == 6:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.6, target_price=103.5, score=2.0)]
+        if view.day_index == 1 and view.bar_index == 19:
+            return [SignalProposal(symbol_index=1, side=1, stop_price=99.5, target_price=102.0, score=2.0)]
+        return []
+
+    rep = run_one_slot_replay(panel, sig, strategy_name="attr_test", rules_hash="h", include_trades=True)
+    totals = rep["totals"]
+    assert totals["priced_trades_count"] == 2
+    assert totals["active_sessions"] == 2
+    assert set(totals["by_exit_reason"].keys()) == {"EXIT_STOP_LOSS", "EXIT_TAKE_PROFIT"}
+    assert set(totals["by_symbol"].keys()) == {"AAPL", "AMZN"}
+    assert set(totals["by_year"].keys()) == {"2021", "2022"}
+    assert sum(v["count"] for v in totals["by_entry_hour"].values()) == 2
+    assert totals["gross_bps_per_rt"] == pytest.approx(
+        10_000.0 * totals["gross_usd"] / (totals["turnover_usd"] / 2.0), abs=1e-3
+    )
+    assert totals["sessions_ge_500_by_stress_bps"]["1"] == 1
+    assert totals["sessions_ge_1000_by_stress_bps"]["1"] == 0
+    assert totals["best_session_net_by_stress_bps"]["1"] > 500.0
+    assert totals["worst_session_net_by_stress_bps"]["1"] < 0.0
+    assert totals["top_5_session_gross_usd"] == pytest.approx(totals["gross_usd"], abs=1e-5)
+
+
+def test_causal_breakeven_trailing_stop_eod_hold_and_max_session_trades() -> None:
+    prices = np.full((1, 2, 78, 5), np.nan, dtype=np.float32)
+    volumes = np.full((1, 2, 78), np.nan, dtype=np.float32)
+    for n in range(2):
+        _fill_base_5m(prices, volumes, 0, n)
+
+    # Setup: entry at bar 7 open=100.0, initial stop=99.0 (1R=1.0), target=106.0
+    # Bar 8 closes at 101.2 (>=1.0R) with high=101.8 (>=1.5R) -> arms trailing stop to 101.8 - 1.25 = 100.55 for bar 9+
+    prices[0, 0, 7] = [100.0, 100.4, 99.5, 100.2, 100.0]
+    prices[0, 0, 8] = [100.2, 101.8, 100.1, 101.2, 101.0]
+    # Bar 9 touches low=100.50 <= 100.55 -> exits EXIT_TRAILING_STOP at 100.55!
+    prices[0, 0, 9] = [101.2, 101.4, 100.50, 100.8, 100.9]
+    # Bar 20 fires a second trigger -> must be blocked by max_trades_per_session=1
+    panel = CompactPanel(
+        dates=("2022-06-13",),
+        symbols=("AAPL", "AMZN"),
+        max_bars=np.full(1, 78, dtype=np.int32),
+        open_px=np.full((1, 2), 100.0, dtype=np.float32),
+        ohlcvw=prices,
+        volume=volumes,
+        eligible_mask=np.ones((1, 2), dtype=bool),
+        bar_minutes=5,
+        sha256="c" * 64,
+    )
+
+    def sig_two(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index == 6:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=106.0, score=2.0)]
+        if view.bar_index == 20:
+            return [SignalProposal(symbol_index=1, side=1, stop_price=99.0, target_price=106.0, score=2.0)]
+        return []
+
+    cfg = OneSlotReplayConfig(
+        max_hold_minutes=None,
+        max_trades_per_session=1,
+        breakeven_r_multiple=1.0,
+        trailing_arm_r_multiple=1.5,
+        trailing_offset_r_multiple=1.25,
+    )
+    rep = run_one_slot_replay(panel, sig_two, cfg, strategy_name="trail", rules_hash="h", include_trades=True)
+    trade = rep["sessions"][0]["trades"][0]
+    assert trade["exit_reason"] == "EXIT_TRAILING_STOP"
+    assert trade["exit_bar"] == 9
+    assert trade["exit_price"] == pytest.approx(100.55, abs=1e-4)
+    assert rep["totals"]["reason_counts"]["MAX_SESSION_TRADES_REACHED"] == 1
+
+    # Same-bar causality check: bar 8 rallies to 101.8 AND plunges to 98.9 on the same bar ->
+    # trailing stop MUST NOT retroactively protect bar 8; initial stop 99.0 triggers!
+    p_rev = prices.copy()
+    p_rev[0, 0, 8] = [100.2, 101.8, 98.9, 99.2, 100.0]
+    panel_rev = CompactPanel(
+        dates=("2022-06-13",),
+        symbols=("AAPL", "AMZN"),
+        max_bars=np.full(1, 78, dtype=np.int32),
+        open_px=np.full((1, 2), 100.0, dtype=np.float32),
+        ohlcvw=p_rev,
+        volume=volumes,
+        eligible_mask=np.ones((1, 2), dtype=bool),
+        bar_minutes=5,
+        sha256="d" * 64,
+    )
+    rep_rev = run_one_slot_replay(panel_rev, sig_two, cfg, strategy_name="trail", rules_hash="h", include_trades=True)
+    assert rep_rev["sessions"][0]["trades"][0]["exit_reason"] == "EXIT_STOP_LOSS"
+    assert rep_rev["sessions"][0]["trades"][0]["exit_price"] == 99.0
+
+    # EOD hold check with max_hold_minutes=None: holds far past 45m (9 bars) to bar 77 hard flat
+    p_eod = prices.copy()
+    for b in range(7, 78):
+        p_eod[0, 0, b] = [100.0, 100.4, 99.6, 100.2, 100.1]
+    panel_eod = CompactPanel(
+        dates=("2022-06-13",),
+        symbols=("AAPL", "AMZN"),
+        max_bars=np.full(1, 78, dtype=np.int32),
+        open_px=np.full((1, 2), 100.0, dtype=np.float32),
+        ohlcvw=p_eod,
+        volume=volumes,
+        eligible_mask=np.ones((1, 2), dtype=bool),
+        bar_minutes=5,
+        sha256="e" * 64,
+    )
+    rep_eod = run_one_slot_replay(panel_eod, sig_two, cfg, strategy_name="eod", rules_hash="h", include_trades=True)
+    t_eod = rep_eod["sessions"][0]["trades"][0]
+    assert t_eod["exit_reason"] == "EXIT_INTRADAY_HARD_FLAT"
+    assert t_eod["exit_bar"] == 77
+    assert t_eod["hold_bars"] == 70
+
+
+def test_session_drift_leader_v2_baselines_causality_and_cli(tmp_path: Path) -> None:
+    from datetime import date, timedelta
+
+    from bayn_research.intraday.session_drift_leader import (
+        SessionDriftLeaderRules,
+        default_session_drift_config,
+        make_session_drift_leader_signal,
+    )
+
+    # 18 weekday sessions ending 2022-06-13 (includes pre-cutover META dates < 2022-06-09)
+    dates: list[str] = []
+    cur = date(2022, 5, 19)
+    while len(dates) < 18:
+        if cur.weekday() < 5:
+            dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+    assert dates[0] < META_ISSUER_CUTOVER < dates[-1]
+
+    t_len = len(dates)
+    symbols = ["META", "SPY"]
+    max_bars = [78] * t_len
+    open_px = np.full((t_len, 2), 100.0, dtype=np.float32)
+    prices = np.full((t_len, 2, 78, 5), np.nan, dtype=np.float32)
+    volumes = np.full((t_len, 2, 78), np.nan, dtype=np.float32)
+
+    for t in range(t_len):
+        _fill_base_5m(prices, volumes, t, 0, vol=10_000.0)
+        _fill_tape_5m(prices, volumes, t, 1, ret_from_open=0.002)
+
+    # On final day (2022-06-13), META has only 2 eligible prior days (<10), so add AAPL too!
+    symbols = ["AAPL", "META", "SPY"]
+    open_px = np.full((t_len, 3), 100.0, dtype=np.float32)
+    prices = np.full((t_len, 3, 78, 5), np.nan, dtype=np.float32)
+    volumes = np.full((t_len, 3, 78), np.nan, dtype=np.float32)
+    for t in range(t_len):
+        _fill_base_5m(prices, volumes, t, 0, vol=10_000.0)
+        _fill_base_5m(prices, volumes, t, 1, vol=10_000.0)
+        _fill_tape_5m(prices, volumes, t, 2, ret_from_open=0.002)
+
+    # Catalyst day t_len - 1 on AAPL: OR30 vol = 2.5x normal, OR30 return = +100 bps, pullback hold >= mid,
+    # fresh session-high breakout at bar 8, then strong drift triggering trailing stop!
+    d = t_len - 1
+    for b in range(6):
+        o = 100.0 + b * 0.15
+        h = o + 0.30
+        l_p = max(99.8, o - 0.10)
+        c = o + 0.25 if b < 5 else 101.0
+        prices[d, 0, b] = [o, max(h, c), l_p, c, (max(h, c) + l_p + c) / 3.0]
+        volumes[d, 0, b] = 25_000.0
+    # Bars 6..7 consolidate above OR30 mid (~100.52)
+    prices[d, 0, 6] = [101.0, 101.10, 100.75, 100.90, 100.92]
+    volumes[d, 0, 6] = 12_000.0
+    prices[d, 0, 7] = [100.90, 101.15, 100.80, 101.05, 101.00]
+    volumes[d, 0, 7] = 12_000.0
+    # Bar 8 breaks fresh session high (>101.15) cleanly with high close location
+    prices[d, 0, 8] = [101.05, 101.55, 101.00, 101.50, 101.35]
+    volumes[d, 0, 8] = 20_000.0
+    # Entry bar 9 open=101.50, stop=99.80 clamped to max 180bps (~1.70 -> stop=99.80, 1R=1.70, 4R=108.30)
+    prices[d, 0, 9] = [101.50, 102.20, 101.30, 102.00, 101.80]
+    # Bar 10 rallies to 104.30 (>=1.5R -> arms trail at 104.30 - 1.25*1.70 = 102.175)
+    prices[d, 0, 10] = [102.00, 104.30, 101.90, 103.80, 103.30]
+    # Bar 11 pulls back to 102.00 -> exits EXIT_TRAILING_STOP at ~102.175
+    prices[d, 0, 11] = [103.80, 103.90, 102.00, 102.30, 102.70]
+    # Put identical catalyst on META on d (only 2 eligible prior days < 10 -> MUST NOT fire!)
+    prices[d, 1] = prices[d, 0]
+    volumes[d, 1] = volumes[d, 0]
+
+    npz = tmp_path / "sdl_v2.npz"
+    digest = _write_npz(
+        npz, dates=dates, symbols=symbols, max_bars=max_bars, open_px=open_px, prices=prices, volumes=volumes
+    )
+    panel = load_compact_panel(npz, digest)
+    rules = SessionDriftLeaderRules()
+    cfg = default_session_drift_config()
+
+    causality = verify_one_slot_causality(
+        panel,
+        config=cfg,
+        cuts=[(d, 8), (5, 8)],
+        signal_factory=lambda p: make_session_drift_leader_signal(p, rules),
+    )
+    assert causality["passed"] is True
+
+    research_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "bayn_research.intraday.session_drift_leader",
+            str(npz),
+            "--sha256",
+            digest,
+            "--include-trades",
+            "--verify-causality",
+        ],
+        cwd=research_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["strategy_name"] == "bayn.intraday.session-drift-leader.v2"
+    assert payload["causality_check"]["passed"] is True
+    assert payload["totals"]["priced_trades_count"] == 1
+    assert payload["sessions"][-1]["trades"][0]["symbol"] == "AAPL"
+    assert payload["sessions"][-1]["trades"][0]["exit_reason"] == "EXIT_TRAILING_STOP"
+    assert payload["totals"]["by_exit_reason"]["EXIT_TRAILING_STOP"]["count"] == 1
+    assert payload["totals"]["gross_usd"] > 0.0

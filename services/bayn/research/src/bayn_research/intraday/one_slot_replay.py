@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
@@ -108,11 +108,15 @@ class OneSlotReplayConfig:
 
     max_notional_usd: float = 18_000.0
     max_stop_risk_usd: float = 65.0
-    max_hold_minutes: int = 45
+    max_hold_minutes: int | None = 45
     no_new_entry_last_minutes: int = 60
     trigger_cooldown_minutes: int = 20
     post_exit_cooldown_minutes: int = 20
     max_trades_per_symbol_per_session: int = 2
+    max_trades_per_session: int | None = None
+    breakeven_r_multiple: float | None = None
+    trailing_arm_r_multiple: float | None = None
+    trailing_offset_r_multiple: float | None = None
     min_effective_rr_after_entry_gap: float = 1.2
     skip_early_closes: bool = True
     stress_bps_per_side: tuple[float, ...] = (1.0, 2.0, 5.0)
@@ -131,14 +135,33 @@ class OneSlotReplayConfig:
             raise ValueError("max_notional_usd must be finite and positive")
         if not (math.isfinite(self.max_stop_risk_usd) and self.max_stop_risk_usd > 0):
             raise ValueError("max_stop_risk_usd must be finite and positive")
-        if self.max_hold_minutes <= 0:
-            raise ValueError("max_hold_minutes must be positive")
+        if self.max_hold_minutes is not None and (type(self.max_hold_minutes) is not int or self.max_hold_minutes <= 0):
+            raise ValueError("max_hold_minutes must be a positive integer or None")
         if self.no_new_entry_last_minutes < 0:
             raise ValueError("no_new_entry_last_minutes must be non-negative")
         if self.trigger_cooldown_minutes < 0 or self.post_exit_cooldown_minutes < 0:
             raise ValueError("cooldown minutes must be non-negative")
         if self.max_trades_per_symbol_per_session <= 0:
             raise ValueError("max_trades_per_symbol_per_session must be positive")
+        if self.max_trades_per_session is not None and (
+            type(self.max_trades_per_session) is not int or self.max_trades_per_session <= 0
+        ):
+            raise ValueError("max_trades_per_session must be a positive integer or None")
+        if self.breakeven_r_multiple is not None and not (
+            math.isfinite(self.breakeven_r_multiple) and self.breakeven_r_multiple > 0
+        ):
+            raise ValueError("breakeven_r_multiple must be finite and positive or None")
+        has_arm = self.trailing_arm_r_multiple is not None
+        has_off = self.trailing_offset_r_multiple is not None
+        if has_arm != has_off:
+            raise ValueError("trailing_arm_r_multiple and trailing_offset_r_multiple must be set together")
+        if has_arm and not (
+            math.isfinite(float(self.trailing_arm_r_multiple))  # type: ignore[arg-type]
+            and float(self.trailing_arm_r_multiple) > 0  # type: ignore[arg-type]
+            and math.isfinite(float(self.trailing_offset_r_multiple))  # type: ignore[arg-type]
+            and float(self.trailing_offset_r_multiple) > 0  # type: ignore[arg-type]
+        ):
+            raise ValueError("trailing stop R multiples must be finite and positive")
         if not (math.isfinite(self.min_effective_rr_after_entry_gap) and self.min_effective_rr_after_entry_gap > 0):
             raise ValueError("min_effective_rr_after_entry_gap must be finite and positive")
         if not self.stress_bps_per_side or any(not math.isfinite(bp) or bp < 0 for bp in self.stress_bps_per_side):
@@ -376,7 +399,55 @@ class _OpenPosition:
     effective_stop_dist: float
     planned_stop_risk_usd: float
     deadline_bar: int
+    active_stop_price: float
+    peak_favorable_price: float
     missing_bars_during_hold: int = 0
+
+
+def _tighten_stop_causally(
+    pos: _OpenPosition,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    cfg: OneSlotReplayConfig,
+) -> None:
+    """Update active stop strictly from completed bar data for subsequent bars only."""
+    side = pos.proposal.side
+    r_dist = pos.effective_stop_dist
+    if side == 1:
+        if high_p > pos.peak_favorable_price:
+            pos.peak_favorable_price = high_p
+        if (
+            cfg.breakeven_r_multiple is not None
+            and (close_p - pos.entry_price) >= cfg.breakeven_r_multiple * r_dist
+            and pos.entry_price > pos.active_stop_price
+        ):
+            pos.active_stop_price = pos.entry_price
+        if (
+            cfg.trailing_arm_r_multiple is not None
+            and cfg.trailing_offset_r_multiple is not None
+            and (pos.peak_favorable_price - pos.entry_price) >= cfg.trailing_arm_r_multiple * r_dist
+        ):
+            candidate_stop = pos.peak_favorable_price - cfg.trailing_offset_r_multiple * r_dist
+            if candidate_stop > pos.active_stop_price:
+                pos.active_stop_price = candidate_stop
+    else:
+        if low_p < pos.peak_favorable_price:
+            pos.peak_favorable_price = low_p
+        if (
+            cfg.breakeven_r_multiple is not None
+            and (pos.entry_price - close_p) >= cfg.breakeven_r_multiple * r_dist
+            and pos.entry_price < pos.active_stop_price
+        ):
+            pos.active_stop_price = pos.entry_price
+        if (
+            cfg.trailing_arm_r_multiple is not None
+            and cfg.trailing_offset_r_multiple is not None
+            and (pos.entry_price - pos.peak_favorable_price) >= cfg.trailing_arm_r_multiple * r_dist
+        ):
+            candidate_stop = pos.peak_favorable_price + cfg.trailing_offset_r_multiple * r_dist
+            if candidate_stop < pos.active_stop_price:
+                pos.active_stop_price = candidate_stop
 
 
 def _build_closed_trade(
@@ -456,15 +527,18 @@ def _evaluate_exit_on_bar(
     low_p: float,
 ) -> dict | None:
     side = pos.proposal.side
-    stop = pos.proposal.stop_price
+    stop = pos.active_stop_price
+    trailed = stop != pos.proposal.stop_price
     target = pos.proposal.target_price
+    stop_reason = "EXIT_TRAILING_STOP" if trailed else "EXIT_STOP_LOSS"
+    stop_gap_reason = "EXIT_TRAILING_STOP_GAP" if trailed else "EXIT_STOP_GAP_LOSS"
 
     if bar_idx >= pos.deadline_bar:
         gapped_stop = open_p < stop if side == 1 else open_p > stop
         if gapped_stop:
-            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, "EXIT_STOP_GAP_LOSS", False, True)
+            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_gap_reason, False, True)
         if open_p == stop:
-            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, "EXIT_STOP_LOSS", False, False)
+            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_reason, False, False)
         if bar_idx > pos.deadline_bar:
             reason = "EXIT_LATE_FLATTEN_AFTER_DATA_GAP"
         elif pos.deadline_bar < max_bar_count - 1:
@@ -495,7 +569,7 @@ def _evaluate_exit_on_bar(
             pos,
             bar_idx,
             fill,
-            "EXIT_STOP_GAP_LOSS" if stop_gapped else "EXIT_STOP_LOSS",
+            stop_gap_reason if stop_gapped else stop_reason,
             False,
             stop_gapped,
         )
@@ -559,6 +633,106 @@ def _session_explicit_fees(trades: Sequence[dict], config: OneSlotReplayConfig) 
     }
 
 
+def _gross_bps_per_rt(gross: float, turnover: float) -> float | None:
+    if turnover <= 0.0:
+        return None
+    return round(10_000.0 * gross / (turnover / 2.0), 4)
+
+
+def _entry_hour_bucket(entry_bar: int, bar_minutes: int) -> str:
+    # Session starts at 09:30 NY (570m after midnight).
+    total_min = 9 * 60 + 30 + entry_bar * bar_minutes
+    start_h = (total_min - 30) // 60
+    return f"{start_h:02d}:30-{start_h + 1:02d}:30"
+
+
+def _build_attributions(
+    all_trades: Sequence[dict],
+    sessions_out: Sequence[dict],
+    bar_minutes: int,
+    stress_keys: Sequence[str],
+) -> dict:
+    priced = [t for t in all_trades if t["gross_usd"] is not None]
+
+    reason_groups: dict[str, list[dict]] = {}
+    hour_groups: dict[str, list[dict]] = {}
+    symbol_groups: dict[str, list[dict]] = {}
+    for trade in priced:
+        reason_groups.setdefault(str(trade["exit_reason"]), []).append(trade)
+        hour_groups.setdefault(_entry_hour_bucket(int(trade["entry_bar"]), bar_minutes), []).append(trade)
+        symbol_groups.setdefault(str(trade["symbol"]), []).append(trade)
+
+    by_exit_reason = {}
+    for key in sorted(reason_groups):
+        grp = reason_groups[key]
+        g = sum(float(t["gross_usd"]) for t in grp)
+        tv = sum(float(t["turnover_usd"]) for t in grp)
+        by_exit_reason[key] = {
+            "count": len(grp),
+            "gross_usd": round(g, 6),
+            "avg_gross_usd": round(g / len(grp), 6),
+            "turnover_usd": round(tv, 6),
+            "gross_bps_per_rt": _gross_bps_per_rt(g, tv),
+            "avg_hold_bars": round(sum(int(t["hold_bars"]) for t in grp) / len(grp), 3),
+        }
+
+    by_entry_hour = {}
+    for key in sorted(hour_groups):
+        grp = hour_groups[key]
+        g = sum(float(t["gross_usd"]) for t in grp)
+        tv = sum(float(t["turnover_usd"]) for t in grp)
+        by_entry_hour[key] = {
+            "count": len(grp),
+            "gross_usd": round(g, 6),
+            "turnover_usd": round(tv, 6),
+            "gross_bps_per_rt": _gross_bps_per_rt(g, tv),
+        }
+
+    by_symbol = {}
+    for key in sorted(symbol_groups):
+        grp = symbol_groups[key]
+        g = sum(float(t["gross_usd"]) for t in grp)
+        tv = sum(float(t["turnover_usd"]) for t in grp)
+        by_symbol[key] = {
+            "count": len(grp),
+            "wins": sum(1 for t in grp if float(t["gross_usd"]) > 0.0),
+            "losses": sum(1 for t in grp if float(t["gross_usd"]) < 0.0),
+            "gross_usd": round(g, 6),
+            "turnover_usd": round(tv, 6),
+            "gross_bps_per_rt": _gross_bps_per_rt(g, tv),
+        }
+
+    year_groups: dict[str, list[dict]] = {}
+    for sess in sessions_out:
+        year_groups.setdefault(str(sess["session"])[:4], []).append(sess)
+
+    by_year = {}
+    for yr in sorted(year_groups):
+        rows = year_groups[yr]
+        unpriced = sum(int(r["unpriced_exits_count"]) for r in rows)
+        complete = unpriced == 0
+        by_year[yr] = {
+            "evaluated_sessions": len(rows),
+            "priced_trades_count": sum(int(r["priced_trades_count"]) for r in rows),
+            "unpriced_exits_count": unpriced,
+            "complete_net_available": complete,
+            "gross_usd": round(sum(float(r["gross_usd"]) for r in rows), 6) if complete else None,
+            "turnover_usd": round(sum(float(r["turnover_usd"]) for r in rows), 6) if complete else None,
+            "net_by_stress_bps": (
+                {k: round(sum(float(r["net_by_stress_bps"][k]) for r in rows), 6) for k in stress_keys}
+                if complete
+                else None
+            ),
+        }
+
+    return {
+        "by_exit_reason": by_exit_reason,
+        "by_entry_hour": by_entry_hour,
+        "by_symbol": by_symbol,
+        "by_year": by_year,
+    }
+
+
 def _side_summary(trades: Sequence[dict]) -> dict:
     priced = [t for t in trades if t["gross_usd"] is not None]
     unpriced = [t for t in trades if t["gross_usd"] is None]
@@ -587,7 +761,7 @@ def run_one_slot_replay(
     full_bars = panel.full_bars
     bar_min = panel.bar_minutes
 
-    default_hold_bars = max(1, cfg.max_hold_minutes // bar_min)
+    default_hold_bars = None if cfg.max_hold_minutes is None else max(1, cfg.max_hold_minutes // bar_min)
     cutoff_bars = max(1, cfg.no_new_entry_last_minutes // bar_min)
     trigger_cd_bars = max(1, cfg.trigger_cooldown_minutes // bar_min)
     post_exit_cd_bars = max(1, cfg.post_exit_cooldown_minutes // bar_min)
@@ -696,11 +870,19 @@ def run_one_slot_replay(
                             else:
                                 was_occupied = True
                                 filled_count[sym_idx] = filled_count.get(sym_idx, 0) + 1
-                                hold_bars = (
-                                    default_hold_bars
-                                    if prop.max_hold_bars is None
-                                    else min(default_hold_bars, prop.max_hold_bars)
-                                )
+                                if default_hold_bars is None:
+                                    deadline_bar = (
+                                        max_bar_count - 1
+                                        if prop.max_hold_bars is None
+                                        else min(b_idx + prop.max_hold_bars, max_bar_count - 1)
+                                    )
+                                else:
+                                    hold_bars = (
+                                        default_hold_bars
+                                        if prop.max_hold_bars is None
+                                        else min(default_hold_bars, prop.max_hold_bars)
+                                    )
+                                    deadline_bar = min(b_idx + hold_bars, max_bar_count - 1)
                                 pos = _OpenPosition(
                                     proposal=prop,
                                     symbol=panel.symbols[sym_idx],
@@ -709,7 +891,9 @@ def run_one_slot_replay(
                                     shares=shares,
                                     effective_stop_dist=eff_stop,
                                     planned_stop_risk_usd=shares * eff_stop,
-                                    deadline_bar=min(b_idx + hold_bars, max_bar_count - 1),
+                                    deadline_bar=deadline_bar,
+                                    active_stop_price=prop.stop_price,
+                                    peak_favorable_price=open_p,
                                 )
                                 # Conservative entry bar: stop can trigger; favorable target cannot.
                                 entry_stop_hit = (
@@ -730,6 +914,7 @@ def run_one_slot_replay(
                                     )
                                     record_closed(trade, b_idx, sym_idx)
                                 else:
+                                    _tighten_stop_causally(pos, high_p, low_p, close_p, cfg)
                                     open_pos = pos
             elif open_pos is not None:
                 sym_idx = open_pos.proposal.symbol_index
@@ -746,6 +931,8 @@ def run_one_slot_replay(
                     if closed is not None:
                         record_closed(closed, b_idx, sym_idx)
                         open_pos = None
+                    else:
+                        _tighten_stop_causally(open_pos, high_p, low_p, close_p, cfg)
 
             if b_idx >= max_bar_count - 1:
                 continue
@@ -770,6 +957,9 @@ def run_one_slot_replay(
                     continue
                 if filled_count.get(sym_idx, 0) >= cfg.max_trades_per_symbol_per_session:
                     reasons["MAX_SYMBOL_TRADES_PER_SESSION"] += 1
+                    continue
+                if cfg.max_trades_per_session is not None and sum(filled_count.values()) >= cfg.max_trades_per_session:
+                    reasons["MAX_SESSION_TRADES_REACHED"] += 1
                     continue
                 last_trigger[sym_idx] = b_idx
                 if was_occupied:
@@ -896,6 +1086,9 @@ def run_one_slot_replay(
             "unpriced_planned_stop_risk_usd": round(unpriced_planned_stop_risk_total, 6),
             "gross_usd": round(priced_gross_total, 6) if complete_net_available else None,
             "turnover_usd": round(priced_turnover_total, 6) if complete_net_available else None,
+            "gross_bps_per_rt": (
+                _gross_bps_per_rt(priced_gross_total, priced_turnover_total) if complete_net_available else None
+            ),
             "explicit_fees_usd": round(priced_fees_total, 6) if complete_net_available else None,
             "net_after_fees_usd": round(net_after_fees_total, 6) if complete_net_available else None,
             "net_by_stress_bps": net_by_stress if complete_net_available else None,
@@ -914,6 +1107,30 @@ def run_one_slot_replay(
                 if complete_net_available
                 else None
             ),
+            "active_sessions": evaluated_count - zero_trade_sessions,
+            "sessions_ge_500_by_stress_bps": (
+                {k: sum(1 for v in daily_net_stress_series[k] if v >= 500.0) for k in stress_keys}
+                if complete_net_available
+                else None
+            ),
+            "sessions_ge_1000_by_stress_bps": (
+                {k: sum(1 for v in daily_net_stress_series[k] if v > 1000.0) for k in stress_keys}
+                if complete_net_available
+                else None
+            ),
+            "best_session_net_by_stress_bps": (
+                {k: round(max(daily_net_stress_series[k]), 6) for k in stress_keys}
+                if complete_net_available and evaluated_count > 0
+                else None
+            ),
+            "worst_session_net_by_stress_bps": (
+                {k: round(min(daily_net_stress_series[k]), 6) for k in stress_keys}
+                if complete_net_available and evaluated_count > 0
+                else None
+            ),
+            "top_5_session_gross_usd": (
+                round(sum(sorted(daily_gross_series, reverse=True)[:5]), 6) if complete_net_available else None
+            ),
             "priced_only_gross_usd": round(priced_gross_total, 6),
             "priced_only_turnover_usd": round(priced_turnover_total, 6),
             "max_entry_notional_usd": round(max_entry_notional, 6),
@@ -921,6 +1138,7 @@ def run_one_slot_replay(
             "max_observed_hold_bars": max_observed_hold_bars,
             "long_summary": _side_summary([t for t in all_trades if t["side"] == "LONG"]),
             "short_summary": _side_summary([t for t in all_trades if t["side"] == "SHORT"]),
+            **_build_attributions(all_trades, sessions_out, bar_min, stress_keys),
             "reason_counts": dict(sorted(total_reasons.items())),
         },
     }
@@ -947,11 +1165,19 @@ def _mutate_panel_after(panel: CompactPanel, day_index: int, bar_index: int) -> 
 
 def verify_one_slot_causality(
     panel: CompactPanel,
-    signal_fn: SignalGenerator,
+    signal_fn: SignalGenerator | None = None,
     config: OneSlotReplayConfig | None = None,
     cuts: Sequence[tuple[int, int]] | None = None,
+    *,
+    signal_factory: Callable[[CompactPanel], SignalGenerator] | None = None,
 ) -> dict:
-    """Perturb bars strictly after each ``(day_index, bar_index)`` cut and verify bit-identical outputs."""
+    """Perturb bars strictly after each ``(day_index, bar_index)`` cut and verify bit-identical outputs.
+
+    Pass either a stateless ``signal_fn`` or a panel-bound ``signal_factory`` (which is rebuilt on
+    every mutated panel to catch any cross-day baseline leakage).
+    """
+    if (signal_fn is None) == (signal_factory is None):
+        raise ValueError("pass exactly one of signal_fn or signal_factory")
     cfg = config if config is not None else OneSlotReplayConfig()
     allowed_set = set(cfg.allowed_symbols)
     if cuts is None:
@@ -968,6 +1194,7 @@ def verify_one_slot_causality(
     else:
         selected_cuts = list(cuts)
 
+    base_fn = signal_fn if signal_fn is not None else signal_factory(panel)  # type: ignore[misc]
     for d, b in selected_cuts:
         mb = int(panel.max_bars[d])
         if not (0 <= d < len(panel.dates)) or not (0 <= b < mb - 1):
@@ -977,9 +1204,10 @@ def verify_one_slot_causality(
             for n_idx, sym in enumerate(panel.symbols)
             if sym in allowed_set and bool(panel.eligible_mask[d, n_idx])
         )
-        base_props = list(signal_fn(_make_session_view(panel, d, b, tradable)))
+        base_props = list(base_fn(_make_session_view(panel, d, b, tradable)))
         mutated = _mutate_panel_after(panel, d, b)
-        mut_props = list(signal_fn(_make_session_view(mutated, d, b, tradable)))
+        mut_fn = signal_fn if signal_fn is not None else signal_factory(mutated)  # type: ignore[misc]
+        mut_props = list(mut_fn(_make_session_view(mutated, d, b, tradable)))
         if base_props != mut_props:
             raise ValueError(f"causality violation at cut ({d}, {b}): future perturbation changed proposals")
 
@@ -988,15 +1216,16 @@ def verify_one_slot_causality(
         split_day = len(panel.dates) // 2 - 1
         base_replay = run_one_slot_replay(
             panel,
-            signal_fn,
+            base_fn,
             cfg,
             strategy_name="causality_check",
             rules_hash="causality_check",
         )
         mutated_future = _mutate_panel_after(panel, split_day, int(panel.max_bars[split_day]) - 1)
+        mut_fn = signal_fn if signal_fn is not None else signal_factory(mutated_future)  # type: ignore[misc]
         mut_replay = run_one_slot_replay(
             mutated_future,
-            signal_fn,
+            mut_fn,
             cfg,
             strategy_name="causality_check",
             rules_hash="causality_check",
