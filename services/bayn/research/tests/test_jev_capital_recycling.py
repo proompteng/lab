@@ -402,3 +402,130 @@ def test_signal_replacement_uses_candidate_fill_price(tmp_path: Path) -> None:
     (tmp_path / "signals.json").write_text(json.dumps(sigs))
     rep = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms")
     assert rep.replacements == 0
+
+
+def test_last_mark_halt_cancels_pending_shared_part_and_preflight_size(tmp_path: Path) -> None:
+    prev = _make_tape("2026-10-14", base_price=100.0)
+    idx = SYM_IDX["COHR"]
+
+    # 1) Missing bar close preserves last mark ($120), avoiding false drawdown halt.
+    curr_mark = _make_tape("2026-10-15", base_price=100.0)
+    _set_symbol_price(curr_mark, "COHR", 102.0)
+    curr_mark.sip[idx, 20:, :] = [120.0, 120.5, 119.5, 120.0, 100_000.0]
+    curr_mark.sip[idx, 50, 3] = np.nan
+    res_mark = simulate_session(
+        CapitalRecyclingPolicy(
+            "bayn.jev-capital-recycling-policy.v1",
+            "mark_hold",
+            (WaveSpec("W1", "FOLLOW_MOVE", (15,), 120, 50.0),),
+            RiskEnvelope(),
+            ReplacementPolicy(),
+        ),
+        prev,
+        curr_mark,
+        ExecutionConfig(slip_bps_per_side=0.0),
+    )
+    assert res_mark.halted is False
+
+    # 2) Pending delayed entries are cancelled when drawdown halt fires.
+    curr_halt = _make_tape("2026-10-15", base_price=100.0)
+    _set_symbol_price(curr_halt, "COHR", 102.0)
+    curr_halt.sip[idx, 26:, :] = [70.0, 70.5, 69.5, 70.0, 100_000.0]
+    res_halt = simulate_session(
+        CapitalRecyclingPolicy(
+            "bayn.jev-capital-recycling-policy.v1",
+            "cancel_pending",
+            (WaveSpec("W1", "FOLLOW_MOVE", (15, 20), 120, 50.0),),
+            RiskEnvelope(),
+            ReplacementPolicy(),
+        ),
+        prev,
+        curr_halt,
+        ExecutionConfig(slip_bps_per_side=0.0, delay_bars=10),
+    )
+    assert res_halt.halted is True
+    assert all(t.entry_minute == 25 for t in res_halt.trades)
+
+    # 3) Simultaneous waves share prior-bar participation budget.
+    curr_part = _make_tape("2026-10-15", base_price=100.0)
+    _set_symbol_price(curr_part, "AAPL", 102.0, volume=100.0)
+    res_part = simulate_session(
+        CapitalRecyclingPolicy(
+            "bayn.jev-capital-recycling-policy.v1",
+            "shared_part",
+            (
+                WaveSpec("W1", "FOLLOW_MOVE", (15,), 60, 50.0),
+                WaveSpec("W2", "FOLLOW_MOVE", (15,), 60, 50.0),
+            ),
+            RiskEnvelope(participation_cap=0.25),
+            ReplacementPolicy(),
+        ),
+        prev,
+        curr_part,
+        ExecutionConfig(slip_bps_per_side=0.0),
+    )
+    assert sum(t.shares for t in res_part.trades) == 25
+
+    # 4) Replacement candidate too expensive to afford 1 share does NOT evict incumbent.
+    (tmp_path / "sip").mkdir()
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [1000.0, 0.0]}))
+    day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 10000] for m in range(390)} for sym in V52_SYMBOLS}
+    day_obj["NVDA"]["19"] = [99.8, 99.9, 99.7, 99.8, 10000]
+    day_obj["AMD"]["20"] = [600.0, 601.0, 599.0, 600.0, 10000]
+    (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    sigs = [
+        [
+            "2026-11-03",
+            10.2,
+            "NVDA",
+            1,
+            "BASE_BREAKOUT",
+            100.0,
+            99.0,
+            100.5,
+            0.5,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            101.0,
+            10.0,
+            1000.0,
+            1000.0,
+            [[100, 99.9, 100.0, 500, 500], [250, 99.9, 100.0, 500, 500], [500, 99.9, 100.0, 500, 500], None, None],
+        ],
+        [
+            "2026-11-03",
+            19.2,
+            "AMD",
+            1,
+            "BASE_BREAKOUT",
+            600.0,
+            594.0,
+            612.0,
+            2.0,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            605.0,
+            10.0,
+            1000.0,
+            1000.0,
+            [[100, 599.5, 600.0, 500, 500], [250, 599.5, 600.0, 500, 500], [500, 599.5, 600.0, 500, 500], None, None],
+        ],
+    ]
+    (tmp_path / "signals.json").write_text(json.dumps(sigs))
+    rep_unaff = run_signal_stream_replacement_replay(
+        tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms"
+    )
+    assert rep_unaff.replacements == 0
+    assert rep_unaff.n_trades == 1

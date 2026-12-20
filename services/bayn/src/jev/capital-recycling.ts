@@ -439,6 +439,7 @@ interface OpenPosition {
   readonly entryMinute: number
   readonly endMinute: number
   readonly entryPriceMicros: bigint
+  lastMarkMicros: bigint
   readonly stopPriceMicros: bigint
   readonly shares: bigint
   readonly entryNotionalMicros: bigint
@@ -510,6 +511,7 @@ export const simulateMultiWaveCapitalRecyclingSession = (
   const trades: RecyclingSimulatedTrade[] = []
   const skippedWaves: string[] = []
   const wavePnl = new Map<string, bigint>()
+  const allocatedSharesBySymbolMinute = new Map<string, bigint>()
   let openPositions: OpenPosition[] = []
   let realizedNetPnlMicros = 0n
   let peakEquityMicros = session.openingEquityMicros
@@ -650,11 +652,16 @@ export const simulateMultiWaveCapitalRecyclingSession = (
       const wantNotional = minBigInt(minBigInt(slotTarget, remSym), minBigInt(remGross, remNet))
       if (wantNotional < entryPriceMicros) continue
 
-      // Strictly causal prior-bar volume participation cap (reads signalMinute, never entryMinute).
+      // Strictly causal prior-bar volume participation cap (reads signalMinute, shared across simultaneous waves).
       const priorExecVol = symInput.executionBars.get(signalMinute)?.volumeShares ?? 0n
       const priorIexVol = symInput.iexBars.get(signalMinute)?.volumeShares ?? 0n
       const priorVol = maxBigInt(priorExecVol, priorIexVol)
-      const maxSharesByVol = (priorVol * BigInt(riskEnvelope.participationCapBps)) / BPS
+      const allocKey = `${candidate.symbol}:${entryMinute}`
+      const alreadyAllocated = allocatedSharesBySymbolMinute.get(allocKey) ?? 0n
+      const maxSharesByVol = maxBigInt(
+        0n,
+        (priorVol * BigInt(riskEnvelope.participationCapBps)) / BPS - alreadyAllocated,
+      )
       const shares = minBigInt(wantNotional / entryPriceMicros, maxSharesByVol)
       if (shares <= 0n) continue
 
@@ -674,17 +681,21 @@ export const simulateMultiWaveCapitalRecyclingSession = (
         entryMinute,
         endMinute: endMinuteTarget < flatMinute ? endMinuteTarget : flatMinute,
         entryPriceMicros,
+        lastMarkMicros: entryPriceMicros,
         stopPriceMicros,
         shares,
         entryNotionalMicros,
       })
+      allocatedSharesBySymbolMinute.set(allocKey, alreadyAllocated + shares)
       if (!openSymbols.has(candidate.symbol)) {
         clusterCounts.set(clusterKey, (clusterCounts.get(clusterKey) ?? 0) + 1)
       }
       tranchePicks += 1
       totalTurnoverMicros += entryNotionalMicros
-      const updatedGross = currentGross + entryNotionalMicros
-      if (updatedGross > peakGrossNotionalMicros) peakGrossNotionalMicros = updatedGross
+      if (entryMinute <= signalMinute) {
+        const updatedGross = currentGross + entryNotionalMicros
+        if (updatedGross > peakGrossNotionalMicros) peakGrossNotionalMicros = updatedGross
+      }
     }
   }
 
@@ -728,21 +739,40 @@ export const simulateMultiWaveCapitalRecyclingSession = (
     }
     openPositions = stillOpen
 
-    // Mark-to-market drawdown halt check after bar close (exclude pending future-entry positions).
+    // Track live filled gross exposure (excludes cancelled or not-yet-entered pending delayed orders).
+    let liveGross = 0n
+    for (const position of openPositions) {
+      if (position.entryMinute <= minute) liveGross += position.entryNotionalMicros
+    }
+    if (liveGross > peakGrossNotionalMicros) peakGrossNotionalMicros = liveGross
+
+    // Mark-to-market drawdown halt check after bar close (exclude pending future-entry positions; preserve last mark).
     let unrealized = 0n
     for (const position of openPositions) {
       if (position.entryMinute > minute) continue
       const bar = symbolByName.get(position.symbol)?.executionBars.get(minute)
-      const mark = bar !== undefined && bar.closeMicros > 0n ? bar.closeMicros : position.entryPriceMicros
+      if (bar !== undefined && bar.closeMicros > 0n) {
+        position.lastMarkMicros = bar.closeMicros
+      }
       const dir = position.side === 'LONG' ? 1n : -1n
-      unrealized += dir * (mark - position.entryPriceMicros) * position.shares
+      unrealized += dir * (position.lastMarkMicros - position.entryPriceMicros) * position.shares
     }
     const equityMark = session.openingEquityMicros + realizedNetPnlMicros + unrealized
     if (equityMark > peakEquityMicros) peakEquityMicros = equityMark
-    if (peakEquityMicros > 0n) {
+    if (!halted && peakEquityMicros > 0n) {
       const drawdownScaled = (peakEquityMicros - equityMark) * BPS
       if (drawdownScaled >= peakEquityMicros * BigInt(riskEnvelope.hardHaltDrawdownBps)) {
         halted = true
+        // Cancel any pending delayed entries that have not filled yet and reverse their booked turnover.
+        const kept: OpenPosition[] = []
+        for (const position of openPositions) {
+          if (position.entryMinute > minute) {
+            totalTurnoverMicros -= position.entryNotionalMicros
+          } else {
+            kept.push(position)
+          }
+        }
+        openPositions = kept
       }
     }
     if (halted || minute >= flatMinute - 5) continue

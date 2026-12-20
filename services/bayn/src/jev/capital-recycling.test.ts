@@ -382,4 +382,65 @@ describe('Jev capital recycling policy', () => {
       ),
     ).toThrow('Missing liquidation close bar')
   })
+
+  test('preserves last mark on missing minute bar, cancels delayed entries on halt, and shares participation cap', () => {
+    // 1) Missing minute bar preserves prior $120 mark (no false drawdown halt back to $102 entry).
+    const gapMarkBars = buildLinearBars(0, 389, 102, 102)
+    for (let m = 20; m <= 389; m += 1) gapMarkBars.set(m, makeBar(120, 120.5, 119.5, 120, 100_000n))
+    gapMarkBars.delete(50)
+    const resMark = simulateMultiWaveCapitalRecyclingSession(
+      {
+        ...v52MorningControlRecyclingPolicy,
+        waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15], holdMinutes: 120 }],
+      },
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, gapMarkBars)],
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    expect(resMark.halted).toBe(false)
+
+    // 2) Delayed entries pending when drawdown halt fires are cancelled and never execute.
+    const haltBars = buildLinearBars(0, 389, 102, 102)
+    for (let m = 26; m <= 389; m += 1) haltBars.set(m, makeBar(70, 70.5, 69.5, 70, 100_000n))
+    const resHalt = simulateMultiWaveCapitalRecyclingSession(
+      {
+        ...v52MorningControlRecyclingPolicy,
+        waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15, 20], holdMinutes: 120 }],
+      },
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, haltBars)],
+      },
+      { slippageBpsPerSide: 0, delayBars: 10 },
+    )
+    expect(resHalt.halted).toBe(true)
+    expect(resHalt.trades.every((t) => t.entryMinute === 25)).toBe(true)
+
+    // 3) Simultaneous waves at the same entry minute share the prior-bar participation cap.
+    const sharedVolBars = buildLinearBars(0, 389, 102, 102, 100n)
+    const resPart = simulateMultiWaveCapitalRecyclingSession(
+      {
+        ...v52MorningControlRecyclingPolicy,
+        waves: [
+          { ...v52MorningControlRecyclingPolicy.waves[0]!, id: 'W1', entryMinutes: [15], holdMinutes: 60 },
+          { ...v52MorningControlRecyclingPolicy.waves[0]!, id: 'W2', entryMinutes: [15], holdMinutes: 60 },
+        ],
+      },
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('AAPL', 100, 103, 100, sharedVolBars)],
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    const totalShares = resPart.trades.reduce((acc, t) => acc + t.shares, 0n)
+    expect(totalShares).toBe(25n)
+  })
 })

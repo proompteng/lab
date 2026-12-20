@@ -454,6 +454,7 @@ def simulate_session(
     trades: list[TradeRecord] = []
     skipped_waves: list[str] = []
     wave_pnl: dict[str, float] = defaultdict(float)
+    allocated_shares: dict[tuple[int, int], int] = defaultdict(int)
     realized = 0.0
     peak_eq = tape.opening_equity
     peak_gross = 0.0
@@ -556,7 +557,9 @@ def simulate_session(
             slot_want = (gross_cap / risk.max_concurrent_symbols) * tranche_frac
             want = min(slot_want, rem_sym, rem_gross, rem_net)
             prior_vol = max(float(sv[idx, sig_m]), float(iv[idx, sig_m]))
-            max_sh_vol = int(prior_vol * risk.participation_cap)
+            alloc_key = (idx, ent_m)
+            already_alloc = allocated_shares[alloc_key]
+            max_sh_vol = max(0, int(prior_vol * risk.participation_cap) - already_alloc)
             shares = min(int(want // ent_px), max_sh_vol)
             if shares <= 0:
                 continue
@@ -571,16 +574,19 @@ def simulate_session(
                     "ent_m": ent_m,
                     "end_m": min(flat_m, end_m_target),
                     "ent_px": ent_px,
+                    "last_mark": ent_px,
                     "stop_px": stop_px,
                     "shares": shares,
                     "notional": notional,
                 }
             )
+            allocated_shares[alloc_key] = already_alloc + shares
             if idx not in open_syms:
                 cl_cnt[(cl, side_sign)] += 1
             tranche_picks += 1
             turnover += notional
-            peak_gross = max(peak_gross, cur_gross + notional)
+            if ent_m <= m:
+                peak_gross = max(peak_gross, cur_gross + notional)
 
     for m in range(0, flat_m + 1):
         still: list[dict[str, object]] = []
@@ -618,20 +624,30 @@ def simulate_session(
                 still.append(p)
         open_pos = still
 
+        live_gross = sum(float(p["notional"]) for p in open_pos if int(p["ent_m"]) <= m)
+        peak_gross = max(peak_gross, live_gross)
+
         unr = 0.0
         for p in open_pos:
             if int(p["ent_m"]) > m:
                 continue
             idx = int(p["i"])
             mark = sc[idx, m]
-            if not np.isfinite(mark):
-                mark = float(p["ent_px"])
-            unr += int(p["side_sign"]) * (float(mark) - float(p["ent_px"])) * int(p["shares"])
+            if np.isfinite(mark) and mark > 0.0:
+                p["last_mark"] = float(mark)
+            unr += int(p["side_sign"]) * (float(p["last_mark"]) - float(p["ent_px"])) * int(p["shares"])
         cur_eq_mark = tape.opening_equity + realized + unr
         if cur_eq_mark > peak_eq:
             peak_eq = cur_eq_mark
-        if peak_eq > 0.0 and (peak_eq - cur_eq_mark) / peak_eq * 1e4 >= risk.hard_halt_dd_bps:
+        if not halted and peak_eq > 0.0 and (peak_eq - cur_eq_mark) / peak_eq * 1e4 >= risk.hard_halt_dd_bps:
             halted = True
+            kept: list[dict[str, object]] = []
+            for p in open_pos:
+                if int(p["ent_m"]) > m:
+                    turnover -= float(p["notional"])
+                else:
+                    kept.append(p)
+            open_pos = kept
         if halted or m >= flat_m - 5:
             continue
 
@@ -959,6 +975,15 @@ def run_signal_stream_replacement_replay(
                 if ev_p is None or ev_b is None:
                     continue
                 ev_px = ev_b[0] * (1.0 - slip_bps / 1e4) if int(ev_p["side"]) == 1 else ev_b[0] * (1.0 + slip_bps / 1e4)
+                # Verify candidate can afford >= 1 share under post-eviction exposure BEFORE closing incumbent.
+                projected_gross = sum(float(p["notional"]) for p in open_pos) - float(ev_p["notional"])
+                projected_want = min(
+                    eq * sym_x,
+                    eq * 0.0045 / max(abs(ent_px - stop) / ent_px, 0.0015),
+                    max(0.0, eq * gross_x - projected_gross),
+                )
+                if int(projected_want // ent_px) <= 0:
+                    continue
                 open_pos.remove(ev_p)
                 close_p(ev_p, ent_m, ev_px, "REPLACE")
                 repl_cnt += 1
