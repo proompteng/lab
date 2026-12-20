@@ -1,7 +1,8 @@
 import { createKubernetesClient } from '../server/kube-types'
-import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
-import { COLAB_AUDIENCE, COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
+import { resolveMcpRunnerBindings } from '../server/mcp-run-identity'
+import { COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
 import { createColabRuntimeReaper } from './expiry'
+import { createColabIdentityVerifier } from './identity'
 import { createColabTokenProvider } from './oauth'
 import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { createColabUpstream } from './upstream'
@@ -12,15 +13,9 @@ const upstream = createColabUpstream({ tokens, quotaProject: config.quotaProject
 const kube = createKubernetesClient()
 const reaper = createColabRuntimeReaper(upstream, kube)
 const handle = createColabGatewayHandler({
-  verify: createMcpRunIdentityVerifier(
-    {
-      audience: COLAB_AUDIENCE,
-      runnerBindings: resolveMcpRunnerBindings(
-        config.namespace,
-        config.serviceAccountsByProvider,
-        config.additionalRunnerBindings,
-      ),
-    },
+  verify: createColabIdentityVerifier(
+    resolveMcpRunnerBindings(config.namespace, config.serviceAccountsByProvider, config.additionalRunnerBindings),
+    config.allowOpenResearch,
     kube,
   ),
   rememberOwner: reaper.rememberOwner,
