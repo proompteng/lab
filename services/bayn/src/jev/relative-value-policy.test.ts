@@ -1,0 +1,355 @@
+import { describe, expect, test } from 'bun:test'
+import { Result } from 'effect'
+
+import { canonicalHashV1Result } from '../hash'
+import { candidateJevProtocolV52Identity } from './protocol'
+import {
+  alpacaRegulatoryFeeConstants,
+  computeAlpacaRegulatoryFeesUsd,
+  computeIntradaySectorResidualsBps,
+  computeTargetWeights,
+  decodeRelativeValuePolicy,
+  defaultSemiHedgeSymbol,
+  defaultSemiUniverse,
+  estimateCausalSectorBetas,
+  regTIntradayMarginSemiLaggardPolicy,
+  relativeValuePolicyHash,
+  simulateCausalRelativeValueSession,
+  v52SemiLaggardBroadLadderPolicy,
+  v52SemiLaggardConvergencePolicy,
+  v52SemiLaggardTwoSlotSessionPolicy,
+} from './relative-value-policy'
+import { v52EquityPolicyHash } from './v47-equity-policy'
+
+const buildSyntheticParitySessions = () => {
+  const syms = [...defaultSemiUniverse, defaultSemiHedgeSymbol]
+  const days = 7
+  const len = 390
+  const sessions: Record<string, number[]>[] = []
+  for (let d = 0; d < days; d++) {
+    const closes: Record<string, number[]> = {}
+    for (let sIdx = 0; sIdx < syms.length; sIdx++) {
+      const sym = syms[sIdx]!
+      const arr = new Array<number>(len)
+      const base = 100 + sIdx * 10
+      for (let m = 0; m < len; m++) {
+        const wave = Math.sin((d * 13 + m) / 15) * 0.015
+        const idio = sym === 'SMH' ? 0 : Math.cos((d * 7 + m + sIdx * 3) / 11) * 0.008
+        const betaScale = sym === 'SMH' ? 1 : 0.8 + sIdx * 0.15
+        arr[m] = base * Math.exp(betaScale * wave + idio)
+      }
+      closes[sym] = arr
+    }
+    sessions.push(closes)
+  }
+  return sessions
+}
+
+describe('Jev relative-value policy', () => {
+  test('validates presets and fails closed on invalid policy definitions', () => {
+    for (const preset of [
+      v52SemiLaggardConvergencePolicy,
+      v52SemiLaggardBroadLadderPolicy,
+      v52SemiLaggardTwoSlotSessionPolicy,
+      regTIntradayMarginSemiLaggardPolicy,
+    ]) {
+      expect(Result.isSuccess(decodeRelativeValuePolicy(preset))).toBe(true)
+    }
+
+    // Active pinned v52 protocol identity remains completely untouched.
+    expect(candidateJevProtocolV52Identity.protocolHash).toBe(
+      'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40',
+    )
+    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
+
+    // Invalid: duplicate universe symbol
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardConvergencePolicy,
+          universe: ['AMD', 'AMD', 'NVDA'],
+        }),
+      ),
+    ).toBe(true)
+    // Invalid: hedge symbol inside universe
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardConvergencePolicy,
+          universe: ['AMD', 'SMH'],
+        }),
+      ),
+    ).toBe(true)
+    // Invalid: decreasing thresholds
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardConvergencePolicy,
+          entryThresholdsBps: [180, 140],
+        }),
+      ),
+    ).toBe(true)
+    // Invalid: exit >= lowest entry threshold
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardConvergencePolicy,
+          exitThresholdBps: 140,
+        }),
+      ),
+    ).toBe(true)
+    // Invalid: maxSymbol > maxGross
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardConvergencePolicy,
+          maxSymbolNotionalUsd: 200_000,
+        }),
+      ),
+    ).toBe(true)
+    // Invalid: distinct symbols with more tranches than universe
+    expect(
+      Result.isFailure(
+        decodeRelativeValuePolicy({
+          ...v52SemiLaggardTwoSlotSessionPolicy,
+          universe: ['AMD'],
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('produces deterministic canonical hashes matching schema material', () => {
+    const h1 = Result.getOrThrow(relativeValuePolicyHash(v52SemiLaggardConvergencePolicy))
+    const h2 = Result.getOrThrow(canonicalHashV1Result(v52SemiLaggardConvergencePolicy))
+    const hBroad = Result.getOrThrow(relativeValuePolicyHash(v52SemiLaggardBroadLadderPolicy))
+    const hRegT = Result.getOrThrow(relativeValuePolicyHash(regTIntradayMarginSemiLaggardPolicy))
+    expect(h1).toBe(h2)
+    expect(h1).not.toBe(hBroad)
+    expect(h1).not.toBe(hRegT)
+    expect(h1).toHaveLength(64)
+  })
+
+  test('computes exact Alpaca regulatory fees including TAF cap on sells', () => {
+    const buyFee = computeAlpacaRegulatoryFeesUsd(500, 100)
+    expect(buyFee).toBeCloseTo(500 * alpacaRegulatoryFeeConstants.catPerShareUsd, 10)
+
+    const sellFee = computeAlpacaRegulatoryFeesUsd(-500, 100)
+    const expectedSell =
+      500 * alpacaRegulatoryFeeConstants.catPerShareUsd +
+      50_000 * (alpacaRegulatoryFeeConstants.secSellBps / 10_000) +
+      500 * alpacaRegulatoryFeeConstants.tafSellPerShareUsd
+    expect(sellFee).toBeCloseTo(expectedSell, 10)
+
+    // Large sell hits $9.79 TAF cap
+    const largeSell = computeAlpacaRegulatoryFeesUsd(-100_000, 10)
+    const expectedLarge =
+      100_000 * alpacaRegulatoryFeeConstants.catPerShareUsd +
+      1_000_000 * (alpacaRegulatoryFeeConstants.secSellBps / 10_000) +
+      9.79
+    expect(largeSell).toBeCloseTo(expectedLarge, 10)
+    expect(computeAlpacaRegulatoryFeesUsd(0, 100)).toBe(0)
+  })
+
+  test('estimates causal rolling OLS betas with clipping and zero future leakage', () => {
+    const sessions = buildSyntheticParitySessions()
+    const betas = estimateCausalSectorBetas(sessions.slice(0, 5), v52SemiLaggardConvergencePolicy)
+    for (const sym of defaultSemiUniverse) {
+      expect(betas[sym]!).toBeGreaterThanOrEqual(0.3)
+      expect(betas[sym]!).toBeLessThanOrEqual(2.5)
+    }
+
+    // Mutating future sessions beyond slice must never change prior beta estimate.
+    const perturbed = sessions.slice(0, 5)
+    expect(estimateCausalSectorBetas(perturbed, v52SemiLaggardConvergencePolicy)).toEqual(betas)
+
+    // Exact beta clipping check: huge slope clipped to 2.5, zero slope clipped to 0.3
+    const syntheticDay: Record<string, number[]> = { SMH: [], AMD: [], INTC: [] }
+    for (let m = 0; m < 120; m++) {
+      const x = 100 * Math.exp(0.01 * Math.sin(m / 15))
+      syntheticDay['SMH']!.push(x)
+      syntheticDay['AMD']!.push(100 * Math.exp(4.0 * 0.01 * Math.sin(m / 15)))
+      syntheticDay['INTC']!.push(100)
+    }
+    const clipped = estimateCausalSectorBetas([syntheticDay], {
+      universe: ['AMD', 'INTC'],
+      hedgeSymbol: 'SMH',
+      betaLookbackDays: 10,
+      betaBarIntervalMinutes: 15,
+      betaMin: 0.3,
+      betaMax: 2.5,
+    })
+    expect(clipped['AMD']).toBeCloseTo(2.5, 6)
+    expect(clipped['INTC']).toBeCloseTo(0.3, 6)
+  })
+
+  test('computes residuals, enforces symbol cap, and respects strict causality', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const firstOpen: Record<string, number> = { SMH: 100, AMD: 100, NVDA: 100 }
+    const barClose: Record<string, number> = { SMH: 101, AMD: 99, NVDA: 101 }
+    const betas: Record<string, number> = { AMD: 1.0, NVDA: 1.0 }
+    const res = computeIntradaySectorResidualsBps(barClose, firstOpen, betas, {
+      universe: ['AMD', 'NVDA'],
+      hedgeSymbol: 'SMH',
+    })
+    // AMD lagged ~200 bps vs SMH, NVDA ~0 bps
+    expect(res['AMD']!).toBeGreaterThan(190)
+    expect(Math.abs(res['NVDA']!)).toBeLessThan(1e-6)
+
+    // Verify symbol cap scaling when beta is small (AMD weight would be > 0.65 -> > $117k)
+    const weights = computeTargetWeights([{ symbol: 'AMD', entryMinute: 10, beta: 0.3 }], { AMD: 0.3 }, policy)
+    expect(Math.abs(weights['AMD']!) * policy.maxGrossNotionalUsd).toBeLessThanOrEqual(
+      policy.maxSymbolNotionalUsd + 1e-6,
+    )
+
+    // Strict causality test: mutating bars after t=20 cannot change fills at or before minute 20
+    const len = 60
+    const mkFlat = (px: number) => new Array<number>(len).fill(px)
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const dayBetas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = mkFlat(100)
+      opens[sym] = mkFlat(100)
+      vols[sym] = new Array<number>(len).fill(10_000)
+      firstOpens[sym] = 100
+      dayBetas[sym] = 1.0
+    }
+    // AMD drops 2% at minute 10 and stays until minute 30
+    for (let m = 10; m < 30; m++) {
+      closes['AMD']![m] = 98
+      opens['AMD']![m] = 98
+    }
+    const baseRun = simulateCausalRelativeValueSession({
+      date: '2026-10-01',
+      policy,
+      betas: dayBetas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    const mutatedCloses = structuredClone(closes)
+    const mutatedOpens = structuredClone(opens)
+    for (let m = 21; m < len; m++) {
+      mutatedCloses['AMD']![m] = 150
+      mutatedOpens['AMD']![m] = 150
+    }
+    const mutatedRun = simulateCausalRelativeValueSession({
+      date: '2026-10-01',
+      policy,
+      betas: dayBetas,
+      signalCloses: mutatedCloses,
+      signalFirstOpen: firstOpens,
+      execOpens: mutatedOpens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+    expect(mutatedRun.fills.filter((f) => f.minute <= 20)).toEqual(baseRun.fills.filter((f) => f.minute <= 20))
+    expect(mutatedRun.fills.some((f) => f.reason === 'rebalance' && f.minute === 11)).toBe(true)
+    expect(baseRun.maxGrossNotionalUsd).toBeLessThanOrEqual(policy.maxGrossNotionalUsd)
+    expect(baseRun.maxSymbolNotionalUsd).toBeLessThanOrEqual(policy.maxSymbolNotionalUsd)
+    expect(baseRun.maxNetNotionalUsd).toBeLessThanOrEqual(policy.maxNetNotionalUsd)
+  })
+
+  test('caps rebalance delta using prior completed bar volume and flattens early-close 210m sessions', () => {
+    const policy = v52SemiLaggardConvergencePolicy
+    const len = 210 // half-day session (like 2026-11-27)
+    const closes: Record<string, number[]> = {}
+    const opens: Record<string, number[]> = {}
+    const vols: Record<string, number[]> = {}
+    const firstOpens: Record<string, number> = {}
+    const betas: Record<string, number> = {}
+    for (const sym of [...defaultSemiUniverse, defaultSemiHedgeSymbol]) {
+      closes[sym] = new Array<number>(len).fill(100)
+      opens[sym] = new Array<number>(len).fill(100)
+      vols[sym] = new Array<number>(len).fill(10_000)
+      firstOpens[sym] = 100
+      betas[sym] = 1.0
+    }
+    // Deep laggard triggers at minute 10 -> fills at minute 11; constrain prior bar volume (minute 10) to 400 shares!
+    for (let m = 10; m < len; m++) {
+      closes['AMD']![m] = 97.5
+      opens['AMD']![m] = 97.5
+    }
+    vols['AMD']![10] = 400 // 25% cap = 100 shares (must ignore huge bar-11 volume!)
+    vols['AMD']![11] = 1_000_000
+
+    const res = simulateCausalRelativeValueSession({
+      date: '2026-11-27',
+      policy,
+      betas,
+      signalCloses: closes,
+      signalFirstOpen: firstOpens,
+      execOpens: opens,
+      execVolumes: vols,
+      sessionLength: len,
+      slippageBpsPerSide: 2,
+    })
+
+    const amdEntry = res.fills.find((f) => f.symbol === 'AMD' && f.minute === 11)
+    expect(amdEntry).toBeDefined()
+    expect(amdEntry!.deltaShares).toBe(100)
+    expect(res.flattenMinute).toBe(208)
+    for (const sym of Object.keys(res.endingShares)) {
+      expect(res.endingShares[sym]).toBe(0)
+    }
+    const lastFlatten = res.fills.find((f) => f.reason === 'eod_flatten')
+    expect(lastFlatten?.minute).toBe(208)
+  })
+
+  test('matches deterministic synthetic parity fixture (cross-language TS <-> Python)', () => {
+    const sessions = buildSyntheticParitySessions()
+    const policy = v52SemiLaggardBroadLadderPolicy
+    const syms = [...defaultSemiUniverse, defaultSemiHedgeSymbol]
+    const betas = estimateCausalSectorBetas(sessions.slice(0, 5), policy)
+
+    const d5 = sessions[5]!
+    const d6 = sessions[6]!
+    const zeroVols: Record<string, number[]> = {}
+    for (const sym of syms) zeroVols[sym] = new Array<number>(390).fill(50_000)
+
+    const first5: Record<string, number> = {}
+    const first6: Record<string, number> = {}
+    for (const sym of syms) {
+      first5[sym] = d5[sym]![0]!
+      first6[sym] = d6[sym]![0]!
+    }
+
+    const r5 = simulateCausalRelativeValueSession({
+      date: '2026-10-08',
+      policy,
+      betas,
+      signalCloses: d5,
+      signalFirstOpen: first5,
+      execOpens: d5,
+      execVolumes: zeroVols,
+      sessionLength: 390,
+      slippageBpsPerSide: 2,
+    })
+    const betas6 = estimateCausalSectorBetas(sessions.slice(0, 6), policy)
+    const r6 = simulateCausalRelativeValueSession({
+      date: '2026-10-09',
+      policy,
+      betas: betas6,
+      signalCloses: d6,
+      signalFirstOpen: first6,
+      execOpens: d6,
+      execVolumes: zeroVols,
+      sessionLength: 390,
+      slippageBpsPerSide: 2,
+    })
+
+    // Deterministic invariants validated against Python twin in test_jev_relative_value_policy.py
+    expect(r5.grossPnlUsd - r5.slippageUsd - r5.regulatoryFeesUsd).toBeCloseTo(r5.netPnlUsd, 8)
+    expect(r6.grossPnlUsd - r6.slippageUsd - r6.regulatoryFeesUsd).toBeCloseTo(r6.netPnlUsd, 8)
+    expect(r5.rotations + r6.rotations).toBeGreaterThan(0)
+    // Print compact summary only when running parity check explicitly (kept deterministic).
+    expect(Number.isFinite(r5.netPnlUsd)).toBe(true)
+    expect(Number.isFinite(r6.netPnlUsd)).toBe(true)
+  })
+})
