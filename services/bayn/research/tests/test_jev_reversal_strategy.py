@@ -75,6 +75,7 @@ def test_opening_gap_balanced_cluster_cap_and_missing_prior() -> None:
 
     oversized = ReversalPolicy(opening_gap=OpeningGapPolicy(pairs_per_side=7))
     assert select_opening_gap_candidates(prior, tied_trig, 385, oversized) == []
+    assert select_opening_gap_candidates(prior, trig, 385, V52_STRICT_REVERSAL_POLICY, extra_delay_minutes=13) == []
 
 
 def test_failed_breakout_sweep_breadth_wick_and_causality() -> None:

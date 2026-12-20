@@ -422,7 +422,8 @@ export const selectOpeningGapOvershootCandidates = (input: {
   const cfg = policy.openingGap
   if (!cfg.enabled) return []
   const entryMinute = cfg.entryMinute + extraDelay
-  if (entryMinute >= eodExitMinute) return []
+  const maxExitMinute = cfg.exitMinute < eodExitMinute ? cfg.exitMinute : eodExitMinute
+  if (entryMinute >= maxExitMinute) return []
 
   const ranked: { symbol: string; num: bigint; den: bigint }[] = []
   for (const [symbol, bars] of triggerBarsBySymbol) {
@@ -433,7 +434,6 @@ export const selectOpeningGapOvershootCandidates = (input: {
     ranked.push({ symbol, num: open0 - prevClose, den: prevClose })
   }
   if (ranked.length < cfg.minValidSymbols) return []
-  const maxExitMinute = cfg.exitMinute < eodExitMinute ? cfg.exitMinute : eodExitMinute
   return pickBalancedPairs(
     ranked,
     cfg.pairsPerSide,

@@ -361,7 +361,8 @@ def select_opening_gap_candidates(
     if not cfg.enabled:
         return []
     entry_minute = cfg.entry_minute + extra_delay_minutes
-    if entry_minute >= eod_exit_minute:
+    max_exit_minute = min(cfg.exit_minute, eod_exit_minute)
+    if entry_minute >= max_exit_minute:
         return []
     ranked: list[tuple[str, int, int]] = []
     for sym, bars in trigger_bars.items():
@@ -379,7 +380,7 @@ def select_opening_gap_candidates(
         "OPENING_GAP_OVERSHOOT",
         0,
         entry_minute,
-        min(cfg.exit_minute, eod_exit_minute),
+        max_exit_minute,
     )
 
 

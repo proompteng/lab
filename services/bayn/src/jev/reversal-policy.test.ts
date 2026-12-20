@@ -137,6 +137,17 @@ test('opening gap overshoot picks balanced market-neutral pairs respecting clust
       policy: oversizedPolicy,
     }),
   ).toEqual([])
+
+  // Delay pushing opening-gap entry at or past exitMinute must be rejected.
+  expect(
+    selectOpeningGapOvershootCandidates({
+      priorCloseBySymbolMicros: priorCloses,
+      triggerBarsBySymbol: triggerBars,
+      eodExitMinute: 385,
+      policy: v52StrictReversalPolicy,
+      extraDelayMinutes: 13,
+    }),
+  ).toEqual([])
 })
 
 test('failed breakout sweep rejects solo adverse selection, admits breadth>=2, checks wick/range, and is lookahead invariant', () => {
