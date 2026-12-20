@@ -13,6 +13,7 @@
 
 let
   tools = [
+    (import ./openresearch-cli.nix { inherit pkgs; })
     nodejs
     bun
     go
