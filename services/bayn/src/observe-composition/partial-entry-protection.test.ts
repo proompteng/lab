@@ -1,0 +1,1392 @@
+import { describe, expect, test } from 'bun:test'
+import { Effect, Option, Result } from 'effect'
+import { TestClock } from 'effect/testing'
+
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
+import {
+  AssetClass,
+  AssetExchange,
+  BrokerRead,
+  OrderClass,
+  OrderCollection,
+  OrderSide as BrokerOrderSide,
+  OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
+  PositionSide,
+  TimeInForce as BrokerTimeInForce,
+  TradeActivityType,
+  accountConfigurationObservationSchemaVersion,
+  accountConfigurationObservationSource,
+  type Account,
+  type BrokerReadShape,
+  type FillActivity,
+  type Order as BrokerOrder,
+  type Position as BrokerPosition,
+  type ReadResult,
+} from '../broker/alpaca/model'
+import { validateObservedBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
+import { makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
+import { unusedAssetBySymbol, unusedMarketCalendar } from '../broker/alpaca-test-support'
+import {
+  Authority,
+  IntentState,
+  KillState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  ReconciliationStatus,
+  TerminalOutcome,
+  isBracketProtection,
+  isOcoProtection,
+  type Intent,
+  type NativeProtection,
+  type Order,
+  type Position,
+} from '../execution/contracts'
+import { decideRecoverySuccess } from '../execution/coordinator-decisions'
+import type { StoredIntent } from '../execution/intents/domain'
+import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
+import { canonicalHashV1Result } from '../hash'
+import { JevExitReason } from '../jev/exit'
+import { JevPositionStore } from '../jev/portfolio'
+import { quantityScale } from '../quantity'
+import type { ReconciliationPassResult } from '../reconciler'
+import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { nativeAlphaDecisionFixture } from '../strategy/intraday-alpha/alpha-decision.test-support'
+import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
+import { decideExecutionIntentTerminalDisposition, decideExecutionPhaseCompletion } from './mutation-decisions'
+import {
+  prepareExpiredEntryCancellation,
+  prepareMutationIntent,
+  readPreparedExecutionIntents,
+} from './mutation-intent-interpreter'
+import { advancePositionProtection } from './position-protection-interpreter'
+import { buildLongStopTarget } from './position-protection.test-support'
+
+const unexpected = () => Effect.die(new Error('unexpected test call'))
+const maxBrokerAgeMs = 60_000
+const consistencyDelayMs = 1_000
+
+const makeReadResult = <A>(value: A, observedAt: string, requestId: string): ReadResult<A> => ({
+  value,
+  evidence: {
+    requestId,
+    status: 200,
+    contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+    observedAt,
+  },
+})
+
+const makeAccount = (accountId: string, observedAt: string): Account => ({
+  id: accountId,
+  status: 'ACTIVE' as Account['status'],
+  currency: 'USD',
+  cashMicros: '100000000000',
+  cashReportingQuantumMicros: '1',
+  equityMicros: '100000000000',
+  lastEquityMicros: '100000000000',
+  cryptoStatus: null,
+  cryptoFeeTier: null,
+  nonMarginableBuyingPowerMicros: '100000000000',
+  buyingPowerMicros: '100000000000',
+  accountBlocked: false,
+  tradingBlocked: false,
+  tradeSuspendedByUser: false,
+  observedAt,
+})
+
+const makeBracketFixture = (params: {
+  readonly accountId: string
+  readonly intent: Intent
+  readonly protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>
+  readonly createdAt: string
+  readonly observedAt: string
+  readonly shares: number
+  readonly filled: number
+  readonly status: BrokerOrderStatus
+  readonly legStatuses?: readonly [BrokerOrderStatus, BrokerOrderStatus]
+  readonly omitLegs?: readonly ('profit' | 'stop')[]
+  readonly includeFilledAt?: boolean
+  readonly includeCanceledAt?: boolean
+  readonly overrideProfit?: Partial<BrokerOrder>
+  readonly dropStopLeg?: boolean
+}) => {
+  const {
+    accountId,
+    intent,
+    protection,
+    createdAt,
+    observedAt,
+    shares,
+    filled,
+    status,
+    legStatuses = [BrokerOrderStatus.Held, BrokerOrderStatus.Held],
+    omitLegs = [],
+    includeFilledAt = false,
+    includeCanceledAt = false,
+    overrideProfit,
+    dropStopLeg = false,
+  } = params
+  const short = protection._tag === 'EquityShortBracket'
+  const entrySide = short ? BrokerOrderSide.Sell : BrokerOrderSide.Buy
+  const exitSide = short ? BrokerOrderSide.Buy : BrokerOrderSide.Sell
+  const qtyAtoms = (BigInt(shares) * quantityScale).toString()
+  const filledAtoms = (BigInt(filled) * quantityScale).toString()
+  const assetId = '30000000-0000-4000-8000-000000000001'
+  const parentId = '11111111-1111-4111-8111-111111111111'
+  const profitId = '22222222-2222-4222-8222-222222222222'
+  const stopId = '33333333-3333-4333-8333-333333333333'
+  const baseOrder = {
+    accountId,
+    assetId,
+    symbol: intent.symbol,
+    assetClass: AssetClass.UsEquity,
+    quantityAtoms: qtyAtoms,
+    timeInForce: BrokerTimeInForce.Day,
+    orderClass: OrderClass.Bracket,
+    extendedHours: false,
+    createdAt,
+    submittedAt: createdAt,
+    updatedAt: observedAt,
+    observedAt,
+  } as const
+  const profit: BrokerOrder = {
+    ...baseOrder,
+    brokerOrderId: profitId,
+    parentBrokerOrderId: parentId,
+    clientOrderId: `${intent.clientOrderId}-tp`,
+    side: exitSide,
+    orderType: BrokerOrderType.Limit,
+    limitPriceMicros: protection.profitLimitPriceMicros,
+    filledQuantityAtoms: '0',
+    status: legStatuses[0],
+    ...overrideProfit,
+  }
+  const stop: BrokerOrder = {
+    ...baseOrder,
+    brokerOrderId: stopId,
+    parentBrokerOrderId: parentId,
+    clientOrderId: `${intent.clientOrderId}-sl`,
+    side: exitSide,
+    orderType: BrokerOrderType.StopLimit,
+    stopPriceMicros: protection.stopPriceMicros,
+    limitPriceMicros: protection.stopLimitPriceMicros,
+    filledQuantityAtoms: '0',
+    status: legStatuses[1],
+  }
+  const legs = dropStopLeg ? [profit] : [profit, stop]
+  const parent: BrokerOrder = {
+    ...baseOrder,
+    brokerOrderId: parentId,
+    clientOrderId: intent.clientOrderId,
+    side: entrySide,
+    orderType: BrokerOrderType.Limit,
+    limitPriceMicros: intent.limitPriceMicros,
+    filledQuantityAtoms: filledAtoms,
+    status,
+    ...(filled > 0 ? { filledAveragePriceMicros: intent.limitPriceMicros } : {}),
+    ...(includeFilledAt ? { filledAt: observedAt } : {}),
+    ...(includeCanceledAt ? { canceledAt: observedAt } : {}),
+    legs,
+  }
+  const standalone = (order: BrokerOrder): BrokerOrder => {
+    const { parentBrokerOrderId: _p, legs: _l, ...rest } = order
+    return rest
+  }
+  const openRows: BrokerOrder[] = []
+  if (
+    status !== BrokerOrderStatus.Filled &&
+    status !== BrokerOrderStatus.Canceled &&
+    status !== BrokerOrderStatus.Expired &&
+    status !== BrokerOrderStatus.Rejected
+  ) {
+    openRows.push(standalone(parent))
+  }
+  for (const leg of legs) {
+    const role = leg.orderType === BrokerOrderType.Limit ? 'profit' : 'stop'
+    if (
+      !omitLegs.includes(role) &&
+      leg.status !== BrokerOrderStatus.Filled &&
+      leg.status !== BrokerOrderStatus.Canceled
+    ) {
+      openRows.push(standalone(leg))
+    }
+  }
+  const fills: readonly FillActivity[] =
+    filled === 0
+      ? []
+      : [
+          {
+            accountId,
+            activityId: '20260904150000000::44444444-4444-4444-8444-444444444444',
+            brokerOrderId: parentId,
+            symbol: intent.symbol,
+            side: entrySide,
+            quantityAtoms: filledAtoms,
+            cumulativeQuantityAtoms: filledAtoms,
+            leavesQuantityAtoms: (BigInt(shares - filled) * quantityScale).toString(),
+            priceAtoms: (BigInt(intent.limitPriceMicros) * 1_000n).toString(),
+            transactionTime: createdAt,
+            orderStatus: status,
+            type: filled === shares ? TradeActivityType.Fill : TradeActivityType.PartialFill,
+          },
+        ]
+  const signedQty = short ? -BigInt(filled) * quantityScale : BigInt(filled) * quantityScale
+  const notional = ((short ? -1n : 1n) * BigInt(filled) * BigInt(intent.limitPriceMicros)).toString()
+  const positions: readonly BrokerPosition[] =
+    filled === 0
+      ? []
+      : [
+          {
+            accountId,
+            assetId,
+            symbol: intent.symbol,
+            exchange: AssetExchange.Nasdaq,
+            assetClass: AssetClass.UsEquity,
+            side: short ? PositionSide.Short : PositionSide.Long,
+            quantityAtoms: signedQty.toString(),
+            averageEntryPriceMicros: intent.limitPriceMicros,
+            costBasisMicros: notional,
+            marketPriceMicros: intent.limitPriceMicros,
+            marketValueMicros: notional,
+            unrealizedPnlMicros: '0',
+            observedAt,
+          },
+        ]
+  const directById = new Map<string, BrokerOrder>([
+    [profitId, standalone(profit)],
+    [stopId, standalone(stop)],
+  ])
+  const read: BrokerReadShape = {
+    account: Effect.sync(() => makeReadResult(makeAccount(accountId, observedAt), observedAt, 'acct')),
+    accountConfiguration: Effect.sync(() =>
+      makeReadResult(
+        {
+          schemaVersion: accountConfigurationObservationSchemaVersion,
+          source: accountConfigurationObservationSource,
+          requestHash: '1'.repeat(64),
+          fractionalTrading: false,
+          observedAt,
+          normalizedResponseHash: '2'.repeat(64),
+        },
+        observedAt,
+        'cfg',
+      ),
+    ),
+    positions: Effect.sync(() => makeReadResult(positions, observedAt, 'pos')),
+    orders: (query) =>
+      Effect.sync(() =>
+        makeReadResult(query?.status === OrderCollection.Open ? openRows : [parent], observedAt, 'orders'),
+      ),
+    fillActivities: () => Effect.sync(() => makeReadResult({ items: fills }, observedAt, 'fills')),
+    feeActivities: () => Effect.sync(() => makeReadResult({ items: [] }, observedAt, 'fees')),
+    orderById: (id) => {
+      const found = directById.get(id)
+      return found === undefined
+        ? Effect.fail(
+            new BrokerReadError({
+              operation: 'order-by-id',
+              kind: BrokerReadErrorKind.NotFound,
+              message: `order ${id} not found`,
+              retryable: false,
+              status: 404,
+            }),
+          )
+        : Effect.sync(() => makeReadResult(found, observedAt, `order-${id}`))
+    },
+    orderByClientId: () => Effect.sync(() => makeReadResult(parent, observedAt, 'by-client')),
+    assetBySymbol: unusedAssetBySymbol,
+    marketCalendar: unusedMarketCalendar,
+  }
+  return { parent, profit, stop, fills, positions, read }
+}
+
+const normalizeBracketSnapshot = (
+  accountId: string,
+  observedAt: string,
+  bracket: ReturnType<typeof makeBracketFixture>,
+  intent: Intent,
+  protection: Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>,
+) =>
+  normalizeSnapshot(
+    {
+      account: makeReadResult(makeAccount(accountId, observedAt), observedAt, 'acct'),
+      positions: makeReadResult(bracket.positions, observedAt, 'pos'),
+      history: {
+        orders: {
+          rows: [{ value: bracket.parent, evidence: makeReadResult(bracket.parent, observedAt, 'ord').evidence }],
+          observedAt,
+        },
+        fills: bracket.fills.map((value) => ({ value, evidence: makeReadResult(value, observedAt, 'fill').evidence })),
+        fees: [],
+      },
+    },
+    [
+      {
+        intentId: intent.intentId,
+        clientOrderId: intent.clientOrderId,
+        symbol: intent.symbol,
+        quantityAtoms: intent.quantityAtoms,
+        protection,
+      },
+    ],
+  )
+
+const exactReconciliation = (
+  base: ReconciliationPassResult,
+  observedAt: string,
+  positions: readonly Position[],
+  orders: readonly Order[],
+  protectionGroups?: ReconciliationPassResult['protectionGroups'],
+): ReconciliationPassResult => {
+  const sortedOrders = orders.toSorted((left, right) =>
+    left.brokerOrderId < right.brokerOrderId ? -1 : left.brokerOrderId > right.brokerOrderId ? 1 : 0,
+  )
+  const account = { ...base.brokerState.account, observedAt }
+  const stateHash = Result.getOrThrow(
+    reconciledStateHash({
+      account,
+      positions,
+      positionsObservedAt: observedAt,
+      orders: sortedOrders,
+      ordersObservedAt: observedAt,
+      accountingHash: base.brokerState.accountingHash,
+    }),
+  )
+  const receiptMaterial = {
+    ...base.report.reconciliation,
+    expectedHash: stateHash,
+    observedHash: stateHash,
+    reconciledAt: observedAt,
+  }
+  const reconciliationId = Result.getOrThrow(
+    canonicalHashV1Result({ schemaVersion: 'bayn.paper-reconciliation-id.v1', material: receiptMaterial }),
+  )
+  const receipt = {
+    ...receiptMaterial,
+    reconciliationId,
+    contentHash: Result.getOrThrow(canonicalHashV1Result({ ...receiptMaterial, reconciliationId })),
+  }
+  const authority = base.riskContext.authority
+  if (authority === null) throw new Error('Expected authority in reconciliation fixture')
+  return {
+    ...base,
+    brokerState: {
+      ...base.brokerState,
+      account,
+      positions,
+      orders: sortedOrders,
+      positionsObservedAt: observedAt,
+      ordersObservedAt: observedAt,
+      reconciliation: receipt,
+      unknownOrderCount: 0,
+    },
+    report: {
+      ...base.report,
+      reconciliation: receipt,
+      metrics: { ...base.report.metrics, accountingExact: true },
+    },
+    riskContext: {
+      ...base.riskContext,
+      authority: { ...authority, effective: Authority.Execution, kill: KillState.Clear, updatedAt: observedAt },
+      authorityObservedAt: observedAt,
+      unknownMutationCount: 0,
+    },
+    ...(protectionGroups === undefined ? {} : { protectionGroups }),
+  }
+}
+
+const submitAcceptedEvent = (intent: Intent, brokerOrderId: string, occurredAt: string): MutationEvent => ({
+  schemaVersion: 'bayn.paper-mutation-event.v1',
+  eventId: 'a'.repeat(64),
+  mutationId: 'b'.repeat(64),
+  intentId: intent.intentId,
+  sequence: 2,
+  operation: MutationOperation.Submit,
+  eventType: MutationEventType.SubmitAccepted,
+  requestHash: Result.getOrThrow(canonicalHashV1Result(Result.getOrThrow(orderRequestBody(intent)))),
+  consistencyDelayMs,
+  brokerOrderId,
+  occurredAt,
+})
+
+const cancelAcceptedEvent = (intent: Intent, brokerOrderId: string, occurredAt: string): MutationEvent => ({
+  schemaVersion: 'bayn.paper-mutation-event.v1',
+  eventId: 'c'.repeat(64),
+  mutationId: 'd'.repeat(64),
+  intentId: intent.intentId,
+  sequence: 2,
+  operation: MutationOperation.Cancel,
+  eventType: MutationEventType.CancelAccepted,
+  requestHash: Result.getOrThrow(canonicalHashV1Result({ brokerOrderId })),
+  consistencyDelayMs,
+  brokerOrderId,
+  occurredAt,
+})
+
+const setupFixture = async (short: boolean) => {
+  const raw = await nativeAlphaDecisionFixture({
+    accountId: short ? 'partial-entry-short-account' : 'partial-entry-long-account',
+  })
+  const f = {
+    ...raw,
+    cycle: {
+      ...raw.cycle,
+      bindings: {
+        ...raw.cycle.bindings,
+        decisionHash: raw.document.contentHash,
+        snapshotId: raw.document.bindings.snapshotId,
+      },
+    },
+  }
+  const allPrepared = await Effect.runPromise(
+    readPreparedExecutionIntents(f.document).pipe(
+      withFixtureIntentStore({ read: () => Effect.succeed(Option.none()) }),
+      withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+    ),
+  )
+  const targetTag = short ? 'EquityShortBracket' : 'Bracket'
+  const preparedEntry = allPrepared.find((item) => item.intent.protection?._tag === targetTag)
+  if (preparedEntry === undefined || !isBracketProtection(preparedEntry.intent.protection)) {
+    throw new Error(`Expected ${targetTag} entry intent in MiddayReversion fixture`)
+  }
+  const entryIntent = preparedEntry.intent
+  const protection = preparedEntry.intent.protection
+  const siblingZeroFillRecords = new Map<string, StoredIntent>()
+  const siblingZeroFillOrders: Order[] = []
+  const siblingSubmits = new Map<string, MutationEvent>()
+  for (const item of allPrepared) {
+    if (item.intent.intentId === entryIntent.intentId) continue
+    const brokerOrderId = `sibling-${item.intent.symbol.toLowerCase()}`
+    siblingZeroFillRecords.set(item.intent.intentId, {
+      intent: {
+        ...item.intent,
+        state: IntentState.Terminal,
+        terminalOutcome: TerminalOutcome.Canceled,
+        riskDecisionId: item.riskBinding.evaluation.decision.decisionId,
+      },
+      decision: item.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: f.document.createdAt,
+    })
+    siblingSubmits.set(item.intent.intentId, submitAcceptedEvent(item.intent, brokerOrderId, f.document.createdAt))
+    siblingZeroFillOrders.push({
+      schemaVersion: 'bayn.order.v3',
+      accountId: f.cycle.identity.accountId,
+      brokerOrderId,
+      clientOrderId: item.intent.clientOrderId,
+      intentId: item.intent.intentId,
+      symbol: item.intent.symbol,
+      side: item.intent.side,
+      orderType: item.intent.orderType,
+      timeInForce: item.intent.timeInForce,
+      quantityAtoms: item.intent.quantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: item.intent.limitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: f.document.createdAt,
+    })
+  }
+  const recordsFor = (entryRecord: StoredIntent) => {
+    const records = new Map(siblingZeroFillRecords)
+    records.set(entryIntent.intentId, entryRecord)
+    return records
+  }
+  return {
+    f,
+    preparedEntry,
+    entryIntent,
+    protection,
+    siblingZeroFillOrders,
+    siblingSubmits,
+    recordsFor,
+  }
+}
+
+describe('partial-entry recovery, protection and bracket evidence end-to-end', () => {
+  test.each([
+    { label: 'long partial bracket (MU/INTC style)', short: false },
+    { label: 'short partial sell bracket (EquityShortBracket)', short: true },
+  ] as const)(
+    '$label: partial read -> cancel -> PendingCancel final fill -> fresh reconciliation -> resized OCO',
+    async ({ short }) => {
+      const { f, preparedEntry, entryIntent, protection, siblingZeroFillOrders, siblingSubmits, recordsFor } =
+        await setupFixture(short)
+      const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+      const initial = 1
+      const final = Math.min(2, totalShares - 1)
+      expect(totalShares).toBeGreaterThanOrEqual(3)
+
+      const t0 = f.document.createdAt
+      const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+      const t2 = utcInstantFromEpochMillis(Date.parse(t0) + 2_000)
+      const t3 = utcInstantFromEpochMillis(Date.parse(t0) + 4_000)
+      const submitEvent = submitAcceptedEvent(entryIntent, '11111111-1111-4111-8111-111111111111', t0)
+
+      // 1. Capture initial partial bracket with both dormant legs omitted from open orders.
+      const partial = makeBracketFixture({
+        accountId: f.cycle.identity.accountId,
+        intent: entryIntent,
+        protection,
+        createdAt: t0,
+        observedAt: t1,
+        shares: totalShares,
+        filled: initial,
+        status: BrokerOrderStatus.PartiallyFilled,
+        omitLegs: ['profit', 'stop'],
+      })
+      const partialCut = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t1))
+          const capture = yield* makeBrokerObservationCapture()
+          const cut = yield* capture(partial.read, { generation: 1, startedAt: t1 }, 15_000)
+          yield* validateObservedBrokerSnapshot(cut, f.cycle.identity.accountId, t1, maxBrokerAgeMs)
+          return cut
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+      const partialNormalized = Result.getOrThrow(
+        normalizeSnapshot(partialCut.snapshot, [
+          {
+            intentId: entryIntent.intentId,
+            clientOrderId: entryIntent.clientOrderId,
+            symbol: entryIntent.symbol,
+            quantityAtoms: entryIntent.quantityAtoms,
+            protection,
+          },
+        ]),
+      )
+      expect(partialNormalized.orderEvents.map(({ order }) => order.status)).toEqual([
+        OrderStatus.PartiallyFilled,
+        OrderStatus.Pending,
+        OrderStatus.Pending,
+      ])
+
+      const input = {
+        accountId: f.cycle.identity.accountId,
+        authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+        mutationPhase: 'ENTRY' as const,
+      }
+      const acknowledgedEntry: StoredIntent = {
+        intent: {
+          ...entryIntent,
+          state: IntentState.Acknowledged,
+          riskDecisionId: preparedEntry.riskBinding.evaluation.decision.decisionId,
+        },
+        decision: preparedEntry.riskBinding.evaluation.decision,
+        stateVersion: 2,
+        updatedAt: t0,
+      }
+      const ackRecords = recordsFor(acknowledgedEntry)
+
+      // 2. Isolated expired-entry cancel refuses a partial bracket.
+      const isolated = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(f.document.submissionCutoffAt) + 1_000)
+          return yield* prepareExpiredEntryCancellation(
+            input,
+            f.cycle,
+            f.document,
+            yield* currentUtcInstant,
+            maxBrokerAgeMs,
+            2,
+          )
+        }).pipe(
+          withFixtureIntentStore({ read: (id) => Effect.succeed(Option.fromUndefinedOr(ackRecords.get(id))) }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === entryIntent.intentId
+                    ? submitEvent
+                    : siblingSubmits.get(id)
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(BrokerRead, partial.read),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(isolated).toBeUndefined()
+
+      // 3. prepareMutationIntent emits CANCEL for the partially filled entry.
+      const partialReconciliation = exactReconciliation(
+        f.reconciliation,
+        t1,
+        partialNormalized.positions.positions.map((event) => event.position),
+        [...siblingZeroFillOrders, ...partialNormalized.orderEvents.map((event) => event.order)],
+        partialNormalized.protectionGroups,
+      )
+      const cancelStep = await Effect.runPromise(
+        prepareMutationIntent(
+          input,
+          f.prepared,
+          f.riskPolicy,
+          f.cycle,
+          f.document,
+          Effect.succeed(partialReconciliation),
+          true,
+          false,
+          {
+            now: Effect.succeed(t1),
+            readFacts: () =>
+              Effect.succeed({
+                snapshot: {
+                  contentHash: f.document.bindings.snapshotContentHash,
+                  finalizedAt: f.document.bindings.snapshotFinalizedAt,
+                },
+                reconciliation: partialReconciliation,
+                authority: partialReconciliation.riskContext.authority!,
+                evaluatedAt: t1,
+              }),
+            restrictAuthority: () => Effect.die('unexpected authority restriction'),
+          },
+        ).pipe(
+          withFixtureIntentStore({ read: (id) => Effect.succeed(Option.fromUndefinedOr(ackRecords.get(id))) }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === entryIntent.intentId
+                    ? submitEvent
+                    : siblingSubmits.get(id)
+                  : undefined,
+              ),
+          }),
+        ),
+      )
+      expect(cancelStep).toEqual({
+        _tag: 'Execute',
+        action: 'CANCEL',
+        intentId: entryIntent.intentId,
+        observedAt: t1,
+      })
+
+      // 4. Final partial fill arrives while cancellation is in flight (PendingCancel).
+      const pendingCancel = makeBracketFixture({
+        accountId: f.cycle.identity.accountId,
+        intent: entryIntent,
+        protection,
+        createdAt: t0,
+        observedAt: t2,
+        shares: totalShares,
+        filled: final,
+        status: BrokerOrderStatus.PendingCancel,
+        omitLegs: ['profit', 'stop'],
+      })
+      const pendingCancelCut = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t2))
+          const capture = yield* makeBrokerObservationCapture()
+          const cut = yield* capture(pendingCancel.read, { generation: 1, startedAt: t2 }, 15_000)
+          yield* validateObservedBrokerSnapshot(cut, f.cycle.identity.accountId, t2, maxBrokerAgeMs)
+          return cut
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+      expect(pendingCancelCut.openOrders.value).toHaveLength(3)
+      expect(pendingCancelCut.snapshot.history.orders.rows[0]?.value.status).toBe(BrokerOrderStatus.PendingCancel)
+      expect(pendingCancelCut.snapshot.history.orders.rows[0]?.value.filledQuantityAtoms).toBe(
+        (BigInt(final) * quantityScale).toString(),
+      )
+
+      // 5. Broker finishes canceling the remaining unfilled leaves.
+      const canceled = makeBracketFixture({
+        accountId: f.cycle.identity.accountId,
+        intent: entryIntent,
+        protection,
+        createdAt: t0,
+        observedAt: t3,
+        shares: totalShares,
+        filled: final,
+        status: BrokerOrderStatus.Canceled,
+        legStatuses: [BrokerOrderStatus.Canceled, BrokerOrderStatus.Canceled],
+        includeCanceledAt: true,
+      })
+      const cancelEvent = cancelAcceptedEvent(entryIntent, canceled.parent.brokerOrderId, t2)
+      const recovered = decideRecoverySuccess(
+        entryIntent,
+        MutationOperation.Cancel,
+        cancelEvent,
+        makeReadResult(canceled.parent, t3, 'recover-cancel'),
+        submitEvent,
+      )
+      expect(recovered._tag).toBe('RecoveryFound')
+      if (recovered._tag === 'RecoveryFound') expect(recovered.terminalOutcome).toBe(TerminalOutcome.Canceled)
+
+      const terminalEntry: StoredIntent = {
+        ...acknowledgedEntry,
+        intent: {
+          ...acknowledgedEntry.intent,
+          state: IntentState.Terminal,
+          terminalOutcome: TerminalOutcome.Canceled,
+        },
+        stateVersion: 4,
+        updatedAt: t3,
+      }
+      const canceledNormalized = Result.getOrThrow(
+        normalizeBracketSnapshot(f.cycle.identity.accountId, t3, canceled, entryIntent, protection),
+      )
+      const disposition = decideExecutionIntentTerminalDisposition({
+        phase: 'ENTRY',
+        intent: terminalEntry.intent,
+        acceptedBrokerOrderId: canceled.parent.brokerOrderId,
+        orders: canceledNormalized.orderEvents.map((event) => event.order),
+      })
+      expect(disposition).toBe('PARTIAL_FILL_LIMIT')
+
+      // Stale reconciliation before terminal timestamp must wait.
+      expect(
+        decideExecutionPhaseCompletion(
+          'ENTRY',
+          f.document.createdAt,
+          [
+            {
+              state: IntentState.Terminal,
+              terminalOutcome: TerminalOutcome.Canceled,
+              updatedAt: t3,
+              terminalDisposition: disposition,
+            },
+          ],
+          {
+            status: ReconciliationStatus.Exact,
+            reconciledAt: t2,
+            accountingExact: true,
+            unknownMutationCount: 0,
+            unknownOrderCount: 0,
+            openPositionCount: 1,
+          },
+        ),
+      ).toEqual({ _tag: 'Wait', reason: 'reconciliation-not-later' })
+
+      // 6. Fresh exact reconciliation after cancel -> advancePositionProtection commits resized OCO.
+      const finalReconciliation = exactReconciliation(
+        f.reconciliation,
+        t3,
+        canceledNormalized.positions.positions.map((event) => event.position),
+        [...siblingZeroFillOrders, ...canceledNormalized.orderEvents.map((event) => event.order)],
+        canceledNormalized.protectionGroups,
+      )
+      const terminalRecords = recordsFor(terminalEntry)
+      let committedOco: Intent | undefined
+      const armResult = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t3))
+          return yield* advancePositionProtection({
+            input: {
+              accountId: f.cycle.identity.accountId,
+              authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: f.strategy,
+            },
+            cycle: f.cycle,
+            document: f.document,
+            protocol: f.policy.sharedProtocol,
+            policy: f.riskPolicy,
+            reconciliation: finalReconciliation,
+            capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+            closeDue: false,
+            closeExpiresAt: f.cycle.window.executionCloseAt,
+          })
+        }).pipe(
+          withFixtureIntentStore({
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+            protectionForCycle: () => Effect.succeed([terminalEntry]),
+            commitClosing: (planned, risk) =>
+              Effect.sync(() => {
+                committedOco = planned
+                return {
+                  record: {
+                    intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                    decision: risk,
+                    stateVersion: 1,
+                    updatedAt: t3,
+                  },
+                  deduplicated: false,
+                }
+              }),
+          }),
+          withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+          Effect.provideService(JevPositionStore, { read: unexpected }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      expect(committedOco).toBeDefined()
+      if (committedOco === undefined) throw new Error('expected committed OCO')
+      expect(committedOco.quantityAtoms).toBe((BigInt(final) * quantityScale).toString())
+      expect(committedOco.side).toBe(short ? OrderSide.Buy : OrderSide.Sell)
+      expect(isOcoProtection(committedOco.protection)).toBe(true)
+      expect(committedOco.protection?._tag).toBe(short ? 'EquityShortOco' : 'Oco')
+      expect(armResult).toEqual({
+        _tag: 'Step',
+        step: {
+          _tag: 'Execute',
+          action: 'SUBMIT',
+          intentId: committedOco.intentId,
+          observedAt: t3,
+          submitExpiresAt: f.cycle.window.executionCloseAt,
+        },
+      })
+    },
+  )
+
+  test('final partial fill completing full entry while cancel is in flight holds active bracket without duplicate OCO', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+
+    const filled = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.New, BrokerOrderStatus.Held],
+      omitLegs: ['stop'],
+      includeFilledAt: true,
+    })
+    const cut = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        const capture = yield* makeBrokerObservationCapture()
+        return yield* capture(filled.read, { generation: 1, startedAt: t1 }, 15_000)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(cut.openOrders.value.map((o) => o.brokerOrderId).sort()).toEqual([
+      filled.profit.brokerOrderId,
+      filled.stop.brokerOrderId,
+    ])
+    const submitEvent = submitAcceptedEvent(entryIntent, filled.parent.brokerOrderId, t0)
+    const cancelEvent = cancelAcceptedEvent(entryIntent, filled.parent.brokerOrderId, t0)
+    const recovered = decideRecoverySuccess(
+      entryIntent,
+      MutationOperation.Cancel,
+      cancelEvent,
+      makeReadResult(filled.parent, t1, 'recover-filled'),
+      submitEvent,
+    )
+    expect(recovered._tag).toBe('RecoveryFound')
+    if (recovered._tag === 'RecoveryFound') expect(recovered.terminalOutcome).toBe(TerminalOutcome.Filled)
+
+    const normalized = Result.getOrThrow(
+      normalizeSnapshot(cut.snapshot, [
+        {
+          intentId: entryIntent.intentId,
+          clientOrderId: entryIntent.clientOrderId,
+          symbol: entryIntent.symbol,
+          quantityAtoms: entryIntent.quantityAtoms,
+          protection,
+        },
+      ]),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalized.positions.positions.map((e) => e.position),
+      normalized.orderEvents.map((e) => e.order),
+      normalized.protectionGroups,
+    )
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+    let commitCalled = 0
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => {
+            commitCalled += 1
+            return Effect.die('must not commit duplicate OCO on active filled bracket')
+          },
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(commitCalled).toBe(0)
+    expect(outcome).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'JEV_POSITION_HELD' },
+    })
+  })
+
+  test('a held bracket is never treated as active coverage (even when parent is filled or IEX stop is evaluated)', async () => {
+    const { f, preparedEntry, entryIntent, protection, recordsFor } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+
+    const heldFilled = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: totalShares,
+      status: BrokerOrderStatus.Filled,
+      legStatuses: [BrokerOrderStatus.Held, BrokerOrderStatus.Held],
+      includeFilledAt: true,
+    })
+    const normalizedHeld = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t1, heldFilled, entryIntent, protection),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalizedHeld.positions.positions.map((e) => e.position),
+      normalizedHeld.orderEvents.map((e) => e.order),
+      normalizedHeld.protectionGroups,
+    )
+    const terminalEntry: StoredIntent = {
+      intent: { ...entryIntent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Filled },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 4,
+      updatedAt: t1,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+    const { target } = buildLongStopTarget((bid, stopPrice) => ({
+      bidPrice: Math.min(bid, stopPrice - 0.1),
+      askPrice: stopPrice + 0.15,
+    }))
+    expect(target.reason).toBe(JevExitReason.ProtectiveStop)
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO while bracket is still held'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(outcome).toEqual({
+      _tag: 'Step',
+      step: { _tag: 'Wait', observedAt: t1, waitReason: 'PROTECTION_AWAITING_RECONCILIATION' },
+    })
+
+    // Canceled partial bracket with unexpected live New child must cancel that child, never arm or hold.
+    const canceledWithLiveChild = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: 1,
+      status: BrokerOrderStatus.Canceled,
+      legStatuses: [BrokerOrderStatus.New, BrokerOrderStatus.Canceled],
+      includeCanceledAt: true,
+    })
+    const canceledNormalized = Result.getOrThrow(
+      normalizeBracketSnapshot(f.cycle.identity.accountId, t1, canceledWithLiveChild, entryIntent, protection),
+    )
+    const canceledReconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      canceledNormalized.positions.positions.map((e) => e.position),
+      canceledNormalized.orderEvents.map((e) => e.order),
+      canceledNormalized.protectionGroups,
+    )
+    const canceledEntry: StoredIntent = {
+      ...terminalEntry,
+      intent: { ...terminalEntry.intent, terminalOutcome: TerminalOutcome.Canceled },
+    }
+    const canceledRecords = recordsFor(canceledEntry)
+    const cancels: string[] = []
+    const cancelOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation: canceledReconciliation,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+                Effect.sync(() => {
+                  cancels.push(`${owner}:${brokerOrderId}`)
+                  return {
+                    _tag: 'Accepted',
+                    phase: 'Fresh',
+                    receipt: {
+                      command: {
+                        intentId: owner,
+                        accountId: f.cycle.identity.accountId,
+                        brokerOrderId,
+                        requestedAt: t1,
+                      },
+                      requestHash: 'a'.repeat(64),
+                      evidence: {
+                        requestId: 'cancel-live-child',
+                        status: 204,
+                        contentHash: 'b'.repeat(64),
+                        observedAt: t1,
+                      },
+                    },
+                  } as const
+                }),
+            } as never,
+          },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(canceledRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([canceledEntry]),
+          commitClosing: () => Effect.die('must not arm duplicate OCO while unexpected child is live'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(cancels).toEqual([`${entryIntent.intentId}:${canceledWithLiveChild.profit.brokerOrderId}`])
+    expect(cancelOutcome._tag).toBe('PostMutationReconciliation')
+  })
+
+  test('restart after acknowledgment resumes cancel/recovery/submit without duplicate orders or OCOs', async () => {
+    const { f, preparedEntry, entryIntent, protection, siblingZeroFillOrders, siblingSubmits, recordsFor } =
+      await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const t2 = utcInstantFromEpochMillis(Date.parse(t0) + 2_500)
+    const partial = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: 1,
+      status: BrokerOrderStatus.PartiallyFilled,
+      omitLegs: ['profit', 'stop'],
+    })
+    const normalized = Result.getOrThrow(
+      normalizeSnapshot(
+        (
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(Date.parse(t1))
+              const capture = yield* makeBrokerObservationCapture()
+              return yield* capture(partial.read, { generation: 1, startedAt: t1 }, 15_000)
+            }).pipe(Effect.provide(TestClock.layer())),
+          )
+        ).snapshot,
+        [
+          {
+            intentId: entryIntent.intentId,
+            clientOrderId: entryIntent.clientOrderId,
+            symbol: entryIntent.symbol,
+            quantityAtoms: entryIntent.quantityAtoms,
+            protection,
+          },
+        ],
+      ),
+    )
+    const reconciliation = exactReconciliation(
+      f.reconciliation,
+      t1,
+      normalized.positions.positions.map((e) => e.position),
+      [...siblingZeroFillOrders, ...normalized.orderEvents.map((e) => e.order)],
+      normalized.protectionGroups,
+    )
+    const acknowledged: StoredIntent = {
+      intent: {
+        ...entryIntent,
+        state: IntentState.Acknowledged,
+        riskDecisionId: preparedEntry.riskBinding.evaluation.decision.decisionId,
+      },
+      decision: preparedEntry.riskBinding.evaluation.decision,
+      stateVersion: 2,
+      updatedAt: t0,
+    }
+    const ackRecords = recordsFor(acknowledged)
+    const submitEvent = submitAcceptedEvent(entryIntent, partial.parent.brokerOrderId, t0)
+    const cancelEvent = cancelAcceptedEvent(entryIntent, partial.parent.brokerOrderId, t1)
+    const input = {
+      accountId: f.cycle.identity.accountId,
+      authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+      mutationPhase: 'ENTRY' as const,
+    }
+    const latestMutation = (id: string, op: MutationOperation) =>
+      Effect.succeed(
+        id === entryIntent.intentId
+          ? op === MutationOperation.Submit
+            ? submitEvent
+            : cancelEvent
+          : op === MutationOperation.Submit
+            ? siblingSubmits.get(id)
+            : undefined,
+      )
+
+    const backoff = await Effect.runPromise(
+      prepareMutationIntent(
+        input,
+        f.prepared,
+        f.riskPolicy,
+        f.cycle,
+        f.document,
+        Effect.succeed(reconciliation),
+        true,
+        false,
+        {
+          now: Effect.succeed(utcInstantFromEpochMillis(Date.parse(t1) + 500)),
+          readFacts: unexpected,
+          restrictAuthority: unexpected,
+        },
+      ).pipe(
+        withFixtureIntentStore({ read: (id) => Effect.succeed(Option.fromUndefinedOr(ackRecords.get(id))) }),
+        withFixtureMutationStore({ latest: latestMutation }),
+      ),
+    )
+    expect(backoff).toMatchObject({ _tag: 'Wait', waitReason: 'MUTATION_RECOVERY_BACKOFF' })
+
+    const recoverCancel = await Effect.runPromise(
+      prepareMutationIntent(
+        input,
+        f.prepared,
+        f.riskPolicy,
+        f.cycle,
+        f.document,
+        Effect.succeed(reconciliation),
+        true,
+        false,
+        {
+          now: Effect.succeed(t2),
+          readFacts: unexpected,
+          restrictAuthority: unexpected,
+        },
+      ).pipe(
+        withFixtureIntentStore({ read: (id) => Effect.succeed(Option.fromUndefinedOr(ackRecords.get(id))) }),
+        withFixtureMutationStore({ latest: latestMutation }),
+      ),
+    )
+    expect(recoverCancel).toEqual({
+      _tag: 'Execute',
+      action: 'RECOVER_CANCEL',
+      intentId: entryIntent.intentId,
+      observedAt: t2,
+    })
+
+    const terminalEntry: StoredIntent = {
+      ...acknowledged,
+      intent: { ...acknowledged.intent, state: IntentState.Terminal, terminalOutcome: TerminalOutcome.Canceled },
+      updatedAt: t2,
+    }
+    const existingOco: StoredIntent = {
+      intent: {
+        ...entryIntent,
+        intentId: '9'.repeat(64),
+        clientOrderId: 'existing-resized-oco',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        quantityAtoms: quantityScale.toString(),
+        limitPriceMicros: protection.profitLimitPriceMicros,
+        notionalLimitMicros: protection.profitLimitPriceMicros,
+        state: IntentState.Approved,
+        protection: {
+          _tag: 'Oco',
+          stopPriceMicros: protection.stopPriceMicros,
+          stopLimitPriceMicros: protection.stopLimitPriceMicros,
+          profitLimitPriceMicros: protection.profitLimitPriceMicros,
+          entryDecisionHash: f.document.contentHash,
+        },
+      },
+      stateVersion: 1,
+      updatedAt: t2,
+    }
+    const terminalRecords = recordsFor(terminalEntry)
+    const flatOcoReconciliation = exactReconciliation(f.reconciliation, t2, [], siblingZeroFillOrders)
+    const resumeOco = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t2))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: f.cycle.identity.accountId,
+            authorityGenerationHash: f.document.bindings.authorityGenerationHash,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: f.strategy,
+          },
+          cycle: f.cycle,
+          document: f.document,
+          protocol: f.policy.sharedProtocol,
+          policy: f.riskPolicy,
+          reconciliation: flatOcoReconciliation,
+          capability: { _tag: 'Mutation', executionProgram: { cancelProtectionOrder: unexpected } as never },
+          closeDue: false,
+          closeExpiresAt: f.cycle.window.executionCloseAt,
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(terminalRecords.get(id))),
+          protectionForCycle: () => Effect.succeed([terminalEntry, existingOco]),
+          commitClosing: () => Effect.die('must not commit duplicate resized OCO after restart'),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: unexpected }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(resumeOco).toEqual({
+      _tag: 'Step',
+      step: {
+        _tag: 'Execute',
+        action: 'SUBMIT',
+        intentId: existingOco.intent.intentId,
+        observedAt: t2,
+        submitExpiresAt: f.cycle.window.executionCloseAt,
+      },
+    })
+  })
+
+  test('disappeared or contradictory held child fails closed in recovery and normalization', async () => {
+    const { f, entryIntent, protection } = await setupFixture(false)
+    const totalShares = Number(BigInt(entryIntent.quantityAtoms) / quantityScale)
+    const t0 = f.document.createdAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+
+    const missingChild = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: 1,
+      status: BrokerOrderStatus.PartiallyFilled,
+      dropStopLeg: true,
+    })
+    const missingSiblingOmitted = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: 1,
+      status: BrokerOrderStatus.PartiallyFilled,
+      dropStopLeg: true,
+      omitLegs: ['profit'],
+    })
+    const contradictoryChild = makeBracketFixture({
+      accountId: f.cycle.identity.accountId,
+      intent: entryIntent,
+      protection,
+      createdAt: t0,
+      observedAt: t1,
+      shares: totalShares,
+      filled: 1,
+      status: BrokerOrderStatus.PartiallyFilled,
+      overrideProfit: { limitPriceMicros: '999999000' },
+    })
+    const submitEvent = submitAcceptedEvent(entryIntent, missingChild.parent.brokerOrderId, t0)
+    const cancelEvent = cancelAcceptedEvent(entryIntent, missingChild.parent.brokerOrderId, t0)
+
+    expect(
+      decideRecoverySuccess(
+        entryIntent,
+        MutationOperation.Cancel,
+        cancelEvent,
+        makeReadResult(missingChild.parent, t1, 'missing-child'),
+        submitEvent,
+      )._tag,
+    ).toBe('RecoveryUnknown')
+
+    expect(
+      decideRecoverySuccess(
+        entryIntent,
+        MutationOperation.Cancel,
+        cancelEvent,
+        makeReadResult(contradictoryChild.parent, t1, 'contradictory-child'),
+        submitEvent,
+      )._tag,
+    ).toBe('RecoveryUnknown')
+
+    const captureFailure = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        const capture = yield* makeBrokerObservationCapture()
+        return yield* capture(missingSiblingOmitted.read, { generation: 1, startedAt: t1 }, 15_000).pipe(Effect.flip)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(captureFailure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+    expect(captureFailure.message).toBe('Partial bracket is missing one of its two dormant protection children')
+
+    const normalizeFailure = normalizeBracketSnapshot(
+      f.cycle.identity.accountId,
+      t1,
+      missingChild,
+      entryIntent,
+      protection,
+    )
+    expect(Result.isFailure(normalizeFailure)).toBe(true)
+  })
+})

@@ -11,6 +11,7 @@ import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarg
 import { Effect, Option } from 'effect'
 
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
+import { OrderStatus as BrokerOrderStatus, OrderType as BrokerOrderType } from '../broker/alpaca/model'
 import type { AutonomousCycle } from '../cycle/model'
 import {
   intentPlanSchemaVersion,
@@ -358,39 +359,82 @@ export const advancePositionProtection = (request: {
         }
       }
       let protection: ProtectionOrderState = { _tag: 'Absent' }
-      const stop = open.find((order) => order.orderType === OrderType.StopLimit)
-      if (stop !== undefined && stop.intentId !== undefined) {
-        const owner = protective.find((record) => record.intent.intentId === stop.intentId)
-        if (owner !== undefined && owner.intent.protection !== undefined)
-          protection = {
-            _tag: 'Armed',
-            intentId: stop.intentId,
-            method: isBracketProtection(owner.intent.protection)
-              ? 'BRACKET'
-              : isOcoProtection(owner.intent.protection)
-                ? 'OCO'
-                : 'STOP_LIMIT',
-            quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
-            stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
-            stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
-            profitLimitPriceMicros: isStopProtection(owner.intent.protection)
-              ? null
-              : BigInt(
-                  open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
-                    ?.limitPriceMicros ?? '0',
-                ),
-          }
-      }
       if (new Set(open.map(({ intentId }) => intentId)).size > 1) {
         protection = { _tag: 'Overlapping' }
-      } else if (protection._tag === 'Absent' && open.length > 0) {
-        const orphan = open[0]
-        if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
-        const owner = protective.find(({ intent }) => intent.intentId === orphan.intentId)
-        protection = {
-          _tag: 'Orphaned',
-          intentId: orphan.intentId,
-          bracketOwner: isBracketProtection(owner?.intent.protection),
+      } else if (open.length > 0) {
+        const ownerId = open[0]?.intentId
+        const owner =
+          ownerId === undefined ? undefined : protective.find((record) => record.intent.intentId === ownerId)
+        let unexpectedBracketChild = false
+        if (owner !== undefined && isBracketProtection(owner.intent.protection)) {
+          const bracketParent = state.orders.find(
+            (order) => order.clientOrderId === owner.intent.clientOrderId && order.parentBrokerOrderId === undefined,
+          )
+          const rawBracketGroup = reconciliation.protectionGroups?.find(
+            (candidate) => candidate.intentId === owner.intent.intentId && candidate.symbol === symbol,
+          )
+          const rawParent = rawBracketGroup?.parent.value
+          const rawProfit = rawParent?.legs?.find((leg) => leg.orderType === BrokerOrderType.Limit)
+          const openProfit = open.find(
+            (order) => order.intentId === owner.intent.intentId && order.orderType === OrderType.Limit,
+          )
+          const bracketParentNotFilled =
+            (bracketParent !== undefined && bracketParent.status !== OrderStatus.Filled) ||
+            (rawParent !== undefined && rawParent.status !== BrokerOrderStatus.Filled)
+          const bracketProfitHeld =
+            (openProfit !== undefined && openProfit.status === OrderStatus.Pending) ||
+            (rawProfit !== undefined && rawProfit.status === BrokerOrderStatus.Held)
+          const allOpenLegsPending = open.every((order) => order.status === OrderStatus.Pending)
+          if (bracketProfitHeld || (bracketParentNotFilled && allOpenLegsPending)) {
+            yield* Effect.logInfo('Held bracket orders are not active protection coverage').pipe(
+              Effect.annotateLogs({
+                cycleId: cycle.identity.cycleId,
+                symbol,
+                intentId: owner.intent.intentId,
+                parentStatus: bracketParent?.status ?? rawParent?.status ?? 'missing',
+                profitStatus: openProfit?.status ?? rawProfit?.status ?? 'missing',
+              }),
+            )
+            return wait('PROTECTION_AWAITING_RECONCILIATION')
+          }
+          unexpectedBracketChild = bracketParentNotFilled
+        }
+        const stop = open.find((order) => order.orderType === OrderType.StopLimit)
+        if (unexpectedBracketChild && owner !== undefined) {
+          protection = {
+            _tag: 'Orphaned',
+            intentId: owner.intent.intentId,
+            bracketOwner: true,
+          }
+        } else if (stop !== undefined && stop.intentId !== undefined) {
+          if (owner !== undefined && owner.intent.protection !== undefined)
+            protection = {
+              _tag: 'Armed',
+              intentId: stop.intentId,
+              method: isBracketProtection(owner.intent.protection)
+                ? 'BRACKET'
+                : isOcoProtection(owner.intent.protection)
+                  ? 'OCO'
+                  : 'STOP_LIMIT',
+              quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
+              stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
+              stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
+              profitLimitPriceMicros: isStopProtection(owner.intent.protection)
+                ? null
+                : BigInt(
+                    open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
+                      ?.limitPriceMicros ?? '0',
+                  ),
+            }
+        }
+        if (protection._tag === 'Absent') {
+          const orphan = open[0]
+          if (orphan?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
+          protection = {
+            _tag: 'Orphaned',
+            intentId: orphan.intentId,
+            bracketOwner: isBracketProtection(owner?.intent.protection),
+          }
         }
       }
       const group =

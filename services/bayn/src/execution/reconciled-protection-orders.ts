@@ -1,7 +1,12 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Result } from 'effect'
 
-import { OrderClass, OrderStatus as BrokerOrderStatus, type Order as BrokerOrder } from '../broker/alpaca/model'
+import {
+  OrderClass,
+  OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
+  type Order as BrokerOrder,
+} from '../broker/alpaca/model'
 import { verifyProtectionGroup, type RatchetedStopLineage } from '../broker/alpaca/protection-group'
 import { orderObservation } from '../broker/observations'
 import type { ReconciliationPassResult } from '../reconciler'
@@ -65,6 +70,7 @@ export const reconciledOpenProtectionOrders = (
         (child) =>
           !activeIds.has(child.brokerOrderId) ||
           (child.orderClass !== OrderClass.Simple && child.orderClass !== OrderClass.Bracket) ||
+          (child.orderType === BrokerOrderType.Limit && child.status === BrokerOrderStatus.Held) ||
           child.legs !== undefined,
       )
     )
