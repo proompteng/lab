@@ -1,7 +1,13 @@
-import { Config, Data, DateTime, Effect, Redacted, Schema } from 'effect'
+import { Clock, Config, Data, DateTime, Effect, Redacted, Result, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import { redactedHeaders } from '@/src/broker/alpaca/model'
+import { canonicalHashV1Result } from '@/src/hash'
+import {
+  pureEtfCheckpointMinutes,
+  type PriorSessionCheckpointSummary,
+  type PriorSessionDailySummary,
+} from '@/src/market-data/intraday/trailing-baseline'
 import {
   IsoDateSchema,
   NonNegativeFiniteSchema,
@@ -10,6 +16,7 @@ import {
   StrictNonEmptyStringSchema,
   UtcSourceTimestampSchema,
   isIsoDate,
+  type IsoDate,
 } from '@/src/schemas'
 import {
   intradayLimits,
@@ -19,8 +26,10 @@ import {
 } from '@/src/strategy/deterministic-intraday-core/model'
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import { nyTime } from '@/tools/macro-canary-runner/market'
+import { v4AllowedSymbols } from './quotes'
 
 const paperOrigin = 'https://paper-api.alpaca.markets'
 const dataOrigin = 'https://data.alpaca.markets'
@@ -81,7 +90,28 @@ const makeBarsPageSchema = <S extends Schema.Top>(barSchema: S) =>
 const DailyBarsPageSchema = makeBarsPageSchema(DailyWireBarSchema)
 const IntradayBarsPageSchema = makeBarsPageSchema(IntradayWireBarSchema)
 
-export type ShadowMarketStage = 'config' | 'calendar' | 'closes' | 'bars'
+const AssetResponseSchema = Schema.Struct({
+  symbol: StrictNonEmptyStringSchema,
+  status: StrictNonEmptyStringSchema,
+  class: StrictNonEmptyStringSchema,
+  tradable: Schema.Boolean,
+  marginable: Schema.optionalKey(Schema.Boolean),
+  shortable: Schema.optionalKey(Schema.Boolean),
+  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
+})
+
+export type ShadowMarketStage = 'config' | 'calendar' | 'closes' | 'bars' | 'assets'
+
+export interface V4AssetShortInfo {
+  readonly symbol: string
+  readonly assetActive: boolean
+  readonly tradable: boolean
+  readonly marginable: boolean | null
+  readonly shortable: boolean | null
+  readonly easyToBorrow: boolean | null
+  readonly assetHash: string
+  readonly observedAt: string
+}
 
 export class ShadowMarketError extends Data.TaggedError('IntradayShadowMarketError')<{
   readonly stage: ShadowMarketStage
@@ -114,7 +144,7 @@ const failure = (
   })
 
 const isAllowedGetUrl = (url: URL): boolean =>
-  (url.origin === paperOrigin && url.pathname === '/v2/calendar') ||
+  (url.origin === paperOrigin && (url.pathname === '/v2/calendar' || /^\/v2\/assets\/[A-Z]+$/.test(url.pathname))) ||
   (url.origin === dataOrigin && url.pathname === '/v2/stocks/bars')
 
 const isWeekdayUtc = (epochMs: number): boolean => {
@@ -516,4 +546,294 @@ export const shadowBars = Effect.fn('intraday-shadow.bars')(function* (
   })
 
   return { one, five }
+})
+
+const validateV4Symbols = (
+  stage: ShadowMarketStage,
+  symbols: readonly string[],
+): Effect.Effect<readonly string[], ShadowMarketError> => {
+  const unique = new Set<string>()
+  for (const symbol of symbols) {
+    if (!v4AllowedSymbols.has(symbol)) {
+      return Effect.fail(failure(stage, 'Requested symbol is outside the allowed v4 shadow universe'))
+    }
+    unique.add(symbol)
+  }
+  if (unique.size === 0) {
+    return Effect.fail(failure(stage, 'Expected at least one v4 shadow symbol'))
+  }
+  return Effect.succeed([...unique].sort())
+}
+
+export const v4ShadowDailyOhlc = Effect.fn('intraday-shadow.v4DailyOhlc')(function* (
+  symbols: readonly string[],
+  start: string,
+  end: string,
+): Effect.fn.Return<readonly PriorSessionDailySummary[], ShadowMarketError, HttpClient.HttpClient> {
+  yield* validateDateSpan('closes', start, end)
+  const uniqueSymbols = yield* validateV4Symbols('closes', symbols)
+  const credentials = yield* loadCredentials
+  const startMs = nyTime(start, '00:00')
+  const endMs = nyTime(end, '00:00')
+
+  const lastTimeBySymbol = new Map<string, number>()
+  const rows: PriorSessionDailySummary[] = []
+
+  yield* fetchPagedBars(
+    'closes',
+    credentials,
+    {
+      symbols: uniqueSymbols,
+      timeframe: '1Day',
+      start: utcInstantFromEpochMillis(startMs),
+      end: utcInstantFromEpochMillis(endMs),
+    },
+    DailyBarsPageSchema,
+    (symbol, bar) => {
+      if (!wholeHourUtcPattern.test(bar.t) || bar.l > Math.min(bar.o, bar.c) || bar.h < Math.max(bar.o, bar.c)) {
+        return Effect.fail(failure('closes', 'Malformed IEX daily bar'))
+      }
+      const timestampMs = parseUtcEpochMs(bar.t)
+      if (timestampMs === null || timestampMs < startMs || timestampMs > endMs) {
+        return Effect.fail(failure('closes', 'IEX daily bar timestamp is outside the requested range'))
+      }
+      const date = accountTradingDate(bar.t)
+      if (
+        !isIsoDate(date) ||
+        date < start ||
+        date > end ||
+        nyTime(date, '00:00') !== timestampMs ||
+        !isWeekdayUtc(nyTime(date, '09:30'))
+      ) {
+        return Effect.fail(failure('closes', 'IEX daily bar is not aligned to an exchange trading date'))
+      }
+      const previousMs = lastTimeBySymbol.get(symbol)
+      if (previousMs !== undefined && timestampMs <= previousMs) {
+        return Effect.fail(failure('closes', 'IEX daily bars must be strictly ascending without duplicates'))
+      }
+      lastTimeBySymbol.set(symbol, timestampMs)
+      rows.push({
+        symbol,
+        sessionDate: date as IsoDate,
+        open: bar.o,
+        high: bar.h,
+        low: bar.l,
+        close: bar.c,
+      })
+      return Effect.void
+    },
+  )
+
+  return rows.toSorted((a, b) => a.symbol.localeCompare(b.symbol) || a.sessionDate.localeCompare(b.sessionDate))
+})
+
+export const v4ShadowOneMinBars = Effect.fn('intraday-shadow.v4OneMinBars')(function* (
+  day: ShadowSession,
+  symbols: readonly string[],
+  afterMinute: number,
+  throughMinute: number,
+): Effect.fn.Return<Panel, ShadowMarketError, HttpClient.HttpClient> {
+  yield* validateShadowSession(day)
+  if (
+    !Number.isInteger(afterMinute) ||
+    !Number.isInteger(throughMinute) ||
+    afterMinute < -1 ||
+    throughMinute < 0 ||
+    throughMinute >= day.minutes ||
+    afterMinute >= throughMinute
+  ) {
+    return yield* failure('bars', 'Invalid incremental v4 shadow bar minute indices')
+  }
+  const uniqueSymbols = yield* validateV4Symbols('bars', symbols)
+  const credentials = yield* loadCredentials
+  return yield* readIncrementalPanel(credentials, day, {
+    symbols: uniqueSymbols,
+    timeframe: '1Min',
+    stepMinutes: 1,
+    startIndex: afterMinute + 1,
+    endExclusive: throughMinute + 1,
+  })
+})
+
+const noiseHistoryChunkSessions = 5
+const noiseHistoryFullSessionMinimumBars = 200
+
+export const v4ShadowNoiseHistory = Effect.fn('intraday-shadow.v4NoiseHistory')(function* (
+  priorSessions: readonly ShadowSession[],
+): Effect.fn.Return<
+  {
+    readonly dailyRows: readonly PriorSessionDailySummary[]
+    readonly checkpointRows: readonly PriorSessionCheckpointSummary[]
+  },
+  ShadowMarketError,
+  HttpClient.HttpClient
+> {
+  if (priorSessions.length === 0) {
+    return { dailyRows: [], checkpointRows: [] }
+  }
+  let previousDate: string | null = null
+  for (const session of priorSessions) {
+    yield* validateShadowSession(session)
+    if (previousDate !== null && session.session <= previousDate) {
+      return yield* failure('bars', 'Prior sessions for v4 noise history must be strictly ascending')
+    }
+    previousDate = session.session
+  }
+
+  const credentials = yield* loadCredentials
+  const noiseSymbols = [...intradayAlphaNoiseAreaSymbols]
+  const dailyRows: PriorSessionDailySummary[] = []
+  const checkpointRows: PriorSessionCheckpointSummary[] = []
+
+  for (let offset = 0; offset < priorSessions.length; offset += noiseHistoryChunkSessions) {
+    const chunk = priorSessions.slice(offset, offset + noiseHistoryChunkSessions)
+    const first = chunk[0]!
+    const last = chunk.at(-1)!
+    const chunkStartMs = first.openMs
+    const chunkEndMs = last.openMs + (last.minutes - 1) * minuteMs
+    const sessionByDate = new Map(chunk.map((session) => [session.session, session]))
+    const barsByKey = new Map<
+      string,
+      {
+        readonly minute: number
+        readonly open: number
+        readonly high: number
+        readonly low: number
+        readonly close: number
+      }[]
+    >()
+    const lastTimeBySymbol = new Map<string, number>()
+
+    yield* fetchPagedBars(
+      'bars',
+      credentials,
+      {
+        symbols: noiseSymbols,
+        timeframe: '1Min',
+        start: utcInstantFromEpochMillis(chunkStartMs),
+        end: utcInstantFromEpochMillis(chunkEndMs),
+      },
+      IntradayBarsPageSchema,
+      (symbol, bar) => {
+        if (
+          !wholeMinuteUtcPattern.test(bar.t) ||
+          bar.l > Math.min(bar.o, bar.c, bar.vw) ||
+          bar.h < Math.max(bar.o, bar.c, bar.vw)
+        ) {
+          return Effect.fail(failure('bars', 'Malformed IEX 1Min noise-history bar'))
+        }
+        const timestampMs = parseUtcEpochMs(bar.t)
+        if (timestampMs === null || timestampMs < chunkStartMs || timestampMs > chunkEndMs) {
+          return Effect.fail(failure('bars', 'IEX 1Min noise-history bar is outside the requested chunk interval'))
+        }
+        const previousMs = lastTimeBySymbol.get(symbol)
+        if (previousMs !== undefined && timestampMs <= previousMs) {
+          return Effect.fail(failure('bars', 'IEX 1Min noise-history bars must be strictly ascending'))
+        }
+        lastTimeBySymbol.set(symbol, timestampMs)
+
+        const date = accountTradingDate(bar.t)
+        const session = sessionByDate.get(date)
+        if (session === undefined) return Effect.void
+        const closeMs = session.openMs + session.minutes * minuteMs
+        if (timestampMs < session.openMs || timestampMs >= closeMs) return Effect.void
+        const minute = (timestampMs - session.openMs) / minuteMs
+        if (!Number.isInteger(minute) || minute < 0 || minute >= session.minutes) return Effect.void
+
+        const key = `${symbol}|${session.session}`
+        const list = barsByKey.get(key) ?? []
+        list.push({ minute, open: bar.o, high: bar.h, low: bar.l, close: bar.c })
+        barsByKey.set(key, list)
+        return Effect.void
+      },
+    )
+
+    for (const session of chunk) {
+      const minimumBars = Math.floor((noiseHistoryFullSessionMinimumBars * session.minutes) / 390)
+      for (const symbol of noiseSymbols) {
+        const list = barsByKey.get(`${symbol}|${session.session}`)
+        if (list === undefined || list.length < minimumBars || list[0]!.minute !== 0) continue
+        const firstBar = list[0]!
+        const lastBar = list.at(-1)!
+        let high = firstBar.high
+        let low = firstBar.low
+        for (const bar of list) {
+          if (bar.high > high) high = bar.high
+          if (bar.low < low) low = bar.low
+        }
+        dailyRows.push({
+          symbol,
+          sessionDate: session.session as IsoDate,
+          open: firstBar.open,
+          high,
+          low,
+          close: lastBar.close,
+        })
+        for (const checkpoint of pureEtfCheckpointMinutes) {
+          if (checkpoint > session.minutes) continue
+          let latestBefore: (typeof list)[number] | undefined
+          for (const bar of list) {
+            if (bar.minute < checkpoint) latestBefore = bar
+            else break
+          }
+          if (latestBefore !== undefined) {
+            checkpointRows.push({
+              symbol,
+              sessionDate: session.session as IsoDate,
+              minuteFromOpen: checkpoint,
+              close: latestBefore.close,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    dailyRows: dailyRows.toSorted(
+      (a, b) => a.symbol.localeCompare(b.symbol) || a.sessionDate.localeCompare(b.sessionDate),
+    ),
+    checkpointRows: checkpointRows.toSorted(
+      (a, b) =>
+        a.symbol.localeCompare(b.symbol) ||
+        a.sessionDate.localeCompare(b.sessionDate) ||
+        a.minuteFromOpen - b.minuteFromOpen,
+    ),
+  }
+})
+
+export const v4ShadowShortableAssets = Effect.fn('intraday-shadow.v4ShortableAssets')(function* (
+  symbols: readonly string[],
+): Effect.fn.Return<Readonly<Record<string, V4AssetShortInfo>>, ShadowMarketError, HttpClient.HttpClient> {
+  const uniqueSymbols = yield* validateV4Symbols('assets', symbols)
+  const credentials = yield* loadCredentials
+  const entries = yield* Effect.forEach(
+    uniqueSymbols,
+    (symbol) =>
+      Effect.gen(function* () {
+        const url = new URL(`/v2/assets/${symbol}`, paperOrigin)
+        const raw = yield* getJson('assets', credentials, url, AssetResponseSchema)
+        if (raw.symbol !== symbol) {
+          return yield* failure('assets', `Alpaca asset response symbol mismatch for ${symbol}`)
+        }
+        const observedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+        const hashResult = canonicalHashV1Result(raw)
+        if (Result.isFailure(hashResult)) {
+          return yield* failure('assets', `Unable to hash Alpaca asset payload for ${symbol}`)
+        }
+        const info: V4AssetShortInfo = {
+          symbol,
+          assetActive: raw.status === 'active',
+          tradable: raw.tradable,
+          marginable: raw.marginable ?? null,
+          shortable: raw.shortable ?? null,
+          easyToBorrow: raw.easy_to_borrow ?? null,
+          assetHash: hashResult.success,
+          observedAt,
+        }
+        return [symbol, info] as const
+      }),
+    { concurrency: 4 },
+  )
+  return Object.freeze(Object.fromEntries(entries))
 })
