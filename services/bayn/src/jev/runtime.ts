@@ -662,8 +662,14 @@ export const compileJevEntry = (
         tradeAnchoredDecisions[symbol] = anchored
         if (short) {
           bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          if (BigInt(askPriceMicros[symbol]!) < BigInt(anchored.entryLimitPriceMicros)) {
+            askPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          }
         } else {
           askPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          if (BigInt(bidPriceMicros[symbol]!) > BigInt(anchored.entryLimitPriceMicros)) {
+            bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          }
         }
       }
       quotePrices = {

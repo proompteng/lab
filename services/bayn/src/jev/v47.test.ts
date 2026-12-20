@@ -1329,3 +1329,60 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
     ),
   ).toBe(true)
 })
+
+test('v52 outside-envelope trade-anchored recovery clamps passive quote side so compiled reference prices satisfy bid <= ask', () => {
+  const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+  const morningIso = '2026-09-04T14:35:02.000Z'
+  const {
+    snapshot,
+    query,
+    input: baseInput,
+  } = nativeJevFixture(JevPurpose.Entry, morningIso, undefined, candidateJevProtocolV52Document)
+  const q = makeJevEntryQuery({
+    protocol: decodedV52,
+    calendar: snapshot.manifest.calendar,
+    sessionDate: query.sessionDate,
+    observedAtMs: Date.parse(query.observedAt),
+    candidates: ['AAPL'],
+  })
+  const eventAt = new Date(Date.parse(q.observedAt) - 2_000).toISOString()
+  const bars = snapshot.bars
+    .filter((bar) => bar.symbol === 'AAPL')
+    .map((bar) =>
+      Date.parse(bar.eventAt) === Date.parse(q.rangeEndAt) - 60_000 ? { ...bar, high: 102, close: 102 } : bar,
+    )
+  // Stale IEX quote sits ABOVE the fresh trade (bid 102.10 / ask 102.30 vs trade & bar close 102.00 -> long limit 102.06 < bid 102.10!).
+  const quotes = snapshot.quotes
+    .filter((quote) => quote.symbol === 'AAPL')
+    .map((quote) => ({
+      ...quote,
+      bidPrice: 102.1,
+      askPrice: 102.3,
+      eventAt,
+      ingestedAt: eventAt,
+    }))
+  const trades = snapshot.trades
+    .filter((trade) => trade.symbol === 'AAPL')
+    .map((trade) => ({
+      ...trade,
+      price: 102,
+      eventAt,
+      ingestedAt: eventAt,
+      size: 40,
+    }))
+  const cut = streamingFixtureFromRaw({ bars, quotes, trades }, q).snapshot
+  const observation = Result.getOrThrow(makeJevObservation({ ...baseInput, snapshot: cut }))
+  const evidence = nativeJevDecisionEvidence({ observation, protocol: decodedV52 })
+  const target = Result.getOrThrow(decideJevEntry(evidence))
+  expect(target.selectedSymbols).toEqual(['AAPL'])
+  const plan = Result.getOrThrow(compileJevEntry(target, cut, cut))
+  expect(plan.tradeAnchoredDecisions?.['AAPL']).toMatchObject({
+    admitted: true,
+    anchorPriceMicros: '102000000',
+    entryLimitPriceMicros: '102060000',
+  })
+  expect(plan.askPriceMicros['AAPL']).toBe('102060000')
+  expect(plan.bidPriceMicros['AAPL']).toBe('102060000')
+  expect(plan.priceMicros['AAPL']).toBe('102060000')
+  expect(BigInt(plan.bidPriceMicros['AAPL']!)).toBeLessThanOrEqual(BigInt(plan.askPriceMicros['AAPL']!))
+}, 30_000)

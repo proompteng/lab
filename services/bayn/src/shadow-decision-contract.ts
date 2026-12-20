@@ -1264,12 +1264,15 @@ const streamingPricingEvidenceIssues = (
           },
         ]
     } else if (wideSpreadAnchor !== undefined && Result.isSuccess(wideSpreadAnchor)) {
-      const expectedBid = wideSpreadAnchor.success.short
-        ? wideSpreadAnchor.success.entryLimitPriceMicros
-        : quantizeInstrumentPriceMicros(symbol, bid, 'DOWN').toString()
-      const expectedAsk = wideSpreadAnchor.success.short
-        ? quantizeInstrumentPriceMicros(symbol, ask, 'UP').toString()
-        : wideSpreadAnchor.success.entryLimitPriceMicros
+      const quantizedBid = quantizeInstrumentPriceMicros(symbol, bid, 'DOWN')
+      const quantizedAsk = quantizeInstrumentPriceMicros(symbol, ask, 'UP')
+      const anchoredLimit = BigInt(wideSpreadAnchor.success.entryLimitPriceMicros)
+      const expectedBid = (
+        wideSpreadAnchor.success.short ? anchoredLimit : quantizedBid > anchoredLimit ? anchoredLimit : quantizedBid
+      ).toString()
+      const expectedAsk = (
+        wideSpreadAnchor.success.short ? (quantizedAsk < anchoredLimit ? anchoredLimit : quantizedAsk) : anchoredLimit
+      ).toString()
       if (
         prices.bidPriceMicros[symbol] !== expectedBid ||
         prices.askPriceMicros[symbol] !== expectedAsk ||
