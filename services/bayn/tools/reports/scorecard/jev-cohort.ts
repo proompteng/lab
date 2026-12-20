@@ -5,7 +5,7 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { jevBehaviorHash, jevDocumentsByVersion } from '@/src/jev/protocol'
 import type { AuditSession } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
-const jevProgram = <V extends 49 | 50>(version: V) => {
+const jevProgram = <V extends 49 | 50 | 52>(version: V) => {
   const protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const]
   return {
     cohort: `JEV_V${version}` as const,
@@ -21,7 +21,7 @@ const jevProgram = <V extends 49 | 50>(version: V) => {
     ),
   }
 }
-export const jevPrograms = { JEV_V49: jevProgram(49), JEV_V50: jevProgram(50) }
+export const jevPrograms = { JEV_V49: jevProgram(49), JEV_V50: jevProgram(50), JEV_V52: jevProgram(52) }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
 export const selectJevProgram = (audits: readonly AuditSession[], strategyProtocol?: string | null) => {

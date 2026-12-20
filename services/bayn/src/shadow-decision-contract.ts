@@ -1482,8 +1482,10 @@ const reconstructProposedPositionSequence = (
 }
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
+  if (protocol.schemaVersion !== 'bayn.jev.protocol.v52' && protocol.schemaVersion !== 'bayn.jev.protocol.v50')
+    return false
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(defaultJevProtocolDocument)
+  const expected = canonicalHashV1Result(jevDocumentsByVersion[protocol.schemaVersion])
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({

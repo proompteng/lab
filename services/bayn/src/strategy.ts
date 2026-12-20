@@ -4,7 +4,13 @@ import { makeJevDefinition, type JevDecisionEvidence } from './jev/decision'
 import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
-import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, type JevProtocol } from './jev/protocol'
+import {
+  candidateJevProtocolV52Document,
+  decodeJevProtocol,
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  type JevProtocol,
+} from './jev/protocol'
 import { isJevProtocolV52 } from './jev/protocol-features'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
@@ -36,7 +42,7 @@ export const loadIntradayAlphaV4Policy = () =>
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
 export const activeStrategyBehaviorHash = jevBehaviorHash
-export const loadActiveStrategyProtocol = loadSharedJevProtocol
+export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV52Document)
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<
