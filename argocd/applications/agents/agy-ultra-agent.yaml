@@ -28,6 +28,8 @@ spec:
   binary: /bin/bash
   authorization:
     mode: none
+    protectedVolumes:
+      - agy-ultra-shared-session
   argsTemplate:
     - -ec
     - |

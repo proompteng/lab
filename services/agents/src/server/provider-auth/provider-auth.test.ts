@@ -27,6 +27,7 @@ import {
   ProviderAuthorizationError,
   extractPodNameFromSubresource,
   parseProviderAuthorization,
+  parseProviderWorkloadIsolation,
   resolveEffectiveProviderModel,
 } from './contract'
 import {
@@ -433,8 +434,16 @@ describe('provider-auth contract and bundled proto parity', () => {
     }
   })
 
-  it('enables ValidatingWebhookConfiguration while configuring agy-ultra GitOps manifest with mode: none', () => {
+  it('enables ValidatingWebhookConfiguration while configuring agy-ultra GitOps manifest with mode: none and workload isolation', () => {
     expect(parseProviderAuthorization(agyUltraManifestProvider)).toBeNull()
+    expect(parseProviderWorkloadIsolation(agyUltraManifestProvider)).toEqual({
+      providerName: 'agy-ultra',
+      namespace: 'agents',
+      protectedVolumes: ['agy-ultra-shared-session'],
+      protectedServiceAccount: 'agy-ultra',
+    })
+    expect(parseProviderWorkloadIsolation(codexProvider)).toBeNull()
+    expect(parseProviderWorkloadIsolation(anypiProvider)).toBeNull()
     expect(parseProviderAuthorization(agyUltraProvider)).toEqual({
       mode: 'ofz',
       providerName: 'agy-ultra',
@@ -1703,6 +1712,207 @@ spec:
     )
     expect(mismatch.response?.allowed).toBe(false)
     expect(mismatch.response?.status?.message).toContain('spec.parameters.model does not match')
+  })
+
+  it('preserves name-independent interactive pod and storage-copy isolation for mode: none agy-ultra manifest while allowing control-plane and admin submission', async () => {
+    const { kube, put } = createFixtureKube()
+    put(RESOURCE_MAP.AgentProvider, agyUltraManifestProvider)
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    // Shared control-plane submission and admin/controller AgentRun CREATE are unblocked under the real mode: none manifest.
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'agy-ultra')).resolves.toBeUndefined()
+    for (const submitter of [AGENTS_CONTROLLER_SA, 'admin', 'oidc:greg']) {
+      const submitRes = await evaluateProviderAdmissionReview(
+        review({
+          uid: `manifest-submit-${submitter}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: 'custom-research-run',
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: submitter },
+          object: {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            metadata: { name: 'custom-research-run', namespace: 'agents', uid: 'run-uid-manifest-1' },
+            spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+          },
+        }),
+        deps,
+      )
+      expect(submitRes.response?.allowed).toBe(true)
+    }
+
+    // Arbitrary-named Ultra Pods matched via SA, PVC, or Job->AgentRun ownership chain (no "agy-ultra-" in name).
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'swarm-research-worker-1-abcde', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'agy-ultra',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+      },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'custom-pvc-only-pod-xyz12', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'default',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+      },
+    })
+    put(RESOURCE_MAP.AgentRun, {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'custom-owned-run', namespace: 'agents', uid: 'run-uid-owned' },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    })
+    put('job', {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'custom-owned-job',
+        namespace: 'agents',
+        uid: 'job-uid-owned',
+        ownerReferences: [
+          {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            name: 'custom-owned-run',
+            uid: 'run-uid-owned',
+            controller: true,
+          },
+        ],
+      },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'custom-owned-job-qwert',
+        namespace: 'agents',
+        ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'custom-owned-job', controller: true }],
+      },
+      spec: { serviceAccountName: 'default' },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'codex-worker-abcde', namespace: 'agents' },
+      spec: { serviceAccountName: 'codex-auto-ontology-runner' },
+    })
+
+    // Service accounts and anonymous principals are denied interactive access to ALL Ultra Pods regardless of name.
+    for (const target of ['swarm-research-worker-1-abcde', 'custom-pvc-only-pod-xyz12', 'custom-owned-job-qwert']) {
+      for (const caller of [AGENTS_CONTROLLER_SA, 'system:serviceaccount:agents:codex-auto-ontology-runner', '']) {
+        for (const subResource of ['exec', 'attach', 'portforward', 'proxy', 'ephemeralcontainers']) {
+          const res = await evaluateProviderAdmissionReview(
+            review({
+              uid: `manifest-deny-${target}-${caller || 'anon'}-${subResource}`,
+              operation: subResource === 'ephemeralcontainers' ? 'UPDATE' : 'CONNECT',
+              namespace: 'agents',
+              name: subResource === 'proxy' ? `https:${target}:8080` : target,
+              resource: { group: '', version: 'v1', resource: 'pods' },
+              subResource,
+              userInfo: { username: caller },
+            }),
+            deps,
+          )
+          expect(res.response?.allowed).toBe(false)
+        }
+      }
+
+      // Non-system cluster operators retain interactive access when permitted by Kubernetes RBAC.
+      for (const operator of ['oidc:greg', 'admin']) {
+        const allowRes = await evaluateProviderAdmissionReview(
+          review({
+            uid: `manifest-allow-${target}-${operator}`,
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: target,
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: operator },
+          }),
+          deps,
+        )
+        expect(allowRes.response?.allowed).toBe(true)
+      }
+    }
+
+    // Service accounts cannot clone or snapshot the protected session volume even under mode: none.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pvc-clone-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'stolen-pvc',
+            resource: { group: '', version: 'v1', resource: 'persistentvolumeclaims' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { spec: { dataSource: { kind: 'PersistentVolumeClaim', name: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-snapshot-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'stolen-snapshot',
+            resource: { group: 'snapshot.storage.k8s.io', version: 'v1', resource: 'volumesnapshots' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-snapshot-allow-operator',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-snapshot',
+            resource: { group: 'snapshot.storage.k8s.io', version: 'v1', resource: 'volumesnapshots' },
+            userInfo: { username: 'oidc:greg' },
+            object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Non-isolated codex Pods remain unaffected for service accounts.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-codex-exec-ok',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'codex-worker-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(ofz.calls).toHaveLength(0)
   })
 })
 

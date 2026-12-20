@@ -22,12 +22,14 @@ import {
   KUBE_GC_SA,
   KUBE_JOB_CONTROLLERS,
   parseProviderAuthorization,
+  parseProviderWorkloadIsolation,
   PROVIDER_AUTH_LEASE_ANNOTATION,
   PROVIDER_AUTH_MODEL_ANNOTATION,
   PROVIDER_AUTH_RECEIPT_ANNOTATION,
   ProviderAuthorizationError,
   resolveEffectiveProviderModel,
   type AgentProviderAuthorizationConfig,
+  type AgentProviderWorkloadIsolationConfig,
 } from './contract'
 import {
   AgentProviderStage,
@@ -180,23 +182,40 @@ const ownerRefs = (resource: Record<string, unknown> | null | undefined): Record
   return Array.isArray(raw) ? raw.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== null) : []
 }
 
-const listProtectedProviders = async (
+const listProviderSecurityPolicies = async (
   kube: Pick<KubernetesClient, 'list'>,
   namespace: string,
-): Promise<Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>> => {
+): Promise<{
+  protectedProviders: Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>
+  isolatedProviders: Map<string, { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }>
+}> => {
   const list = await kube.list(RESOURCE_MAP.AgentProvider, namespace)
   const items = Array.isArray(list.items) ? list.items : []
-  const result = new Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>()
+  const protectedProviders = new Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>()
+  const isolatedProviders = new Map<
+    string,
+    { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }
+  >()
   for (const item of items) {
     const raw = asRecord(item)
     if (!raw) continue
     const auth = parseProviderAuthorization(raw, namespace)
     if (auth) {
-      result.set(auth.providerName, { raw, auth })
+      protectedProviders.set(auth.providerName, { raw, auth })
+    }
+    const isolation = parseProviderWorkloadIsolation(raw, namespace)
+    if (isolation) {
+      isolatedProviders.set(isolation.providerName, { raw, isolation })
     }
   }
-  return result
+  return { protectedProviders, isolatedProviders }
 }
+
+const listProtectedProviders = async (
+  kube: Pick<KubernetesClient, 'list'>,
+  namespace: string,
+): Promise<Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>> =>
+  (await listProviderSecurityPolicies(kube, namespace)).protectedProviders
 
 const resolveAgentProviderChain = async (
   kube: Pick<KubernetesClient, 'get'>,
@@ -207,6 +226,7 @@ const resolveAgentProviderChain = async (
   provider: Record<string, unknown>
   providerName: string
   auth: AgentProviderAuthorizationConfig | null
+  isolation: AgentProviderWorkloadIsolationConfig | null
 }> => {
   const agent = await kube.get(RESOURCE_MAP.Agent, agentName, namespace)
   if (!agent) {
@@ -221,7 +241,8 @@ const resolveAgentProviderChain = async (
     throw new ProviderAuthorizationError(403, `Referenced AgentProvider "${providerName}" not found`, 'MissingProvider')
   }
   const auth = parseProviderAuthorization(provider, namespace)
-  return { agent, provider, providerName, auth }
+  const isolation = parseProviderWorkloadIsolation(provider, namespace)
+  return { agent, provider, providerName, auth, isolation }
 }
 
 const collectPodClaimNames = (podSpec: Record<string, unknown>): { claimName: string; readOnly: boolean }[] => {
@@ -271,6 +292,25 @@ const findMatchingProtectedProvidersForPodSpec = (
         auth,
         writableProtectedClaims: mountedProtected.filter((claim) => !claim.readOnly).map((claim) => claim.claimName),
       })
+    }
+  }
+  return matched
+}
+
+const findMatchingWorkloadIsolatedProvidersForPodSpec = (
+  podSpec: Record<string, unknown>,
+  isolatedProviders: Map<string, { raw: Record<string, unknown>; isolation: AgentProviderWorkloadIsolationConfig }>,
+) => {
+  const serviceAccountName = asString(podSpec.serviceAccountName)?.trim() || ''
+  const claims = collectPodClaimNames(podSpec)
+  const matched: { isolation: AgentProviderWorkloadIsolationConfig }[] = []
+  for (const { isolation } of isolatedProviders.values()) {
+    const usesSa = Boolean(
+      isolation.protectedServiceAccount && serviceAccountName === isolation.protectedServiceAccount,
+    )
+    const mountsProtected = claims.some((claim) => isolation.protectedVolumes.includes(claim.claimName))
+    if (usesSa || mountsProtected) {
+      matched.push({ isolation })
     }
   }
   return matched
@@ -1149,10 +1189,11 @@ const handlePodSubresourceReview = async (
   }
   const podSpec = asRecord(pod.spec) ?? {}
   const sa = asString(podSpec.serviceAccountName)?.trim()
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matched = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
+  const matchedIsolated = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
 
-  // Also trace Pod -> Job -> AgentRun -> Agent -> AgentProvider in case a protected provider has no dedicated SA/PVC.
+  // Also trace Pod -> Job -> AgentRun -> Agent -> AgentProvider in case a protected or isolated provider has no dedicated SA/PVC.
   const jobOwner = ownerRefs(pod).find((ref) => ref.apiVersion === 'batch/v1' && ref.kind === 'Job')
   const jobName = asString(jobOwner?.name)?.trim()
   if (jobName) {
@@ -1168,6 +1209,12 @@ const handlePodSubresourceReview = async (
         const chain = await resolveAgentProviderChain(deps.kube, namespace, agentName)
         if (chain.auth && !matched.some((entry) => entry.auth.providerName === chain.auth!.providerName)) {
           matched.push({ auth: chain.auth, writableProtectedClaims: [] })
+        }
+        if (
+          chain.isolation &&
+          !matchedIsolated.some((entry) => entry.isolation.providerName === chain.isolation!.providerName)
+        ) {
+          matchedIsolated.push({ isolation: chain.isolation })
         }
       }
     }
@@ -1192,7 +1239,7 @@ const handlePodSubresourceReview = async (
     return
   }
 
-  if (matched.length === 0) return
+  if (matched.length === 0 && matchedIsolated.length === 0) return
 
   for (const match of matched) {
     await authorizePrincipalPermission(
@@ -1206,6 +1253,16 @@ const handlePodSubresourceReview = async (
       req.dryRun === true,
     )
   }
+
+  const isolatedOnly = matchedIsolated.filter(
+    (entry) => !matched.some((authMatch) => authMatch.auth.providerName === entry.isolation.providerName),
+  )
+  if (isolatedOnly.length > 0 && (!username || username.startsWith('system:'))) {
+    throw new ProviderAuthorizationError(
+      403,
+      `Service accounts may not interactively access Pods for workload-isolated provider "${isolatedOnly[0]!.isolation.providerName}"`,
+    )
+  }
 }
 
 const handleStorageCopyReview = async (
@@ -1217,7 +1274,7 @@ const handleStorageCopyReview = async (
   const username = req.userInfo?.username ?? ''
   const obj = asRecord(req.object)
   if (!obj) return
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const sourceClaims = new Set<string>()
   if (resource === 'persistentvolumeclaims') {
     const ds = asString(readNested(obj, ['spec', 'dataSource', 'name']))?.trim()
@@ -1241,6 +1298,17 @@ const handleStorageCopyReview = async (
         username,
         req.dryRun === true,
       )
+    }
+  }
+  for (const { isolation } of isolatedProviders.values()) {
+    if (protectedProviders.has(isolation.providerName)) continue
+    if (isolation.protectedVolumes.some((claim) => sourceClaims.has(claim))) {
+      if (!username || username.startsWith('system:')) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Service accounts may not copy or snapshot protected volumes for provider "${isolation.providerName}"`,
+        )
+      }
     }
   }
 }

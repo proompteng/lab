@@ -247,9 +247,9 @@ spec:
         operations: [UPDATE]
         resources: [pods/ephemeralcontainers]
   validations:
-    # Defense-in-depth against service-account interactive access; dynamic Pod inspection and Ofz
-    # interactive/admin authorization for all protected providers (regardless of Pod name) are enforced
-    # by fail-closed ValidatingWebhookConfiguration/agents-provider-authorization.
+    # Defense-in-depth against service-account interactive access; dynamic Pod inspection (SA, PVC,
+    # and Job->AgentRun ownership regardless of Pod name) is enforced for both Ofz-authorized and
+    # workload-isolated (mode: none) providers by ValidatingWebhookConfiguration/agents-provider-authorization.
     - expression: >-
         !(request.name.contains('agy-ultra-') ||
           request.name.matches('^(https?:)?agents((-controllers|-swarm|-provider-admission)?-[a-z0-9]{8,10}|-smoke-(run|cleanup))-[a-z0-9]{5}(:[0-9]+)?$')) ||
@@ -288,8 +288,8 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [volumesnapshots]
   validations:
-    # Service accounts may never clone or snapshot the session volume; human callers are authorized
-    # against Ofz agents_provider#administer by ValidatingWebhookConfiguration/agents-provider-authorization.
+    # Service accounts may never clone or snapshot the session volume; ValidatingWebhookConfiguration/
+    # agents-provider-authorization enforces matching workload-isolation and Ofz admin checks dynamically.
     - expression: >-
         !request.userInfo.username.startsWith('system:') ||
         (request.resource.resource == 'persistentvolumeclaims' ?
