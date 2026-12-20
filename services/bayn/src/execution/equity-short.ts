@@ -66,7 +66,7 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
       symbols,
       (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
       {
-        concurrency: 4,
+        concurrency: 8,
       },
     )
     const common = yield* Effect.all(

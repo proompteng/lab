@@ -50,7 +50,7 @@ const Question = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('score'),
     instructions: Instructions,
-    criteria: Schema.Array(StrictNonEmptyStringSchema).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
+    criteria: Schema.Array(Instructions).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
   }),
 ])
 
@@ -87,7 +87,7 @@ const Answer = Schema.Union([
       left: UnitIntervalSchema,
       right: UnitIntervalSchema,
     }).check(Schema.makeFilter((box) => box.left <= box.right && box.top <= box.bottom)),
-    confidence: UnitIntervalSchema,
+    confidence: Schema.NullOr(UnitIntervalSchema),
   }),
   Schema.Struct({ type: Schema.Literal('noul'), noul: UnitIntervalSchema }),
   Schema.Struct({
@@ -101,7 +101,7 @@ const Answer = Schema.Union([
     score: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 9 })),
     confidence: UnitIntervalSchema,
     probabilities: Schema.Record(QuestionName, UnitIntervalSchema),
-    legend: Schema.Record(QuestionName, Schema.String),
+    legend: Schema.Record(QuestionName, Schema.Json),
   }),
 ])
 
@@ -168,6 +168,18 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
         }),
       ),
     ),
+  )
+}
+
+const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false
+  const leftCanonical = canonicalJsonWithHashV1Result(left)
+  const rightCanonical = canonicalJsonWithHashV1Result(right)
+  return (
+    Result.isSuccess(leftCanonical) &&
+    Result.isSuccess(rightCanonical) &&
+    leftCanonical.success.hash === rightCanonical.success.hash
   )
 }
 
@@ -256,7 +268,7 @@ export const decodeJevResponse = (request: JevRequest, input: unknown): Result.R
             question.type !== 'score' ||
             answer.score > question.criteria.length - 1 ||
             !sameKeys(expected, answer.legend) ||
-            Object.entries(expected).some(([level, description]) => answer.legend[level] !== description)
+            Object.entries(expected).some(([level, description]) => !jsonValuesEqual(answer.legend[level], description))
           ) {
             return Result.fail(
               new JevContractError({ message: 'Jev score levels differ from the request', question: name }),

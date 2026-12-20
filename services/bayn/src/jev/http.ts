@@ -11,10 +11,19 @@ interface ProxyDependencies {
   readonly destroy: (dispatcher: Undici.Dispatcher) => Promise<void>
 }
 
+/** Exceeds the 60s bar cadence so CONNECT/TLS connections stay warm across consecutive minute cycles. */
+export const jevProxyKeepAliveTimeoutMs = 65_000
+export const jevProxyKeepAliveMaxTimeoutMs = 120_000
+
 export const JevHttpClientLive = (
   proxyUrl: string,
   dependencies: ProxyDependencies = {
-    create: (uri) => new Undici.ProxyAgent({ uri }),
+    create: (uri) =>
+      new Undici.ProxyAgent({
+        uri,
+        keepAliveTimeout: jevProxyKeepAliveTimeoutMs,
+        keepAliveMaxTimeout: jevProxyKeepAliveMaxTimeoutMs,
+      }),
     destroy: (dispatcher) => dispatcher.destroy(),
   },
 ) =>

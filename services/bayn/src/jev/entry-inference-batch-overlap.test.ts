@@ -8,7 +8,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { JevClient, JevError } from './client'
 import { decodeJevResponse, JevFailure, prepareJevRequest } from './contract'
 import { EntryInferenceJournal, prepareClaimedEntry, type EntryHandoff } from './entry-inference'
-import { evaluateClaimedEntryInferences } from './entry-inference-batch'
+import { evaluateClaimedEntryInferences, maxProviderRequestConcurrency } from './entry-inference-batch'
 import { makeJevDispatch, JevEvaluationStore, type JevEvaluationRecord } from './evaluation'
 import { retainedJevProtocolV46Document } from './protocol'
 import { JevOutcome, makeJevEvaluationRequest } from './evidence'
@@ -677,3 +677,42 @@ for (const receiptFailure of [false, true]) {
     )
   })
 }
+
+test('caps in-flight TypeSafe provider concurrency below the rate-limit cliff for 17-symbol batches', async () => {
+  const setup = providers({ jevDelay: 100 })
+  const batch = Array.from({ length: 17 }, (_, index) => {
+    const base = fixture()
+    const claim = {
+      ...base,
+      requestId: `${index.toString(16).padStart(2, '0')}${'f'.repeat(62)}`,
+    }
+    const prepared = Result.getOrThrow(prepareClaimedEntry(claim))
+    return Result.getOrThrow(
+      makeJevDispatch({
+        claimedAt: claim.claimedAt,
+        request: {
+          schemaVersion: 'bayn.jev-evaluation-request.v3',
+          requestId: claim.requestId,
+          cycleId: 'a'.repeat(64),
+          authorityGenerationHash: 'b'.repeat(64),
+          snapshotId: 'c'.repeat(64),
+          symbol: 'AAPL',
+          observedAt: claim.observedAt,
+          expiresAt: claim.expiresAt,
+          request: prepared.prepared.input,
+          requestHash: prepared.prepared.requestHash,
+        },
+      }),
+    )
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(at)
+      const fiber = yield* evaluateClaimedEntryInferences(batch).pipe(Effect.forkChild)
+      for (let step = 0; step < 10; step++) yield* TestClock.adjust(100)
+      const results = yield* Fiber.join(fiber)
+      expect(results).toHaveLength(17)
+      expect(setup.peakProviders()).toBe(maxProviderRequestConcurrency)
+    }).pipe(Effect.provide(setup.layer), Effect.provide(TestClock.layer())),
+  )
+})

@@ -1,6 +1,6 @@
 import { JevEvaluationStore, type JevDispatch } from './evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
-import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema } from 'effect'
+import { Cause, Clock, Deferred, Effect, Exit, Redacted, Result, Schema, Semaphore } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { utcInstantFromEpochMillis } from '../time'
@@ -37,6 +37,9 @@ export interface EntryInferenceEvaluationOptions {
 const effectiveDeadlineAt = (requestExpiresAt: string, admissionDeadlineAt?: number) =>
   Math.min(Date.parse(requestExpiresAt), admissionDeadlineAt ?? Date.parse(requestExpiresAt))
 
+/** Bound in-flight TypeSafe requests below the documented 8-16 concurrent burst rate-limit wall. */
+export const maxProviderRequestConcurrency = 8
+
 const parallel = <A, B, E, R>(values: readonly A[], run: (value: A) => Effect.Effect<B, E, R>) =>
   Effect.gen(function* () {
     // Settle the bounded provider calls before propagating an error, retaining every paid response.
@@ -56,6 +59,7 @@ const visual = (
   claim: StagedDispatchClaim,
   request: PreparedEntry['visualRequest'],
   options: EntryInferenceEvaluationOptions,
+  providerSemaphore: Semaphore.Semaphore,
 ) =>
   Effect.gen(function* () {
     const checkedAt = yield* Clock.currentTimeMillis
@@ -92,27 +96,41 @@ const visual = (
     >['outcome']
     if (checkedAt >= deadlineAt) return yield* notDispatched(checkedAt)
     const client = yield* JevClient
-    // Re-read the clock immediately before every provider dispatch. The store
-    // admission may have yielded long enough to cross the enclosing lease.
-    const dispatchAt = yield* Clock.currentTimeMillis
-    if (dispatchAt >= deadlineAt) return yield* notDispatched(dispatchAt)
-    const response = yield* client.evaluate(request.request, deadlineAt - dispatchAt).pipe(
-      Effect.timeoutOrElse({
-        duration: deadlineAt - dispatchAt,
-        orElse: () =>
-          Effect.fail(
-            new EntryInferenceError({
-              category: 'DEADLINE',
-              message:
-                deadlineAt < expires
-                  ? 'Entry admission expired during visual inference'
-                  : 'Original evidence window expired during visual inference',
+    const dispatched = yield* providerSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          // Re-read the clock immediately before every provider dispatch. The store
+          // admission or concurrency queue may have yielded long enough to cross the enclosing lease.
+          const dispatchAt = yield* Clock.currentTimeMillis
+          if (dispatchAt >= deadlineAt) return { kind: 'NOT_DISPATCHED' as const, checkedAt: dispatchAt }
+          const response = yield* client.evaluate(request.request, deadlineAt - dispatchAt).pipe(
+            Effect.timeoutOrElse({
+              duration: deadlineAt - dispatchAt,
+              orElse: () =>
+                Effect.fail(
+                  new EntryInferenceError({
+                    category: 'DEADLINE',
+                    message:
+                      deadlineAt < expires
+                        ? 'Entry admission expired during visual inference'
+                        : 'Original evidence window expired during visual inference',
+                  }),
+                ),
             }),
-          ),
-      }),
-      Effect.result,
-    )
-    const returnedAt = yield* Clock.currentTimeMillis
+            Effect.result,
+          )
+          return { kind: 'DISPATCHED' as const, dispatchAt, response, returnedAt: yield* Clock.currentTimeMillis }
+        }),
+      )
+      .pipe(
+        Effect.timeoutOrElse({
+          duration: deadlineAt - checkedAt,
+          orElse: () =>
+            Clock.currentTimeMillis.pipe(Effect.map((at) => ({ kind: 'NOT_DISPATCHED' as const, checkedAt: at }))),
+        }),
+      )
+    if (dispatched.kind === 'NOT_DISPATCHED') return yield* notDispatched(dispatched.checkedAt)
+    const { dispatchAt, response, returnedAt } = dispatched
     if (Result.isFailure(response)) {
       const failure = response.failure
       outcome = {
@@ -283,6 +301,7 @@ export const evaluateClaimedEntryInferences = (
       readonly transition: EntryStageTransition
       readonly completed: Deferred.Deferred<void, Effect.Error<ReturnType<typeof commit>>>
     }[] = []
+    const providerSemaphore = yield* Semaphore.make(maxProviderRequestConcurrency)
     const flushGate = yield* Deferred.make<void>()
     let remainingStage1 = work.length
     let activeReadyCommits = 0
@@ -332,7 +351,9 @@ export const evaluateClaimedEntryInferences = (
           }
           const ready = yield* Effect.gen(function* () {
             const terminal =
-              entry.visualClaim === null ? null : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
+              entry.visualClaim === null
+                ? null
+                : yield* visual(entry, entry.visualClaim, entry.visualRequest, options, providerSemaphore)
             if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
               const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
               if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)
@@ -369,7 +390,7 @@ export const evaluateClaimedEntryInferences = (
           } else {
             yield* commitDeferredNonReady(transition, markStage1Done)
           }
-          const completed = yield* evaluateHandedOffEntry(entry.claim, ready.handoff, options)
+          const completed = yield* evaluateHandedOffEntry(entry.claim, ready.handoff, options, providerSemaphore)
           entry.completion = authenticateEntryInferenceCompletion(
             {
               requestId: entry.claim.requestId,
@@ -462,6 +483,7 @@ const evaluateHandedOffEntry = (
   claim: EntryInferenceClaim,
   handoff: EntryHandoff,
   options: EntryInferenceEvaluationOptions,
+  providerSemaphore: Semaphore.Semaphore,
 ) =>
   Effect.gen(function* () {
     const expires = Date.parse(claim.expiresAt)
@@ -488,31 +510,53 @@ const evaluateHandedOffEntry = (
         message: 'Entry admission expired before Jev dispatch',
       })
     const client = yield* JevClient
-    // Re-read the clock immediately before every provider dispatch. The
-    // handoff commit itself may have crossed the enclosing lease.
-    const dispatchAt = yield* Clock.currentTimeMillis
-    if (dispatchAt >= expires) return yield* completed({ status: 'NOT_DISPATCHED' })
-    if (dispatchAt >= deadlineAt)
-      return yield* new EntryInferenceError({
-        category: 'DEADLINE',
-        message: 'Entry admission expired before Jev dispatch',
-      })
-    const inference = yield* client.evaluate(disposition.jevRequest, deadlineAt - dispatchAt).pipe(
-      Effect.timeoutOrElse({
-        duration: deadlineAt - dispatchAt,
-        orElse: () =>
-          Effect.fail(
-            new EntryInferenceError({
+    const dispatched = yield* providerSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          // Re-read the clock immediately before every provider dispatch. The
+          // handoff commit or concurrency queue may have crossed the enclosing lease.
+          const dispatchAt = yield* Clock.currentTimeMillis
+          if (dispatchAt >= expires) return { kind: 'EXPIRED' as const }
+          if (dispatchAt >= deadlineAt)
+            return yield* new EntryInferenceError({
               category: 'DEADLINE',
-              message:
-                deadlineAt < expires
-                  ? 'Entry admission expired during Jev inference'
-                  : 'Original evidence window expired during Jev inference',
+              message: 'Entry admission expired before Jev dispatch',
+            })
+          const inference = yield* client.evaluate(disposition.jevRequest, deadlineAt - dispatchAt).pipe(
+            Effect.timeoutOrElse({
+              duration: deadlineAt - dispatchAt,
+              orElse: () =>
+                Effect.fail(
+                  new EntryInferenceError({
+                    category: 'DEADLINE',
+                    message:
+                      deadlineAt < expires
+                        ? 'Entry admission expired during Jev inference'
+                        : 'Original evidence window expired during Jev inference',
+                  }),
+                ),
             }),
-          ),
-      }),
-      Effect.result,
-    )
+            Effect.result,
+          )
+          return { kind: 'DISPATCHED' as const, dispatchAt, inference }
+        }),
+      )
+      .pipe(
+        Effect.timeoutOrElse({
+          duration: deadlineAt - jevNow,
+          orElse: () =>
+            deadlineAt < expires
+              ? Effect.fail(
+                  new EntryInferenceError({
+                    category: 'DEADLINE',
+                    message: 'Entry admission expired before Jev dispatch',
+                  }),
+                )
+              : Effect.succeed({ kind: 'EXPIRED' as const }),
+        }),
+      )
+    if (dispatched.kind === 'EXPIRED') return yield* completed({ status: 'NOT_DISPATCHED' })
+    const { dispatchAt, inference } = dispatched
     if (Result.isFailure(inference)) {
       const failure = inference.failure
       return yield* completed({

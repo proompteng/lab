@@ -249,7 +249,8 @@ export const summarizeSignalFactorOutcomes = (
       for (const [name, answer] of Object.entries(row.factors.answers)) {
         if (answer.type === 'noul') factors.push([name, bin(answer.noul)])
         else if (answer.type === 'score') factors.push([name, String(Math.floor(answer.score))])
-        else if (answer.type === 'box') factors.push([`${name}.confidence`, bin(answer.confidence)])
+        else if (answer.type === 'box')
+          factors.push([`${name}.confidence`, answer.confidence === null ? 'null' : bin(answer.confidence)])
         else {
           factors.push([name, answer.choice])
         }

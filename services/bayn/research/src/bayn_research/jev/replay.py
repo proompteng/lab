@@ -113,13 +113,15 @@ def decode(request: dict, response: dict) -> dict[str, float]:
         if q["type"] == "noul":
             result[key] = _unit(a["noul"])
             continue
-        confidence = _unit(a["confidence"])
         if q["type"] == "box":
             box = a["box"]
             if _unit(box["left"]) > _unit(box["right"]) or _unit(box["top"]) > _unit(box["bottom"]):
                 raise ValueError("Inverted box")
-            result[key + ".confidence"] = confidence
-        elif q["type"] == "choice":
+            if a["confidence"] is not None:
+                result[key + ".confidence"] = _unit(a["confidence"])
+            continue
+        _unit(a["confidence"])
+        if q["type"] == "choice":
             for label, p in _distribution(a, q["criteria"]).items():
                 result[key + "." + label] = p
         elif q["type"] == "score":
