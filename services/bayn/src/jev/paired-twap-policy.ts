@@ -299,7 +299,7 @@ interface PairState {
   readonly pairIndex: number
   readonly longSymbol: string
   readonly shortSymbol: string
-  readonly entryMinute: number
+  entryMinute: number | null
   totalLongShares: bigint
   totalShortShares: bigint
   totalLongCostMicros: bigint
@@ -448,7 +448,7 @@ export const simulatePairedTwapSession = (
           pairIndex: pairIdx,
           longSymbol,
           shortSymbol,
-          entryMinute: em0,
+          entryMinute: null,
           totalLongShares: 0n,
           totalShortShares: 0n,
           totalLongCostMicros: 0n,
@@ -470,6 +470,7 @@ export const simulatePairedTwapSession = (
       }
 
       const emitPairTrades = (p: PairState, exitMinute: number): void => {
+        const entryMinute = p.entryMinute ?? exitMinute
         const entryL = ceilDiv(p.totalLongCostMicros, p.totalLongShares)
         const entryS = p.totalShortProceedsMicros / p.totalShortShares
         const exitL = p.cumLongExitProceedsMicros / p.cumLongExitShares
@@ -481,7 +482,7 @@ export const simulatePairedTwapSession = (
           pairIndex: p.pairIndex,
           symbol: p.longSymbol,
           side: 'LONG',
-          entryMinute: p.entryMinute,
+          entryMinute,
           exitMinute,
           shares: p.totalLongShares.toString(),
           entryPriceMicros: entryL.toString(),
@@ -495,7 +496,7 @@ export const simulatePairedTwapSession = (
           pairIndex: p.pairIndex,
           symbol: p.shortSymbol,
           side: 'SHORT',
-          entryMinute: p.entryMinute,
+          entryMinute,
           exitMinute,
           shares: p.totalShortShares.toString(),
           entryPriceMicros: entryS.toString(),
@@ -631,6 +632,7 @@ export const simulatePairedTwapSession = (
             if (slL > 0n && slS > 0n) {
               const addCostL = slL * epL
               const addProcS = slS * epS
+              if (p.entryMinute === null) p.entryMinute = m
               p.totalLongShares += slL
               p.totalShortShares += slS
               p.totalLongCostMicros += addCostL

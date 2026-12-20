@@ -449,6 +449,35 @@ describe('paired-twap-policy', () => {
     expect(BigInt(res.receipt.maxNetMicros)).toBeGreaterThanOrEqual(49_990_000n)
   })
 
+  test('records first executed slice minute as entryMinute when initial slice cannot fill', () => {
+    const u = buildSyntheticUniverse(390)
+    // Volume=1 share before minute 12 -> prior-5m 10% cap = 0 at m=12; normal volume at m=12 -> positive cap at m=13.
+    for (const sym of u.symbols) {
+      const map = u.bars.get(sym)!
+      for (let m = 0; m < 12; m += 1) {
+        const b = map.get(m)!
+        map.set(m, { ...b, volume: '1' })
+      }
+    }
+    const res = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: EQ0,
+        sessionLengthMinutes: 390,
+        symbols: u.symbols,
+        priorCloseBySymbolMicros: u.priorClose,
+        triggerBarsBySymbol: u.bars,
+        executionBarsBySymbol: u.bars,
+        policy: {
+          ...v53PairedTwapPolicy,
+          afternoonSleeve: { ...v53PairedTwapPolicy.afternoonSleeve, enabled: false },
+        },
+      }),
+    )
+    expect(res.trades.length).toBeGreaterThan(0)
+    expect(res.trades.every((t) => t.entryMinute === 13 && t.sliceCount === 2)).toBe(true)
+  })
+
   test('fails closed on incomplete risk mark for an open pair', () => {
     const u = buildSyntheticUniverse(390)
     u.bars.get('MSFT')!.delete(21)

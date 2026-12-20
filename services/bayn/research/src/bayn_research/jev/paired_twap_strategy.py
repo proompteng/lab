@@ -341,7 +341,7 @@ def simulate_paired_twap_session(
                 "pairIndex": pair_idx,
                 "longSymbol": longs[pair_idx],
                 "shortSymbol": shorts[pair_idx],
-                "entryMinute": em0,
+                "entryMinute": None,
                 "totalLongShares": 0,
                 "totalShortShares": 0,
                 "totalLongCostMicros": 0,
@@ -364,6 +364,7 @@ def simulate_paired_twap_session(
         ]
 
         def emit_pair_trades(p: dict[str, Any], exit_minute: int) -> None:
+            entry_minute = exit_minute if p["entryMinute"] is None else p["entryMinute"]
             entry_l = ceil_div(p["totalLongCostMicros"], p["totalLongShares"])
             entry_s = p["totalShortProceedsMicros"] // p["totalShortShares"]
             exit_l = p["cumLongExitProceedsMicros"] // p["cumLongExitShares"]
@@ -376,7 +377,7 @@ def simulate_paired_twap_session(
                     "pairIndex": p["pairIndex"],
                     "symbol": p["longSymbol"],
                     "side": "LONG",
-                    "entryMinute": p["entryMinute"],
+                    "entryMinute": entry_minute,
                     "exitMinute": exit_minute,
                     "shares": str(p["totalLongShares"]),
                     "entryPriceMicros": str(entry_l),
@@ -392,7 +393,7 @@ def simulate_paired_twap_session(
                     "pairIndex": p["pairIndex"],
                     "symbol": p["shortSymbol"],
                     "side": "SHORT",
-                    "entryMinute": p["entryMinute"],
+                    "entryMinute": entry_minute,
                     "exitMinute": exit_minute,
                     "shares": str(p["totalShortShares"]),
                     "entryPriceMicros": str(entry_s),
@@ -535,6 +536,8 @@ def simulate_paired_twap_session(
                     if sl_l > 0 and sl_s > 0:
                         add_cost_l = sl_l * ep_l
                         add_proc_s = sl_s * ep_s
+                        if p["entryMinute"] is None:
+                            p["entryMinute"] = m
                         p["totalLongShares"] += sl_l
                         p["totalShortShares"] += sl_s
                         p["totalLongCostMicros"] += add_cost_l
@@ -711,16 +714,54 @@ def build_next_prior_close(
     return {s: iex_bars[s][max(iex_bars[s])][3] for s in symbols if iex_bars.get(s)}
 
 
+def resolve_session_dates(data_dir: Path) -> list[str]:
+    """Require identical IEX and SIP session files (fail closed on missing feed dates)."""
+    iex_dir = data_dir / "iex"
+    sip_dir = data_dir / "sip"
+    iex_dates = {p.stem for p in iex_dir.glob("*.json")}
+    sip_dates = {p.stem for p in sip_dir.glob("*.json")}
+    if iex_dates != sip_dates:
+        only_iex = sorted(iex_dates - sip_dates)
+        only_sip = sorted(sip_dates - iex_dates)
+        raise ValueError(f"Unmatched session files: only_iex={only_iex}, only_sip={only_sip}")
+    return sorted(iex_dates)
+
+
+def resolve_session_length_minutes(
+    date: str,
+    session_lengths: dict[str, int] | None = None,
+) -> int:
+    """Resolve regular vs early-close session length from explicit metadata or NYSE calendar (never bar truncation)."""
+    if session_lengths is not None:
+        if date not in session_lengths:
+            raise ValueError(f"Missing explicit session length metadata for {date}")
+        return session_lengths[date]
+    known_early_closes = {
+        "2026-11-27",
+        "2026-12-24",
+        "2027-11-26",
+        "2028-07-03",
+        "2028-11-24",
+    }
+    return 210 if date in known_early_closes else 390
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run paired-TWAP Jev strategy on an iex/sip bar bundle")
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--equity-usd", type=float, default=92_905.77)
     parser.add_argument("--gross-bps", type=int, default=18_000)
+    parser.add_argument("--session-lengths-json", type=Path, required=False)
     args = parser.parse_args()
 
     iex_dir = args.data_dir / "iex"
     sip_dir = args.data_dir / "sip"
-    dates = sorted({p.stem for p in iex_dir.glob("*.json")} & {p.stem for p in sip_dir.glob("*.json")})
+    dates = resolve_session_dates(args.data_dir)
+    session_lengths = (
+        {k: int(v) for k, v in json.loads(args.session_lengths_json.read_text()).items()}
+        if args.session_lengths_json is not None
+        else None
+    )
     policy = JevPairedTwapPolicy(max_gross_weight_bps=args.gross_bps)
     eq_micros = round(args.equity_usd * MICROS)
     prev_close: dict[str, int] = {}
@@ -732,8 +773,7 @@ def main() -> int:
         symbols = sorted(set(raw_iex) & set(raw_sip))
         iex_bars = {s: _parse_bars(raw_iex[s]) for s in symbols}
         sip_bars = {s: _parse_bars(raw_sip[s]) for s in symbols}
-        max_m = max((max(b) for b in sip_bars.values() if b), default=0)
-        sess_len = 210 if max_m < 250 else 390
+        sess_len = resolve_session_length_minutes(d, session_lengths)
         res = simulate_paired_twap_session(
             date=d,
             opening_equity_micros=eq_micros,

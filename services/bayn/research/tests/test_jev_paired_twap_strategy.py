@@ -384,3 +384,41 @@ def test_build_next_prior_close_expires_missing_symbols() -> None:
     assert nxt == {"AAPL": 200 * MICROS}
     assert "NVDA" not in nxt
     assert "MSFT" not in nxt
+
+
+def test_entry_minute_records_first_executed_slice_and_strict_dates_calendar(tmp_path: Path) -> None:
+    from bayn_research.jev.paired_twap_strategy import resolve_session_dates, resolve_session_length_minutes
+
+    symbols, pc, bars = _build_synthetic_universe(390)
+    for sym in symbols:
+        for m in range(12):
+            o, h, lo, c, _ = bars[sym][m]
+            bars[sym][m] = (o, h, lo, c, 1)
+    res = simulate_paired_twap_session(
+        date="2026-10-15",
+        opening_equity_micros=EQ0,
+        session_length_minutes=390,
+        symbols=symbols,
+        prior_close_by_symbol_micros=pc,
+        trigger_bars_by_symbol=bars,
+        execution_bars_by_symbol=bars,
+    )
+    am = [t for t in res["trades"] if t["sleeve"] == "MORNING_GAP_CONTINUATION"]
+    assert len(am) > 0
+    assert all(t["entryMinute"] == 13 and t["sliceCount"] == 2 for t in am)
+
+    # Unmatched session files must fail closed
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sip").mkdir()
+    (tmp_path / "iex" / "2026-10-13.json").write_text("{}")
+    (tmp_path / "sip" / "2026-10-13.json").write_text("{}")
+    (tmp_path / "iex" / "2026-10-14.json").write_text("{}")
+    with pytest.raises(ValueError, match="Unmatched session files"):
+        resolve_session_dates(tmp_path)
+
+    # Calendar / explicit metadata determines session length (never bar truncation)
+    assert resolve_session_length_minutes("2026-11-27") == 210
+    assert resolve_session_length_minutes("2026-10-15") == 390
+    assert resolve_session_length_minutes("2026-10-15", {"2026-10-15": 210}) == 210
+    with pytest.raises(ValueError, match="Missing explicit session length metadata"):
+        resolve_session_length_minutes("2026-10-16", {"2026-10-15": 210})
