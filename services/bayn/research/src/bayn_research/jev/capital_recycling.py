@@ -418,11 +418,27 @@ def load_jevdata_sessions(
 
 def _prev_day_range_bps(prev_tape: SessionTape) -> np.ndarray:
     prev_c = prev_tape.iex_close_ffill[:, -1]
-    prev_hi = np.nanmax(prev_tape.iex[:, :, 1], axis=1)
-    prev_lo = np.nanmin(prev_tape.iex[:, :, 2], axis=1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        rng = np.where(np.isfinite(prev_c) & (prev_c > 0.0), (prev_hi - prev_lo) / prev_c * 1e4, 250.0)
-    return np.nan_to_num(rng, nan=250.0)
+    hi_bars = prev_tape.iex[:, :, 1]
+    lo_bars = prev_tape.iex[:, :, 2]
+    rng = np.full(len(V52_SYMBOLS), np.nan, dtype=np.float64)
+    for idx in STOCK_IDX:
+        pc = float(prev_c[idx])
+        if not (np.isfinite(pc) and pc > 0.0):
+            continue
+        valid_hi = hi_bars[idx][np.isfinite(hi_bars[idx])]
+        valid_lo = lo_bars[idx][np.isfinite(lo_bars[idx])]
+        if valid_hi.size == 0 or valid_lo.size == 0:
+            raise ValueError(
+                f"Invalid prior-session range for {V52_SYMBOLS[idx]} on {prev_tape.date}: missing high/low bars"
+            )
+        hi = float(valid_hi.max())
+        lo = float(valid_lo.min())
+        if not (lo > 0.0 and hi >= lo):
+            raise ValueError(
+                f"Invalid prior-session range for {V52_SYMBOLS[idx]} on {prev_tape.date}: high={hi}, low={lo}"
+            )
+        rng[idx] = (hi - lo) / pc * 1e4
+    return rng
 
 
 def _cap_with_abs(weight_cap: float, abs_cap: float | None) -> float:
@@ -564,6 +580,8 @@ def simulate_session(
             if shares <= 0:
                 continue
             notional = shares * ent_px
+            if not np.isfinite(prev_rng_bps[idx]):
+                raise ValueError(f"Missing prior-session range for {V52_SYMBOLS[idx]} on {prev_tape.date}")
             sb = float(np.clip(risk.vol_stop_mult * prev_rng_bps[idx], risk.min_stop_bps, risk.max_stop_bps))
             stop_px = ent_px * (1.0 - sb / 1e4) if side_sign == 1 else ent_px * (1.0 + sb / 1e4)
             open_pos.append(
@@ -805,6 +823,13 @@ def run_signal_stream_replacement_replay(
     replacement: ReplacementPolicy | None = None,
 ) -> SignalReplaySummary:
     """Replay real historical Jev ``signals.json`` proposals with slot reuse & opportunity-cost replacement."""
+    if entry_mode not in ("quote_500ms", "next_open"):
+        raise ValueError("entry_mode must be 'quote_500ms' or 'next_open'")
+    if allow_replace and entry_mode == "quote_500ms":
+        raise ValueError(
+            "Opportunity-cost replacement requires bar-synchronized entry_mode='next_open'; "
+            "1-minute OHLC bars cannot price intrabar incumbent liquidations in 'quote_500ms' mode"
+        )
     base = Path(data_dir)
     with (base / "signals.json").open() as f:
         all_signals = json.load(f)
@@ -943,7 +968,7 @@ def run_signal_stream_replacement_replay(
                 t_q = tmin + float(q[0]) / 60_000.0
                 decision_m = math.floor(t_q)
                 completed_m = decision_m - 1
-                evict_bar_m = decision_m + 1
+                evict_bar_m = decision_m
                 first_monitor_m = decision_m + 1
                 b = bars.get(str(decision_m))
                 if b is None or b[4] <= 0:

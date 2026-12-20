@@ -266,8 +266,10 @@ def test_load_jevdata_and_signal_replay_synthetic(tmp_path: Path) -> None:
     assert has_seed is True and len(tapes) == 2
     summary = run_multiwave_backtest(tapes, V52_TWO_WAVE_RECYCLED_POLICY, ExecutionConfig())
     assert summary.n_sessions == 1
-    rep = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms")
+    rep = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=False, entry_mode="quote_500ms")
     assert rep.n_dates == 1 and rep.n_trades == 1
+    rep_next = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=True, entry_mode="next_open")
+    assert rep_next.n_dates == 1 and rep_next.n_trades == 1
 
 
 def test_delay_mark_to_market_overlapping_cluster_short_fee_and_drawdown() -> None:
@@ -340,9 +342,9 @@ def test_signal_replacement_uses_candidate_fill_price(tmp_path: Path) -> None:
     (tmp_path / "iex").mkdir()
     (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [93000.0, 0.0]}))
     day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 10000] for m in range(390)} for sym in V52_SYMBOLS}
-    # Second candidate fills at 101.40 while effective target is 101.50 (~9.86 bps remaining < incumbent 100 bps).
+    # Second candidate enters at bar 20 open (101.40) vs eff_tgt 101.50 (~9.86 bps < incumbent 100 bps).
     day_obj["AMD"]["20"] = [101.40, 101.45, 101.35, 101.40, 10000]
-    day_obj["NVDA"]["18"] = [99.80, 99.90, 99.75, 99.80, 10000]
+    day_obj["NVDA"]["19"] = [99.80, 99.90, 99.75, 99.80, 10000]
     (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
     (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
     sigs = [
@@ -400,7 +402,9 @@ def test_signal_replacement_uses_candidate_fill_price(tmp_path: Path) -> None:
         ],
     ]
     (tmp_path / "signals.json").write_text(json.dumps(sigs))
-    rep = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms")
+    rep = run_signal_stream_replacement_replay(
+        tmp_path, max_slots=1, allow_replace=True, entry_mode="next_open", slip_bps=0.0
+    )
     assert rep.replacements == 0
 
 
@@ -471,8 +475,8 @@ def test_last_mark_halt_cancels_pending_shared_part_and_preflight_size(tmp_path:
     (tmp_path / "iex").mkdir()
     (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [1000.0, 0.0]}))
     day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 10000] for m in range(390)} for sym in V52_SYMBOLS}
-    day_obj["NVDA"]["18"] = [99.8, 99.9, 99.7, 99.8, 10000]
-    day_obj["AMD"]["19"] = [600.0, 601.0, 599.0, 600.0, 10000]
+    day_obj["NVDA"]["19"] = [99.8, 99.9, 99.7, 99.8, 10000]
+    day_obj["AMD"]["20"] = [600.0, 601.0, 599.0, 600.0, 10000]
     (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
     (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
     sigs = [
@@ -525,7 +529,7 @@ def test_last_mark_halt_cancels_pending_shared_part_and_preflight_size(tmp_path:
     ]
     (tmp_path / "signals.json").write_text(json.dumps(sigs))
     rep_unaff = run_signal_stream_replacement_replay(
-        tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms"
+        tmp_path, max_slots=1, allow_replace=True, entry_mode="next_open", slip_bps=0.0
     )
     assert rep_unaff.replacements == 0
     assert rep_unaff.n_trades == 1
@@ -693,4 +697,105 @@ def test_quote_500ms_does_not_peek_into_signal_minute_bar(tmp_path: Path) -> Non
     )
     rep_next = run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=False, entry_mode="next_open")
     assert rep_quote.n_trades == 1
+    assert rep_next.n_trades == 2
+
+
+def test_invalid_prev_range_and_quote_500ms_replacement_fail_closed(tmp_path: Path) -> None:
+    curr = _make_tape("2026-10-15", base_price=100.0)
+    _set_symbol_price(curr, "COHR", 102.0)
+    policy = CapitalRecyclingPolicy(
+        "bayn.jev-capital-recycling-policy.v1",
+        "range_check",
+        (WaveSpec("W1", "FOLLOW_MOVE", (15,), 60, 50.0),),
+        RiskEnvelope(),
+        ReplacementPolicy(),
+    )
+    idx = SYM_IDX["COHR"]
+
+    # 1) Missing (NaN) prior high/low bars fail closed.
+    prev_nan = _make_tape("2026-10-14", base_price=100.0)
+    prev_nan.iex[idx, :, 1] = np.nan
+    prev_nan.iex[idx, :, 2] = np.nan
+    with pytest.raises(ValueError, match="Invalid prior-session range"):
+        simulate_session(policy, prev_nan, curr, ExecutionConfig(slip_bps_per_side=0.0))
+
+    # 2) Non-positive prior low fails closed.
+    prev_zero = _make_tape("2026-10-14", base_price=100.0)
+    prev_zero.iex[idx, 5, 2] = 0.0
+    with pytest.raises(ValueError, match="Invalid prior-session range"):
+        simulate_session(policy, prev_zero, curr, ExecutionConfig(slip_bps_per_side=0.0))
+
+    # 3) Inverted prior high < low fails closed.
+    prev_inv = _make_tape("2026-10-14", base_price=100.0)
+    prev_inv.iex[idx, :, 1] = 99.0
+    prev_inv.iex[idx, :, 2] = 101.0
+    with pytest.raises(ValueError, match="Invalid prior-session range"):
+        simulate_session(policy, prev_inv, curr, ExecutionConfig(slip_bps_per_side=0.0))
+
+    # 4) quote_500ms disallows mid-bar replacement eviction.
+    (tmp_path / "sip").mkdir()
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [93000.0, 0.0]}))
+    day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 10000] for m in range(390)} for sym in V52_SYMBOLS}
+    # In next_open mode, incumbent NVDA hits its stop (99.0) during bar 19 (completed_m) before AMD arrives at bar 20.
+    day_obj["NVDA"]["19"] = [99.8, 99.9, 98.5, 99.2, 10000]
+    (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    sigs = [
+        [
+            "2026-11-03",
+            10.2,
+            "NVDA",
+            1,
+            "BASE_BREAKOUT",
+            100.0,
+            99.0,
+            101.0,
+            1.0,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            101.0,
+            100.0,
+            93000.0,
+            93000.0,
+            [[100, 99.9, 100.0, 500, 500], [250, 99.9, 100.0, 500, 500], [500, 99.9, 100.0, 500, 500], None, None],
+        ],
+        [
+            "2026-11-03",
+            19.2,
+            "AMD",
+            1,
+            "BASE_BREAKOUT",
+            100.0,
+            99.0,
+            101.0,
+            1.0,
+            0,
+            0.8,
+            0.8,
+            "UNKNOWN",
+            1.0,
+            0.0,
+            "v44",
+            101.0,
+            100.0,
+            93000.0,
+            93000.0,
+            [[100, 99.9, 100.0, 500, 500], [250, 99.9, 100.0, 500, 500], [500, 99.9, 100.0, 500, 500], None, None],
+        ],
+    ]
+    (tmp_path / "signals.json").write_text(json.dumps(sigs))
+    with pytest.raises(ValueError, match="entry_mode='next_open'"):
+        run_signal_stream_replacement_replay(tmp_path, max_slots=1, allow_replace=True, entry_mode="quote_500ms")
+
+    # 5) In next_open mode, NVDA closes on STOP in bar 19 before AMD enters at bar 20 (no replacement needed).
+    rep_next = run_signal_stream_replacement_replay(
+        tmp_path, max_slots=1, allow_replace=True, entry_mode="next_open", slip_bps=0.0
+    )
+    assert rep_next.replacements == 0
     assert rep_next.n_trades == 2

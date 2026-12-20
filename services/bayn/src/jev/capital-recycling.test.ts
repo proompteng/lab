@@ -132,6 +132,20 @@ describe('Jev capital recycling policy', () => {
     expect(computeCausalVolCalibratedStopBps(112_000_000n, 100_000_000n, 100_000_000n, env)).toBe(500)
     expect(computeProtectiveStopPriceMicros('LONG', 100_000_000n, 200)).toBe(98_000_000n)
     expect(computeProtectiveStopPriceMicros('SHORT', 100_000_000n, 200)).toBe(102_000_000n)
+    expect(() => computeCausalVolCalibratedStopBps(103_000_000n, 100_000_000n, 0n, env)).toThrow(RangeError)
+    expect(() => computeCausalVolCalibratedStopBps(103_000_000n, 0n, 100_000_000n, env)).toThrow(RangeError)
+    expect(() => computeCausalVolCalibratedStopBps(99_000_000n, 100_000_000n, 100_000_000n, env)).toThrow(RangeError)
+    const badSession: RecyclingSessionInput = {
+      sessionDate: '2026-10-15',
+      sessionLengthMinutes: 390,
+      openingEquityMicros: 93_000n * USD,
+      symbols: [makeSym('COHR', 100, 99, 101, buildLinearBars(0, 389, 102, 104))],
+    }
+    expect(() =>
+      simulateMultiWaveCapitalRecyclingSession(v52TwoWaveCapitalRecyclingPolicy, badSession, {
+        slippageBpsPerSide: 2,
+      }),
+    ).toThrow(RangeError)
   })
 
   test('caps TAF fee at $8.30 on large share counts', () => {

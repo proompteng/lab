@@ -265,7 +265,9 @@ export const computeCausalVolCalibratedStopBps = (
   envelope: Pick<CapitalRecyclingRiskEnvelope, 'volStopMultiplierBps' | 'minStopBps' | 'maxStopBps'>,
 ): number => {
   if (prevDayCloseMicros <= 0n || prevDayHighMicros < prevDayLowMicros || prevDayLowMicros <= 0n) {
-    return Math.min(envelope.maxStopBps, Math.max(envelope.minStopBps, 250))
+    throw new RangeError(
+      'Invalid prior-session range: require prevDayCloseMicros > 0 and prevDayHighMicros >= prevDayLowMicros > 0',
+    )
   }
   const rawRangeBps = ((prevDayHighMicros - prevDayLowMicros) * BPS) / prevDayCloseMicros
   const scaledBps = (rawRangeBps * BigInt(envelope.volStopMultiplierBps)) / BPS
@@ -504,6 +506,14 @@ export const simulateMultiWaveCapitalRecyclingSession = (
   const symbolByName = new Map<string, SymbolSessionInput>()
   const iexCloseCaches = new Map<string, Map<number, bigint>>()
   for (const symInput of session.symbols) {
+    if (
+      symInput.prevDayCloseMicros > 0n &&
+      (symInput.prevDayLowMicros <= 0n || symInput.prevDayHighMicros < symInput.prevDayLowMicros)
+    ) {
+      throw new RangeError(
+        `Invalid prior-session range for ${symInput.symbol}: require prevDayHighMicros >= prevDayLowMicros > 0`,
+      )
+    }
     symbolByName.set(symInput.symbol, symInput)
     iexCloseCaches.set(symInput.symbol, new Map())
   }
