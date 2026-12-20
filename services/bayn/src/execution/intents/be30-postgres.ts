@@ -21,13 +21,13 @@ export const checkBe30Command = (sql: PgClient.PgClient, command: Be30Command, p
         WHERE i.intent_id=${command.intentId} AND i.account_id=${command.accountId}
           AND i.cycle_id=${command.cycleId} AND i.authority_generation_hash=${command.authorityGenerationHash}
           AND a.maximum='PAPER' AND a.effective='PAPER' AND a.kill_state='CLEAR' AND a.reason IS NULL
-          AND g.account_id=i.account_id AND g.strategy_name='jev' AND g.strategy_parameter_schema_version='bayn.jev.protocol.v47'
+          AND g.account_id=i.account_id AND g.strategy_name='jev' AND g.strategy_parameter_schema_version IN ('bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54')
           AND g.strategy_protocol_hash=c.strategy_protocol_hash AND c.state='ACTIVE'
           AND (i.state='TERMINAL' AND i.terminal_outcome='FILLED' OR
             (i.state='ACKNOWLEDGED' AND i.protection->>'_tag' IN ('Oco','EquityShortOco')))
           AND d.decision_hash=${command.entryDecisionHash}
           AND d.document #>> '{strategyDecision,schemaVersion}'='bayn.jev-entry-target.v7'
-          AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}'='bayn.jev.protocol.v47'
+          AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}'=g.strategy_parameter_schema_version
           AND i.symbol=${snapshot.symbol} AND i.quantity_atoms=${snapshot.entry.filledQuantityAtoms.toString()}::numeric
           AND i.protection->>'_tag' = ANY(${snapshot.side === 'LONG' ? ['Bracket', 'Oco'] : ['EquityShortBracket', 'EquityShortOco']}::text[])
           AND i.protection->>'stopPriceMicros'=${protection.stopPriceMicros.toString()}

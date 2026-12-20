@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 
 const kubeRouterImage =
-  'docker.io/cloudnativelabs/kube-router@sha256:e1da38f71e2f1521e7a74c5cdaa511fdee9d2ee76972b25c9b5785b030b96fe4'
+  'docker.io/cloudnativelabs/kube-router@sha256:42e2ba1d1b112c472d7762086967a03c8cb64491ca5fcaa84611d6599d3bd23b'
 const kubectlImage = 'docker.io/bitnami/kubectl@sha256:a67b11e95e953f550f020a41970185ccc5f83d78b86b8c575d02c904aa0f9cd7'
 const trafficNeutralSafetyNamespaces = [
   'agents',
@@ -30,7 +30,7 @@ const agentsSafetySelector = {
 const retiredSafetyNamespace = 'bayn'
 const safetyNamespaces = [...trafficNeutralSafetyNamespaces, retiredSafetyNamespace]
 const enforcedNamespaces = ['hermes']
-const optionalReviewedNamespaces = ['glitchtip', 'jangar']
+const optionalReviewedNamespaces = ['glitchtip', 'jangar', 'openresearch', 'traefik']
 const retiredSafetySelector = {
   'network-policy.proompteng.ai/retired-rollout-policy': retiredSafetyNamespace,
 }
@@ -41,6 +41,7 @@ export const productionPaths = {
   rbac: 'argocd/applications/kube-router/rbac.yaml',
   safetyPolicies: 'argocd/applications/kube-router/safety-policies.yaml',
   preflightHook: 'argocd/applications/kube-router/preflight-hook.yaml',
+  atuinPolicies: 'argocd/applications/agents/atuin/server.yaml',
   buzzPolicies: 'argocd/applications/buzz/networkpolicy.yaml',
   devboxPolicies: 'argocd/applications/devbox/network-policy.yaml',
   froussardPolicies: 'argocd/applications/froussard/approval-networkpolicy.yaml',
@@ -49,6 +50,8 @@ export const productionPaths = {
   kargoSmokePolicies: 'argocd/applications/kargo/smoke-access.yaml',
   keycloakPolicies: 'argocd/applications/keycloak/network-policy.yaml',
   ofzPolicies: 'argocd/applications/ofz/control-plane/network-policy.yaml',
+  researchPolicies: 'argocd/applications/agents/openresearch/access/networkpolicy.yaml',
+  traefikPolicies: 'argocd/applications/traefik/openresearch.yaml',
   opencodePolicies: 'argocd/applications/opencode/networkpolicy.yaml',
   opencodeResearchPolicies: 'argocd/applications/opencode/research.yaml',
   paperlessPolicies: 'argocd/applications/paperless/network.yaml',
@@ -57,6 +60,7 @@ export const productionPaths = {
   proomptengPolicies: 'argocd/applications/proompteng/network-policy.yaml',
   platformAdminPolicies: 'argocd/applications/proompteng/admin-network-policy.yaml',
   restatePolicies: 'argocd/applications/restate/networkpolicy.yaml',
+  saigakPolicies: 'argocd/applications/saigak/networkpolicy.yaml',
   cassandra311Policies: 'argocd/applications/temporal/upgrade/cassandra-31119-backup.yaml',
   cassandra411Policies: 'argocd/applications/temporal/upgrade/cassandra-4112-backup.yaml',
   cassandra411v2Policies: 'argocd/applications/temporal/upgrade/cassandra-4112-v2-backup.yaml',
@@ -85,6 +89,7 @@ export const productionPaths = {
 } as const
 
 export const reviewedPolicySources = {
+  atuin: ['atuinPolicies'],
   buzz: ['buzzPolicies', 'kargoSmokePolicies'],
   'codex-devbox': ['devboxPolicies', 'kargoSmokePolicies'],
   froussard: ['froussardPolicies'],
@@ -94,10 +99,12 @@ export const reviewedPolicySources = {
   observability: ['grafanaRehearsalPolicies'],
   ofz: ['ofzPolicies'],
   opencode: ['opencodePolicies', 'opencodeResearchPolicies', 'kargoSmokePolicies'],
+  openresearch: ['researchPolicies'],
   paperless: ['paperlessPolicies'],
   pelican: ['pelicanPolicies'],
   proompteng: ['proomptengPolicies', 'platformAdminPolicies', 'kargoSmokePolicies'],
   restate: ['restatePolicies', 'kargoSmokePolicies', 'tengriReaderPolicies'],
+  saigak: ['saigakPolicies'],
   temporal: [
     'cassandra311Policies',
     'cassandra411Policies',
@@ -106,12 +113,12 @@ export const reviewedPolicySources = {
     'cassandra509Policies',
     'elasticRehearsalPolicies',
   ],
+  traefik: ['traefikPolicies'],
 } as const
 
-// These namespaces combine policies rendered by a pinned Helm chart or owned by an external repository.
+// These namespaces combine policies rendered by a pinned Helm chart.
 const renderedPolicyHashes = {
   'rook-ceph': '72ec16072dbec52057f238d5cdb5b7639465636dbd575ee4dc5a924abdee9732',
-  stash: '8564654c8298dd42db2da5af776b925a6a146bdc05a303e87d26cd1caa89de54',
 }
 
 export type ProductionPath = keyof typeof productionPaths
@@ -233,7 +240,7 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     failures.push(`${productionPaths.daemonSet}: DaemonSet must run in kube-system`)
   }
   if (container?.image !== kubeRouterImage) {
-    failures.push(`${productionPaths.daemonSet}: kube-router must use the immutable multi-architecture v2.12.0 index`)
+    failures.push(`${productionPaths.daemonSet}: kube-router must use the immutable multi-architecture v2.12.1 index`)
   }
   if (JSON.stringify(args) !== JSON.stringify(requiredArgs)) {
     failures.push(`${productionPaths.daemonSet}: controller flags must select firewall-only Flannel coexistence`)
@@ -377,9 +384,11 @@ export function validateProductionContent(files: ProductionFiles): string[] {
     `printf '%s\\n' ${requiredReviewedNamespaces}\n`,
     `${reviewedNamespaces.join('|')})`,
     'if [[ "$actual_reviewed_policy_hash" != "$expected_reviewed_policy_hash" ]]',
+    'network-policy\\.proompteng\\.ai/externally-managed',
   ])
   requireTerms(failures, productionPaths.coverageProbe, files.coverageProbe, [
     `printf '%s\\n' hermes ${requiredReviewedNamespaces}\n`,
+    'network-policy\\.proompteng\\.ai/externally-managed',
   ])
   for (const key of ['preflightHook', 'coverageProbe'] as const) {
     const script = files[key].replace(/^[ \t]+/gm, '')
@@ -480,8 +489,8 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   forbidTerms(failures, productionPaths.cleanupDaemonSet, files.cleanupDaemonSet, ['--cleanup-config'])
   requireTerms(failures, productionPaths.readme, files.readme, [
     'manual Argo CD application',
-    'amd64: `sha256:29034446e59a9e984a8a720c03f2ba1ce4e61ebb938d1a88c8f40b08bdb06c78`',
-    'arm64: `sha256:c9b534a88b5a09abe452ba5a20d528e106c640416de95f4e9b6cc308fd24c54a`',
+    'amd64: `sha256:136cbadf90cb0114d8b929dbc9c8cc5538dc4d974d43cf4bdb792e49acd255be`',
+    'arm64: `sha256:bc0534aec8ec0a70019df12dfd8f56265b1f05ee8bd8119c60f9ffe9a3cdf874`',
     'Prune=false',
   ])
 
@@ -558,7 +567,7 @@ export function validateProductionContent(files: ProductionFiles): string[] {
   }
   requireTerms(failures, productionPaths.runbook, files.runbook, [
     'kubectl -n kube-system rollout status daemonset/kube-router',
-    'kube_router_index_digest=sha256:e1da38f71e2f1521e7a74c5cdaa511fdee9d2ee76972b25c9b5785b030b96fe4',
+    'kube_router_index_digest=sha256:42e2ba1d1b112c472d7762086967a03c8cb64491ca5fcaa84611d6599d3bd23b',
     'pod_rows=$(',
     'if [ "$pod_count" -ne "$desired" ]; then',
     "while IFS=$'\\t' read -r pod node pod_ready restart_count image_id",

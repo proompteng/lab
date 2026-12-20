@@ -44,6 +44,7 @@ const resolveEmbeddingDefaults = (apiBaseUrl: string) => {
 
 export type EmbeddingConfig = {
   apiBaseUrl: string
+  interactiveApiBaseUrl: string
   apiKey: string | null
   model: string
   dimension: number
@@ -60,9 +61,11 @@ export const resolveEmbeddingConfig = (env: EnvSource = process.env): EmbeddingC
     normalizeNonEmpty(env.OPENAI_API_BASE_URL) ??
     normalizeNonEmpty(env.OPENAI_API_BASE)
   const apiBaseUrl = explicitBaseUrl ?? DEFAULT_OPENAI_API_BASE_URL
+  const interactiveApiBaseUrl = normalizeNonEmpty(env.OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL) ?? apiBaseUrl
   const defaults = resolveEmbeddingDefaults(apiBaseUrl)
   return {
     apiBaseUrl,
+    interactiveApiBaseUrl,
     apiKey: normalizeNonEmpty(env.OPENAI_API_KEY),
     model: normalizeNonEmpty(env.OPENAI_EMBEDDING_MODEL) ?? defaults.model,
     dimension: parsePositiveInt('OPENAI_EMBEDDING_DIMENSION', env.OPENAI_EMBEDDING_DIMENSION, defaults.dimension),

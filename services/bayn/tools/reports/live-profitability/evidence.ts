@@ -30,25 +30,41 @@ const Feed = Schema.Literals(['iex', 'sip'])
 
 const Calendar = Schema.Struct({ openAt: At, closeAt: At })
 const jevSleeves = {
+  'bayn.jev.protocol.v38': 'JEV_V38',
+  'bayn.jev.protocol.v39': 'JEV_V39',
+  'bayn.jev.protocol.v40': 'JEV_V40',
+  'bayn.jev.protocol.v41': 'JEV_V41',
+  'bayn.jev.protocol.v42': 'JEV_V42',
+  'bayn.jev.protocol.v43': 'JEV_V43',
   'bayn.jev.protocol.v44': 'JEV_V44',
   'bayn.jev.protocol.v45': 'JEV_V45',
   'bayn.jev.protocol.v46': 'JEV_V46',
   'bayn.jev.protocol.v47': 'JEV_V47',
+  'bayn.jev.protocol.v49': 'JEV_V49',
+  'bayn.jev.protocol.v50': 'JEV_V50',
+  'bayn.jev.protocol.v51': 'JEV_V51',
+  'bayn.jev.protocol.v52': 'JEV_V52',
+  'bayn.jev.protocol.v53': 'JEV_V53',
+  'bayn.jev.protocol.v54': 'JEV_V54',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
+const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
+export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
 
+export const AuditEntrySleeve = Schema.Union([
+  Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
+  Schema.Enum(jevSleeves),
+])
 const Entry = Schema.Struct({
   id: Id,
-  sleeve: Schema.Union([
-    Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
-    Schema.Enum(jevSleeves),
-  ]),
+  sleeve: AuditEntrySleeve,
   symbol: SymbolSchema,
   side: Side,
   quantityAtoms: Positive,
   signalMicros: Price,
   referenceMicros: Price,
+  planEntryLimitMicros: Schema.optionalKey(Price),
   holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
 })
 const Order = Schema.Struct({

@@ -18,6 +18,7 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { sourceTimestamp } from '../broker/observations'
 import type { AutonomousCycle } from '../cycle/model'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
+import { v51Be30Config } from '../execution/be30'
 import { reconcileBe30 } from '../execution/be30-reconciliation'
 import { makeBrokerStateCache } from '../execution/broker-state-cache'
 import {
@@ -34,6 +35,7 @@ import { makeExecutionProgram } from '../execution/runtime-program'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
 import { JevPositionStore, type JevManagedPortfolio } from '../jev/portfolio'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { advancePositionProtection } from '../observe-composition/position-protection-interpreter'
 import type { ReconciliationPassResult } from '../reconciler'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
@@ -289,7 +291,8 @@ export const verifyBe30Dispatch = ({
         currentUtcInstant,
       }),
     )
-    const advance = (observed: ReconciliationPassResult) =>
+    let excursions = 0
+    const advance = (observed: ReconciliationPassResult, executionProgram = program) =>
       advancePositionProtection({
         input: {
           accountId,
@@ -300,8 +303,9 @@ export const verifyBe30Dispatch = ({
           intradayMarketData: {
             check: Effect.void,
             verifyReference: fixtureStreamingReference,
-            loadSnapshot: (query) =>
-              Effect.succeed(
+            loadSnapshot: (query) => {
+              if (query.purpose === IntradaySnapshotPurpose.ProtectionExcursion) excursions++
+              return Effect.succeed(
                 streamingFixtureFromRaw(
                   makeIntradayMomentumTestSnapshot(
                     fixture.protocol,
@@ -310,7 +314,8 @@ export const verifyBe30Dispatch = ({
                   ),
                   query,
                 ).snapshot,
-              ),
+              )
+            },
           },
         },
         cycle,
@@ -318,13 +323,24 @@ export const verifyBe30Dispatch = ({
         protocol: fixture.protocol,
         policy,
         reconciliation: observed,
-        capability: { _tag: 'Mutation', executionProgram: program },
+        capability: { _tag: 'Mutation', executionProgram },
         closeDue: false,
         closeExpiresAt: cycle.window.executionCloseAt,
       })
     const bindings = () =>
       readIntentBindings(sql, accountId).pipe(Effect.map((rows) => rows.find((row) => row.intentId === intentId)?.be30))
     expect(yield* bindings()).toBeUndefined()
+    const minuteStart = Math.floor(Date.parse(at) / 60_000) * 60_000
+    for (const timestamp of [minuteStart - 1, Date.parse(at) + 1]) {
+      const parent = { value: nested, evidence: { ...evidence, observedAt: new Date(timestamp).toISOString() } }
+      expect(yield* advance({ ...facts, protectionGroups: [{ ...group, parent }] })).toMatchObject({
+        _tag: 'Step',
+        step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' },
+      })
+      expect(excursions).toBe(0)
+      expect(patches).toHaveLength(0)
+      expect(yield* bindings()).toBeUndefined()
+    }
     const writer = yield* WriterFence
     for (const result of [
       yield* Effect.result(sql.withTransaction(advance(facts))),
@@ -337,10 +353,29 @@ export const verifyBe30Dispatch = ({
     }
     expect(patches).toHaveLength(0)
     expect(yield* bindings()).toBeUndefined()
+    for (const override of ['config', 'command']) {
+      const result = yield* Effect.result(
+        advance(facts, {
+          ...program,
+          ratchetProtectionStopOrder: (input) => {
+            if (!input.be30 || !program.ratchetProtectionStopOrder) throw new Error('Expected BE30 transmission')
+            return program.ratchetProtectionStopOrder(
+              override === 'config'
+                ? { ...input, config: v51Be30Config }
+                : { ...input, be30: { ...input.be30, limitSlippageBps: v51Be30Config.limitSlippageBps } },
+            )
+          },
+        }),
+      )
+      expect(result._tag).toBe('Failure')
+      expect(patches).toHaveLength(0)
+      expect(yield* bindings()).toBeUndefined()
+    }
     expect(yield* advance(facts)).toMatchObject({
       _tag: 'PostMutationReconciliation',
       logContext: { mutationAction: 'REPLACE_STOP' },
     })
+    expect(excursions).toBeGreaterThan(0)
     const command = yield* bindings()
     if (command === undefined) throw new Error('Missing BE30 reservation')
     expect(command.stopPriceMicros).toBe(short ? '101940000' : '100050000')

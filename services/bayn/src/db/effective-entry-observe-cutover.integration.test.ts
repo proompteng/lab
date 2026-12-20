@@ -15,13 +15,23 @@ import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_set
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
 import {
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV54Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
 } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
@@ -598,8 +608,38 @@ const protocolCutovers = [
   {
     migrationId: 244,
     predecessor: retainedJevProtocolV46Document,
-    successor: defaultJevProtocolDocument,
+    successor: retainedJevProtocolV47Document,
     cutover: v47ProtocolCutover,
+  },
+  {
+    migrationId: 248,
+    predecessor: retainedJevProtocolV47Document,
+    successor: retainedJevProtocolV49Document,
+    cutover: v49ProtocolCutover,
+  },
+  {
+    migrationId: 250,
+    predecessor: retainedJevProtocolV49Document,
+    successor: defaultJevProtocolDocument,
+    cutover: v50ProtocolCutover,
+  },
+  {
+    migrationId: 253,
+    predecessor: defaultJevProtocolDocument,
+    successor: candidateJevProtocolV52Document,
+    cutover: v52ProtocolCutover,
+  },
+  {
+    migrationId: 254,
+    predecessor: candidateJevProtocolV52Document,
+    successor: candidateJevProtocolV53Document,
+    cutover: v53ProtocolCutover,
+  },
+  {
+    migrationId: 255,
+    predecessor: candidateJevProtocolV53Document,
+    successor: candidateJevProtocolV54Document,
+    cutover: v54ProtocolCutover,
   },
 ] as const
 

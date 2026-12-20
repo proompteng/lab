@@ -16,7 +16,11 @@ import {
   repeatedMomentumStrategyIdentity,
 } from '../strategy/repeated-momentum/policy'
 import { Sha256Schema } from '../schemas'
-import { makeIntradayAlphaPolicy, makePureEtfPolicy } from '../strategy/intraday-alpha/policy'
+import {
+  makeIntradayAlphaPolicy,
+  makeIntradayAlphaV4Policy,
+  makePureEtfPolicy,
+} from '../strategy/intraday-alpha/policy'
 import {
   makeResearchStrategyBinding,
   ResearchStrategyEngine,
@@ -99,6 +103,10 @@ export const nativeReplayStrategyManifest = (protocol: JevProtocol) =>
     makeResearchStrategyBinding({
       engine: ResearchStrategyEngine.PureEtf,
       parameters: makePureEtfPolicy(protocol),
+    }),
+    makeResearchStrategyBinding({
+      engine: ResearchStrategyEngine.IntradayAlphaV4,
+      parameters: makeIntradayAlphaV4Policy(protocol),
     }),
     makeResearchStrategyBinding({
       engine: ResearchStrategyEngine.EntryAblation,

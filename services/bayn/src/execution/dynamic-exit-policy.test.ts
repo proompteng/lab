@@ -29,8 +29,14 @@ import { buildAtomicStopReplaceRequest } from '../broker/alpaca/replace-order'
 import { canonicalHashV1Result } from '../hash'
 import { quantityScale } from '../quantity'
 import {
+  closeTrail50SessionHoldDynamicExitPolicy,
+  closeTrail50SessionHoldDynamicExitPolicyHash,
   evaluateDynamicExitPolicy,
   planDynamicExitAlpacaReplacement,
+  unchokedHold45DynamicExitPolicy,
+  unchokedHold45DynamicExitPolicyHash,
+  unchokedSessionHoldDynamicExitPolicy,
+  unchokedSessionHoldDynamicExitPolicyHash,
   type DynamicExitPolicy,
   type DynamicExitSnapshot,
 } from './dynamic-exit-policy'
@@ -1146,6 +1152,168 @@ describe('dynamic exit study selection', () => {
     )
     expect(() => evaluateDynamicExitStudy({ ...tape, sessionDates: studyDates.slice(1) })).toThrow(
       'missing from the session manifest',
+    )
+  })
+})
+
+describe('DISABLED ratchet mode and unchoked dynamic exit presets', () => {
+  for (const side of sides) {
+    const sign = signOf(side)
+    test(`${side} holds across large MFE without emitting RATCHET while preserving stop/target/hold checks`, () => {
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 10 }), unchokedSessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'HOLD',
+        reason: 'NO_TIGHTENING',
+      })
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 45 }), unchokedHold45DynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'TIME_DECAY_EXIT',
+        reason: 'MAXIMUM_HOLD',
+      })
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 385 }), unchokedSessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'TIME_DECAY_EXIT',
+        reason: 'MAXIMUM_HOLD',
+      })
+      expect(
+        decide(
+          snapshot(side, { mfe: 2_500_000n, market: entry - sign * 400_000n, minutes: 10 }),
+          unchokedSessionHoldDynamicExitPolicy,
+        ),
+      ).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'RETRACE_EXIT_CHECK',
+        reason: 'ACTIVE_EXIT_AT_MARKET',
+      })
+      const baseSnap = snapshot(side, { mfe: 2_500_000n, minutes: 10 })
+      const stale = { ...baseSnap, quote: { ...baseSnap.quote, observedAt: at(1) } }
+      expect(evaluateDynamicExitPolicy(unchokedSessionHoldDynamicExitPolicy, stale)).toMatchObject({
+        failure: { reason: 'STALE_OR_FUTURE_EVIDENCE' },
+      })
+      const loosened = {
+        ...baseSnap,
+        protection: {
+          ...baseSnap.protection,
+          stopPriceMicros: baseSnap.protection.initialStopPriceMicros - sign * 10_000n,
+        },
+      }
+      expect(evaluateDynamicExitPolicy(unchokedSessionHoldDynamicExitPolicy, loosened)).toMatchObject({
+        failure: { reason: 'INVALID_GEOMETRY' },
+      })
+    })
+  }
+
+  test('exports validated, hash-bound unchoked presets', () => {
+    expect(unchokedHold45DynamicExitPolicy.ratchet).toEqual({ kind: 'DISABLED' })
+    expect(unchokedHold45DynamicExitPolicy.maximumHoldingMinutes).toBe(45)
+    expect(unchokedHold45DynamicExitPolicyHash).toBe(
+      Result.getOrThrow(canonicalHashV1Result(unchokedHold45DynamicExitPolicy)),
+    )
+    expect(unchokedSessionHoldDynamicExitPolicy.ratchet).toEqual({ kind: 'DISABLED' })
+    expect(unchokedSessionHoldDynamicExitPolicy.maximumHoldingMinutes).toBe(385)
+    expect(unchokedSessionHoldDynamicExitPolicyHash).toBe(
+      Result.getOrThrow(canonicalHashV1Result(unchokedSessionHoldDynamicExitPolicy)),
+    )
+  })
+})
+
+describe('CLOSE_TRAIL_BPS ratchet mode and closeTrail50 preset', () => {
+  for (const side of sides) {
+    const sign = signOf(side)
+    test(`${side} holds below trigger, trails monotonically with conservative tick rounding, and respects safety checks`, () => {
+      // Below +50bp trigger (+49bp): HOLD NO_TIGHTENING
+      expect(
+        decide(
+          snapshot(side, { mfe: 490_000n, market: entry + sign * 490_000n }),
+          closeTrail50SessionHoldDynamicExitPolicy,
+        ),
+      ).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'HOLD',
+        reason: 'NO_TIGHTENING',
+      })
+
+      // Peak +100bp ($101.00 LONG / $99.00 SHORT):
+      // LONG: ceil(101_000_000 * 50 / 10_000) = 505_000 -> 100_495_000 -> DOWN to 100_490_000
+      // SHORT: ceil(99_000_000 * 50 / 10_000) = 495_000 -> 99_495_000 -> UP to 99_500_000
+      const expectedStop = side === 'LONG' ? 100_490_000n : 99_500_000n
+      const decision = tightened(
+        snapshot(side, { mfe: 1_000_000n, market: entry + sign * 900_000n }),
+        closeTrail50SessionHoldDynamicExitPolicy,
+      )
+      expect(decision).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'RATCHET',
+        stopPriceMicros: expectedStop,
+        stopLimitPriceMicros: expectedStop - sign * band,
+      })
+
+      // Already tighter stop: never loosens (HOLD NO_TIGHTENING)
+      const tighterSnap = snapshot(side, { mfe: 1_000_000n, market: entry + sign * 900_000n })
+      const alreadyTighter: DynamicExitSnapshot = {
+        ...tighterSnap,
+        protection: {
+          ...tighterSnap.protection,
+          stopPriceMicros: expectedStop + sign * 10_000n,
+          stopLimitPriceMicros: expectedStop + sign * 10_000n - sign * band,
+        },
+      }
+      expect(decide(alreadyTighter, closeTrail50SessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'HOLD',
+        reason: 'NO_TIGHTENING',
+      })
+
+      // Market too close to trailed stop: RATCHET_TOO_CLOSE_TO_MARKET
+      expect(
+        decide(
+          snapshot(side, { mfe: 1_000_000n, market: expectedStop + sign * 5_000n }),
+          closeTrail50SessionHoldDynamicExitPolicy,
+        ),
+      ).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'RETRACE_EXIT_CHECK',
+        reason: 'RATCHET_TOO_CLOSE_TO_MARKET',
+      })
+
+      // Sealed take profit blocks trailing stop from crossing target
+      const tpSnap = snapshot(side, { mfe: 1_000_000n, market: expectedStop - sign * 100_000n })
+      const sealedSnap: DynamicExitSnapshot = {
+        ...tpSnap,
+        protection: {
+          ...tpSnap.protection,
+          takeProfit: {
+            priceMicros: expectedStop,
+            quantityAtoms: quantityScale,
+            filledQuantityAtoms: 0n,
+            status: OrderStatus.New,
+          },
+        },
+      }
+      expect(decide(sealedSnap, closeTrail50SessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'HOLD',
+        reason: 'SEALED_TARGET',
+      })
+    })
+  }
+
+  test('fails closed on invalid CLOSE_TRAIL_BPS policy and exports deterministic preset hash', () => {
+    const invalid: DynamicExitPolicy = {
+      ...closeTrail50SessionHoldDynamicExitPolicy,
+      ratchet: { kind: 'CLOSE_TRAIL_BPS', triggerBps: 40, trailBps: 50 },
+    }
+    expect(evaluateDynamicExitPolicy(invalid, snapshot('LONG'))).toMatchObject({
+      failure: { reason: 'INVALID_POLICY' },
+    })
+    expect(closeTrail50SessionHoldDynamicExitPolicy.ratchet).toEqual({
+      kind: 'CLOSE_TRAIL_BPS',
+      triggerBps: 50,
+      trailBps: 50,
+    })
+    expect(closeTrail50SessionHoldDynamicExitPolicy.maximumHoldingMinutes).toBe(385)
+    expect(closeTrail50SessionHoldDynamicExitPolicyHash).toBe(
+      Result.getOrThrow(canonicalHashV1Result(closeTrail50SessionHoldDynamicExitPolicy)),
     )
   })
 })

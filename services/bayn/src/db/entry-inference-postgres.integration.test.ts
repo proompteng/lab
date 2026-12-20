@@ -4,6 +4,9 @@ import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_rewar
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
@@ -16,6 +19,8 @@ import {
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -127,6 +132,7 @@ import { migrationLoader } from './migrations'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import { inferenceExpenseRateCard, makeInferenceExpenseQuotes, buildInferenceExpensePlan } from '../inference-expense'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
+import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { formalModelExecutable, runFormalModel } from '../system-assessment/formal-model.test-support'
 import { IsoDateSchema } from '../schemas'
 import { StagedDispatchClaimSchema, type StagedDispatchClaim } from '../jev/staged-checkpoint'
@@ -1143,20 +1149,11 @@ integration('committed sequential provider handoff', () => {
           Result.isFailure(yield* sql.withTransaction(persistVisualClaimFixture(journal, claim)).pipe(Effect.result)),
         ).toBe(true)
         const store = makeInferenceExpenseStore(sql, replayAccountId, '1970-01-01')
-        // A synthetic tariff prices this September fixture only; never backdate the production rate card.
-        const fixtureRateCard = {
-          ...inferenceExpenseRateCard,
-          rates: inferenceExpenseRateCard.rates.map((rate) => ({
-            ...rate,
-            source: 'Synthetic checkpoint lifecycle fixture tariff, not provider pricing evidence.',
-            effectiveFrom: '1970-01-01T00:00:00.000Z',
-          })),
-        }
         const find = (rows: readonly { readonly requestId: string }[]) =>
           rows.some((row) => row.requestId === current.requestId)
         const initialSource = (yield* store.newSources).find((row) => row.requestId === current.requestId)
         if (initialSource === undefined) throw new Error('Missing unresolved checkpoint expense')
-        const initial = Result.getOrThrow(makeInferenceExpenseQuotes(initialSource, fixtureRateCard))
+        const initial = Result.getOrThrow(makeInferenceExpenseQuotes(initialSource, backdatedInferenceExpenseRateCard))
         expect(initial).toHaveLength(1)
         expect(initial.every((quote) => quote.line.usageStatus === 'UNKNOWN_USAGE')).toBe(true)
         yield* store.freeze(initial)
@@ -1177,6 +1174,7 @@ integration('committed sequential provider handoff', () => {
         // BEFORE INSERT must inspect payload identities, not the still-uncomputed generated columns.
         // Check constraints and stage-scoped foreign keys continue to reject forged identities afterward.
         for (const [changes, code] of [
+          [{ model: retainedJevProtocolV49Document.model }, '23514'],
           [{ stage: null }, '23514'],
           [{ stage: 'UNKNOWN' }, '23514'],
           [{ stage: 'JEV', stageClaimHash: null }, '23514'],
@@ -1206,7 +1204,9 @@ integration('committed sequential provider handoff', () => {
         yield* (yield* JevEvaluationStore).abandon(current, lateAt)
         const abandonedSource = (yield* store.newSources).find((row) => row.requestId === current.requestId)
         if (abandonedSource === undefined) throw new Error('Missing first resolved Jev expense')
-        const abandoned = Result.getOrThrow(makeInferenceExpenseQuotes(abandonedSource, fixtureRateCard))
+        const abandoned = Result.getOrThrow(
+          makeInferenceExpenseQuotes(abandonedSource, backdatedInferenceExpenseRateCard),
+        )
         yield* store.freeze(abandoned)
         expect(find(yield* store.newSources)).toBe(false)
         const terminal = Result.getOrThrow(
@@ -1229,7 +1229,7 @@ integration('committed sequential provider handoff', () => {
             .estimatedCostPicoUsd,
         ).toBeNull()
         expect(Result.getOrThrow(buildInferenceExpensePlan(historicalRates)).transfers).toHaveLength(0)
-        const late = Result.getOrThrow(makeInferenceExpenseQuotes(lateSource, fixtureRateCard))
+        const late = Result.getOrThrow(makeInferenceExpenseQuotes(lateSource, backdatedInferenceExpenseRateCard))
         yield* store.freeze(late)
         expect(find(yield* store.newSources)).toBe(false)
         const saved = yield* sql`SELECT payload FROM inference_expense_quotes WHERE request_id=${current.requestId}`
@@ -1568,44 +1568,45 @@ integration('committed sequential provider handoff', () => {
       }),
     ))
 
-  test('rejects a retired provider response on a current Jev stage before admitting financial evidence', async () =>
-    runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        const current = stagedCheckpointFixture(request)
-        const claim = current.claims[0]
-        const terminal = current.terminals[0]
-        if (claim === undefined || terminal?.outcome.status !== 'RECEIVED')
-          throw new Error('Missing current chart fixture')
-        yield* persistVisualClaimFixture(yield* EntryInferenceJournal, claim)
-        const substituted = {
-          ...terminal,
-          outcome: {
-            ...terminal.outcome,
-            inference: {
-              ...terminal.outcome.inference,
-              response: { ...terminal.outcome.inference.response, model: 'gpt-6-luna' },
+  for (const model of ['gpt-6-luna', retainedJevProtocolV49Document.model])
+    test(`rejects a retired ${model} response on a current Jev stage before admitting financial evidence`, async () =>
+      runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const current = stagedCheckpointFixture(request)
+          const claim = current.claims[0]
+          const terminal = current.terminals[0]
+          if (claim === undefined || terminal?.outcome.status !== 'RECEIVED')
+            throw new Error('Missing current chart fixture')
+          yield* persistVisualClaimFixture(yield* EntryInferenceJournal, claim)
+          const substituted = {
+            ...terminal,
+            outcome: {
+              ...terminal.outcome,
+              inference: {
+                ...terminal.outcome.inference,
+                response: { ...terminal.outcome.inference.response, model },
+              },
             },
-          },
-        }
-        const rejected =
-          yield* sql`INSERT INTO jev_staged_terminal_receipts(request_id,stage,claim_hash,terminal_hash,payload)
+          }
+          const rejected =
+            yield* sql`INSERT INTO jev_staged_terminal_receipts(request_id,stage,claim_hash,terminal_hash,payload)
         VALUES (${request.requestId},'CHART',${claim.claimHash},${terminal.terminalHash},${sql.json(substituted)})`.pipe(
-            Effect.result,
+              Effect.result,
+            )
+          if (Result.isSuccess(rejected)) throw new Error('Retired provider was admitted for current Jev inference')
+          yield* Schema.decodeUnknownEffect(Schema.Struct({ code: Schema.Literal('23514') }))(
+            rejected.failure.reason.cause,
           )
-        if (Result.isSuccess(rejected)) throw new Error('Retired provider was admitted for current Jev inference')
-        yield* Schema.decodeUnknownEffect(Schema.Struct({ code: Schema.Literal('23514') }))(
-          rejected.failure.reason.cause,
-        )
-        expect(
-          yield* sql`SELECT payload FROM jev_staged_terminal_receipts WHERE request_id=${request.requestId}`,
-        ).toEqual([])
-        yield* persistVisualTransitionFixture(yield* EntryInferenceJournal, { terminal, successor: { kind: 'NONE' } })
-        expect(
-          (yield* sql`SELECT payload FROM jev_staged_terminal_receipts WHERE request_id=${request.requestId}`).length,
-        ).toBe(1)
-      }),
-    ))
+          expect(
+            yield* sql`SELECT payload FROM jev_staged_terminal_receipts WHERE request_id=${request.requestId}`,
+          ).toEqual([])
+          yield* persistVisualTransitionFixture(yield* EntryInferenceJournal, { terminal, successor: { kind: 'NONE' } })
+          expect(
+            (yield* sql`SELECT payload FROM jev_staged_terminal_receipts WHERE request_id=${request.requestId}`).length,
+          ).toBe(1)
+        }),
+      ))
 
   test('commits the exact handoff once and binds the completed receipt to it', async () =>
     runtime.runPromise(
@@ -1849,13 +1850,9 @@ integration('committed sequential provider handoff', () => {
         yield* persistHandoffFixture(yield* EntryInferenceJournal, completion.handoff)
         yield* evaluations.abandon(request, request.expiresAt)
         const expenses = makeInferenceExpenseStore(sql, fixture.portfolio.brokerState.account.accountId, '1970-01-01')
-        const tariff = {
-          ...inferenceExpenseRateCard,
-          rates: inferenceExpenseRateCard.rates.map((rate) => ({ ...rate, effectiveFrom: '1970-01-01T00:00:00.000Z' })),
-        }
         const first = (yield* expenses.newSources).find((value) => value.requestId === request.requestId)
         if (first === undefined) throw new Error('Missing partial inference expense source')
-        const partial = Result.getOrThrow(makeInferenceExpenseQuotes(first, tariff))
+        const partial = Result.getOrThrow(makeInferenceExpenseQuotes(first, backdatedInferenceExpenseRateCard))
         expect(Result.getOrThrow(buildInferenceExpensePlan(partial)).transfers).toHaveLength(1)
         yield* expenses.freeze(partial)
         expect((yield* expenses.newSources).filter((source) => source.requestId === request.requestId)).toEqual([])
@@ -1863,7 +1860,7 @@ integration('committed sequential provider handoff', () => {
         yield* persistEvaluationFixture(evaluations, request, receipt)
         const next = (yield* expenses.newSources).find((value) => value.requestId === request.requestId)
         if (next === undefined) throw new Error('Missing late Jev expense source')
-        const complete = Result.getOrThrow(makeInferenceExpenseQuotes(next, tariff))
+        const complete = Result.getOrThrow(makeInferenceExpenseQuotes(next, backdatedInferenceExpenseRateCard))
         const chart = (quotes: typeof partial) =>
           quotes.find((quote) => 'stage' in quote.line && quote.line.stage === InferenceStage.Chart)
         expect(chart(complete)?.quoteHash).toBe(chart(partial)?.quoteHash)
@@ -1925,28 +1922,25 @@ integration('committed sequential provider handoff', () => {
           yield* evaluations.abandon(request, request.expiresAt)
           const accountId = fixture.portfolio.brokerState.account.accountId
           const expenses = makeInferenceExpenseStore(sql, accountId, '1970-01-01')
-          const tariff = {
-            ...inferenceExpenseRateCard,
-            rates: inferenceExpenseRateCard.rates.map((rate) => ({
-              ...rate,
-              effectiveFrom: '1970-01-01T00:00:00.000Z',
-            })),
-          }
           const client = yield* makeTigerBeetleRequestClient({
             operationTimeoutMs: 5_000,
             tigerBeetle: { clusterId: 20912n, replicaAddresses: [address], ledger: 7_001 },
           })
-          const partial = yield* runInferenceExpensePass(expenses, client, tariff)
+          const partial = yield* runInferenceExpensePass(expenses, client, backdatedInferenceExpenseRateCard)
           expect(partial.transferCount).toBe(1)
           expect(partial.gapCount).toBe(
             batch.candidates.filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested).length,
           )
-          expect((yield* runInferenceExpensePass(expenses, client, tariff)).transferCount).toBe(0)
+          expect(
+            (yield* runInferenceExpensePass(expenses, client, backdatedInferenceExpenseRateCard)).transferCount,
+          ).toBe(0)
           yield* persistEvaluationFixture(evaluations, request, receipt)
-          const late = yield* runInferenceExpensePass(expenses, client, tariff)
+          const late = yield* runInferenceExpensePass(expenses, client, backdatedInferenceExpenseRateCard)
           expect(late.transferCount).toBe(1)
           expect(late.gapCount).toBe(0)
-          expect((yield* runInferenceExpensePass(expenses, client, tariff)).transferCount).toBe(0)
+          expect(
+            (yield* runInferenceExpensePass(expenses, client, backdatedInferenceExpenseRateCard)).transferCount,
+          ).toBe(0)
           const snapshot = yield* acquireInferenceExpenseSnapshot(
             sql,
             accountId,
@@ -2518,8 +2512,24 @@ integration('committed sequential provider handoff', () => {
       label: 'v47 admits only equity (5,5), preserves v46 receipts and rejects retired dispatch',
       admission: v47ProtocolCutover,
       priorProtocol: retainedJevProtocolV46Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV47Document,
       cutoverErrorPrefix: 'v47 protocol cutover requires',
+    },
+    {
+      migrationId: 248,
+      label: 'v49 accepts the verified stop policy, preserves v47 receipts and rejects retired dispatch',
+      admission: v49ProtocolCutover,
+      priorProtocol: retainedJevProtocolV47Document,
+      nextProtocol: retainedJevProtocolV49Document,
+      cutoverErrorPrefix: 'v49 protocol cutover requires',
+    },
+    {
+      migrationId: 250,
+      label: 'v50 admits Jev 1.16, preserves v49 evidence and rejects retired dispatch',
+      admission: v50ProtocolCutover,
+      priorProtocol: retainedJevProtocolV49Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v50 protocol cutover requires',
     },
   ])
     test(label, async () =>
@@ -2546,18 +2556,19 @@ integration('committed sequential provider handoff', () => {
             entryEvaluationRequestFixture(request.observedAt, 'AAPL', undefined, nextProtocol),
             '2'.repeat(64),
           )
-          const equityOnly = nextProtocol.schemaVersion === 'bayn.jev.protocol.v47'
+          const equityOnly = hasCompositeEntryProtocol(nextProtocol)
           const cryptoSource = bindCycle(
             entryEvaluationRequestFixture(
               request.observedAt,
               'BTC/USD',
               undefined,
-              equityOnly ? priorProtocol : nextProtocol,
+              equityOnly ? retainedJevProtocolV46Document : nextProtocol,
             ),
             '3'.repeat(64),
           )
           const nextCrypto = { ...cryptoSource, request: { ...cryptoSource.request, protocol: nextProtocol } }
-          const priorClaim = stagedCheckpointFixture(priorEquity).claims[0]
+          const priorCheckpoint = stagedCheckpointFixture(priorEquity)
+          const priorClaim = priorCheckpoint.claims[0]
           if (priorClaim === undefined) throw new Error(`Expected ${priorProtocol.schemaVersion} CHART dispatch claim`)
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
             VALUES (${replayAccountId},${replaySourceHash},${priorEquity.observedAt})`
@@ -2628,6 +2639,28 @@ integration('committed sequential provider handoff', () => {
           for (const admitted of equityOnly ? [nextEquity] : [nextEquity, nextCrypto])
             yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${admitted.requestId},${admitted.cycleId},${admitted.authorityGenerationHash},${sql.json(admitted)})`
+          if (migrationId === 250) {
+            const terminal = priorCheckpoint.terminals[0]
+            if (terminal?.outcome.status !== 'RECEIVED') throw new Error('Missing v49 chart response')
+            expect(terminal.outcome.inference.response.model).toBe(priorProtocol.model)
+            yield* sql`INSERT INTO jev_staged_terminal_receipts(request_id,stage,claim_hash,terminal_hash,payload)
+              VALUES (${priorEquity.requestId},'CHART',${priorClaim.claimHash},${terminal.terminalHash},${sql.json(terminal)})`
+            const wrongModel = {
+              ...nextEquity,
+              requestId: 'a'.repeat(64),
+              request: {
+                ...nextEquity.request,
+                protocol: { ...nextProtocol, model: priorProtocol.model },
+              },
+            }
+            const rejected =
+              yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
+                VALUES (${wrongModel.requestId},${wrongModel.cycleId},${wrongModel.authorityGenerationHash},${sql.json(wrongModel)})`.pipe(
+                Effect.result,
+              )
+            if (Result.isSuccess(rejected)) throw new Error('v50 accepted the retired v49 model')
+            expect(rejected.failure.reason.cause).toMatchObject({ code: '23514', constraint: 'jev_box_model_check' })
+          }
           const wrongNextEquity = {
             ...nextEquity,
             requestId: 'e'.repeat(64),
@@ -2651,7 +2684,21 @@ integration('committed sequential provider handoff', () => {
             },
           }
           const retiredPrior = { ...priorEquity, requestId: 'c'.repeat(64), snapshotId: '4'.repeat(64) }
-          for (const bad of [wrongNextEquity, wrongNextCrypto, retiredPrior, ...(equityOnly ? [nextCrypto] : [])]) {
+          const wrongQuestions = {
+            ...nextEquity,
+            requestId: 'b'.repeat(64),
+            request: {
+              ...nextEquity.request,
+              protocol: { ...nextProtocol, entryQuestionPolicyHash: priorProtocol.entryQuestionPolicyHash },
+            },
+          }
+          for (const bad of [
+            wrongNextEquity,
+            wrongNextCrypto,
+            retiredPrior,
+            ...(equityOnly ? [nextCrypto] : []),
+            ...(nextProtocol.entryQuestionPolicyHash === priorProtocol.entryQuestionPolicyHash ? [] : [wrongQuestions]),
+          ]) {
             const rejected =
               yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${bad.requestId},${bad.cycleId},${bad.authorityGenerationHash},${sql.json(bad)})`.pipe(

@@ -1,15 +1,22 @@
-import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import {
+  isJevProtocolV48,
+  isJevProtocolV52OrNewer,
+  usesTimedAlphaFilter,
+  usesRetainedObstructionNoul,
+} from './protocol-features'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
 import { V48DeterministicCoreProtocolSchema, type V48DeterministicCoreProtocol } from './v48-deterministic-core-policy'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
-import { isContinuousMarket } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
@@ -37,8 +44,17 @@ import {
 } from './trading-signals'
 import { JevCandidatePlanStatus } from './batch'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
+import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { shortCoverCostMicros } from './short-entry'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from './short-exit-plan'
+import {
+  jevEquityEntryCutoffMs,
+  portfolioRiskPolicyForProtocol,
+  targetExtensionMultiplierBpsForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+} from './v47-equity-policy'
 
 export const JevDecisionEvidenceSchema = Schema.Struct({
   observation: JevObservationSchema,
@@ -60,13 +76,31 @@ type SupportedEntryCandidate = {
 }
 
 const EV_PROBABILITY_SCALE = 10_000n
+const MAX_COMPOSITE_RR_CAP_MULTIPLE = 2n
 
 const compareSupportedEntryCandidates = (
   left: SupportedEntryCandidate,
   right: SupportedEntryCandidate,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
+    if (rankCompositeByRewardRisk) {
+      const leftGain = left.modeledGainMicros
+      const rightGain = right.modeledGainMicros
+      const leftScorable = leftGain !== undefined && leftGain > 0n && left.modeledLossMicros > 0n
+      const rightScorable = rightGain !== undefined && rightGain > 0n && right.modeledLossMicros > 0n
+      if (leftScorable !== rightScorable) return leftScorable ? -1 : 1
+      if (leftScorable && rightScorable) {
+        const leftMaxGain = left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const rightMaxGain = right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const leftCappedGain = leftGain > leftMaxGain ? leftMaxGain : leftGain
+        const rightCappedGain = rightGain > rightMaxGain ? rightMaxGain : rightGain
+        const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
+        const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
+        if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
+      }
+    }
     if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
   } else if (
     rankByModeledExpectedValue &&
@@ -96,10 +130,11 @@ export const selectJevEntryCandidatesFromSupported = <Candidate extends Supporte
   candidates: readonly Candidate[],
   maximumPositions: number,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   const selected: Candidate[] = []
   for (const candidate of candidates.toSorted((left, right) =>
-    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue),
+    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue, rankCompositeByRewardRisk),
   )) {
     if (selected.some((entry) => entry.symbol === candidate.symbol)) continue
     selected.push(candidate)
@@ -196,11 +231,20 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     const session = isContinuousMarket(hours)
       ? undefined
       : hours.sessions.find((value) => value.date === observation.snapshot.manifest.sessionDate)
+    const regularSession = isContinuousMarket(hours)
+      ? undefined
+      : regularEquitySessions(hours).find((value) => value.date === observation.snapshot.manifest.sessionDate)
     if (
       !isContinuousMarket(hours) &&
       (session === undefined ||
+        regularSession === undefined ||
         Date.parse(evidence.decidedAt) >=
-          Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000)
+          (observation.portfolio.purpose === JevPurpose.Entry
+            ? Math.min(
+                Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000,
+                jevEquityEntryCutoffMs(observation.protocol, regularSession),
+              )
+            : Date.parse(session.closeAt) - observation.protocol.entryCutoffMinutesBeforeClose * 60_000))
     )
       return yield* unavailable('Jev decision is beyond its market decision cutoff')
     const calendar = { executionCalendarHash: yield* canonicalHashV1Result(hours) }
@@ -209,9 +253,75 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
 
+const exitPlanForProtocol = (
+  protocol: JevProtocolMaterial,
+  proposal: NativeEntryProposal,
+): Result.Result<JevFundedExitPlan | ShortFundedExitPlan, JevContractError> =>
+  Result.gen(function* () {
+    const basePlan = nativeEntryProposalExitPlan(proposal)
+    const multiplierBps = BigInt(targetExtensionMultiplierBpsForProtocol(protocol))
+    if (multiplierBps === 10_000n) return basePlan
+    if (isShortEntryProposal(proposal)) {
+      const shortPlan = basePlan as ShortFundedExitPlan
+      const entryRef = BigInt(proposal.minimumEntryPriceMicros)
+      const origTarget = BigInt(proposal.profitLimitPriceMicros)
+      const rawExtended = entryRef - ((entryRef - origTarget) * multiplierBps) / 10_000n
+      if (rawExtended <= 0n) return shortPlan
+      const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'UP')
+      const extendedTarget = quantized > 0n && quantized < origTarget ? quantized : origTarget
+      if (extendedTarget === origTarget) return shortPlan
+      const coverCost = yield* shortCoverCostMicros({
+        protocol,
+        symbol: proposal.symbol,
+        feeAt: proposal.sourceEndAt,
+        quantityAtoms: BigInt(proposal.funding.maximumQuantityAtoms),
+        priceMicros: extendedTarget,
+      })
+      const extendedTargetPnl = BigInt(proposal.funding.saleNetProceedsMicros) - coverCost
+      if (extendedTargetPnl <= 0n) return shortPlan
+      return {
+        ...shortPlan,
+        levels: {
+          ...shortPlan.levels,
+          profitLimitPriceMicros: extendedTarget.toString(),
+        },
+        estimatedTargetPnlMicros: extendedTargetPnl.toString(),
+      } satisfies ShortFundedExitPlan
+    }
+    const longPlan = basePlan as JevFundedExitPlan
+    const entryRef = BigInt(proposal.maximumEntryPriceMicros)
+    const origTarget = BigInt(proposal.profitLimitPriceMicros)
+    const rawExtended = entryRef + ((origTarget - entryRef) * multiplierBps) / 10_000n
+    const quantized = quantizeInstrumentPriceMicros(proposal.symbol, rawExtended, 'DOWN')
+    const extendedTarget = quantized > origTarget ? quantized : origTarget
+    if (extendedTarget === origTarget) return longPlan
+    const targetValue = yield* jevExitLimitValue({
+      protocol,
+      feeAt: proposal.sourceEndAt,
+      symbol: proposal.symbol,
+      quantityAtoms: BigInt(proposal.funding.receivedQuantityAtoms),
+      limitPriceMicros: extendedTarget,
+    })
+    if (targetValue.conservativeNetMicros <= BigInt(proposal.funding.acquisitionCostMicros)) return longPlan
+    return {
+      ...longPlan,
+      levels: {
+        ...longPlan.levels,
+        profitLimitPriceMicros: extendedTarget.toString(),
+      },
+      estimatedTargetNetMicros: targetValue.conservativeNetMicros.toString(),
+    } satisfies JevFundedExitPlan
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Extended exit target could not be priced', cause }),
+    ),
+  )
+
 export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
-    readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion' | 'maximumPositions'>
+    readonly protocol: JevProtocolMaterial
     readonly portfolio?: JevPortfolio
   },
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
@@ -247,7 +357,11 @@ export const selectJevEntryCandidates = (
       }
       const quoteExclusion =
         usesTimedAlphaFilter(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
-          ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
+          ? yield* jevTradeAnchoredQuoteExclusion({
+              snapshot: observation.snapshot,
+              symbol,
+              policy: tradeAnchoredEntryPolicyForProtocol(observation.protocol),
+            })
           : yield* jevEntryQuoteExclusion(quote)
       if (quoteExclusion !== null) continue
       for (const {
@@ -280,17 +394,217 @@ export const selectJevEntryCandidates = (
         })
       }
     }
+    const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
+    const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
+    const heldPositions =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+        : []
+    const heldSymbols = new Set(heldPositions.map((position) => position.symbol))
+    const openPositions = heldSymbols.size
+    if (v52Concurrent && openPositions >= observation.protocol.maximumPositions) {
+      return { entryPlanRejections, selected: [] }
+    }
+    const WEIGHT_SCALE = 1_000_000_000n
+    const equityMicros =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? BigInt(observation.portfolio.brokerState.account.equityMicros)
+        : 0n
+    const buyingPowerMicros =
+      v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
+        ? BigInt(observation.portfolio.brokerState.account.buyingPowerMicros)
+        : 0n
+    let heldGrossMicros = 0n
+    let heldNetMicros = 0n
+    let heldOpenRiskMicros = 0n
+    const heldClusterDirectionCounts = new Map<string, number>()
+    if (v52Concurrent && equityMicros > 0n) {
+      const openOrders = observation.portfolio?.brokerState.orders ?? []
+      for (const position of heldPositions) {
+        const mv = BigInt(position.marketValueMicros)
+        const absMv = mv < 0n ? -mv : mv
+        const qtyAtoms = BigInt(position.quantityAtoms)
+        const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
+        const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
+        const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
+        heldGrossMicros += absMv
+        heldNetMicros += direction === 'SHORT' ? -absMv : absMv
+        const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
+        const matchingStops = openOrders
+          .filter(
+            (order) =>
+              order.symbol === position.symbol &&
+              order.side === expectedExitSide &&
+              order.orderType === OrderType.StopLimit &&
+              (order.status === OrderStatus.New ||
+                order.status === OrderStatus.Pending ||
+                order.status === OrderStatus.PartiallyFilled),
+          )
+          .map((order) => {
+            const stopMarkStr = order.stopPriceMicros ?? order.limitPriceMicros
+            const remainingAtoms =
+              order.quantityAtoms === undefined
+                ? absQty
+                : BigInt(order.quantityAtoms) > BigInt(order.filledQuantityAtoms)
+                  ? BigInt(order.quantityAtoms) - BigInt(order.filledQuantityAtoms)
+                  : 0n
+            if (stopMarkStr === undefined || stopMarkStr === null || remainingAtoms <= 0n || avgEntryMicros <= 0n)
+              return null
+            const stopMarkMicros = BigInt(stopMarkStr)
+            const perShareRisk =
+              direction === 'SHORT'
+                ? stopMarkMicros > avgEntryMicros
+                  ? stopMarkMicros - avgEntryMicros
+                  : 0n
+                : avgEntryMicros > stopMarkMicros
+                  ? avgEntryMicros - stopMarkMicros
+                  : 0n
+            return { remainingAtoms, perShareRisk }
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+          .sort((left, right) =>
+            right.perShareRisk > left.perShareRisk ? 1 : right.perShareRisk < left.perShareRisk ? -1 : 0,
+          )
+        const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
+        const underwaterLossMicros = unrealizedPnlMicros < 0n ? -unrealizedPnlMicros : 0n
+        let coveredAtoms = 0n
+        let remainingCoveredRiskMicros = 0n
+        for (const stop of matchingStops) {
+          if (coveredAtoms >= absQty) break
+          const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
+          coveredAtoms += allocAtoms
+          const allocEntryRiskMicros = (allocAtoms * stop.perShareRisk + 999_999_999n) / 1_000_000_000n
+          // Clamp underwater offset per stop allocation so a triggered/above-mark stop cannot offset risk on a lower stop.
+          const allocUnderwaterLossMicros =
+            underwaterLossMicros > 0n ? (underwaterLossMicros * allocAtoms) / absQty : 0n
+          if (allocEntryRiskMicros > allocUnderwaterLossMicros) {
+            remainingCoveredRiskMicros += allocEntryRiskMicros - allocUnderwaterLossMicros
+          }
+        }
+        const uncoveredAtoms = absQty - coveredAtoms
+        const fallbackPositionRiskMicros = (equityMicros * BigInt(portfolioRiskPolicy.riskBudgetBps)) / 10_000n
+        const uncoveredRiskMicros =
+          uncoveredAtoms > 0n ? (fallbackPositionRiskMicros * uncoveredAtoms + absQty - 1n) / absQty : 0n
+        heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
+        const cluster = portfolioRiskClusterForSymbol(position.symbol)
+        if (cluster !== undefined) {
+          const key = `${cluster}:${direction}`
+          heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
+        }
+      }
+    }
+    const maxAggregateOpenRiskMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
+        : 0n
+    const remainingOpenRiskMicros =
+      v52Concurrent && equityMicros > 0n
+        ? maxAggregateOpenRiskMicros > heldOpenRiskMicros
+          ? maxAggregateOpenRiskMicros - heldOpenRiskMicros
+          : 0n
+        : 0n
+    if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
+      return { entryPlanRejections, selected: [] }
+    }
+    const maxPortfolioGrossMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
+        : 0n
+    const maxPortfolioNetMicros =
+      v52Concurrent && equityMicros > 0n
+        ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
+        : 0n
+    const remainingGrossMicros =
+      v52Concurrent && equityMicros > 0n
+        ? maxPortfolioGrossMicros > heldGrossMicros
+          ? maxPortfolioGrossMicros - heldGrossMicros
+          : 0n
+        : 0n
+    const headroomForCandidate = (
+      direction: 'LONG' | 'SHORT',
+      proposal: (typeof eligible)[number]['proposal'],
+    ): number => {
+      if (!v52Concurrent || equityMicros <= 0n) return 1
+      const netHeadroomMicros =
+        direction === 'LONG'
+          ? maxPortfolioNetMicros > heldNetMicros
+            ? maxPortfolioNetMicros - heldNetMicros
+            : 0n
+          : maxPortfolioNetMicros + heldNetMicros > 0n
+            ? maxPortfolioNetMicros + heldNetMicros
+            : 0n
+      const bpNotionalHeadroomMicros =
+        buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
+      const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
+      const exposureHeadroomMicros =
+        grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
+      if (exposureHeadroomMicros <= 0n) return 0
+      const levels = nativeEntryProposalExitPlan(proposal).levels
+      const entryPriceMicros =
+        'minimumEntryPriceMicros' in levels
+          ? BigInt(levels.minimumEntryPriceMicros)
+          : BigInt(levels.maximumEntryPriceMicros)
+      const stopPriceMicros = BigInt(levels.stopPriceMicros)
+      const perShareRiskMicros = isShortEntryProposal(proposal)
+        ? stopPriceMicros - entryPriceMicros
+        : entryPriceMicros - stopPriceMicros
+      if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0
+      const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
+      const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+      const allowedShares = maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+      if (allowedShares < 1n) return 0
+      const targetNotionalMicros = allowedShares * entryPriceMicros
+      // Ceiling in billionths preserves exact whole-share affordability (including 1-share edge cases)
+      // while guarding strictly below (allowedShares + 1) * entryPriceMicros so rounding never grants an extra share.
+      const ceilBillionths = (targetNotionalMicros * WEIGHT_SCALE + equityMicros - 1n) / equityMicros
+      const floorBillionths = (targetNotionalMicros * WEIGHT_SCALE) / equityMicros
+      const reconstructedCeil = (equityMicros * ceilBillionths) / WEIGHT_SCALE
+      const weightBillionths =
+        reconstructedCeil < (allowedShares + 1n) * entryPriceMicros ? ceilBillionths : floorBillionths
+      return Number(weightBillionths) / Number(WEIGHT_SCALE)
+    }
+    const filteredEligible = v52Concurrent
+      ? eligible.filter((candidate) => {
+          if (heldSymbols.has(candidate.symbol)) return false
+          const direction = isShortEntryProposal(candidate.proposal) ? 'SHORT' : 'LONG'
+          const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
+          if (cluster !== undefined) {
+            const existingCount = heldClusterDirectionCounts.get(`${cluster}:${direction}`) ?? 0
+            if (existingCount >= portfolioRiskPolicy.maxSameDirectionPerCluster) return false
+          }
+          return headroomForCandidate(direction, candidate.proposal) > 0
+        })
+      : eligible
+    // In v52 concurrent disjoint mode, each autonomous cycle owns one symbol (enabling native per-cycle
+    // BE20, jev-exit-target.v5, and residual stop recovery), while up to 4 disjoint cycles run concurrently.
+    const perCycleLimit = v52Concurrent ? 1 : observation.protocol.maximumPositions
+    const ranked = selectJevEntryCandidatesFromSupported(
+      filteredEligible,
+      perCycleLimit,
+      usesRetainedObstructionNoul(observation.protocol),
+      v52Concurrent,
+    )
+    const selected = yield* Result.all(
+      ranked.map(({ symbol, proposal }) =>
+        exitPlanForProtocol(observation.protocol, proposal).pipe(
+          Result.map((exitPlan) => {
+            const direction = isShortEntryProposal(proposal) ? 'SHORT' : 'LONG'
+            const rawWeight = proposal.funding.maximumTargetWeight
+            const cappedWeight = v52Concurrent
+              ? Math.min(rawWeight, headroomForCandidate(direction, proposal))
+              : rawWeight
+            return {
+              symbol,
+              weight: cappedWeight * (direction === 'SHORT' ? -1 : 1),
+              exitPlan,
+            }
+          }),
+        ),
+      ),
+    )
     return {
       entryPlanRejections,
-      selected: selectJevEntryCandidatesFromSupported(
-        eligible,
-        observation.protocol.maximumPositions,
-        usesRetainedObstructionNoul(observation.protocol),
-      ).map(({ symbol, proposal }) => ({
-        symbol,
-        weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),
-        exitPlan: nativeEntryProposalExitPlan(proposal),
-      })),
+      selected,
     }
   })
 

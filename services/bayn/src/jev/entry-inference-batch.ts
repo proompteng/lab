@@ -16,6 +16,7 @@ import {
   type EntryStageTransition,
 } from './entry-inference'
 import { logCommittedEntryHandoff } from './entry-inference-diagnostics'
+import { authenticateEntryInferenceCompletion } from './entry-inference-evidence'
 import { makeStagedTerminalReceipt, type StagedDispatchClaim, type StagedTerminalReceipt } from './staged-checkpoint'
 
 type PreparedEntry = Effect.Success<JevDispatch['consume']>
@@ -278,30 +279,106 @@ export const evaluateClaimedEntryInferences = (
           yield* Deferred.await(completed)
         }),
       )
+    const deferredNonReady: {
+      readonly transition: EntryStageTransition
+      readonly completed: Deferred.Deferred<void, Effect.Error<ReturnType<typeof commit>>>
+    }[] = []
+    const flushGate = yield* Deferred.make<void>()
+    let remainingStage1 = work.length
+    let activeReadyCommits = 0
+    let nonReadyFlushing = false
+    const maybeOpenFlushGate = () => {
+      if (remainingStage1 === 0 && activeReadyCommits === 0) Deferred.doneUnsafe(flushGate, Exit.void)
+    }
+    const commitDeferredNonReady = (transition: EntryStageTransition, markStage1Done: () => void) =>
+      Effect.gen(function* () {
+        const completed = yield* Deferred.make<void, Effect.Error<ReturnType<typeof commit>>>()
+        const queued = { transition, completed }
+        deferredNonReady.push(queued)
+        markStage1Done()
+        // Wait until all Stage-1 derivations and active READY commits finish so
+        // non-READY transitions coalesce into one journal tx without delaying Stage-2.
+        yield* Deferred.await(flushGate).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              const index = deferredNonReady.indexOf(queued)
+              if (index >= 0) deferredNonReady.splice(index, 1)
+            }),
+          ),
+        )
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (!nonReadyFlushing) {
+              nonReadyFlushing = true
+              const batch = deferredNonReady.splice(0)
+              if (batch.length > 0) {
+                const result = yield* Effect.exit(commit(batch.map((entry) => entry.transition)))
+                yield* Effect.forEach(batch, (entry) => Deferred.done(entry.completed, result), { discard: true })
+              }
+            }
+            yield* Deferred.await(completed)
+          }),
+        )
+      })
     return yield* Effect.gen(function* () {
       yield* parallel(work, (entry) =>
         Effect.gen(function* () {
-          const terminal =
-            entry.visualClaim === null ? null : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
-          if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
-            const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
-            if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)
-              return yield* new EntryInferenceError({
-                category: 'INPUT',
-                message: 'Visual non-dispatch terminal was not durably acknowledged',
-              })
-            entry.terminalCommitted = true
-            return yield* new EntryInferenceError({
-              category: 'DEADLINE',
-              message:
-                terminal.outcome.reason === 'ADMISSION_EXPIRY'
-                  ? 'Entry admission expired before visual dispatch'
-                  : 'Original evidence window expired before visual dispatch',
-            })
+          let stage1Marked = false
+          const markStage1Done = () => {
+            if (stage1Marked) return
+            stage1Marked = true
+            remainingStage1--
+            maybeOpenFlushGate()
           }
-          const ready = yield* handoff(entry, terminal)
-          yield* commitReady({ terminal, successor: { kind: 'HANDOFF', handoff: ready } })
-          entry.completion = yield* evaluateHandedOffEntry(entry.claim, ready, options)
+          const ready = yield* Effect.gen(function* () {
+            const terminal =
+              entry.visualClaim === null ? null : yield* visual(entry, entry.visualClaim, entry.visualRequest, options)
+            if (terminal?.schemaVersion === 'bayn.staged-terminal-receipt.v2') {
+              const committed = yield* journal.recordTransitions([{ terminal, successor: { kind: 'NONE' } }])
+              if (committed.length !== 1 || committed[0]?.requestId !== terminal.requestId)
+                return yield* new EntryInferenceError({
+                  category: 'INPUT',
+                  message: 'Visual non-dispatch terminal was not durably acknowledged',
+                })
+              entry.terminalCommitted = true
+              return yield* new EntryInferenceError({
+                category: 'DEADLINE',
+                message:
+                  terminal.outcome.reason === 'ADMISSION_EXPIRY'
+                    ? 'Entry admission expired before visual dispatch'
+                    : 'Original evidence window expired before visual dispatch',
+              })
+            }
+            return { terminal, handoff: yield* handoff(entry, terminal) }
+          }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Effect.sync(markStage1Done) : Effect.void)))
+          const transition: EntryStageTransition = {
+            terminal: ready.terminal,
+            successor: { kind: 'HANDOFF', handoff: ready.handoff },
+          }
+          if (ready.handoff.disposition.status === 'READY') {
+            activeReadyCommits++
+            markStage1Done()
+            yield* commitReady(transition).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  activeReadyCommits--
+                  maybeOpenFlushGate()
+                }),
+              ),
+            )
+          } else {
+            yield* commitDeferredNonReady(transition, markStage1Done)
+          }
+          const completed = yield* evaluateHandedOffEntry(entry.claim, ready.handoff, options)
+          entry.completion = authenticateEntryInferenceCompletion(
+            {
+              requestId: entry.claim.requestId,
+              observedAt: entry.claim.observedAt,
+              expiresAt: entry.claim.expiresAt,
+              inputHash: entry.prepared.requestHash,
+            },
+            completed,
+          )
         }),
       )
       return yield* Effect.forEach(work, (entry) =>

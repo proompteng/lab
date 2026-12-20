@@ -2,6 +2,7 @@ import { Data, Result, Schema } from 'effect'
 import type { JevObservationCheck, JevObservationField } from './observation-diagnostics'
 
 import { canonicalJsonWithHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import {
   NonNegativeIntegerSchema,
   Sha256Schema,
@@ -20,9 +21,10 @@ export enum JevFailure {
   NotDispatched = 'NOT_DISPATCHED',
 }
 
-export const jevModel = 'jev-1.14.0' as const
+export const jevModel = 'jev-1.16.0' as const
+export const retainedJevModelV49 = 'jev-1.14.0' as const
 export const retainedJevModel = 'jev-1.13.0' as const
-const Model = Schema.Literals([jevModel, retainedJevModel])
+const Model = Schema.Literals([jevModel, retainedJevModelV49, retainedJevModel])
 export const jevEndpoint = 'https://api.typesafe.ai/v1/systemone' as const
 
 const QuestionName = StrictNonEmptyStringSchema.check(Schema.isMaxLength(64))
@@ -48,7 +50,7 @@ const Question = Schema.Union([
   Schema.Struct({
     type: Schema.Literal('score'),
     instructions: Instructions,
-    criteria: Schema.Array(StrictNonEmptyStringSchema).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
+    criteria: Schema.Array(Instructions).check(Schema.isMinLength(2), Schema.isMaxLength(10)),
   }),
 ])
 
@@ -85,7 +87,7 @@ const Answer = Schema.Union([
       left: UnitIntervalSchema,
       right: UnitIntervalSchema,
     }).check(Schema.makeFilter((box) => box.left <= box.right && box.top <= box.bottom)),
-    confidence: UnitIntervalSchema,
+    confidence: Schema.NullOr(UnitIntervalSchema),
   }),
   Schema.Struct({ type: Schema.Literal('noul'), noul: UnitIntervalSchema }),
   Schema.Struct({
@@ -99,7 +101,7 @@ const Answer = Schema.Union([
     score: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 9 })),
     confidence: UnitIntervalSchema,
     probabilities: Schema.Record(QuestionName, UnitIntervalSchema),
-    legend: Schema.Record(QuestionName, Schema.String),
+    legend: Schema.Record(QuestionName, Schema.Json),
   }),
 ])
 
@@ -127,29 +129,59 @@ export class JevContractError extends Data.TaggedError('JevContractError')<{
   readonly observationField?: JevObservationField
 }> {}
 
-export const prepareJevRequest = (input: unknown) =>
-  Schema.decodeUnknownResult(
-    JevRequestSchema,
-    strictParseOptions,
-  )(input).pipe(
+export interface PreparedJevRequest {
+  readonly request: JevRequest
+  readonly requestHash: string
+  readonly body: string
+}
+
+const decodeJevRequest = Schema.decodeUnknownResult(JevRequestSchema, strictParseOptions)
+const preparedJevRequestsByRequest = new WeakMap<JevRequest, PreparedJevRequest>()
+
+export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequest, JevContractError> => {
+  if (typeof input === 'object' && input !== null) {
+    const existing = preparedJevRequestsByRequest.get(input as JevRequest)
+    if (existing !== undefined && existing.request === input) return Result.succeed(existing)
+  }
+  return decodeJevRequest(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev request violates its contract', cause })),
     Result.flatMap((request) =>
       Object.values(request.questions).some((question) => question.type === 'box') &&
-      (request.model !== jevModel || request.assets === undefined)
-        ? Result.fail(new JevContractError({ message: 'Box questions require Jev 1.14 and a source image' }))
+      (request.model === retainedJevModel || request.assets === undefined)
+        ? Result.fail(new JevContractError({ message: 'Box questions require Jev 1.14 or 1.16 and a source image' }))
         : Result.succeed(request),
     ),
     Result.flatMap((request) =>
       canonicalJsonWithHashV1Result(request).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Jev request cannot be serialized', cause })),
-        Result.flatMap(({ hash: requestHash, body }) =>
-          new TextEncoder().encode(body).byteLength > 128_000
-            ? Result.fail(new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }))
-            : Result.succeed({ request, requestHash, body }),
-        ),
+        Result.flatMap(({ hash: requestHash, body }) => {
+          if (Buffer.byteLength(body, 'utf8') > 128_000)
+            return Result.fail(
+              new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }),
+            )
+          // Detach with `structuredClone` rather than parsing canonical `body` so caller key insertion
+          // order is preserved (e.g. permutation probes and retained serialized target snapshots).
+          const frozen = freezeEvidence(structuredClone(request))
+          const prepared: PreparedJevRequest = Object.freeze({ request: frozen, requestHash, body })
+          if (isFrozenEvidence(frozen)) preparedJevRequestsByRequest.set(frozen, prepared)
+          return Result.succeed(prepared)
+        }),
       ),
     ),
   )
+}
+
+const jsonValuesEqual = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false
+  const leftCanonical = canonicalJsonWithHashV1Result(left)
+  const rightCanonical = canonicalJsonWithHashV1Result(right)
+  return (
+    Result.isSuccess(leftCanonical) &&
+    Result.isSuccess(rightCanonical) &&
+    leftCanonical.success.hash === rightCanonical.success.hash
+  )
+}
 
 const sameKeys = (left: object, right: object): boolean => {
   const leftKeys = Object.keys(left).sort()
@@ -236,7 +268,7 @@ export const decodeJevResponse = (request: JevRequest, input: unknown): Result.R
             question.type !== 'score' ||
             answer.score > question.criteria.length - 1 ||
             !sameKeys(expected, answer.legend) ||
-            Object.entries(expected).some(([level, description]) => answer.legend[level] !== description)
+            Object.entries(expected).some(([level, description]) => !jsonValuesEqual(answer.legend[level], description))
           ) {
             return Result.fail(
               new JevContractError({ message: 'Jev score levels differ from the request', question: name }),

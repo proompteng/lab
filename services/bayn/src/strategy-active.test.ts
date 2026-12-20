@@ -36,12 +36,13 @@ describe('active strategy composition', () => {
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
     expect(runtime.definition.parameters).toBe(protocol)
+    expect(protocol.model).toBe('jev-1.16.0')
     expect(strategyTradingProtocol(runtime)).toBe(protocol)
     expect(runtime.provenance.strategy).toEqual({
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v47',
+      parameterSchemaVersion: 'bayn.jev.protocol.v54',
     })
   })
 })

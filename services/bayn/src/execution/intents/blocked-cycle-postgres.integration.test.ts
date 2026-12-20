@@ -193,7 +193,9 @@ const seedExecutionAuthority = (
     | 'bayn.jev.protocol.v44'
     | 'bayn.jev.protocol.v45'
     | 'bayn.jev.protocol.v46'
-    | 'bayn.jev.protocol.v47' = defaultJevProtocolDocument.schemaVersion,
+    | 'bayn.jev.protocol.v47'
+    | 'bayn.jev.protocol.v49'
+    | 'bayn.jev.protocol.v50' = defaultJevProtocolDocument.schemaVersion,
 ) => {
   const observeGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'observe' }))
   const executionGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'execution' }))
@@ -2024,7 +2026,7 @@ describePostgres('PostgreSQL untouched approval expiry safety', () => {
     await contender?.dispose()
   })
 
-  test('commits submission admission with six SQL statements and preserves the exact stored request', async () => {
+  test('commits submission admission with five SQL statements and preserves the exact stored request', async () => {
     let statements = 0
     let commits = 0
     const receipt = await owner.runPromise(
@@ -2054,7 +2056,7 @@ describePostgres('PostgreSQL untouched approval expiry safety', () => {
     )
     expect(receipt.started).toBe(true)
     // Counts actual adapter statements; the writer lease's BEGIN/check/COMMIT protocol is separate and unchanged.
-    expect(statements).toBe(6)
+    expect(statements).toBe(5)
     expect(commits).toBe(1)
     const durable = await contender.runPromise(readExpiryState)
     expect(durable.intents[0]).toMatchObject({ state: 'IO_STARTED', state_version: 2 })

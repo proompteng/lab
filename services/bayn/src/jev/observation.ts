@@ -1,7 +1,6 @@
-import { isJevProtocolV47 } from './protocol-features'
-import { exchangeSessions } from '../market-hours'
+import { hasCompositeEntryProtocol } from './protocol-features'
+import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
-import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
@@ -21,8 +20,15 @@ import {
 import { JevContractError } from './contract'
 import { JevObservationSchema, RetainedJevObservationSchema } from './observation-contract'
 import { JevObservationCheck, JevObservationField } from './observation-diagnostics'
-import { decodeJevPortfolio, isOwnedJevPortfolio, jevPortfolioCandidates, type JevPortfolio } from './portfolio'
+import {
+  decodeJevPortfolio,
+  isOwnedJevPortfolio,
+  jevPortfolioCandidates,
+  JevPurpose,
+  type JevPortfolio,
+} from './portfolio'
 import type { JevProtocol } from './protocol'
+import { jevEquityEntryCutoffMs } from './v47-equity-policy'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import { jevHistoryStartMs, jevSignalWindowEndMs } from './observation-query'
 
@@ -84,6 +90,9 @@ const verifyObservation = <
       const session = isContinuousMarket(manifest.calendar)
         ? undefined
         : exchangeSessions(manifest.calendar).find((entry) => entry.date === manifest.sessionDate)
+      const regularSession = isContinuousMarket(manifest.calendar)
+        ? undefined
+        : regularEquitySessions(manifest.calendar).find((entry) => entry.date === manifest.sessionDate)
       const state = portfolio.brokerState
       if (
         manifest.universeId !== market.universeId ||
@@ -94,7 +103,7 @@ const verifyObservation = <
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Universe))
       const optionalSpy =
-        isJevProtocolV47(protocol) &&
+        hasCompositeEntryProtocol(protocol) &&
         market.feed === 'iex' &&
         manifest.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
       if (
@@ -134,8 +143,15 @@ const verifyObservation = <
       if (
         !isContinuousMarket(manifest.calendar) &&
         (session === undefined ||
+          regularSession === undefined ||
           Date.parse(manifest.rangeStartAt) < Date.parse(session.openAt) ||
-          observed >= Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000)
+          observed >=
+            (portfolio.purpose === JevPurpose.Entry
+              ? Math.min(
+                  Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000,
+                  jevEquityEntryCutoffMs(protocol, regularSession),
+                )
+              : Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Session))
       const brokerTimes = [

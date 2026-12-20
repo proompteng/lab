@@ -170,6 +170,104 @@ evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner d
 Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
 The runner checks every page length and the full digest before writing the requested file.
 
+### Replay a frozen five-minute stock panel
+
+This offline command scores already funded proposals. It can flag a prior selection for omission.
+Every rejected proposal stays rejected. It has no broker adapter.
+
+```bash
+uv run --directory services/bayn/research python -m bayn_research.intraday.lagged_study \
+  "$PANEL_JSON" --sha256 "$PANEL_SHA256" > "$WORK/forecasts.json"
+```
+
+Prepare development panels before joining realized outcomes. Keep prospective PAPER observations and protected
+sessions out of training. Before scoring, the study checks session, label, decision, signal and training timestamps.
+It rejects the whole panel if a timestamp enters either protected period or the panel spans the first one.
+
+- `HOLDOUT_A` runs from `2017-01-01T00:00:00Z` up to but excluding `2019-01-01T05:00:00Z`, midnight in New York.
+- `HOLDOUT_B` starts at `2024-01-02T00:00:00Z`.
+
+The CLI requires a lowercase SHA-256 digest and rejects known sealed catalog digests before opening the file.
+It checks the actual file digest before decoding JSON.
+
+All clocks are integer UTC nanoseconds,
+prices are integer microdollars, sizes are shares, and spreads, fees and forecasts use basis points.
+See `tests/test_intraday_lagged_study.py` for a complete input example.
+
+- Supply `universe` and chronological `sessions`, including empty sessions. Keep SPY and QQQ out
+  of the equity roster. Each session has `open`, `close`, `fee_bp` from charges posted before open,
+  `labels_at` for the latest label availability, `training` and `decisions`.
+- Compute each `Signal` with `lagged.measure` on the symbol's session tape. Both event and ingest time
+  must precede the cut. Exclude prints ingested more than five seconds after the event. This allows
+  for the historical two-second polling cadence and filters late backfills. The archive lacks venue
+  IDs. Distinct trades can share time, price and size, and repeats inside the limit can still count
+  twice. Rebuild panels from raw tapes after a filter change. Signed prints use strictly earlier
+  quotes. Treat polled symbols as samples. Check feed, selection, receipt and eligibility against
+  the original decision. Carry missing evidence as a gap.
+- Each decision has `cycle`, `cut`, `as_of`, `created`, `candidates` (funded `Candidate` records),
+  `signals` by symbol and `gaps` by symbol. The rank requires every same-side alternative to be scored.
+- Build training pairs of `Example` and forward five-minute midpoint return using `lagged_replay.label`.
+  Use `lagged.cross_section` for the seven raw features and their equity ranks. Context is the lagged
+  return and risk for SPY followed by QQQ. The fit requires six earlier sessions and omits the prior session.
+- Freeze forecasts before scoring against actual closed trades. Use `lagged_replay.mark` separately
+  to check crossing at request and fill and available exit depth. An exit gap leaves shares unpriced.
+  These marks omit protective exits, order queuing and capacity freed by an omitted trade.
+
+### Compare a lagged turnover warning
+
+Use `bayn_research.intraday.turnover.turnover_signal` to test an omitted trade offline. Pass the frozen equity
+`universe`, a `lagged.Tape` for each equity and for QQQ and SPY, plus `open_ns`, `close_ns`
+and the original observation time `as_of_ns`. Use exchange and ingestion times from the same
+session and feed. Provider OHLC bars lack the receipt clock. Retain empty streams explicitly.
+
+At minute 50 and every 15 minutes thereafter, rank on 30 minutes of traded dollars, compare
+the following 15-minute returns of the highest and lowest three names, then wait five minutes.
+The last grid point must leave 15 minutes for the outcome. `through_ns` is the exclusive end of
+the measurement. Any print received at or after `available_ns`, or delayed over five seconds,
+is excluded. The high-risk label uses SPY's five-minute RMS return above 10 bp during ranking.
+
+Require complete context and 80% equity coverage. Missing follow-through in a ranked name
+raises `Gap` without reranking. Record gaps separately and keep the control slot unchanged.
+On a valid window, `signal.adverse(side)` flags a differential of at least 10 bp against an
+existing long (+1) or short (−1). Freeze flags before joining fills and fees. The comparison
+cannot authorize an entry, free capital for a replacement or alter protection.
+
+### Compare filters against the same Jev fills
+
+Use `bayn_research.intraday.paired.compare` offline, once per reconciled session.
+Freeze each filter's decisions before joining outcomes. The function accepts data only.
+It cannot run a strategy, create a trade or change a protection.
+
+1. Build a `Slot` for every original selection using its `Candidate`, observation time in UTC
+   nanoseconds and verified decision SHA-256. Keep pre-selection rejected alternatives
+   (`selected=False`) out of `paired.compare` and in the ranking study. No filter may substitute one.
+2. Map each slot to either an `Approval` or a `RiskRejection`. Use `Approval` with the final share
+   count, limit in microdollars and time-ordered verified `Fill` records (empty tuple only for a
+   confirmed nonfill). Use `RiskRejection` only for an original selection with verified terminal
+   `BLOCKED_RISK` evidence bound to the same cycle and decision digest, with integer zero intents
+   and zero orders. Withhold the session for an unresolved order or nonterminal cycle.
+   Supply charges and signed net in microdollars from the same settled ledger.
+3. For each named filter, map those same slots to `Vote` records. Set availability to the later
+   of the feature cutoff and actual receipt. Keep the original expiry exclusive, at most 15 minutes
+   after availability. For a turnover signal use the next scheduled cut as expiry. A delayed read
+   never extends a signal. Leave unavailable evidence out of the map.
+
+Read `risk_rejected` separately from `kept`, `omitted` and `gaps`. Votes on a verified rejection
+are optional and have no economic effect. Missing, late or stale votes on approved slots leave
+`shadow` unavailable. A foreign slot, a malformed map or an invalid vote withholds that filter’s
+full score and bounds. Compare `paired_delta_micros` only on common timely cycles. Retain all
+posted costs even if every selection was rejected. `Book.stressed(5)` deducts five additional
+basis points on each retained fill. Freed cash, different orders, queue position and replacement
+fills are outside this comparison.
+
+Use `comparison.net_bounds(bp)` to test whether missing decisions could change a daily conclusion.
+It returns the worst and best net in fractional microdollars across all keep-or-omit choices for
+missing, stale or late votes. Timely votes are fixed. The calculation preserves posted fees and
+applies the extra cost in basis points on both legs before finding the range. An invalid vote or
+foreign slot returns `None`. If the upper endpoint is below the daily goal, even hindsight on those
+gaps cannot reach it with these fills. A narrow range can still hide missing evidence. Only
+`shadow` reports a complete comparison.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
@@ -306,6 +404,19 @@ The recursive discovery file CLI and playground `formal-eval` accept development
 requires the frozen candidate and dated observations from an independently committed source. The file commands reject
 caller-supplied prospective observations and peer e-values until that evidence is available.
 
+Both discovery commands require `candidateDailyTurnover` and `familyDailyTurnoverMatrix`. For each development
+session supply total traded notional across all legs divided by pre-cost NAV. Include zero on idle sessions.
+Pair each turnover row with its own zero-execution-fee returns, retaining borrow. The candidate must match a
+single family row on both arrays. The scorer charges slippage and market impact once.
+
+Add `--formal-input "$BIRTH" "$REQUEST"` to `bayn evaluate` to export these arrays during replay. The private
+birth JSON contains only `manifest` and `totalTrialsEvaluated`. Match the candidate ID to `--experiment-id` and
+the universe to the ordered symbols. Include all trials in the count. The receipt records the SHA-256 of the
+separate request. Run `bayn formal-eval "$REQUEST" --output "$RESULT"` against its committed cohort.
+
+Replay historical studies lacking daily turnover at their registered revision. Annual turnover cannot recover
+the timing of trades needed for nonlinear impact.
+
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
 ### Load institutional context before a sweep
@@ -364,7 +475,8 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
 
 ## Reproduce ALPHA-39 on Colab
 
-Read the archived ALPHA-39 preregistration first. Use an authorized Colab bridge and
+Start from the source revision in the archived ALPHA-39 development receipt and read its preregistration.
+Use an authorized Colab bridge and
 the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
 the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
 The separate sealed tape is not an input. The initial archived Colab conformance report
@@ -396,7 +508,8 @@ next-open fee, borrow, and deferral policy and compare their selected paths. No 
 
 ## Reproduce ALPHA-43 on Colab
 
-Follow the archived ALPHA-43 preregistration. Use a private scratch directory
+Start from the source revision in the archived ALPHA-43 development receipt and follow its preregistration.
+Use a private scratch directory
 `$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
 archived ALPHA-18 SEC collector instructions with output `$WORK/sec`.
 The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
@@ -416,6 +529,49 @@ Run the commands with the existing archive, Colab and artifact identities. Infer
 fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
+
+## Measure ALPHA-50 from the next open
+
+Use `bayn_research.studies.alpha50_forward.decide(panel, digest, checkpoint, at)` after the XNYS close and
+before the next open. The frozen primary uses the original development checkpoint, with no refit or broker access.
+Pass a timezone-aware timestamp and the SHA-256 of an NPZ with 440 consecutive completed sessions:
+
+- `dates` in ISO order and `symbols` in the original `STOCKS` order followed by SPY. Resolve corporate name changes by
+  issuer before building the panel.
+- `bars` with adjusted open, high, low, close, volume and VWAP for every symbol. Use NaN for an entire missing bar.
+- `quality` with the five point-in-time filing factors for each stock in `FACTORS` order. Follow the original filing
+  availability lag. Omit SPY from this array.
+
+The returned plan carries two separate JSON documents. Retain `plan.decision` for marking. Save
+`plan.shadow_input` as strict JSON for the equity shadow runner. Both come from one inference. The input carries
+the three earlier same-phase tranches, so omit `--prior-receipts-dir`. Run from `services/bayn` with one slot's
+budget in dollars.
+
+```sh
+bun tools/equity-ktranche-runner/run-equity-ktranche-shadow.ts \
+  --profile ALPHA-50 --require-steady-k4 --capital-budget-usd "$SLOT_USD" \
+  --input "$CONTEXT" --output "$RECEIPT"
+```
+
+Retain and verify the decision, shadow input, panel digest and an independent storage timestamp before the open.
+Verify that timestamp and the original bytes on readback. A timestamp passed to Python alone proves nothing.
+
+At the close, call `mark(decisions, dates, STOCKS, bars)` with every recorded decision since inception, the
+preceding session and all subsequent sessions, and aligned adjusted stock bars. Ten equal slots start in cash.
+One slot rebalances at each open. The first day has at most 10% gross exposure. A missing quote defers the
+affected rebalance. A missing close on a held name makes the mark unavailable. Report one-way costs and overnight
+borrow separately from actual paper fills. This comparison cannot grant trading authority.
+
+For the separate long-only comparison, save `cash_targets(plan)` before the open. It invests 99% of one slot
+in positive weights in their original proportions. Its two stock controls divide the same budget equally
+across available names, either within each chosen sector or across the full universe. An empty positive book
+stays in cash. The sector control follows it into cash.
+
+Call `mark_cash(plans, dates, (*STOCKS, "SPY"), bars)` with the paired documents and SPY as the last column.
+Each stock book starts ten independently funded slots in cash. Each slot keeps its own gains and costs.
+SPY invests 99% once at the first quoted open, so the initial market exposure differs. Report daily and cumulative
+returns for each cost in basis points. All prices and fractional positions are simulated. Keep this diagnostic
+separate from the frozen primary and paper ledger.
 
 ## Reproduce the Wave 4 IEX capacity audit
 

@@ -1,14 +1,14 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
-import { CompositeGateEvidence, readCompositeRank } from './composite-scoring'
-import { isJevProtocolV47, usesRetainedObstructionNoul } from './protocol-features'
+import { CompositeGateEvidence, hasJointConfirmation, readCompositeRank } from './composite-scoring'
+import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, usesRetainedObstructionNoul } from './protocol-features'
 import { SymbolSchema } from '../schemas'
 import { instrumentMarket, MarketKind } from '../instruments'
 import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './chart-assessments'
 import {
   JevContractError,
-  jevModel,
+  retainedJevModelV49,
   retainedJevModel,
   prepareJevRequest,
   type JevRequest,
@@ -109,7 +109,7 @@ export const retainedEntryJudgmentPolicy = {
 
 export const entryJudgmentPolicy = {
   ...retainedEntryJudgmentPolicy,
-  model: jevModel,
+  model: retainedJevModelV49,
   stateDefinition: entryEvidenceStateDefinition,
   evidenceInstructions:
     jevInstructions.entry +
@@ -139,7 +139,7 @@ export const symmetricEntryJudgmentPolicy = {
 }
 
 export const makeEntryJudgmentRequest = (input: {
-  readonly model?: JevRequest['model']
+  readonly model: JevRequest['model']
   readonly includeEquityObstruction?: boolean
   readonly numericalState: Readonly<Record<string, Schema.Json>>
   readonly chart: NativeChartEvidence
@@ -274,7 +274,7 @@ export const makeEntryJudgmentRequest = (input: {
         }
     }
     return yield* prepareJevRequest({
-      model: input.model ?? jevModel,
+      model: input.model,
       state: {
         schemaVersion:
           state.schemaVersion === 'bayn.jev-entry-state.v24'
@@ -312,13 +312,14 @@ export const evaluateSupportedEntryProposals = (input: {
   Result.gen(function* () {
     // Box handoff verification reproduces this state from source bars; it is not a provider answer.
     const composite =
-      input.protocol !== undefined && isJevProtocolV47(input.protocol)
+      input.protocol !== undefined && hasCompositeEntryProtocol(input.protocol)
         ? yield* Schema.decodeUnknownResult(CompositeGateEvidence)(input.verifiedRequest?.state).pipe(
             Result.mapError(
               (cause) => new JevContractError({ message: 'Missing verified composite proposal evidence', cause }),
             ),
           )
         : undefined
+    const verifyStop = input.protocol !== undefined && hasVerifiedStopProtocol(input.protocol)
     const includeEquityObstruction = input.protocol !== undefined && usesRetainedObstructionNoul(input.protocol)
     const supported: {
       readonly proposal: NativeEntryProposal
@@ -343,7 +344,10 @@ export const evaluateSupportedEntryProposals = (input: {
           new JevContractError({ message: 'Entry proposal is missing a required typed judgment' }),
         )
       const { affirmativeAtLeast, negativeAtMost } = entryJudgmentThresholds
-      if (setup.noul < affirmativeAtLeast || stop.noul < affirmativeAtLeast) {
+      const stopConfirmed = verifyStop
+        ? hasJointConfirmation(setup.noul, stop.noul, affirmativeAtLeast)
+        : stop.noul >= affirmativeAtLeast
+      if (setup.noul < affirmativeAtLeast || !stopConfirmed) {
         rejections.push({
           proposalId: proposal.proposalId,
           reason:
@@ -358,9 +362,14 @@ export const evaluateSupportedEntryProposals = (input: {
       let structuralSupport = Math.min(setup.noul, stop.noul)
       let compositeRank: bigint | undefined
       if (composite !== undefined) {
-        const obstruction = composite.proposals[proposal.source.setup]?.deterministicTargetObstruction
-        if (obstruction === undefined)
-          return yield* Result.fail(new JevContractError({ message: 'Missing deterministic target obstruction' }))
+        const facts = composite.proposals[proposal.source.setup]
+        if (facts === undefined)
+          return yield* Result.fail(new JevContractError({ message: 'Missing verified proposal structure' }))
+        if (verifyStop && (!facts.stopBeyondStructure || facts.stopTouchedSinceStructure)) {
+          rejections.push({ proposalId: proposal.proposalId, reason: 'INVALIDATION_UNSUPPORTED' })
+          continue
+        }
+        const obstruction = facts.deterministicTargetObstruction
         if (obstruction !== 'ABSENT') {
           rejections.push({
             proposalId: proposal.proposalId,

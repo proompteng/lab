@@ -1,5 +1,5 @@
-import { equityRiskParityMode } from './v47-equity-policy'
-import { isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
+import { equityRiskParityMode, jevEquityEntryCutoffMs, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import { hasCompositeEntryProtocol, isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -23,7 +23,7 @@ import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { jevMarketForCycle, jevCycleCandidates } from './markets'
-import { isContinuousMarket, type MarketHours } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import {
   jevFirstSignalDueMs,
   jevSignalDueAtMs,
@@ -47,6 +47,7 @@ import {
   type IntradayMarketDataService,
 } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -86,7 +87,7 @@ import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
 import {
   decideJevExit,
   jevBrokerEvidenceFreshUntilMs,
-  jevMaximumHoldDueAt,
+  jevMaximumHoldSchedule,
   jevProtectiveQuoteIsFresh,
   jevProtectiveStopCrossed,
   JevExitReason,
@@ -123,19 +124,42 @@ export const jevObservationQuery = (
   observedAt: string,
   purpose: JevPurpose,
   candidates = jevCycleCandidates(cycle, protocol.candidateSymbols, protocol.marketProfiles),
+  enforceMorningEntryCutoff = true,
 ): Result.Result<IntradaySnapshotQuery, JevContractError | JevAwaitingEvidence> => {
   const end = jevSignalWindowEndMs(Date.parse(observedAt), protocol)
   if (
     cycle.identity.strategyName !== 'jev' ||
     cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
-    (isJevProtocolV47(protocol) &&
+    (hasCompositeEntryProtocol(protocol) &&
       (outsideEquitySession(cycle, calendar) ||
         candidates.length === 0 ||
         candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
     observedAt < cycle.window.submissionOpenAt ||
-    observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt)
+    observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt) ||
+    (purpose === JevPurpose.Entry &&
+      !isContinuousMarket(calendar) &&
+      Date.parse(observedAt) >=
+        Date.parse(cycle.window.executionCloseAt) - protocol.entryCutoffMinutesBeforeClose * 60_000)
   )
     return Result.fail(new JevContractError({ message: 'Jev observation is outside its native purpose window' }))
+  if (
+    enforceMorningEntryCutoff &&
+    purpose === JevPurpose.Entry &&
+    !isContinuousMarket(calendar) &&
+    (() => {
+      const regularSession = regularEquitySessions(calendar).find(
+        (entry) => entry.date === cycle.identity.executionSessionDate,
+      )
+      return regularSession !== undefined && Date.parse(observedAt) >= jevEquityEntryCutoffMs(protocol, regularSession)
+    })()
+  )
+    return Result.fail(
+      new JevAwaitingEvidence({
+        message: 'Jev morning equity entry window has closed',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+        availableAt: cycle.window.submissionCutoffAt,
+      }),
+    )
   if (!isContinuousMarket(calendar) && end <= Date.parse(cycle.window.executionOpenAt))
     return Result.fail(
       new JevAwaitingEvidence({
@@ -175,7 +199,7 @@ export const jevPricingQuery = (
     )
   if (
     cycle.identity.strategyName !== 'jev' ||
-    (isJevProtocolV47(protocol) && outsideEquitySession(cycle, calendar)) ||
+    (hasCompositeEntryProtocol(protocol) && outsideEquitySession(cycle, calendar)) ||
     symbols.length === 0 ||
     new Set(symbols).size !== symbols.length ||
     symbols.some((symbol) => !protocol.universe.includes(symbol)) ||
@@ -585,10 +609,17 @@ export const compileJevEntry = (
         // zero displayed size fails closed through the standard eligibility guard below.
         if (flatExclusion === null || flatExclusion === JevEntryExclusion.DisplayedSize) continue
         let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
-        const candidateTrades = pricingSnapshot.trades.length > 0 ? pricingSnapshot.trades : decisionSnapshot.trades
-        for (const trade of candidateTrades) {
+        for (const trade of pricingSnapshot.trades) {
           if (trade.symbol !== symbol) continue
-          if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+          if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+            latestTrade = trade
+        }
+        if (latestTrade === undefined) {
+          for (const trade of decisionSnapshot.trades) {
+            if (trade.symbol !== symbol) continue
+            if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+              latestTrade = trade
+          }
         }
         if (latestTrade === undefined) {
           return yield* Result.fail(
@@ -620,6 +651,7 @@ export const compileJevEntry = (
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
+              policy: tradeAnchoredEntryPolicyForProtocol(protocol),
               observation: {
                 symbol,
                 side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
@@ -657,8 +689,14 @@ export const compileJevEntry = (
         tradeAnchoredDecisions[symbol] = anchored
         if (short) {
           bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          if (BigInt(askPriceMicros[symbol]!) < BigInt(anchored.entryLimitPriceMicros)) {
+            askPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          }
         } else {
           askPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          if (BigInt(bidPriceMicros[symbol]!) > BigInt(anchored.entryLimitPriceMicros)) {
+            bidPriceMicros[symbol] = anchored.entryLimitPriceMicros
+          }
         }
       }
       quotePrices = {
@@ -676,6 +714,7 @@ export const compileJevEntry = (
     }
 
     const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
+    const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52OrNewer(protocol)
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,
@@ -688,6 +727,7 @@ export const compileJevEntry = (
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
     }
@@ -706,6 +746,7 @@ export const compileJevEntry = (
         ? {
             sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
+            ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
     }
@@ -868,9 +909,12 @@ export const evaluateJevPositionManagement = (input: {
 }) =>
   Effect.suspend(() => {
     // Per-evaluation only: failures before the validated portfolio read have no holding deadline.
-    let maximumHoldDueAt: string | undefined
-    let maximumHoldEvaluatedAt: string | undefined
-    let maximumHoldEvidence: JevExitEvidence | undefined
+    let maximumHold:
+      | {
+          readonly schedule: ReturnType<typeof jevMaximumHoldSchedule>
+          readonly evidence: Omit<JevExitEvidence, 'trigger'>
+        }
+      | undefined
     let positionHold: JevPositionHold | undefined
     return Effect.gen(function* () {
       const store = yield* JevPositionStore
@@ -907,17 +951,15 @@ export const evaluateJevPositionManagement = (input: {
       if (firstFill === undefined || position === undefined)
         return yield* new JevContractError({ message: 'Managed position is missing its validated fill or cost basis' })
       const exitPlan = yield* Effect.fromResult(jevManagedExitPlan(portfolio, position.symbol))
-      maximumHoldDueAt = jevMaximumHoldDueAt(firstFill.occurredAt, exitPlan.levels.maximumHoldingMinutes)
-      maximumHoldEvaluatedAt = observedAt
-      maximumHoldEvidence = { ...evidence, trigger: { reason: JevExitReason.MaximumHold } }
-      if (Date.parse(observedAt) >= Date.parse(maximumHoldDueAt)) {
-        if (Date.parse(observedAt) >= jevBrokerEvidenceFreshUntilMs(portfolio.brokerState)) return undefined
-        return yield* Effect.fromResult(decideJevExit({ ...evidence, trigger: { reason: JevExitReason.MaximumHold } }))
-      }
+      const schedule = jevMaximumHoldSchedule(firstFill.occurredAt, exitPlan, input.protocol)
+      maximumHold = { schedule, evidence }
+      const exitAt = schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt
+      if (observedAt >= exitAt) return undefined
+      const timeToExitMs = Date.parse(exitAt) - Date.parse(observedAt)
       const pricingBudgetMs = Math.max(
         0,
         Math.min(
-          Date.parse(maximumHoldDueAt) - Date.parse(observedAt),
+          timeToExitMs,
           input.protocol.maximumQuoteAgeMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState) - Date.parse(observedAt) - 1,
         ),
@@ -959,6 +1001,9 @@ export const evaluateJevPositionManagement = (input: {
           positionHold = yield* Effect.fromResult(
             decideJevPositionHold({
               ...evidence,
+              ...(schedule.maximumHoldExitAt !== undefined && timeToExitMs < input.protocol.maximumQuoteAgeMs
+                ? { maximumHoldExitAt: schedule.maximumHoldExitAt }
+                : {}),
               authorityGenerationHash: input.authorityGenerationHash,
               source: {
                 manifest: pricing.manifest,
@@ -1033,41 +1078,47 @@ export const evaluateJevPositionManagement = (input: {
       }),
       Effect.flatMap((management) =>
         Effect.gen(function* () {
-          if (
-            maximumHoldDueAt === undefined ||
-            maximumHoldEvidence === undefined ||
-            maximumHoldEvaluatedAt === undefined
-          )
-            return management
+          if (maximumHold === undefined) return management
+          const { schedule, evidence } = maximumHold
+          const timing = { ...schedule, maximumHoldEvaluatedAt: evidence.observedAt }
           const checkedAt = yield* currentUtcInstant
-          if (Date.parse(checkedAt) >= Date.parse(maximumHoldDueAt)) {
-            yield* Effect.logInfo('Jev holding deadline reached').pipe(
+          if (checkedAt >= (schedule.maximumHoldExitAt ?? schedule.maximumHoldDueAt)) {
+            const remainingMs = Date.parse(schedule.maximumHoldDueAt) - Date.parse(checkedAt)
+            const freshUntil = jevBrokerEvidenceFreshUntilMs(evidence.portfolio.brokerState)
+            yield* Effect.logInfo(
+              remainingMs > 0 ? 'Jev timed exit window opened' : 'Jev holding deadline reached',
+            ).pipe(
               Effect.annotateLogs({
                 cycleId: input.cycle.identity.cycleId,
-                maximumHoldDueAt,
+                ...timing,
                 checkedAt,
-                deadlineOverrunMs: Date.parse(checkedAt) - Date.parse(maximumHoldDueAt),
-                brokerEvidenceFreshUntil: utcInstantFromEpochMillis(
-                  jevBrokerEvidenceFreshUntilMs(maximumHoldEvidence.portfolio.brokerState),
-                ),
+                remainingBudgetMs: Math.max(0, remainingMs),
+                deadlineOverrunMs: Math.max(0, -remainingMs),
+                brokerEvidenceFreshUntil: utcInstantFromEpochMillis(freshUntil),
               }),
             )
-            if (Date.parse(checkedAt) >= jevBrokerEvidenceFreshUntilMs(maximumHoldEvidence.portfolio.brokerState))
+            if (Date.parse(checkedAt) >= freshUntil)
               return {
                 _tag: 'Wait' as const,
                 details: {
                   waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' as const,
-                  maximumHoldDueAt,
-                  maximumHoldEvaluatedAt,
+                  ...timing,
                 },
               }
             return {
               _tag: 'Exit' as const,
-              target: yield* Effect.fromResult(decideJevExit({ ...maximumHoldEvidence, observedAt: checkedAt })),
+              target: yield* Effect.fromResult(
+                decideJevExit({
+                  ...evidence,
+                  ...(remainingMs > 0 ? { maximumHoldExitAt: schedule.maximumHoldExitAt } : {}),
+                  observedAt: checkedAt,
+                  trigger: { reason: JevExitReason.MaximumHold },
+                }),
+              ),
             }
           }
           return management._tag === 'Wait'
-            ? { ...management, details: { ...management.details, maximumHoldDueAt, maximumHoldEvaluatedAt } }
+            ? { ...management, details: { ...management.details, ...timing } }
             : management
         }),
       ),

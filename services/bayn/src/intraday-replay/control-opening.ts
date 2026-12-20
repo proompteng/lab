@@ -58,12 +58,13 @@ export const verifyControlStudyOpeningPreflight = <E, R>(
   })
 
 /** Normal reconciliation may retain accounting and restrict authority; it has no broker mutation capability. */
-export const captureControlStudyOpening = <E1, R1, E2, R2>(
+export const captureControlStudyOpening = <E1, R1, E2, R2, E3>(
   plan: Plan,
   runtime: ControlOpeningRuntime,
   dependencies: {
     readonly readBoundGeneration: Effect.Effect<string, E1, R1>
     readonly reconcile: Effect.Effect<ReconciliationPassResult, E2, R2>
+    readonly readPostedCashFees: (accountId: string, observedAt: string) => Effect.Effect<string | null, E3>
     readonly now: Effect.Effect<string>
   },
 ) =>
@@ -79,7 +80,17 @@ export const captureControlStudyOpening = <E1, R1, E2, R2>(
       return yield* new ControlStudyFailure({
         message: `Reconciliation changed the candidate account or authority (reconciled: ${riskContext.authority?.generationHash ?? 'missing'}, frozen: ${plan.candidate.authorityGenerationHash})`,
       })
-    // Preserve the pass verbatim, including used budgets and restrictions. Binding decides whether it is admissible.
+    // Only a reconciled, flat, zero-turnover opening can inherit a prior fee.
+    // Preserve the observations verbatim. An unconfirmed debit still fails binding.
+    const { account } = brokerState
+    const debit = BigInt(riskContext.dayStartEquityMicros) - BigInt(account.equityMicros)
+    const postedCashFeesMicros =
+      debit > 0n &&
+      report.metrics.accountingExact &&
+      account.cashMicros === account.equityMicros &&
+      riskContext.dailyTradedNotionalMicros === '0'
+        ? yield* dependencies.readPostedCashFees(account.accountId, account.observedAt)
+        : null
     return yield* Schema.decodeUnknownEffect(
       ControlStudyOpeningSchema,
       strictParseOptions,
@@ -89,6 +100,7 @@ export const captureControlStudyOpening = <E1, R1, E2, R2>(
       requestHash: runtime.requestHash,
       build: runtime.build,
       dailyTradedNotionalMicros: riskContext.dailyTradedNotionalMicros,
+      ...(postedCashFeesMicros === null ? {} : { postedCashFeesMicros }),
       inputs: {
         schemaVersion: 'bayn.account-protection-inputs.v1',
         observedAt: yield* dependencies.now,

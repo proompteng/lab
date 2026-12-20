@@ -18,7 +18,8 @@ import {
   recordColabRuntimeReaped,
   renderAgentsPrometheusMetrics,
 } from '../server/metrics'
-import { McpRunIdentityError, type McpRunIdentity } from '../server/mcp-run-identity'
+import { McpRunIdentityError } from '../server/mcp-run-identity'
+import type { ColabIdentity } from './identity'
 import { COLAB_GATEWAY_NAME, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
 import {
   ColabError,
@@ -32,7 +33,7 @@ import { COLAB_TOOLS, colabRetryAfterSeconds, colabToolErrorCode, toolPayload, t
 
 export const COLAB_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
-type AuditEvent = McpRunIdentity & {
+type AuditEvent = ColabIdentity & {
   tool: string
   status: ColabToolCallStatus
   errorCode: ColabErrorCode | 'NONE'
@@ -59,8 +60,8 @@ const rpcError = (
   )
 
 export const createColabGatewayHandler = (options: {
-  verify: (token: string) => Promise<McpRunIdentity>
-  rememberOwner?: (identity: McpRunIdentity) => void
+  verify: (token: string) => Promise<ColabIdentity>
+  rememberOwner?: (identity: ColabIdentity) => void
   upstream: ColabUpstream
   credentialsReady: () => Promise<boolean>
   maxConcurrentRuntimes: number
@@ -101,7 +102,7 @@ export const createColabGatewayHandler = (options: {
     }
     const token = request.headers.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1]
     if (!token) return json({ error: 'invalid_token' }, 401, authenticate)
-    let identity: McpRunIdentity
+    let identity: ColabIdentity
     try {
       identity = await options.verify(token)
     } catch (error) {

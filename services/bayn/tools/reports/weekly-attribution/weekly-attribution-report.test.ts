@@ -25,6 +25,7 @@ import {
   SleeveMode,
   Strategy,
 } from '@/tools/multi-account-daily-sleeves/contract'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { buildScorecard, Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { CoreReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 import {
@@ -438,6 +439,92 @@ const fixture = (count: number = dates.length, slipBps = 1) => {
     },
   }
 }
+
+const jevAudit = (date: Session['date'], slipBps: number, sleeve: keyof typeof jevPrograms): Session => {
+  const source = auditSession(date, 20, slipBps)
+  const symbol = sleeve === 'JEV_V51' ? 'AAPL' : 'MU'
+  return {
+    ...source,
+    entries: source.entries.map((entry) => ({ ...entry, sleeve, symbol, holdMinutes: 45 })),
+    orders: source.orders.map((order) => ({ ...order, symbol })),
+    fills: source.fills.map((fill) => ({ ...fill, symbol })),
+  }
+}
+
+test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52', 'JEV_V53', 'JEV_V54'] as const)(
+  'preserves settled %s returns and keeps daily slippage separate from B0 qualification',
+  (cohort) => {
+    const program = jevPrograms[cohort]
+    const other =
+      cohort === 'JEV_V49'
+        ? 'JEV_V50'
+        : cohort === 'JEV_V50'
+          ? 'JEV_V49'
+          : cohort === 'JEV_V51'
+            ? 'JEV_V52'
+            : cohort === 'JEV_V52'
+              ? 'JEV_V53'
+              : cohort === 'JEV_V53'
+                ? 'JEV_V54'
+                : 'JEV_V53'
+    const input = fixture(2)
+    input.audit = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [jevAudit(dates[0], 4, cohort), jevAudit(dates[1], 6, cohort)],
+    })
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    const scorecard = Result.getOrThrow(
+      buildScorecard(
+        { intraday: [{ ...input.audit, sessions: [input.audit.sessions[0]] }], macroCore: [], macroCanary: [] },
+        {
+          intradayAccountId: intradayId,
+          date: dates[0],
+          strategyProtocol: program.strategyProtocol,
+        },
+      ),
+    )
+    const report = Result.getOrThrow(buildWeeklyAttributionReport({ ...input, scorecard }))
+    expect(report.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 1 })
+    expect(report.accounts.intraday).toMatchObject({
+      netPnlMicros: '40000000',
+      status: AttributionStatus.Watch,
+      slippage: { cohort, samples: 2, meanBps: 5, medianBps: null, budgetBps: null, status: AttributionStatus.Watch },
+    })
+    const markdown = renderWeeklyAttributionMarkdown(report)
+    expect(markdown).toContain(program.label)
+    expect(markdown).not.toContain(jevPrograms[other].label)
+    expect(markdown).not.toContain('B0')
+    expect(
+      Result.getOrThrow(buildWeeklyKnowledgeDelta(report, commit)).rules.some((rule) => rule.name.includes('B0')),
+    ).toBe(false)
+    expect(
+      Result.isFailure(
+        buildWeeklyAttributionReport({ ...input, scorecard: { ...scorecard, QUALIFICATION_GATE: Gate.Pass } }),
+      ),
+    ).toBe(true)
+
+    const wrongProtocol = {
+      ...scorecard,
+      intraday: {
+        ...scorecard.intraday,
+        slippage: { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms[other].strategyProtocol },
+      },
+    }
+    expect(Result.isFailure(buildWeeklyAttributionReport({ ...input, scorecard: wrongProtocol }))).toBe(true)
+
+    input.audit.sessions[1] = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [jevAudit(dates[1], 6, other)],
+    }).sessions[0]
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    rejects(input, 'MixedJevProtocols')
+    input.audit.sessions[1] = fixture(2).audit.sessions[1]
+    input.accountEvidence.intraday.auditSha256 = hash(input.audit)
+    const mixed = Result.getOrThrow(buildWeeklyAttributionReport(input))
+    expect(mixed.accounts.intraday.status).toBe(AttributionStatus.Breach)
+    expect(mixed.accounts.intraday.netPnlMicros).toBeNull()
+  },
+)
 
 test('rolls up five aligned sessions, including capital-weighted combined returns and compounded drawdown', () => {
   const report = Result.getOrThrow(buildWeeklyAttributionReport(fixture()))

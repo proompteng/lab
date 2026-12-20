@@ -7,6 +7,7 @@ import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
 
 import { operationalError } from '../errors'
 import { FillSchema, OrderStatus } from '../execution/contracts'
+import { isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
   currentProtectionEvidenceVersion,
@@ -65,10 +66,24 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       yield* requireMatch(
         yield* sql`
       SELECT (
-        SELECT count(*)::integer FROM intents
-        WHERE account_id = ${state.account.accountId}
-          AND intent_id = ANY(${verifiedExternalIntentIds}::text[])
-          AND protection IS NOT NULL
+        SELECT count(*)::integer FROM intents i
+        WHERE i.account_id = ${state.account.accountId}
+          AND i.intent_id = ANY(${verifiedExternalIntentIds}::text[])
+          AND (
+            i.protection IS NOT NULL
+            OR (
+              i.order_type = 'LIMIT'
+              AND EXISTS (
+                SELECT 1 FROM autonomous_cycle_paper_closures cl
+                JOIN autonomous_cycles c ON c.cycle_id = cl.cycle_id
+                WHERE cl.cycle_id = i.cycle_id
+                  AND c.account_id = i.account_id
+                  AND c.state = 'ACTIVE'
+                  AND c.cycle_id <> ${cycleId}
+                  AND cl.document #> '{document,orderedIntentIds}' ? i.intent_id
+              )
+            )
+          )
       ) = ${verifiedExternalIntentIds.length} AS matches
     `,
       )
@@ -82,7 +97,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       WHERE decision.cycle_id = ${cycleId} AND decision.decision_hash = ${portfolio.entryDecisionHash}
         AND cycle.strategy_name = 'jev' AND cycle.account_id = ${state.account.accountId}
         AND decision.document #>> '{bindings,accountId}' = cycle.account_id
-        AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
+        AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
         AND decision.document #> '{strategyDecision,exitPolicy}' = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
         AND NOT EXISTS (
           SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND decision.document -> 'orderedIntentIds' ? intent.intent_id
@@ -445,19 +460,28 @@ export const makeJevPositionStore = Effect.gen(function* () {
       `,
         )
         const [entry] = yield* Schema.decodeUnknownEffect(
-          Schema.Tuple([Schema.Struct({ exitPolicy: JevPositionExitPolicySchema })]),
+          Schema.Tuple([
+            Schema.Struct({
+              exitPolicy: JevPositionExitPolicySchema,
+              protocolVersion: Schema.NullOr(Schema.String),
+            }),
+          ]),
           strictParseOptions,
         )(
           yield* sql`
-          SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy"
+          SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy",
+                 document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolVersion"
           FROM autonomous_cycle_shadow_decisions
           WHERE cycle_id = ${cycleId} AND decision_hash = ${entryDecisionHash}
         `,
         )
+        const concurrentDisjointManage =
+          entry.protocolVersion !== null && isJevProtocolV52OrNewer({ schemaVersion: entry.protocolVersion })
         const portfolio = yield* Effect.fromResult(
           decodeJevPortfolio({
             purpose: JevPurpose.Manage,
             protectionEvidenceVersion: currentProtectionEvidenceVersion,
+            ...(concurrentDisjointManage ? { concurrentDisjointPositions: true as const } : {}),
             brokerState,
             entryDecisionHash,
             ...(managedSymbol === undefined ? {} : { managedSymbol }),

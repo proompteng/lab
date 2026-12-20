@@ -89,9 +89,9 @@ const matchedFixture = (options?: {
       rates: [
         {
           provider: 'typesafe' as const,
-          model: 'jev-1.14.0' as const,
+          model: defaultJevProtocolDocument.model,
           currency: 'USD' as const,
-          source: 'https://docs.typesafe.ai/models (bayn.jev-migration-acceptance.v2 floor)',
+          source: 'Synthetic replay at the standard Jev rate',
           effectiveFrom: '2026-12-10T00:00:00.000Z',
           effectiveUntil: '2027-02-01T00:00:00.000Z',
           inputMicrosPerMillionTokens: '42000',
@@ -149,9 +149,9 @@ const matchedFixture = (options?: {
   }
 
   const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
-  const boundInput = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
   const planText = `${JSON.stringify(plan, null, 2)}\n`
   const openingText = `${JSON.stringify(opening, null, 2)}\n`
+  const boundInput = Result.getOrThrow(bindControlStudyInput(plan, openingText, exported, source, receipt))
   const boundInputText = `${JSON.stringify(boundInput, null, 2)}\n`
   const binding = {
     schemaVersion: 'bayn.control-study-binding.v1' as const,

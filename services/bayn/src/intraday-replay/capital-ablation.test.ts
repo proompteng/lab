@@ -1,4 +1,3 @@
-import { retainedJevProtocolV39Document, retainedJevProtocolV46Document } from '../jev/protocol'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -15,7 +14,12 @@ import {
 } from '../jev/native.test-support'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV39Document,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
 import { cryptoMomentumFixture as cryptoMarketFixture } from '../testing/crypto-market-fixture'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import type { IntradayQuote } from '../market-data/intraday/model'
@@ -81,12 +85,13 @@ const opportunity = (
   supportsEntry = true,
   probability = 0.8,
   returns?: Readonly<Record<string, number>>,
+  protocol: typeof defaultJevProtocolDocument | typeof retainedJevProtocolV49Document = defaultJevProtocolDocument,
 ): CapitalOpportunity => {
   const native = nativeJevFixture(
     undefined,
     new Date(baseAt - 100 + offsetMs).toISOString(),
     undefined,
-    undefined,
+    protocol,
     undefined,
     returns,
   )
@@ -365,10 +370,18 @@ test('retired or changed protocols, duplicate ids and foreign accounts cannot co
   ).toBe(true)
 })
 
+test('capital comparisons preserve v49 populations and reject mixed v49 and v50 evidence', () => {
+  const retained = opportunity(0, true, 0.8, undefined, retainedJevProtocolV49Document)
+  expect(Result.getOrThrow(validateCapitalPopulation([retained], terms))).toBe(
+    Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV49Document)),
+  )
+  expect(Result.isFailure(validateCapitalPopulation([retained, opportunity(1000)], terms))).toBe(true)
+})
+
 test('uncertain proposal judgments stay outside both funded populations', () => {
   const opp = opportunity(0, true, 0.6)
   const [baseline, candidate] = evaluate([opp])
-  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v47')
+  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v50')
   expect(defaultJevProtocolDocument.entrySelectionPolicy).toBe('source-anchored-proposal-judgments')
   expect(baseline?.metrics.filledEntries).toBe(0)
   expect(candidate?.metrics.filledEntries).toBe(0)

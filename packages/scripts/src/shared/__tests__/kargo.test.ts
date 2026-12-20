@@ -425,6 +425,8 @@ const expected = {
       'flake.lock',
       'flake.nix',
       'nix/images/hermes-toolchain.nix',
+      'nix/images/openresearch-cli.nix',
+      'nix/images/openresearch.json',
       'nix/packages.nix',
       'argocd/applications/hermes',
     ],
@@ -492,7 +494,7 @@ const expected = {
       imageRepo('agents-codex-runner'),
       imageRepo('anypi'),
     ],
-    apps: ['agents', 'atuin'],
+    apps: ['agents', 'atuin', 'openresearch'],
     includePaths: [
       'packages/agent-contracts',
       'packages/codex',
@@ -509,6 +511,8 @@ const expected = {
       'nix/images/agents.nix',
       'patches/effect@4.1.4.patch',
       'nix/images/antigravity-cli.nix',
+      'nix/images/openresearch-cli.nix',
+      'nix/images/openresearch.json',
       'nix/images/openai-codex-cli.nix',
       'nix/images/agentrun-tools.nix',
       'nix/images/agentrun-bayn-uv.sh',
@@ -639,7 +643,7 @@ describe('Kargo direct-push GitOps contract', () => {
   })
 
   it('uses the current Kargo patch and persists Argo resource health for Stage checks', () => {
-    expect(kargoHelmElement?.version).toBe('1.12.8')
+    expect(kargoHelmElement?.version).toBe('1.12.9')
     expect(kargoHelmValues.global.systemResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global.sharedResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global).not.toHaveProperty('clusterSecretsNamespace')
@@ -781,7 +785,7 @@ describe('Kargo direct-push GitOps contract', () => {
       const freightGitRepo = 'freightGitRepo' in contract ? contract.freightGitRepo : gitRepo
       const warehouse = warehouseMap.get(stageName)
       const sourceFromImage = contract.creationCriteria === 'image-revision'
-      expect(warehouse).toBeDefined()
+      expect(warehouse?.kind).toBe('Warehouse')
       expect(warehouse?.metadata?.namespace).toBe(projectForStage(stageName))
       expect(warehouse?.spec?.interval).toBe('1m0s')
       expect(warehouse?.spec?.freightCreationPolicy).toBe('Automatic')

@@ -41,7 +41,11 @@ const clusterBySymbol = Object.freeze({
   SPY: 'BROAD_INDEX',
 } as const)
 type PortfolioRiskSymbol = keyof typeof clusterBySymbol
+export type PortfolioRiskCluster = (typeof clusterBySymbol)[PortfolioRiskSymbol]
 const universeSize = Object.keys(clusterBySymbol).length
+
+export const portfolioRiskClusterForSymbol = (symbol: string): PortfolioRiskCluster | undefined =>
+  Object.hasOwn(clusterBySymbol, symbol) ? clusterBySymbol[symbol as PortfolioRiskSymbol] : undefined
 
 export const PortfolioRiskSymbolSchema = Schema.String.pipe(
   Schema.refine((symbol): symbol is PortfolioRiskSymbol => Object.hasOwn(clusterBySymbol, symbol), {
@@ -50,11 +54,12 @@ export const PortfolioRiskSymbolSchema = Schema.String.pipe(
 )
 const SideSchema = Schema.Enum(RiskParitySide)
 const PositiveBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000))
+const PositiveGrossBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(20_000))
 
 export const PortfolioRiskPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v1'),
   maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
-  maxPortfolioGrossWeightBps: PositiveBps,
+  maxPortfolioGrossWeightBps: PositiveGrossBps,
   maxPortfolioNetDirectionalWeightBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
   maxAggregateOpenRiskBps: PositiveBps,
   maxPerPositionWeightBps: PositiveBps,

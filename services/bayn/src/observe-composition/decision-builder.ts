@@ -12,6 +12,7 @@ import {
 } from '../strategy/runtime-decision'
 import { isBalancedMiddayBasket } from '../strategy/intraday-alpha/decision'
 import { jevEntryPriceAllowances } from '../jev/entry-economics'
+import type { TradeAnchoredEntryDecision } from '../jev/trade-anchored-entry'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { accountTradingDate } from '../time'
@@ -37,6 +38,7 @@ import {
   type JevExitTarget,
 } from '../jev/exit'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../jev/portfolio'
+import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import {
   compileJevEntry,
   JevAwaitingEvidence,
@@ -93,7 +95,7 @@ import {
   type ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
 import { strictParseOptions } from '../schemas'
-import { currentUtcInstant } from '../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import {
   planTargets,
@@ -107,7 +109,12 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import { isIntradayAlphaRuntime, strategyTradingProtocol, type StrategyRuntime } from '../strategy'
+import {
+  isIntradayAlphaRuntime,
+  strategyTradingProtocol,
+  supportsConcurrentDisjointPositions,
+  type StrategyRuntime,
+} from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
 import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
@@ -331,6 +338,8 @@ type ObservePlannerPreparation = {
 type ObservePlannerOverrides = {
   readonly allocationCapitalMicros?: string
   readonly targetWeights?: RuntimeStrategyDecision['targetWeights']
+  readonly maximumSymbolWeight?: number
+  readonly maximumGrossWeight?: number
   readonly submissionCutoffAt?: string
   readonly entrySizingControl?: ReplayEntrySizingControl
   readonly freshAnchorControl?: ReplayFreshAnchorControl
@@ -680,6 +689,26 @@ export const readObserveDecisionFacts = <R>(
   BrokerRead | R
 > =>
   Effect.gen(function* () {
+    const checkedAt = yield* currentUtcInstant
+    const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
+    if (Date.parse(checkedAt) >= admissionExpiresAt) {
+      yield* Effect.logInfo('Entry admission expired before broker reconciliation; skipping pre-inference reads').pipe(
+        Effect.annotateLogs({
+          cycleId: input.cycle.identity.cycleId,
+          checkedAt,
+          admissionExpiresAt: utcInstantFromEpochMillis(admissionExpiresAt),
+        }),
+      )
+      return yield* new ObserveDecisionAwaitingSignal({
+        message: 'Entry admission expired before reconciliation',
+        readiness: {
+          reason: DecisionReadinessReason.NoEligibleCandidate,
+          message: 'The unused entry lease has expired',
+        },
+        observedAt: checkedAt,
+        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+      })
+    }
     const reconciliation = yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError))
     const evaluatedAt = yield* currentUtcInstant
     yield* Effect.fromResult(
@@ -692,7 +721,7 @@ export const readObserveDecisionFacts = <R>(
         operation: 'current-decision',
         message: 'Unresolved broker mutations prevent Jev entry',
       })
-    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
     const stoppedSides = reconciliation.sessionStoppedSides ?? []
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
@@ -855,6 +884,7 @@ type CompiledObserveStrategyDecision = {
   readonly maximumBuyQuantityAtoms?: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms?: Readonly<Record<string, string>>
   readonly planningTargetWeights?: RuntimeStrategyDecision['targetWeights']
+  readonly tradeAnchoredDecisions?: Readonly<Record<string, TradeAnchoredEntryDecision>>
   readonly decisionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
   readonly executionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
 }
@@ -936,7 +966,15 @@ const compileObserveStrategyDecision = <R>(
       })
     const protocol = yield* Effect.fromResult(nativeJevProtocol(input.strategy))
     const candidateQuery = yield* Effect.fromResult(
-      jevObservationQuery(input.cycle, protocol, executionSession.calendar, initialFacts.evaluatedAt, JevPurpose.Entry),
+      jevObservationQuery(
+        input.cycle,
+        protocol,
+        executionSession.calendar,
+        initialFacts.evaluatedAt,
+        JevPurpose.Entry,
+        undefined,
+        !isIntradayAlphaRuntime(input.strategy),
+      ),
     )
     const query = candidateQuery
     const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
@@ -970,19 +1008,33 @@ const compileObserveStrategyDecision = <R>(
       loadSnapshot,
     })
     const hasCoHeldPositions =
-      isIntradayAlphaRuntime(input.strategy) &&
+      supportsConcurrentDisjointPositions(input.strategy) &&
       portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
     // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     if (
       decision.selectedSymbols.length === 0 &&
       (hasCoHeldPositions ||
         admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
-    )
+    ) {
+      const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
+        ? undefined
+        : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
+      // signal window's inference interval; executionAdvanceDeadline already schedules the
+      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
+      const availableAt =
+        nextWindowDueMs !== undefined &&
+        nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
+        admissionExpiresAt > Date.parse(decision.decidedAt)
+          ? utcInstantFromEpochMillis(admissionExpiresAt)
+          : undefined
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
         readiness: DecisionReadinessReason.NoEligibleCandidate,
+        ...(availableAt === undefined ? {} : { availableAt }),
         entryAbstention: decision,
       })
+    }
     const pricingReconciliation =
       decision.selectedSymbols.length === 0 || input.reconcileForPricing === undefined
         ? undefined
@@ -992,7 +1044,7 @@ const compileObserveStrategyDecision = <R>(
     const reconciliation =
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
-    const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const concurrentEntry = supportsConcurrentDisjointPositions(input.strategy)
     const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
     yield* Effect.fromResult(
       decodeJevPortfolio({
@@ -1007,6 +1059,19 @@ const compileObserveStrategyDecision = <R>(
         component: 'strategy',
         operation: 'current-decision',
         message: 'Broker mutations changed during Jev inference',
+      })
+    if (
+      concurrentEntry &&
+      decision.selectedSymbols.some((symbol) =>
+        reconciliation.brokerState.positions.some(
+          (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+        ),
+      )
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol position opened during Jev inference',
       })
     yield* Effect.fromResult(
       requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
@@ -1170,11 +1235,15 @@ export const prepareObservePlanner = <R>(
           })
           if (Result.isFailure(boundPrices)) return Result.fail(boundPrices.failure)
           const hasCoHeldPositions =
-            isIntradayAlphaRuntime(input.strategy) &&
+            supportsConcurrentDisjointPositions(input.strategy) &&
             facts.reconciliation.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
           const plannerInput: TargetPlannerInput = {
             schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
             ...commonPlannerInput,
+            ...(overrides.maximumSymbolWeight === undefined
+              ? {}
+              : { maximumSymbolWeight: overrides.maximumSymbolWeight }),
+            ...(overrides.maximumGrossWeight === undefined ? {} : { maximumGrossWeight: overrides.maximumGrossWeight }),
             referencePrices: boundPrices.success,
             precision: {
               quantityIncrementAtoms: input.executionModel.precision.quantityIncrementAtoms,
@@ -1466,7 +1535,7 @@ export function buildStrategyCycleDecision<R>(
     )
     let allocationCapitalMicros: bigint | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
-      const disjointEntry = isIntradayAlphaRuntime(input.strategy)
+      const disjointEntry = supportsConcurrentDisjointPositions(input.strategy)
       allocationCapitalMicros = hasExternalPosition
         ? 0n
         : yield* Effect.fromResult(
@@ -1557,9 +1626,25 @@ export function buildStrategyCycleDecision<R>(
         })
       }
     }
+    const weightValues = Object.values(planningTargetWeights)
+    const maxAbsPlanningWeight = weightValues.reduce((max, weight) => Math.max(max, Math.abs(weight)), 0)
+    const grossPlanningWeight = weightValues.reduce((sum, weight) => sum + Math.abs(weight), 0)
+    const leveragedBounds =
+      (maxAbsPlanningWeight > 1 || grossPlanningWeight > 1 + 1e-12) &&
+      input.strategy.definition.name === 'jev' &&
+      input.strategy.definition.holdingPeriod === 'INTRADAY'
+        ? (() => {
+            const protocol = strategyTradingProtocol(input.strategy)
+            return {
+              ...(protocol.maximumSymbolWeight > 1 ? { maximumSymbolWeight: protocol.maximumSymbolWeight } : {}),
+              ...(protocol.maximumGrossWeight > 1 ? { maximumGrossWeight: protocol.maximumGrossWeight } : {}),
+            }
+          })()
+        : {}
     const plannerPreparation = yield* Effect.fromResult(
       prepareObservePlanner(input, facts, compiled, {
         targetWeights: planningTargetWeights,
+        ...leveragedBounds,
         ...(allocationCapitalMicros === undefined
           ? {}
           : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
@@ -1587,19 +1672,25 @@ export function buildStrategyCycleDecision<R>(
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
       })
     }
+    const allTradeAnchored =
+      isProtectedEntryTarget(entryDecision) &&
+      entryDecision.selectedSymbols.length > 0 &&
+      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
     const entryLimitSlippageBps =
       requirements.documentMode === Authority.Execution
         ? isIntradayAlphaTarget(entryDecision)
           ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : isProtectedEntryTarget(entryDecision)
-            ? Math.min(
-                input.policy.maxAdverseSlippageBps,
-                ...entryDecision.selectedSymbols.map(
-                  (symbol) =>
-                    jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-                ),
-              )
-            : input.policy.maxAdverseSlippageBps
+          : allTradeAnchored
+            ? 0
+            : isProtectedEntryTarget(entryDecision)
+              ? Math.min(
+                  input.policy.maxAdverseSlippageBps,
+                  ...entryDecision.selectedSymbols.map(
+                    (symbol) =>
+                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                  ),
+                )
+              : input.policy.maxAdverseSlippageBps
         : 0
     const riskInputs = yield* Effect.fromResult(
       reduceObserveRiskInputs(
@@ -1921,11 +2012,16 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const persistedUniverse = isSnapshotExecutionMarketDataBinding(entryMarketData)
       ? entryMarketData.universe
       : undefined
-    const ownedSymbols = isIntradayAlphaTarget(entryDocument.strategyDecision)
-      ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
-      : undefined
+    const ownedSymbols =
+      isIntradayAlphaTarget(entryDocument.strategyDecision) ||
+      (entryDocument.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' &&
+        entryDocument.strategyDecision.evidence.observation.protocol.maximumPositions > 1)
+        ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
+        : undefined
     const requestedLeg =
-      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+      (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
+        entryDocument.strategyDecision.phase === 'NOISE_AREA_TREND')
         ? request.exitTarget?.symbols
         : undefined
     const closingPass = selectClosingSymbolPass(

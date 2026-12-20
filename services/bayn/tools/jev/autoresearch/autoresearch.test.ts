@@ -43,6 +43,8 @@ test.each([
 
 test('checks nested state and byte budget, not just question syntax', () => {
   expect(lintRequest(valid)).toEqual([])
+  expect(valid.model).toBe('jev-1.16.0')
+  expect(lintRequest({ ...valid, model: 'jev-1.14.0' })).toContain('model')
   for (const [value, code] of [
     ['chart_' + 'ab'.repeat(32), 'hash'],
     ['ca11ca11ab', 'hash'],
@@ -89,6 +91,7 @@ test('does not count unknown charts as clear or relax either other gate', () => 
 test('replays native chart and entry builders without changing their evidence', () => {
   const { decision } = Result.getOrThrow(shortNativeEntryFixture('jev-test', retainedJevProtocolV44Document))
   const audit = auditTarget(decision, sha256('fixture'))
+  expect(audit.stages.flatMap((s) => s.issues)).not.toContain('model')
   expect(audit.stages.find((s) => s.kind === 'chart')?.issues).toContain('hash')
   expect(audit.stages.find((s) => s.kind === 'entry')?.issues).toContain('numeric_state')
   const selected = audit.rows.filter((r) => r.selected)
@@ -113,7 +116,48 @@ test('CLI validates all NDJSON and pins the input bytes', async () => {
   }
   const editor = nativeEditor()
   expect(Object.keys(editor.baseline)).toEqual(['entry'])
+  expect(editor.editor.costBasis).toBeNull()
   expect(editor.editor.policy).toMatchObject({ model: 'glm-5.3-flash-free', maximumModelCalls: 1 })
+})
+
+test('freezes a documented capacity rate and rejects missing, mismatched or invalid sources', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bayn-editor-'))
+  try {
+    const rate = join(dir, 'rate.json')
+    const evidence = join(dir, 'source')
+    writeFileSync(evidence, 'reserved fixture')
+    const basis = {
+      sourceEvidenceHash: sha256('reserved fixture'),
+      effectiveFrom: '2026-12-01T00:00:00.000Z',
+      effectiveUntil: '2026-12-30T00:00:00.000Z',
+      allocation: 'reserved-capacity-wall-time',
+      picoUsdPerSecond: '12000000000',
+    } as const
+    writeFileSync(rate, JSON.stringify(basis))
+    const loaded = nativeEditor({ rate, evidence })
+    expect(loaded.editor.costBasis).toEqual(basis)
+    expect(loaded.editor.policy).toEqual(nativeEditor().editor.policy)
+    for (const invalid of [
+      null,
+      { ...basis, sourceEvidenceHash: '0'.repeat(64) },
+      { ...basis, extra: 0 },
+      { ...basis, effectiveUntil: basis.effectiveFrom },
+      { ...basis, picoUsdPerSecond: '0' },
+      { ...basis, picoUsdPerSecond: String(2n ** 128n) },
+    ]) {
+      writeFileSync(rate, JSON.stringify(invalid))
+      expect(() => nativeEditor({ rate, evidence })).toThrow()
+    }
+    writeFileSync(rate, JSON.stringify(basis))
+    writeFileSync(evidence, '')
+    writeFileSync(rate, JSON.stringify({ ...basis, sourceEvidenceHash: sha256('') }))
+    expect(() => nativeEditor({ rate, evidence })).toThrow()
+    writeFileSync(rate, JSON.stringify(basis))
+    writeFileSync(evidence, 'changed')
+    expect(() => nativeEditor({ rate, evidence })).toThrow()
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
 })
 
 test('binds projected candles and prices to the canonical native proposal ID', () => {
@@ -150,7 +194,7 @@ test('the retained v46 chart and entry builders preserve their lint verdict', ()
   expect(stages.some((s) => s.kind === 'entry' && s.issues.includes('numeric_state'))).toBeTrue()
 })
 
-test('v47 wire lint flags are confined to the content-addressed PNG reference substituted by Jev', () => {
+test('current wire lint flags are confined to the content-addressed PNG reference substituted by Jev', () => {
   const { batchPlan, batchResult } = Result.getOrThrow(shortNativeEntryFixture())
   let judgments = 0
   for (const candidate of batchPlan.candidates) {

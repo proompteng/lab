@@ -1,3 +1,4 @@
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { Data, Effect, FileSystem, Result, Schema } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { currentEquityMarketProfile } from '../jev/markets'
@@ -60,7 +61,7 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
         (native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
           native.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
           native.protocol.schemaVersion !== 'bayn.jev.protocol.v46' &&
-          native.protocol.schemaVersion !== 'bayn.jev.protocol.v47') ||
+          !hasCompositeEntryProtocol(native.protocol)) ||
         manifest.schemaVersion !== 'bayn.streaming-market-snapshot.v1' ||
         manifest.feed !== 'iex' ||
         manifest.delayClass !== 'real_time_exchange_only' ||
@@ -71,7 +72,7 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
         seenBatches.has(batchPlan.batchId)
       )
         return yield* fail(
-          'Benchmark request does not bind a unique candidate-only v44, v45, v46, or v47 equity observation',
+          'Benchmark request does not bind a unique candidate-only v44, v45, v46, v47, v49, or v50 equity observation',
         )
       seenBatches.add(batchPlan.batchId)
       const observedAtMs = Date.parse(manifest.observedAt)

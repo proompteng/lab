@@ -4,7 +4,23 @@ import { isIsoDate } from '@/src/schemas'
 import { utcDateFromEpochMillis } from '@/src/time'
 import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
 import type { ShadowBars } from './market'
-import { auditPrices, decide, quoteSymbols, score, settleCut, shadowSleeves, type Cut, type Journal } from './book'
+import { openChallenge, closeChallenge, challenge, type Track, type ChallengePlan } from './challenge'
+import { summarize, measureChallenge, reviewAdmissions } from './paired-session'
+import { ShadowQuoteError, type ShadowQuote } from './quotes'
+import {
+  auditPrices,
+  comparePrices,
+  type AuditPrices,
+  decide,
+  entryScreen,
+  entryNames,
+  screenEntries,
+  quoteSymbols,
+  settleCut,
+  shadowSleeves,
+  type Cut,
+  type Journal,
+} from './book'
 import {
   asTape,
   closeTime,
@@ -30,13 +46,89 @@ import {
 export const shadowService = 'BaynIntradayShadow'
 export const shadowKey = 'iex'
 type Context = restate.ObjectContext
-type Warm = { hash: string; previousClose: IntradayTape['previousClose'] }
+type Warm = { key: string; hash: string; previousClose: IntradayTape['previousClose'] }
 type Fault = { at: number; stage: string }
-type Loading = { closes: Closes; ready: number }
+type Loading = { key: string; closes: Closes; ready: number }
 const noRetry = { maxRetryAttempts: 1 }
-const resultKey = (date: string) => 'result:' + date
-const auditKey = (date: string) => 'audit:' + date
+export const resultKey = (date: string) => trialKey(date) + ':result'
+const auditKey = (date: string) => trialKey(date) + ':audit'
 const priorKey = (i: number) => 'prior:' + i
+const trackKey = 'challenge:' + challenge.protocol
+export const trialKey = (date: string) => trackKey + ':' + date
+type Trial = {
+  plan: ChallengePlan
+  close:
+    | (ReturnType<typeof closeChallenge>['close'] & {
+        evidence: ReturnType<typeof measureChallenge>['evidence'] | null
+      })
+    | null
+  failure: 'unbound' | null
+}
+
+const register = async (ctx: Context, window: Window, revision: string) => {
+  const { day, previous } = window
+  const key = trialKey(day.session)
+  const existing = await ctx.get<Trial>(key)
+  // A release between the previous close and warmup must not invalidate every
+  // cut tomorrow. Keep the original plan and change only the pre-data revision.
+  if (existing !== null) {
+    if (
+      existing.plan.revision === revision ||
+      existing.plan.blocked !== null ||
+      existing.close !== null ||
+      existing.failure !== null
+    )
+      return
+    const now = await ctx.date.now()
+    if (
+      now >= day.openMs - preOpenMs ||
+      existing.plan.openMs !== day.openMs ||
+      existing.plan.previous !== previous.at(-1)!.session ||
+      existing.plan.session !== day.session ||
+      (await ctx.get('loading')) !== null ||
+      (await ctx.get('warm')) !== null ||
+      (await ctx.get(resultKey(day.session))) !== null
+    )
+      return
+    const track = await ctx.get<Track>(trackKey)
+    const plan = openChallenge(track, { ...existing.plan, now, revision })
+    if (plan.blocked !== null || JSON.stringify(plan) !== JSON.stringify({ ...existing.plan, now, revision })) return
+    ctx.set(key + ':superseded:' + existing.plan.revision + ':' + existing.plan.now, existing)
+    ctx.set(key, { ...existing, plan } satisfies Trial)
+    return
+  }
+  const track = await ctx.get<Track>(trackKey)
+  const plan = openChallenge(track, {
+    session: day.session,
+    previous: previous.at(-1)!.session,
+    openMs: day.openMs,
+    now: await ctx.date.now(),
+    revision,
+  })
+  ctx.set(key, { plan, close: null, failure: null } satisfies Trial)
+}
+
+const conclude = async (ctx: Context, session: string, journal: Journal | null, prices: AuditPrices) => {
+  const key = trialKey(session)
+  const trial = await ctx.get<Trial>(key)
+  if (trial === null || trial.plan.blocked !== null || trial.close !== null || trial.failure !== null) return
+  const track = await ctx.get<Track>(trackKey)
+  try {
+    const { marks, evidence } =
+      journal === null
+        ? { marks: Object.fromEntries(challenge.members.map((m) => [m.id, null])), evidence: null }
+        : measureChallenge(journal, prices, trial.plan)
+    const result = closeChallenge(track, trial.plan, { session, previous: trial.plan.previous, marks })
+    ctx.set(trackKey, result.track)
+    if (journal === null) ctx.set('lastMissedWarmup', key)
+    ctx.set(key, { ...trial, close: { ...result.close, evidence } } satisfies Trial)
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+    // A changed contract must not rewrite an already frozen plan or block the original books.
+    ctx.console.error('Shadow challenge cannot bind closing evidence', session)
+    ctx.set(key, { ...trial, failure: 'unbound' } satisfies Trial)
+  }
+}
 const alarm = restate.serde.json.schema<number>({ type: 'integer' })
 
 const arm = async (ctx: Context, due: number) => {
@@ -58,7 +150,9 @@ const arm = async (ctx: Context, due: number) => {
 const prepare = async (ctx: Context, market: Market, window: Window, signal: AbortSignal) => {
   const prior = window.previous
   // On a failed read resume at that day, without reloading every good day on every retry.
-  const loading = await ctx.get<Loading>('loading')
+  const key = resultKey(window.day.session)
+  const staged = await ctx.get<Loading>('loading')
+  const loading = staged?.key === key ? staged : null
   const closes =
     loading?.closes ??
     (await ctx.run(
@@ -86,15 +180,16 @@ const prepare = async (ctx: Context, market: Market, window: Window, signal: Abo
       noRetry,
     )
     ctx.set(priorKey(i), packed)
-    ctx.set('loading', { closes, ready: i } satisfies Loading)
+    ctx.set('loading', { key, closes, ready: i } satisfies Loading)
     days.push(packed)
   }
   ctx.clear('loading')
-  const warm = { hash: historyHash(days, previousClose), previousClose }
+  const warm = { key, hash: historyHash(days, previousClose), previousClose }
   ctx.set('warm', warm)
-  ctx.set(resultKey(window.day.session), {
+  ctx.set(key, {
     session: window.day.session,
     minutes: window.day.minutes,
+    openMs: window.day.openMs,
     historyHash: warm.hash,
     cuts: [],
     tickets: [],
@@ -113,6 +208,53 @@ const hydrate = async (ctx: Context, warm: Warm) => {
   return days
 }
 
+// The delayed IEX tape can only invalidate an indication, never choose a price or
+// admission. The control's forward marks are already journaled before this check.
+const confirmScreen = async (ctx: Context, market: Market, signal: AbortSignal, cut: Cut) => {
+  if (cut.screen === null) return null
+  const frozen = cut.screen.quotes
+  const pins = Object.fromEntries(Object.entries(frozen).flatMap(([s, q]) => (q === null ? [] : [[s, q.at]])))
+  const names = Object.keys(pins)
+  if (names.length === 0) return cut.screen
+  const end = cut.at - 1
+  const check = await ctx.run(
+    'confirm-screen',
+    async () => {
+      try {
+        return await market.quotes(
+          names,
+          end - entryScreen.maxAgeMs,
+          end,
+          AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
+          pins,
+        )
+      } catch (error) {
+        if (signal.aborted) throw error
+        return null
+      }
+    },
+    noRetry,
+  )
+  const verified = Object.fromEntries(
+    Object.entries(frozen).map(([s, q]) => {
+      const seen = check?.[s]
+      return [
+        s,
+        q !== null &&
+        seen != null &&
+        q.at === seen.at &&
+        q.bid === seen.bid &&
+        q.ask === seen.ask &&
+        q.bidSize === seen.bidSize &&
+        q.askSize === seen.askSize
+          ? q
+          : null,
+      ]
+    }),
+  )
+  return screenEntries(cut.entries, cut.at, verified)
+}
+
 const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal: Journal, cut: Cut, close: number) => {
   const names = quoteSymbols(journal, cut)
   if (names.length === 0) return settleCut(journal, cut, {})
@@ -127,7 +269,7 @@ const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal
           'forward-quotes',
           async () => {
             try {
-              return await market.quotes(names, cut.at, end, signal)
+              return await market.quotes(names, cut.at, end, signal, 'forward')
             } catch {
               return null
             }
@@ -135,8 +277,50 @@ const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal
           noRetry,
         )
       : null
+  const screen = await confirmScreen(ctx, market, signal, cut)
   ctx.clear('pending')
-  return settleCut(journal, cut, quotes)
+  return settleCut(journal, { ...cut, screen }, quotes)
+}
+
+// Consolidated quotes are fetched only after close. Retry the identical time range on a
+// transport or server failure. A successful response with no tradeable quote is conclusive.
+const consolidated = async (
+  ctx: Context,
+  market: Market,
+  signal: AbortSignal,
+  symbol: string,
+  at: number,
+  close: number,
+) => {
+  const through = Math.min(at + quoteWindowMs, close - 1)
+  try {
+    return await ctx.run(
+      'consolidated-' + at + '-' + symbol,
+      async () => {
+        try {
+          return await market.audit([symbol], at, through, signal)
+        } catch (error) {
+          if (signal.aborted) throw error
+          if (
+            error instanceof ShadowQuoteError &&
+            error.reason !== 'transport' &&
+            error.status !== 408 &&
+            error.status !== 429 &&
+            (error.status ?? 0) < 500
+          ) {
+            ctx.console.warn('Consolidated quote read rejected', at, symbol, error.reason, error.status)
+            return null
+          }
+          throw new Error('Consolidated quote read failed')
+        }
+      },
+      { maxRetryAttempts: 3, initialRetryInterval: 1_000, maxRetryInterval: 5_000 },
+    )
+  } catch (error) {
+    if (!(error instanceof restate.TerminalError)) throw error
+    ctx.console.warn('Consolidated quote retries exhausted', at, symbol)
+    return null
+  }
 }
 
 const requireOwner = (ctx: Context | restate.ObjectSharedContext) => {
@@ -151,12 +335,19 @@ export const shadowHandlers = (market: Market) => {
       requireOwner(ctx)
       const next = await ctx.get<number>('next')
       const now = await ctx.date.now()
+      const window = await ctx.get<Window>('window')
+      if (window !== null && now < window.day.openMs) await register(ctx, window, market.revision)
       return next === null || next < now - 2 * minuteMs ? arm(ctx, now) : next
     },
     tick: async (ctx: Context, scheduled: number) => {
       requireOwner(ctx)
-      const now = await ctx.date.now()
-      if (!Number.isSafeInteger(scheduled) || scheduled > now || scheduled !== (await ctx.get<number>('next'))) return
+      if (!Number.isSafeInteger(scheduled) || scheduled !== (await ctx.get<number>('next'))) return
+      // A slightly early delivery still owns this alarm. Re-sending its idempotency key would lose it.
+      let now = await ctx.date.now()
+      while (now < scheduled) {
+        await ctx.sleep(scheduled - now)
+        now = await ctx.date.now()
+      }
       const signal = ctx.request().attemptCompletedSignal
       let stage = 'calendar'
       try {
@@ -168,23 +359,23 @@ export const shadowHandlers = (market: Market) => {
             await arm(ctx, due)
             return
           }
-          const result = await ctx.get<Journal>(resultKey(day.session))
+          const key = resultKey(day.session)
+          const warm = await ctx.get<Warm>('warm')
+          const recorded = await ctx.get<Journal>(key)
+          const result = warm?.key === key && recorded?.historyHash === warm.hash ? recorded : null
           if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
-            const audit = await auditPrices(result, (at, names) =>
-              ctx.run(
-                'consolidated-' + at,
-                async () => {
-                  try {
-                    return await market.audit(names, at, Math.min(at + quoteWindowMs, closeTime(day) - 1), signal)
-                  } catch {
-                    return null
-                  }
-                },
-                noRetry,
-              ),
-            )
-            ctx.set(auditKey(day.session), { ...audit, at: now })
-          }
+            const prices = await auditPrices(result, async (at, names) => {
+              const entries: [string, ShadowQuote | null][] = []
+              for (const name of names) {
+                const page = await consolidated(ctx, market, signal, name, at, closeTime(day))
+                // Missing key means read failure. Explicit null means a successful read with no executable quote.
+                if (page !== null) entries.push([name, page[name] ?? null])
+              }
+              return Object.fromEntries(entries)
+            })
+            await conclude(ctx, day.session, result, prices)
+            ctx.set(auditKey(day.session), { prices, at: await ctx.date.now() })
+          } else if (result === null) await conclude(ctx, day.session, null, {})
         }
         if (window === null || now >= closeTime(window.day)) {
           const calendar = await ctx.run(
@@ -205,14 +396,23 @@ export const shadowHandlers = (market: Market) => {
           ctx.clear('fault')
         }
         const { day } = window
+        const current = await ctx.get<Warm>('warm')
+        if (current === null) await register(ctx, window, market.revision)
         if (now < day.openMs - preOpenMs) {
           await arm(ctx, day.openMs - preOpenMs)
           return
         }
         stage = 'warmup'
-        const warm = (await ctx.get<Warm>('warm')) ?? (await prepare(ctx, market, window, signal))
-        const journal = await ctx.get<Journal>(resultKey(day.session))
-        if (journal === null || journal.historyHash !== warm.hash) throw new RangeError('Inconsistent daily result')
+        const key = resultKey(day.session)
+        const savedJournal = await ctx.get<Journal>(key)
+        const warm = current === null && savedJournal === null ? await prepare(ctx, market, window, signal) : current
+        const journal = savedJournal ?? (await ctx.get<Journal>(key))
+        if (warm?.key !== key || journal === null || journal.historyHash !== warm.hash) {
+          // A retry cannot restore a different frozen history. Never overwrite its journal.
+          ctx.set('fault', { at: now, stage: 'history' } satisfies Fault)
+          await arm(ctx, closeTime(day))
+          return
+        }
         const after = journal.cuts.at(-1)?.through ?? -1
         const through = cutAt(day, await ctx.date.now())
         if (through <= after) {
@@ -250,14 +450,39 @@ export const shadowHandlers = (market: Market) => {
           )
         const decisions = (await compute()) ?? (await compute(await hydrate(ctx, warm)))
         if (decisions === null) throw new RangeError('Missing frozen priors')
+        const skipped = skippedCuts(day, after, through)
+        const names =
+          skipped > 0 || bars.empty
+            ? []
+            : entryNames(decisions.entries.filter((s) => decisions.gaps[s.sleeve] === undefined))
+        let indications = null
+        if (names.length > 0) {
+          indications = await ctx.run(
+            'entry-screen',
+            async () => {
+              try {
+                return await market.indications(
+                  names,
+                  AbortSignal.any([signal, AbortSignal.timeout(entryScreen.maxAgeMs)]),
+                )
+              } catch (error) {
+                if (signal.aborted) throw error
+                return null
+              }
+            },
+            noRetry,
+          )
+          if (indications === null) ctx.console.warn('Shadow spread screen unavailable', through)
+        }
         // The clock is millisecond-granular. Start at the next whole millisecond to exclude the decision bucket.
         const at = (await ctx.date.now()) + 1
         const cut = {
           ...decisions,
+          screen: screenEntries(decisions.entries, at, indications),
           through,
           at,
           bars,
-          skipped: skippedCuts(day, after, through),
+          skipped,
           revision: market.revision,
           inputHash: sha256(JSON.stringify(prefix)),
           late: at > day.openMs + (through + 1) * minuteMs + 30_000,
@@ -281,10 +506,14 @@ export const shadowHandlers = (market: Market) => {
       requireOwner(ctx)
       const window = await ctx.get<Window>('window')
       const warm = await ctx.get<Warm>('warm')
+      const missed = await ctx.get<string>('lastMissedWarmup')
       return {
+        lastMissedWarmup: missed === null ? null : await ctx.get<Trial>(missed),
         mode: 'shadow',
         feed: shadowKey,
         sleeves: shadowSleeves,
+        policy: challenge,
+        challenge: window === null ? null : await ctx.get<Trial>(trialKey(window.day.session)),
         day: window?.day ?? null,
         historyHash: warm?.hash ?? null,
         next: await ctx.get<number>('next'),
@@ -299,30 +528,26 @@ export const shadowHandlers = (market: Market) => {
         throw new restate.TerminalError('Invalid session')
       const journal = await ctx.get<Journal>(resultKey(input.session))
       if (journal === null) return null
-      const missedCuts = journal.cuts.reduce((sum, c) => sum + c.skipped, 0)
-      const lateCuts = journal.cuts.filter((c) => c.late).length
-      const missingBars = journal.cuts.reduce((sum, c) => sum + c.bars.missing, 0)
-      const expectedBars = journal.cuts.reduce((sum, c) => sum + c.bars.expected, 0)
-      const emptyCuts = journal.cuts.filter((c) => c.bars.empty).length
-      const scores = score(journal)
+      const audit = await ctx.get<{ prices: AuditPrices; at: number }>(auditKey(input.session))
+      const trial = await ctx.get<Trial>(trialKey(input.session))
       return {
         mode: 'shadow',
         feed: shadowKey,
         ...journal,
-        scores,
-        missedCuts,
-        lateCuts,
-        missingBars,
-        expectedBars,
-        emptyCuts,
-        complete:
-          journal.cuts.at(-1)?.through === journal.minutes - 2 &&
-          missedCuts === 0 &&
-          lateCuts === 0 &&
-          emptyCuts === 0 &&
-          scores.every((s) => s.open === 0) &&
-          journal.tickets.every((t) => !t.admitted || t.entry !== null),
-        comparison: await ctx.get<Awaited<ReturnType<typeof auditPrices>> & { at: number }>(auditKey(input.session)),
+        ...summarize(journal),
+        challenge: trial,
+        admissionReview:
+          trial === null ||
+          trial.plan.blocked !== null ||
+          trial.plan.protocol !== challenge.protocol ||
+          trial.failure !== null
+            ? null
+            : reviewAdmissions(
+                journal,
+                trial.plan,
+                trial.close?.evidence != null && audit !== null ? audit.prices : null,
+              ),
+        comparison: audit === null ? null : { ...comparePrices(journal, audit.prices), at: audit.at },
       }
     }),
   }

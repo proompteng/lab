@@ -28,13 +28,24 @@ import {
   brokerReadBackoffUntil,
   makeBrokerObservationBudget,
 } from '../broker/alpaca/poll-budget'
-import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
+import {
+  brokerSnapshotCacheConfig,
+  makeBrokerObservationCapture,
+  makeBrokerPageHints,
+} from '../broker/alpaca/snapshot-cache'
 import {
   observationUnavailable,
   type BrokerObservationTicket,
   type ObservedBrokerSnapshot,
 } from '../broker/alpaca/observed-snapshot'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
+import {
+  BrokerObservationCaptureFailureReason,
+  BrokerObservationCaptureOutcome,
+  classifyBrokerCaptureFailure,
+  classifyQuarterHourWindow,
+  recordBrokerObservationCaptureOutcome,
+} from '../broker/alpaca/read-telemetry'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from '../db/broker-observations'
 import { BrokerProjectionStoreLive } from '../db/execution-store'
 import { BrokerEventStore, ExecutionStoreError, IntentBindingStore } from '../db/execution-store/contract'
@@ -117,7 +128,13 @@ const snapshotFailureAnnotations = (failure: unknown): Readonly<Record<string, s
   const reason = diagnosticData(detail, 'reason')
   if (
     typeof reason !== 'string' ||
-    !['HistoryChanged', 'FillActivitiesPending', 'AccountBaselineMissing', 'TradingDayChanged'].includes(reason)
+    ![
+      'HistoryChanged',
+      'FillActivitiesPending',
+      'FillOrderMissing',
+      'AccountBaselineMissing',
+      'TradingDayChanged',
+    ].includes(reason)
   )
     return {}
   const annotations: Record<string, string> = { 'broker.snapshot_failure_reason': reason }
@@ -330,12 +347,14 @@ export const acquireBrokerObservationRuntime = (
       Layer.provide(pollingHttp),
       Layer.provideMerge(telemetry),
     )
+    // Reopening the HTTP pool must discard evidence, but the same account can reuse pagination boundaries.
+    const pages = makeBrokerPageHints()
     const acquireBroker = Effect.gen(function* () {
       const runtime = yield* Effect.acquireRelease(
         Effect.sync(() => ManagedRuntime.make(brokerResources)),
         (value) => value.disposeEffect,
       )
-      return { runtime, capture: yield* makeBrokerObservationCapture }
+      return { runtime, capture: yield* makeBrokerObservationCapture(pages) }
     })
     const brokerRuntimes = yield* ScopedRef.fromAcquire(acquireBroker)
     const protectionHttp = yield* Effect.acquireRelease(
@@ -670,8 +689,15 @@ export const acquireBrokerObservationRuntime = (
             if (now < claimedAtMs)
               return yield* observationUnavailable('Broker observation clock regressed before HTTP')
             if (now > captureStartDeadlineMs) {
-              yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
               const expiredByMs = now - captureStartDeadlineMs
+              yield* recordBrokerObservationCaptureOutcome({
+                window: classifyQuarterHourWindow(requestedAtMs),
+                outcome: BrokerObservationCaptureOutcome.NotStarted,
+                failureReason: BrokerObservationCaptureFailureReason.ExpiredUnusedTicket,
+                operation: 'none',
+                durationSeconds: Math.max(0, (now - requestedAtMs) / 1_000),
+              })
+              yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
               yield* Effect.logWarning('Broker observation capture expired before starting').pipe(
                 Effect.annotateLogs({
                   'broker.capture_not_started_reason': 'expired_unused_ticket',
@@ -685,134 +711,224 @@ export const acquireBrokerObservationRuntime = (
               } as const
             }
             return yield* settleCompletedBrokerObservationPoll(
-              Effect.gen(function* () {
-                let sessionVerified = false
-                const capture = Effect.gen(function* () {
-                  const broker = yield* ScopedRef.get(brokerRuntimes)
-                  const parent = yield* Effect.currentSpan.pipe(Effect.orDie)
-                  const annotations = yield* References.CurrentLogAnnotations
-                  return yield* Effect.promise((captureSignal) =>
-                    broker.runtime.runPromiseExit(
-                      Effect.gen(function* () {
-                        const session = yield* BrokerSession
-                        sessionVerified = true
-                        return yield* captureBrokerObservationWithActivity(
-                          broker.capture,
-                          session.read,
-                          ticket,
-                          captureTimeoutMs,
-                          sandboxActivity,
+              Effect.suspend(() => {
+                let captureOutcomeRecorded = false
+                let captureClock: Clock.Clock | undefined
+                let captureWindow = classifyQuarterHourWindow(now)
+                let captureStartedNanos = 0n
+                const recordCapture = (
+                  outcome: BrokerObservationCaptureOutcome,
+                  failureReason: BrokerObservationCaptureFailureReason,
+                  operation: string,
+                ): Effect.Effect<void> => {
+                  if (captureOutcomeRecorded) return Effect.void
+                  captureOutcomeRecorded = true
+                  const durationSeconds =
+                    captureClock === undefined
+                      ? 0
+                      : Math.max(
+                          0,
+                          Number(captureClock.monotonicTimeNanosUnsafe() - captureStartedNanos) / 1_000_000_000,
                         )
-                      }).pipe(Effect.withParentSpan(parent), Effect.annotateLogs(annotations)),
-                      { signal: captureSignal },
+                  return recordBrokerObservationCaptureOutcome({
+                    window: captureWindow,
+                    outcome,
+                    failureReason,
+                    operation,
+                    durationSeconds,
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.annotateCurrentSpan({
+                        'broker.capture.window': captureWindow,
+                        'broker.capture.outcome': outcome,
+                        'broker.capture.failure_reason': failureReason,
+                      }),
                     ),
-                  ).pipe(
-                    Effect.flatMap((exit) =>
-                      Exit.isSuccess(exit)
-                        ? Effect.succeed(exit.value)
-                        : Effect.failCause(
-                            Cause.map(exit.cause, (cause) => {
-                              if (cause instanceof BrokerReadError) return cause
-                              if (cause.cause instanceof BrokerReadError) return cause.cause
-                              return new BrokerReadError({
-                                operation: 'preflight',
-                                kind: BrokerReadErrorKind.Forbidden,
-                                retryable: false,
-                                message: 'Broker account read permissions are unavailable',
-                                cause: cause.cause,
-                              })
-                            }),
-                          ),
-                    ),
+                    Effect.ignoreCause,
                   )
-                })
-                const result = yield* capture.pipe(
-                  withObservedStage('bayn.broker.observation.capture', { dependency: 'alpaca' }),
-                  Effect.timeoutOrElse({
-                    duration: captureTimeoutMs,
-                    orElse: () =>
-                      Effect.fail(
-                        observationUnavailable(
-                          sessionVerified
-                            ? 'Broker observation polling exceeded its deadline'
-                            : 'Broker observation acquisition exceeded its deadline',
-                          undefined,
-                          sessionVerified
-                            ? BrokerPollFailureReason.PollDeadline
-                            : BrokerPollFailureReason.AcquisitionDeadline,
-                        ),
-                      ),
-                  }),
-                  Effect.onExit((exit) => {
-                    if (Exit.isSuccess(exit)) return Effect.void
-                    const reusableSessionFailure =
-                      exit.cause.reasons.length > 0 &&
-                      exit.cause.reasons.every(
-                        (reason) =>
-                          reason._tag === 'Fail' &&
-                          reason.error.retryable &&
-                          reason.error.kind !== BrokerReadErrorKind.Transport &&
-                          (reason.error.kind !== BrokerReadErrorKind.Timeout ||
-                            reason.error.pollFailureReason === BrokerPollFailureReason.SnapshotRejected),
-                      )
-                    // A rejected snapshot can reuse its verified connection. Exhausted transport/timeouts
-                    // must dispose the old dispatcher so a stuck pool cannot stall the next capture too.
-                    // Reacquisition stays lazy and the next poll repeats account/permission verification.
-                    return sessionVerified && reusableSessionFailure
-                      ? Effect.void
-                      : ScopedRef.set(brokerRuntimes, acquireBroker)
-                  }),
-                  Effect.result,
-                )
-                if (Result.isFailure(result)) {
-                  yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
-                  yield* Effect.logWarning('Broker observation poll failed').pipe(
-                    Effect.annotateLogs({
-                      'broker.operation': result.failure.operation,
-                      'broker.failure_kind': result.failure.kind,
-                      'broker.retryable': result.failure.retryable,
-                      ...brokerPollFailureAnnotations(result.failure),
-                      ...(result.failure.status === undefined ? {} : { 'broker.http_status': result.failure.status }),
-                    }),
-                  )
-                  return { _tag: 'Unavailable', nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs } as const
                 }
-                const { snapshot, activityEvidence } = result.success
-                const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
-                const publication = yield* persistence
-                  .publish(ticket, snapshot, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
-                  .pipe(
-                    withObservedStage('bayn.broker.observation.publish', { dependency: 'postgresql' }),
+                return Effect.gen(function* () {
+                  captureClock = yield* Clock.Clock
+                  captureWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
+                  captureStartedNanos = captureClock.monotonicTimeNanosUnsafe()
+                  let sessionVerified = false
+                  const capture = Effect.gen(function* () {
+                    const broker = yield* ScopedRef.get(brokerRuntimes)
+                    const parent = yield* Effect.currentSpan.pipe(Effect.orDie)
+                    const annotations = yield* References.CurrentLogAnnotations
+                    return yield* Effect.promise((captureSignal) =>
+                      broker.runtime.runPromiseExit(
+                        Effect.gen(function* () {
+                          const session = yield* BrokerSession
+                          sessionVerified = true
+                          return yield* captureBrokerObservationWithActivity(
+                            broker.capture,
+                            session.read,
+                            ticket,
+                            captureTimeoutMs,
+                            sandboxActivity,
+                          )
+                        }).pipe(Effect.withParentSpan(parent), Effect.annotateLogs(annotations)),
+                        { signal: captureSignal },
+                      ),
+                    ).pipe(
+                      Effect.flatMap((exit) =>
+                        Exit.isSuccess(exit)
+                          ? Effect.succeed(exit.value)
+                          : Effect.failCause(
+                              Cause.map(exit.cause, (cause) => {
+                                if (cause instanceof BrokerReadError) return cause
+                                if (cause.cause instanceof BrokerReadError) return cause.cause
+                                return new BrokerReadError({
+                                  operation: 'preflight',
+                                  kind: BrokerReadErrorKind.Forbidden,
+                                  retryable: false,
+                                  message: 'Broker account read permissions are unavailable',
+                                  cause: cause.cause,
+                                })
+                              }),
+                            ),
+                      ),
+                    )
+                  })
+                  const result = yield* capture.pipe(
+                    withObservedStage('bayn.broker.observation.capture', { dependency: 'alpaca' }),
+                    Effect.timeoutOrElse({
+                      duration: captureTimeoutMs,
+                      orElse: () =>
+                        Effect.fail(
+                          observationUnavailable(
+                            sessionVerified
+                              ? 'Broker observation polling exceeded its deadline'
+                              : 'Broker observation acquisition exceeded its deadline',
+                            undefined,
+                            sessionVerified
+                              ? BrokerPollFailureReason.PollDeadline
+                              : BrokerPollFailureReason.AcquisitionDeadline,
+                          ),
+                        ),
+                    }),
+                    Effect.onExit((exit) => {
+                      if (Exit.isSuccess(exit)) return Effect.void
+                      const reusableSessionFailure =
+                        exit.cause.reasons.length > 0 &&
+                        exit.cause.reasons.every(
+                          (reason) =>
+                            reason._tag === 'Fail' &&
+                            reason.error.retryable &&
+                            reason.error.kind !== BrokerReadErrorKind.Transport &&
+                            (reason.error.kind !== BrokerReadErrorKind.Timeout ||
+                              reason.error.pollFailureReason === BrokerPollFailureReason.SnapshotRejected),
+                        )
+                      // A rejected snapshot can reuse its verified connection. Exhausted transport/timeouts
+                      // must dispose the old dispatcher so a stuck pool cannot stall the next capture too.
+                      // Reacquisition stays lazy and the next poll repeats account/permission verification.
+                      return sessionVerified && reusableSessionFailure
+                        ? Effect.void
+                        : ScopedRef.set(brokerRuntimes, acquireBroker)
+                    }),
                     Effect.result,
                   )
-                if (Result.isFailure(publication)) {
-                  yield* persistence.failed(ticket, nextPollNotBeforeMs)
-                  yield* Effect.logWarning('Broker observation publication failed').pipe(
-                    Effect.annotateLogs(brokerPublicationFailureAnnotations(publication.failure)),
+                  if (Result.isFailure(result)) {
+                    const classified = classifyBrokerCaptureFailure(result.failure)
+                    yield* recordCapture(
+                      BrokerObservationCaptureOutcome.CaptureFailed,
+                      classified.failureReason,
+                      classified.operation,
+                    )
+                    yield* persistence.failed(ticket, yield* budget.nextPollNotBeforeMs)
+                    const diagnostics = brokerPollFailureAnnotations(result.failure)
+                    yield* Effect.logWarning('Broker observation poll failed').pipe(
+                      Effect.annotateLogs({
+                        'broker.operation': result.failure.operation,
+                        'broker.failure_kind':
+                          diagnostics['broker.poll_failure_reason'] === BrokerPollFailureReason.SnapshotRejected
+                            ? BrokerPollFailureReason.SnapshotRejected
+                            : result.failure.kind,
+                        'broker.retryable': result.failure.retryable,
+                        ...diagnostics,
+                        ...(result.failure.status === undefined ? {} : { 'broker.http_status': result.failure.status }),
+                      }),
+                    )
+                    return { _tag: 'Unavailable', nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs } as const
+                  }
+                  const { snapshot, activityEvidence } = result.success
+                  const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
+                  const publication = yield* persistence
+                    .publish(ticket, snapshot, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
+                    .pipe(
+                      withObservedStage('bayn.broker.observation.publish', { dependency: 'postgresql' }),
+                      Effect.result,
+                    )
+                  if (Result.isFailure(publication)) {
+                    yield* recordCapture(
+                      BrokerObservationCaptureOutcome.PublicationFailed,
+                      BrokerObservationCaptureFailureReason.Publication,
+                      'none',
+                    )
+                    yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    yield* Effect.logWarning('Broker observation publication failed').pipe(
+                      Effect.annotateLogs(brokerPublicationFailureAnnotations(publication.failure)),
+                    )
+                    return { _tag: 'Unavailable', nextPollNotBeforeMs } as const
+                  }
+                  const snapshotHash = publication.success
+                  if (snapshotHash === undefined) {
+                    yield* recordCapture(
+                      BrokerObservationCaptureOutcome.Invalidated,
+                      BrokerObservationCaptureFailureReason.None,
+                      'none',
+                    )
+                    yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
+                  }
+                  yield* recordCapture(
+                    BrokerObservationCaptureOutcome.Published,
+                    BrokerObservationCaptureFailureReason.None,
+                    'none',
                   )
-                  return { _tag: 'Unavailable', nextPollNotBeforeMs } as const
-                }
-                const snapshotHash = publication.success
-                if (snapshotHash === undefined) {
-                  yield* persistence.failed(ticket, nextPollNotBeforeMs)
-                  return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
-                }
-                yield* Effect.logInfo('Broker observation published').pipe(
-                  Effect.annotateLogs({
-                    'broker.snapshot_hash': snapshotHash,
-                    'broker.observed_at': snapshot.observedAt,
-                    'broker.pending_cash_fee_count': snapshot.pendingCashFeeCount,
-                    'broker.source_revision': plan.config.build.sourceRevision,
-                    'broker.next_poll_not_before_ms': nextPollNotBeforeMs,
+                  yield* Effect.logInfo('Broker observation published').pipe(
+                    Effect.annotateLogs({
+                      'broker.snapshot_hash': snapshotHash,
+                      'broker.observed_at': snapshot.observedAt,
+                      'broker.pending_cash_fee_count': snapshot.pendingCashFeeCount,
+                      'broker.source_revision': plan.config.build.sourceRevision,
+                      'broker.next_poll_not_before_ms': nextPollNotBeforeMs,
+                    }),
+                  )
+                  return {
+                    _tag: 'Published',
+                    snapshotHash,
+                    observedAt: snapshot.observedAt,
+                    ...(activityEvidence === undefined ? {} : { activityEvidence }),
+                    nextPollNotBeforeMs,
+                  } as const
+                }).pipe(
+                  Effect.onExit((exit) => {
+                    if (Exit.isSuccess(exit) || captureOutcomeRecorded) return Effect.void
+                    if (Cause.hasInterruptsOnly(exit.cause)) {
+                      return recordCapture(
+                        BrokerObservationCaptureOutcome.Interrupted,
+                        BrokerObservationCaptureFailureReason.Interrupted,
+                        'none',
+                      )
+                    }
+                    if (Cause.hasDies(exit.cause)) {
+                      return recordCapture(
+                        BrokerObservationCaptureOutcome.Defect,
+                        BrokerObservationCaptureFailureReason.Defect,
+                        'none',
+                      )
+                    }
+                    const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+                    const classified = classifyBrokerCaptureFailure(failure)
+                    return recordCapture(
+                      BrokerObservationCaptureOutcome.CaptureFailed,
+                      classified.failureReason,
+                      classified.operation,
+                    )
                   }),
                 )
-                return {
-                  _tag: 'Published',
-                  snapshotHash,
-                  observedAt: snapshot.observedAt,
-                  ...(activityEvidence === undefined ? {} : { activityEvidence }),
-                  nextPollNotBeforeMs,
-                } as const
               }),
               budget.nextPollNotBeforeMs,
             )

@@ -30,12 +30,13 @@ import {
 } from './entry-inference-input'
 import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
-import { makeCompositeEntryJudgmentRequest } from './composite-questions'
+import { evaluateCompositeProposalStructure, makeCompositeEntryJudgmentRequest } from './composite-questions'
 import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
+  isJevProtocolV54OrNewer,
   usesTimedAlphaFilter,
-  isJevProtocolV47,
+  hasCompositeEntryProtocol,
 } from './protocol-features'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
@@ -234,7 +235,7 @@ export const evaluateEntrySourceFeasibility = (
         resistanceBarCount: 0,
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
-    const macro = isJevProtocolV47(input.protocol)
+    const macro = hasCompositeEntryProtocol(input.protocol)
       ? yield* Schema.decodeUnknownResult(MacroContextSchema)(input.numericalState?.['macro'])
       : undefined
     const usesEquityFunding =
@@ -338,7 +339,9 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
       capitalMicros: input.funding.capitalMicros,
       cryptoFeeTier: input.funding.cryptoFeeTier,
     })
-    const composite = isJevProtocolV47(input.protocol) ? yield* compositeEntryContext(input.numericalState) : undefined
+    const composite = hasCompositeEntryProtocol(input.protocol)
+      ? yield* compositeEntryContext(input.numericalState)
+      : undefined
     const macro = composite?.macro
     const usesEquityFunding =
       usesTimedAlphaFilter(input.protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
@@ -408,7 +411,34 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
               : {}),
           })
         : []
-    const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }
+    const combinedProposals = [...evaluation.proposals, ...shortProposals]
+    let proposalsForStage2: readonly NativeEntryProposal[] = combinedProposals
+    let rejectionsForStage2 = evaluation.rejections
+    if (composite !== undefined && isJevProtocolV54OrNewer(input.protocol) && combinedProposals.length > 0) {
+      const kept: NativeEntryProposal[] = []
+      const extraRejections: { readonly setup: EntrySetup; readonly reason: ProposalRejection }[] = []
+      for (const proposal of combinedProposals) {
+        const structure = yield* evaluateCompositeProposalStructure(
+          chart,
+          proposal,
+          composite.candidate.priceWindow.expectedBarCount,
+        )
+        if (structure.structurallyValid) {
+          kept.push(proposal)
+        } else if (isLongEntryProposal(proposal)) {
+          extraRejections.push({
+            setup: proposal.source.setup,
+            reason:
+              !structure.stopBeyondStructure || structure.stopTouchedSinceStructure
+                ? ProposalRejection.InvalidPrices
+                : ProposalRejection.IncoherentStructure,
+          })
+        }
+      }
+      proposalsForStage2 = kept
+      rejectionsForStage2 = [...evaluation.rejections, ...extraRejections]
+    }
+    const nativeEvaluation = { ...evaluation, proposals: proposalsForStage2, rejections: rejectionsForStage2 }
     const requestInput = {
       model: input.protocol.model,
       numericalState: input.numericalState,
@@ -417,6 +447,7 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
     }
     const jev = yield* composite !== undefined
       ? makeCompositeEntryJudgmentRequest({
+          model: input.protocol.model,
           chart,
           assessments,
           proposals: nativeEvaluation.proposals,

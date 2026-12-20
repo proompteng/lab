@@ -2,7 +2,7 @@ import { isStopProtection, isEquityShortProtection } from '../execution/contract
 import { PgClient } from '@effect/sql-pg'
 import { databaseUtcInstant, postgresWallClock, type DatabaseClock } from './clock'
 import { brokerActivitySourceContentIsConsistent } from './broker-activity-conflicts'
-import { Cause, Data, Effect, Option, Result, Schema } from 'effect'
+import { Data, Effect, Option, Result, Schema } from 'effect'
 import {
   CryptoFeeTierSchema,
   cryptoTakerFeeBps,
@@ -14,7 +14,7 @@ import type { AccountingTransaction } from '../accounting/schema'
 import { cashFeesPending, type BrokerReadError } from '../broker/alpaca/failures'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../config/model'
-import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
+import { retryWriterAcquisition, type WriterFenceService } from '../execution/writer-fence'
 import type { JournalService } from '../ledger'
 import {
   Authority,
@@ -85,7 +85,7 @@ import {
 } from '../reconciliation/algebra'
 
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
-import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
+import { firstSessionEquityQuery, peakEquityQuery, type ReplayOpeningEquity } from './risk-valuation-query'
 import { postCashSettlements, prepareCashSettlementsTracked, type CashSettlementAccounting } from './cash-settlements'
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
 import { prepareFeeActivitiesTracked, postBrokerFeePlans, type BrokerFeeAccounting } from './broker-fees'
@@ -273,20 +273,6 @@ const decodeContent = Schema.decodeUnknownEffect(ReconciliationContentRow, stric
 const decodeFinalExecutionRiskContext = Schema.decodeUnknownEffect(FinalExecutionRiskContextRow, strictParseOptions)
 const decodeRiskContext = Schema.decodeUnknownEffect(ReconciliationRiskContextRow, strictParseOptions)
 const encodeDiscrepancies = Schema.encodeSync(Schema.Array(DiscrepancySchema))
-
-const preparationContentionRetryDelayMs = 50
-
-const isPreEffectPreparationBusy = (cause: Cause.Cause<unknown>, preparationEntered: boolean): boolean => {
-  if (preparationEntered || cause.reasons.length !== 1) return false
-  const [reason] = cause.reasons
-  return (
-    reason !== undefined &&
-    Cause.isFailReason(reason) &&
-    reason.error instanceof WriterFenceError &&
-    reason.error.failure === 'busy' &&
-    reason.error.operation === 'transaction'
-  )
-}
 
 const storeError = (
   operation: ReconciliationStoreError['operation'],
@@ -604,6 +590,7 @@ export const readFinalExecutionRiskContext = (
     }),
   )
 
+// Both ordinary submissions and protection releases depend on the same posted cash and activity evidence.
 export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: string, reconciledAt: string) =>
   sql`NOT EXISTS (SELECT 1 FROM broker_fee_accruals WHERE account_id = ${accountId} AND posted_at IS NULL)
       AND ${feeActivitiesCovered(sql, accountId, sql`${reconciledAt}::timestamptz`)}
@@ -611,7 +598,14 @@ export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: st
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
-          OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))`
+          OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
+        AND recorded_at > ${reconciledAt}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
+        AND status = 'POISONED')`
 
 /** A candidate check has no reserved start. Final submission may exclude only its own. */
 export const brokerReconciliationVersionMatches = (
@@ -638,13 +632,6 @@ export const brokerReconciliationVersionMatches = (
       AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
       AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
         AND observed_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
-        AND status = 'POISONED')
     )`
 
 export const brokerReconciliationVersionIsCurrent = (
@@ -703,19 +690,19 @@ export const verifyBrokerStateVersion = (
           AND d.document #>> '{bindings,accountId}' = ${accountId}
           AND (
             (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.entry-ablation-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.entry-ablation-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.repeated-momentum-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47'))
-            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54'))
+            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4')
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46', 'bayn.jev.protocol.v47', 'bayn.jev.protocol.v49', 'bayn.jev.protocol.v50', 'bayn.jev.protocol.v51', 'bayn.jev.protocol.v52', 'bayn.jev.protocol.v53', 'bayn.jev.protocol.v54'))
           )
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,accountId}' = ${accountId}
@@ -745,7 +732,7 @@ export const readReconciliationRiskContext = (
   accountId: string,
   reconciledAt: string,
   unknownMutationCount: number,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
   runStore(
     'reconcile',
@@ -773,10 +760,10 @@ export const readReconciliationRiskContext = (
               AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
           ), '0') AS daily_traded_notional_micros,
           (
-            ${firstSessionEquityQuery(sql, accountId, reconciledAt)}
+            ${firstSessionEquityQuery(sql, accountId, reconciledAt, replayOpening?.firstSession)}
           ) AS day_start_equity_micros,
           (
-            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpeningPeakMicros)}
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpening?.peakEquityMicros)}
           ) AS peak_equity_micros
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
@@ -996,7 +983,7 @@ export const makeReconciliation = (
   config: Pick<RuntimeConfig, 'tigerBeetle'>,
   writerFence: WriterFenceService,
   clock: DatabaseClock = postgresWallClock(sql),
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
   const verifyAccountingReceipts = makeAccountingReceiptVerifier(config)
@@ -1675,7 +1662,7 @@ export const makeReconciliation = (
           accountId,
           snapshot.reconciledAt,
           accounting.unknownMutationCount,
-          replayOpeningPeakMicros,
+          replayOpening,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
         return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
       }),
@@ -1802,46 +1789,17 @@ export const makeReconciliation = (
               return { _tag: 'Completed', snapshot: prepared.snapshot, persisted }
             })
           : undefined
-      const runPreparation = (allowRetry: boolean): Effect.Effect<Phase, E | ReconciliationStoreError, R> =>
-        Effect.suspend(() => {
-          let preparationEntered = false
-          const enteredPreparation = Effect.suspend(() => {
-            preparationEntered = true
-            return preparation
-          })
-          return writerFence.transaction(enteredPreparation, finalizePreparation).pipe(
-            Effect.matchCauseEffect({
-              onSuccess: Effect.succeed,
-              onFailure: (cause) => {
-                const preEffectBusy = isPreEffectPreparationBusy(cause, preparationEntered)
-                // Retry once after a clean rollback before preparation entered, outside any transaction or pool reservation.
-                if (allowRetry && preEffectBusy) {
-                  return Effect.sleep(preparationContentionRetryDelayMs).pipe(
-                    withObservedStage('bayn.reconciliation.preparation-contention-backoff', {
-                      dependency: 'postgresql',
-                    }),
-                    Effect.andThen(runPreparation(false)),
-                  )
-                }
-                return Effect.failCause(
-                  Cause.map(
-                    cause,
-                    (error: E | ReconciliationStoreError | WriterFenceError): E | ReconciliationStoreError =>
-                      error instanceof WriterFenceError
-                        ? storeError(
-                            'reconcile',
-                            preEffectBusy ? 'preparation-contention' : 'query',
-                            'Reconciliation preparation transaction failed',
-                            error,
-                          )
-                        : error,
-                  ),
-                )
-              },
-            }),
-          )
-        })
-      const phase = yield* runPreparation(true)
+      const phase = yield* retryWriterAcquisition(writerFence, preparation, {
+        finalize: finalizePreparation,
+        stage: 'bayn.reconciliation.preparation-contention-backoff',
+        mapFenceError: (error, contended) =>
+          storeError(
+            'reconcile',
+            contended ? 'preparation-contention' : 'query',
+            'Reconciliation preparation transaction failed',
+            error,
+          ),
+      })
       const persisted =
         phase._tag === 'Completed'
           ? phase.persisted

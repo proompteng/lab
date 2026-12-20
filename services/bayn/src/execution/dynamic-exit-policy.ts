@@ -49,6 +49,9 @@ const Tier = Schema.Struct({
 })
 const Ratchet = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal('DISABLED'),
+  }),
+  Schema.Struct({
     kind: Schema.Literal('R_MULTIPLE'),
     tiers: Schema.Array(Tier).check(
       Schema.makeFilter(
@@ -70,6 +73,16 @@ const Ratchet = Schema.Union([
     kind: Schema.Literal('FIXED_BPS'),
     triggerBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
   }),
+  // Close-anchored monotonic trailing stop: caller supplies cumulative completed-bar close MFE.
+  Schema.Struct({
+    kind: Schema.Literal('CLOSE_TRAIL_BPS'),
+    triggerBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+    trailBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  }).check(
+    Schema.makeFilter(({ triggerBps, trailBps }) => trailBps <= triggerBps, {
+      expected: 'trailBps must not exceed triggerBps',
+    }),
+  ),
 ])
 const stallFields = { stallThresholdMinutes: Minutes, minimumProgressRMilliples: PositiveIntegerSchema }
 const Stall = Schema.Union([
@@ -182,6 +195,7 @@ const reachedLock = (
   risk: bigint,
   mfe: bigint,
 ): bigint | null => {
+  if (ratchet.kind === 'DISABLED' || ratchet.kind === 'CLOSE_TRAIL_BPS') return null
   if (ratchet.kind === 'FIXED_BPS') return mfe * BPS_SCALE >= entry * BigInt(ratchet.triggerBps) ? 0n : null
   let lock = null
   for (const tier of ratchet.tiers) {
@@ -291,18 +305,44 @@ const evaluate = (
     return Result.succeed({ ...metrics, kind: 'TIME_DECAY_EXIT', reason: 'STALL' })
   }
 
+  const closeTrailStop =
+    policy.ratchet.kind === 'CLOSE_TRAIL_BPS' &&
+    mfe * BPS_SCALE >= entry.priceMicros * BigInt(policy.ratchet.triggerBps)
+      ? (() => {
+          const peakPriceMicros = entry.priceMicros + direction * mfe
+          const trailOffset = (peakPriceMicros * BigInt(policy.ratchet.trailBps) + BPS_SCALE - 1n) / BPS_SCALE
+          const rawStop = peakPriceMicros - direction * trailOffset
+          return rawStop <= 0n ? null : quantizeInstrumentPriceMicros(symbol, rawStop, long ? 'DOWN' : 'UP')
+        })()
+      : null
   const lock = reachedLock(policy.ratchet, entry.priceMicros, risk, mfe)
   // A reached profit floor is tighter than any remaining-risk cap.
   const stallTighten = stalled && stall.action === 'STALL_TIGHTEN'
-  const displacement =
-    lock !== null
-      ? lock + snapshot.feeSlippageBufferMicros
-      : stallTighten
-        ? -((risk * BigInt(stall.remainingRiskRMilliples)) / R_SCALE)
-        : null
-  if (displacement === null) return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'NO_TIGHTENING' })
-
-  const stop = quantizeInstrumentPriceMicros(symbol, entry.priceMicros + direction * displacement, long ? 'UP' : 'DOWN')
+  let stop: bigint
+  if (closeTrailStop !== null) {
+    if (closeTrailStop <= 0n) {
+      return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'UNREPRESENTABLE_STOP_LIMIT' })
+    }
+    if (stallTighten) {
+      const stallStop = quantizeInstrumentPriceMicros(
+        symbol,
+        entry.priceMicros - direction * ((risk * BigInt(stall.remainingRiskRMilliples)) / R_SCALE),
+        long ? 'UP' : 'DOWN',
+      )
+      stop = direction * (closeTrailStop - stallStop) >= 0n ? closeTrailStop : stallStop
+    } else {
+      stop = closeTrailStop
+    }
+  } else {
+    const displacement =
+      lock !== null
+        ? lock + snapshot.feeSlippageBufferMicros
+        : stallTighten
+          ? -((risk * BigInt(stall.remainingRiskRMilliples)) / R_SCALE)
+          : null
+    if (displacement === null) return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'NO_TIGHTENING' })
+    stop = quantizeInstrumentPriceMicros(symbol, entry.priceMicros + direction * displacement, long ? 'UP' : 'DOWN')
+  }
   if (direction * (stop - stopPriceMicros) <= 0n) {
     return Result.succeed({ ...metrics, kind: 'HOLD', reason: 'NO_TIGHTENING' })
   }
@@ -418,3 +458,50 @@ export const planDynamicExitAlpacaReplacement = (rawPolicy: unknown, rawSnapshot
     }
     return { ...decision, request }
   })
+
+const unchokedBase = {
+  maximumEvidenceAgeMs: 10_000,
+  ratchet: Object.freeze({ kind: 'DISABLED' as const }),
+  stall: null,
+} as const
+
+export const unchokedHold45DynamicExitPolicy: DynamicExitPolicy = Object.freeze(
+  Schema.decodeUnknownSync(
+    DynamicExitPolicySchema,
+    strictParseOptions,
+  )({
+    ...unchokedBase,
+    maximumHoldingMinutes: 45,
+  } satisfies DynamicExitPolicy),
+)
+export const unchokedHold45DynamicExitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(unchokedHold45DynamicExitPolicy),
+)
+
+export const unchokedSessionHoldDynamicExitPolicy: DynamicExitPolicy = Object.freeze(
+  Schema.decodeUnknownSync(
+    DynamicExitPolicySchema,
+    strictParseOptions,
+  )({
+    ...unchokedBase,
+    maximumHoldingMinutes: 385,
+  } satisfies DynamicExitPolicy),
+)
+export const unchokedSessionHoldDynamicExitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(unchokedSessionHoldDynamicExitPolicy),
+)
+
+export const closeTrail50SessionHoldDynamicExitPolicy: DynamicExitPolicy = Object.freeze(
+  Schema.decodeUnknownSync(
+    DynamicExitPolicySchema,
+    strictParseOptions,
+  )({
+    maximumHoldingMinutes: 385,
+    maximumEvidenceAgeMs: 10_000,
+    ratchet: Object.freeze({ kind: 'CLOSE_TRAIL_BPS' as const, triggerBps: 50, trailBps: 50 }),
+    stall: null,
+  } satisfies DynamicExitPolicy),
+)
+export const closeTrail50SessionHoldDynamicExitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(closeTrail50SessionHoldDynamicExitPolicy),
+)

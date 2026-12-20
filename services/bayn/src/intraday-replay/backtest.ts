@@ -3,10 +3,10 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { defaultJevProtocolDocument, JevProtocolSchema, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol } from '../jev/protocol-features'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
 import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
 import { ReplayFreshAnchorControlSchema } from '../target-planner/fresh-anchor-control'
@@ -14,7 +14,7 @@ import { readReplayFreshAnchorReportEvidence } from './fresh-anchor-witness'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
-import { utcInstantFromEpochMillis } from '../time'
+import { accountTradingDate, utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -89,7 +89,6 @@ import {
   reproduceIntradayAlphaObservation,
 } from '../strategy/intraday-alpha/observation'
 import { JevClient } from '../jev/client'
-import { jevModel } from '../jev/contract'
 import {
   makeReplayInferenceBudget,
   momentumReplayProviders,
@@ -209,7 +208,7 @@ export const assessBacktestSession = (input: {
 }
 
 const inferenceFields = {
-  models: Schema.Struct({ jev: Schema.Literal(jevModel) }),
+  models: Schema.Struct({ jev: JevProtocolSchema.fields.model }),
   inputDefinition: Schema.Literal(defaultJevProtocolDocument.inputDefinition),
   costs: InferenceRateCardSchema,
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
@@ -221,6 +220,7 @@ export const RetainedReplayOpeningRiskSchema = Schema.Struct({
   evidenceSha256: Sha256Schema,
   observedAt: UtcInstantSchema,
   dayStartEquityMicros: PositiveMicrosSchema,
+  postedCashFeesMicros: Schema.optionalKey(PositiveMicrosSchema),
   peakEquityMicros: PositiveMicrosSchema,
   dailyTradedNotionalMicros: Schema.Literal('0'),
 })
@@ -344,6 +344,10 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
     const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
+    if (supplied.inference.models.jev !== baselineProtocol.model)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay inference model differs from its protocol' }),
+      )
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
@@ -365,12 +369,7 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         ? supplied.policy !== JevResearchPolicy.Momentum
         : researchStrategyInferenceModels(strategyBinding).length !== 0
     const costs = yield* strategyBinding === null
-      ? registeredReplayInferenceTariff(
-          supplied.inference.costs,
-          supplied.interval,
-          supplied.policy,
-          defaultJevProtocolDocument,
-        )
+      ? registeredReplayInferenceTariff(supplied.inference.costs, supplied.interval, supplied.policy, baselineProtocol)
       : registeredStrategyReplayInferenceTariff(supplied.inference.costs, supplied.interval, strategyBinding)
     const decoded = {
       ...supplied,
@@ -414,7 +413,7 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
     if (
       decoded.jevInstructionsHash !==
       (yield* canonicalHashV1Result(
-        isJevProtocolV47(baselineProtocol) ? jevInstructions : retainedBoxEntryInstructions,
+        hasCompositeEntryProtocol(baselineProtocol) ? jevInstructions : retainedBoxEntryInstructions,
       ))
     )
       return yield* Result.fail(
@@ -620,7 +619,10 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         brokerSessions[0] === undefined ||
         Date.parse(brokerSessions[0].openAt) !== openMs ||
         Date.parse(retained.observedAt) > openMs ||
-        retained.dayStartEquityMicros !== decoded.openingCashMicros ||
+        (retained.postedCashFeesMicros !== undefined &&
+          accountTradingDate(retained.observedAt) !== brokerSessions[0].date) ||
+        BigInt(retained.dayStartEquityMicros) !==
+          BigInt(decoded.openingCashMicros) + BigInt(retained.postedCashFeesMicros ?? '0') ||
         BigInt(retained.peakEquityMicros) < BigInt(retained.dayStartEquityMicros))
     )
       return yield* Result.fail(
@@ -636,7 +638,18 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
             retained.policyHash,
           ).pipe(
             Result.flatMap((policy) => canonicalHashV1Result({ ...policy, accountId: identity.accountId })),
-            Result.map((riskPolicyHash) => ({ riskPolicyHash, peakEquityMicros: retained.peakEquityMicros })),
+            Result.map((riskPolicyHash) => ({
+              riskPolicyHash,
+              peakEquityMicros: retained.peakEquityMicros,
+              ...(retained.postedCashFeesMicros === undefined
+                ? {}
+                : {
+                    firstSession: {
+                      date: accountTradingDate(retained.observedAt),
+                      dayStartEquityMicros: retained.dayStartEquityMicros,
+                    },
+                  }),
+            })),
           )
     const provenance = yield* makeRuntimeProvenanceResult({
       sourceRevision: decoded.build.sourceRevision,
@@ -782,7 +795,7 @@ export const backtestBrokerEvidenceConfig = (prepared: BacktestBrokerInput) =>
           feed: equityMarketProfile.feed,
           delayClass: equityMarketProfile.delayClass,
           maximumQuoteAgeMs: prepared.protocol.maximumQuoteAgeMs,
-          ...(isJevProtocolV47(prepared.protocol) ? { stopReplacement: 'BE30' as const } : {}),
+          ...(hasCompositeEntryProtocol(prepared.protocol) ? { stopReplacement: 'BE30' as const } : {}),
           executionModel: prepared.protocol.executionModel,
         },
         assumptions: prepared.input.assumptions,

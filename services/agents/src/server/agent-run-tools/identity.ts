@@ -1,7 +1,15 @@
 import { createKubernetesTokenReviewer, type TokenReviewer } from '../../linear-mcp/identity'
+import { SWARM_LABEL } from '../../swarm/schema'
 import { hashAgentRunImmutableSpec } from '../agents-controller/immutable-spec'
 import { AGENT_RUN_SPEC_HASH_ANNOTATION } from '../agents-controller/job-runtime'
-import { durableJobReference, RESTATE_INVOCATION, WORKSPACE_UID } from '../durable-agent-run/launch'
+import {
+  ATTEMPT_GENERATION_LABEL,
+  DURABLE_ATTEMPT_GENERATION_ENV,
+  DURABLE_WORKSPACE_UID_ENV,
+  durableJobReference,
+  RESTATE_INVOCATION,
+  WORKSPACE_UID,
+} from '../durable-agent-run/launch'
 import { runWorkspaceClaimName, validateRunWorkspaceClaim } from '../durable-agent-run/workspace'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import {
@@ -183,9 +191,44 @@ const mapLineageError = (error: unknown): never => {
   })
 }
 
+const readPodContainerEnv = (pod: unknown, envName: string): string | null => {
+  const containers = readNested(pod, ['spec', 'containers'])
+  if (!Array.isArray(containers)) return null
+  const runner = containers.map(asRecord).find((entry) => entry?.name === 'agent-runner') ?? asRecord(containers[0])
+  const env = runner?.env
+  if (!Array.isArray(env)) return null
+  for (const raw of env) {
+    const entry = asRecord(raw)
+    if (entry?.name === envName) return asString(entry.value)
+  }
+  return null
+}
+
+const hasJobOwnerReference = (pod: unknown, jobName: string, jobUid: string): boolean => {
+  const owners = readNested(pod, ['metadata', 'ownerReferences'])
+  return (
+    Array.isArray(owners) &&
+    owners.some((entry: unknown) => {
+      const owner = asRecord(entry)
+      return owner?.apiVersion === 'batch/v1' && owner.kind === 'Job' && owner.name === jobName && owner.uid === jobUid
+    })
+  )
+}
+
+const resolveSwarmWorkspaceClaimName = (job: Record<string, unknown>): string | null => {
+  const volumes = readNested(job, ['spec', 'template', 'spec', 'volumes'])
+  if (!Array.isArray(volumes)) return null
+  for (const raw of volumes) {
+    const volume = asRecord(raw)
+    if (volume?.name !== 'agents-swarm-workspace') continue
+    return asString(readNested(volume, ['persistentVolumeClaim', 'claimName']))
+  }
+  return null
+}
+
 const verifyExecutionLineage = async (
   lineage: McpRunLineage,
-  kube: Pick<KubernetesClient, 'get'>,
+  kube: Pick<KubernetesClient, 'get'> & Partial<Pick<KubernetesClient, 'list'>>,
   config: Required<
     Pick<
       AgentRunOperationIdentityConfig,
@@ -257,6 +300,14 @@ const verifyExecutionLineage = async (
     throw new AgentRunOperationError(409, 'workspace_fenced', 'Invalid or missing AgentRun workspace UID')
   }
   const workspaceUid = parsedWorkspaceUid.data
+  const podWorkspaceUid = readPodContainerEnv(pod, DURABLE_WORKSPACE_UID_ENV)
+  if (podWorkspaceUid !== null && podWorkspaceUid !== workspaceUid) {
+    throw new AgentRunOperationError(
+      409,
+      'workspace_fenced',
+      'Runner Pod workspace UID does not match live AgentRun workspace',
+    )
+  }
   if (options.expectedWorkspaceUid && options.expectedWorkspaceUid !== workspaceUid) {
     throw new AgentRunOperationError(
       409,
@@ -266,22 +317,43 @@ const verifyExecutionLineage = async (
   }
 
   if (config.validateWorkspaceClaim) {
-    const claimName = runWorkspaceClaimName(agentRunUid)
-    const claim = await kube.get(RESOURCE_MAP.PersistentVolumeClaim, claimName, namespace)
-    try {
-      validateRunWorkspaceClaim(claim, run, workspaceUid)
-    } catch (error) {
-      throw new AgentRunOperationError(
-        409,
-        'workspace_fenced',
-        `Active workspace PVC ${namespace}/${claimName} failed validation`,
-        undefined,
-        { cause: error },
-      )
+    const isSwarmRun = Boolean(asString(readNested(run, ['metadata', 'labels', SWARM_LABEL])))
+    if (isSwarmRun) {
+      const swarmClaimName = resolveSwarmWorkspaceClaimName(job)
+      if (!swarmClaimName) {
+        throw new AgentRunOperationError(409, 'workspace_fenced', 'Swarm durable Job is missing workspace PVC mount')
+      }
+      const claim = await kube.get(RESOURCE_MAP.PersistentVolumeClaim, swarmClaimName, namespace)
+      if (
+        !claim ||
+        readNested(claim, ['metadata', 'deletionTimestamp']) ||
+        asString(readNested(claim, ['metadata', 'uid'])) !== workspaceUid ||
+        asString(readNested(claim, ['status', 'phase'])) !== 'Bound'
+      ) {
+        throw new AgentRunOperationError(
+          409,
+          'workspace_fenced',
+          `Active Swarm workspace PVC ${namespace}/${swarmClaimName} failed validation`,
+        )
+      }
+    } else {
+      const claimName = runWorkspaceClaimName(agentRunUid)
+      const claim = await kube.get(RESOURCE_MAP.PersistentVolumeClaim, claimName, namespace)
+      try {
+        validateRunWorkspaceClaim(claim, run, workspaceUid)
+      } catch (error) {
+        throw new AgentRunOperationError(
+          409,
+          'workspace_fenced',
+          `Active workspace PVC ${namespace}/${claimName} failed validation`,
+          undefined,
+          { cause: error },
+        )
+      }
     }
   }
 
-  // Verify attempt generation across AgentRun status, Job annotation, Pod annotation, and caller expectation.
+  // Verify attempt generation across AgentRun status, Job annotation, Pod annotation/label/env, and caller expectation.
   const runAttemptGeneration =
     parsePositiveInteger(runtimeRef.attemptGeneration) ??
     parsePositiveInteger(runtimeRef.attempt) ??
@@ -289,9 +361,10 @@ const verifyExecutionLineage = async (
   const jobAttemptGeneration =
     parsePositiveInteger(readNested(job, ['metadata', 'annotations', ATTEMPT_GENERATION_ANNOTATION])) ??
     parsePositiveInteger(readNested(job, ['metadata', 'annotations', 'agents.proompteng.ai/attempt']))
-  const podAttemptGeneration = parsePositiveInteger(
-    readNested(pod, ['metadata', 'annotations', ATTEMPT_GENERATION_ANNOTATION]),
-  )
+  const podAttemptGeneration =
+    parsePositiveInteger(readNested(pod, ['metadata', 'annotations', ATTEMPT_GENERATION_ANNOTATION])) ??
+    parsePositiveInteger(readNested(pod, ['metadata', 'labels', ATTEMPT_GENERATION_LABEL])) ??
+    parsePositiveInteger(readPodContainerEnv(pod, DURABLE_ATTEMPT_GENERATION_ENV))
 
   if (config.requireAttemptGeneration && runAttemptGeneration === null) {
     throw new AgentRunOperationError(409, 'stale_attempt', 'Active AgentRun is missing current attempt generation')
@@ -317,6 +390,29 @@ const verifyExecutionLineage = async (
       'stale_attempt',
       `Request attempt generation ${options.expectedAttemptGeneration} does not match active attempt ${attemptGeneration}`,
     )
+  }
+
+  if (kube.list) {
+    const listed = await kube.list('pods', namespace, `job-name=${jobName}`)
+    const items = Array.isArray(listed.items) ? listed.items : []
+    const activeWriterUids = new Set<string>()
+    for (const rawPod of items) {
+      const candidate = asRecord(rawPod)
+      if (!candidate) continue
+      const candidateUid = asString(readNested(candidate, ['metadata', 'uid']))
+      if (!candidateUid) continue
+      if (readNested(candidate, ['metadata', 'deletionTimestamp'])) continue
+      if (readNested(candidate, ['status', 'phase']) !== 'Running') continue
+      if (!hasJobOwnerReference(candidate, jobName, jobUid)) continue
+      activeWriterUids.add(candidateUid)
+    }
+    if (activeWriterUids.size > 1) {
+      throw new AgentRunOperationError(
+        409,
+        'stale_attempt',
+        'Multiple concurrent writer Pods detected for fenced durable AgentRun',
+      )
+    }
   }
 
   const fence: ExecutionFence = {
@@ -405,7 +501,7 @@ const assertSameExecutionFence = (initial: ExecutionFence, current: ExecutionFen
 
 export const createAgentRunOperationIdentityVerifier = (
   config: AgentRunOperationIdentityConfig,
-  kube: Pick<KubernetesClient, 'get'> = createKubernetesClient(),
+  kube: Pick<KubernetesClient, 'get'> & Partial<Pick<KubernetesClient, 'list'>> = createKubernetesClient(),
   reviewToken: TokenReviewer = createKubernetesTokenReviewer(),
 ): AgentRunOperationIdentityVerifier => {
   if (config.namespaces.length === 0 || config.namespaces.includes('*')) {

@@ -5,7 +5,9 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
+import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import { JevAwaitingEvidence } from '../jev/runtime'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { alphaObservationVersion, isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { makeIntradayAlphaEntryQuery } from '../strategy/intraday-alpha/runtime'
 import { utcInstantFromEpochMillis } from '../time'
@@ -19,7 +21,8 @@ export const nextJevEntryWindowDueAt = (
     | 'bayn.jev-observation.v1'
     | 'bayn.intraday-alpha-observation.v1'
     | 'bayn.intraday-alpha-observation.v2'
-    | 'bayn.intraday-alpha-observation.v3',
+    | 'bayn.intraday-alpha-observation.v3'
+    | 'bayn.intraday-alpha-observation.v4',
 ) =>
   CandidateObservationStore.pipe(
     Effect.flatMap((store) =>
@@ -51,6 +54,23 @@ export const nextEntryWindowReadiness = (
     )
     const now = Date.parse(context.observedAt)
     const earliest = Math.max(now, Option.isSome(consumed) ? Date.parse(consumed.value) : now)
+    if (
+      intradayPolicy === undefined &&
+      protocol.entryMaxMinutesFromOpen !== undefined &&
+      !isContinuousMarket(context.calendar)
+    ) {
+      const session = regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
+      if (session !== undefined) {
+        const morningCutoffMs = jevEquityEntryCutoffMs(protocol, session)
+        const closeCutoffMs = Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
+        if (earliest >= morningCutoffMs && closeCutoffMs > now)
+          return Option.some<EntryWindowReadiness>({
+            reason: DecisionReadinessReason.NoEligibleCandidate,
+            message: 'Jev morning equity entry window has closed',
+            availableAt: utcInstantFromEpochMillis(closeCutoffMs),
+          })
+      }
+    }
     if (intradayPolicy !== undefined && isPureEtfPolicy(intradayPolicy)) {
       // Reuse the actual strategy query so early closes, the decision delay and the final checkpoint stay identical.
       const query = makeIntradayAlphaEntryQuery({

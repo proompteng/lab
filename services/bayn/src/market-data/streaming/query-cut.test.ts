@@ -60,35 +60,103 @@ test('query compaction preserves snapshot bytes with histories at their existing
   expect(compact.minimumObservationMs).toBe(source.minimumObservationMs)
 })
 
-test.each([IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liquidation])(
-  '%s retains only the original executable quotes despite full signal history and later quotes',
-  (purpose) => {
-    const { cut, query } = streamingFixture()
-    const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
-    const symbols = ['QQQ', 'SMH']
-    const request = { ...base, purpose, symbols, rangeStartAt: '2026-09-04T14:29:00.000Z' }
-    const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
-    const quoteHistory = new Map(cut.projection.quoteHistory)
-    for (const symbol of symbols) {
-      const history = quoteHistory.get(symbol)
-      const last = history?.at(-1)
-      if (history === undefined || last === undefined) throw new Error(`Missing ${symbol} quote fixture`)
-      quoteHistory.set(symbol, [...history, { ...last, availableAtMs: Date.parse(query.observedAt) + 1 }])
-    }
-    const compact = Result.getOrThrow(equivalent({ ...cut, projection: { ...cut.projection, quoteHistory } }, request))
-    expect(compact.bars.size).toBe(0)
-    expect(compact.trades.size).toBe(0)
-    expect(compact.features.size).toBe(0)
-    const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
-    expect(actual).toEqual(expected)
-    expect(actual.manifest.streaming.records).toHaveLength(2)
-    expect(
-      Result.getOrThrow(
-        reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
-      ),
-    ).toEqual(actual)
-  },
-)
+test('Liquidation retains only the original executable quotes despite full signal history and later quotes', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const symbols = ['QQQ', 'SMH']
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.Liquidation,
+    symbols,
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
+  const quoteHistory = new Map(cut.projection.quoteHistory)
+  for (const symbol of symbols) {
+    const history = quoteHistory.get(symbol)
+    const last = history?.at(-1)
+    if (history === undefined || last === undefined) throw new Error(`Missing ${symbol} quote fixture`)
+    quoteHistory.set(symbol, [...history, { ...last, availableAtMs: Date.parse(query.observedAt) + 1 }])
+  }
+  const compact = Result.getOrThrow(equivalent({ ...cut, projection: { ...cut.projection, quoteHistory } }, request))
+  expect(compact.bars.size).toBe(0)
+  expect(compact.trades.size).toBe(0)
+  expect(compact.features.size).toBe(0)
+  const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
+  expect(actual).toEqual(expected)
+  expect(actual.manifest.streaming.records).toHaveLength(2)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
+    ),
+  ).toEqual(actual)
+})
+
+test('EntryPricing retains latest quote and latest trade per symbol while ignoring later records', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const symbols = ['QQQ', 'SMH']
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+    symbols,
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const expected = Result.getOrThrow(constructStreamingSnapshot(cut, request))
+  const quoteHistory = new Map(cut.projection.quoteHistory)
+  const tradeHistory = new Map(cut.projection.tradeHistory)
+  for (const symbol of symbols) {
+    const quotes = quoteHistory.get(symbol)
+    const lastQuote = quotes?.at(-1)
+    if (quotes === undefined || lastQuote === undefined) throw new Error(`Missing ${symbol} quote fixture`)
+    quoteHistory.set(symbol, [...quotes, { ...lastQuote, availableAtMs: Date.parse(query.observedAt) + 1 }])
+    const trades = tradeHistory.get(symbol)
+    const lastTrade = trades?.at(-1)
+    if (trades === undefined || lastTrade === undefined) throw new Error(`Missing ${symbol} trade fixture`)
+    tradeHistory.set(symbol, [...trades, { ...lastTrade, availableAtMs: Date.parse(query.observedAt) + 1 }])
+  }
+  const compact = Result.getOrThrow(
+    equivalent({ ...cut, projection: { ...cut.projection, quoteHistory, tradeHistory } }, request),
+  )
+  expect(compact.bars.size).toBe(0)
+  expect(compact.trades.size).toBe(2)
+  expect(compact.features.size).toBe(0)
+  const actual = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, request))
+  expect(actual).toEqual(expected)
+  expect(actual.manifest.streaming.records).toHaveLength(4)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
+    ),
+  ).toEqual(actual)
+})
+
+test('legacy quote-only EntryPricing snapshot reproduces identically with empty trades', () => {
+  const { cut, query } = streamingFixture()
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...base } = query
+  const request = {
+    ...base,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+    symbols: ['QQQ', 'SMH'],
+    rangeStartAt: '2026-09-04T14:29:00.000Z',
+  }
+  const legacyCut = {
+    ...cut,
+    projection: {
+      ...cut.projection,
+      trades: new Map(),
+      tradeHistory: new Map(),
+    },
+  }
+  const legacy = Result.getOrThrow(constructStreamingSnapshot(legacyCut, request))
+  expect(legacy.trades).toHaveLength(0)
+  expect(legacy.manifest.streaming.records).toHaveLength(2)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(legacy.manifest, Result.getOrThrow(persistIntradayRecordRows(legacy))),
+    ),
+  ).toEqual(legacy)
+})
 
 test('compaction retains candidate exclusions and rejected, incomplete or unobserved cut failures', () => {
   const fixture = streamingFixture()

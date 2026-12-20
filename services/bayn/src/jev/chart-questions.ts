@@ -1,7 +1,12 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, isJevProtocolV47 } from './protocol-features'
-import { decodeJevResponse, jevModel, prepareJevRequest } from './contract'
+import {
+  hasEquityShortProtocol,
+  hasCompositeEntryProtocol,
+  isJevProtocolV52OrNewer,
+  usesJev116,
+} from './protocol-features'
+import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
 import type { Anchor, ChartAssessments } from './chart-assessments'
@@ -38,7 +43,7 @@ const definitions = {
 const instructions =
   'Read the completed one-minute candlesticks in chart. Older bars are on the left. The lower histogram is volume, not price. Locate structures only in the upper price plot. Labels below the plot are minutes before windowEndAt and identify the same source bars. The image and source table represent identical observations. Judge visible structure independently of fees and capital. Do not predict prices or invent a setup.'
 export const chartQuestionPolicy = {
-  model: jevModel,
+  model: retainedJevModelV49,
   transport: 'jev-presence-and-source-bound-box.v1',
   mapping: 'rendered-candle-body-and-wick-overlap.v2',
   coordinateReportingHalfStep: 0.005,
@@ -47,7 +52,7 @@ export const chartQuestionPolicy = {
   definitions,
   absenceAtMost: entryJudgmentThresholds.negativeAtMost,
 }
-export const compositeChartQuestionPolicy = {
+export const retainedCompositeChartQuestionPolicy = {
   ...chartQuestionPolicy,
   transport: 'jev-image-only-presence-and-source-bound-box.v1',
   instructions:
@@ -72,8 +77,14 @@ export const compositeChartQuestionPolicy = {
   },
 } as const
 
+export const compositeChartQuestionPolicy = { ...retainedCompositeChartQuestionPolicy, model: jevModel } as const
+
 export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
-  isJevProtocolV47(protocol) ? compositeChartQuestionPolicy : chartQuestionPolicy
+  usesJev116(protocol)
+    ? compositeChartQuestionPolicy
+    : hasCompositeEntryProtocol(protocol)
+      ? retainedCompositeChartQuestionPolicy
+      : chartQuestionPolicy
 
 export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) =>
   Object.fromEntries(
@@ -109,17 +120,31 @@ export const imagePriceGuide = (projection: ReturnType<typeof candleProjection>,
   return priceBands[Math.floor(((y - top) * priceBands.length) / (bottom - top + 1))]!
 }
 
+const chartReferencePriceMicros = (
+  protocol: Pick<JevProtocolMaterial, 'schemaVersion'>,
+  funding: EntryInferenceInput['funding'],
+): string => {
+  if (
+    isJevProtocolV52OrNewer(protocol) &&
+    funding.tradeAnchoredContext !== undefined &&
+    /^[1-9][0-9]*$/.test(funding.tradeAnchoredContext.freshTrade.priceMicros)
+  ) {
+    return funding.tradeAnchoredContext.freshTrade.priceMicros
+  }
+  return funding.bidMicros
+}
+
 export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecisionSource) => {
   const { reference, assets } = chartImageAsset(chart)
   const policy = chartPolicyFor(protocol)
-  if (isJevProtocolV47(protocol))
+  if (hasCompositeEntryProtocol(protocol))
     return prepareJevRequest({
       model: protocol.model,
       state: {
         source: { symbol: chart.symbol },
         chart: reference,
         instructions: policy.instructions,
-        bidGuide: imagePriceGuide(candleProjection(chart.bars), funding.bidMicros),
+        bidGuide: imagePriceGuide(candleProjection(chart.bars), chartReferencePriceMicros(protocol, funding)),
       },
       assets,
       questions: buildChartQuestions(policy),
@@ -158,7 +183,7 @@ export const chartAssessmentsFromBoxes = (
     const marginY = chartQuestionPolicy.coordinateReportingHalfStep * projection.height + 1
     const candidates = makeChartSourceCandidates({
       chart,
-      bidMicros: BigInt(funding.bidMicros),
+      bidMicros: BigInt(chartReferencePriceMicros(source.protocol, funding)),
       allowShort: hasEquityShortProtocol(source.protocol),
     })
     const absent = { status: 'NOT_IDENTIFIED' as const }
@@ -181,44 +206,59 @@ export const chartAssessmentsFromBoxes = (
             )
       return { answer, selected }
     }
+    const isV52 = isJevProtocolV52OrNewer(source.protocol)
     const anchor = (name: 'support' | 'resistance'): typeof Anchor.Type => {
-      if (presence(name).probability <= entryJudgmentThresholds.negativeAtMost) return absent
+      const evidence = presence(name)
+      if (evidence.probability <= entryJudgmentThresholds.negativeAtMost) return absent
       const { answer, selected } = region(name)
       const allowed = name === 'support' ? candidates.supportBarIds : candidates.resistanceBarIds
+      const boxTop = answer.box.top * projection.height - marginY
+      const boxBottom = answer.box.bottom * projection.height + marginY
       const matching = selected.filter((bar) => {
-        return (
-          allowed.includes(bar.source.id) &&
-          bar.low >= answer.box.top * projection.height - marginY &&
-          bar.high <= answer.box.bottom * projection.height + marginY
-        )
+        if (!allowed.includes(bar.source.id)) return false
+        if (isV52) {
+          const anchorY = name === 'support' ? bar.low : bar.high
+          return anchorY >= boxTop && anchorY <= boxBottom
+        }
+        return bar.low >= boxTop && bar.high <= boxBottom
       })
+      const useHighestResistanceAnchor = isV52
       const selectedAnchor = matching.reduce<(typeof matching)[number] | undefined>((best, bar) => {
         if (best === undefined) return bar
-        return (name === 'support' ? bar.source.low <= best.source.low : bar.source.high <= best.source.high)
-          ? bar
-          : best
+        const better =
+          name === 'support'
+            ? bar.source.low <= best.source.low
+            : useHighestResistanceAnchor
+              ? bar.source.high >= best.source.high
+              : bar.source.high <= best.source.high
+        return better ? bar : best
       }, undefined)
       return selectedAnchor === undefined
         ? absent
-        : { status: 'ASSESSED', barId: selectedAnchor.source.id, probability: answer.confidence }
+        : {
+            status: 'ASSESSED',
+            barId: selectedAnchor.source.id,
+            probability: answer.confidence ?? evidence.probability,
+          }
     }
     const base = () => {
       const evidence = presence('base')
       if (evidence.probability <= entryJudgmentThresholds.negativeAtMost)
         return { presence: evidence, first: absent, last: absent }
       const { answer, selected } = region('base')
-      const contained = selected.filter(
-        (bar) =>
-          bar.bodyTop >= answer.box.top * projection.height - marginY &&
-          bar.bodyBottom <= answer.box.bottom * projection.height + marginY,
-      )
+      const boxTop = answer.box.top * projection.height - marginY
+      const boxBottom = answer.box.bottom * projection.height + marginY
+      const rawContained = selected.filter((bar) => bar.bodyTop >= boxTop && bar.bodyBottom <= boxBottom)
+      const newestId = chart.bars.at(-1)?.id
+      const contained = isV52 ? rawContained.filter((bar) => bar.source.id !== newestId) : rawContained
       if (
-        contained.some((bar) => bar.source.id === chart.bars.at(-1)?.id) ||
-        contained.some(
-          (bar, index) =>
-            index > 0 &&
-            bar.source.minuteBeforeWindowEnd !== (contained[index - 1]?.source.minuteBeforeWindowEnd ?? 0) - 1,
-        )
+        !isV52 &&
+        (contained.some((bar) => bar.source.id === newestId) ||
+          contained.some(
+            (bar, index) =>
+              index > 0 &&
+              bar.source.minuteBeforeWindowEnd !== (contained[index - 1]?.source.minuteBeforeWindowEnd ?? 0) - 1,
+          ))
       )
         return { presence: evidence, first: absent, last: absent }
       const indices = new Map(contained.map((bar, index) => [bar.source.id, index]))
@@ -226,14 +266,26 @@ export const chartAssessmentsFromBoxes = (
         .flatMap((candidate) => {
           const first = indices.get(candidate.firstBarId)
           const last = indices.get(candidate.lastBarId)
-          return first === undefined || last === undefined ? [] : [{ ...candidate, first, last }]
+          if (first === undefined || last === undefined || last <= first) return []
+          if (isV52) {
+            for (let index = first + 1; index <= last; index += 1) {
+              if (
+                contained[index]?.source.minuteBeforeWindowEnd !==
+                (contained[index - 1]?.source.minuteBeforeWindowEnd ?? 0) - 1
+              ) {
+                return []
+              }
+            }
+          }
+          return [{ ...candidate, first, last }]
         })
         .toSorted((a, b) => b.last - b.first - (a.last - a.first) || b.last - a.last)[0]
       if (window === undefined) return { presence: evidence, first: absent, last: absent }
+      const boxProbability = answer.confidence ?? evidence.probability
       return {
         presence: evidence,
-        first: { status: 'ASSESSED' as const, barId: window.firstBarId, probability: answer.confidence },
-        last: { status: 'ASSESSED' as const, barId: window.lastBarId, probability: answer.confidence },
+        first: { status: 'ASSESSED' as const, barId: window.firstBarId, probability: boxProbability },
+        last: { status: 'ASSESSED' as const, barId: window.lastBarId, probability: boxProbability },
       }
     }
     return {

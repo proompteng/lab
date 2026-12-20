@@ -10,8 +10,8 @@ agents. It is a normal Kubernetes Deployment, not a KubeVirt VM.
 - Node: `turin`
 - GPU: one physical `NVIDIA RTX PRO 6000 Blackwell Max-Q`; the device plugin may expose time-sliced `nvidia.com/gpu` replicas.
 - RuntimeClass: `nvidia`
-- Server: `vllm/vllm-openai:v0.34.0` with CUDA 13.0
-- Image digest: `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`
+- Server: `vllm/vllm-openai:v0.35.0` with CUDA 13.2.1 (`VLLM_ENABLE_CUDA_COMPATIBILITY=1` on Turin R580 LTS)
+- Image digest: `sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56`
 - Model: `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`
 - Served model name: `qwen38-flash-next-flamingo`
 - Internal URL: `http://flamingo.flamingo.svc.cluster.local/v1`
@@ -34,8 +34,7 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --kv-cache-dtype fp8
 --attention-config.indexer_kv_dtype fp8
 --safetensors-load-strategy eager
---moe-backend b12x
---linear-backend b12x
+--moe-backend marlin
 --engram-config '{"cpu_offload":true}'
 --max-num-seqs 8
 --max-num-batched-tokens 8192
@@ -45,6 +44,22 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --tool-call-parser qwen3_coder
 --optimization-level 2
 ```
+
+Production uses `--moe-backend marlin` with vLLM's default MXFP8 linear kernel
+selection (`FlashInferCutlassMxfp8LinearKernel` / `MarlinMxfp8LinearKernel`),
+keeping `torch.compile` (`--optimization-level 2`), CUDA graph capture/replay,
+and asynchronous scheduling enabled. On December 13, 2026, the pinned
+`vllm v0.34.0` image with `--moe-backend b12x --linear-backend b12x` exited after
+`CUDA_ERROR_ILLEGAL_ADDRESS` surfaced at the asynchronous output synchronization
+boundary because `v0.34.0` lacks the B12X graph-program retention fix tracked in
+[vLLM #66277](https://github.com/vllm-project/vllm/pull/66277). Disabling CUDA
+graphs and async scheduling to keep B12X alive cut live decode throughput to
+~5 tok/s per request (~10.4 tok/s across 2 concurrent requests at 6% GPU
+utilization). Switching back to `marlin` avoids the B12X CuTe DSL graph-unload
+path while retaining the measured Phase 1a baseline (`105.5 tok/s` c=1,
+`171.81 tok/s` c=2, `11,026 tok/s` 155K prefill, `837,779` KV tokens). Only
+re-enable `b12x` after a pinned vLLM release includes `#66277` and passes both
+serving and Hindsight synthesis workloads.
 
 The production target remains full 262K server context. Bayn's GEPA editor uses this shared model; it has no separate GPU allocation. The operator authorized the full card for this migration. The 90% budget leaves headroom for CUDA and Plex. Eight active sequences do not guarantee eight simultaneous full-context requests. Validate startup, long-context inference, research latency, and actual GPU memory before tuning this profile. The historical Qwen3.6 benchmarks below do not establish Qwen3.8 Flash-Next throughput. Do not reduce context below 262K unless both vLLM KV/concurrency tuning and an SGLang validation path fail.
 
@@ -63,9 +78,9 @@ the optional MTP layer (left disabled in production: enabling `MTP-3` on
 `vllm v0.34.0` cut KV cache from `821,564` to `514,488` tokens, measured
 `AL = 1.88` with per-position acceptance `0.500 / 0.250 / 0.125` on the
 un-distilled MTP head, and segfaulted `EngineCore` under concurrent requests).
-`--moe-backend b12x` with `VLLM_B12X_MOE_FP4_FORCE_A16=1`,
-`B12X_COMPILE_CACHE_DIR=/models/b12x`, and `--linear-backend b12x` runs
-SM120-native Blackwell W4A16 MoE and MXFP8 dense GEMM kernels (via `flashinfer`'s `b12x`),
+`--moe-backend marlin` (with default SM120 `FlashInferCutlass` / `Marlin` MXFP8
+dense linear kernels) runs NVFP4 W4A16 MoE without B12X CuTe DSL graph-program
+unloading,
 `--safetensors-load-strategy eager` avoids slow 4KB random `mmap` faults across
 Ceph RBD EXT4 shards (~2.3 GiB per shard), and
 `--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
@@ -74,12 +89,9 @@ that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
 `requires sm100f`; do not retry NVFP4 KV unless the vLLM/image/GPU capability
 combination changes and is proven in a separate smoke.
 
-Safetensors eager loading remains a candidate, not a production default. The
-model cache is RBD-backed but appears to vLLM as local EXT4, and earlier rollout
-work showed lazy checkpoint loading can block for about 12 minutes in disk I/O
-before the HTTP server starts. The July 3, 2026 DBO/eager candidate also
-crash-looped, so isolate `--safetensors-load-strategy eager` in its own rollout
-before promoting it.
+Safetensors eager loading is the deployed checkpoint-loading strategy. The
+RBD-backed cache appears to vLLM as local EXT4; monitor shard-loading progress
+through cold starts.
 
 The active reasoning parser is `qwen3`, so reasoning text is returned through
 the OpenAI-compatible reasoning field instead of being mixed into normal

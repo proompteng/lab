@@ -1,5 +1,15 @@
 import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
+
+const captureMetricSum = (metrics: string, name: string, labels: Readonly<Record<string, string>>): number => {
+  const lookaheads = Object.entries(labels)
+    .map(([key, value]) => `(?=[^\\n]*${key}="${value}")`)
+    .join('')
+  const pattern = new RegExp(`^${name}\\{${lookaheads}[^\\n]*\\} ([0-9.eE+-]+)$`, 'gm')
+  let total = 0
+  for (const match of metrics.matchAll(pattern)) total += Number(match[1])
+  return total
+}
 import { brokerActivitySessionEvidence, type AccountActivityCut } from '../broker/activities'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
@@ -54,17 +64,122 @@ test.each([
   expect(result.captures).toBe(mode === 'acquisition' ? 1 : 2)
   expect(result.finalized).toBe(result.captures)
   expect(result.settlements).toBe(mode === 'defect' || mode === 'interruption' ? 0 : 1)
+  if (mode === 'retryable')
+    expect(result.logs).toContainEqual({
+      message: ['Broker observation poll failed'],
+      annotations: expect.objectContaining({
+        'broker.failure_kind': 'SNAPSHOT_REJECTED',
+        'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+      }),
+    })
   if (mode === 'timeout')
     expect(result.logs).toContainEqual({
       message: ['Broker observation poll failed'],
-      annotations: expect.objectContaining({ 'broker.poll_failure_reason': 'POLL_DEADLINE' }),
+      annotations: expect.objectContaining({
+        'broker.failure_kind': 'TIMEOUT',
+        'broker.poll_failure_reason': 'POLL_DEADLINE',
+      }),
     })
+  const expectedFirstOutcome =
+    mode === 'defect'
+      ? { outcome: 'defect', failure_reason: 'defect' }
+      : mode === 'interruption'
+        ? { outcome: 'interrupted', failure_reason: 'interrupted' }
+        : mode === 'retryable'
+          ? { outcome: 'capture_failed', failure_reason: 'snapshot_rejected' }
+          : mode === 'timeout'
+            ? { outcome: 'capture_failed', failure_reason: 'poll_deadline' }
+            : mode === 'provider-timeout' || mode === 'mixed' || mode === 'acquisition'
+              ? { outcome: 'capture_failed', failure_reason: 'timeout' }
+              : mode === 'transport'
+                ? { outcome: 'capture_failed', failure_reason: 'transport' }
+                : { outcome: 'capture_failed', failure_reason: 'auth' }
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'first_90s',
+      ...expectedFirstOutcome,
+    }),
+  ).toBe(1)
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'first_90s',
+      outcome: 'published',
+      failure_reason: 'none',
+    }),
+  ).toBe(1)
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_capture_duration_seconds_count', {
+      window: 'first_90s',
+    }),
+  ).toBe(2)
+  expect(result.metrics).not.toContain('test-account')
+  expect(result.metrics).not.toContain('first-capture')
+  expect(result.metrics).not.toContain('second-capture')
+})
+
+test('capture metrics distinguish outside-window published and invalidated outcomes', async () => {
+  const outsideChild = Bun.spawn(
+    ['bun', `${import.meta.dir}/broker-observation-recovery.test-support.ts`, 'retryable', 'outside'],
+    {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  )
+  const [outsideStdout, outsideStderr, outsideExit] = await Promise.all([
+    new Response(outsideChild.stdout).text(),
+    new Response(outsideChild.stderr).text(),
+    outsideChild.exited,
+  ])
+  expect({ outsideExit, outsideStderr }).toEqual({ outsideExit: 0, outsideStderr: '' })
+  const outsideLine = outsideStdout.split('\n').find((value) => value.startsWith('BROKER_RECOVERY_RESULT='))
+  if (outsideLine === undefined) throw new Error(`Outside worker returned no result: ${outsideStdout}`)
+  const outsideResult = JSON.parse(outsideLine.slice('BROKER_RECOVERY_RESULT='.length))
+  expect(
+    captureMetricSum(outsideResult.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'outside',
+      outcome: 'capture_failed',
+      failure_reason: 'snapshot_rejected',
+    }),
+  ).toBe(1)
+  expect(
+    captureMetricSum(outsideResult.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'outside',
+      outcome: 'published',
+      failure_reason: 'none',
+    }),
+  ).toBe(1)
+
+  const invChild = Bun.spawn(
+    ['bun', `${import.meta.dir}/broker-observation-recovery.test-support.ts`, 'invalidated', 'first_90s'],
+    {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+  )
+  const [invStdout, invStderr, invExit] = await Promise.all([
+    new Response(invChild.stdout).text(),
+    new Response(invChild.stderr).text(),
+    invChild.exited,
+  ])
+  expect({ invExit, invStderr }).toEqual({ invExit: 0, invStderr: '' })
+  const invLine = invStdout.split('\n').find((value) => value.startsWith('BROKER_RECOVERY_RESULT='))
+  if (invLine === undefined) throw new Error(`Invalidated worker returned no result: ${invStdout}`)
+  const invResult = JSON.parse(invLine.slice('BROKER_RECOVERY_RESULT='.length))
+  expect(invResult.first).toBe('Invalidated')
+  expect(
+    captureMetricSum(invResult.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'first_90s',
+      outcome: 'invalidated',
+      failure_reason: 'none',
+    }),
+  ).toBe(1)
 })
 
 test('snapshot diagnostics expose only direct typed reasons and allowlisted first-mismatch categories', () => {
   for (const reason of [
     'HistoryChanged',
     'FillActivitiesPending',
+    'FillOrderMissing',
     'AccountBaselineMissing',
     'TradingDayChanged',
   ] as const) {
@@ -309,6 +424,14 @@ test('failed publication logs safe diagnostics after invalidation and preserves 
         index === categories.length - 2 ? ValkeyFailureCategory.ReplicaAcknowledgement : 'unknown',
     })
   expect(JSON.stringify(result.logs)).not.toContain('private-account-key-value-credential-fixture')
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'first_90s',
+      outcome: 'publication_failed',
+      failure_reason: 'publication',
+    }),
+  ).toBe(categories.length)
+  expect(result.metrics).not.toContain('private-account-key-value-credential-fixture')
 })
 
 test('only a matching unused expired capture releases speculative debt after invalidation', async () => {
@@ -355,6 +478,27 @@ test('only a matching unused expired capture releases speculative debt after inv
     'broker.capture_start_lateness_ms': result.expired.captureNotStarted.expiredByMs,
   })
   expect(JSON.stringify(result.logs)).not.toContain(result.reservation.captureId)
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'first_90s',
+      outcome: 'not_started',
+      failure_reason: 'expired_unused_ticket',
+    }),
+  ).toBe(2)
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      window: 'outside',
+      outcome: 'not_started',
+      failure_reason: 'expired_unused_ticket',
+    }),
+  ).toBe(2)
+  expect(
+    captureMetricSum(result.metrics, 'bayn_broker_observation_captures_total', {
+      namespace: 'bayn',
+    }),
+  ).toBe(4)
+  expect(result.metrics).not.toContain(result.reservation.captureId)
+  expect(result.metrics).not.toContain('test-account')
 })
 
 test('failed capture disposes lazy broker acquisition before returning measured quota after persistence failure', async () => {

@@ -48,7 +48,7 @@ spec:
     spec:
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+          image: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
           args:
             - start
           env:
@@ -72,6 +72,8 @@ spec:
               value: "true"
             - name: KC_HEALTH_ENABLED
               value: "true"
+            - name: KC_FEATURES
+              value: cimd
             - name: KC_CACHE
               value: ispn
             - name: POD_IP
@@ -234,8 +236,62 @@ spec:
                 path: webauthn-authenticate.ftl
               - key: delete-credential.ftl
                 path: delete-credential.ftl
+              - key: login-oauth2-device-verify-user-code.ftl
+                path: login-oauth2-device-verify-user-code.ftl
+              - key: login-oauth-grant.ftl
+                path: login-oauth-grant.ftl
+              - key: info.ftl
+                path: info.ftl
+              - key: error.ftl
+                path: error.ftl
+              - key: logout-confirm.ftl
+                path: logout-confirm.ftl
+              - key: login-page-expired.ftl
+                path: login-page-expired.ftl
+              - key: select-authenticator.ftl
+                path: select-authenticator.ftl
+              - key: webauthn-error.ftl
+                path: webauthn-error.ftl
+              - key: login-update-password.ftl
+                path: login-update-password.ftl
+              - key: login-reset-password.ftl
+                path: login-reset-password.ftl
+              - key: login-verify-email.ftl
+                path: login-verify-email.ftl
+              - key: login-otp.ftl
+                path: login-otp.ftl
+              - key: code.ftl
+                path: code.ftl
+              - key: frontchannel-logout.ftl
+                path: frontchannel-logout.ftl
+              - key: login-config-totp.ftl
+                path: login-config-totp.ftl
+              - key: login-recovery-authn-code-config.ftl
+                path: login-recovery-authn-code-config.ftl
+              - key: login-recovery-authn-code-input.ftl
+                path: login-recovery-authn-code-input.ftl
+              - key: login-update-profile.ftl
+                path: login-update-profile.ftl
+              - key: update-email.ftl
+                path: update-email.ftl
+              - key: delete-account-confirm.ftl
+                path: delete-account-confirm.ftl
+              - key: login-reset-otp.ftl
+                path: login-reset-otp.ftl
+              - key: link-idp-action.ftl
+                path: link-idp-action.ftl
+              - key: login-idp-link-confirm.ftl
+                path: login-idp-link-confirm.ftl
+              - key: login-idp-link-confirm-override.ftl
+                path: login-idp-link-confirm-override.ftl
+              - key: login-idp-link-email.ftl
+                path: login-idp-link-email.ftl
+              - key: terms.ftl
+                path: terms.ftl
               - key: proompteng.css
                 path: resources/css/proompteng.css
+              - key: deviceCode.js
+                path: resources/js/deviceCode.js
               - key: webauthnAuthenticate.js
                 path: resources/js/webauthnAuthenticate.js
               - key: webauthnRegister.js

@@ -13,6 +13,7 @@ This runbook covers the in-cluster Keycloak deployment used for OIDC, plus the i
 - Uses plain manifests (no Helm) under `argocd/applications/keycloak/`.
 
 For Headlamp-specific wiring (OIDC secret, RBAC, control-plane OIDC args), see `docs/headlamp-setup.md`.
+For passwordless PostgreSQL 18 OAuth (`platform` realm `pgadmin` + `postgres-cli` RFC 8628 Device Flow clients, `proompteng` device/consent login theme, and local `psql` setup), see `docs/postgres-oauth.md`.
 
 ## OIDC client for ChatGPT agents-shell
 
@@ -40,6 +41,35 @@ Required scopes and role mapping:
 The `offline_access` client scope alone is not enough for durable ChatGPT connector sessions. The ChatGPT user must
 also have the realm `offline_access` role, otherwise Keycloak can issue ordinary access/refresh tokens but will not
 issue offline refresh tokens for long-lived reconnect-free sessions.
+
+### Open WebUI client (`agents-shell-openwebui`)
+
+The same bootstrap job reconciles a confidential PKCE (`S256`) client `agents-shell-openwebui` for the in-cluster
+Open WebUI MCP integration (`argocd/applications/keycloak/agents-shell-openwebui-client-sealedsecret.yaml`). It shares
+the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and the `agents-shell.read`,
+`agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, with callbacks restricted to
+`https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback` (and
+`mcp:agents-shell/callback`).
+
+### Gemini client (`agents-shell-gemini`)
+
+The same bootstrap job reconciles a public PKCE (`S256`) client `agents-shell-gemini` (no client secret) for Google
+Gemini Developer Mode / Connected Apps. It shares the `agents-shell-audience` mapper
+(`https://agents-shell.proompteng.ai`) and the `agents-shell.read`, `agents-shell.write`, `agents-shell.admin`, and
+`offline_access` scopes, with callbacks restricted to Google's official Connected Apps OAuth redirect URIs
+(`https://oauth-redirect*.googleusercontent.com/{r,a}/*` and `https://vertexaisearch.cloud.google.com/oauth-redirect`)
+and web origin `https://gemini.google.com`.
+
+### OAuth 2.1 CIMD (Client ID Metadata Documents)
+
+Keycloak enables the `cimd` feature (`KC_FEATURES=cimd` in `argocd/applications/keycloak/keycloak.yaml`), advertising
+`client_id_metadata_document_supported: true` on
+`https://auth.proompteng.ai/realms/master/.well-known/oauth-authorization-server`. The bootstrap job reconciles the
+`agents-shell-cimd` realm client profile (`client-id-metadata-document` + `pkce-enforcer` with `auto-configure: true`)
+and policy (`client-id-uri` restricted to `https` URLs under trusted MCP client domains), registers
+`agents-shell.read`, `agents-shell.write`, and `agents-shell.admin` as realm default-optional client scopes, and
+attaches the `agents-shell-audience` mapper to those scopes so CIMD-issued access tokens carry
+`aud: https://agents-shell.proompteng.ai` while `agents-shell` continues enforcing its email/username allowlist.
 
 ### Local workstation client (`agents-shell-local`)
 
@@ -80,6 +110,9 @@ endpoints and control-plane traffic use HTTPS.
 - The `kubernetes` OIDC client used by Headlamp and the kube-apiserver is GitOps-managed by:
   - `argocd/applications/keycloak/headlamp-client-sealedsecret.yaml`
   - `argocd/applications/keycloak/headlamp-client-bootstrap-job.yaml`
+- The owner-only `kubernetes-cli` public PKCE OIDC client used by `kubectl oidc-login` on `galactic` is GitOps-managed by:
+  - `argocd/applications/keycloak/kubernetes-cli/bootstrap-job.yaml`
+  - `argocd/applications/keycloak/kubernetes-cli/bootstrap.py`
 - The ChatGPT agents-shell OIDC client is GitOps-managed by:
   - `argocd/applications/keycloak/agents-shell-client-sealedsecret.yaml`
   - `argocd/applications/keycloak/agents-shell-user-sealedsecret.yaml`
@@ -154,6 +187,26 @@ Optional (recommended) group mapper:
 - Token claim name: `groups`
 - Add to ID token: On
 - Add to access token: On
+
+## OIDC client for Galactic Kubernetes CLI (`kubernetes-cli`)
+
+`argocd/applications/keycloak/kubernetes-cli/` reconciles a dedicated public PKCE OIDC client
+`kubernetes-cli` in the `master` realm for owner-only `kubectl oidc-login` access to `galactic`.
+
+Capabilities and server-side controls:
+
+- Client ID: `kubernetes-cli` (public client, no client secret)
+- Issuer: `https://auth.proompteng.ai/realms/master`
+- Standard flow: **On** (Direct access grants, implicit flow, device code, and service accounts are all **Off**)
+- PKCE: **Required (`S256`)**
+- Valid redirect URI: `http://localhost` (RFC 8252 loopback callback matching `kubectl oidc-login`'s default `127.0.0.1:8000` and fallback `127.0.0.1:18000` listeners; exact empty path, no wildcards)
+- Web origins: none (`[]`)
+- Audience mapper: `kubernetes-audience` (`oidc-audience-mapper`, `included.client.audience=kubernetes`, enabled on both ID and access tokens) so `kube-apiserver` (`--oidc-client-id=kubernetes`) accepts tokens and authorizes the existing `oidc:greg` subject in `headlamp-oidc-admin`.
+- Server-side owner restriction:
+  - Client browser flow override `kubernetes-cli-browser` enforces exact `username == greg` (`conditional-user-attribute` with `not=true` + `deny-access-authenticator`) after authentication (covering direct login and existing SSO cookies) without changing the realm default `browser` flow or creating new roles.
+  - Federated login via the `proompteng` IdP is also guarded by `proompteng-post-broker-login`, scoped solely to `kubernetes-cli` via the internal non-token client scope `kubernetes-cli-owner-only`, leaving Headlamp and other clients unaffected.
+
+See `docs/runbooks/galactic-kubernetes-access.md` for the non-secret `kubectl oidc-login` separate-context setup.
 
 ## Proxy (Nginx Proxy Manager)
 

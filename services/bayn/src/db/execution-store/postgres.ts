@@ -1,3 +1,4 @@
+import type { ReplayOpeningEquity } from '../risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
 import { Effect } from 'effect'
 import { postgresWallClock, type DatabaseClock } from '../clock'
@@ -37,7 +38,7 @@ const fenceAuthorityMutation = <A>(
 export const makeExecutionPersistence = (
   config: ExecutionStoreRuntimeConfig,
   clock?: DatabaseClock,
-  replayOpeningPeakMicros?: string,
+  replayOpening?: ReplayOpeningEquity,
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -47,7 +48,7 @@ export const makeExecutionPersistence = (
     const events = makeBrokerEventInterpreter(sql, writerFence)
     const accounting = makeAccountingInterpreter(sql, journal, config, events, writerFence)
     const valuation = makeValuationInterpreter(sql, writerFence)
-    const reconciliation = makeReconciliation(sql, journal, config, writerFence, time, replayOpeningPeakMicros)
+    const reconciliation = makeReconciliation(sql, journal, config, writerFence, time, replayOpening)
     const authorityPostgres = makeAuthorityPostgres(sql, time)
     const observeAuthority = makeObserveAuthorityInterpreter(sql, authorityPostgres, config.execution.brokerIdentity)
     const capitalGrant = makeCapitalGrantInterpreter(sql, authorityPostgres, config, writerFence)

@@ -185,6 +185,65 @@ describe.each([IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liq
   },
 )
 
+test('EntryPricing captures a fresh post-decision trade while excluding trades after observedAt', () => {
+  const baseTrade = fixture.snapshot.trades.find((entry) => entry.symbol === 'AAPL')!
+  const decisionTrade = {
+    ...baseTrade,
+    sourceOffset: '101',
+    eventAt: '2026-09-04T14:29:50.000Z',
+    ingestedAt: '2026-09-04T14:29:50.000Z',
+    price: 100.1,
+  }
+  const freshTrade = {
+    ...decisionTrade,
+    sourceOffset: '102',
+    eventAt: '2026-09-04T14:30:01.000Z',
+    ingestedAt: '2026-09-04T14:30:01.000Z',
+    price: 100.25,
+  }
+  const { cut, snapshot } = streamingFixtureFromRaw(
+    {
+      bars: [],
+      quotes: [quote],
+      trades: [decisionTrade, freshTrade],
+    },
+    query,
+  )
+  const history = cut.projection.tradeHistory.get('AAPL')!
+  const futureCut = {
+    ...cut,
+    projection: {
+      ...cut.projection,
+      tradeHistory: new Map(cut.projection.tradeHistory).set('AAPL', [
+        ...history,
+        {
+          ...history.at(-1)!,
+          availableAtMs: Date.parse(query.observedAt) + 1,
+          value: {
+            ...freshTrade,
+            sourceOffset: '103',
+            eventAt: '2026-09-04T14:30:03.000Z',
+            ingestedAt: '2026-09-04T14:30:03.000Z',
+            price: 100.9,
+          },
+        },
+      ]),
+    },
+  }
+  const actual = Result.getOrThrow(constructStreamingSnapshot(futureCut, query))
+  expect(actual).toEqual(snapshot)
+  expect(actual.trades).toHaveLength(1)
+  expect(actual.trades[0]).toMatchObject({ symbol: 'AAPL', price: 100.25, eventAt: freshTrade.eventAt })
+  const compact = Result.getOrThrow(compactStreamingProjection(futureCut, query))
+  expect(compact.trades.size).toBe(1)
+  expect(compact.trades.get('AAPL')?.value.price).toBe(100.25)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(actual.manifest, Result.getOrThrow(persistIntradayRecordRows(actual))),
+    ),
+  ).toEqual(actual)
+})
+
 test('property: pricing admits a quote before the minute boundary only within its exact freshness bound', () => {
   const end = Date.parse(query.rangeEndAt)
   checkProperty(

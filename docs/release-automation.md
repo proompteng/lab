@@ -5,7 +5,7 @@ source, workload configuration, and Kargo resources are reviewed in Git. Kargo o
 has been published; it directly manages a deployment branch and does not open a second pull request to rewrite a SHA or
 digest in the source repository.
 
-The cluster installation is pinned to Kargo v1.12.8. Keep Warehouse, Freight, Stage, and
+The cluster installation is pinned to Kargo v1.12.9. Keep Warehouse, Freight, Stage, and
 promotion-step fields aligned with that pinned version when enrolling an application. The Warehouse webhook rejects
 unknown subscription fields. Use `constraint` for image subscriptions and `semverConstraint` for chart and Git subscriptions.
 
@@ -245,7 +245,7 @@ does not perform automatic rollback; that feature requires Kargo Enterprise.
 
 Projects use dedicated release namespaces; application workload namespaces do not move. Ofz, Tengri and Proompteng
 share `ofz-release` because their ordered Stages consume one four-image Freight. Torghut and its Webull feed share
-`torghut-release`. Symphony and Symphony-Jangar remain one `symphony-release` Stage. Other apps have independent
+`torghut-release`. Other apps have independent
 Projects, credentials, automatic policies and Freight histories. Stage names and `kargo/<stage>` branches stay stable.
 
 Every Stage runs an Argo Rollouts AnalysisRun after promotion. HTTP checks make read-only requests to the app's

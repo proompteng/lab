@@ -236,8 +236,11 @@ const brokerStateIsCoherent = (facts: TargetPlannerFacts): boolean => {
     state.unknownOrderCount === unknownOrderCount &&
     facts.allocationCapital <= facts.equity &&
     input.referencePrices.contentHash === facts.referencePriceHash &&
+    Object.values(input.targetWeights).every(
+      (weight) => Math.abs(weight) <= (input.maximumSymbolWeight ?? 1) + WEIGHT_SUM_TOLERANCE,
+    ) &&
     Object.values(input.targetWeights).reduce((total, weight) => total + Math.abs(weight), 0) <=
-      1 + WEIGHT_SUM_TOLERANCE &&
+      (input.maximumGrossWeight ?? 1) + WEIGHT_SUM_TOLERANCE &&
     [...prices.entries(), ...bidPrices.entries(), ...askPrices.entries()].every(
       ([symbol, price]) => price % (instrumentMarket(symbol) === MarketKind.Crypto ? 1n : priceIncrement) === 0n,
     ) &&
@@ -288,15 +291,23 @@ export const derivePlannedTargetFacts = (
           }
           const desiredAt = (price: bigint) =>
             Result.mapError(
-              desiredQuantityAtoms(facts.allocationCapital, Math.abs(targetWeight), price, {
-                precision: {
-                  ...facts.input.precision,
-                  quantityIncrementAtoms: (instrumentMarket(symbol) === MarketKind.Equity
-                    ? quantityScale
-                    : facts.quantityIncrement
-                  ).toString(),
+              desiredQuantityAtoms(
+                facts.allocationCapital,
+                Math.abs(targetWeight),
+                price,
+                {
+                  precision: {
+                    ...facts.input.precision,
+                    quantityIncrementAtoms: (instrumentMarket(symbol) === MarketKind.Equity
+                      ? quantityScale
+                      : facts.quantityIncrement
+                    ).toString(),
+                  },
                 },
-              }).pipe(Result.map((quantity) => (targetWeight < 0 ? -quantity : quantity))),
+                facts.input.maximumSymbolWeight === undefined
+                  ? undefined
+                  : { maximumWeight: facts.input.maximumSymbolWeight },
+              ).pipe(Result.map((quantity) => (targetWeight < 0 ? -quantity : quantity))),
               (cause) =>
                 deriveTargetsFailure({
                   reason: 'precision',

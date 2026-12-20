@@ -18,6 +18,7 @@ import { orderPrefix as canaryOrderPrefix } from '@/tools/macro-canary-runner/pl
 import { intradaySymbols, RunnerProfile } from '@/tools/macro-etf-core-runner/contract'
 import { orderPrefix as coreOrderPrefix } from '@/tools/macro-etf-core-runner/planner'
 import { CanaryProfile, SleeveMode, Strategy } from '@/tools/multi-account-daily-sleeves/contract'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
@@ -257,6 +258,16 @@ const EquityKTrancheSessionSummary = Schema.Struct({
   longCount: EquityKTrancheShadowReceiptSchema.fields.longCount,
   shortCount: EquityKTrancheShadowReceiptSchema.fields.shortCount,
   targetCount: Count,
+  wholeShares: Schema.NullOr(
+    Schema.Struct({
+      longCount: Count,
+      shortCount: Count,
+      droppedCount: Count,
+      fractionalShortCount: Count,
+      grossNotionalMicros: UnsignedMicros,
+      netNotionalMicros: Micros,
+    }),
+  ),
   audit: EquityKTrancheShadowReceiptSchema.fields.audit,
 })
 const EquityKTrancheScorecardSummary = Schema.Struct({
@@ -316,13 +327,45 @@ const ScorecardReceipt = Schema.Struct({
     cumulativeNetMicros: Money,
     rolling20NetMicros: Money,
     cumulativeRiskAdjustedNetMicros: Money,
-    slippage: Schema.Struct({
-      ...Distribution.fields,
-      promotionBps: Schema.Literal(2.5),
-      breakevenBps: Schema.Literal(11.2),
-      medianBelowBreakeven: Schema.NullOr(Bool),
-      meanBelowBreakeven: Schema.NullOr(Bool),
-    }),
+    slippage: Schema.Union([
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V49'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V49.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V50'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V50.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V51'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V51.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V52'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V52.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V53'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V53.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        cohort: Schema.Literal('JEV_V54'),
+        strategyProtocol: Schema.NullOr(Schema.Literal(jevPrograms.JEV_V54.strategyProtocol)),
+      }),
+      Schema.Struct({
+        ...Distribution.fields,
+        promotionBps: Schema.Literal(2.5),
+        breakevenBps: Schema.Literal(11.2),
+        medianBelowBreakeven: Schema.NullOr(Bool),
+        meanBelowBreakeven: Schema.NullOr(Bool),
+      }),
+    ]),
     gapThroughCount: Count,
     noAdmissibleCutCount: Count,
     eodStrandedCount: Count,
@@ -368,7 +411,17 @@ const ScorecardReceipt = Schema.Struct({
       slippage: Distribution,
     }),
   ),
-})
+}).check(
+  Schema.makeFilter(
+    (card) =>
+      !('cohort' in card.intraday.slippage) ||
+      (card.QUALIFICATION_GATE !== Gate.Pass &&
+        card.qualificationSha256 === null &&
+        card.registeredSessions === 0 &&
+        card.cleanPaperSessions === 0),
+    { expected: 'Jev scorecards cannot attest ETF qualification' },
+  ),
+)
 
 // These are independently retained, settled account observations. The plan receipt does not prove any fill.
 const MacroAccountSession = Schema.Struct({

@@ -1,5 +1,5 @@
 import { compositeEntryJudgmentPolicy } from './composite-questions'
-import { hasBoxChartProtocol, hasRiskSymmetryProtocol, isJevProtocolV47 } from './protocol-features'
+import { hasBoxChartProtocol, hasRiskSymmetryProtocol, hasCompositeEntryProtocol } from './protocol-features'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -16,6 +16,7 @@ import {
   decodePreparedJevEvaluationRequest,
   decodePreparedJevEvaluationReceipt,
   isPreparedJevEvaluationRequest,
+  isVerifiedJevEvaluationReceipt,
   type PreparedJevEvaluationRequest,
   JevEvaluationReceiptSchema,
   JevEvaluationRequestSchema,
@@ -23,7 +24,7 @@ import {
   JevAvailabilityReason,
   entryInferenceAvailableAt,
 } from './evidence'
-import { decodeJevResolution, JevResolutionSchema, JevResolutionStatus } from './resolution'
+import { decodeJevResolution, isVerifiedJevResolution, JevResolutionSchema, JevResolutionStatus } from './resolution'
 
 export enum JevCandidatePlanStatus {
   Requested = 'REQUESTED',
@@ -46,6 +47,7 @@ export enum JevEntryExclusion {
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
   IncompleteObstructionWindow = 'incomplete-obstruction-window',
+  ConcurrentPositionOccupied = 'concurrent-position-occupied',
 }
 
 export enum JevBatchPlanVersion {
@@ -332,14 +334,69 @@ const sealJevBatchResult = (
     return result
   })
 
-export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) =>
-  Schema.decodeUnknownResult(
-    ResultMaterialSchema,
-    strictParseOptions,
-  )(input).pipe(
+const PreparedCandidateResultSchema = Schema.Union([
+  Schema.Struct({ status: Schema.Literal(JevCandidateResultStatus.Excluded), symbol: SymbolSchema }),
+  Schema.Struct({
+    status: Schema.Literal(JevCandidateResultStatus.Unattempted),
+    symbol: SymbolSchema,
+    requestId: Sha256Schema,
+  }),
+  Schema.Struct({
+    status: Schema.Literal(JevCandidateResultStatus.Resolved),
+    symbol: SymbolSchema,
+    requestId: Sha256Schema,
+    receipt: Schema.NullOr(Schema.Unknown),
+    resolution: Schema.Unknown,
+  }),
+])
+const PreparedResultMaterialSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-batch-result.v1'),
+  batchId: Sha256Schema,
+  completedAt: UtcInstantSchema,
+  candidates: Schema.Array(PreparedCandidateResultSchema),
+})
+const decodePreparedResultMaterial = Schema.decodeUnknownResult(PreparedResultMaterialSchema, strictParseOptions)
+const decodeResultMaterial = Schema.decodeUnknownResult(ResultMaterialSchema, strictParseOptions)
+
+const allResolvedCandidatesVerified = (input: unknown): boolean => {
+  if (typeof input !== 'object' || input === null || !('candidates' in input) || !Array.isArray(input.candidates))
+    return false
+  for (const candidate of input.candidates) {
+    if (typeof candidate !== 'object' || candidate === null || !('status' in candidate)) return false
+    if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+    if (
+      !('requestId' in candidate) ||
+      typeof candidate.requestId !== 'string' ||
+      !('receipt' in candidate) ||
+      !('resolution' in candidate)
+    )
+      return false
+    const rawReceipt = candidate.receipt
+    let verifiedReceipt = null
+    if (rawReceipt !== null) {
+      if (!isVerifiedJevEvaluationReceipt(candidate.requestId, rawReceipt)) return false
+      verifiedReceipt = rawReceipt
+    }
+    if (!isVerifiedJevResolution(candidate.requestId, verifiedReceipt, candidate.resolution)) return false
+  }
+  return true
+}
+
+export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) => {
+  const preparedPlan = preparedPlansByPlan.get(plan)
+  if (preparedPlan !== undefined && preparedPlan.plan === plan && allResolvedCandidatesVerified(input)) {
+    return decodePreparedResultMaterial(input).pipe(
+      Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
+      Result.flatMap((material) =>
+        sealJevBatchResult(plan, material as typeof ResultMaterialSchema.Type, preparedPlan.requests),
+      ),
+    )
+  }
+  return decodeResultMaterial(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
-    Result.flatMap((material) => sealJevBatchResult(plan, material)),
+    Result.flatMap((material) => sealJevBatchResult(plan, material, preparedPlan?.requests)),
   )
+}
 
 const decodeBatchResult = (plan: JevBatchPlan, input: unknown, requests?: PreparedJevBatchPlan['requests']) =>
   Result.gen(function* () {
@@ -405,7 +462,8 @@ export const usablePreparedJevBatchInferences = (
           (candidate.reason === JevEntryExclusion.Spread ||
             candidate.reason === JevEntryExclusion.DisplayedSize ||
             candidate.reason === JevEntryExclusion.PostStopCooldown ||
-            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow),
+            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow ||
+            candidate.reason === JevEntryExclusion.ConcurrentPositionOccupied),
       )
     )
       return yield* invalid('No Jev candidate has usable inference evidence', JevAvailabilityReason.NoUsableCandidates)
@@ -452,8 +510,8 @@ const hashJevBatchQuestionSet = (
         jev:
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
-            : isJevProtocolV47(protocol)
-              ? compositeEntryJudgmentPolicy
+            : hasCompositeEntryProtocol(protocol)
+              ? { ...compositeEntryJudgmentPolicy, model: protocol.model }
               : hasRiskSymmetryProtocol(protocol)
                 ? {
                     ...symmetricEntryJudgmentPolicy,

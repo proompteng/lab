@@ -108,6 +108,14 @@ const ActivityCursorRows = Schema.Array(
   }),
 ).check(Schema.isMaxLength(1))
 
+const ActivityRenewalRows = Schema.Array(
+  Schema.Struct({
+    replayFromId: activityCursorFields.replayFromId,
+    replayUntilId: activityCursorFields.replayUntilId,
+    completionHash: Schema.String,
+  }),
+).check(Schema.isMaxLength(1))
+
 const ActivityOwnerRows = Schema.Array(Schema.Struct({ sourceRevision: Schema.String })).check(Schema.isMaxLength(1))
 
 const ActivityCursorOwnerRow = Schema.Tuple([
@@ -867,7 +875,7 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
-  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+  const recordFencedHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
     run(
       sql.withTransaction(
         Effect.gen(function* () {
@@ -946,6 +954,43 @@ export const makeBrokerObservationStore = (
           } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
         }),
       ),
+    )
+  // Only extend an already healthy cursor. Lock it with its active owner so a
+  // handover, new fill or changed session cannot turn a renewal into activation.
+  const recordActivityHeartbeat = (heartbeat: BrokerActivityHeartbeat) =>
+    run(
+      Effect.gen(function* () {
+        const [renewed] = yield* sql`
+        WITH renewal AS MATERIALIZED (
+          SELECT c.account_id FROM broker_activity_cursors c
+          JOIN broker_observations owner USING (account_id)
+          WHERE c.account_id = ${accountId} AND owner.source_revision = ${sourceRevision}
+            AND c.source_revision = owner.source_revision
+            AND c.coverage_status = 'COMPLETE' AND c.completion_hash IS NOT NULL AND c.fill_fee_complete
+            AND c.last_source_event_id IS NOT DISTINCT FROM ${heartbeat.cursor}
+            AND c.session_id = ${heartbeat.session.sessionId} AND c.request_id = ${heartbeat.session.requestId}
+            AND c.heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond')
+          FOR UPDATE OF c SKIP LOCKED FOR SHARE OF owner SKIP LOCKED
+        )
+        UPDATE broker_activity_cursors c
+        SET heartbeat_at = GREATEST(c.heartbeat_at,${heartbeat.receivedAt}::timestamptz), updated_at = clock_timestamp()
+        FROM renewal WHERE c.account_id = renewal.account_id
+        RETURNING c.replay_from_id AS "replayFromId", c.replay_until_id AS "replayUntilId",
+          c.completion_hash AS "completionHash"
+      `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityRenewalRows, strictParseOptions)))
+        if (renewed === undefined) return yield* recordFencedHeartbeat(heartbeat)
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            ...renewed,
+            cursor: heartbeat.cursor,
+            sourceRevision,
+            caughtUp: true,
+            fillFeeComplete: true,
+            activated: false,
+          },
+        } satisfies BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+      }),
     )
   let activityView: AccountActivityCut | undefined
   const activeActivityFees = sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
@@ -1257,11 +1302,24 @@ export const makeBrokerObservationStore = (
           return yield* sql`
     WITH owner AS (
       SELECT account_id, generation,
-        GREATEST(next_poll_not_before, (
-          SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
-          FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-          WHERE intent.account_id = broker_observations.account_id
-        )) AS next_poll_not_before,
+        GREATEST(
+          next_poll_not_before,
+          (
+            SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+            WHERE intent.account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM jev_be30_commands
+            WHERE account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(requested_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM native_protection_cancel_commands
+            WHERE account_id = broker_observations.account_id
+          )
+        ) AS next_poll_not_before,
         clock_timestamp() AS checked_at FROM broker_observations
       WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
     ), pending_protection AS (
@@ -1380,9 +1438,28 @@ export const makeBrokerObservationStore = (
               WHERE account_id = ${accountId} AND generation = ${ticket.generation}
             )
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM jev_be30_commands
+          WHERE account_id = ${accountId}
+            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_commands
+          WHERE account_id = ${accountId}
+            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
+              SELECT claimed_at FROM broker_observation_captures
+              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+            )
+        )
         AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
           AND observed_at > ${ticket.startedAt}::timestamptz)
         AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
+          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
+            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
+        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
           AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
             WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
       RETURNING account_id
@@ -1464,17 +1541,27 @@ export const makeBrokerObservationStore = (
             AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
               AND mutation.event_type = 'SUBMIT_STARTED')
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM jev_be30_commands
+          WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_commands
+          WHERE account_id = ${accountId} AND requested_at >= poll_started_at
+        )
         AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
           AND observed_at > completed_at)
         AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
           AND recorded_at > notification_fence_at)
+        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+          AND recorded_at > notification_fence_at)
         AND (${intentId}::text IS NULL OR NOT EXISTS (
           SELECT 1 FROM (
-            SELECT DISTINCT ON (mutation.mutation_id) mutation.intent_id, mutation.event_type, mutation.operation, intent.state
+            SELECT DISTINCT ON (mutation.mutation_id) mutation.intent_id, mutation.event_type, mutation.operation
             FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-            WHERE intent.account_id = ${accountId}
+            WHERE intent.account_id = ${accountId} AND intent.state <> 'TERMINAL'
             ORDER BY mutation.mutation_id, mutation.sequence DESC
-          ) AS latest WHERE latest.state <> 'TERMINAL' AND (
+          ) AS latest WHERE (
             latest.event_type IN ('SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
               'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN')
             OR (latest.operation = 'CANCEL' AND latest.event_type = 'RECOVERY_FOUND')
@@ -1519,15 +1606,29 @@ export const makeBrokerObservationStore = (
               CASE WHEN rejected IS NULL THEN snapshot_hash END AS snapshot_hash,
               CASE WHEN rejected IS NULL THEN state_hash END AS state_hash,
               CASE WHEN rejected IS NULL THEN to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS "observedAt",
-              rejected IS NULL AND COALESCE((
-                SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-                WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
-                ORDER BY mutation.occurred_at DESC LIMIT 1
-              ), false) AS "newerMutation",
+              rejected IS NULL AND (
+                COALESCE((
+                  SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                  WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
+                  ORDER BY mutation.occurred_at DESC LIMIT 1
+                ), false)
+                OR EXISTS (
+                  SELECT 1 FROM jev_be30_commands
+                  WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
+                )
+                OR EXISTS (
+                  SELECT 1 FROM native_protection_cancel_commands
+                  WHERE account_id = ${accountId} AND requested_at >= poll_started_at
+                )
+              ) AS "newerMutation",
               rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
                 WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
-              rejected IS NULL AND COALESCE((SELECT max(recorded_at) FROM broker_source_events
-                WHERE account_id = ${accountId}) > notification_fence_at, false) AS "newerNotification"
+              rejected IS NULL AND (
+                COALESCE((SELECT max(recorded_at) FROM broker_source_events
+                  WHERE account_id = ${accountId}) > notification_fence_at, false)
+                OR COALESCE((SELECT max(recorded_at) FROM broker_activity_events
+                  WHERE account_id = ${accountId}) > notification_fence_at, false)
+              ) AS "newerNotification"
             FROM latest
           `.pipe(Effect.flatMap(decodeLatestProjection))
           if (

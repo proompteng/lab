@@ -1,8 +1,12 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { expenseRateFixture, expenseSourceFixture } from '../inference-expense.test-support'
-import { costReportFromEvidence } from '../inference-expense.test-support'
+import {
+  backdatedInferenceExpenseRateCard,
+  costReportFromEvidence,
+  expenseRateFixture,
+  expenseSourceFixture,
+} from '../inference-expense.test-support'
 import { makeOperatingCostReport } from '../operating-costs'
 import { operatingCostFixture } from '../operating-costs.test-support'
 import { proportionalCost, indexOperatingCosts } from './cost-attribution'
@@ -10,7 +14,6 @@ import { registrationFixture, supportedAssessmentFixture, testHash } from './fix
 import { validateSystemRegistration } from './policy'
 import { evaluateSystemAssessment } from './assessment'
 import { assessSession } from './session'
-import { inferenceExpenseRateCard } from '../inference-expense'
 import {
   entryCompletionFixture,
   entryEvaluationRequestFixture,
@@ -200,7 +203,7 @@ test('a known metered expense without its request clock retains daily profit but
   const calendar = input.registration.calendar.sessions[0]
   if (originalDefinition === undefined || original === undefined || calendar === undefined)
     throw new Error('Missing assessment fixture')
-  const definition = { ...originalDefinition, inferenceRateCard: inferenceExpenseRateCard }
+  const definition = { ...originalDefinition, inferenceRateCard: backdatedInferenceExpenseRateCard }
   const registration = {
     ...input.registration,
     policies: input.registration.policies.map((policy) => (policy === originalDefinition ? definition : policy)),
@@ -247,14 +250,14 @@ test('a known metered expense without its request clock retains daily profit but
         },
       ],
     }
-    const inference = Result.getOrThrow(costReportFromEvidence(inferenceEvidence, inferenceExpenseRateCard))
+    const inference = Result.getOrThrow(costReportFromEvidence(inferenceEvidence, backdatedInferenceExpenseRateCard))
     verifiedSources.add(inference.evidenceHash)
     verifiedSources.add(inference.rateCardHash)
     const session = {
       ...original,
       definitionHash: testHash(definition),
       inferenceEvidence,
-      inferenceRateCard: inferenceExpenseRateCard,
+      inferenceRateCard: backdatedInferenceExpenseRateCard,
       p95LatencyStress:
         original.p95LatencyStress === null
           ? null

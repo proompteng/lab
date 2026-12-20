@@ -4,7 +4,7 @@ Private Pelican Panel and a dedicated Wings guest, owned by the `pelican` Argo C
 
 ## Runtime
 
-- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.0-rc.2`, pinned OCI digest.
+- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.0`, pinned OCI digest.
 - Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0-rc.1`, checksum-verified binary.
 - Game/SFTP endpoint: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000.
 - Panel: one non-root replica, SQLite and application data on a retained 10 GiB Ceph PVC. `Recreate` prevents concurrent SQLite migrations and RWO writers.

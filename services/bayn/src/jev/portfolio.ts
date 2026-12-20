@@ -64,6 +64,7 @@ const Base = Schema.Union([
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Manage),
     protectionEvidenceVersion: Schema.optionalKey(Schema.Literal(currentProtectionEvidenceVersion)),
+    concurrentDisjointPositions: Schema.optionalKey(Schema.Literal(true)),
     managedSymbol: Schema.optionalKey(SymbolSchema),
     brokerState: ReconciledStateSchema,
     entryDecisionHash: Sha256Schema,
@@ -147,7 +148,9 @@ export const JevPortfolioSchema = Base.check(
     const planEntries = context.purpose === JevPurpose.Manage ? Object.entries(context.exitPolicy.plans) : []
     const isMultiLegManage =
       context.purpose === JevPurpose.Manage &&
-      (planEntries.length > 1 || planEntries.some(([, plan]) => isIntradayAlphaExitPlan(plan)))
+      (context.concurrentDisjointPositions === true ||
+        planEntries.length > 1 ||
+        planEntries.some(([, plan]) => isIntradayAlphaExitPlan(plan)))
     if (
       state.orders.some((order) => {
         if (
@@ -168,7 +171,10 @@ export const JevPortfolioSchema = Base.check(
         }
         const protectionPlan = context.exitPolicy.plans[order.symbol]
         if (protectionPlan === undefined) {
-          return isMultiLegManage ? !isKnownProtectionOrderForHeldPosition(order, heldBySymbol) : true
+          // When managing a concurrent disjoint cycle, any account-owned order on a sibling symbol
+          // (working entry, resting protection, or closing exit) belongs to a disjoint cycle and is
+          // independently verified in verifyJevPortfolioSources.
+          return !isMultiLegManage
         }
         if (
           order.side !== (isShortExitPlan(protectionPlan) ? OrderSide.Buy : OrderSide.Sell) ||

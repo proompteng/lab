@@ -197,7 +197,7 @@ export const makeNativeEntryJudgmentRequest = (
       }
     }
     return yield* prepareJevRequest({
-      model: input.model ?? 'jev-1.14.0',
+      model: input.model,
       state: {
         ...longState,
         schemaVersion: policy.stateDefinition,

@@ -160,7 +160,7 @@ import { IntradayIngestionDelayDirection, IntradaySnapshotFailure } from './mark
 import { marketDataOperationError } from './market-data/errors'
 import { unusedEntryExpiresAt } from './cycle/entry-admission'
 import { decideDecisionBinding } from './cycle/store/decisions'
-import { constructStreamingSnapshot } from './market-data/streaming/snapshot'
+import { constructStreamingSnapshot, type StrategyMarketSnapshot } from './market-data/streaming/snapshot'
 import { intradayMomentumBehaviorHash } from './strategy/intraday-momentum/decision'
 import { makeJevMarketTestSnapshot as makeIntradayMomentumTestSnapshot } from './testing/jev-market-fixture'
 import {
@@ -5089,6 +5089,7 @@ describe('OBSERVE runtime composition', () => {
       readonly postInferenceReconcileMs?: number
       readonly decisionFinalizationHeadroomMs?: number
       readonly transform?: (result: ReconciliationPassResult) => ReconciliationPassResult
+      readonly pricingTradeAnchored?: 'wide-long'
     } = {},
   ) => {
     const fixture = await executionLifecycleFixture()
@@ -5103,6 +5104,8 @@ describe('OBSERVE runtime composition', () => {
     let reconciliationReads = 0
     let resumedBatches = 0
     let admittedBatches = 0
+    let capturedDecisionTrade: StrategyMarketSnapshot['trades'][number] | undefined
+    let capturedDecisionBarClose: number | undefined
     const testStartedAt =
       options.admissionRemainingMs === undefined
         ? Date.parse(evaluatedAt)
@@ -5211,6 +5214,60 @@ describe('OBSERVE runtime composition', () => {
                 const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
                 if (query.purpose === IntradaySnapshotPurpose.EntryPricing)
                   yield* TestClock.adjust(options.pricingSnapshotDelayMs ?? 0)
+                if (
+                  query.purpose === IntradaySnapshotPurpose.EntryPricing &&
+                  options.pricingTradeAnchored === 'wide-long'
+                ) {
+                  const nvdaQuote = snapshot.quotes.find((quote) => quote.symbol === 'NVDA')
+                  const nvdaTrade = snapshot.trades.find((trade) => trade.symbol === 'NVDA') ?? capturedDecisionTrade
+                  if (nvdaQuote === undefined || nvdaTrade === undefined)
+                    throw new Error('expected NVDA quote and trade in EntryPricing fixture')
+                  const basePrice = Math.round((capturedDecisionBarClose ?? nvdaQuote.askPrice) * 100) / 100
+                  const halfSpread = Math.max(0.01, Math.round(basePrice * 0.0012 * 100) / 100)
+                  const wideBid = Math.round((basePrice - halfSpread) * 100) / 100
+                  const wideAsk = Math.round((basePrice + halfSpread) * 100) / 100
+                  const freshAt = new Date(Date.parse(query.observedAt) - 1_000).toISOString()
+                  return streamingFixtureFromRaw(
+                    {
+                      bars: [],
+                      quotes: snapshot.quotes.map((quote) =>
+                        quote.symbol === 'NVDA'
+                          ? { ...quote, bidPrice: wideBid, askPrice: wideAsk, eventAt: freshAt, ingestedAt: freshAt }
+                          : quote,
+                      ),
+                      trades: [
+                        {
+                          ...nvdaTrade,
+                          sourceOffset: '9999',
+                          price: basePrice,
+                          eventAt: freshAt,
+                          ingestedAt: freshAt,
+                        },
+                      ],
+                    },
+                    query,
+                  ).snapshot
+                }
+                if (
+                  query.purpose !== IntradaySnapshotPurpose.EntryPricing &&
+                  options.pricingTradeAnchored === 'wide-long'
+                ) {
+                  capturedDecisionTrade = snapshot.trades.find((trade) => trade.symbol === 'NVDA')
+                  const expectedBarMs = Date.parse(query.rangeEndAt) - 60_000
+                  capturedDecisionBarClose = snapshot.bars.find(
+                    (bar) => bar.symbol === 'NVDA' && Date.parse(bar.eventAt) === expectedBarMs,
+                  )?.close
+                  const staleAt = new Date(Date.parse(query.observedAt) - 12_000).toISOString()
+                  return streamingFixtureFromRaw(
+                    {
+                      ...snapshot,
+                      trades: snapshot.trades.map((trade) =>
+                        trade.symbol === 'NVDA' ? { ...trade, eventAt: staleAt, ingestedAt: staleAt } : trade,
+                      ),
+                    },
+                    query,
+                  ).snapshot
+                }
                 if (query.purpose !== IntradaySnapshotPurpose.EntryPricing || options.pricingAskIncrease === undefined)
                   return snapshot
                 const increase = options.pricingAskIncrease
@@ -5341,6 +5398,34 @@ describe('OBSERVE runtime composition', () => {
     expect(BigInt(risk.facts.state.referencePriceMicros)).toBeGreaterThan(BigInt(risk.limitPriceMicros))
     expect(document.entryLimitSlippageBps).toBe(5)
     expect(risk.facts.state.entryQuote?.maximumAgeMs).toBe(10_000)
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
+  })
+
+  test('wide-spread trade-anchored entry uses fresh EntryPricing trade and avoids double slippage', async () => {
+    const result = await buildEntryWithHeadroom({
+      brokerMaximumAgeMs: 40_000,
+      pricingTradeAnchored: 'wide-long',
+    })
+    if (Exit.isFailure(result.exit)) throw Cause.squash(result.exit.cause)
+    const document = result.exit.value
+    const entry = document.strategyDecision
+    if (entry?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('expected funded Jev entry')
+    const plan = entry.exitPolicy.plans['NVDA']
+    const risk = document.deltaRisk[0]
+    if (
+      plan === undefined ||
+      plan.levels.schemaVersion !== 'bayn.jev-strategy-exit-plan.v4' ||
+      risk?.facts === undefined
+    )
+      throw new Error('expected complete long risk binding')
+    // Must use entryLimitSlippageBps = 0 so deriveExecutionIntentPricing does NOT apply a second +5 bps
+    // on top of evaluateTradeAnchoredEntryPrice's anchored limit price.
+    expect(document.entryLimitSlippageBps).toBe(0)
+    expect(risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(BigInt(risk.limitPriceMicros)).toBeLessThanOrEqual(BigInt(plan.levels.maximumEntryPriceMicros))
+    expect(BigInt(risk.limitPriceMicros)).toBe(BigInt(risk.facts.state.expectedExecutionPriceMicros))
+    expect(BigInt(risk.limitPriceMicros)).toBe(BigInt(risk.facts.state.referencePriceMicros))
+    expect(document.executionMarketDataRows?.trades.length ?? 0).toBeGreaterThan(0)
     expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)
   })
 
@@ -8962,11 +9047,13 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
   },
 )
 
-test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'midday-rejected'] as const)(
+test.each(['wide-iex-armed', 'gap-armed', 'timed', 'wide-iex-absent', 'midday-native', 'midday-rejected'] as const)(
   'advancePositionProtection preserves native exits at the strategy boundary: %s',
   async (scenario) => {
     const fixture = await executionLifecycleFixture()
-    const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 1_000)
+    const observedAt = utcInstantFromEpochMillis(
+      Date.parse(fixture.document.createdAt) + (scenario === 'timed' ? 44 * 60_000 + 30_000 : 1_000),
+    )
     const decision = fixture.document.strategyDecision
     if (decision?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Entry fixture required')
     const symbol = fixture.intent.symbol
@@ -9193,8 +9280,9 @@ test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'm
     let replacement: typeof intent | undefined
     const program = {
       ...sandboxExecutionProgram(),
-      cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+      cancelProtectionOrder: (owner: string, brokerOrderId: string, target?: { readonly reason: JevExitReason }) =>
         Effect.sync(() => {
+          if (scenario === 'timed') expect(target?.reason).toBe(JevExitReason.MaximumHold)
           calls.push(`${owner}:${brokerOrderId}`)
           return {
             _tag: 'Accepted',
@@ -9291,12 +9379,16 @@ test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'm
           observedAt,
           waitReason: 'JEV_POSITION_HELD',
           maximumHoldDueAt: jevMaximumHoldDueAt(fixture.document.createdAt, decision.exitPolicy.maximumHoldingMinutes),
+          maximumHoldExitAt: utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 44 * 60_000 + 30_000),
           maximumHoldEvaluatedAt: observedAt,
         },
       })
       expect(calls).toEqual([])
-    } else if (scenario === 'gap-armed') {
-      expect(result._tag).toBe('PostMutationReconciliation')
+    } else if (scenario === 'gap-armed' || scenario === 'timed') {
+      expect(result).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        protectionReleaseCycleId: fixture.boundCycle.identity.cycleId,
+      })
       expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
     } else {
       expect(result).toMatchObject({ _tag: 'Ready', exitTarget: { reason: JevExitReason.ProtectiveStop } })

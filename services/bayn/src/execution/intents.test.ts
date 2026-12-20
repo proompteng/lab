@@ -1,3 +1,7 @@
+import { PgClient } from '@effect/sql-pg'
+import { postgresQueryFixture } from '../testing/postgres-fixture.test-support'
+import { WriterFence, WriterFenceError } from './writer-fence'
+import { IntentStoreLive } from './intents/postgres'
 import { canonicalHashV1Result } from '../hash'
 import assert from 'node:assert/strict'
 
@@ -18,6 +22,7 @@ import {
   type RiskDecision,
 } from './contracts'
 import {
+  IntentStore,
   classifyExistingCommit,
   decodeAuthorityBindingRows,
   decodeStoredIntentRows,
@@ -170,6 +175,48 @@ const storedRow = {
 }
 
 describe('deterministic execution intents', () => {
+  test('only a closing commit retries a lost writer lease before touching an intent', async () => {
+    const busy = new WriterFenceError({ failure: 'busy', operation: 'transaction', message: 'occupied' })
+    const run = (closing: boolean, failures: number) => {
+      let attempts = 0
+      let reads = 0
+      const query = postgresQueryFixture(() =>
+        Effect.sync(() => {
+          reads++
+          return [storedRow]
+        }),
+      )
+      return Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* IntentStore
+          const commit = closing ? store.commitClosing : store.commit
+          if (commit === undefined) throw new Error('Missing intent commit port')
+          const outcome = yield* Effect.result(commit(paperIntent, approvedDecision))
+          return { attempts, reads, outcome }
+        }).pipe(
+          Effect.provide(IntentStoreLive),
+          Effect.provideService(PgClient.PgClient, query),
+          Effect.provideService(WriterFence, {
+            check: Effect.void,
+            transaction: (work) =>
+              Effect.suspend(() => (++attempts <= failures ? Effect.fail(busy) : Effect.void)).pipe(
+                Effect.andThen(work),
+              ),
+          }),
+        ),
+      )
+    }
+    const recovered = await run(true, 1)
+    expect(recovered.attempts).toBe(2)
+    expect(recovered.reads).toBe(1)
+    expect(Result.getOrThrow(recovered.outcome)).toMatchObject({
+      deduplicated: true,
+      record: { intent: { intentId: paperIntent.intentId }, decision: approvedDecision },
+    })
+    expect(await run(true, 2)).toEqual({ attempts: 2, reads: 0, outcome: Result.fail(busy) })
+    expect(await run(false, 1)).toEqual({ attempts: 1, reads: 0, outcome: Result.fail(busy) })
+  })
+
   test('derives one stable full intent identity and Alpaca-bounded client order ID', async () => {
     const [first, second] = await Effect.runPromise(Effect.all([plan(input), plan({ ...input })]))
 

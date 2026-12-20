@@ -26,7 +26,7 @@ import {
 import { calculateSessionFees } from '../execution-model/fees'
 import { desiredQuantityAtoms, priceNumberToMicros } from '../execution-model/fixed-point'
 import { IntradayAlphaPhase, IntradayAlphaSetup } from './constants'
-import { isPureEtfPolicy, type IntradayAlphaPolicyMaterial } from './policy'
+import { isIntradayAlphaV4Policy, isPureEtfPolicy, type IntradayAlphaPolicyMaterial } from './policy'
 import { intradayAlphaV21StopLimitPriceMicros, type IntradayAlphaPolicyV21 } from './policy-v2-1'
 import type { SelectedAlphaLeg } from './signals'
 
@@ -34,7 +34,7 @@ const FillAnchoredTermsSchema = Schema.Struct({
   stopBps: Schema.Int.check(Schema.isBetween({ minimum: 150, maximum: 600 })),
   collarBps: Schema.Int.check(Schema.isBetween({ minimum: 50, maximum: 150 })),
   profitBps: Schema.Literal(1500),
-  bandMultiplier: Schema.Literal(1.4),
+  bandMultiplier: Schema.Literals([1.2, 1.4]),
   sessionOpen: Schema.Finite.check(Schema.isGreaterThan(0)),
   previousClose: Schema.Finite.check(Schema.isGreaterThan(0)),
   checkpointSwings: Schema.Record(Schema.String, Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 0.5 }))),
@@ -274,7 +274,9 @@ export const makeIntradayAlphaFundedExitPlan = (input: {
       return null
     }
     let fillAnchored: FillAnchoredTerms | undefined
-    if (isPureEtfPolicy(policy)) {
+    const useFillAnchoredNoise =
+      isPureEtfPolicy(policy) || (isIntradayAlphaV4Policy(policy) && leg.phase === IntradayAlphaPhase.NoiseAreaTrend)
+    if (useFillAnchoredNoise) {
       const baseline = observation.trailingBaseline?.symbols[symbol]
       const open = observation.snapshot.bars.find(
         (bar) =>

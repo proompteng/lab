@@ -3,7 +3,7 @@ import { Duration, Effect, Option, Result } from 'effect'
 import { OrderStatus, OrderType, PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import type { AutonomousCycle } from '../cycle/model'
-import { be30Config, be30CostBuffer, makeBe30Command } from '../execution/be30'
+import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
 import {
   isBracketProtection,
@@ -15,7 +15,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPurpose } from '../jev/portfolio'
-import { isJevProtocolV47 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
@@ -47,7 +47,7 @@ export const advanceBe30 = (input: {
     if (
       input.openSymbolStopOrderCount !== 1 ||
       group.be30 !== undefined ||
-      !isJevProtocolV47(protocol) ||
+      !hasCompositeEntryProtocol(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       portfolio.exitRequestedAt !== null ||
       isStopProtection(protection) ||
@@ -102,14 +102,39 @@ export const advanceBe30 = (input: {
         IntradaySnapshotPurpose.ProtectionExcursion,
       ),
     )
+    const asOf = intradayInstantNanos(observedAt)
+    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
+    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
+    if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
+    const allowSparseBars = isJevProtocolV52OrNewer(protocol)
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
       rangeStartAt: utcInstantFromEpochMillis(start),
+      ...(allowSparseBars ? { allowSparseExcursionBars: true as const } : {}),
     }).pipe(
       Effect.catch((error) => (isIntradaySnapshotPending(error.cause) ? Effect.void : Effect.fail(error))),
       Effect.timeoutOption(Duration.seconds(1)),
     )
     const excursion = Option.getOrUndefined(read)
+    const barsValid =
+      excursion !== undefined &&
+      (allowSparseBars
+        ? excursion.bars.length > 0 &&
+          excursion.bars.every((bar, index) => {
+            const eventMs = Date.parse(bar.eventAt)
+            const prevMs = index > 0 ? Date.parse(excursion.bars[index - 1]!.eventAt) : -Infinity
+            return (
+              bar.symbol === symbol &&
+              eventMs >= start &&
+              eventMs < end &&
+              (eventMs - start) % 60_000 === 0 &&
+              eventMs > prevMs
+            )
+          })
+        : excursion.bars.length === (end - start) / 60_000 &&
+          excursion.bars.every(
+            (bar, index) => bar.symbol === symbol && Date.parse(bar.eventAt) === start + index * 60_000,
+          ))
     if (
       excursion === undefined ||
       excursion.manifest.purpose !== IntradaySnapshotPurpose.ProtectionExcursion ||
@@ -117,8 +142,7 @@ export const advanceBe30 = (input: {
       excursion.manifest.rangeEndAt !== query.rangeEndAt ||
       excursion.manifest.rangeStartAt !== utcInstantFromEpochMillis(start) ||
       excursion.manifest.feed !== 'iex' ||
-      excursion.bars.length !== (end - start) / 60_000 ||
-      excursion.bars.some((bar, index) => bar.symbol !== symbol || Date.parse(bar.eventAt) !== start + index * 60_000)
+      !barsValid
     )
       return
 
@@ -147,11 +171,7 @@ export const advanceBe30 = (input: {
         hold.evidence.source,
       ),
     )
-    const asOf = intradayInstantNanos(observedAt)
-    const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
-    const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
-    if (!fresh(intradayInstantNanos(quote.eventAt)) || !fresh(intradayInstantNanos(group.parent.evidence.observedAt)))
-      return
+    if (!fresh(intradayInstantNanos(quote.eventAt))) return
     const quantity = BigInt(group.quantityAtoms)
     const validUntil = utcInstantFromEpochMillis(
       Math.min(
@@ -212,13 +232,15 @@ export const advanceBe30 = (input: {
           quote: { symbol, observedAt: quote.eventAt, bidMicros: bid, askMicros: ask },
           completedBarMfe: { throughAt: query.rangeEndAt, peakPriceMicros: peak },
         },
+        be30ConfigForProtocol(protocol).limitSlippageBps,
+        be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
       ),
     )
     if (command === null) return
     const now = yield* currentUtcInstant
     if (now >= validUntil) return
     const outcome = yield* input.replace({
-      config: be30Config,
+      config: be30ConfigForProtocol(protocol),
       be30: command,
       parent,
       expectedGroup: group,

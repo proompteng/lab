@@ -59,6 +59,10 @@ zero. Check `BaynResearchWorkerStale` and worker telemetry separately before int
   Inspect the existing projector and ledger verification. Zero lag means no pending priced receipt, not that unknown
   allocations have been resolved. The warning retains the greater-than-300-second threshold and ten-minute hold.
 
+Use `max by (reason) (bayn_research_unpriced_by_reason)` for completed attempts missing an allocation, incomplete
+attempts and unexplained receipts. `max(bayn_research_last_unpriced_timestamp_seconds)` gives the newest retained
+unpriced timestamp in Unix seconds, or zero if none exist.
+
 For a bounded read-only diagnosis, use the existing authorized database connection and retain only aggregate results:
 
 ```sql
@@ -81,6 +85,10 @@ ROLLBACK;
 Do not clear the warning by deleting receipts, changing their immutable run or cost hashes, substituting zero cost,
 manually marking expenses verified, or retrying inference. A new priced registration needs the original source evidence
 hash, its effective interval, the declared reserved-capacity allocation and a positive rate covering its attempt.
+From `services/bayn`, run `bun tools/jev/autoresearch/cli.ts editor <rate.json> <source-evidence>` with a
+`costBasis` object and the original bytes matching its `sourceEvidenceHash`. Omitting both files creates an
+unpriced diagnostic. Registration checks the effective interval against the actual request.
+
 Historical attribution requires separately reviewed evidence that preserves the original unknown receipt; this runbook
 does not authorize financial postings or invent a recovery mechanism. The alert covers the retained research-inference
 store, not every external study artifact. Its absence would not establish an all-cost or economically qualified result.
@@ -193,7 +201,9 @@ per-evaluation provider cap across search, held-out evaluation, unchanged repeat
 a separate finite cap. Library test passes occur outside the library search budget but inside Bayn's reservations.
 
 Every paid operation has a conditional private storage reservation before transmission under
-`gepa/jev-v1/<studyId>/`. A completed exact evaluation may be reused within the study. An incomplete or rejected paid
+`gepa/jev-v1/<studyId>/`. The runner checks a bounded list of reservations and receipts before each call.
+A resumed editor reuses its original registration time and verifies the full request before reading the completed
+receipt. An incomplete or rejected paid
 attempt cannot be retransmitted or bypassed through a fresh slot. Native subprocess timeouts terminate their process
 group. Retained ambiguous work remains inconclusive. There are no automatic paid retries.
 

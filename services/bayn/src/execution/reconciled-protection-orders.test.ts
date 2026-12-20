@@ -127,6 +127,24 @@ describe('reconciled protection order reuse', () => {
     ).toBe(true)
   })
 
+  test.each([false, true])(
+    'admits a filled bracket with live take-profit and held stop, but rejects a held take-profit (short=%s)',
+    (short) => {
+      const activeBracket = changeParent(fixture([short]), (parent) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child, i) => (i === 0 ? { ...child, status: BrokerOrderStatus.Held } : child)),
+      }))
+      expect(reconciledOpenProtectionOrders(activeBracket)).toEqual(
+        activeBracket.protectionGroups?.[0]?.parent.value.legs ?? [],
+      )
+      const heldProfit = changeParent(fixture([short]), (parent) => ({
+        ...parent,
+        legs: (parent.legs ?? []).map((child, i) => (i === 1 ? { ...child, status: BrokerOrderStatus.Held } : child)),
+      }))
+      expect(reconciledOpenProtectionOrders(heldProfit)).toBeNull()
+    },
+  )
+
   test.each([false, true])('retains provider bracket-class children after the parent fills (short=%s)', (short) => {
     // Alpaca's Create Order bracket example labels both nested children order_class=bracket.
     const result = changeParent(fixture([short]), (parent) => ({

@@ -1,3 +1,11 @@
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import executionShadowDecisionMetadata from '../../migrations/0252_execution_shadow_decision_metadata'
+import intradayAlphaV4Admission from '../../migrations/0251_intraday_alpha_v4_admission'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import cycleLiquidityBlocks from '../../migrations/0249_cycle_liquidity_blocks'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
 import v48DeterministicCoreShadow from '../../migrations/0247_v48_deterministic_core_shadow'
 import be30Protection from '../../migrations/0246_be30_protection'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
@@ -248,8 +256,16 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
-  '246_be30_protection': be30Protection,
+  '254_v53_protocol_cutover': v53ProtocolCutover,
+  '255_v54_protocol_cutover': v54ProtocolCutover,
+  '253_v52_protocol_cutover': v52ProtocolCutover,
+  '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
+  '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
+  '250_v50_protocol_cutover': v50ProtocolCutover,
+  '249_cycle_liquidity_blocks': cycleLiquidityBlocks,
+  '248_v49_protocol_cutover': v49ProtocolCutover,
   '247_v48_deterministic_core_shadow': v48DeterministicCoreShadow,
+  '246_be30_protection': be30Protection,
   '245_v47_protocol_cutover': v47ProtocolCutover,
   '244_paper_fee_recovery': paperFeeRecovery,
   '243_mutation_observation_fence': mutationObservationFence,
