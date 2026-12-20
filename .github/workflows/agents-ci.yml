@@ -316,6 +316,13 @@ jobs:
           sudo mv kubeconform /usr/local/bin/
           kubeconform -v
 
+      - name: Test shared research evidence and GPU job contracts
+        working-directory: argocd/applications/agents/openresearch
+        run: |
+          python3 -m venv "$RUNNER_TEMP/orx-test"
+          "$RUNNER_TEMP/orx-test/bin/pip" install pytest==8.4.2 PyYAML==6.0.3
+          "$RUNNER_TEMP/orx-test/bin/python" -B -m pytest -p no:cacheprovider
+
       - name: Validate Agents chart and CRDs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
