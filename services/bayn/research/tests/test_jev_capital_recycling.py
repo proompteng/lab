@@ -865,3 +865,22 @@ def test_quote_500ms_monitors_entry_bar_close_without_same_minute_leak(tmp_path:
     # AMD at 10.5 must NOT see bar 10's close yet (slot still occupied), and NVDA must exit on STOP at 98.0.
     assert rep.n_trades == 1
     assert rep.total_net_usd < -500.0
+
+
+def test_load_jevdata_sessions_requires_explicit_positive_equity(tmp_path: Path) -> None:
+    (tmp_path / "sip").mkdir()
+    (tmp_path / "iex").mkdir()
+    day_obj = {sym: {str(m): [100.0, 100.1, 99.9, 100.0, 1000] for m in range(390)} for sym in V52_SYMBOLS}
+    (tmp_path / "sip" / "2026-11-03.json").write_text(json.dumps(day_obj))
+    (tmp_path / "iex" / "2026-11-03.json").write_text(json.dumps(day_obj))
+
+    with pytest.raises(FileNotFoundError, match=r"sessions\.json"):
+        load_jevdata_sessions(tmp_path)
+
+    (tmp_path / "sessions.json").write_text(json.dumps({}))
+    with pytest.raises(ValueError, match="Missing opening equity"):
+        load_jevdata_sessions(tmp_path)
+
+    (tmp_path / "sessions.json").write_text(json.dumps({"2026-11-03": [0.0, 0.0]}))
+    with pytest.raises(ValueError, match="Invalid opening equity"):
+        load_jevdata_sessions(tmp_path)

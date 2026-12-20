@@ -360,7 +360,11 @@ def _load_single_day(data_dir: Path, date: str, equity_map: dict[str, float]) ->
                 last = float(val)
             elif math.isfinite(last):
                 ic[idx, m] = last
-    eq = equity_map.get(date, 93_000.0)
+    if date not in equity_map:
+        raise ValueError(f"Missing opening equity for {date} in sessions.json")
+    eq = float(equity_map[date])
+    if not (math.isfinite(eq) and eq > 0.0):
+        raise ValueError(f"Invalid opening equity for {date}: {eq}")
     return SessionTape(
         date=date,
         length_minutes=length,
@@ -387,11 +391,11 @@ def load_jevdata_sessions(
     """
     base = Path(data_dir)
     sessions_path = base / "sessions.json"
-    equity_map: dict[str, float] = {}
-    if sessions_path.exists():
-        with sessions_path.open() as f:
-            raw_sess = json.load(f)
-        equity_map = {d: float(v[0]) for d, v in raw_sess.items()}
+    if not sessions_path.exists():
+        raise FileNotFoundError(f"Missing sessions.json in {base}")
+    with sessions_path.open() as f:
+        raw_sess = json.load(f)
+    equity_map = {d: float(v[0]) for d, v in raw_sess.items()}
     all_dates = sorted(p.stem for p in (base / "sip").glob("*.json"))
     selected = [d for d in all_dates if (start_date is None or d >= start_date) and (end_date is None or d <= end_date)]
     if not selected:
@@ -403,12 +407,13 @@ def load_jevdata_sessions(
         seed_tape = _load_single_day(base, prior_candidates[-1], equity_map)
     elif seed_prev_dir is not None:
         seed_base = Path(seed_prev_dir)
-        seed_eq: dict[str, float] = {}
-        if (seed_base / "sessions.json").exists():
-            with (seed_base / "sessions.json").open() as f:
-                seed_eq = {d: float(v[0]) for d, v in json.load(f).items()}
         seed_dates = sorted(p.stem for p in (seed_base / "sip").glob("*.json") if p.stem < first)
         if seed_dates:
+            seed_sessions_path = seed_base / "sessions.json"
+            if not seed_sessions_path.exists():
+                raise FileNotFoundError(f"Missing sessions.json in {seed_base}")
+            with seed_sessions_path.open() as f:
+                seed_eq = {d: float(v[0]) for d, v in json.load(f).items()}
             seed_tape = _load_single_day(seed_base, seed_dates[-1], seed_eq)
     tapes = [_load_single_day(base, d, equity_map) for d in selected]
     if seed_tape is not None:
