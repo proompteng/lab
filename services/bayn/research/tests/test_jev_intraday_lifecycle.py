@@ -18,7 +18,9 @@ from bayn_research.jev.intraday_lifecycle import (
     BarSession,
     IntradayLifecyclePolicy,
     LifecycleExecutionConfig,
+    build_json_payload,
     calculate_leg_fees_usd,
+    load_bar_sessions,
     main,
     run_causality_perturbation_check,
     run_lifecycle_replay,
@@ -280,3 +282,92 @@ def test_bar_only_cli_and_determinism(tmp_path: Path, capsys: pytest.CaptureFixt
     ):
         assert field in first_trade
     assert capsys.readouterr().out == ""
+
+
+def test_participation_cap_rebalances_dollar_neutral_basket() -> None:
+    d0 = _build_synthetic_session("2026-10-01")
+    d1_drift = {s: 0.0 for s in SINGLE_NAME_SYMBOLS}
+    d1_drift["AAPL"] = -0.05
+    d1_drift["AMD"] = -0.04
+    d1_drift["COHR"] = 0.05
+    d1_drift["MU"] = 0.04
+    d1 = _build_synthetic_session("2026-10-02", intraday_drift=d1_drift)
+    d2 = _build_synthetic_session("2026-10-05")
+
+    # Throttle both LONG legs' prior-bar volumes to 4 shares (cap_shares = 1 share each at 25% cap).
+    mod_sip = dict(d2.sip_bars)
+    for sym in ("AAPL", "AMD"):
+        s_map = dict(mod_sip[sym])
+        s_map[4] = _make_bar(s_map[4].open, volume=4.0)
+        mod_sip[sym] = s_map
+    d2_thin = BarSession(date=d2.date, session_minutes=d2.session_minutes, iex_bars=d2.iex_bars, sip_bars=mod_sip)
+
+    pol = IntradayLifecyclePolicy(mid_morning_enabled=False, power_hour_enabled=False)
+    rep = run_lifecycle_replay([d0, d1, d2_thin], pol, LifecycleExecutionConfig())
+    # If the basket executes, long and short notionals must be balanced within 1-share rounding tolerance.
+    long_notl = sum(t.notional_usd for t in rep.trades if t.side > 0)
+    short_notl = sum(t.notional_usd for t in rep.trades if t.side < 0)
+    if rep.trades:
+        tol = sum(t.entry_price for t in rep.trades)
+        assert abs(long_notl - short_notl) <= tol
+    else:
+        assert long_notl == 0.0 and short_notl == 0.0
+
+    # With moderate throttling (e.g. 200 shares prior bar -> 50 shares cap), basket executes AND stays balanced.
+    mod_sip2 = dict(d2.sip_bars)
+    for sym in ("AAPL", "AMD"):
+        s_map = dict(mod_sip2[sym])
+        s_map[4] = _make_bar(s_map[4].open, volume=200.0)
+        mod_sip2[sym] = s_map
+    d2_mod = BarSession(date=d2.date, session_minutes=d2.session_minutes, iex_bars=d2.iex_bars, sip_bars=mod_sip2)
+    rep2 = run_lifecycle_replay([d0, d1, d2_mod], pol, LifecycleExecutionConfig())
+    assert len(rep2.trades) == 4
+    l2 = sum(t.notional_usd for t in rep2.trades if t.side > 0)
+    s2 = sum(t.notional_usd for t in rep2.trades if t.side < 0)
+    assert abs(l2 - s2) <= sum(t.entry_price for t in rep2.trades)
+    assert rep2.daily[2].peak_abs_net_notional_usd <= sum(t.entry_price for t in rep2.trades) + 1.0
+
+
+def test_truncated_tail_does_not_shrink_session_minutes(tmp_path: Path) -> None:
+    d0 = _build_synthetic_session(
+        "2026-10-01", intraday_drift={s: (i - 7) * 0.002 for i, s in enumerate(SINGLE_NAME_SYMBOLS)}
+    )
+    d1 = _build_synthetic_session(
+        "2026-10-02", intraday_drift={s: (7 - i) * 0.002 for i, s in enumerate(SINGLE_NAME_SYMBOLS)}
+    )
+    # Truncate bars >= 350 on a regular session (should remain 390m, NOT silently become 350m).
+    d2_full = _build_synthetic_session("2026-10-05")
+    d2_trunc = BarSession(
+        date=d2_full.date,
+        session_minutes=390,
+        iex_bars={s: {m: b for m, b in bars.items() if m < 350} for s, bars in d2_full.iex_bars.items()},
+        sip_bars={s: {m: b for m, b in bars.items() if m < 350} for s, bars in d2_full.sip_bars.items()},
+    )
+    data_dir = tmp_path / "trunc_bars"
+    _write_bar_only_dir(data_dir, [d0, d1, d2_trunc])
+    loaded = load_bar_sessions(data_dir)
+    assert loaded[2].session_minutes == 390
+
+    pol = IntradayLifecyclePolicy(opening_enabled=False, mid_morning_enabled=False, power_hour_enabled=True)
+    with pytest.raises(ValueError, match="Missing exit bar"):
+        run_lifecycle_replay(loaded, pol, LifecycleExecutionConfig())
+
+
+def test_build_json_payload_preserves_custom_config_and_result_sha(tmp_path: Path) -> None:
+    sessions = [
+        _build_synthetic_session(
+            f"2026-10-0{i + 1}",
+            intraday_drift={s: ((idx + i * 3) % 14 - 7) * 0.003 for idx, s in enumerate(SINGLE_NAME_SYMBOLS)},
+        )
+        for i in range(4)
+    ]
+    data_dir = tmp_path / "custom_cfg"
+    _write_bar_only_dir(data_dir, sessions)
+
+    custom_cfg = LifecycleExecutionConfig(fixed_equity_usd=1_000.0, slippage_bps_per_side=25.0)
+    payload = build_json_payload(data_dir, config=custom_cfg)
+    assert payload["summary"]["mean_daily_usd"] == payload["stress_suite"]["arms"]["base_iex_180"]["mean_daily_usd"]
+    assert payload["hashes"]["result_commit_sha"] != payload["hashes"]["deployed_source_sha"]
+
+    pinned = build_json_payload(data_dir, config=custom_cfg, skip_stress=True, result_commit_sha="abc123")
+    assert pinned["hashes"]["result_commit_sha"] == "abc123"

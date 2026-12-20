@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import random
+import subprocess
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -33,6 +34,7 @@ from typing import Any
 
 SCHEMA_VERSION = "bayn.jev-intraday-lifecycle-policy.v1"
 DEPLOYED_SOURCE_SHA = "7d2968758b2f3a1e5887a3c5b12f24d7d8254c39"
+EARLY_CLOSE_DATES: frozenset[str] = frozenset({"2026-11-27", "2026-12-24"})
 DEFAULT_FIXED_EQUITY_USD = 92_905.77
 TARGET_NET_PER_DAY_USD = 347.15
 RECENT_14_PAPER_NET_USD = 486.01
@@ -418,11 +420,15 @@ def _parse_bar_map(raw_bars: Mapping[str, Any]) -> dict[int, Bar1m]:
 def load_bar_sessions(
     data_dir: str | Path,
     symbols: Sequence[str] = SINGLE_NAME_SYMBOLS,
+    *,
+    early_close_dates: frozenset[str] = EARLY_CLOSE_DATES,
 ) -> list[BarSession]:
     """Load chronological bar-only sessions from ``iex/`` and ``sip/`` JSON files.
 
-    Does not read ``sessions.json``, ``paper.json``, or ``signals.json``, so it runs
-    identically on fresh market-bar-only directories.
+    Session duration is derived from the NYSE schedule (210m for ``early_close_dates``,
+    390m for regular sessions) rather than the last observed bar so incomplete tail data
+    cannot masquerade as an early market close. Does not read ``sessions.json``,
+    ``paper.json``, or ``signals.json``.
     """
     root = Path(data_dir)
     iex_dir = root / "iex"
@@ -442,20 +448,14 @@ def load_bar_sessions(
         raw_sip = json.loads((sip_dir / f"{dt}.json").read_text(encoding="utf-8"))
         iex_bars: dict[str, dict[int, Bar1m]] = {}
         sip_bars: dict[str, dict[int, Bar1m]] = {}
-        max_minute = -1
         for sym in symbols:
-            i_map = _parse_bar_map(raw_iex.get(sym, {}))
-            s_map = _parse_bar_map(raw_sip.get(sym, {}))
-            iex_bars[sym] = i_map
-            sip_bars[sym] = s_map
-            if s_map:
-                max_minute = max(max_minute, max(s_map))
-            if i_map:
-                max_minute = max(max_minute, max(i_map))
+            iex_bars[sym] = _parse_bar_map(raw_iex.get(sym, {}))
+            sip_bars[sym] = _parse_bar_map(raw_sip.get(sym, {}))
+        scheduled_minutes = 210 if dt in early_close_dates else 390
         sessions.append(
             BarSession(
                 date=dt,
-                session_minutes=max(0, max_minute + 1),
+                session_minutes=scheduled_minutes,
                 iex_bars=iex_bars,
                 sip_bars=sip_bars,
             )
@@ -537,6 +537,39 @@ def _compute_period_stats(label: str, values: Sequence[float]) -> PeriodStats:
     )
 
 
+def _leg_entry_capacity(
+    session: BarSession,
+    symbol: str,
+    side: int,
+    entry_minute: int,
+    exit_minute: int,
+    target_notional_usd: float,
+    config: LifecycleExecutionConfig,
+) -> tuple[float, int, int] | None:
+    if entry_minute < 1 or exit_minute <= entry_minute or exit_minute >= session.session_minutes:
+        return None
+    sym_bars = session.sip_bars.get(symbol, {})
+    entry_bar = sym_bars.get(entry_minute)
+    prior_bar = sym_bars.get(entry_minute - 1)
+    if entry_bar is None or prior_bar is None or prior_bar.volume <= 0.0:
+        return None
+    prior_5m_vol = sum(sym_bars[m].volume for m in range(max(0, entry_minute - 5), entry_minute) if m in sym_bars)
+    if prior_5m_vol <= 0.0:
+        return None
+    slip_bps = config.slippage_for_symbol(symbol)
+    entry_fill = entry_bar.open * (1.0 + side * slip_bps * 1e-4)
+    if entry_fill <= 0.0:
+        return None
+    target_shares = int(target_notional_usd / entry_fill)
+    cap_shares = min(
+        int(config.prior_1m_participation_cap * prior_bar.volume),
+        int(config.prior_5m_participation_cap * prior_5m_vol),
+    )
+    if cap_shares <= 0 or target_shares <= 0:
+        return None
+    return entry_fill, target_shares, cap_shares
+
+
 def _simulate_leg(
     session: BarSession,
     sleeve: str,
@@ -548,33 +581,26 @@ def _simulate_leg(
     target_notional_usd: float,
     policy: IntradayLifecyclePolicy,
     config: LifecycleExecutionConfig,
+    *,
+    allocated_shares: int | None = None,
+    precomputed_entry_fill: float | None = None,
+    precomputed_target_shares: int | None = None,
 ) -> SimulatedTrade | None:
-    if entry_minute < 1 or exit_minute <= entry_minute or exit_minute >= session.session_minutes:
-        return None
-    sym_bars = session.sip_bars.get(symbol, {})
-    entry_bar = sym_bars.get(entry_minute)
-    prior_bar = sym_bars.get(entry_minute - 1)
-    if entry_bar is None or prior_bar is None or prior_bar.volume <= 0.0:
-        return None
-
-    prior_5m_vol = sum(sym_bars[m].volume for m in range(max(0, entry_minute - 5), entry_minute) if m in sym_bars)
-    if prior_5m_vol <= 0.0:
-        return None
-
-    slip_bps = config.slippage_for_symbol(symbol)
-    entry_fill = entry_bar.open * (1.0 + side * slip_bps * 1e-4)
-    if entry_fill <= 0.0:
-        return None
-
-    target_shares = int(target_notional_usd / entry_fill)
-    cap_shares = min(
-        int(config.prior_1m_participation_cap * prior_bar.volume),
-        int(config.prior_5m_participation_cap * prior_5m_vol),
-    )
-    shares = min(target_shares, cap_shares)
+    if allocated_shares is not None and precomputed_entry_fill is not None and precomputed_target_shares is not None:
+        entry_fill = precomputed_entry_fill
+        target_shares = precomputed_target_shares
+        shares = allocated_shares
+    else:
+        cap_info = _leg_entry_capacity(session, symbol, side, entry_minute, exit_minute, target_notional_usd, config)
+        if cap_info is None:
+            return None
+        entry_fill, target_shares, cap_shares = cap_info
+        shares = min(target_shares, cap_shares)
     if shares <= 0:
         return None
     capped = shares < target_shares
+    sym_bars = session.sip_bars.get(symbol, {})
+    slip_bps = config.slippage_for_symbol(symbol)
 
     stop_price = entry_fill * (1.0 - side * policy.protective_stop_bps * 1e-4)
     exit_raw: float | None = None
@@ -763,25 +789,72 @@ def run_lifecycle_replay(
             xm = min(base_exit_m + cfg.entry_delay_minutes, _sess.session_minutes - 2)
             if em >= xm:
                 return 0.0
-            basket_trades: list[SimulatedTrade] = []
-            for side, syms_group in ((1, longs), (-1, shorts)):
+            long_plans: list[tuple[str, float, int, int]] = []
+            short_plans: list[tuple[str, float, int, int]] = []
+            for side, syms_group, dest in ((1, longs, long_plans), (-1, shorts, short_plans)):
                 if cfg.side_filter != 0 and side != cfg.side_filter:
                     continue
                 for sym in syms_group:
-                    trade = _simulate_leg(
-                        _sess,
-                        sleeve_name,
-                        sym,
-                        side,
-                        signal_minute,
-                        em,
-                        xm,
-                        target_leg_notional,
-                        pol,
-                        cfg,
-                    )
-                    if trade is not None:
-                        basket_trades.append(trade)
+                    cap_info = _leg_entry_capacity(_sess, sym, side, em, xm, target_leg_notional, cfg)
+                    if cap_info is not None:
+                        dest.append((sym, cap_info[0], cap_info[1], cap_info[2]))
+
+            allocated: list[tuple[int, str, float, int, int]] = []
+            if cfg.side_filter == 0:
+                if len(long_plans) != len(longs) or len(short_plans) != len(shorts):
+                    return 0.0
+                any_vol_capped = any(csh < tsh for _, _, tsh, csh in long_plans + short_plans)
+                if not any_vol_capped:
+                    for side, plans in ((1, long_plans), (-1, short_plans)):
+                        for sym, ep, tsh, _ in plans:
+                            if tsh <= 0:
+                                return 0.0
+                            allocated.append((side, sym, ep, tsh, tsh))
+                else:
+                    long_cap_notl = sum(ep * min(tsh, csh) for _, ep, tsh, csh in long_plans)
+                    short_cap_notl = sum(ep * min(tsh, csh) for _, ep, tsh, csh in short_plans)
+                    balanced_side_notl = min(long_cap_notl, short_cap_notl)
+                    if balanced_side_notl <= 0.0:
+                        return 0.0
+                    for side, plans, side_cap in ((1, long_plans, long_cap_notl), (-1, short_plans, short_cap_notl)):
+                        for sym, ep, tsh, csh in plans:
+                            leg_cap_notl = ep * min(tsh, csh)
+                            leg_target_notl = balanced_side_notl * (leg_cap_notl / side_cap)
+                            sh = min(csh, tsh, int(leg_target_notl / ep))
+                            if sh <= 0:
+                                return 0.0
+                            allocated.append((side, sym, ep, tsh, sh))
+                long_notl = sum(ep * sh for side, _, ep, _, sh in allocated if side > 0)
+                short_notl = sum(ep * sh for side, _, ep, _, sh in allocated if side < 0)
+                rounding_tol = sum(ep for _, _, ep, _, _ in allocated)
+                if abs(long_notl - short_notl) > rounding_tol:
+                    return 0.0
+            else:
+                for side, plans in ((1, long_plans), (-1, short_plans)):
+                    for sym, ep, tsh, csh in plans:
+                        sh = min(tsh, csh)
+                        if sh > 0:
+                            allocated.append((side, sym, ep, tsh, sh))
+
+            basket_trades: list[SimulatedTrade] = []
+            for side, sym, ep, tsh, sh in allocated:
+                trade = _simulate_leg(
+                    _sess,
+                    sleeve_name,
+                    sym,
+                    side,
+                    signal_minute,
+                    em,
+                    xm,
+                    target_leg_notional,
+                    pol,
+                    cfg,
+                    allocated_shares=sh,
+                    precomputed_entry_fill=ep,
+                    precomputed_target_shares=tsh,
+                )
+                if trade is not None:
+                    basket_trades.append(trade)
             if not basket_trades:
                 return 0.0
             b_gross = sum(t.notional_usd for t in basket_trades)
@@ -1107,9 +1180,11 @@ def run_stress_and_robustness_suite(
     sessions: Sequence[BarSession],
     policy: IntradayLifecyclePolicy,
     recent14_dates: Sequence[str] | None = None,
+    *,
+    base_config: LifecycleExecutionConfig | None = None,
 ) -> dict[str, Any]:
     """Run like-risk, slippage, latency, liquidity, side, sleeve, LOSO, and bootstrap audits."""
-    base_cfg = LifecycleExecutionConfig()
+    base_cfg = base_config if base_config is not None else LifecycleExecutionConfig()
     base = run_lifecycle_replay(sessions, policy, base_cfg, recent14_dates=recent14_dates)
     penalized = tuple(sorted(STRESS_SYMBOL_SLIPPAGE_BPS.items()))
 
@@ -1253,6 +1328,22 @@ def run_stress_and_robustness_suite(
     }
 
 
+def _resolve_result_commit_sha() -> str:
+    """Resolve current git HEAD SHA when running inside a checkout, or 'UNKNOWN' otherwise."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parent,
+        )
+    except OSError:
+        return "UNKNOWN"
+    sha = proc.stdout.strip() if proc.returncode == 0 else ""
+    return sha if len(sha) == 40 and all(ch in "0123456789abcdef" for ch in sha) else "UNKNOWN"
+
+
 def build_json_payload(
     data_dir: str | Path,
     *,
@@ -1267,17 +1358,20 @@ def build_json_payload(
     sessions = load_bar_sessions(data_dir, pol.universe_symbols)
     recent14_dates = load_recent14_jev_dates(data_dir)
     report = run_lifecycle_replay(sessions, pol, cfg, recent14_dates=recent14_dates)
-    stress = run_stress_and_robustness_suite(sessions, pol, recent14_dates) if not skip_stress else None
+    stress = (
+        run_stress_and_robustness_suite(sessions, pol, recent14_dates, base_config=cfg) if not skip_stress else None
+    )
 
     target_met = report.mean_daily_usd >= TARGET_NET_PER_DAY_USD
     causality_ok = True if stress is None else bool(stress["causality_check"]["passed"])
     status = "PASS" if target_met and causality_ok else "ISSUES"
+    resolved_result_sha = result_commit_sha if result_commit_sha is not None else _resolve_result_commit_sha()
 
     return {
         "status": status,
         "hashes": {
             "deployed_source_sha": DEPLOYED_SOURCE_SHA,
-            "result_commit_sha": result_commit_sha or DEPLOYED_SOURCE_SHA,
+            "result_commit_sha": resolved_result_sha,
             "policy_hash": report.policy_hash,
         },
         "policy": pol.canonical_dict(),
@@ -1324,9 +1418,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-dir", required=True, help="Path containing iex/ and sip/ minute bar directories")
     parser.add_argument("--json-out", help="Optional path to write JSON output")
     parser.add_argument("--skip-stress", action="store_true", help="Skip robustness and stress suite")
+    parser.add_argument("--result-commit-sha", help="Explicit git revision to record as result_commit_sha")
     args = parser.parse_args(argv)
 
-    payload = build_json_payload(args.data_dir, skip_stress=args.skip_stress)
+    payload = build_json_payload(
+        args.data_dir,
+        skip_stress=args.skip_stress,
+        result_commit_sha=args.result_commit_sha,
+    )
     rendered = json.dumps(payload, indent=2, sort_keys=True)
     if args.json_out:
         out_path = Path(args.json_out)
