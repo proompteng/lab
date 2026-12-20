@@ -1,8 +1,15 @@
 # Shared OpenResearch
 
-[OpenResearch](https://openresearch.ide-newton.ts.net/) runs the [upstream application](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its web UI, project API and terminal share the same loopback server. The proxy only admits the owner through Tailscale. Native project files, settings and the OpenResearch database persist under `/workspace` on the `research-workspace` volume. The dashboard has no Kubernetes credentials or GPU access.
+The cluster runs the unmodified [OpenResearch release](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its dashboard, API and terminal listen on pod loopback. Project files and the native database persist on the `research-workspace` volume. No HTTP gateway, Ingress, Kubernetes credentials or GPU devices are attached to the dashboard.
 
-The separate agent evidence service exposes only MCP and a health check. AgentRun providers and standalone services can use it to compare results without terminal access. The owner can use `/mcp` on the same Tailscale host. Evidence in MCP does not create experiments in the native workspace.
+Use the existing Kubernetes connection over Tailscale from the owner's Mac. Leave port 4791 free for the local app. Forward the native dashboard and the internal evidence endpoint in separate terminals.
+
+```sh
+kubectl --context galactic-tailscale -n openresearch port-forward --address 127.0.0.1 deployment/openresearch 4792:4791
+kubectl --context galactic-tailscale -n openresearch port-forward --address 127.0.0.1 deployment/openresearch-library 4793:8080
+```
+
+Open [the cluster workspace](http://127.0.0.1:4792/). A forwarding session ends when its pod is replaced. Kubernetes authorization controls forwarding. Local processes on the Mac can access forwarded ports. The separate evidence service exposes MCP and a health check only. AgentRun providers and standalone services can share results without terminal access.
 
 ## Work from the last result
 
@@ -45,6 +52,6 @@ The importer checks input bytes, records immutable snapshots, reads them back an
 
 ## Release and recovery
 
-Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. Verify the owner proxy, native dashboard, evidence API, NetworkPolicies and both volumes after Argo CD sync. Check the dashboard HTML, `/api/projects`, static assets and a terminal WebSocket from the owner account. Confirm Tailscale access as owner and denial for other identities. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain both volumes and the namespace. Recover the database from a consistent volume snapshot with its sole writer stopped.
+Ship through the Agents image pipeline and Kargo. Kustomize copies the promoted runner and shell digests. After Argo CD sync, check the dashboard HTML, `/api/health`, `/api/projects`, static assets and a project terminal through the tunnel. Verify read and append from authorized clients. Use a reviewed revert to restore the preceding workload revision. Retain both volumes and the namespace. Recover each database from a consistent volume snapshot with its sole writer stopped.
 
-Run `python3 -B -m unittest test_library` and `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU tests use synthetic inputs and strict kubeconform validation. The separate owner rollout requires actual CUDA output for acceptance.
+Run `uv run --no-project --with pytest --with pyyaml python -B -m pytest -p no:cacheprovider` for local coverage. The GPU starter tests use synthetic inputs and strict kubeconform validation. They do not establish GPU availability.

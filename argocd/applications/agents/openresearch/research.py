@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
-LOCAL = "https://openresearch.ide-newton.ts.net/mcp"
+LOCAL = "http://127.0.0.1:4793/mcp"
 CLUSTER = "http://openresearch-library.openresearch.svc.cluster.local:8080/mcp"
 
 
@@ -40,7 +40,7 @@ def main():
                 else json.loads(Path(args.value).read_text())
             )
         elif args.tool == "history":
-            values = dict(project=args.value, query=args.query, offset=args.offset)
+            values = {"project": args.value, "query": args.query, "offset": args.offset}
         else:
             values = {"query" if args.tool == "search" else "id": args.value}
         prefix = (

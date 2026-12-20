@@ -223,10 +223,6 @@ helmCharts:
     includeCRDs: true
 
 configMapGenerator:
-  - name: research-owner-proxy
-    namespace: openresearch
-    files:
-      - openresearch/nginx.conf
   - name: research-library
     namespace: openresearch
     files:

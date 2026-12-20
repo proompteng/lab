@@ -39,16 +39,15 @@ def test_dashboard_uses_upstream_server_and_persistent_storage():
     pod = deployment["spec"]["template"]["spec"]
     assert pod["automountServiceAccountToken"] is False
     containers = {c["name"]: c for c in pod["containers"]}
+    assert set(containers) == {"dashboard"}
     dashboard = containers["dashboard"]
     command = dashboard["command"]
     assert command[:2] == ["orx", "up"]
     assert command[command.index("--host") + 1] == "127.0.0.1"
-    port = command[command.index("--port") + 1]
-    assert f"proxy_pass http://127.0.0.1:{port};" in (ROOT / "nginx.conf").read_text()
+    assert command[command.index("--port") + 1] == "4791"
     volume = next(
         m["name"] for m in dashboard["volumeMounts"] if m["mountPath"] == "/workspace"
     )
     assert next(v for v in pod["volumes"] if v["name"] == volume)[
         "persistentVolumeClaim"
     ]
-    assert all(m["name"] != volume for m in containers["owner-proxy"]["volumeMounts"])
