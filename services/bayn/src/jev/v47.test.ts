@@ -29,6 +29,8 @@ import {
 } from './entry-inference.test-support'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { jevEntryEconomics } from './entry-economics'
+import { evaluateFundedSellSizing } from './entry-sizing'
+import { ShortEntrySetup } from './short-entry'
 import { hasRequiredRewardRiskRatio, makeEntryProposals, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
@@ -1386,6 +1388,117 @@ test('v52 concurrent disjoint portfolio enforces held-symbol exclusion, cluster 
       }),
     ),
   ).toBe(true)
+
+  // Sibling cycle working NEW entry order on a disjoint symbol (no held position on TSLA yet) and
+  // sibling closing order must not deadlock Manage on the held cycle, while an unowned foreign order still fails.
+  const siblingEntryOrder = {
+    schemaVersion: 'bayn.order.v3' as const,
+    accountId: manageBase.account.accountId,
+    brokerOrderId: 'tsla-sibling-entry-1',
+    clientOrderId: 'tsla-sibling-entry-client-1',
+    intentId: 'a'.repeat(64),
+    symbol: 'TSLA',
+    side: OrderSide.Buy,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '10000000000',
+    filledQuantityAtoms: '0',
+    limitPriceMicros: '250000000',
+    status: OrderStatus.New,
+    observedAt: manageBase.ordersObservedAt,
+  }
+  const siblingWorkingMaterial = {
+    ...coHeldMaterial,
+    orders: [...coHeldMaterial.orders, siblingEntryOrder],
+  }
+  const siblingWorkingHash = Result.getOrThrow(reconciledStateHash(siblingWorkingMaterial))
+  const siblingWorkingBrokerState = {
+    ...siblingWorkingMaterial,
+    unknownOrderCount: 0 as const,
+    reconciliation: {
+      ...manageBase.reconciliation,
+      expectedHash: siblingWorkingHash,
+      observedHash: siblingWorkingHash,
+      contentHash: Result.getOrThrow(canonicalHashV1Result(siblingWorkingMaterial)),
+    },
+  }
+  expect(
+    Result.isSuccess(
+      decodeJevPortfolio({
+        ...managePortfolioBase,
+        concurrentDisjointPositions: true,
+        brokerState: siblingWorkingBrokerState,
+      }),
+    ),
+  ).toBe(true)
+
+  const { intentId: _omitted, ...foreignOrder } = siblingEntryOrder
+  const foreignMaterial = { ...coHeldMaterial, orders: [...coHeldMaterial.orders, foreignOrder] }
+  const foreignHash = Result.getOrThrow(reconciledStateHash(foreignMaterial))
+  expect(
+    Result.isFailure(
+      decodeJevPortfolio({
+        ...managePortfolioBase,
+        concurrentDisjointPositions: true,
+        brokerState: {
+          ...foreignMaterial,
+          unknownOrderCount: 0 as const,
+          reconciliation: {
+            ...manageBase.reconciliation,
+            expectedHash: foreignHash,
+            observedHash: foreignHash,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(foreignMaterial)),
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('v52 headroom-capped evaluateFundedSellSizing gates short displayed bid depth against capped shares', () => {
+  const shortPlan = {
+    schemaVersion: 'bayn.jev-short-funded-exit-plan.v1' as const,
+    maximumQuantityAtoms: '275000000000',
+    saleNetProceedsMicros: '37125000000',
+    collateralMicros: '55687500000',
+    estimatedStopPnlMicros: '-334800000',
+    estimatedTargetPnlMicros: '669600000',
+    levels: {
+      schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1' as const,
+      positionSide: 'SHORT' as const,
+      rule: 'source-anchored-complete-plan' as const,
+      proposalId: 'a'.repeat(64),
+      source: {
+        setup: ShortEntrySetup.ResistanceRejection as const,
+        resistanceBarId: 'bar-res-1',
+        supportBarId: 'bar-sup-1',
+        targetBasis: 'OBSERVED_SUPPORT' as const,
+      },
+      symbol: 'NVDA',
+      sourceStartAt: '2026-09-04T13:30:00.000Z',
+      sourceEndAt: '2026-09-04T14:35:00.000Z',
+      maximumHoldingMinutes: 45,
+      minimumEntryPriceMicros: '135000000',
+      stopPriceMicros: '136220000',
+      stopLimitPriceMicros: '136490000',
+      profitLimitPriceMicros: '132560000',
+    },
+  }
+  const sized = Result.getOrThrow(
+    evaluateFundedSellSizing({
+      bidPriceMicros: { NVDA: '135000000' },
+      bidSize: { NVDA: 100 }, // 147% of 68-share capped order, but only 36% of uncapped 275-share order
+      targetWeights: { NVDA: -0.1 },
+      capitalMicros: '93000000000',
+      precision: candidateJevProtocolV52Document.executionModel.precision,
+      plans: { NVDA: shortPlan },
+      minimumBidDepthCoverageBps: 10_000,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      plannedEntryPriceMicros: { NVDA: '135000000' },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(sized.quantities['NVDA']).toBe('68000000000')
 })
 
 test('v52 outside-envelope trade-anchored recovery clamps passive quote side so compiled reference prices satisfy bid <= ask', () => {

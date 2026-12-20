@@ -35,6 +35,7 @@ import {
 import { canonicalHashV1Result } from '../hash'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
+import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
 import {
   decideJevExit,
@@ -708,6 +709,16 @@ export const advancePositionProtection = (request: {
             protection: protectionTerms,
           }),
         )
+        const stopPrice = BigInt(prices.stopPriceMicros)
+        const allowedStopCollarBps = BigInt(protectiveStopLimitSlippageBps(protocol))
+        const stopCollarAdverseMicros = short ? limit - stopPrice : stopPrice - limit
+        const preSealedProtocolStopCollar =
+          action.method === 'STOP_LIMIT' &&
+          !fillAnchored &&
+          allowedStopCollarBps > BigInt(policy.maxAdverseSlippageBps) &&
+          stopPrice > 0n &&
+          stopCollarAdverseMicros >= 0n &&
+          stopCollarAdverseMicros * 10_000n <= stopPrice * allowedStopCollarBps
         const riskState: State = {
           ...facts.state,
           brokerMode: BrokerMode.Execution,
@@ -728,7 +739,12 @@ export const advancePositionProtection = (request: {
           executionMarketDataHash: generation,
           marketDataObservedAt: state.positionsObservedAt,
           // A conditional sell is priced against its sealed trigger, rather than the present spot price.
-          referencePriceMicros: action.method === 'OCO' || fillAnchored ? limit.toString() : prices.stopPriceMicros,
+          // Protocols whose sealed protective stop-limit collar exceeds the entry slippage cap (v51/v52 20 bps)
+          // are validated above against protectiveStopLimitSlippageBps(protocol).
+          referencePriceMicros:
+            action.method === 'OCO' || fillAnchored || preSealedProtocolStopCollar
+              ? limit.toString()
+              : prices.stopPriceMicros,
           expectedExecutionPriceMicros: limit.toString(),
           marketDataSymbol: plan.levels.symbol,
           reservedBuyingPowerMicros: '0',

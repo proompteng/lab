@@ -52,6 +52,7 @@ const Entry = Schema.Struct({
   quantityAtoms: Positive,
   signalMicros: Price,
   referenceMicros: Price,
+  planEntryLimitMicros: Schema.optionalKey(Price),
   holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
 })
 const Order = Schema.Struct({

@@ -25,6 +25,11 @@ import {
 } from '../db/execution-store/contract'
 import type { ExecutionCycleClosure, ExecutionCycleClosureStoreShape } from '../db/execution-cycle-closure'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
+import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
+import { bindCycleExecutionSession } from '../execution-session'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import {
   Authority,
   IntentState,
@@ -1663,6 +1668,156 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     if (v52Recovered._tag === 'Success') {
       expect(v52Recovered.success.preparation.executionModel).toEqual(decodedV52.executionModel)
     }
+  })
+
+  test('v52 standalone 20 bps STOP_LIMIT protection passes risk evaluation while out-of-policy collars fail closed', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const nowAt = utcInstantFromEpochMillis(Date.parse(entryFillAt) + 5_000)
+    const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+    const baseRecon = makeReconciliationAt(entryFillAt)
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: f.baseCycle,
+        executionSessionDate: f.baseCycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: f.native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryFillAt,
+          contentHash: baseRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const { unknownOrderCount: _unknownOrderCount, ...baseRiskBrokerState } = baseRecon.brokerState
+    const baseDocument = f.document as unknown as {
+      readonly strategyDecision: {
+        readonly exitPolicy: { readonly plans: Record<string, { readonly levels: Record<string, unknown> }> }
+      }
+    } & Record<string, unknown>
+    const runArmWithCollar = async (stopLimitPriceMicros: string) => {
+      const target = baseDocument.strategyDecision
+      const plan = target.exitPolicy.plans['AAPL']!
+      const stopPriceMicros = String(plan.levels['stopPriceMicros'])
+      const v52Doc = {
+        ...baseDocument,
+        bindings: {
+          strategyDecisionHash: f.entryDecisionHash,
+          policyHash,
+        },
+        executionSession,
+        deltaRisk: [
+          {
+            facts: {
+              state: {
+                schemaVersion: legacyRiskStateSchemaVersion,
+                ...baseRiskBrokerState,
+                executionSession,
+              },
+            },
+          },
+        ],
+        strategyDecision: {
+          ...target,
+          exitPolicy: {
+            ...target.exitPolicy,
+            plans: {
+              ...target.exitPolicy.plans,
+              AAPL: {
+                ...plan,
+                levels: {
+                  ...plan.levels,
+                  stopPriceMicros,
+                  stopLimitPriceMicros,
+                },
+              },
+            },
+          },
+        },
+      } as unknown as typeof f.document
+      // Residual fractional position with zero active protection orders forces standalone STOP_LIMIT arming
+      // (non-whole shares cannot arm OCO).
+      const recon = makeReconciliationAt(nowAt, {
+        positions: [{ ...makePosition(nowAt), quantityAtoms: '500000000' }],
+        orders: [{ ...f.entryOrder, observedAt: nowAt }],
+      })
+      const portfolio = f.makePortfolio(recon, {
+        armed: false,
+        exitRequestedAt: null,
+        disposalQty: String(BigInt(qtyAtoms) - 500_000_000n),
+      })
+      let committed = 0
+      const armMarketData: IntradayMarketDataService = {
+        check: Effect.void,
+        verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+        loadSnapshot: (query) =>
+          Effect.succeed(
+            streamingFixtureFromRaw(
+              makeIntradayMomentumTestSnapshot(decodedV52, { ...query, archiveWatermarks: [] }, { AAPL: 0.05 }),
+              query,
+            ).snapshot,
+          ),
+      }
+      const res = await Effect.runPromise(
+        Effect.result(
+          TestClock.setTime(Date.parse(nowAt)).pipe(
+            Effect.andThen(
+              advancePositionProtection({
+                input: makeDriverInput(armMarketData),
+                cycle: f.baseCycle,
+                document: v52Doc,
+                protocol: decodedV52,
+                policy,
+                reconciliation: recon,
+                capability: {
+                  _tag: 'Mutation',
+                  executionProgram: makeTestProgram({}),
+                },
+                closeDue: false,
+                closeExpiresAt: f.baseCycle.window.executionCloseAt,
+              }),
+            ),
+            withFixtureIntentStore({
+              read: () => Effect.succeed(Option.some(f.storedEntry)),
+              protectionForCycle: () => Effect.succeed([]),
+              commitClosing: (planned, risk) =>
+                Effect.sync(() => {
+                  committed += 1
+                  return {
+                    record: {
+                      intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                      decision: risk,
+                      stateVersion: 1,
+                      updatedAt: nowAt,
+                    },
+                    deduplicated: false,
+                  }
+                }),
+            }),
+            withFixtureMutationStore({
+              latest: () => Effect.as(Effect.void, undefined),
+            }),
+            Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+      )
+      return { res, committed }
+    }
+
+    const baseStop = BigInt(String(baseDocument.strategyDecision.exitPolicy.plans['AAPL']!.levels['stopPriceMicros']))
+    const twentyBpLimit = quantizeInstrumentPriceMicros('AAPL', (baseStop * 9_980n + 9_999n) / 10_000n, 'UP').toString()
+    const fiftyBpLimit = quantizeInstrumentPriceMicros('AAPL', (baseStop * 9_950n) / 10_000n, 'DOWN').toString()
+
+    const allowed = await runArmWithCollar(twentyBpLimit)
+    expect(allowed.res._tag).toBe('Success')
+    expect(allowed.committed).toBe(1)
+
+    const blocked = await runArmWithCollar(fiftyBpLimit)
+    expect(blocked.res._tag).toBe('Failure')
+    if (Result.isFailure(blocked.res)) {
+      expect(blocked.res.failure.message).toContain('ADVERSE_SLIPPAGE_EXCEEDED')
+    }
+    expect(blocked.committed).toBe(0)
   })
 
   test('retry after durable cancel acceptance awaits publication without duplicate broker cancel', async () => {
