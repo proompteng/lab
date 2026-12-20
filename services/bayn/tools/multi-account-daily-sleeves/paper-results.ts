@@ -8,6 +8,7 @@ import {
 import { measureReentries } from './reentry'
 import { measurePressure } from './pressure'
 import { measureV51Shadow } from './v51-shadow'
+import { measureV52Shadow } from './v52-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
 import { paperFillQuotes } from './intraday-shadow/quotes'
@@ -108,6 +109,7 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     pressureDay,
     reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks),
     v51ShadowDay: measureV51Shadow(daily.intradayAccountId, session, episodes, clocks),
+    v52ShadowDay: measureV52Shadow(daily.intradayAccountId, session, episodes, clocks),
   }
 })
 
