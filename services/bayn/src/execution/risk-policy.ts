@@ -169,5 +169,6 @@ export const strategyExecutionRiskPolicy = (
     riskPolicyHash,
     strategy.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
       strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v52' ||
-      strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v53',
+      strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v53' ||
+      strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v54',
   )

@@ -7,7 +7,7 @@ import type { EquityShortEligibility } from '@/src/execution/equity-short'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { oppositeAlphaBandCrossed } from '@/src/jev/exit'
 import { JevPurpose, type JevPortfolio } from '@/src/jev/portfolio'
-import { candidateJevProtocolV53Document, decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { candidateJevProtocolV54Document, decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
 import { BarPublicationPolicy } from '@/src/market-data/intraday/bar-publication'
 import {
   buildTrailingBaseline,
@@ -288,7 +288,7 @@ export const jevPowerHourVariant: V4ShadowVariantConfig = Object.freeze({
   ...v4TwoPairScaledVariant,
   id: 'jev-power-hour-100',
   equitySymbols: Object.freeze(
-    candidateJevProtocolV53Document.candidateSymbols.filter((s) => v4ShadowCanonicalPolicy.equitySymbols.includes(s)),
+    candidateJevProtocolV54Document.candidateSymbols.filter((s) => v4ShadowCanonicalPolicy.equitySymbols.includes(s)),
   ),
   maxGrossNotionalMicros: v4TwoPairScaledVariant.shadowEquityMicros,
   sleeve1: Object.freeze({ ...canonicalSleeve1Config, enabled: false }),
@@ -320,7 +320,13 @@ export const v4ShadowVariants: readonly V4ShadowVariantConfig[] = Object.freeze(
   jevPowerHourVariant,
 ])
 
-const controlPrograms = [jevPrograms.JEV_V53, jevPrograms.JEV_V52, jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
+const controlPrograms = [
+  jevPrograms.JEV_V54,
+  jevPrograms.JEV_V53,
+  jevPrograms.JEV_V52,
+  jevPrograms.JEV_V50,
+  jevPrograms.JEV_V49,
+] as const
 
 const policyRule = {
   version: 'bayn.intraday-alpha.v4-shadow.v1' as const,

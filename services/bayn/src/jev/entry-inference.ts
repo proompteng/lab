@@ -30,10 +30,11 @@ import {
 } from './entry-inference-input'
 import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
-import { makeCompositeEntryJudgmentRequest } from './composite-questions'
+import { evaluateCompositeProposalStructure, makeCompositeEntryJudgmentRequest } from './composite-questions'
 import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
+  isJevProtocolV54OrNewer,
   usesTimedAlphaFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
@@ -410,7 +411,34 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
               : {}),
           })
         : []
-    const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }
+    const combinedProposals = [...evaluation.proposals, ...shortProposals]
+    let proposalsForStage2: readonly NativeEntryProposal[] = combinedProposals
+    let rejectionsForStage2 = evaluation.rejections
+    if (composite !== undefined && isJevProtocolV54OrNewer(input.protocol) && combinedProposals.length > 0) {
+      const kept: NativeEntryProposal[] = []
+      const extraRejections: { readonly setup: EntrySetup; readonly reason: ProposalRejection }[] = []
+      for (const proposal of combinedProposals) {
+        const structure = yield* evaluateCompositeProposalStructure(
+          chart,
+          proposal,
+          composite.candidate.priceWindow.expectedBarCount,
+        )
+        if (structure.structurallyValid) {
+          kept.push(proposal)
+        } else if (isLongEntryProposal(proposal)) {
+          extraRejections.push({
+            setup: proposal.source.setup,
+            reason:
+              !structure.stopBeyondStructure || structure.stopTouchedSinceStructure
+                ? ProposalRejection.InvalidPrices
+                : ProposalRejection.IncoherentStructure,
+          })
+        }
+      }
+      proposalsForStage2 = kept
+      rejectionsForStage2 = [...evaluation.rejections, ...extraRejections]
+    }
+    const nativeEvaluation = { ...evaluation, proposals: proposalsForStage2, rejections: rejectionsForStage2 }
     const requestInput = {
       model: input.protocol.model,
       numericalState: input.numericalState,
