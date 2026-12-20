@@ -1,8 +1,15 @@
 # Shared OpenResearch
 
-The cluster runs the unmodified [OpenResearch release](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its dashboard, API and terminal listen on pod loopback. Project files and the native database persist on the `research-workspace` volume. No HTTP gateway, Ingress, Kubernetes credentials or GPU devices are attached to the dashboard.
+The cluster runs the unmodified [OpenResearch release](https://github.com/alphaXiv/OpenResearch) with `orx up`. Its dashboard, API and terminal use the upstream private network mode. Project files and the native database persist on the `research-workspace` volume. No HTTP gateway, Ingress, Kubernetes credentials or GPU devices are attached to the dashboard.
 
-Use the existing Kubernetes connection over Tailscale from the owner's Mac. Leave port 4791 free for the local app. Forward the native dashboard and the internal evidence endpoint in separate terminals.
+The Tailscale LoadBalancer forwards TCP 443 directly to the application on 4791. The existing `tag:private` grant limits connections to the owner. OpenResearch has no dashboard login. Keep the dedicated proxy pod selector and the private tag in place. Use the numeric Tailscale IPv4 address with explicit HTTP over the encrypted tailnet. OpenResearch rejects DNS hostnames.
+
+```sh
+ip=$(kubectl --context galactic-tailscale -n openresearch get svc openresearch-private -o jsonpath='{.status.loadBalancer.ingress[?(@.ip)].ip}')
+printf 'http://%s:443/\n' "$ip"
+```
+
+For local browser features requiring a secure context, use the existing Kubernetes connection over Tailscale from the owner's Mac. Leave port 4791 free for the local app. Forward the native dashboard and the internal evidence endpoint in separate terminals.
 
 ```sh
 kubectl --context galactic-tailscale -n openresearch port-forward --address 127.0.0.1 deployment/openresearch 4792:4791

@@ -43,7 +43,7 @@ def test_dashboard_uses_upstream_server_and_persistent_storage():
     dashboard = containers["dashboard"]
     command = dashboard["command"]
     assert command[:2] == ["orx", "up"]
-    assert command[command.index("--host") + 1] == "127.0.0.1"
+    assert command[command.index("--host") + 1] == "0.0.0.0"
     assert command[command.index("--port") + 1] == "4791"
     volume = next(
         m["name"] for m in dashboard["volumeMounts"] if m["mountPath"] == "/workspace"
@@ -51,3 +51,37 @@ def test_dashboard_uses_upstream_server_and_persistent_storage():
     assert next(v for v in pod["volumes"] if v["name"] == volume)[
         "persistentVolumeClaim"
     ]
+
+
+def test_private_tailnet_service_has_a_single_ingress_source():
+    resources = list(yaml.safe_load_all((ROOT / "workloads.yaml").read_text()))
+    svc = next(r for r in resources if r["metadata"]["name"] == "openresearch-private")
+    assert svc["spec"]["loadBalancerClass"] == "tailscale"
+    assert svc["metadata"]["annotations"]["tailscale.com/tags"] == "tag:private"
+    assert svc["spec"]["allocateLoadBalancerNodePorts"] is False
+    (port,) = svc["spec"]["ports"]
+    assert (port["protocol"], port["port"], port["targetPort"]) == (
+        "TCP",
+        443,
+        "dashboard",
+    )
+    policies = yaml.safe_load_all((ROOT / "access/networkpolicy.yaml").read_text())
+    rules = [
+        rule
+        for policy in policies
+        if policy["spec"]["podSelector"].get("matchLabels", svc["spec"]["selector"])
+        == svc["spec"]["selector"]
+        for rule in policy["spec"].get("ingress", [])
+    ]
+    (rule,) = rules
+    (source,) = rule["from"]
+    assert (
+        source["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+        == "tailscale"
+    )
+    labels = source["podSelector"]["matchLabels"]
+    assert labels["tailscale.com/parent-resource"] == svc["metadata"]["name"]
+    assert labels["tailscale.com/parent-resource-type"] == "svc"
+    assert labels["tailscale.com/parent-resource-ns"] == "openresearch"
+    assert labels["tailscale.com/managed"] == "true"
+    assert rule["ports"] == [{"port": 4791, "protocol": "TCP"}]

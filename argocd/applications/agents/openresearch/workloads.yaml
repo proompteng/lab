@@ -132,7 +132,10 @@ spec:
       containers:
         - name: dashboard
           image: agents-codex-runner
-          command: [orx, up, --no-browser, --host, "127.0.0.1", --port, "4791"]
+          command: [orx, up, --no-browser, --host, "0.0.0.0", --port, "4791"]
+          ports:
+            - name: dashboard
+              containerPort: 4791
           workingDir: /workspace
           env:
             - name: HOME
@@ -163,3 +166,23 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openresearch-private
+  namespace: openresearch
+  annotations:
+    tailscale.com/hostname: openresearch
+    tailscale.com/tags: tag:private
+spec:
+  type: LoadBalancer
+  loadBalancerClass: tailscale
+  allocateLoadBalancerNodePorts: false
+  selector:
+    app.kubernetes.io/name: openresearch
+  ports:
+    - name: dashboard
+      port: 443
+      targetPort: dashboard
+      protocol: TCP

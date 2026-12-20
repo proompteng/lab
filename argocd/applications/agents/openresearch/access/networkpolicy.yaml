@@ -83,3 +83,27 @@ spec:
               app.kubernetes.io/component: gateway
       ports:
         - {port: 8080, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openresearch-private
+  namespace: openresearch
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openresearch
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/managed: "true"
+              tailscale.com/parent-resource: openresearch-private
+              tailscale.com/parent-resource-ns: openresearch
+              tailscale.com/parent-resource-type: svc
+      ports:
+        - {port: 4791, protocol: TCP}
