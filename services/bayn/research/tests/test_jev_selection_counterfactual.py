@@ -1071,7 +1071,8 @@ def test_five_codex_review_regressions() -> None:
     out_missing = replay_policy([cut_missing], ["2026-12-16"], spec_all, {}, SimConfig())
     assert out_missing["complete_net_available"] is False
     assert out_missing["by_stress_bps"]["1"]["complete_net_available"] is False
-    assert out_missing["per_session"][0]["unfillable_counts"] == {"MISSING_ENTRY_BAR": 1}
+    assert out_missing["per_session"][0]["unfillable_counts"] == {}
+    assert out_missing["per_session"][0]["incomplete_pricing_counts"] == {"MISSING_ENTRY_BAR": 1}
 
     # 3. #4990614127: v47 census uses v47 dual-0.70 gate (setup=0.75, stop=0.68 is score_rejected, NOT hidden_gate!)
     p_v47 = _make_proposal(
@@ -1148,3 +1149,528 @@ def test_five_codex_review_regressions() -> None:
     p_supp = replace(p_base, setup="SUPPORT_RECOVERY", proposal_id="0" * 64)
     # Alphabetically BASE_BREAKOUT < SUPPORT_RECOVERY, but proposalId 000.. < fff.. MUST win!
     assert min([p_base, p_supp], key=lambda x: tie_break_key(x, x.scores.composite_rank)).proposal_id == "0" * 64
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-review #83 regressions: TARGET_GAP, OHLC/zero-vol, incomplete-slot lock
+# ---------------------------------------------------------------------------
+
+
+def test_post_entry_open_through_target_precedes_stop_and_frees_slot_both_sides() -> None:
+    from bayn_research.jev.selection_counterfactual import PolicySpec
+
+    spec_all = PolicySpec("all", "all", lambda _x: True, lambda x: tie_break_key(x, x.scores.composite_rank))
+
+    # LONG: entry=100, target=102, stop=99, stop_limit=98.95
+    # Post-entry bar O=103, H=104, L=98, C=100 -> already opened above target 102 -> TARGET_GAP at 103
+    p_long = _make_proposal(
+        decided="2026-12-16T15:00:05.000Z",
+        symbol="AAPL",
+        side="LONG",
+        entry=100.00,
+        stop=99.00,
+        stop_limit=98.95,
+        target=102.00,
+        shares=100,
+    )
+    p_long_next = _make_proposal(
+        decided="2026-12-16T15:02:05.000Z",
+        symbol="NVDA",
+        side="LONG",
+        entry=100.00,
+        stop=99.00,
+        stop_limit=98.95,
+        target=102.00,
+        shares=100,
+    )
+    m = p_long.entry_min  # 15:01
+    bars_long = {
+        ("AAPL", m): _make_bar("AAPL", m, 100.00, 100.50, 99.80, 100.20),
+        ("AAPL", m + 1): _make_bar("AAPL", m + 1, 103.00, 104.00, 98.00, 100.00),  # 15:02 open >= target
+        ("NVDA", p_long_next.entry_min): _make_bar("NVDA", p_long_next.entry_min, 100.00, 100.20, 99.90, 100.10),
+        ("NVDA", p_long_next.entry_min + 1): _make_bar(
+            "NVDA", p_long_next.entry_min + 1, 100.10, 102.10, 100.00, 102.05
+        ),
+    }
+    res_l = simulate_proposal(p_long, bars_long, SimConfig())
+    assert res_l.status == "FILLED"
+    assert res_l.exit_reason == "TARGET_GAP"
+    assert res_l.exit_price_micros == 103_000_000
+    assert res_l.gross_micros == 300_000_000  # +$300.00
+    assert res_l.exit_min == m + 1
+
+    cuts_long = [
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_long.decided,
+            p_long.decided_min,
+            p_long.entry_min,
+            p_long.closes_min,
+            (),
+            (p_long,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_long_next.decided,
+            p_long_next.decided_min,
+            p_long_next.entry_min,
+            p_long_next.closes_min,
+            (),
+            (p_long_next,),
+        ),
+    ]
+    out_l = replay_policy(cuts_long, ["2026-12-16"], spec_all, bars_long, SimConfig())
+    assert out_l["slot_occupied_skips"] == 0
+    assert out_l["trades_filled"] == 2
+    assert out_l["exit_reasons"]["TARGET_GAP"] == 1
+
+    # Symmetric SHORT: entry=100, target=98, stop=101, stop_limit=101.05
+    # Post-entry bar O=97, H=102, L=96, C=100 -> already opened below target 98 -> TARGET_GAP at 97
+    p_short = _make_proposal(
+        decided="2026-12-16T15:00:05.000Z",
+        symbol="AAPL",
+        side="SHORT",
+        entry=100.00,
+        stop=101.00,
+        stop_limit=101.05,
+        target=98.00,
+        shares=100,
+    )
+    p_short_next = _make_proposal(
+        decided="2026-12-16T15:02:05.000Z",
+        symbol="NVDA",
+        side="SHORT",
+        entry=100.00,
+        stop=101.00,
+        stop_limit=101.05,
+        target=98.00,
+        shares=100,
+    )
+    bars_short = {
+        ("AAPL", m): _make_bar("AAPL", m, 100.00, 100.20, 99.50, 99.80),
+        ("AAPL", m + 1): _make_bar("AAPL", m + 1, 97.00, 102.00, 96.00, 100.00),  # 15:02 open <= target
+        ("NVDA", p_short_next.entry_min): _make_bar("NVDA", p_short_next.entry_min, 100.00, 100.10, 99.80, 99.90),
+        ("NVDA", p_short_next.entry_min + 1): _make_bar(
+            "NVDA", p_short_next.entry_min + 1, 99.90, 100.00, 97.90, 97.95
+        ),
+    }
+    res_s = simulate_proposal(p_short, bars_short, SimConfig())
+    assert res_s.status == "FILLED"
+    assert res_s.exit_reason == "TARGET_GAP"
+    assert res_s.exit_price_micros == 97_000_000
+    assert res_s.gross_micros == 300_000_000  # +$300.00
+    assert res_s.exit_min == m + 1
+
+    cuts_short = [
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_short.decided,
+            p_short.decided_min,
+            p_short.entry_min,
+            p_short.closes_min,
+            (),
+            (p_short,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            p_short_next.decided,
+            p_short_next.decided_min,
+            p_short_next.entry_min,
+            p_short_next.closes_min,
+            (),
+            (p_short_next,),
+        ),
+    ]
+    out_s = replay_policy(cuts_short, ["2026-12-16"], spec_all, bars_short, SimConfig())
+    assert out_s["slot_occupied_skips"] == 0
+    assert out_s["trades_filled"] == 2
+    assert out_s["exit_reasons"]["TARGET_GAP"] == 1
+
+    # Contrast: open strictly inside (stop, target) touching both -> conservative STOP, slot NOT free at exit_min:05
+    bars_amb_long = {
+        ("AAPL", m): _make_bar("AAPL", m, 100.00, 100.50, 99.80, 100.20),
+        ("AAPL", m + 1): _make_bar("AAPL", m + 1, 100.00, 104.00, 98.00, 100.00),
+        ("NVDA", p_long_next.entry_min): _make_bar("NVDA", p_long_next.entry_min, 100.00, 100.20, 99.90, 100.10),
+        ("NVDA", p_long_next.entry_min + 1): _make_bar(
+            "NVDA", p_long_next.entry_min + 1, 100.10, 102.10, 100.00, 102.05
+        ),
+    }
+    res_al = simulate_proposal(p_long, bars_amb_long, SimConfig())
+    assert res_al.exit_reason == "STOP"
+    out_al = replay_policy(cuts_long, ["2026-12-16"], spec_all, bars_amb_long, SimConfig())
+    assert out_al["slot_occupied_skips"] == 1
+    assert out_al["trades_filled"] == 1
+
+    bars_amb_short = {
+        ("AAPL", m): _make_bar("AAPL", m, 100.00, 100.20, 99.50, 99.80),
+        ("AAPL", m + 1): _make_bar("AAPL", m + 1, 100.00, 102.00, 96.00, 100.00),
+        ("NVDA", p_short_next.entry_min): _make_bar("NVDA", p_short_next.entry_min, 100.00, 100.10, 99.80, 99.90),
+        ("NVDA", p_short_next.entry_min + 1): _make_bar(
+            "NVDA", p_short_next.entry_min + 1, 99.90, 100.00, 97.90, 97.95
+        ),
+    }
+    res_as = simulate_proposal(p_short, bars_amb_short, SimConfig())
+    assert res_as.exit_reason == "STOP"
+    out_as = replay_policy(cuts_short, ["2026-12-16"], spec_all, bars_amb_short, SimConfig())
+    assert out_as["slot_occupied_skips"] == 1
+    assert out_as["trades_filled"] == 1
+
+
+def test_malformed_ohlc_and_zero_volume_hold_exit_rejected(tmp_path: Path) -> None:
+    from bayn_research.jev.selection_counterfactual import PolicySpec
+
+    m = _min_of("2026-12-16T15:01:00Z")
+    # Bar.__post_init__ rejects malformed OHLC bounds, non-positive prices, negative & bool volume
+    for bad_kwargs in (
+        {"open_micros": 105_000_000, "high_micros": 104_000_000, "low_micros": 99_000_000, "close_micros": 100_000_000},
+        {"open_micros": 98_000_000, "high_micros": 104_000_000, "low_micros": 99_000_000, "close_micros": 100_000_000},
+        {"open_micros": 100_000_000, "high_micros": 104_000_000, "low_micros": 99_000_000, "close_micros": 105_000_000},
+        {"open_micros": 100_000_000, "high_micros": 104_000_000, "low_micros": 99_000_000, "close_micros": 98_000_000},
+        {"open_micros": 100_000_000, "high_micros": 98_000_000, "low_micros": 102_000_000, "close_micros": 100_000_000},
+        {"open_micros": 0, "high_micros": 104_000_000, "low_micros": 99_000_000, "close_micros": 100_000_000},
+        {
+            "open_micros": 100_000_000,
+            "high_micros": 104_000_000,
+            "low_micros": 99_000_000,
+            "close_micros": 100_000_000,
+            "volume": -1,
+        },
+        {
+            "open_micros": 100_000_000,
+            "high_micros": 104_000_000,
+            "low_micros": 99_000_000,
+            "close_micros": 100_000_000,
+            "volume": True,
+        },
+    ):
+        with pytest.raises(ValueError, match="Malformed OHLCV"):
+            Bar(
+                symbol="AAPL",
+                minute=m,
+                volume=bad_kwargs.get("volume", 100),
+                open_micros=bad_kwargs["open_micros"],
+                high_micros=bad_kwargs["high_micros"],
+                low_micros=bad_kwargs["low_micros"],
+                close_micros=bad_kwargs["close_micros"],
+            )
+
+    # load_ohlcv rejects malformed OHLC and boolean/negative volume
+    for idx, row in enumerate(
+        (
+            {
+                "symbol": "AAPL",
+                "at": "2026-12-16T15:01:00Z",
+                "open": 105,
+                "high": 104,
+                "low": 99,
+                "close": 100,
+                "volume": 10,
+            },
+            {
+                "symbol": "AAPL",
+                "at": "2026-12-16T15:01:00Z",
+                "open": 100,
+                "high": 104,
+                "low": 99,
+                "close": 98,
+                "volume": 10,
+            },
+            {
+                "symbol": "AAPL",
+                "at": "2026-12-16T15:01:00Z",
+                "open": 100,
+                "high": 104,
+                "low": 99,
+                "close": 100,
+                "volume": True,
+            },
+            {
+                "symbol": "AAPL",
+                "at": "2026-12-16T15:01:00Z",
+                "open": 100,
+                "high": 104,
+                "low": 99,
+                "close": 100,
+                "volume": -5,
+            },
+        )
+    ):
+        p = tmp_path / f"bad_ohlcv_{idx}.json"
+        p.write_text(json.dumps([row]), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_ohlcv(p)
+
+    spec_all = PolicySpec("all", "all", lambda _x: True, lambda x: tie_break_key(x, x.scores.composite_rank))
+    p1 = _make_proposal(decided="2026-12-16T15:00:05.000Z", symbol="AAPL", max_hold=2, target=102.00, stop=99.00)
+    p2 = _make_proposal(decided="2026-12-16T15:05:05.000Z", symbol="NVDA", max_hold=2, target=100.50, stop=99.00)
+    cuts = [
+        Cut(PROTOCOL_V49, "2026-12-16", p1.decided, p1.decided_min, p1.entry_min, p1.closes_min, (), (p1,)),
+        Cut(PROTOCOL_V49, "2026-12-16", p2.decided, p2.decided_min, p2.entry_min, p2.closes_min, (), (p2,)),
+    ]
+
+    # Zero-volume entry bar -> distinct unfillable INSUFFICIENT_VOLUME, session stays complete, p2 fills
+    bars_zentry = {
+        ("AAPL", p1.entry_min): _make_bar("AAPL", p1.entry_min, 100.00, 100.10, 99.90, 100.05, vol=0),
+        ("NVDA", p2.entry_min): _make_bar("NVDA", p2.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("NVDA", p2.entry_min + 1): _make_bar("NVDA", p2.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+    }
+    assert simulate_proposal(p1, bars_zentry, SimConfig()).status == "INSUFFICIENT_VOLUME"
+    out_ze = replay_policy(cuts, ["2026-12-16"], spec_all, bars_zentry, SimConfig())
+    assert out_ze["complete_net_available"] is True
+    assert out_ze["unfillable_counts"] == {"INSUFFICIENT_VOLUME": 1}
+    assert out_ze["incomplete_pricing_counts"] == {}
+    assert out_ze["unknown_slot_skips"] == 0
+    assert out_ze["trades_filled"] == 1
+
+    # Zero-volume hold bar (even crossing target/stop) -> UNPRICED_ZERO_VOLUME_BAR, locks slot
+    bars_zhold = {
+        ("AAPL", p1.entry_min): _make_bar("AAPL", p1.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("AAPL", p1.entry_min + 1): _make_bar("AAPL", p1.entry_min + 1, 103.00, 104.00, 98.00, 100.00, vol=0),
+        ("NVDA", p2.entry_min): _make_bar("NVDA", p2.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("NVDA", p2.entry_min + 1): _make_bar("NVDA", p2.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+    }
+    assert simulate_proposal(p1, bars_zhold, SimConfig()).status == "UNPRICED_ZERO_VOLUME_BAR"
+    out_zh = replay_policy(cuts, ["2026-12-16"], spec_all, bars_zhold, SimConfig())
+    assert out_zh["complete_net_available"] is False
+    assert out_zh["unfillable_counts"] == {}
+    assert out_zh["incomplete_pricing_counts"] == {"UNPRICED_ZERO_VOLUME_BAR": 1}
+    assert out_zh["unknown_slot_skips"] == 1
+    assert out_zh["trades_filled"] == 0
+
+    # Zero-volume MAX_HOLD exit bar -> UNPRICED_ZERO_VOLUME_BAR, locks slot
+    bars_zexit = {
+        ("AAPL", p1.entry_min): _make_bar("AAPL", p1.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("AAPL", p1.entry_min + 1): _make_bar("AAPL", p1.entry_min + 1, 100.05, 100.20, 99.95, 100.10),
+        ("AAPL", p1.entry_min + 2): _make_bar("AAPL", p1.entry_min + 2, 100.10, 100.20, 100.00, 100.15, vol=0),
+        ("NVDA", p2.entry_min): _make_bar("NVDA", p2.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("NVDA", p2.entry_min + 1): _make_bar("NVDA", p2.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+    }
+    assert simulate_proposal(p1, bars_zexit, SimConfig()).status == "UNPRICED_ZERO_VOLUME_BAR"
+    out_zx = replay_policy(cuts, ["2026-12-16"], spec_all, bars_zexit, SimConfig())
+    assert out_zx["complete_net_available"] is False
+    assert out_zx["incomplete_pricing_counts"] == {"UNPRICED_ZERO_VOLUME_BAR": 1}
+    assert out_zx["unknown_slot_skips"] == 1
+    assert out_zx["trades_filled"] == 0
+
+
+def test_incomplete_pricing_locks_slot_across_policy_and_calibration_keeping_unfillable_distinct() -> None:
+    from bayn_research.jev.selection_counterfactual import (
+        UNKNOWN_SLOT_STATUS,
+        ObservedTape,
+        ObservedTrip,
+        PolicySpec,
+        reconcile_observed_tape,
+    )
+
+    spec_all = PolicySpec("all", "all", lambda _x: True, lambda x: tie_break_key(x, x.scores.composite_rank))
+    sessions = ["2026-12-16", "2026-12-17"]
+
+    s1_p1 = _make_proposal(
+        session="2026-12-16",
+        decided="2026-12-16T15:00:05.000Z",
+        symbol="AAPL",
+        selected_row=True,
+        max_hold=2,
+        target=102.00,
+        stop=99.00,
+    )
+    s1_p2 = _make_proposal(
+        session="2026-12-16",
+        decided="2026-12-16T15:10:05.000Z",
+        symbol="NVDA",
+        selected_row=True,
+        max_hold=2,
+        target=100.50,
+        stop=99.00,
+    )
+    s2_p1 = _make_proposal(
+        session="2026-12-17",
+        decided="2026-12-17T15:00:05.000Z",
+        symbol="MSFT",
+        selected_row=True,
+        max_hold=2,
+        target=100.50,
+        stop=99.00,
+    )
+    cuts = [
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            s1_p1.decided,
+            s1_p1.decided_min,
+            s1_p1.entry_min,
+            s1_p1.closes_min,
+            (),
+            (s1_p1,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-16",
+            s1_p2.decided,
+            s1_p2.decided_min,
+            s1_p2.entry_min,
+            s1_p2.closes_min,
+            (),
+            (s1_p2,),
+        ),
+        Cut(
+            PROTOCOL_V49,
+            "2026-12-17",
+            s2_p1.decided,
+            s2_p1.decided_min,
+            s2_p1.entry_min,
+            s2_p1.closes_min,
+            (),
+            (s2_p1,),
+        ),
+    ]
+
+    valid_tail = {
+        ("NVDA", s1_p2.entry_min): _make_bar("NVDA", s1_p2.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("NVDA", s1_p2.entry_min + 1): _make_bar("NVDA", s1_p2.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+        ("MSFT", s2_p1.entry_min): _make_bar("MSFT", s2_p1.entry_min, 100.00, 100.10, 99.90, 100.05),
+        ("MSFT", s2_p1.entry_min + 1): _make_bar("MSFT", s2_p1.entry_min + 1, 100.05, 100.60, 100.00, 100.55),
+    }
+
+    for mode, bars, expected_status in (
+        ("missing_entry", dict(valid_tail), "MISSING_ENTRY_BAR"),
+        (
+            "missing_hold",
+            {
+                **valid_tail,
+                ("AAPL", s1_p1.entry_min): _make_bar("AAPL", s1_p1.entry_min, 100.00, 100.10, 99.90, 100.05),
+                # s1_p1.entry_min + 1 intentionally missing
+            },
+            "UNPRICED_MISSING_BAR",
+        ),
+    ):
+        out = replay_policy(cuts, sessions, spec_all, bars, SimConfig())
+        s1_out, s2_out = out["per_session"]
+        assert s1_out["complete_net_available"] is False, mode
+        assert s1_out["gross_usd"] is None
+        assert s1_out["reg_fees_usd"] is None
+        assert s1_out["turnover_usd"] is None
+        assert s1_out["net_usd_by_stress_bps"]["1"] is None
+        assert s1_out["trades_filled"] == 0
+        assert s1_out["unknown_slot_skips"] == 1
+        assert s1_out["slot_occupied_skips"] == 0
+        assert s1_out["unfillable_counts"] == {}
+        assert s1_out["incomplete_pricing_counts"] == {expected_status: 1}
+
+        # Session 2 remains isolated and complete
+        assert s2_out["complete_net_available"] is True
+        assert s2_out["trades_filled"] == 1
+        assert s2_out["net_usd_by_stress_bps"]["1"] is not None
+
+        assert out["complete_net_available"] is False
+        assert out["gross_usd"] is None
+        assert out["reg_fees_usd"] is None
+        assert out["turnover_usd"] is None
+        assert out["unknown_slot_skips"] == 1
+
+        # Oracle also fails closed on incomplete session while isolating complete session
+        ora = weighted_interval_oracle([s1_p1, s1_p2, s2_p1], sessions, bars, SimConfig())
+        assert ora["complete_net_available"] is False
+        assert ora["total_net_1bp_usd"] is None
+        assert ora["per_session"][0]["complete_net_available"] is False
+        assert ora["per_session"][0]["net_1bp_usd"] is None
+        assert ora["per_session"][1]["complete_net_available"] is True
+        assert ora["per_session"][1]["net_1bp_usd"] is not None
+
+        # Same slot lock and incomplete session totals inside reconcile_observed_tape
+        obs = ObservedTape(
+            sha256="a" * 64,
+            protocol=PROTOCOL_V49,
+            fees_micros_by_day={"2026-12-16": 200_000, "2026-12-17": 100_000},
+            trips=(
+                ObservedTrip(
+                    symbol="AAPL",
+                    side="LONG",
+                    session="2026-12-16",
+                    decided=s1_p1.decided,
+                    placed="2026-12-16T15:00:06.000Z",
+                    first_fill_at="2026-12-16T15:01:02.000Z",
+                    last_entry_at="2026-12-16T15:01:02.000Z",
+                    first_exit_at="2026-12-16T15:02:02.000Z",
+                    last_exit_at="2026-12-16T15:02:02.000Z",
+                    shares=100,
+                    entry_micros=10_000_000_000,
+                    exit_micros=10_020_000_000,
+                    plan_reward_micros=200_000_000,
+                    plan_risk_micros=100_000_000,
+                ),
+                ObservedTrip(
+                    symbol="NVDA",
+                    side="LONG",
+                    session="2026-12-16",
+                    decided=s1_p2.decided,
+                    placed="2026-12-16T15:10:06.000Z",
+                    first_fill_at="2026-12-16T15:11:02.000Z",
+                    last_entry_at="2026-12-16T15:11:02.000Z",
+                    first_exit_at="2026-12-16T15:12:02.000Z",
+                    last_exit_at="2026-12-16T15:12:02.000Z",
+                    shares=100,
+                    entry_micros=10_000_000_000,
+                    exit_micros=10_050_000_000,
+                    plan_reward_micros=50_000_000,
+                    plan_risk_micros=100_000_000,
+                ),
+                ObservedTrip(
+                    symbol="MSFT",
+                    side="LONG",
+                    session="2026-12-17",
+                    decided=s2_p1.decided,
+                    placed="2026-12-17T15:00:06.000Z",
+                    first_fill_at="2026-12-17T15:01:02.000Z",
+                    last_entry_at="2026-12-17T15:01:02.000Z",
+                    first_exit_at="2026-12-17T15:02:02.000Z",
+                    last_exit_at="2026-12-17T15:02:02.000Z",
+                    shares=100,
+                    entry_micros=10_000_000_000,
+                    exit_micros=10_050_000_000,
+                    plan_reward_micros=50_000_000,
+                    plan_risk_micros=100_000_000,
+                ),
+            ),
+        )
+        cal = reconcile_observed_tape(obs, cuts, sessions, bars, SimConfig(), {"actual_recorded": out})
+        dd1, dd2 = cal["daily_divergence"]
+        assert dd1["sim_complete_net_available"] is False
+        assert dd1["sim_gross_usd"] is None
+        assert dd1["gross_gap_usd"] is None
+        assert dd1["sim_net1bp_usd"] is None
+        assert dd1["net1bp_gap_usd"] is None
+        assert dd1["observed_gross_usd"] == 70.0
+        assert dd2["sim_complete_net_available"] is True
+        assert dd2["sim_gross_usd"] == 50.0
+        assert dd2["gross_gap_usd"] == 0.0
+
+        hl = cal["proxy_vs_observed_headline"]
+        assert hl["sim_complete_net_available"] is False
+        assert hl["exact_identity_verified"] is False
+        assert hl["unknown_slot_skips"] == 1
+        assert hl["incomplete_pricing_counts"] == {expected_status: 1}
+        assert hl["sim_gross_usd"] is None
+        assert hl["sim_net1bp_usd"] is None
+        assert hl["obs_gross_usd"] == 120.0
+        assert cal["unmatched_breakdown"]["observed_only_by_sim_status"] == {
+            expected_status: 1,
+            UNKNOWN_SLOT_STATUS: 1,
+        }
+
+    # Contrast: known UNFILLABLE entry does NOT lock the slot or mark the session incomplete
+    bars_unfillable = {
+        **valid_tail,
+        ("AAPL", s1_p1.entry_min): _make_bar("AAPL", s1_p1.entry_min, 101.00, 101.50, 100.50, 101.20),
+    }
+    out_unf = replay_policy(cuts, sessions, spec_all, bars_unfillable, SimConfig())
+    assert out_unf["complete_net_available"] is True
+    assert out_unf["per_session"][0]["unfillable_counts"] == {"UNFILLABLE": 1}
+    assert out_unf["per_session"][0]["incomplete_pricing_counts"] == {}
+    assert out_unf["per_session"][0]["unknown_slot_skips"] == 0
+    assert out_unf["per_session"][0]["trades_filled"] == 1
+    assert out_unf["trades_filled"] == 2

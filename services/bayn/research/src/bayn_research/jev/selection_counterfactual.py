@@ -259,6 +259,23 @@ class Bar:
     close_micros: int
     volume: int
 
+    def __post_init__(self) -> None:
+        if isinstance(self.volume, bool) or not isinstance(self.volume, int) or self.volume < 0:
+            raise ValueError(f"Malformed OHLCV volume for {self.symbol} at minute {self.minute}: {self.volume!r}")
+        if min(self.open_micros, self.high_micros, self.low_micros, self.close_micros) <= 0:
+            raise ValueError(f"Malformed OHLCV non-positive price for {self.symbol} at minute {self.minute}")
+        if (
+            self.low_micros > self.high_micros
+            or self.open_micros < self.low_micros
+            or self.open_micros > self.high_micros
+            or self.close_micros < self.low_micros
+            or self.close_micros > self.high_micros
+        ):
+            raise ValueError(
+                f"Malformed OHLCV bounds for {self.symbol} at minute {self.minute}: "
+                f"O={self.open_micros} H={self.high_micros} L={self.low_micros} C={self.close_micros}"
+            )
+
 
 @dataclass(frozen=True)
 class ProposalScores:
@@ -442,9 +459,9 @@ def load_ohlcv(path: Path, expected_sha256: str | None = None) -> tuple[str, dic
         h = decimal_to_micros_exact(row["high"], "high")
         lo = decimal_to_micros_exact(row["low"], "low")
         c = decimal_to_micros_exact(row["close"], "close")
-        vol = int(row["volume"])
-        if min(o, h, lo, c) <= 0 or lo > h or vol < 0:
-            raise ValueError(f"Invalid OHLCV values for {sym} at {row['at']}")
+        vol = _require_nonneg_int(row["volume"], f"volume for {sym} at {row['at']}")
+        if min(o, h, lo, c) <= 0 or lo > h or o < lo or o > h or c < lo or c > h:
+            raise ValueError(f"Malformed OHLCV values for {sym} at {row['at']}")
         bars[key] = Bar(symbol=sym, minute=m, open_micros=o, high_micros=h, low_micros=lo, close_micros=c, volume=vol)
         symbols_set.add(sym)
     return digest, bars, sorted(symbols_set)
@@ -800,7 +817,7 @@ def simulate_proposal(
     entry_bar = bars.get((proposal.symbol, m_entry))
     if entry_bar is None:
         return TradeResult(status="MISSING_ENTRY_BAR", proposal=proposal)
-    if entry_bar.volume < proposal.shares:
+    if entry_bar.volume <= 0 or entry_bar.volume < proposal.shares:
         return TradeResult(status="INSUFFICIENT_VOLUME", proposal=proposal)
 
     limit = proposal.entry_limit_micros
@@ -838,6 +855,8 @@ def simulate_proposal(
         if bar is None:
             return TradeResult(status="UNPRICED_MISSING_BAR", proposal=proposal)
         is_entry_bar = m == m_entry
+        if not is_entry_bar and bar.volume <= 0:
+            return TradeResult(status="UNPRICED_ZERO_VOLUME_BAR", proposal=proposal)
 
         if m == m_max_exit:
             exit_px = bar.open_micros
@@ -853,19 +872,25 @@ def simulate_proposal(
                 exit_min = m
                 exit_reason = "BE30_STOP_GAP" if be30_armed else "STOP_GAP"
                 break
-            # 2. Intrabar stop BEFORE target (conservative ambiguous fill; also active on entry bar)
+            # 2. Post-entry open already at/above resting target precedes any later intrabar stop touch
+            if not is_entry_bar and bar.open_micros >= proposal.target_micros:
+                exit_px = bar.open_micros
+                exit_min = m
+                exit_reason = "TARGET_GAP"
+                break
+            # 3. Intrabar stop BEFORE target (conservative ambiguous fill; also active on entry bar)
             if bar.low_micros <= cur_stop:
                 exit_px = _stop_exit_price(bar, "LONG", cur_stop, cur_stop_limit, cfg.stop_fill_mode)
                 exit_min = m
                 exit_reason = "BE30_STOP" if be30_armed else "STOP"
                 break
-            # 3. Target NEVER credited on entry bar
+            # 4. Target NEVER credited on entry bar
             if not is_entry_bar and bar.high_micros >= proposal.target_micros:
-                exit_px = max(bar.open_micros, proposal.target_micros)
+                exit_px = proposal.target_micros
                 exit_min = m
                 exit_reason = "TARGET"
                 break
-            # 4. Causal BE30 ratchet arms ONLY after a completed full post-fill bar
+            # 5. Causal BE30 ratchet arms ONLY after a completed full post-fill bar
             if cfg.use_be30 and not is_entry_bar and not be30_armed:
                 trigger = ceil_div(fill_px * (BPS_SCALE + BE30_TRIGGER_BPS), BPS_SCALE)
                 if bar.high_micros >= trigger:
@@ -878,13 +903,18 @@ def simulate_proposal(
                 exit_min = m
                 exit_reason = "BE30_STOP_GAP" if be30_armed else "STOP_GAP"
                 break
+            if not is_entry_bar and bar.open_micros <= proposal.target_micros:
+                exit_px = bar.open_micros
+                exit_min = m
+                exit_reason = "TARGET_GAP"
+                break
             if bar.high_micros >= cur_stop:
                 exit_px = _stop_exit_price(bar, "SHORT", cur_stop, cur_stop_limit, cfg.stop_fill_mode)
                 exit_min = m
                 exit_reason = "BE30_STOP" if be30_armed else "STOP"
                 break
             if not is_entry_bar and bar.low_micros <= proposal.target_micros:
-                exit_px = min(bar.open_micros, proposal.target_micros)
+                exit_px = proposal.target_micros
                 exit_min = m
                 exit_reason = "TARGET"
                 break
@@ -1107,17 +1137,19 @@ def _breakeven_bps(net0_micros: int, turnover_micros: int) -> float | None:
     return round((net0_micros * BPS_SCALE) / turnover_micros, 3)
 
 
-INCOMPLETE_PRICING_STATUSES = frozenset({"UNPRICED_MISSING_BAR", "MISSING_ENTRY_BAR"})
-OPEN_EXIT_REASONS = frozenset({"MAX_HOLD", "FLATTEN_CLOSE", "STOP_GAP", "BE30_STOP_GAP"})
+INCOMPLETE_PRICING_STATUSES = frozenset({"UNPRICED_MISSING_BAR", "MISSING_ENTRY_BAR", "UNPRICED_ZERO_VOLUME_BAR"})
+UNKNOWN_SLOT_STATUS = "UNKNOWN_SLOT_AFTER_INCOMPLETE_PRICING"
+OPEN_EXIT_REASONS = frozenset({"MAX_HOLD", "FLATTEN_CLOSE", "STOP_GAP", "BE30_STOP_GAP", "TARGET_GAP"})
 
 
 def _slot_free_decided_min(exit_min: int, exit_reason: str) -> int:
     """Earliest cut.decided_min at which a capital slot exit is causally known.
 
-    Open-boundary exits (MAX_HOLD, FLATTEN_CLOSE, STOP_GAP, BE30_STOP_GAP) occur at
-    ``exit_min:00`` so a cut decided inside ``exit_min`` (e.g., ``exit_min:05``) knows
-    the slot is free. Intrabar exits (STOP, BE30_STOP, TARGET) have unknown sub-minute
-    timing and only become causally known once bar ``exit_min`` completes (``exit_min + 1``).
+    Open-boundary exits (MAX_HOLD, FLATTEN_CLOSE, STOP_GAP, BE30_STOP_GAP, TARGET_GAP)
+    occur at ``exit_min:00`` so a cut decided inside ``exit_min`` (e.g., ``exit_min:05``)
+    knows the slot is free. Intrabar exits (STOP, BE30_STOP, TARGET) have unknown
+    sub-minute timing and only become causally known once bar ``exit_min`` completes
+    (``exit_min + 1``).
     """
     return exit_min if exit_reason in OPEN_EXIT_REASONS else exit_min + 1
 
@@ -1139,20 +1171,29 @@ def replay_policy(
     all_trades: list[TradeResult] = []
     unpriced_exits = 0
     total_slot_occupied = 0
+    total_unknown_slot = 0
     total_cooldown_blocked = 0
     total_unfillable: collections.Counter[str] = collections.Counter()
+    total_incomplete: collections.Counter[str] = collections.Counter()
     exit_reasons: collections.Counter[str] = collections.Counter()
 
     for sess in sessions:
         slot_free_decided_min = -1
+        slot_state_unknown = False
         cooldown_until: dict[tuple[str, str], int] = {}
         trades: list[TradeResult] = []
         sess_slot_occupied = 0
+        sess_unknown_slot = 0
         sess_cooldown_blocked = 0
         sess_unfill: collections.Counter[str] = collections.Counter()
+        sess_incomplete: collections.Counter[str] = collections.Counter()
         sess_unpriced = 0
 
         for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
+            if slot_state_unknown:
+                if any(policy.predicate(p) for p in cut.proposals):
+                    sess_unknown_slot += 1
+                continue
             if cut.decided_min < slot_free_decided_min:
                 if any(policy.predicate(p) for p in cut.proposals):
                     sess_slot_occupied += 1
@@ -1182,15 +1223,18 @@ def replay_policy(
                     cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
                     cooldown_until[(chosen.symbol, chosen.side)] = cd_start + cfg.post_stop_cooldown_minutes
             elif res.status in INCOMPLETE_PRICING_STATUSES:
+                slot_state_unknown = True
                 sess_unpriced += 1
                 unpriced_exits += 1
-                sess_unfill[res.status] += 1
+                sess_incomplete[res.status] += 1
             else:
                 sess_unfill[res.status] += 1
 
         total_slot_occupied += sess_slot_occupied
+        total_unknown_slot += sess_unknown_slot
         total_cooldown_blocked += sess_cooldown_blocked
         total_unfillable.update(sess_unfill)
+        total_incomplete.update(sess_incomplete)
 
         gross = sum(t.gross_micros for t in trades if t.gross_micros is not None)
         turnover = sum(t.turnover_micros for t in trades if t.turnover_micros is not None)
@@ -1214,16 +1258,18 @@ def replay_policy(
                 "wins": sum(1 for t in trades if (t.gross_micros or 0) > 0),
                 "losses": sum(1 for t in trades if (t.gross_micros or 0) < 0),
                 "unfillable_counts": dict(sess_unfill),
+                "incomplete_pricing_counts": dict(sess_incomplete),
                 "slot_occupied_skips": sess_slot_occupied,
+                "unknown_slot_skips": sess_unknown_slot,
                 "cooldown_skips": sess_cooldown_blocked,
                 "stop_limit_gap_through_count": sum(1 for t in trades if t.stop_limit_breached_gap),
                 "gross_micros": gross if complete else None,
                 "gross_usd": micros_to_usd(gross) if complete else None,
-                "reg_fees_micros": fees["total_micros"],
-                "reg_fees_usd": micros_to_usd(fees["total_micros"]),
-                "fee_breakdown_micros": fees,
-                "turnover_micros": turnover,
-                "turnover_usd": micros_to_usd(turnover),
+                "reg_fees_micros": fees["total_micros"] if complete else None,
+                "reg_fees_usd": micros_to_usd(fees["total_micros"]) if complete else None,
+                "fee_breakdown_micros": fees if complete else None,
+                "turnover_micros": turnover if complete else None,
+                "turnover_usd": micros_to_usd(turnover) if complete else None,
                 "net_micros_by_stress_bps": net_by_bps,
                 "net_usd_by_stress_bps": {k: micros_to_usd(v) for k, v in net_by_bps.items()},
                 "complete_net_available": complete,
@@ -1238,7 +1284,7 @@ def replay_policy(
     losses = sum(1 for t in all_trades if (t.gross_micros or 0) < 0)
     total_gross = sum(t.gross_micros for t in all_trades if t.gross_micros is not None)
     total_turnover = sum(t.turnover_micros for t in all_trades if t.turnover_micros is not None)
-    total_reg_fees = sum(s["reg_fees_micros"] for s in per_session)
+    total_reg_fees = sum(s["reg_fees_micros"] for s in per_session) if complete_all else None
 
     # Single-trade approximate net1bp for delete-best-trade concentration check
     trade_net1_list = [
@@ -1297,15 +1343,18 @@ def replay_policy(
         "win_rate": round(wins / n_trades, 4) if n_trades else None,
         "unfillable_counts": dict(total_unfillable),
         "unfillable_total": sum(total_unfillable.values()),
+        "incomplete_pricing_counts": dict(total_incomplete),
+        "incomplete_pricing_total": sum(total_incomplete.values()),
         "slot_occupied_skips": total_slot_occupied,
+        "unknown_slot_skips": total_unknown_slot,
         "cooldown_skips": total_cooldown_blocked,
         "stop_limit_gap_through_count": sum(1 for t in all_trades if t.stop_limit_breached_gap),
         "exit_reasons": dict(exit_reasons),
         "gross_usd": micros_to_usd(total_gross) if complete_all else None,
-        "reg_fees_usd": micros_to_usd(total_reg_fees),
-        "turnover_usd": micros_to_usd(total_turnover),
+        "reg_fees_usd": micros_to_usd(total_reg_fees) if complete_all else None,
+        "turnover_usd": micros_to_usd(total_turnover) if complete_all else None,
         "cost_breakeven_bps_per_side": _breakeven_bps(net0_total, total_turnover) if net0_total is not None else None,
-        "best_trade_net1bp_usd": micros_to_usd(best_trade_net1),
+        "best_trade_net1bp_usd": micros_to_usd(best_trade_net1) if complete_all else None,
         "delete_best_trade_net1bp_usd": delete_best_trade_net1,
         "by_stress_bps": by_stress,
         "per_session": per_session,
@@ -1413,11 +1462,19 @@ def weighted_interval_oracle(
     out_sessions: list[dict[str, Any]] = []
     for sess in sessions:
         filled = by_sess[sess]
+        sess_complete = incomplete_by_sess[sess] == 0
         sess_res: dict[str, Any] = {
             "session": sess,
             "fillable_proposals": len(filled),
             "incomplete_pricing_proposals": incomplete_by_sess[sess],
+            "complete_net_available": sess_complete,
         }
+        if not sess_complete:
+            for bps in (0, 1):
+                sess_res[f"net_{bps}bp_usd"] = None
+                sess_res[f"net_{bps}bp_trades"] = None
+            out_sessions.append(sess_res)
+            continue
         for bps in (0, 1):
             scored: list[tuple[int, int, int, TradeResult]] = []
             for t in filled:
@@ -1448,21 +1505,28 @@ def weighted_interval_oracle(
             sess_res[f"net_{bps}bp_trades"] = cnt[-1]
         out_sessions.append(sess_res)
 
-    tot0 = round(sum(s["net_0bp_usd"] for s in out_sessions), 2)
-    tot1 = round(sum(s["net_1bp_usd"] for s in out_sessions), 2)
+    incomplete_total = sum(incomplete_by_sess.values())
+    complete_all = incomplete_total == 0
+    tot0 = round(sum(s["net_0bp_usd"] for s in out_sessions), 2) if complete_all else None
+    tot1 = round(sum(s["net_1bp_usd"] for s in out_sessions), 2) if complete_all else None
     return {
         "note": (
             "Exact causal non-overlapping 1-slot DP (next.decided_min >= free_at) "
             "with per-trade regulatory fee approximation."
         ),
-        "incomplete_pricing_proposals_total": sum(incomplete_by_sess.values()),
+        "complete_net_available": complete_all,
+        "incomplete_pricing_proposals_total": incomplete_total,
         "per_session": out_sessions,
         "total_net_0bp_usd": tot0,
         "total_net_1bp_usd": tot1,
-        "mean_daily_net_0bp_usd": round(tot0 / len(sessions), 2) if sessions else None,
-        "mean_daily_net_1bp_usd": round(tot1 / len(sessions), 2) if sessions else None,
-        "sessions_ge_500_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] >= 500.0),
-        "sessions_gt_1000_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] > 1000.0),
+        "mean_daily_net_0bp_usd": round(tot0 / len(sessions), 2)
+        if complete_all and sessions and tot0 is not None
+        else None,
+        "mean_daily_net_1bp_usd": round(tot1 / len(sessions), 2)
+        if complete_all and sessions and tot1 is not None
+        else None,
+        "sessions_ge_500_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] >= 500.0) if complete_all else None,
+        "sessions_gt_1000_1bp": sum(1 for s in out_sessions if s["net_1bp_usd"] > 1000.0) if complete_all else None,
     }
 
 
@@ -2042,8 +2106,12 @@ def reconcile_observed_tape(
     stop_reasons = {"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
     sim_trades_by_key: dict[tuple[str, str], TradeResult] = {}
     sim_status_by_key: dict[tuple[str, str], str] = {}
+    incomplete_sessions: set[str] = set()
+    incomplete_pricing_counts: collections.Counter[str] = collections.Counter()
+    unknown_slot_skips = 0
     for sess in sessions:
         slot_free_decided_min = -1
+        slot_state_unknown = False
         cooldown_until: dict[tuple[str, str], int] = {}
         for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
             if observed.protocol == PROTOCOL_V49:
@@ -2054,6 +2122,10 @@ def reconcile_observed_tape(
                 continue
             chosen = min(acc, key=lambda p: tie_break_key(p, p.scores.composite_rank))
             key = (cut.decided, chosen.symbol)
+            if slot_state_unknown:
+                sim_status_by_key[key] = UNKNOWN_SLOT_STATUS
+                unknown_slot_skips += 1
+                continue
             if cut.decided_min < slot_free_decided_min:
                 sim_status_by_key[key] = "SLOT_OCCUPIED"
                 continue
@@ -2072,6 +2144,10 @@ def reconcile_observed_tape(
                 if primary_cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
                     cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
                     cooldown_until[(chosen.symbol, chosen.side)] = cd_start + primary_cfg.post_stop_cooldown_minutes
+            elif res.status in INCOMPLETE_PRICING_STATUSES:
+                slot_state_unknown = True
+                incomplete_sessions.add(sess)
+                incomplete_pricing_counts[res.status] += 1
 
     obs_by_key = {t.key: t for t in observed.trips}
     matched_keys = sorted(set(obs_by_key) & set(sim_trades_by_key))
@@ -2218,12 +2294,13 @@ def reconcile_observed_tape(
         for s_full, s_mod in zip(ledger_sum["per_session"], ledger_modeled_fees["per_session"], strict=True)
     }
 
-    # Exact aggregate gross & net1bp reconciliation identities
+    # Exact aggregate gross & net1bp reconciliation identities (only when all sessions are complete)
+    sim_complete_all = len(incomplete_sessions) == 0
     sim_gross_tot = sum(tr.gross_micros or 0 for tr in sim_trades_by_key.values())
     obs_gross_tot = sum(t.gross_micros for t in observed.trips)
     matched_gross_diff = matched_sim_gross - matched_obs_gross
     gross_gap = sim_gross_tot - obs_gross_tot
-    if gross_gap != matched_gross_diff + sim_only_gross - obs_only_gross:
+    if sim_complete_all and gross_gap != matched_gross_diff + sim_only_gross - obs_only_gross:
         raise AssertionError(
             f"Aggregate gross reconciliation identity failed: {gross_gap} != "
             f"{matched_gross_diff} + {sim_only_gross} - {obs_only_gross}"
@@ -2233,6 +2310,7 @@ def reconcile_observed_tape(
     obs_fees_tot = ledger_sum["fees_micros"]
     daily_divergence: list[dict[str, Any]] = []
     for sess in sessions:
+        s_complete = sess not in incomplete_sessions
         s_obs = [t for t in observed.trips if t.session == sess]
         s_sim = [tr for tr in sim_trades_by_key.values() if tr.proposal.session == sess]
         s_sim_turn = sum(tr.turnover_micros or 0 for tr in s_sim)
@@ -2258,17 +2336,18 @@ def reconcile_observed_tape(
         daily_divergence.append(
             {
                 "session": sess,
+                "sim_complete_net_available": s_complete,
                 "observed_trades": len(s_obs),
                 "sim_trades": len(s_sim),
                 "matched_trades": len(s_obs_keys & s_sim_keys),
                 "observed_only_trades": len(s_obs_keys - s_sim_keys),
                 "sim_only_trades": len(s_sim_keys - s_obs_keys),
                 "observed_gross_usd": micros_to_usd(s_obs_g),
-                "sim_gross_usd": micros_to_usd(s_sim_g),
-                "gross_gap_usd": micros_to_usd(s_sim_g - s_obs_g),
+                "sim_gross_usd": micros_to_usd(s_sim_g) if s_complete else None,
+                "gross_gap_usd": micros_to_usd(s_sim_g - s_obs_g) if s_complete else None,
                 "observed_net1bp_usd": micros_to_usd(s_obs_n1),
-                "sim_net1bp_usd": micros_to_usd(s_sim_n1),
-                "net1bp_gap_usd": micros_to_usd(s_sim_n1 - s_obs_n1),
+                "sim_net1bp_usd": micros_to_usd(s_sim_n1) if s_complete else None,
+                "net1bp_gap_usd": micros_to_usd(s_sim_n1 - s_obs_n1) if s_complete else None,
             }
         )
 
@@ -2284,15 +2363,21 @@ def reconcile_observed_tape(
     sim_net1_tot = sim_gross_tot - sim_fees_tot - sim_stress1_tot
     obs_net1_tot = obs_gross_tot - obs_fees_tot - obs_stress1_tot
     net1_gap = sim_net1_tot - obs_net1_tot
-    if net1_gap != gross_gap + (obs_fees_tot - sim_fees_tot) + (obs_stress1_tot - sim_stress1_tot):
+    if sim_complete_all and net1_gap != gross_gap + (obs_fees_tot - sim_fees_tot) + (obs_stress1_tot - sim_stress1_tot):
         raise AssertionError("Aggregate net1bp reconciliation identity failed")
 
     # Cross-check against replay_policy('actual_recorded')
     actual_pol = sim_policies_by_name.get("actual_recorded")
-    if actual_pol is not None and actual_pol.get("complete_net_available"):
-        pol_net1 = int(actual_pol["by_stress_bps"]["1"]["total_net_micros"])
-        if pol_net1 != sim_net1_tot:
-            raise AssertionError(f"actual_recorded replay mismatch: {pol_net1} != {sim_net1_tot}")
+    if actual_pol is not None:
+        if bool(actual_pol.get("complete_net_available")) != sim_complete_all:
+            raise AssertionError(
+                f"actual_recorded completeness mismatch: "
+                f"{actual_pol.get('complete_net_available')} != {sim_complete_all}"
+            )
+        if sim_complete_all:
+            pol_net1 = int(actual_pol["by_stress_bps"]["1"]["total_net_micros"])
+            if pol_net1 != sim_net1_tot:
+                raise AssertionError(f"actual_recorded replay mismatch: {pol_net1} != {sim_net1_tot}")
 
     screens = evaluate_observed_screens(
         observed, selected_by_key, sessions, sim_policies_by_name, primary_cfg.stress_bps_per_side
@@ -2306,21 +2391,24 @@ def reconcile_observed_tape(
         "settled_ledger_summary": ledger_sum,
         "proxy_vs_observed_headline": {
             "selected_cut_count": len(selected_by_key),
+            "sim_complete_net_available": sim_complete_all,
+            "incomplete_pricing_counts": dict(incomplete_pricing_counts),
+            "unknown_slot_skips": unknown_slot_skips,
             "sim_trades": len(sim_trades_by_key),
             "obs_trades": len(observed.trips),
-            "sim_gross_usd": micros_to_usd(sim_gross_tot),
+            "sim_gross_usd": micros_to_usd(sim_gross_tot) if sim_complete_all else None,
             "obs_gross_usd": micros_to_usd(obs_gross_tot),
-            "gross_gap_usd": micros_to_usd(gross_gap),
-            "sim_fees_usd": micros_to_usd(sim_fees_tot),
+            "gross_gap_usd": micros_to_usd(gross_gap) if sim_complete_all else None,
+            "sim_fees_usd": micros_to_usd(sim_fees_tot) if sim_complete_all else None,
             "obs_fees_usd": micros_to_usd(obs_fees_tot),
-            "fee_gap_usd": micros_to_usd(obs_fees_tot - sim_fees_tot),
-            "sim_stress1bp_usd": micros_to_usd(sim_stress1_tot),
+            "fee_gap_usd": micros_to_usd(obs_fees_tot - sim_fees_tot) if sim_complete_all else None,
+            "sim_stress1bp_usd": micros_to_usd(sim_stress1_tot) if sim_complete_all else None,
             "obs_stress1bp_usd": micros_to_usd(obs_stress1_tot),
-            "stress1bp_gap_usd": micros_to_usd(obs_stress1_tot - sim_stress1_tot),
-            "sim_net1bp_usd": micros_to_usd(sim_net1_tot),
+            "stress1bp_gap_usd": micros_to_usd(obs_stress1_tot - sim_stress1_tot) if sim_complete_all else None,
+            "sim_net1bp_usd": micros_to_usd(sim_net1_tot) if sim_complete_all else None,
             "obs_net1bp_usd": micros_to_usd(obs_net1_tot),
-            "net1bp_gap_usd": micros_to_usd(net1_gap),
-            "exact_identity_verified": True,
+            "net1bp_gap_usd": micros_to_usd(net1_gap) if sim_complete_all else None,
+            "exact_identity_verified": sim_complete_all,
         },
         "daily_divergence": daily_divergence,
         "matched_attribution": {
