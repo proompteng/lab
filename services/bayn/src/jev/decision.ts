@@ -1,4 +1,9 @@
-import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import {
+  isJevProtocolV48,
+  isJevProtocolV51,
+  usesTimedAlphaFilter,
+  usesRetainedObstructionNoul,
+} from './protocol-features'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
@@ -60,13 +65,34 @@ type SupportedEntryCandidate = {
 }
 
 const EV_PROBABILITY_SCALE = 10_000n
+const MAX_COMPOSITE_RR_CAP_MULTIPLE = 2n
 
 const compareSupportedEntryCandidates = (
   left: SupportedEntryCandidate,
   right: SupportedEntryCandidate,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
+    if (
+      rankCompositeByRewardRisk &&
+      left.modeledGainMicros !== undefined &&
+      right.modeledGainMicros !== undefined &&
+      left.modeledLossMicros > 0n &&
+      right.modeledLossMicros > 0n
+    ) {
+      const leftCappedGain =
+        left.modeledGainMicros > left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+          ? left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+          : left.modeledGainMicros
+      const rightCappedGain =
+        right.modeledGainMicros > right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+          ? right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+          : right.modeledGainMicros
+      const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
+      const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
+      if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
+    }
     if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
   } else if (
     rankByModeledExpectedValue &&
@@ -96,10 +122,11 @@ export const selectJevEntryCandidatesFromSupported = <Candidate extends Supporte
   candidates: readonly Candidate[],
   maximumPositions: number,
   rankByModeledExpectedValue = false,
+  rankCompositeByRewardRisk = false,
 ) => {
   const selected: Candidate[] = []
   for (const candidate of candidates.toSorted((left, right) =>
-    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue),
+    compareSupportedEntryCandidates(left, right, rankByModeledExpectedValue, rankCompositeByRewardRisk),
   )) {
     if (selected.some((entry) => entry.symbol === candidate.symbol)) continue
     selected.push(candidate)
@@ -286,6 +313,7 @@ export const selectJevEntryCandidates = (
         eligible,
         observation.protocol.maximumPositions,
         usesRetainedObstructionNoul(observation.protocol),
+        isJevProtocolV51(observation.protocol),
       ).map(({ symbol, proposal }) => ({
         symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),

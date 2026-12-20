@@ -13,7 +13,7 @@ import {
   selectCausalBenchmarkBarPair,
   type CrossAssetBenchmarkBar,
 } from './cross-asset-alpha-signal'
-import { sp100EntrySymbols } from '../strategy/intraday-market'
+import { intradayExecutionModel, sp100EntrySymbols } from '../strategy/intraday-market'
 import {
   floor50TimedCooldownIntradayAlphaFilterPolicy,
   timedCooldownIntradayAlphaFilterPolicy,
@@ -23,11 +23,25 @@ import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-pari
 import { defaultTradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
 export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPolicy, riskBudgetBps: 18 })
+export const v51MaximumGrossWeight = 0.4
+export const v51RiskParityPolicy = Object.freeze({
+  ...defaultRiskParitySizingPolicy,
+  riskBudgetBps: 36,
+  maximumWeightBps: 4_000,
+})
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
 export const v51ProtectiveStopLimitSlippageBps = 20
+export const v51EntryCutoffMinutesBeforeClose = 240
 export const v51CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
+export const v51IntradayExecutionModel = Object.freeze({
+  ...intradayExecutionModel,
+  order: Object.freeze({
+    ...intradayExecutionModel.order,
+    submissionCutoffBeforeCloseMs: v51EntryCutoffMinutesBeforeClose * 60_000,
+  }),
+})
 
 export const protectiveStopLimitSlippageBps = (protocol: {
   readonly schemaVersion: string
@@ -62,10 +76,11 @@ export const v47EquityPolicyHash = Result.getOrThrow(
 
 export const v51EquityPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
-    sizing: v47RiskParityPolicy,
+    sizing: v51RiskParityPolicy,
     macro: neutralFallbackCrossAssetLeadLagPolicy,
     pricing: defaultTradeAnchoredEntryPolicy,
     filter: floor50TimedCooldownIntradayAlphaFilterPolicy,
+    ranking: 'composite-rank-capped-2r-ev.v1',
     exit: {
       policy: be30Policy,
       bufferBps: be30BufferBps,
@@ -163,7 +178,7 @@ export const equityRiskParityMode = (
   hasCompositeEntryProtocol(protocol)
     ? {
         mode: 'risk-parity',
-        policy: v47RiskParityPolicy,
+        policy: isJevProtocolV51(protocol) ? v51RiskParityPolicy : v47RiskParityPolicy,
         ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
       }
     : { mode: 'risk-parity' }
