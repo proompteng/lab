@@ -17,7 +17,7 @@ let
   runnerTools = import ./agentrun-tools.nix { inherit pkgs lib; };
   pstackDir = repoRoot + "/services/agents/scripts/pstack";
   pstack = lib.importJSON (pstackDir + "/source.json");
-  pstackBundle = pkgs.stdenvNoCC.mkDerivation {
+  pstackFiles = pkgs.stdenvNoCC.mkDerivation {
     pname = "agents-shell-pstack";
     inherit (pstack) version;
     src = pkgs.fetchurl {
@@ -34,6 +34,12 @@ let
       runHook postInstall
     '';
   };
+
+  # dockerTools uses symlinkJoin. Codex follows skill directories but skips symlinked SKILL.md files.
+  pstackBundle = pkgs.runCommand "pstack-directory" { } ''
+    mkdir -p "$out/opt/agents-shell"
+    ln -s ${pstackFiles}/opt/agents-shell/pstack "$out/opt/agents-shell/pstack"
+  '';
 
   mkPyWheel =
     {
