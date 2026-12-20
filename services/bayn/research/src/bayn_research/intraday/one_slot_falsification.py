@@ -36,6 +36,7 @@ from .one_slot_replay import (
     _annualized_sharpe,
     _evaluate_exit_on_bar,
     _is_valid_bar,
+    _make_session_view,
     _max_drawdown,
     _OpenPosition,
     _resolve_entry_fill,
@@ -513,6 +514,11 @@ def _compact_scenario_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _map_hold_bars_to_1m(max_hold_bars_5m: int | None, bar_min_5: int) -> int | None:
+    """Convert a proposal's holding limit from source-panel bars into 1m bars, preserving ``None``."""
+    return None if max_hold_bars_5m is None else max_hold_bars_5m * bar_min_5
+
+
 def _replay_single_trade_on_1m(
     p1: CompactPanel,
     day_idx: int,
@@ -550,9 +556,18 @@ def _replay_single_trade_on_1m(
         }
 
     fill_p, shares, eff_stop, planned_risk = resolved
-    hold_bars = cfg_1m.max_hold_minutes if cfg_1m.max_hold_minutes is not None else mb
-    unclamped_deadline = target_entry_min + hold_bars
-    deadline_bar = min(unclamped_deadline, mb - 1)
+    if cfg_1m.override_proposal_max_hold:
+        hold_bars = cfg_1m.max_hold_minutes
+    elif cfg_1m.max_hold_minutes is None:
+        hold_bars = proposal.max_hold_bars
+    else:
+        hold_bars = (
+            cfg_1m.max_hold_minutes
+            if proposal.max_hold_bars is None
+            else min(cfg_1m.max_hold_minutes, proposal.max_hold_bars)
+        )
+    unclamped_deadline: int | None = None if hold_bars is None else target_entry_min + hold_bars
+    deadline_bar = mb - 1 if unclamped_deadline is None else min(unclamped_deadline, mb - 1)
     pos = _OpenPosition(
         proposal=proposal,
         symbol=p1.symbols[sym_idx],
@@ -590,7 +605,8 @@ def _replay_single_trade_on_1m(
         }
 
     _tighten_stop_causally(pos, h0, l0, c0, cfg_1m, reasons)
-    for m in range(target_entry_min + 1, min(mb, unclamped_deadline + 1)):
+    loop_end = mb if unclamped_deadline is None else min(mb, unclamped_deadline + 1)
+    for m in range(target_entry_min + 1, loop_end):
         o, h, low_p, c = (float(day_ohlcvw[sym_idx, m, k]) for k in range(4))
         v = float(day_vol[sym_idx, m])
         if not _is_valid_bar(o, h, low_p, c, v):
@@ -665,7 +681,13 @@ def _build_1m_validation(
 
     # 1) Mutually exclusive coverage classification of 100% of baseline 5m trades
     base_trades = [t for s in baseline_report["sessions"] for t in s.get("trades", [])]
+    allowed_base = set(baseline_report.get("config", {}).get("allowed_symbols", JEV_EQUITY_SYMBOLS))
+    tradable_all_5 = {
+        dt: tuple(i for i, sym in enumerate(p5.symbols) if sym in allowed_base and bool(p5.eligible_mask[ti, i]))
+        for ti, dt in enumerate(p5.dates)
+    }
     bucket_counts: Counter[str] = Counter()
+    bucket_unpriced: Counter[str] = Counter()
     bucket_gross: Counter[str] = Counter()
     bucket_turnover: Counter[str] = Counter()
     missing_symbol_counts: Counter[str] = Counter()
@@ -675,9 +697,25 @@ def _build_1m_validation(
         dt = str(tr["session"])
         sym = str(tr["symbol"])
         eb5 = int(tr["entry_bar"])
+        side_int = 1 if tr["side"] == "LONG" else -1
         entry_m = eb5 * bar_min_5
-        g5 = float(tr["gross_usd"]) if tr["gross_usd"] is not None else 0.0
-        t5 = float(tr["turnover_usd"]) if tr["turnover_usd"] is not None else 0.0
+        ti5 = p5_dates[dt]
+        si5 = p5_syms[sym]
+        dec_bar_5 = eb5 - 1
+        dec_close = float(p5.ohlcvw[ti5, si5, dec_bar_5, 3])
+        # Preserve the originating 5m proposal's max_hold_bars (or None) when mapping to 1m.
+        orig_max_hold_bars: int | None = None
+        orig_props = cached_5m_signal(_make_session_view(p5, ti5, dec_bar_5, tradable_all_5[dt]))
+        for op in orig_props:
+            if op.symbol_index == si5 and op.side == side_int:
+                orig_max_hold_bars = op.max_hold_bars
+                break
+        mapped_hold_1m = _map_hold_bars_to_1m(orig_max_hold_bars, bar_min_5)
+        eff_hold_1m = max_hold_minutes if mapped_hold_1m is None else min(max_hold_minutes, mapped_hold_1m)
+
+        is_priced = tr["gross_usd"] is not None and tr["turnover_usd"] is not None
+        g5 = float(tr["gross_usd"]) if is_priced else 0.0
+        t5 = float(tr["turnover_usd"]) if is_priced else 0.0
         if sym not in p1_syms:
             bucket = "UNSUPPORTED_SYMBOL"
             missing_symbol_counts[sym] += 1
@@ -690,7 +728,7 @@ def _build_1m_validation(
             if entry_m >= mb1:
                 bucket = "UNSUPPORTED_POST_WINDOW_ENTRY"
             else:
-                end_m = min(mb1, entry_m + max_hold_minutes + 1)
+                end_m = min(mb1, entry_m + eff_hold_1m + 1)
                 has_gap = False
                 for m in range(entry_m, end_m):
                     o, h, low_p, c = (float(p1.ohlcvw[ti1, si1, m, k]) for k in range(4))
@@ -700,31 +738,35 @@ def _build_1m_validation(
                         break
                 if has_gap:
                     bucket = "UNPRICED_1M_DATA_GAP"
-                elif entry_m + max_hold_minutes < mb1:
+                elif orig_max_hold_bars is not None and entry_m + eff_hold_1m < mb1:
                     bucket = "COVERED_FULL_45M"
                 else:
                     bucket = "COVERED_PARTIAL_WINDOW"
 
         bucket_counts[bucket] += 1
-        bucket_gross[bucket] += g5
-        bucket_turnover[bucket] += t5
-        ti5 = p5_dates[dt]
-        si5 = p5_syms[sym]
-        dec_close = float(p5.ohlcvw[ti5, si5, eb5 - 1, 3])
+        if is_priced:
+            bucket_gross[bucket] += g5
+            bucket_turnover[bucket] += t5
+        else:
+            bucket_unpriced[bucket] += 1
         trade_coverage.append(
             {
                 "trade": tr,
                 "bucket": bucket,
                 "entry_minute": entry_m,
                 "decision_close": dec_close,
+                "mapped_max_hold_bars_1m": mapped_hold_1m,
             }
         )
 
     coverage_buckets = {
         k: {
             "count": bucket_counts[k],
-            "baseline_5m_gross_usd": round(bucket_gross[k], 6),
-            "baseline_5m_turnover_usd": round(bucket_turnover[k], 6),
+            "unpriced_baseline_count": bucket_unpriced[k],
+            "baseline_5m_gross_usd": round(bucket_gross[k], 6) if bucket_unpriced[k] == 0 else None,
+            "baseline_5m_turnover_usd": round(bucket_turnover[k], 6) if bucket_unpriced[k] == 0 else None,
+            "priced_only_baseline_5m_gross_usd": round(bucket_gross[k], 6),
+            "priced_only_baseline_5m_turnover_usd": round(bucket_turnover[k], 6),
         }
         for k in sorted(bucket_counts)
     }
@@ -874,6 +916,7 @@ def _build_1m_validation(
         g5_same_sum = 0.0
         t1_sum = 0.0
         n_resolved = 0
+        unpriced_5m_baseline_count = 0
         be30_armed_count = 0
         collar_breach_count = 0
         target_killed_count = 0
@@ -898,7 +941,7 @@ def _build_1m_validation(
                 stop_price=float(tr["stop_price"]),
                 target_price=float(tr["target_price"]),
                 score=float(tr["score"]),
-                max_hold_bars=max_hold_minutes,
+                max_hold_bars=item["mapped_max_hold_bars_1m"],
                 tag=str(tr["tag"]),
             )
             out = _replay_single_trade_on_1m(p1, ti1, si1, prop, item["decision_close"], item["entry_minute"], cfg_1m)
@@ -914,15 +957,22 @@ def _build_1m_validation(
                 n_resolved += 1
                 g1_sum += float(out["gross_usd"])
                 t1_sum += float(out["turnover_usd"])
-                g5_same_sum += float(tr["gross_usd"])
-                if tr["exit_reason"] == "EXIT_TAKE_PROFIT" and out["exit_reason"] != "EXIT_TAKE_PROFIT":
-                    target_killed_count += 1
+                if tr["gross_usd"] is not None:
+                    g5_same_sum += float(tr["gross_usd"])
+                    if tr["exit_reason"] == "EXIT_TAKE_PROFIT" and out["exit_reason"] != "EXIT_TAKE_PROFIT":
+                        target_killed_count += 1
+                else:
+                    unpriced_5m_baseline_count += 1
 
+        paired_5m_complete = unpriced_5m_baseline_count == 0
         paired_results[label] = {
             "resolved_trades": n_resolved,
+            "paired_5m_complete": paired_5m_complete,
+            "unpriced_5m_baseline_count": unpriced_5m_baseline_count,
             "gross_1m_usd": round(g1_sum, 6),
-            "gross_5m_same_trades_usd": round(g5_same_sum, 6),
-            "delta_1m_minus_5m_usd": round(g1_sum - g5_same_sum, 6),
+            "gross_5m_same_trades_usd": round(g5_same_sum, 6) if paired_5m_complete else None,
+            "delta_1m_minus_5m_usd": round(g1_sum - g5_same_sum, 6) if paired_5m_complete else None,
+            "priced_only_gross_5m_same_trades_usd": round(g5_same_sum, 6),
             "turnover_1m_usd": round(t1_sum, 6),
             "approx_net_1bp_1m_usd": round(g1_sum - t1_sum * 1e-4, 6),
             "approx_net_2bp_1m_usd": round(g1_sum - t1_sum * 2e-4, 6),
@@ -957,8 +1007,6 @@ def _build_1m_validation(
         if not t_idx_5:
             continue
         for b5 in range(min(mb5 - 1, 14)):
-            from .one_slot_replay import _make_session_view
-
             view5 = _make_session_view(p5, ti5, b5, t_idx_5)
             props5 = cached_5m_signal(view5)
             if not props5:
@@ -972,7 +1020,7 @@ def _build_1m_validation(
                     score=p.score,
                     tie_breaker=p.tie_breaker,
                     dollar_volume=p.dollar_volume,
-                    max_hold_bars=max_hold_minutes,
+                    max_hold_bars=_map_hold_bars_to_1m(p.max_hold_bars, bar_min_5),
                     tag=p.tag,
                 )
                 for p in props5
@@ -1141,8 +1189,6 @@ def _build_1m_validation(
             if not t_idx_5:
                 continue
             for b5 in range(min(mb5 - 1, max(1, (int(p1.max_bars[p1_dates[dt]]) - 5) // bar_min_5))):
-                from .one_slot_replay import _make_session_view
-
                 props5 = cached_5m_signal(_make_session_view(p5, ti5, b5, t_idx_5))
                 mapped = [
                     SignalProposal(
@@ -1153,7 +1199,7 @@ def _build_1m_validation(
                         score=p.score,
                         tie_breaker=p.tie_breaker,
                         dollar_volume=p.dollar_volume,
-                        max_hold_bars=max_hold_minutes,
+                        max_hold_bars=_map_hold_bars_to_1m(p.max_hold_bars, bar_min_5),
                         tag=p.tag,
                     )
                     for p in props5
@@ -1192,11 +1238,28 @@ def _build_1m_validation(
 def _build_rare_session_forensics(
     scenario_reports: Mapping[str, Mapping[str, Any]],
     validation_1m: Mapping[str, Any] | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     base_rep = scenario_reports["baseline_5m_v50_sizing"]
     base_sessions = {str(s["session"]): s for s in base_rep["sessions"]}
+    complete_dates = [
+        dt
+        for dt, s in base_sessions.items()
+        if s["complete_net_available"] and s["net_by_stress_bps"] is not None and "1" in s["net_by_stress_bps"]
+    ]
+    incomplete_sessions = [
+        {
+            "session": dt,
+            "unpriced_exits_count": int(s["unpriced_exits_count"]),
+            "priced_trades_count": int(s["priced_trades_count"]),
+            "priced_only_gross_usd": s["priced_only_gross_usd"],
+            "reason_counts": s["reason_counts"],
+            "trades": s.get("trades", []),
+        }
+        for dt, s in sorted(base_sessions.items())
+        if not (s["complete_net_available"] and s["net_by_stress_bps"] is not None and "1" in s["net_by_stress_bps"])
+    ]
     sorted_dates = sorted(
-        base_sessions.keys(),
+        complete_dates,
         key=lambda dt: float(base_sessions[dt]["net_by_stress_bps"]["1"]),
         reverse=True,
     )
@@ -1313,11 +1376,15 @@ def _build_rare_session_forensics(
                 else {}
             ),
         }
-    return out
+    return out, incomplete_sessions
 
 
 def _fmt_usd(value: float | None) -> str:
     return "n/a" if value is None else f"${value:,.2f}"
+
+
+def _fmt_signed_usd(value: float | None) -> str:
+    return "n/a" if value is None else f"${value:+,.2f}"
 
 
 def _render_markdown_summary(report: Mapping[str, Any]) -> str:
@@ -1434,7 +1501,8 @@ def _render_markdown_summary(report: Mapping[str, Any]) -> str:
         lines.append("| --- | ---: | ---: | ---: |")
         for k, b in v1["baseline_trade_coverage_buckets"].items():
             lines.append(
-                f"| `{k}` | {b['count']} | ${b['baseline_5m_gross_usd']:,.2f} | ${b['baseline_5m_turnover_usd']:,.2f} |"
+                f"| `{k}` | {b['count']} | {_fmt_usd(b['baseline_5m_gross_usd'])} "
+                f"| {_fmt_usd(b['baseline_5m_turnover_usd'])} |"
             )
         lines.append("")
         lines.append(
@@ -1444,9 +1512,22 @@ def _render_markdown_summary(report: Mapping[str, Any]) -> str:
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for lbl, r in v1["paired_trade_audit"].items():
             lines.append(
-                f"| `{lbl}` | {r['resolved_trades']} | ${r['gross_1m_usd']:,.2f} | "
-                f"${r['gross_5m_same_trades_usd']:,.2f} | ${r['delta_1m_minus_5m_usd']:+,.2f} | "
-                f"${r['approx_net_1bp_1m_usd']:,.2f} | {r['be30_armed_count']} | {r['target_killed_vs_5m_count']} |"
+                f"| `{lbl}` | {r['resolved_trades']} | {_fmt_usd(r['gross_1m_usd'])} | "
+                f"{_fmt_usd(r['gross_5m_same_trades_usd'])} | {_fmt_signed_usd(r['delta_1m_minus_5m_usd'])} | "
+                f"{_fmt_usd(r['approx_net_1bp_1m_usd'])} | {r['be30_armed_count']} | {r['target_killed_vs_5m_count']} |"
+            )
+        lines.append("")
+
+    incomplete_base = report.get("incomplete_baseline_sessions") or []
+    if incomplete_base:
+        lines.append("## 4b. Incomplete Baseline Sessions (Excluded From Rare-Day Ranking)")
+        lines.append("")
+        lines.append("| Session | Unpriced Exits | Priced Trades | Priced-Only Gross |")
+        lines.append("| --- | ---: | ---: | ---: |")
+        for inc in incomplete_base:
+            lines.append(
+                f"| `{inc['session']}` | {inc['unpriced_exits_count']} | {inc['priced_trades_count']} "
+                f"| {_fmt_usd(inc['priced_only_gross_usd'])} |"
             )
         lines.append("")
 
@@ -1716,7 +1797,7 @@ def run_falsification_study(
         )
         validation_1m_public = {k: v for k, v in validation_1m_raw.items() if not k.startswith("_")}
 
-    rare_forensics = _build_rare_session_forensics(scenario_reports, validation_1m_raw)
+    rare_forensics, incomplete_baseline_sessions = _build_rare_session_forensics(scenario_reports, validation_1m_raw)
 
     causality_checks: dict[str, Any] = {}
     if verify_causality:
@@ -1750,6 +1831,7 @@ def run_falsification_study(
         "hold_time_sweep": hold_time_sweep,
         "analytics": analytics,
         "open_1m_validation": validation_1m_public,
+        "incomplete_baseline_sessions": incomplete_baseline_sessions,
         "rare_session_forensics": rare_forensics,
     }
 

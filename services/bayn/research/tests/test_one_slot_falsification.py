@@ -602,3 +602,263 @@ def test_end_to_end_falsification_1m_cross_resolution_overlay_cli_and_readback(
     monkeypatch.setattr(Path, "write_bytes", corrupt_write)
     with pytest.raises(RuntimeError, match="SHA-256 readback mismatch"):
         falsif._write_verified_outputs(tmp_path / "corrupt_out", {"bad.txt": b"ok"})
+
+
+def test_first_collar_breach_on_deadline_bar_flattens_immediately() -> None:
+    # LONG: entry=bar 4, max_hold_bars=6 -> deadline=bar 10, stop=99.00, collar=5bp -> stop_limit=98.96.
+    cfg = OneSlotReplayConfig(
+        protective_stop_limit_collar_bps=5.0,
+        protective_stop_limit_mode="resting_limit",
+        price_tick_size_usd=0.01,
+    )
+    sig_l = _single_shot_signal(3, stop_price=99.0, target_price=103.0, max_hold_bars=6)
+    for bar10 in ([98.0, 98.5, 97.0, 98.0, 98.0], [98.0, 99.5, 97.0, 99.2, 98.5]):
+        p, v = _flat_bars(1, 1, 78, 100.0)
+        p[0, 0, 10] = bar10
+        rep = run_one_slot_replay(
+            _make_panel(p, v, symbols=("TSLA",)),
+            sig_l,
+            cfg,
+            strategy_name="collar_dl_l",
+            rules_hash="r",
+            include_trades=True,
+        )
+        tr = rep["sessions"][0]["trades"][0]
+        assert tr["exit_bar"] == 10
+        assert tr["exit_price"] == pytest.approx(98.0)
+        assert tr["exit_reason"] == "EXIT_MAX_HOLD_AFTER_UNFILLED_STOP_LIMIT"
+        assert rep["totals"]["reason_counts"]["STOP_LIMIT_GAP_COLLAR_BREACH"] == 1
+        assert rep["totals"]["reason_counts"].get("STOP_LIMIT_GAP_UNFILLED_EXPOSED", 0) == 0
+
+    # Symmetric SHORT: stop=101.00, collar=5bp -> stop_limit=101.05; bar 10 opens at 102.00 (no/with recovery).
+    sig_s = _single_shot_signal(3, side=-1, stop_price=101.0, target_price=97.0, max_hold_bars=6)
+    for bar10 in ([102.0, 103.0, 101.5, 102.0, 102.0], [102.0, 103.0, 100.5, 100.8, 101.5]):
+        p, v = _flat_bars(1, 1, 78, 100.0)
+        p[0, 0, 10] = bar10
+        rep = run_one_slot_replay(
+            _make_panel(p, v, symbols=("TSLA",)),
+            sig_s,
+            cfg,
+            strategy_name="collar_dl_s",
+            rules_hash="r",
+            include_trades=True,
+        )
+        tr = rep["sessions"][0]["trades"][0]
+        assert tr["exit_bar"] == 10
+        assert tr["exit_price"] == pytest.approx(102.0)
+        assert tr["exit_reason"] == "EXIT_MAX_HOLD_AFTER_UNFILLED_STOP_LIMIT"
+        assert rep["totals"]["reason_counts"]["STOP_LIMIT_GAP_COLLAR_BREACH"] == 1
+        assert rep["totals"]["reason_counts"].get("STOP_LIMIT_GAP_UNFILLED_EXPOSED", 0) == 0
+
+
+def test_entry_limit_rounding_matches_intent_pricing_boundaries() -> None:
+    # Matches deriveExecutionIntentPricing (intent-pricing.ts:85-90): buy DOWN, sell UP.
+    cfg = OneSlotReplayConfig(entry_limit_slippage_bps=5.0, price_tick_size_usd=0.01)
+
+    # LONG: 100.01 * 1.0005 = 100.060005 -> DOWN to 100.06 (accepts 100.06, rejects 100.07).
+    for open_p, expected_trades in ((100.06, 1), (100.07, 0)):
+        p, v = _flat_bars(1, 1, 78, 100.01)
+        p[0, 0, 4] = [open_p, open_p + 0.10, open_p - 0.10, open_p, open_p]
+        rep = run_one_slot_replay(
+            _make_panel(p, v, symbols=("TSLA",)),
+            _single_shot_signal(3, side=1, stop_price=99.0, target_price=103.0),
+            cfg,
+            strategy_name="lim_rnd_l",
+            rules_hash="r",
+        )
+        assert rep["totals"]["priced_trades_count"] == expected_trades
+        if expected_trades == 0:
+            assert rep["totals"]["reason_counts"]["ENTRY_LIMIT_EXCEEDED_AT_OPEN"] == 1
+
+    # SHORT: 100.01 * 0.9995 = 99.959995 -> UP to 99.96 (accepts 99.96, rejects 99.95).
+    for open_p, expected_trades in ((99.96, 1), (99.95, 0)):
+        p, v = _flat_bars(1, 1, 78, 100.01)
+        p[0, 0, 4] = [open_p, open_p + 0.10, open_p - 0.10, open_p, open_p]
+        rep = run_one_slot_replay(
+            _make_panel(p, v, symbols=("TSLA",)),
+            _single_shot_signal(3, side=-1, stop_price=101.0, target_price=97.0),
+            cfg,
+            strategy_name="lim_rnd_s",
+            rules_hash="r",
+        )
+        assert rep["totals"]["priced_trades_count"] == expected_trades
+        if expected_trades == 0:
+            assert rep["totals"]["reason_counts"]["ENTRY_LIMIT_EXCEEDED_AT_OPEN"] == 1
+
+
+def test_post_stop_cooldown_is_scoped_by_symbol_and_side() -> None:
+    cfg = OneSlotReplayConfig(
+        trigger_cooldown_minutes=0,
+        post_exit_cooldown_minutes=0,
+        post_stop_cooldown_minutes=15,
+        max_trades_per_symbol_per_session=4,
+    )
+
+    # LONG stop on bar 5 -> blocks LONG at bar 6 (5m < 15m), allows SHORT reversal at bar 6.
+    p_l, v_l = _flat_bars(1, 1, 78, 100.0)
+    p_l[0, 0, 5] = [100.0, 100.0, 98.5, 99.9, 99.0]
+
+    def sig_long_then_short(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index == 3:
+            return [SignalProposal(0, 1, 99.0, 103.0, 10.0, max_hold_bars=9)]
+        if view.bar_index == 6:
+            return [SignalProposal(0, -1, 101.0, 97.0, 10.0, max_hold_bars=9)]
+        return []
+
+    rep_opp = run_one_slot_replay(
+        _make_panel(p_l, v_l, symbols=("TSLA",)),
+        sig_long_then_short,
+        cfg,
+        strategy_name="cd_opp_l",
+        rules_hash="r",
+        include_trades=True,
+    )
+    assert rep_opp["totals"]["priced_trades_count"] == 2
+    assert rep_opp["sessions"][0]["trades"][0]["side"] == "LONG"
+    assert rep_opp["sessions"][0]["trades"][1]["side"] == "SHORT"
+    assert rep_opp["totals"]["reason_counts"].get("POST_STOP_SYMBOL_COOLDOWN", 0) == 0
+
+    def sig_long_then_long(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index in (3, 6):
+            return [SignalProposal(0, 1, 99.0, 103.0, 10.0, max_hold_bars=9)]
+        return []
+
+    rep_same = run_one_slot_replay(
+        _make_panel(p_l, v_l, symbols=("TSLA",)),
+        sig_long_then_long,
+        cfg,
+        strategy_name="cd_same_l",
+        rules_hash="r",
+    )
+    assert rep_same["totals"]["priced_trades_count"] == 1
+    assert rep_same["totals"]["reason_counts"]["POST_STOP_SYMBOL_COOLDOWN"] == 1
+
+    # Symmetric SHORT stop on bar 5 -> blocks SHORT at bar 6, allows LONG reversal at bar 6.
+    p_s, v_s = _flat_bars(1, 1, 78, 100.0)
+    p_s[0, 0, 5] = [100.0, 101.5, 100.0, 100.1, 100.8]
+
+    def sig_short_then_long(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index == 3:
+            return [SignalProposal(0, -1, 101.0, 97.0, 10.0, max_hold_bars=9)]
+        if view.bar_index == 6:
+            return [SignalProposal(0, 1, 99.0, 103.0, 10.0, max_hold_bars=9)]
+        return []
+
+    rep_s_opp = run_one_slot_replay(
+        _make_panel(p_s, v_s, symbols=("TSLA",)),
+        sig_short_then_long,
+        cfg,
+        strategy_name="cd_opp_s",
+        rules_hash="r",
+        include_trades=True,
+    )
+    assert rep_s_opp["totals"]["priced_trades_count"] == 2
+    assert rep_s_opp["sessions"][0]["trades"][1]["side"] == "LONG"
+    assert rep_s_opp["totals"]["reason_counts"].get("POST_STOP_SYMBOL_COOLDOWN", 0) == 0
+
+
+def test_truncated_window_eod_only_position_remains_unpriced() -> None:
+    p, v = _flat_bars(1, 1, 120, 100.0)
+    panel = _make_panel(p, v, symbols=("TSLA",), bar_minutes=1)
+    sig_eod = _single_shot_signal(10, stop_price=99.0, target_price=103.0, max_hold_bars=None)
+
+    trunc_cfg = OneSlotReplayConfig(
+        max_hold_minutes=None,
+        no_new_entry_last_minutes=5,
+        truncated_window_panel=True,
+        allowed_symbols=("TSLA",),
+    )
+    rep_trunc = run_one_slot_replay(
+        panel, sig_eod, trunc_cfg, strategy_name="eod_tr", rules_hash="r", include_trades=True
+    )
+    assert rep_trunc["totals"]["complete_net_available"] is False
+    assert rep_trunc["totals"]["unpriced_exits_count"] == 1
+    assert rep_trunc["totals"]["net_by_stress_bps"] is None
+    assert rep_trunc["sessions"][0]["trades"][0]["exit_reason"] == "UNPRICED_TRUNCATED_PANEL_COVERAGE"
+
+    # Full-session panel (truncated_window_panel=False) still flattens cleanly at EOD.
+    full_cfg = OneSlotReplayConfig(
+        max_hold_minutes=None,
+        no_new_entry_last_minutes=5,
+        truncated_window_panel=False,
+        allowed_symbols=("TSLA",),
+    )
+    rep_full = run_one_slot_replay(
+        panel, sig_eod, full_cfg, strategy_name="eod_full", rules_hash="r", include_trades=True
+    )
+    assert rep_full["totals"]["complete_net_available"] is True
+    assert rep_full["sessions"][0]["trades"][0]["exit_reason"] == "EXIT_INTRADAY_HARD_FLAT"
+
+
+def test_1m_mapping_preserves_shorter_proposal_max_hold_and_none() -> None:
+    # 5m signal emits max_hold_bars=3 (15m) at bar 3 (entry bar 4 = min 20 -> exit min 35, NOT min 65).
+    dates = ("2022-06-13",)
+    p5, v5 = _flat_bars(1, 1, 78, 100.0)
+    p5[0, 0, 7] = [100.80, 100.90, 100.70, 100.80, 100.80]  # 5m bar 7 = min 35
+    p1, v1 = _flat_bars(1, 1, 120, 100.0)
+    p1[0, 0, 35] = [100.80, 100.90, 100.70, 100.80, 100.80]  # exact 15m exit
+    p1[0, 0, 65] = [99.50, 99.60, 99.40, 99.50, 99.50]  # would differ drastically if extended to 45m
+
+    panel5 = _make_panel(p5, v5, symbols=("TSLA",), dates=dates, bar_minutes=5)
+    panel1 = _make_panel(p1, v1, symbols=("TSLA",), dates=dates, bar_minutes=1)
+    sig_short_hold = _single_shot_signal(3, stop_price=99.0, target_price=103.0, max_hold_bars=3)
+
+    report = falsif.run_falsification_study(
+        panel5,
+        lambda: sig_short_hold,
+        signal_source={"source_kind": "test", "strategy_name": "short_hold", "rules_hash": "r"},
+        open_1m_panel=panel1,
+        verify_causality=False,
+    )
+    v1_rep = report["open_1m_validation"]
+    assert v1_rep["paired_trade_audit"]["1m_base_0m"]["gross_1m_usd"] > 0.0
+    assert v1_rep["paired_trade_audit"]["1m_base_0m"]["delta_1m_minus_5m_usd"] == pytest.approx(0.0, abs=1e-4)
+    assert v1_rep["overlap_head_to_head"]["overlap_base_0m"]["open_1m"]["gross_usd"] == pytest.approx(
+        v1_rep["overlap_head_to_head"]["overlap_base_0m"]["core_5m"]["gross_usd"], abs=1e-4
+    )
+
+    # max_hold_bars=None must stay None on late 1m mapping (not silently clamped to 45m).
+    assert falsif._map_hold_bars_to_1m(None, 5) is None
+    assert falsif._map_hold_bars_to_1m(3, 5) == 15
+
+
+def test_unpriced_baseline_session_does_not_crash_falsification_report() -> None:
+    dates = ("2022-06-13", "2022-06-14")
+    p5, v5 = _flat_bars(2, 1, 78, 100.0)
+    # Day 0: missing hold bar at bar 5 -> UNPRICED_MISSING_HOLD_BAR (complete_net_available=False)
+    v5[0, 0, 5] = 0.0
+    # Day 1: clean profitable trade
+    p5[1, 0, 5] = [100.50, 103.50, 100.20, 103.00, 102.00]
+    p1, v1 = _flat_bars(2, 1, 120, 100.0)
+
+    panel5 = _make_panel(p5, v5, symbols=("TSLA",), dates=dates, bar_minutes=5)
+    panel1 = _make_panel(p1, v1, symbols=("TSLA",), dates=dates, bar_minutes=1)
+    sig = _single_shot_signal(3, stop_price=99.0, target_price=103.0, max_hold_bars=9)
+
+    report = falsif.run_falsification_study(
+        panel5,
+        lambda: sig,
+        signal_source={"source_kind": "test", "strategy_name": "unpriced_base", "rules_hash": "r"},
+        open_1m_panel=panel1,
+        verify_causality=False,
+    )
+    assert report["scenarios"]["baseline_5m_v50_sizing"]["complete_net_available"] is False
+    inc = report["incomplete_baseline_sessions"]
+    assert len(inc) == 1
+    assert inc[0]["session"] == "2022-06-13"
+    assert inc[0]["unpriced_exits_count"] == 1
+    assert list(report["rare_session_forensics"].keys()) == ["2022-06-14"]
+    assert (
+        report["open_1m_validation"]["baseline_trade_coverage_buckets"]["COVERED_FULL_45M"]["unpriced_baseline_count"]
+        == 1
+    )
+    assert (
+        report["open_1m_validation"]["baseline_trade_coverage_buckets"]["COVERED_FULL_45M"]["baseline_5m_gross_usd"]
+        is None
+    )
+    assert report["open_1m_validation"]["paired_trade_audit"]["1m_base_0m"]["paired_5m_complete"] is False
+    assert report["open_1m_validation"]["paired_trade_audit"]["1m_base_0m"]["delta_1m_minus_5m_usd"] is None
+    md = falsif._render_markdown_summary(report)
+    assert "Incomplete Baseline Sessions" in md
+    assert "2022-06-13" in md
+    assert "n/a" in md

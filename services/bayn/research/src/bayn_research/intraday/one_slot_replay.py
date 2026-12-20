@@ -602,7 +602,7 @@ class _OpenPosition:
     peak_favorable_price: float
     decision_bar: int = 0
     decision_close: float = 0.0
-    unclamped_deadline_bar: int = 0
+    unclamped_deadline_bar: int | None = None
     be30_armed: bool = False
     pending_retrace_close: bool = False
     working_stop_limit: float | None = None
@@ -768,6 +768,18 @@ def _build_closed_trade(
     }
 
 
+def _deadline_exceeds_truncated_panel(
+    pos: _OpenPosition,
+    max_bar_count: int,
+    cfg: OneSlotReplayConfig | None,
+) -> bool:
+    return (
+        cfg is not None
+        and cfg.truncated_window_panel
+        and (pos.unclamped_deadline_bar is None or pos.unclamped_deadline_bar > max_bar_count - 1)
+    )
+
+
 def _evaluate_exit_on_bar(
     session_date_str: str,
     pos: _OpenPosition,
@@ -786,12 +798,7 @@ def _evaluate_exit_on_bar(
     target = pos.proposal.target_price
     stop_reason = "EXIT_TRAILING_STOP" if trailed else "EXIT_STOP_LOSS"
     stop_gap_reason = "EXIT_TRAILING_STOP_GAP" if trailed else "EXIT_STOP_GAP_LOSS"
-    truncated_last = (
-        cfg is not None
-        and cfg.truncated_window_panel
-        and bar_idx == max_bar_count - 1
-        and pos.unclamped_deadline_bar > max_bar_count - 1
-    )
+    truncated_last = bar_idx == max_bar_count - 1 and _deadline_exceeds_truncated_panel(pos, max_bar_count, cfg)
 
     # 0a) Immediate exit at next open requested by BE30 retrace guard (v48-management.ts:224).
     if pos.pending_retrace_close:
@@ -832,6 +839,13 @@ def _evaluate_exit_on_bar(
                 if reasons is not None:
                     reasons["STOP_LIMIT_GAP_COLLAR_BREACH"] += 1
                 if collar_mode == "resting_limit":
+                    if bar_idx >= pos.deadline_bar and not truncated_last:
+                        reason = (
+                            "EXIT_MAX_HOLD_AFTER_UNFILLED_STOP_LIMIT"
+                            if pos.deadline_bar < max_bar_count - 1
+                            else "EXIT_INTRADAY_HARD_FLAT_AFTER_UNFILLED_STOP_LIMIT"
+                        )
+                        return _build_closed_trade(session_date_str, pos, bar_idx, open_p, reason, False, True)
                     bar_recovers = high_p >= stop_limit - _ROUND_EPS if side == 1 else low_p <= stop_limit + _ROUND_EPS
                     if bar_recovers:
                         return _build_closed_trade(
@@ -899,15 +913,20 @@ def _resolve_entry_fill(
 
     limit_price: float | None = None
     if cfg.entry_limit_slippage_bps is not None and decision_close > 0.0:
+        # Round toward the permitted slippage boundary (buy DOWN, sell UP),
+        # matching deriveExecutionIntentPricing in services/bayn/src/execution/intent-pricing.ts:85-90.
+        # Compare using float32-safe tolerance (~1.3 ULP when tick-quantized) so exact-penny
+        # opens stored in float32 CompactPanel arrays (e.g. float32(99.96) == 99.959999...)
+        # are not spuriously rejected against a penny limit.
+        raw_lim = decision_close * (1.0 + side * cfg.entry_limit_slippage_bps / 10_000.0)
+        limit_tol = _ROUND_EPS if tick <= 0.0 else max(_ROUND_EPS, min(tick * 1e-2, 1e-7 * abs(raw_lim)))
         if side == 1:
-            raw_lim = decision_close * (1.0 + cfg.entry_limit_slippage_bps / 10_000.0)
-            limit_price = _quantize_price(raw_lim, tick, "UP")
-            if open_p > limit_price + _ROUND_EPS:
+            limit_price = _quantize_price(raw_lim, tick, "DOWN")
+            if open_p > limit_price + limit_tol:
                 return "ENTRY_LIMIT_EXCEEDED_AT_OPEN"
         else:
-            raw_lim = decision_close * (1.0 - cfg.entry_limit_slippage_bps / 10_000.0)
-            limit_price = _quantize_price(raw_lim, tick, "DOWN")
-            if open_p < limit_price - _ROUND_EPS:
+            limit_price = _quantize_price(raw_lim, tick, "UP")
+            if open_p < limit_price - limit_tol:
                 return "ENTRY_LIMIT_EXCEEDED_AT_OPEN"
 
     if cfg.entry_fill_mode == "open":
@@ -1204,7 +1223,9 @@ def run_one_slot_replay(
         closed_trades: list[dict] = []
         last_trigger: dict[int, int] = {}
         last_exit: dict[int, int] = {}
-        last_stop_exit: dict[int, int] = {}
+        # Scope post-stop cooldown by (symbol_index, side), matching isSideInPostStopCooldown
+        # in services/bayn/src/jev/session-stop-cooldown.ts.
+        last_stop_exit: dict[tuple[int, int], int] = {}
         filled_count: dict[int, int] = {}
         pending_entry: tuple[SignalProposal, int, int, float] | None = None
         open_pos: _OpenPosition | None = None
@@ -1222,7 +1243,7 @@ def run_one_slot_replay(
             _closed: list[dict] = closed_trades,
             _reasons: Counter[str] = reasons,
             _last_exit: dict[int, int] = last_exit,
-            _last_stop_exit: dict[int, int] = last_stop_exit,
+            _last_stop_exit: dict[tuple[int, int], int] = last_stop_exit,
         ) -> None:
             _closed.append(trade)
             _reasons[trade["exit_reason"]] += 1
@@ -1231,7 +1252,8 @@ def run_one_slot_replay(
             if exit_bar_idx is not None:
                 _last_exit[sym_idx] = exit_bar_idx
                 if trade["exit_reason"] in _STOP_EXIT_REASONS:
-                    _last_stop_exit[sym_idx] = exit_bar_idx
+                    side_key = 1 if trade["side"] == "LONG" else -1
+                    _last_stop_exit[(sym_idx, side_key)] = exit_bar_idx
 
         for b_idx in range(max_bar_count):
             was_occupied = open_pos is not None or pending_entry is not None
@@ -1266,8 +1288,12 @@ def run_one_slot_replay(
                                 if prop.max_hold_bars is None
                                 else min(default_hold_bars, prop.max_hold_bars)
                             )
-                        unclamped_deadline = max_bar_count - 1 if hold_bars is None else b_idx + hold_bars
-                        deadline_bar = min(unclamped_deadline, max_bar_count - 1)
+                        unclamped_deadline: int | None = None if hold_bars is None else b_idx + hold_bars
+                        deadline_bar = (
+                            max_bar_count - 1
+                            if unclamped_deadline is None
+                            else min(unclamped_deadline, max_bar_count - 1)
+                        )
                         pos = _OpenPosition(
                             proposal=prop,
                             symbol=panel.symbols[sym_idx],
@@ -1376,8 +1402,8 @@ def run_one_slot_replay(
                 if (
                     post_stop_cd_bars is not None
                     and post_stop_cd_bars > 0
-                    and sym_idx in last_stop_exit
-                    and b_idx - last_stop_exit[sym_idx] < post_stop_cd_bars
+                    and (sym_idx, prop.side) in last_stop_exit
+                    and b_idx - last_stop_exit[(sym_idx, prop.side)] < post_stop_cd_bars
                 ):
                     reasons["POST_STOP_SYMBOL_COOLDOWN"] += 1
                     continue
@@ -1408,11 +1434,7 @@ def run_one_slot_replay(
                         f"for open {open_pos.symbol} position (exit and slot occupancy unobservable after gap)"
                     )
                 unpriced_reason = "UNPRICED_MISSING_HOLD_BAR"
-            elif (
-                cfg.truncated_window_panel
-                and not slot_state_unknown
-                and open_pos.unclamped_deadline_bar > max_bar_count - 1
-            ):
+            elif _deadline_exceeds_truncated_panel(open_pos, max_bar_count, cfg) and not slot_state_unknown:
                 if cfg.strict_unpriced_exit:
                     raise ValueError(
                         f"Truncated session {session_str}: {open_pos.symbol} hold exceeds "
