@@ -40,8 +40,8 @@ const rawPositionGross = (qty: string, priceMicros: number) => {
   return Number((microsTimesShares + divisor - 1n) / divisor)
 }
 
-export const limitCents = (referenceMicros: number, side: Side, customCollarBp = collarBp) => {
-  const scaled = referenceMicros * (side === Side.Buy ? 10_000 + customCollarBp : 10_000 - customCollarBp)
+export const limitCents = (referenceMicros: number, side: Side) => {
+  const scaled = referenceMicros * (side === Side.Buy ? 10_000 + collarBp : 10_000 - collarBp)
   const priceCents = scaled / (10_000 * microsPerCent)
   return side === Side.Buy ? Math.floor(priceCents) : Math.ceil(priceCents)
 }
@@ -143,33 +143,18 @@ export const planRebalance = (
     }
     const excludedTargetWeight = strategic.reduce((sum, input) => sum + (input.inSleeve ? 0 : input.weight), 0)
     const bootstrap = options.bootstrapEmptyBook === true && managedGross === 0 && budgetCents > 0
-    const effectiveCollarBp = options.collarBp ?? collarBp
-    const managedTargetGrossWeight = Math.max(0, 1 - excludedTargetWeight)
-    const managedCurrentWeight = budgetCents > 0 ? managedGross / budgetCents : 0
-    const idleCashShortfall =
-      options.catchupUnfilledBuys === true &&
-      !reviewDue &&
-      !bootstrap &&
-      budgetCents > 0 &&
-      cashCents >= Math.floor(budgetCents * driftBand) &&
-      managedTargetGrossWeight - managedCurrentWeight + 1e-12 >= driftBand
     const rebalanceDue =
       (reviewDue &&
         strategic.some(
           ({ inSleeve, weight, currentWeight, held }) => inSleeve && outsideDriftBand(weight, currentWeight, held),
         )) ||
-      (bootstrap && strategic.some(({ inSleeve, weight }) => inSleeve && weight > 0)) ||
-      idleCashShortfall
+      (bootstrap && strategic.some(({ inSleeve, weight }) => inSleeve && weight > 0))
     // Once a review calls for a rebalance, sweep what the band leaves idle. Retained shares and excluded
     // allocations are not available for the sweep. SHY's strategic allocation and sweep net to one order.
     const intendedNonShyWeight = strategic.reduce((sum, input) => {
       if (!input.inSleeve || input.symbol === 'SHY') return sum
       const current = input.currentWeight ?? 0
-      const trade = bootstrap
-        ? input.weight > 0
-        : idleCashShortfall
-          ? input.weight > current
-          : outsideDriftBand(input.weight, input.currentWeight, input.held)
+      const trade = bootstrap ? input.weight > 0 : outsideDriftBand(input.weight, input.currentWeight, input.held)
       return sum + (trade ? input.weight : current)
     }, 0)
     const sweepTargetWeight = Math.max(0, 1 - excludedTargetWeight - intendedNonShyWeight)
@@ -180,7 +165,7 @@ export const planRebalance = (
       const targetWeight = inSleeve ? (symbol === 'SHY' && rebalanceDue ? sweepTargetWeight : weight) : 0
       const targetCents = Math.floor(targetWeight * budgetCents)
       const side = targetCents * microsPerCent > held * referenceMicros ? Side.Buy : Side.Sell
-      const limit = limitCents(referenceMicros, side, effectiveCollarBp)
+      const limit = limitCents(referenceMicros, side)
       const riskUnitCents = Math.max(
         limit,
         Math.ceil(referenceMicros / microsPerCent),
@@ -197,14 +182,7 @@ export const planRebalance = (
               Math.max(0, Math.floor(held - (targetCents * microsPerCent) / referenceMicros)),
             )
       sizing.push({ symbol, managed: inSleeve, referenceMicros, currentWeight, targetWeight, outsideBand })
-      const allowedByPhase = !idleCashShortfall || side === Side.Buy
-      if (
-        rebalanceDue &&
-        blocked === null &&
-        allowedByPhase &&
-        (outsideBand || (idleCashShortfall && side === Side.Buy)) &&
-        desiredQuantity > 0
-      )
+      if (rebalanceDue && blocked === null && outsideBand && desiredQuantity > 0)
         candidates.push({ symbol, side, desiredQuantity, limit, referenceMicros, riskUnitCents })
     }
 
@@ -288,7 +266,7 @@ export const planRebalance = (
       rebalanceDue,
       blocked,
       driftBand,
-      collarBp: effectiveCollarBp,
+      collarBp,
       sizing,
       orders,
       budgetCents,
