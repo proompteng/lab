@@ -1,11 +1,6 @@
 import { Result } from 'effect'
 
-import {
-  hasEquityShortProtocol,
-  hasCompositeEntryProtocol,
-  isJevProtocolV52,
-  usesJev116,
-} from './protocol-features'
+import { hasEquityShortProtocol, hasCompositeEntryProtocol, isJevProtocolV52, usesJev116 } from './protocol-features'
 import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'

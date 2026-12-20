@@ -4326,12 +4326,8 @@ def run_study(
         ss60 = sm_sub_60[dec.key]
         reprice_only_terms = _order_terms_for_submitted(dec, sub, "reprice_only")
         resize_only_terms = _order_terms_for_submitted(dec, sub, "resize_only")
-        reprice_only_res = match_at_arrival(
-            books[dec.key], reprice_only_terms, sub.submitted_ns, max_age_ns=max_age_ns
-        )
-        resize_only_res = match_at_arrival(
-            books[dec.key], resize_only_terms, sub.submitted_ns, max_age_ns=max_age_ns
-        )
+        reprice_only_res = match_at_arrival(books[dec.key], reprice_only_terms, sub.submitted_ns, max_age_ns=max_age_ns)
+        resize_only_res = match_at_arrival(books[dec.key], resize_only_terms, sub.submitted_ns, max_age_ns=max_age_ns)
         driver = _classify_fp_driver(
             prop_arr_100_exec=r100.executable_matched,
             prop_at_sub_exec=sp.executable_matched,
