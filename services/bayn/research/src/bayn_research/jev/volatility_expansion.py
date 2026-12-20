@@ -652,7 +652,10 @@ def run_chronological_replay(
             if pending_entries:
                 due = [e for e in pending_entries if e[0] == b]
                 pending_entries = [e for e in pending_entries if e[0] > b]
-                due.sort(key=lambda x: (-x[5], x[2]))
+                orb_due = [e for e in due if e[7] != "PWR_REV"]
+                pwr_due = [e for e in due if e[7] == "PWR_REV"]
+                orb_due.sort(key=lambda x: (-x[5], x[2]))
+
                 for (
                     _fill_b,
                     decision_b,
@@ -662,15 +665,14 @@ def run_chronological_replay(
                     _score,
                     hold_m,
                     sleeve,
-                ) in due:
+                ) in orb_due:
                     if halted or len(open_positions) >= policy.max_concurrent_positions:
                         continue
                     if any(p["symbol"] == sym for p in open_positions):
                         continue
                     cluster = V52_CLUSTERS[sym]
                     if (
-                        sleeve != "PWR_REV"
-                        and sum(1 for p in open_positions if V52_CLUSTERS[p["symbol"]] == cluster and p["side"] == side)
+                        sum(1 for p in open_positions if V52_CLUSTERS[p["symbol"]] == cluster and p["side"] == side)
                         >= policy.max_same_direction_per_cluster
                     ):
                         continue
@@ -679,21 +681,14 @@ def run_chronological_replay(
                     if ent_bar is None or not _is_finite_pos(ent_bar[0]) or ent_bar[4] <= 0.0:
                         continue
                     ent_px = ent_bar[0] * (1.0 + side * exec_cfg.slip_bps / 10_000.0)
-                    if sleeve == "ORB30_GAP":
-                        stop_bps = min(
-                            max(policy.orb_stop_atr_mult * atr_val * 10_000.0, policy.orb_min_stop_bps),
-                            policy.orb_max_stop_bps,
-                        )
-                        pos_wt = min(
-                            policy.max_position_weight,
-                            policy.orb_risk_budget_bps / stop_bps,
-                        )
-                    else:
-                        stop_bps = min(
-                            max(policy.pwr_stop_atr_mult * atr_val * 10_000.0, policy.pwr_min_stop_bps),
-                            policy.pwr_max_stop_bps,
-                        )
-                        pos_wt = policy.pwr_leg_weight
+                    stop_bps = min(
+                        max(policy.orb_stop_atr_mult * atr_val * 10_000.0, policy.orb_min_stop_bps),
+                        policy.orb_max_stop_bps,
+                    )
+                    pos_wt = min(
+                        policy.max_position_weight,
+                        policy.orb_risk_budget_bps / stop_bps,
+                    )
                     stop_px = ent_px * (1.0 - side * stop_bps / 10_000.0)
                     cur_gross = sum(p["notional"] for p in open_positions)
                     rem_gross = max(0.0, eq0 * policy.max_gross_weight - cur_gross)
@@ -712,12 +707,86 @@ def run_chronological_replay(
                             "decision_bar": decision_b,
                             "entry_bar": b,
                             "entry_price": ent_px,
+                            "last_mark": ent_px,
                             "shares": shares,
                             "notional": shares * ent_px,
                             "stop_price": stop_px,
                             "exit_bar": min(b + hold_m, last_bar),
                         }
                     )
+
+                if pwr_due and not halted:
+                    pwr_longs = [
+                        e for e in pwr_due if e[3] == 1 and not any(p["symbol"] == e[2] for p in open_positions)
+                    ]
+                    pwr_shorts = [
+                        e for e in pwr_due if e[3] == -1 and not any(p["symbol"] == e[2] for p in open_positions)
+                    ]
+                    pwr_longs.sort(key=lambda x: (-x[5], x[2]))
+                    pwr_shorts.sort(key=lambda x: (-x[5], x[2]))
+
+                    def _ready_pwr_legs(
+                        legs: list[tuple[int, int, str, int, float, float, int, str]],
+                        side: int,
+                        bars_by_sym: dict[str, dict[int, Bar]],
+                        bar_idx: int,
+                    ) -> list[tuple[tuple[int, int, str, int, float, float, int, str], float, int]]:
+                        ready: list[tuple[tuple[int, int, str, int, float, float, int, str], float, int]] = []
+                        for leg in legs:
+                            sym_exec = bars_by_sym.get(leg[2], {})
+                            ent_bar = sym_exec.get(bar_idx)
+                            if ent_bar is None or not _is_finite_pos(ent_bar[0]) or ent_bar[4] <= 0.0:
+                                continue
+                            ent_px = ent_bar[0] * (1.0 + side * exec_cfg.slip_bps / 10_000.0)
+                            prior_bar = sym_exec.get(bar_idx - 1)
+                            prior_vol = prior_bar[4] if (prior_bar is not None and prior_bar[4] > 0.0) else 0.0
+                            cap_sh = int(exec_cfg.participation_cap * min(prior_vol, ent_bar[4]))
+                            if cap_sh > 0:
+                                ready.append((leg, ent_px, cap_sh))
+                        return ready
+
+                    ready_longs = _ready_pwr_legs(pwr_longs, 1, exec_bars, b)
+                    ready_shorts = _ready_pwr_legs(pwr_shorts, -1, exec_bars, b)
+                    free_slots = policy.max_concurrent_positions - len(open_positions)
+                    max_pairs = min(len(ready_longs), len(ready_shorts), free_slots // 2)
+                    cur_gross = sum(p["notional"] for p in open_positions)
+                    rem_gross = max(0.0, eq0 * policy.max_gross_weight - cur_gross)
+                    for pair_idx in range(max_pairs):
+                        l_leg, l_px, l_cap_sh = ready_longs[pair_idx]
+                        s_leg, s_px, s_cap_sh = ready_shorts[pair_idx]
+                        pair_notional = min(
+                            eq0 * policy.pwr_leg_weight,
+                            rem_gross / 2.0,
+                            l_cap_sh * l_px,
+                            s_cap_sh * s_px,
+                        )
+                        l_sh = int(pair_notional // l_px)
+                        s_sh = int(pair_notional // s_px)
+                        if l_sh <= 0 or s_sh <= 0:
+                            continue
+                        rem_gross = max(0.0, rem_gross - (l_sh * l_px + s_sh * s_px))
+                        for leg, px, sh in ((l_leg, l_px, l_sh), (s_leg, s_px, s_sh)):
+                            _fill_b, decision_b, sym, side, atr_val, _score, hold_m, sleeve = leg
+                            stop_bps = min(
+                                max(policy.pwr_stop_atr_mult * atr_val * 10_000.0, policy.pwr_min_stop_bps),
+                                policy.pwr_max_stop_bps,
+                            )
+                            stop_px = px * (1.0 - side * stop_bps / 10_000.0)
+                            open_positions.append(
+                                {
+                                    "symbol": sym,
+                                    "side": side,
+                                    "sleeve": sleeve,
+                                    "decision_bar": decision_b,
+                                    "entry_bar": b,
+                                    "entry_price": px,
+                                    "last_mark": px,
+                                    "shares": sh,
+                                    "notional": sh * px,
+                                    "stop_price": stop_px,
+                                    "exit_bar": min(b + hold_m, last_bar),
+                                }
+                            )
 
             # 1. Evaluate exits on bar b using SIP.
             still_open: list[dict[str, Any]] = []
@@ -785,12 +854,13 @@ def run_chronological_replay(
                 if vv[sym] > 0.0:
                     vwap_b[sym] = pv[sym] / vv[sym]
 
-            # 3. Update intraday MTM drawdown halt using bar b SIP close.
+            # 3. Update intraday MTM drawdown halt using bar b SIP close (retaining last mark on gaps).
             mtm = realized_net
             for p in open_positions:
                 c_bar = exec_bars.get(p["symbol"], {}).get(b)
                 if c_bar is not None and _is_finite_pos(c_bar[3]):
-                    mtm += p["side"] * (c_bar[3] - p["entry_price"]) * p["shares"]
+                    p["last_mark"] = c_bar[3]
+                mtm += p["side"] * (p["last_mark"] - p["entry_price"]) * p["shares"]
             cur_eq = eq0 + mtm
             if cur_eq > peak_eq:
                 peak_eq = cur_eq
@@ -873,7 +943,7 @@ def run_chronological_replay(
                     scored.sort(key=lambda x: (x[0], x[1]))
                     hold_m = last_bar - fill_b
                     for comp, sym in scored[: policy.pwr_pairs]:
-                        pending_entries.append((fill_b, b, sym, 1, atr[sym], 100.0, hold_m, "PWR_REV"))
+                        pending_entries.append((fill_b, b, sym, 1, atr[sym], abs(comp), hold_m, "PWR_REV"))
                         day_signals.append(
                             SignalEvent(
                                 date=day.date,
@@ -886,7 +956,7 @@ def run_chronological_replay(
                             )
                         )
                     for comp, sym in scored[-policy.pwr_pairs :]:
-                        pending_entries.append((fill_b, b, sym, -1, atr[sym], 100.0, hold_m, "PWR_REV"))
+                        pending_entries.append((fill_b, b, sym, -1, atr[sym], abs(comp), hold_m, "PWR_REV"))
                         day_signals.append(
                             SignalEvent(
                                 date=day.date,
@@ -898,6 +968,54 @@ def run_chronological_replay(
                                 score=comp,
                             )
                         )
+
+        # Resolve any position missing a SIP bar exactly at last_bar using the earliest
+        # subsequent valid bar in the session; fail closed if no closing print exists.
+        if open_positions:
+            for p in open_positions:
+                sym = p["symbol"]
+                sym_exec = exec_bars.get(sym, {})
+                fallback_bar_idx: int | None = None
+                fallback_open = math.nan
+                for m in sorted(sym_exec):
+                    if m > last_bar and m < day.session_len and _is_finite_pos(sym_exec[m][0]):
+                        fallback_bar_idx = m
+                        fallback_open = sym_exec[m][0]
+                        break
+                if fallback_bar_idx is None:
+                    raise ValueError(
+                        f"Incomplete session {day.date}: open position {sym} has no SIP bar at or after "
+                        f"flatten boundary {last_bar}"
+                    )
+                side = p["side"]
+                ex_px = fallback_open * (1.0 - side * exec_cfg.slip_bps / 10_000.0)
+                gross = side * (ex_px - p["entry_price"]) * p["shares"]
+                fees = compute_regulatory_fees(p["shares"], p["entry_price"], ex_px, side, exec_cfg)
+                net = gross - fees
+                realized_gross += gross
+                realized_fees += fees
+                realized_net += net
+                day_trades.append(
+                    SimulatedTrade(
+                        date=day.date,
+                        symbol=sym,
+                        side=side,
+                        sleeve=p["sleeve"],
+                        decision_bar=p["decision_bar"],
+                        entry_bar=p["entry_bar"],
+                        exit_bar=fallback_bar_idx,
+                        shares=p["shares"],
+                        entry_price=p["entry_price"],
+                        exit_price=ex_px,
+                        notional_usd=p["notional"],
+                        gross_pnl_usd=gross,
+                        fees_usd=fees,
+                        net_pnl_usd=net,
+                        return_bps=side * (ex_px / p["entry_price"] - 1.0) * 10_000.0,
+                        exit_reason="TIME_LATE",
+                    )
+                )
+            open_positions = []
 
         daily_results.append(
             DailyReplayResult(

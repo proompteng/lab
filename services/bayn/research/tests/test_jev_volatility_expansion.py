@@ -401,3 +401,104 @@ def test_bootstrap_and_loso_helpers() -> None:
     assert loso_mean == 100.0
     assert bootstrap_daily_mean([]) == (0.0, 0.0, 0.0)
     assert compute_loso_min([]) == (0.0, 0.0)
+
+
+def test_missing_flatten_boundary_bar_resolves_late_or_fails_closed() -> None:
+    days = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    ov = {
+        "AAPL": {329: (100.0, 100.0, 92.0, 92.0, 100_000.0)},
+        "AMD": {329: (100.0, 100.0, 94.0, 94.0, 100_000.0)},
+        "TSLA": {329: (100.0, 108.0, 100.0, 108.0, 100_000.0)},
+        "NVDA": {329: (100.0, 106.0, 100.0, 106.0, 100_000.0)},
+    }
+    day = _make_day("2026-10-03", base, overrides=ov)
+    # Remove AAPL's exact flatten bar 385 while bar 386 still exists -> must exit TIME_LATE at 386.
+    del day.sip["AAPL"][385]
+    days.append(day)
+
+    policy = VolatilityExpansionPolicy(orb_enabled=False, pwr_enabled=True, pwr_pairs=2)
+    summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+    assert len(summary.trades) == 4
+    aapl_trade = next(t for t in summary.trades if t.symbol == "AAPL")
+    assert aapl_trade.exit_bar == 386
+    assert aapl_trade.exit_reason == "TIME_LATE"
+
+    # Removing all bars >= 385 must fail closed with ValueError instead of dropping the trade.
+    for m in range(385, 390):
+        day.sip["AAPL"].pop(m, None)
+    with pytest.raises(ValueError, match="Incomplete session"):
+        run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+
+
+def test_pwr_rev_coordinates_fills_to_preserve_dollar_neutrality() -> None:
+    days = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    ov = {
+        "AAPL": {329: (100.0, 100.0, 92.0, 92.0, 100_000.0)},
+        "AMD": {329: (100.0, 100.0, 94.0, 94.0, 100_000.0)},
+        "TSLA": {329: (100.0, 108.0, 100.0, 108.0, 100_000.0)},
+        "NVDA": {329: (100.0, 106.0, 100.0, 106.0, 100_000.0)},
+    }
+    day = _make_day("2026-10-03", base, overrides=ov)
+    # Remove AAPL's entry bar 330 -> only 1 paired L/S (AMD long vs TSLA short) may fill.
+    del day.sip["AAPL"][330]
+    days.append(day)
+
+    policy = VolatilityExpansionPolicy(orb_enabled=False, pwr_enabled=True, pwr_pairs=2)
+    summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+    longs = [t for t in summary.trades if t.side == 1]
+    shorts = [t for t in summary.trades if t.side == -1]
+    assert len(longs) == 1
+    assert len(shorts) == 1
+    assert longs[0].symbol == "AMD"
+    assert shorts[0].symbol == "TSLA"
+    assert abs(longs[0].notional_usd - shorts[0].notional_usd) < 200.0
+
+    # Asymmetric participation cap must also clip BOTH legs symmetrically.
+    days2 = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    ov2 = {
+        "AAPL": {
+            329: (100.0, 100.0, 92.0, 92.0, 100_000.0),
+            330: (100.0, 100.5, 99.5, 100.0, 400.0),  # caps at 100 shares ($10,000)
+        },
+        "TSLA": {329: (100.0, 108.0, 100.0, 108.0, 100_000.0)},
+    }
+    days2.append(_make_day("2026-10-03", base, overrides=ov2))
+    p1 = VolatilityExpansionPolicy(orb_enabled=False, pwr_enabled=True, pwr_pairs=1)
+    s2 = run_chronological_replay(days2, p1, ReplayExecutionConfig(slip_bps=0.0, participation_cap=0.25))
+    assert len(s2.trades) == 2
+    by_s = {t.symbol: t for t in s2.trades}
+    assert by_s["AAPL"].shares == 100
+    assert by_s["TSLA"].shares == 100
+
+
+def test_mtm_drawdown_halt_preserves_last_mark_on_missing_sip_bar() -> None:
+    days = _warmup_days(2, base_price=100.0, atr_spread=1.0)
+    base = {sym: 100.0 for sym in V52_SYMBOLS}
+    base["AAPL"] = 101.0
+    base["MSFT"] = 101.0
+    ov = {
+        "AAPL": {
+            30: (101.0, 102.0, 101.0, 101.8, 100_000.0),
+            31: (101.0, 101.2, 100.8, 101.0, 100_000.0),
+        },
+        "MSFT": {40: (101.0, 102.0, 101.0, 101.8, 100_000.0)},
+    }
+    for m in range(32, 160):
+        ov["AAPL"][m] = (107.0, 107.2, 106.8, 107.0, 100_000.0)
+    day = _make_day("2026-10-03", base, equity=100_000.0, overrides=ov)
+    # Remove AAPL's SIP bar 33 while AAPL sits at a ~$2,970 unrealized gain.
+    # Retaining the last mark must NOT create a phantom drawdown halt.
+    del day.sip["AAPL"][33]
+    days.append(day)
+
+    policy = VolatilityExpansionPolicy(
+        pwr_enabled=False,
+        orb_risk_budget_bps=100.0,
+        orb_min_stop_bps=50.0,
+        halt_drawdown_bps=180.0,
+    )
+    summary = run_chronological_replay(days, policy, ReplayExecutionConfig(slip_bps=0.0))
+    assert summary.daily_results[-1].halted is False
+    assert sorted(t.symbol for t in summary.trades) == ["AAPL", "MSFT"]
