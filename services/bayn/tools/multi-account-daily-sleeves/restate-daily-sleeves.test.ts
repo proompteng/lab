@@ -11,17 +11,21 @@ import { TestClock } from 'effect/testing'
 import { canonicalHashV1Result } from '@/src/hash'
 import {
   makePaperExecutionBinding,
+  observePaperExecution,
   PaperExecutionState,
   unresolvedPaperExecution,
   type PaperExecutionBinding,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
 import { Side, type OrderRequest } from '@/tools/macro-canary-runner/alpaca'
-import { TimeInForce } from '@/tools/macro-canary-runner/contract'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { Window } from '@/tools/macro-canary-runner/market'
-import type { Snapshot } from '@/tools/macro-canary-runner/planner'
+import { planRebalance, type Snapshot } from '@/tools/macro-canary-runner/planner'
+import { etfs, historyLength, wave5dRevision } from '@/tools/macro-canary-runner/signals'
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
+import { v51ShadowPolicy } from './v51-shadow'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -304,6 +308,43 @@ describe('overnight fee refresh', () => {
         units: '0',
         buckets: reentryPolicy.groups.map((group) => ({ group, count: 0, pnlMicros: '0', units: '0' })),
       },
+      v51ShadowDay: {
+        date: sessionDate,
+        accountHash: 'a'.repeat(64),
+        controlCohort: jevPrograms.JEV_V50.cohort,
+        controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+        policy: v51ShadowPolicy.hash,
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        evidenceHash: 'd'.repeat(64),
+        episodes: 0,
+        unpricedProtection: 0,
+        paired: {
+          skipped: 0,
+          controlMicros: '0',
+          shadowMicros: '0',
+          deltaMicros: '0',
+          stressedControlMicros: '0',
+          stressedShadowMicros: '0',
+          stressedDeltaMicros: '0',
+          controlTurnoverMicros: '0',
+          shadowTurnoverMicros: '0',
+          retainedBps: null,
+        },
+        byGate: v51ShadowPolicy.gates.map((gate) => ({
+          gate,
+          count: 0,
+          pnlMicros: '0',
+          units: '0',
+          standaloneDeltaMicros: '0',
+          standaloneStressedDeltaMicros: '0',
+        })),
+        middayWindow: {
+          retainedEntries: 0,
+          pnlMicros: '0',
+          stressedPnlMicros: '0',
+        },
+      },
     }))
     await handlers.ensureScheduled(ctx)
     expect((await handlers.status(ctx)).reentry).toBeNull()
@@ -330,6 +371,150 @@ describe('overnight fee refresh', () => {
     expect((await handlers.status(ctx)).pressure).toEqual(pressure)
     expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
     expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
+    const v51Shadow = (await handlers.status(ctx)).v51Shadow
+    expect(v51Shadow).toMatchObject({
+      mode: 'shadow',
+      session: sessionDate,
+      controlCohort: 'JEV_V50',
+      paired: { skipped: 0, deltaMicros: '0' },
+      rolling: { pairedSessions: 1, deltaMicros: '0' },
+    })
+    expect(await handlers.v51ShadowResult(ctx, { session: sessionDate })).toEqual(v51Shadow)
+    expect(await handlers.v51ShadowResult(ctx, { session: 'invalid' })).toBeNull()
+  })
+
+  test('v51Shadow isolates incompatible shadow inputs and same-day replays without blocking scorecard settlement or sending orders', async () => {
+    const baseIntraday = emptyDay(sessionDate, due)
+    const validDay = {
+      date: baseIntraday.date,
+      accountHash: 'a'.repeat(64),
+      controlCohort: jevPrograms.JEV_V50.cohort,
+      controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+      policy: v51ShadowPolicy.hash,
+      open: sessionDate + 'T14:30:00.000Z',
+      nextOpen: '2026-12-15T14:30:00.000Z',
+      evidenceHash: 'd'.repeat(64),
+      episodes: 1,
+      unpricedProtection: 0,
+      paired: {
+        skipped: 0,
+        controlMicros: '0',
+        shadowMicros: '0',
+        deltaMicros: '0',
+        stressedControlMicros: '0',
+        stressedShadowMicros: '0',
+        stressedDeltaMicros: '0',
+        controlTurnoverMicros: '0',
+        shadowTurnoverMicros: '0',
+        retainedBps: null,
+      },
+      byGate: v51ShadowPolicy.gates.map((gate) => ({
+        gate,
+        count: 0,
+        pnlMicros: '0',
+        units: '0',
+        standaloneDeltaMicros: '0',
+        standaloneStressedDeltaMicros: '0',
+      })),
+      middayWindow: { retainedEntries: 0, pnlMicros: '0', stressedPnlMicros: '0' },
+    }
+
+    const incompatibleCases = [
+      { name: 'null day', v51ShadowDay: null, expectedBlocked: 'evidence' as const },
+      {
+        name: 'unpriced protection',
+        v51ShadowDay: { ...validDay, unpricedProtection: 1 },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'mismatched date',
+        v51ShadowDay: { ...validDay, date: '2026-12-13' as const },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'mismatched controlMicros',
+        v51ShadowDay: { ...validDay, paired: { ...validDay.paired, controlMicros: '1' } },
+        expectedBlocked: 'evidence' as const,
+      },
+      {
+        name: 'wrong policy hash',
+        v51ShadowDay: { ...validDay, policy: '0'.repeat(64) },
+        expectedBlocked: 'continuity' as const,
+      },
+    ]
+
+    for (const { v51ShadowDay, expectedBlocked } of incompatibleCases) {
+      const harness = start(async () => ({
+        ...first,
+        ranAt: due,
+        intraday: baseIntraday,
+        v51ShadowDay,
+      }))
+      await harness.handlers.ensureScheduled(harness.ctx)
+      const sendsBefore = harness.sends.length
+      harness.setNow(Date.parse(due))
+      expect((await harness.refresh()).error).toBeNull()
+      expect(harness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+      expect((await harness.handlers.status(harness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+      expect((await harness.handlers.status(harness.ctx)).v51Shadow).toEqual({
+        mode: 'shadow',
+        session: sessionDate,
+        blocked: expectedBlocked,
+      })
+      expect(harness.sends.slice(sendsBefore)).toHaveLength(0)
+    }
+
+    const corruptedHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v51ShadowDay: validDay,
+    }))
+    await corruptedHarness.handlers.ensureScheduled(corruptedHarness.ctx)
+    corruptedHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, {
+      observations: 'corrupted',
+      lastFrozenAt: 'invalid',
+      sourceRevision: 'bad',
+      historyHash: 'bad',
+    })
+    const corruptedSendsBefore = corruptedHarness.sends.length
+    corruptedHarness.setNow(Date.parse(due))
+    expect((await corruptedHarness.refresh()).error).toBeNull()
+    expect(corruptedHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+    expect((await corruptedHarness.handlers.status(corruptedHarness.ctx)).v51Shadow).toEqual({
+      mode: 'shadow',
+      session: sessionDate,
+      blocked: 'evidence',
+    })
+    expect(corruptedHarness.sends.slice(corruptedSendsBefore)).toHaveLength(0)
+
+    const priorTrack = {
+      observations: [validDay],
+      lastFrozenAt: '2026-12-14T22:00:00.000Z',
+      sourceRevision: 'a'.repeat(40),
+      historyHash: 'b'.repeat(64),
+    }
+    const replayHarness = start(async () => ({
+      ...first,
+      ranAt: due,
+      intraday: baseIntraday,
+      v51ShadowDay: validDay,
+    }))
+    await replayHarness.handlers.ensureScheduled(replayHarness.ctx)
+    replayHarness.state.set('v51Shadow:' + v51ShadowPolicy.hash, priorTrack)
+    const replaySendsBefore = replayHarness.sends.length
+    replayHarness.setNow(Date.parse(due))
+    expect((await replayHarness.refresh()).error).toBeNull()
+    expect(replayHarness.state.get('intraday:' + sessionDate)).toEqual(baseIntraday)
+    expect(replayHarness.state.get('v51Shadow:' + v51ShadowPolicy.hash)).toEqual(priorTrack)
+    expect((await replayHarness.handlers.status(replayHarness.ctx)).scorecardRefresh?.completedAt).not.toBeNull()
+    expect((await replayHarness.handlers.status(replayHarness.ctx)).v51Shadow).toEqual({
+      mode: 'shadow',
+      session: sessionDate,
+      blocked: 'continuity',
+    })
+    expect(replayHarness.sends.slice(replaySendsBefore)).toHaveLength(0)
   })
 
   test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {
@@ -398,6 +583,70 @@ describe('overnight fee refresh', () => {
       if (source === scheduledFor)
         expect(sends).toContainEqual(expect.objectContaining({ method: 'refreshScorecard', delay: 1000 }))
       else expect(state.has('scorecardRefresh')).toBe(false)
+    }
+  })
+
+  test('one weekend recovery settles a failed Friday refresh without resubmitting any orders', async () => {
+    const friday = '2026-12-19T01:20:00.000Z'
+    const finished = '2026-12-19T01:20:50.251Z'
+    const weekend = '2026-12-19T22:30:00.000Z'
+    const { ctx, handlers, state, sends, setNow, runCalls } = start(async ({ sessionDate }) => {
+      expect(sessionDate).toBe('2026-12-18')
+      const day = emptyDay('2026-12-18', weekend)
+      return {
+        ok: true,
+        ranAt: weekend,
+        intraday: {
+          ...day,
+          realizedMicros: '19570000',
+          unallocatedPostedFeesMicros: '5390000',
+          netRealizedMicros: '14180000',
+          overnightCash: { reconciledAt: weekend, cashMicros: '92905770000' },
+          evidence: { ...day.evidence, openingEquityMicros: '92891590000' },
+        },
+      }
+    })
+    state.set('lastScheduledRun', friday)
+    state.set('lastRunAt', finished)
+    state.set('scorecardRefresh', {
+      scheduledFor: friday,
+      lastRunAt: finished,
+      dueAt: '2026-12-19T11:50:00.000Z',
+      completedAt: '2026-12-19T11:50:58.985Z',
+      error: 'Incomplete intraday ledger',
+    })
+    setNow(Date.parse(weekend))
+    await handlers.ensureScheduled(ctx)
+    await handlers.ensureScheduled(ctx)
+    const dueAt = '2026-12-19T13:20:00.000Z'
+    const timers = () => sends.filter((send) => (send as { method: string }).method === 'refreshScorecard')
+    expect(timers()).toEqual([expect.objectContaining({ parameter: { scheduledFor: dueAt }, delay: 1000 })])
+    const refresh = () => handlers.refreshScorecard(ctx, { scheduledFor: dueAt })
+    expect(await refresh()).toMatchObject({ skipped: false, error: null })
+    expect(await refresh()).toMatchObject({ skipped: true })
+    await handlers.ensureScheduled(ctx)
+    expect(timers()).toHaveLength(1)
+    expect(state.get('intraday:2026-12-18')).toMatchObject({ netRealizedMicros: '14180000' })
+    expect(runCalls).toHaveLength(1)
+  })
+
+  test('weekend recovery cannot overwrite a settled, superseded or expired Friday', async () => {
+    const friday = '2026-12-19T01:20:00.000Z'
+    const finished = '2026-12-19T01:20:50.251Z'
+    for (const reason of ['settled', 'superseded', 'expired', 'exhausted']) {
+      const { ctx, handlers, state, sends, setNow } = start(async () => first)
+      state.set('lastScheduledRun', friday)
+      state.set('lastRunAt', reason === 'superseded' ? '2026-12-19T02:15:27.000Z' : finished)
+      state.set('scorecardRefresh', {
+        scheduledFor: friday,
+        lastRunAt: finished,
+        dueAt: reason === 'exhausted' ? '2026-12-19T13:20:00.000Z' : '2026-12-19T11:50:00.000Z',
+        completedAt: '2026-12-19T13:20:58.985Z',
+        error: reason === 'settled' ? null : 'Incomplete intraday ledger',
+      })
+      setNow(Date.parse(reason === 'expired' ? '2026-12-21T12:20:00.000Z' : '2026-12-19T22:30:00.000Z'))
+      await handlers.ensureScheduled(ctx)
+      expect(sends).not.toContainEqual(expect.objectContaining({ method: 'refreshScorecard' }))
     }
   })
 
@@ -1079,6 +1328,205 @@ describe('durable paper execution observation', () => {
       runScorecard: async () => ({ ok: false, ranAt: '2026-11-30T05:00:00.000Z' }),
     }
   }
+
+  test('keeps O1 partial execution visible while the reviewed book drifts and resizes only on the next review', async () => {
+    const reviewedAt = '2026-12-11'
+    const plan = (
+      signalSession: string,
+      executionDate: Window['executionDate'],
+      reviewDue: boolean,
+      uup = 67,
+      shy = 21,
+    ) => {
+      const initial = signalSession === reviewedAt
+      const price: Record<string, number> = {
+        IEF: 91.73,
+        SHY: initial ? 81.43 : 81.1,
+        UUP: initial ? 30.17 : 30.5,
+        GLD: 350,
+        HYG: 80,
+        TLT: 108.5,
+      }
+      const weights: Record<string, number> = { IEF: 0.17, SHY: 0.0607, UUP: 0.5042, GLD: 0.1, HYG: 0.08, TLT: 0.0851 }
+      const shares = { IEF: initial ? 5 : 13, SHY: initial ? 3 : shy, UUP: uup, GLD: 2, HYG: 1, TLT: 1 }
+      const snapshot: Snapshot = {
+        ...mockSnapshot('11111111-1111-4111-8111-111111111111'),
+        positions: Object.entries(shares).map(([symbol, qty]) => ({
+          symbol,
+          qty: String(qty),
+          side: 'long',
+          market_value: (price[symbol] * qty).toFixed(2),
+        })),
+      }
+      const tif = TimeInForce.ImmediateOrCancel
+      const targetWeights = etfs.map((symbol) => ({ symbol, weight: weights[symbol] ?? 0 }))
+      const rows = etfs.map((symbol) => {
+        const c = price[symbol] ?? 100
+        return { symbol, bar: { t: signalSession + 'T05:00:00.000Z', o: c, l: c, h: c, c, v: 1000 } }
+      })
+      const options = {
+        mode: Mode.PaperSubmit,
+        tif,
+        capitalBudgetCents: 1_000_000,
+        excludeSymbols: [],
+        output: 'restate-state',
+      }
+      const plan = Result.getOrThrow(planRebalance(snapshot, options, executionDate, reviewDue, targetWeights, rows))
+      const window = {
+        executionDate,
+        executionOpenAt: executionDate + 'T14:30:00.000Z',
+        lastCloseAt: signalSession + 'T21:00:00.000Z',
+      }
+      const zeroes = etfs.map((symbol) => ({ symbol, value: 0 }))
+      const material = {
+        schemaVersion: 'bayn.macro-canary-rebalance-receipt.v1',
+        strategyRevision: wave5dRevision,
+        broker: 'alpaca-paper',
+        tif,
+        signalSession,
+        signalCloseAt: window.lastCloseAt,
+        executionSession: executionDate,
+        executionOpenAt: window.executionOpenAt,
+        barSha256: 'a'.repeat(64),
+        signalBars: {
+          feed: 'sip',
+          timeframe: '1Day',
+          adjustment: 'all',
+          sessions: historyLength,
+          firstSession: '2025-09-12',
+          macroSeedSessions: 2450,
+        },
+        rawSizingBars: { feed: 'sip', timeframe: '1Day', adjustment: 'raw', rows },
+        signals: {
+          reviewedAt: reviewDue ? signalSession : reviewedAt,
+          reviewDue,
+          targetWeights,
+          canaries: [],
+          canaryProtection: 0,
+          tsmomScores: zeroes,
+          sleeves: [],
+          idleShyWeight: 0,
+          macro: { quadrant: 'Stagflation', credit: 0, inflation: 0, dollar: 0, unsmoothedWeights: zeroes },
+        },
+        reconciliation: snapshot,
+        plan,
+      }
+      const planSha256 = Result.getOrThrow(canonicalHashV1Result(material))
+      const ranAt = executionDate + 'T12:00:00.000Z'
+      const receipt = { ...material, mode: options.mode, timestamp: ranAt, planSha256 }
+      return {
+        ok: true as const,
+        ranAt,
+        receipt,
+        planSha256,
+        snapshot,
+        window,
+        blocked: null,
+        orders: plan.orders.map(({ request }) => request),
+      }
+    }
+    const original = plan(reviewedAt, '2026-12-14', true)
+    expect(original.orders.map(({ symbol, qty, limit_price }) => [symbol, qty, limit_price])).toEqual([
+      ['IEF', '13', '91.86'],
+      ['SHY', '26', '81.55'],
+      ['UUP', '99', '30.21'],
+    ])
+    const binding = makePaperExecutionBinding(original)
+    if (binding === null) throw new Error('Invalid O1 execution fixture')
+    const idle = plan('2026-12-18', '2026-12-21', false)
+    const history = original.orders.map((request, i) => ({
+      ...request,
+      id: `0000000${i}-1111-4111-8111-111111111111`,
+      status: 'canceled',
+      filled_qty: ['8', '18', '0'][i],
+      filled_avg_price: i === 2 ? null : request.limit_price,
+      filled_at: i === 2 ? null : '2026-12-14T14:30:02.000Z',
+    }))
+    const observation = observePaperExecution(binding, idle.snapshot, history, '2026-12-14T14:40:02.475Z')
+    expect(observation.state).toBe(PaperExecutionState.Incomplete)
+    const { ctx, state, sends, routeCalls, setNow } = createMockContext(Date.parse(idle.ranAt), {
+      canaryOpeningPlan: original,
+      latestCanary: { ok: true, phase: 'idle', ranAt: idle.ranAt, receipt: idle.receipt },
+    })
+    let execution = { binding, observation, lastObservationIndex: 0, final: true }
+    routeCalls(async ({ method, key, parameter }) =>
+      method === 'paperExecution' && key === 'macro-canary' && parameter.planSha256 === original.planSha256
+        ? execution
+        : null,
+    )
+    const runtime = runtimeWith(unusedObservation)
+    let next = idle
+    const handlers = makeBaynDailySleevesHandlers({ ...runtime, canary: { ...runtime.canary, plan: async () => next } })
+    const context = ctx as unknown as restate.ObjectContext
+    const status = async () => (await handlers.status(context)).latestCanary
+    const shortfall = {
+      ok: false,
+      phase: 'incomplete',
+      allocation: {
+        nextAction: 'resize-at-next-review',
+        reviewedAt,
+        executionSession: '2026-12-14',
+        planSha256: original.planSha256,
+        unfilled: [
+          { symbol: 'IEF', unfilledQty: '5' },
+          { symbol: 'SHY', unfilledQty: '8' },
+          { symbol: 'UUP', unfilledQty: '99' },
+        ],
+        outsideBand: [
+          { symbol: 'SHY', currentWeight: 0.17031, targetWeight: 0.0607, reviewedTargetWeight: 0.23695 },
+          { symbol: 'UUP', currentWeight: 0.20435, targetWeight: 0.5042 },
+        ],
+      },
+    }
+    expect(await status()).toMatchObject(shortfall)
+    expect((await handlers.runSession(context)).canary).toMatchObject(shortfall)
+    expect((await status())?.receipt).toEqual(idle.receipt)
+    for (const stale of [
+      { ...observation, accountId: '22222222-2222-4222-8222-222222222222' },
+      { ...observation, planSha256: 'f'.repeat(64) },
+      { ...observation, state: PaperExecutionState.Unresolved },
+      { ...observation, state: PaperExecutionState.Filled },
+      {
+        ...observation,
+        state: PaperExecutionState.Filled,
+        orders: observation.orders.map((order) => ({
+          ...order,
+          filledQty: order.requestedQty,
+          state: PaperExecutionState.Filled,
+        })),
+      },
+      { ...observation, outstandingOrders: 1 },
+    ]) {
+      execution = { ...execution, observation: stale }
+      expect(await status()).toMatchObject({ ok: false, phase: 'unresolved' })
+    }
+    execution = { ...execution, observation }
+    const sizing = original.receipt.plan.sizing
+    for (const damaged of [sizing.slice(1), [sizing[1], ...sizing.slice(1)]]) {
+      const { mode, timestamp, planSha256: _digest, ...material } = original.receipt
+      const changed = { ...material, plan: { ...material.plan, sizing: damaged } }
+      const planSha256 = Result.getOrThrow(canonicalHashV1Result(changed))
+      state.set('canaryOpeningPlan', { ...original, planSha256, receipt: { ...changed, mode, timestamp, planSha256 } })
+      expect(await status()).toMatchObject({ ok: false, phase: 'unresolved' })
+    }
+    state.set('canaryOpeningPlan', original)
+    next = plan('2026-12-18', '2026-12-21', false, 68)
+    expect((await handlers.runSession(context)).canary.phase).toBe('unresolved')
+    next = plan('2026-12-21', '2026-12-22', false, 165, 7)
+    setNow(Date.parse(next.ranAt))
+    expect((await handlers.runSession(context)).canary.phase).toBe('idle')
+    expect((await status())?.allocation).toBeUndefined()
+    expect(sends).not.toContainEqual(expect.objectContaining({ method: 'runOpening' }))
+    next = plan('2027-01-13', '2027-01-14', true)
+    setNow(Date.parse(next.ranAt))
+    expect((await handlers.runSession(context)).canary.phase).toBe('planned')
+    expect(state.get('canaryOpeningPlan')).toMatchObject({
+      orders: [
+        { symbol: 'SHY', qty: '14', limit_price: '81.22' },
+        { symbol: 'UUP', qty: '98', limit_price: '30.54' },
+      ],
+    })
+  })
 
   test('archives terminal unfilled outcomes, updates status, and never resubmits after restart or later sessions', async () => {
     const { ctx, state, sends, binding } = fixture()

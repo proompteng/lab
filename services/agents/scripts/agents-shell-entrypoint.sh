@@ -25,5 +25,9 @@ if [[ -z "${KUBECONFIG:-}" && ! -f "${HOME}/.kube/config" && -n "${KUBERNETES_SE
 fi
 
 ./scripts/install-agents-shell-pstack.sh
+if [[ ! -e "$HOME/.agents/skills/orx" && ! -L "$HOME/.agents/skills/orx" ]]; then
+  mkdir -p "$HOME/.agents/skills"
+  ln -s /share/openresearch/orx "$HOME/.agents/skills/orx"
+fi
 
 exec bun src/server/agents-shell-mcp.ts

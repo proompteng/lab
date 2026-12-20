@@ -79,6 +79,7 @@ import {
 import {
   deferPostMutationReconciliation,
   isPostMutationReconciliation,
+  mutationBound,
   mutationDecisionInput,
   runRecoveryFirstCyclePass,
   recoverExpiredEntryBeforeReconciliation,
@@ -406,6 +407,35 @@ const isBusyReconciliationPreparation = (error: CycleRunnerError): boolean =>
   error.cause instanceof OperationalError &&
   isReconciliationPreparationContention(error.cause.cause)
 
+type TimedExitWindowTrack = {
+  readonly cycleId: string
+  readonly maximumHoldDueAt: string
+  readonly maximumHoldExitAt: string
+  readonly windowMissLogged: boolean
+  readonly deadlineMissLogged: boolean
+  readonly recoveryLogged: boolean
+}
+
+const reconciliationMissReason = (
+  error: CycleRunnerError,
+):
+  | 'BROKER_OBSERVATION_PENDING'
+  | 'NO_ADMISSIBLE_CUT'
+  | 'PREPARATION_CONTENTION'
+  | 'RECONCILIATION_TIMEOUT'
+  | 'RECONCILIATION_FAILED' => {
+  if (pendingBrokerReconciliation(error) !== undefined) return 'BROKER_OBSERVATION_PENDING'
+  if (isMissingBrokerObservation(error)) return 'NO_ADMISSIBLE_CUT'
+  if (isBusyReconciliationPreparation(error)) return 'PREPARATION_CONTENTION'
+  if (
+    error.cause instanceof OperationalError &&
+    (error.cause.cause instanceof ReconciliationPassTimeoutError ||
+      (error.cause.cause instanceof BrokerReadError && error.cause.cause.kind === BrokerReadErrorKind.Timeout))
+  )
+    return 'RECONCILIATION_TIMEOUT'
+  return 'RECONCILIATION_FAILED'
+}
+
 const routeDecisionReconciliationFailure = (error: CycleRunnerError): CycleRunnerError => {
   if (error.operation !== 'build-decision' || !(error.cause instanceof CycleDecisionBuildError)) return error
   const cause = error.cause.cause
@@ -422,6 +452,7 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
   maximumAgeMs: number,
   cadence: Ref.Ref<MutationReconciliationCadenceState>,
   reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, ReconciliationRuntime>,
+  requirePreflight: boolean,
 ): Effect.Effect<ReconciliationPassResult | undefined, CycleRunnerError, ObserveDecisionRuntime> =>
   Effect.gen(function* () {
     const nowNanos = yield* Clock.currentTimeNanos
@@ -439,7 +470,8 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
     const previous = state.lastResult
-    if (previous === undefined) return undefined
+    if (previous === undefined)
+      return requirePreflight ? yield* attemptMutationIdleReconciliation(cadence, reconcile) : undefined
     const { projection } = yield* BrokerRead
     const cut = reconciliationObservationCut(previous)
     if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
@@ -594,7 +626,7 @@ export const maximumHoldContinuationDelayMs = (
 ): number | undefined => {
   if (result.outcome !== 'RECOVERED' || result.action !== 'WAITING' || result.maximumHoldDueAt === undefined)
     return undefined
-  const dueAt = Date.parse(result.maximumHoldDueAt)
+  const dueAt = Date.parse(result.maximumHoldExitAt ?? result.maximumHoldDueAt)
   const remainingMs = dueAt - Date.parse(observedAt)
   const closeRemainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
   if (!Number.isSafeInteger(remainingMs) || !Number.isSafeInteger(closeRemainingMs) || closeRemainingMs <= 0)
@@ -778,6 +810,8 @@ const makeRecoveryFirstCycleDriverEffect = (
     const postExitCloseAt = yield* Ref.make<string | undefined>(undefined)
     // This hint only accelerates lookup-only confirmation. A restart retains normal durable recovery.
     const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
+    // In-process observability state only: emit one warning/error per missed timed-exit boundary without changing authority.
+    const timedExitTrack = yield* Ref.make<TimedExitWindowTrack | undefined>(undefined)
     // The generation deadline can interrupt reconciliation before its own timeout is reported.
     // Clear this marker before entering any cycle work; only the serialized preflight may retry without restriction.
     const preflightOnly = yield* Ref.make(false)
@@ -796,12 +830,60 @@ const makeRecoveryFirstCycleDriverEffect = (
           : Effect.void,
       ),
     )
+    const logTimedExitObservationMiss = (observedAt: string, reason: string) =>
+      Effect.gen(function* () {
+        const track = yield* Ref.get(timedExitTrack)
+        if (track === undefined || observedAt < track.maximumHoldExitAt) return
+        if (observedAt >= track.maximumHoldDueAt) {
+          if (track.deadlineMissLogged) return
+          yield* Effect.logError('Jev timed exit hard deadline missed due to unavailable broker observation').pipe(
+            Effect.annotateLogs({
+              service: 'bayn',
+              cycleId: track.cycleId,
+              maximumHoldExitAt: track.maximumHoldExitAt,
+              maximumHoldDueAt: track.maximumHoldDueAt,
+              observedAt,
+              deadlineOverrunMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldDueAt)),
+              reason,
+            }),
+          )
+          yield* Ref.set(timedExitTrack, {
+            ...track,
+            windowMissLogged: true,
+            deadlineMissLogged: true,
+            recoveryLogged: false,
+          })
+          return
+        }
+        if (track.windowMissLogged) return
+        yield* Effect.logWarning('Jev timed exit window missed due to unavailable broker observation').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            cycleId: track.cycleId,
+            maximumHoldExitAt: track.maximumHoldExitAt,
+            maximumHoldDueAt: track.maximumHoldDueAt,
+            observedAt,
+            windowElapsedMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldExitAt)),
+            remainingBudgetMs: Math.max(0, Date.parse(track.maximumHoldDueAt) - Date.parse(observedAt)),
+            reason,
+          }),
+        )
+        yield* Ref.set(timedExitTrack, { ...track, windowMissLogged: true, recoveryLogged: false })
+      })
     const observeReconciliationFailure = (error: CycleRunnerError) => {
       const pending = pendingBrokerReconciliation(error)
       if (pending !== undefined)
         return currentUtcInstant.pipe(
           Effect.flatMap((observedAt) =>
-            observeMutationPass(startup, { outcome: 'WAITING', observedAt, waitReason: 'BROKER_OBSERVATION_PENDING' }),
+            logTimedExitObservationMiss(observedAt, 'BROKER_OBSERVATION_PENDING').pipe(
+              Effect.andThen(
+                observeMutationPass(startup, {
+                  outcome: 'WAITING',
+                  observedAt,
+                  waitReason: 'BROKER_OBSERVATION_PENDING',
+                }),
+              ),
+            ),
           ),
           Effect.map((observation) => ({
             observation,
@@ -813,6 +895,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         )
       return Effect.gen(function* () {
         const observedAt = yield* currentUtcInstant
+        yield* logTimedExitObservationMiss(observedAt, reconciliationMissReason(error))
         const closeAt = yield* Ref.get(postExitCloseAt)
         const remaining = closeAt === undefined ? 0 : Date.parse(closeAt) - Date.parse(observedAt)
         const missingPostExitCut = remaining > 0 && isMissingBrokerObservation(error)
@@ -873,6 +956,76 @@ const makeRecoveryFirstCycleDriverEffect = (
       )
     const completeCycleAdvance = (result: RecoveryFirstCyclePassResult) =>
       Effect.gen(function* () {
+        const previousTrack = yield* Ref.get(timedExitTrack)
+        const observedAt = yield* currentUtcInstant
+        const emitTimedExitRecovery = (track: TimedExitWindowTrack) =>
+          Effect.logInfo('Jev timed exit observation recovered after missed window').pipe(
+            Effect.annotateLogs({
+              service: 'bayn',
+              cycleId: track.cycleId,
+              maximumHoldExitAt: track.maximumHoldExitAt,
+              maximumHoldDueAt: track.maximumHoldDueAt,
+              observedAt,
+              deadlineOverrunMs: Math.max(0, Date.parse(observedAt) - Date.parse(track.maximumHoldDueAt)),
+              recoveredAfterDeadline: observedAt >= track.maximumHoldDueAt,
+            }),
+          )
+        if (
+          !isPostMutationReconciliation(result) &&
+          result.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          result.maximumHoldDueAt !== undefined
+        ) {
+          const maximumHoldExitAt = result.maximumHoldExitAt ?? result.maximumHoldDueAt
+          const maximumHoldCycleId = result.maximumHoldCycleId ?? result.cycle.identity.cycleId
+          const sameWindow =
+            previousTrack?.cycleId === maximumHoldCycleId &&
+            previousTrack.maximumHoldDueAt === result.maximumHoldDueAt &&
+            previousTrack.maximumHoldExitAt === maximumHoldExitAt
+          const nextTrack: TimedExitWindowTrack = {
+            cycleId: maximumHoldCycleId,
+            maximumHoldDueAt: result.maximumHoldDueAt,
+            maximumHoldExitAt,
+            windowMissLogged: sameWindow ? previousTrack.windowMissLogged : false,
+            deadlineMissLogged: sameWindow ? previousTrack.deadlineMissLogged : false,
+            recoveryLogged: sameWindow ? previousTrack.recoveryLogged : false,
+          }
+          yield* Ref.set(timedExitTrack, nextTrack)
+          if (result.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
+            yield* logTimedExitObservationMiss(observedAt, 'STALE_BROKER_EVIDENCE')
+          } else if (
+            sameWindow &&
+            (previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) &&
+            !previousTrack.recoveryLogged
+          ) {
+            yield* emitTimedExitRecovery(nextTrack)
+            yield* Ref.set(timedExitTrack, { ...nextTrack, recoveryLogged: true })
+          }
+        } else if (previousTrack !== undefined) {
+          const sameCycleInFlight = isPostMutationReconciliation(result)
+            ? result.cycle.identity.cycleId === previousTrack.cycleId
+            : result.outcome === 'RECOVERED' &&
+              result.action === 'WAITING' &&
+              result.cycle.identity.cycleId === previousTrack.cycleId
+          const trackedCycleTerminal =
+            !isPostMutationReconciliation(result) &&
+            (result.outcome === 'WINDOW_CLOSED' ||
+              (result.outcome === 'ALREADY_TERMINAL' && result.cycle.identity.cycleId === previousTrack.cycleId) ||
+              (result.outcome === 'RECOVERED' &&
+                result.cycle.identity.cycleId === previousTrack.cycleId &&
+                (result.action === 'COMPLETED' || result.action === 'BLOCKED' || result.action === 'NO_TRADE')))
+          if (sameCycleInFlight) {
+            if ((previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) && !previousTrack.recoveryLogged) {
+              yield* emitTimedExitRecovery(previousTrack)
+              yield* Ref.set(timedExitTrack, { ...previousTrack, recoveryLogged: true })
+            }
+          } else if (trackedCycleTerminal) {
+            if ((previousTrack.windowMissLogged || previousTrack.deadlineMissLogged) && !previousTrack.recoveryLogged) {
+              yield* emitTimedExitRecovery(previousTrack)
+            }
+            yield* Ref.set(timedExitTrack, undefined)
+          }
+        }
         if (isPostMutationReconciliation(result)) {
           yield* Ref.set(
             cancellationContinuation,
@@ -957,15 +1110,17 @@ const makeRecoveryFirstCycleDriverEffect = (
         )
         return result
       }).pipe(Effect.matchEffect({ onFailure: observeCycleFailure, onSuccess: completeCycleAdvance }))
-    const reconciliationPreflight = reconcileMutationBeforeExternallyDrivenAdvance(
-      input,
-      policy.maxBrokerStateAgeMs,
-      cadence,
-      reconcile,
-    )
+    const reconciliationPreflight = (requirePreflight: boolean) =>
+      reconcileMutationBeforeExternallyDrivenAdvance(
+        input,
+        policy.maxBrokerStateAgeMs,
+        cadence,
+        reconcile,
+        requirePreflight,
+      )
     const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) =>
       Ref.set(preflightOnly, true).pipe(
-        Effect.andThen(reconciliationPreflight),
+        Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
         Effect.matchEffect({
           onFailure: observeReconciliationFailure,
           onSuccess: (preflight) =>
@@ -1012,6 +1167,11 @@ const makeRecoveryFirstCycleDriverEffect = (
             }).pipe(Effect.result)
       if (Result.isFailure(lookup)) return yield* observeCycleFailure(lookup.failure)
       const unfinished = capability._tag === 'RecoveryOnly' ? undefined : { cycles: lookup.success }
+      if (unfinished !== undefined) {
+        const track = yield* Ref.get(timedExitTrack)
+        if (track !== undefined && !unfinished.cycles.some((candidate) => candidate.identity.cycleId === track.cycleId))
+          yield* Ref.set(timedExitTrack, undefined)
+      }
       const release = yield* ExecutionProtectionRelease
       if (release !== undefined) {
         const releaseCycle = unfinished?.cycles.find((candidate) => candidate.identity.cycleId === release.cycleId)

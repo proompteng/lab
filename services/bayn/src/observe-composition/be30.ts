@@ -3,7 +3,7 @@ import { Duration, Effect, Option, Result } from 'effect'
 import { OrderStatus, OrderType, PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import type { AutonomousCycle } from '../cycle/model'
-import { be30Config, be30CostBuffer, makeBe30Command } from '../execution/be30'
+import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
 import {
   isBracketProtection,
@@ -212,13 +212,15 @@ export const advanceBe30 = (input: {
           quote: { symbol, observedAt: quote.eventAt, bidMicros: bid, askMicros: ask },
           completedBarMfe: { throughAt: query.rangeEndAt, peakPriceMicros: peak },
         },
+        be30ConfigForProtocol(protocol).limitSlippageBps,
+        be30ConfigForProtocol(protocol).policy.breakevenRatchet.activateFavorableBps,
       ),
     )
     if (command === null) return
     const now = yield* currentUtcInstant
     if (now >= validUntil) return
     const outcome = yield* input.replace({
-      config: be30Config,
+      config: be30ConfigForProtocol(protocol),
       be30: command,
       parent,
       expectedGroup: group,

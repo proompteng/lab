@@ -1,6 +1,13 @@
 import { Result, Schema } from 'effect'
 
-import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import {
+  equityAlphaFilterPolicyForProtocol,
+  equityRiskParityMode,
+  fundedRiskParityQuantity,
+  protectiveStopLimitSlippageBps,
+  rewardRiskStopLimitSlippageBps,
+  tradeAnchoredEntryPolicyForProtocol,
+} from './v47-equity-policy'
 import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
@@ -32,7 +39,6 @@ import {
   IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
-  timedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import { chartPresenceIsAbsent } from './judgment-policy'
 import type { JevProtocolMaterial } from './protocol'
@@ -236,11 +242,8 @@ const evaluateShortProposalFunding = (input: {
 }) =>
   Result.gen(function* () {
     const { protocol, symbol, feeAt, askMicros, economics, stop, target } = input
-    const stopLimit = quantizeInstrumentPriceMicros(
-      symbol,
-      (stop * BigInt(10_000 + protocol.maximumEntryLimitSlippageBps)) / 10_000n,
-      'DOWN',
-    )
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
+    const stopLimit = quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + stopSlippageBps)) / 10_000n, 'DOWN')
     if (
       target <= 0n ||
       target >= BigInt(economics.minimumEntryPriceMicros) ||
@@ -262,8 +265,17 @@ const evaluateShortProposalFunding = (input: {
     }
     const proceeds = BigInt(economics.saleNetProceedsMicros)
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + rrSlippageBps)) / 10_000n, 'DOWN')
+    const rrStopPnl =
+      rrStopLimit === stopLimit
+        ? stopPnl
+        : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
-    if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) return null
+    if (stopPnl >= 0n || !isShortPayoffFunded(protocol, targetPnl, rrStopPnl)) return null
     return { stopLimit, stopPnl, targetPnl } as const
   })
 
@@ -456,6 +468,7 @@ const evaluateOptInShortProposal = (input: {
       const anchored = yield* Result.try({
         try: () =>
           evaluateTradeAnchoredEntryPrice({
+            policy: tradeAnchoredEntryPolicyForProtocol(protocol),
             observation: {
               symbol,
               side: TradeAnchoredEntrySide.Short,
@@ -511,7 +524,7 @@ const evaluateOptInShortProposal = (input: {
 
     const stopLimit = quantizeInstrumentPriceMicros(
       symbol,
-      (stop * BigInt(10_000 + protocol.maximumEntryLimitSlippageBps)) / 10_000n,
+      (stop * BigInt(10_000 + protectiveStopLimitSlippageBps(protocol))) / 10_000n,
       'DOWN',
     )
     if (target <= 0n || target >= minimumEntryPrice || stop <= minimumEntryPrice || stopLimit < stop) {
@@ -582,9 +595,19 @@ const evaluateOptInShortProposal = (input: {
     if (proceeds <= 0n) return null
 
     const common = { protocol, symbol, feeAt, quantityAtoms }
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + rrSlippageBps)) / 10_000n, 'DOWN')
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
+    const rrStopPnl =
+      rrStopLimit === stopLimit
+        ? stopPnl
+        : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
-    if (stopPnl >= 0n || targetPnl <= 0n) return null
+    if (stopPnl >= 0n || rrStopPnl >= 0n || targetPnl <= 0n) return null
     if (usesTimedAlphaFilter(protocol)) {
       if (input.displayedBidQuantityAtoms === undefined || input.displayedBidQuantityAtoms < 0n) return null
       const alphaDecision = yield* evaluateIntradayAlphaFilter(
@@ -596,19 +619,19 @@ const evaluateOptInShortProposal = (input: {
               ? IntradayAlphaSetup.BaseBreakdown
               : IntradayAlphaSetup.ResistanceRejection,
           modeledGainMicros: targetPnl.toString(),
-          modeledLossMicros: (-stopPnl).toString(),
+          modeledLossMicros: (-rrStopPnl).toString(),
           plannedTargetQuantityAtoms: quantityAtoms.toString(),
           displayedBidQuantityAtoms: input.displayedBidQuantityAtoms.toString(),
           evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? feeAt,
           ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
         },
-        timedCooldownIntradayAlphaFilterPolicy,
+        equityAlphaFilterPolicyForProtocol(protocol),
       )
       if (!alphaDecision.admitted)
         return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone
           ? rewardRiskDeadZone
           : null
-    } else if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) {
+    } else if (!isShortPayoffFunded(protocol, targetPnl, rrStopPnl)) {
       return null
     }
 

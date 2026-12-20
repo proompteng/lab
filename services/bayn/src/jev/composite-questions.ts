@@ -123,6 +123,7 @@ const bidDepthCoverage = (funding: Funding, proposal: NativeEntryProposal) => {
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
 export const makeCompositeEntryJudgmentRequest = (input: {
+  readonly model: JevRequest['model']
   readonly chart: NativeChartEvidence
   readonly assessments: ChartAssessmentsMaterial
   readonly proposals: readonly NativeEntryProposal[]
@@ -234,7 +235,7 @@ export const makeCompositeEntryJudgmentRequest = (input: {
       }
     }
     return yield* prepareJevRequest({
-      model: jevModel,
+      model: input.model,
       state: {
         schemaVersion: compositeEvidenceVersion,
         symbol: chart.symbol,

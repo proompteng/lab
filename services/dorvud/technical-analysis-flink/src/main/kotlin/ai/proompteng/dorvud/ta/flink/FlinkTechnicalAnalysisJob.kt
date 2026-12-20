@@ -1025,7 +1025,7 @@ private typealias MicroBarEnvelope = Envelope<MicroBarPayload>
 internal class MicrobarOperator :
   org.apache.flink.streaming.api.operators.KeyedProcessOperator<String, RecordedTrade, MicroBarEnvelope>(MicrobarProcessFunction()) {
   // Each callback finalizes one bucket atomically; Flink may checkpoint between callbacks in a watermark burst.
-  override fun useInterruptibleTimers(): Boolean = true
+  override fun useInterruptibleTimers(configuration: org.apache.flink.configuration.ReadableConfig): Boolean = true
 }
 
 internal class MicrobarProcessFunction : KeyedProcessFunction<String, RecordedTrade, MicroBarEnvelope>() {

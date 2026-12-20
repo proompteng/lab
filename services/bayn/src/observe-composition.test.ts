@@ -8962,11 +8962,13 @@ test.each(['known', 'unknown', 'publication', 'filled', 'unaccounted'] as const)
   },
 )
 
-test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'midday-rejected'] as const)(
+test.each(['wide-iex-armed', 'gap-armed', 'timed', 'wide-iex-absent', 'midday-native', 'midday-rejected'] as const)(
   'advancePositionProtection preserves native exits at the strategy boundary: %s',
   async (scenario) => {
     const fixture = await executionLifecycleFixture()
-    const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 1_000)
+    const observedAt = utcInstantFromEpochMillis(
+      Date.parse(fixture.document.createdAt) + (scenario === 'timed' ? 44 * 60_000 + 30_000 : 1_000),
+    )
     const decision = fixture.document.strategyDecision
     if (decision?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Entry fixture required')
     const symbol = fixture.intent.symbol
@@ -9193,8 +9195,9 @@ test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'm
     let replacement: typeof intent | undefined
     const program = {
       ...sandboxExecutionProgram(),
-      cancelProtectionOrder: (owner: string, brokerOrderId: string) =>
+      cancelProtectionOrder: (owner: string, brokerOrderId: string, target?: { readonly reason: JevExitReason }) =>
         Effect.sync(() => {
+          if (scenario === 'timed') expect(target?.reason).toBe(JevExitReason.MaximumHold)
           calls.push(`${owner}:${brokerOrderId}`)
           return {
             _tag: 'Accepted',
@@ -9291,12 +9294,16 @@ test.each(['wide-iex-armed', 'gap-armed', 'wide-iex-absent', 'midday-native', 'm
           observedAt,
           waitReason: 'JEV_POSITION_HELD',
           maximumHoldDueAt: jevMaximumHoldDueAt(fixture.document.createdAt, decision.exitPolicy.maximumHoldingMinutes),
+          maximumHoldExitAt: utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 44 * 60_000 + 30_000),
           maximumHoldEvaluatedAt: observedAt,
         },
       })
       expect(calls).toEqual([])
-    } else if (scenario === 'gap-armed') {
-      expect(result._tag).toBe('PostMutationReconciliation')
+    } else if (scenario === 'gap-armed' || scenario === 'timed') {
+      expect(result).toMatchObject({
+        _tag: 'PostMutationReconciliation',
+        protectionReleaseCycleId: fixture.boundCycle.identity.cycleId,
+      })
       expect(calls).toEqual([`${intent.intentId}:${order.brokerOrderId}`])
     } else {
       expect(result).toMatchObject({ _tag: 'Ready', exitTarget: { reason: JevExitReason.ProtectiveStop } })

@@ -1264,7 +1264,7 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
       )
         return yield* fail(
           CausalProjectionFailureCode.DecisionEvidenceMismatch,
-          'Causal projection request does not bind a unique v44, v45, v46, v47, or v49 IEX equity observation',
+          'Causal projection request does not bind a unique v44, v45, v46, v47, v49, or v50 IEX equity observation',
         )
       seenBatches.add(batchPlan.batchId)
 

@@ -78,6 +78,7 @@ const fixture = (
     }),
   )
   const input = {
+    model: protocol.model,
     chart,
     numericalState: {
       schemaVersion: 'bayn.jev-entry-state.v24',

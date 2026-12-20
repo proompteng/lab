@@ -7,7 +7,6 @@ import {
   JevPositionEvidenceSchema,
   type JevExitEvidenceMaterial,
   jevBrokerEvidenceFreshUntilMs,
-  jevMaximumHoldDueAt,
   jevProtectiveStopCrossed,
   validateJevPositionEvidence,
   verifiedPositionQuote,
@@ -31,17 +30,14 @@ type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema
 /** Pure reproduction preserves the decoded policy and evidence without supplying current defaults. */
 export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
-    const { portfolio, position, firstFill, entryPlan, now } = yield* validateJevPositionEvidence(evidence)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
     if (
       portfolio.be30Command !== undefined &&
       portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
     )
       return yield* Result.fail(new JevContractError({ message: 'BE30 protection belongs to a different generation' }))
-    const holdDue = jevMaximumHoldDueAt(firstFill.occurredAt, entryPlan.levels.maximumHoldingMinutes)
-    if (portfolio.exitRequestedAt !== null || now >= Date.parse(holdDue))
-      return yield* Result.fail(
-        new JevContractError({ message: 'An exit request or elapsed holding limit forbids a hold' }),
-      )
+    if (portfolio.exitRequestedAt !== null || now >= Date.parse(exitAt))
+      return yield* Result.fail(new JevContractError({ message: 'An exit request or due timed exit forbids a hold' }))
     const short = isShortExitPlan(entryPlan)
     const { bid, ask, quote } = yield* verifiedPositionQuote(
       { ...evidence, symbol: position.symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) },
@@ -58,7 +54,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       entryDecisionHash: portfolio.entryDecisionHash,
       validUntil: new Date(
         Math.min(
-          Date.parse(holdDue),
+          Date.parse(exitAt),
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
           Date.parse(quote.eventAt) + evidence.protocol.maximumQuoteAgeMs,
         ),

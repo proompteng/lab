@@ -19,7 +19,7 @@ const runBootstrap = (overrides: Record<string, string> = {}) => {
   roots.push(root)
   const home = join(root, 'home')
   const bin = join(root, 'bin')
-  mkdirSync(home)
+  mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
   mkdirSync(bin)
   mkdirSync(join(root, 'scripts'))
 

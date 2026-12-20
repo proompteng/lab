@@ -15,7 +15,7 @@ import {
 
 import { PostgresClientLive } from '../db/postgres-client'
 import { IsoDateSchema } from '../schemas'
-import { JevClient, JevClientLive, JevError } from './client'
+import { JevClient, V48ShadowJevClientLive, JevError } from './client'
 import { JevContractError, JevFailure } from './contract'
 import { JevHttpClientLive } from './http'
 import { v48DeterministicCoreIdentity as identity, v48DeterministicCoreProtocolDocument as protocol } from './protocol'
@@ -97,7 +97,7 @@ const buildDefaultEntryClient = (): Effect.Effect<
     const key = yield* Config.Redacted('BAYN_V48_SHADOW_JEV_API_KEY')
     const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
     const context = yield* Layer.build(
-      JevClientLive(key, protocol.jev.maxBudgetMs).pipe(Layer.provide(JevHttpClientLive(proxy))),
+      V48ShadowJevClientLive(key, protocol.jev.maxBudgetMs).pipe(Layer.provide(JevHttpClientLive(proxy))),
     )
     return Context.get(context, JevClient)
   })

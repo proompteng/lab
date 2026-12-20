@@ -7,6 +7,7 @@ import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
 
 import { operationalError } from '../errors'
 import { FillSchema, OrderStatus } from '../execution/contracts'
+import { isJevProtocolV52 } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
   currentProtectionEvidenceVersion,
@@ -445,19 +446,28 @@ export const makeJevPositionStore = Effect.gen(function* () {
       `,
         )
         const [entry] = yield* Schema.decodeUnknownEffect(
-          Schema.Tuple([Schema.Struct({ exitPolicy: JevPositionExitPolicySchema })]),
+          Schema.Tuple([
+            Schema.Struct({
+              exitPolicy: JevPositionExitPolicySchema,
+              protocolVersion: Schema.NullOr(Schema.String),
+            }),
+          ]),
           strictParseOptions,
         )(
           yield* sql`
-          SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy"
+          SELECT document #> '{strategyDecision,exitPolicy}' AS "exitPolicy",
+                 document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' AS "protocolVersion"
           FROM autonomous_cycle_shadow_decisions
           WHERE cycle_id = ${cycleId} AND decision_hash = ${entryDecisionHash}
         `,
         )
+        const concurrentDisjointManage =
+          entry.protocolVersion !== null && isJevProtocolV52({ schemaVersion: entry.protocolVersion })
         const portfolio = yield* Effect.fromResult(
           decodeJevPortfolio({
             purpose: JevPurpose.Manage,
             protectionEvidenceVersion: currentProtectionEvidenceVersion,
+            ...(concurrentDisjointManage ? { concurrentDisjointPositions: true as const } : {}),
             brokerState,
             entryDecisionHash,
             ...(managedSymbol === undefined ? {} : { managedSymbol }),

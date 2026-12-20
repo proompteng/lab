@@ -86,9 +86,9 @@ const buildDec10PilotDirectory = async (root: string) => {
     rates: [
       {
         provider: 'typesafe' as const,
-        model: 'jev-1.14.0' as const,
+        model: defaultJevProtocolDocument.model,
         currency: 'USD' as const,
-        source: 'https://docs.typesafe.ai/models (bayn.jev-migration-acceptance.v2 floor)',
+        source: 'Synthetic replay at the standard Jev rate',
         effectiveFrom: '2026-12-10T00:00:00.000Z',
         effectiveUntil: '2027-02-01T00:00:00.000Z',
         inputMicrosPerMillionTokens: '42000',

@@ -65,6 +65,7 @@ import {
   type RetainedVisualJevProtocolSchema,
 } from './jev/protocol'
 import { evaluateTradeAnchoredEntryPrice, TradeAnchoredEntrySide } from './jev/trade-anchored-entry'
+import { tradeAnchoredEntryPolicyForProtocol } from './jev/v47-equity-policy'
 import { jevEntryQuoteExclusion } from './jev/trading-signals'
 import {
   SnapshotCalendarSchema as ExecutionCalendarObservationSchema,
@@ -1171,6 +1172,7 @@ const streamingPricingEvidenceIssues = (
             const anchored = yield* Result.try({
               try: () =>
                 evaluateTradeAnchoredEntryPrice({
+                  policy: tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol),
                   observation: {
                     symbol,
                     side: short ? TradeAnchoredEntrySide.Short : TradeAnchoredEntrySide.Long,
@@ -1262,12 +1264,15 @@ const streamingPricingEvidenceIssues = (
           },
         ]
     } else if (wideSpreadAnchor !== undefined && Result.isSuccess(wideSpreadAnchor)) {
-      const expectedBid = wideSpreadAnchor.success.short
-        ? wideSpreadAnchor.success.entryLimitPriceMicros
-        : quantizeInstrumentPriceMicros(symbol, bid, 'DOWN').toString()
-      const expectedAsk = wideSpreadAnchor.success.short
-        ? quantizeInstrumentPriceMicros(symbol, ask, 'UP').toString()
-        : wideSpreadAnchor.success.entryLimitPriceMicros
+      const quantizedBid = quantizeInstrumentPriceMicros(symbol, bid, 'DOWN')
+      const quantizedAsk = quantizeInstrumentPriceMicros(symbol, ask, 'UP')
+      const anchoredLimit = BigInt(wideSpreadAnchor.success.entryLimitPriceMicros)
+      const expectedBid = (
+        wideSpreadAnchor.success.short ? anchoredLimit : quantizedBid > anchoredLimit ? anchoredLimit : quantizedBid
+      ).toString()
+      const expectedAsk = (
+        wideSpreadAnchor.success.short ? (quantizedAsk < anchoredLimit ? anchoredLimit : quantizedAsk) : anchoredLimit
+      ).toString()
       if (
         prices.bidPriceMicros[symbol] !== expectedBid ||
         prices.askPriceMicros[symbol] !== expectedAsk ||
@@ -1731,7 +1736,8 @@ const jevEntryEvidenceIssues = (
     })
   const validEntryBook =
     plannerInput.executionTerms.executionPurpose === 'disjoint-entry'
-      ? isIntradayAlphaTarget(target) &&
+      ? (isIntradayAlphaTarget(target) ||
+          (target.schemaVersion === 'bayn.jev-entry-target.v7' && observation.protocol.maximumPositions > 1)) &&
         observation.portfolio.purpose === JevPurpose.Entry &&
         observation.portfolio.concurrentDisjointPositions === true &&
         Result.isSuccess(

@@ -2374,6 +2374,8 @@ describe('closing market-data fallback boundaries', () => {
     'short-profit',
     'maximum-hold',
     'short-maximum-hold',
+    'window-maximum-hold',
+    'window-short-maximum-hold',
     'profit-hold-deadline',
     'short-profit-hold-deadline',
     'before-hold-profit',
@@ -2414,11 +2416,8 @@ describe('closing market-data fallback boundaries', () => {
   ] as const)('mandatory exit fallback before the session close window: %s', async (testScenario) => {
     const deadlineGuard = testScenario.startsWith('deadline-')
     const beforeHoldingDeadline = testScenario.startsWith('before-hold-')
-    const scenario = deadlineGuard
-      ? testScenario.slice('deadline-'.length)
-      : beforeHoldingDeadline
-        ? testScenario.slice('before-hold-'.length)
-        : testScenario
+    const exitWindow = testScenario.startsWith('window-')
+    const scenario = testScenario.replace(/^(deadline-|before-hold-|window-)/u, '')
     const fallbackReconciliationGuard =
       deadlineGuard &&
       [
@@ -2463,8 +2462,9 @@ describe('closing market-data fallback boundaries', () => {
     const signedQuantity = short ? -BigInt(quantityAtoms) : BigInt(quantityAtoms)
     const costBasisMicros = String((signedQuantity * BigInt(priceAtoms)) / 1_000_000_000_000n)
     const holdMs = native.protocol.maximumHoldingMinutes * 60_000
+    const leadMs = exitWindow ? 30_000 : beforeHoldingDeadline ? 1 : 0
     const observedAt = new Date(
-      Date.parse(at) + (beforeHoldingDeadline ? holdMs - 1 : timedExit ? holdMs : 60_000),
+      Date.parse(at) + (beforeHoldingDeadline || timedExit ? holdMs - leadMs : 60_000),
     ).toISOString()
     const facts = factsAt(observedAt, true)
     const state = {
@@ -2509,6 +2509,7 @@ describe('closing market-data fallback boundaries', () => {
           brokerState: heldFacts.brokerState,
         },
         observedAt: beforeHoldingDeadline && maximumHold ? new Date(Date.parse(at) + holdMs).toISOString() : observedAt,
+        ...(exitWindow ? { maximumHoldExitAt: observedAt } : {}),
         trigger: {
           reason: maximumHold ? JevExitReason.MaximumHold : JevExitReason.ProtectionReleased,
         },
@@ -2692,6 +2693,7 @@ describe('closing market-data fallback boundaries', () => {
     if (
       (scenario !== 'protective' && scenario !== 'short-protective' && !timedExit) ||
       deadlineGuard ||
+      exitWindow ||
       beforeHoldingDeadline
     ) {
       expect(Exit.isFailure(result) || result.value.document.targetPlan.status !== TargetPlanStatus.Planned).toBe(true)

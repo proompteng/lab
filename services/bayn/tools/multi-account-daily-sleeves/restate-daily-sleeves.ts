@@ -1,21 +1,27 @@
 import * as restate from '@restatedev/restate-sdk'
+import { Result, Schema } from 'effect'
 
+import { canonicalHashV1Result } from '@/src/hash'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import type { OrderRequest } from '@/tools/macro-canary-runner/alpaca'
+import { Mode, TimeInForce } from '@/tools/macro-canary-runner/contract'
 import type { PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
 import {
   decodePaperExecutionBinding,
   makePaperExecutionBinding,
   PaperExecutionState,
+  reconciledShortfalls,
   recoverPaperExecutionBinding,
   type PaperExecutionBinding,
   type PaperExecutionObservation,
 } from '@/tools/multi-account-daily-sleeves/paper-execution-observation'
+import { CanaryReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
+import { learnV51Shadow, v51ShadowPolicy, type V51ShadowDay, type V51ShadowTrack } from './v51-shadow'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -132,6 +138,19 @@ export interface SleeveReceiptRecord {
   readonly journal?: readonly SubmissionJournalEntry[]
   readonly error?: string
   readonly execution?: PaperExecutionObservation
+  readonly allocation?: {
+    readonly reviewedAt: string
+    readonly executionSession: string
+    readonly planSha256: string
+    readonly nextAction: 'resize-at-next-review'
+    readonly unfilled: NonNullable<ReturnType<typeof reconciledShortfalls>>
+    readonly outsideBand: readonly {
+      readonly symbol: string
+      readonly currentWeight: number | null
+      readonly targetWeight: number
+      readonly reviewedTargetWeight: number
+    }[]
+  }
 }
 
 export interface PaperExecutionRecord {
@@ -179,6 +198,7 @@ export interface ScorecardRecord {
   readonly intraday?: IntradayResult
   readonly reentryDay?: ReentryDay | null
   readonly pressureDay?: PressureResult | null
+  readonly v51ShadowDay?: V51ShadowDay | null
   readonly error?: string
 }
 
@@ -192,6 +212,7 @@ export interface DailySleevesStatus {
   readonly scorecardRefresh: ScorecardRefresh | null
   readonly reentry: ReentryStatus | null
   readonly pressure: PressureStatus | null
+  readonly v51Shadow: V51ShadowStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -441,13 +462,11 @@ const currentSleeveReceipt = async (
   return record.error === undefined ? opening : { ...opening, error: record.error }
 }
 
-const currentPaperExecution = async (
+const paperExecutionForPlan = async (
   ctx: restate.ObjectSharedContext,
   sleeve: OpeningSleeve,
+  planSha256: string,
 ): Promise<PaperExecutionRecord | null> => {
-  const receipt = await currentSleeveReceipt(ctx, sleeve)
-  const planSha256 = receiptPlanSha256(receipt?.receipt)
-  if (planSha256 === null) return null
   const local = await ctx.get<PaperExecutionRecord>(paperExecutionKey(sleeve, planSha256))
   if (local !== null) return local
   if (ctx.key !== dailyOwner) return null
@@ -459,6 +478,93 @@ const currentPaperExecution = async (
     inputSerde: paperExecutionInputSerde,
     outputSerde: restate.serde.json.schema<PaperExecutionRecord | null>({ type: ['object', 'null'] }),
   })
+}
+
+const currentPaperExecution = async (ctx: restate.ObjectSharedContext, sleeve: OpeningSleeve) => {
+  const receipt = await ctx.get<SleeveReceiptRecord>(latestReceiptKey(sleeve))
+  const planSha256 = receiptPlanSha256(receipt?.receipt)
+  return planSha256 === null ? null : paperExecutionForPlan(ctx, sleeve, planSha256)
+}
+
+const verifiedCanary = (value: unknown): value is CanaryReceipt => {
+  if (!Schema.is(CanaryReceipt)(value)) return false
+  const { mode, timestamp: _timestamp, planSha256, ...material } = value
+  const digest = canonicalHashV1Result(material)
+  return (
+    mode === Mode.PaperSubmit &&
+    value.tif === TimeInForce.ImmediateOrCancel &&
+    Result.isSuccess(digest) &&
+    digest.success === planSha256
+  )
+}
+
+const canaryAllocation = async (
+  ctx: restate.ObjectSharedContext,
+  record: SleeveReceiptRecord,
+): Promise<SleeveReceiptRecord> => {
+  const current = record.receipt
+  if (record.phase !== 'idle') return record
+  const unresolved: SleeveReceiptRecord = {
+    ...record,
+    ok: false,
+    phase: 'unresolved',
+    error: 'O1 execution does not reconcile to the current book',
+  }
+  if (!verifiedCanary(current)) return unresolved
+  if (current.signals.reviewDue || current.plan.blocked !== null) return record
+  const outsideBand = current.plan.sizing.filter(({ managed, outsideBand }) => managed && outsideBand)
+  if (outsideBand.length === 0) return record
+  const reviewed = await ctx.get<OpeningPlan>(openingStateKeys.canary.plan)
+  if (reviewed === null) return record
+  const source = reviewed.receipt
+  if (
+    !verifiedCanary(source) ||
+    source.reconciliation.account.id !== current.reconciliation.account.id ||
+    source.planSha256 !== reviewed.planSha256
+  )
+    return unresolved
+  if (
+    !source.signals.reviewDue ||
+    source.signalSession !== current.signals.reviewedAt ||
+    source.executionSession > current.signalSession
+  )
+    return record
+  const execution = await paperExecutionForPlan(ctx, 'canary', source.planSha256)
+  const observation = execution?.observation
+  if (
+    execution?.final !== true ||
+    observation == null ||
+    observation.planSha256 !== source.planSha256 ||
+    observation.executionSession !== source.executionSession ||
+    observation.accountId !== current.reconciliation.account.id ||
+    observation.outstandingOrders !== 0
+  )
+    return unresolved
+  const binding = recoverPaperExecutionBinding(source)
+  const unfilled = binding === null ? null : reconciledShortfalls(binding, observation.orders, current.reconciliation)
+  if (unfilled === null) return unresolved
+  if (unfilled.length === 0) return observation.state === PaperExecutionState.Filled ? record : unresolved
+  if (observation.state !== PaperExecutionState.Incomplete) return unresolved
+  if (!unfilled.some(({ symbol }) => outsideBand.some((row) => row.symbol === symbol))) return record
+  const drift = []
+  for (const { symbol, currentWeight, targetWeight } of outsideBand) {
+    const reviewedRow = source.plan.sizing.find((row) => row.symbol === symbol)
+    if (reviewedRow === undefined) return unresolved
+    drift.push({ symbol, currentWeight, targetWeight, reviewedTargetWeight: reviewedRow.targetWeight })
+  }
+  return {
+    ...record,
+    ok: false,
+    phase: 'incomplete',
+    allocation: {
+      reviewedAt: current.signals.reviewedAt,
+      executionSession: observation.executionSession,
+      planSha256: observation.planSha256,
+      nextAction: 'resize-at-next-review',
+      unfilled,
+      outsideBand: drift,
+    },
+  }
 }
 
 const stagePaperOpening = async (
@@ -522,7 +628,7 @@ const stagePaperOpening = async (
       receipt: planned.receipt,
     }
     ctx.set(stateKey, idleRecord)
-    return idleRecord
+    return sleeve === 'canary' ? canaryAllocation(ctx, idleRecord) : idleRecord
   }
 
   const record: SleeveReceiptRecord = {
@@ -772,9 +878,13 @@ const scheduledInputSerde = restate.serde.json.schema<RunScheduledInput>({
   additionalProperties: false,
 })
 
-// Cash fees can post hours after the evening close. Re-read the standby at 05:20 ET,
-// allowing delayed delivery only until 07:20 ET, well before the opening window.
 const hourMs = 60 * 60_000
+const refreshWindow = (start: number) => ({
+  retry: start + 10.5 * hourMs,
+  weekend: readNewYorkParts(start).weekday === 'Fri' ? start + 12 * hourMs : null,
+  cutoff: Date.parse(nextWeekdayEveningRunMs(start).scheduledFor) - 13 * hourMs,
+})
+
 const sendScorecardRefresh = (ctx: restate.ObjectContext, refresh: ScorecardRefresh, now: number) => {
   ctx.set(stateKeys.scorecardRefresh, refresh)
   ctx.genericSend({
@@ -790,20 +900,28 @@ const sendScorecardRefresh = (ctx: restate.ObjectContext, refresh: ScorecardRefr
 
 const armScorecardRefresh = async (ctx: restate.ObjectContext) => {
   const scheduledFor = await ctx.get<string>(stateKeys.lastScheduledRun)
-  if (
-    scheduledFor === null ||
-    (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh))?.scheduledFor === scheduledFor
-  )
-    return
+  if (scheduledFor === null) return
   const start = Date.parse(scheduledFor)
   if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== scheduledFor) return
   const now = await ctx.date.now()
   const lastRunAt = await ctx.get<string>(stateKeys.lastRunAt)
-  if (
-    lastRunAt === null ||
-    !(start <= Date.parse(lastRunAt) && Date.parse(lastRunAt) <= now && now < start + 11 * hourMs)
-  )
+  if (lastRunAt === null || !(start <= Date.parse(lastRunAt) && Date.parse(lastRunAt) <= now)) return
+  const prior = await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)
+  if (prior?.scheduledFor === scheduledFor) {
+    const { retry, weekend, cutoff } = refreshWindow(start)
+    if (
+      weekend !== null &&
+      now < cutoff &&
+      prior.lastRunAt === lastRunAt &&
+      prior.completedAt !== null &&
+      prior.error !== null &&
+      Date.parse(prior.dueAt) === retry
+    ) {
+      sendScorecardRefresh(ctx, { ...prior, dueAt: new Date(weekend).toISOString(), completedAt: null }, now)
+    }
     return
+  }
+  if (now >= start + 11 * hourMs) return
   const dueAt = new Date(start + 9 * hourMs).toISOString()
   sendScorecardRefresh(ctx, { scheduledFor, lastRunAt, dueAt, completedAt: null, error: null }, now)
 }
@@ -884,6 +1002,58 @@ const settleReentry = async (
   }
   ctx.set('latestReentry', status)
   ctx.set(reentryKey + ':' + intraday.date, status)
+}
+
+type V51ShadowStatus =
+  | NonNullable<ReturnType<typeof learnV51Shadow>>['report']
+  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
+const v51ShadowKey = 'v51Shadow:' + v51ShadowPolicy.hash
+const settleV51Shadow = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const intraday = record.intraday
+  if (intraday == null) return
+  try {
+    const day = record.v51ShadowDay
+    const complete =
+      day != null &&
+      day.date === intraday.date &&
+      day.unpricedProtection === 0 &&
+      day.paired.controlMicros === intraday.netRealizedMicros &&
+      !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+      !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+      !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+    const stored = complete ? await ctx.get<V51ShadowTrack>(v51ShadowKey) : null
+    if (
+      stored !== null &&
+      (typeof stored !== 'object' ||
+        !Array.isArray(stored.observations) ||
+        typeof stored.lastFrozenAt !== 'string' ||
+        typeof stored.historyHash !== 'string')
+    ) {
+      throw new Error('corrupted v51Shadow track')
+    }
+    const result = complete ? learnV51Shadow(stored, day, frozenAt, revision) : null
+    if (result !== null) ctx.set(v51ShadowKey, result.track)
+    const status: V51ShadowStatus = result?.report ?? {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: complete ? 'continuity' : 'evidence',
+    }
+    ctx.set('latestV51Shadow', status)
+    ctx.set(v51ShadowKey + ':' + intraday.date, status)
+  } catch {
+    const status: V51ShadowStatus = {
+      mode: 'shadow',
+      session: intraday.date,
+      blocked: 'evidence',
+    }
+    ctx.set('latestV51Shadow', status)
+    ctx.set(v51ShadowKey + ':' + intraday.date, status)
+  }
 }
 
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
@@ -1016,6 +1186,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<ReentryStatus>(reentryKey + ':' + input.session)
     },
   ),
+  v51ShadowResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V51ShadowStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<V51ShadowStatus>(v51ShadowKey + ':' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -1044,16 +1221,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       )
         return null
       if (ctx.key !== dailyOwner && ctx.key !== openingStateKeys[input.sleeve].owner) return null
-      const local = await ctx.get<PaperExecutionRecord>(paperExecutionKey(input.sleeve, input.planSha256))
-      if (local !== null || ctx.key !== dailyOwner) return local
-      return ctx.genericCall<Pick<ObservePaperInput, 'sleeve' | 'planSha256'>, PaperExecutionRecord | null>({
-        service: baynDailySleevesName,
-        method: 'paperExecution',
-        key: openingStateKeys[input.sleeve].owner,
-        parameter: input,
-        inputSerde: paperExecutionInputSerde,
-        outputSerde: restate.serde.json.schema<PaperExecutionRecord | null>({ type: ['object', 'null'] }),
-      })
+      return paperExecutionForPlan(ctx, input.sleeve, input.planSha256)
     },
   ),
   runOpening: async (ctx: restate.ObjectContext, input: RunOpeningInput) => {
@@ -1089,12 +1257,16 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       refresh.completedAt !== null ||
       refresh.dueAt !== input?.scheduledFor ||
       now < Date.parse(refresh.dueAt) ||
-      now >= Date.parse(refresh.scheduledFor) + 11 * hourMs ||
       (await ctx.get<string>(stateKeys.lastScheduledRun)) !== refresh.scheduledFor ||
       (await ctx.get<string>(stateKeys.lastRunAt)) !== refresh.lastRunAt
     )
       return { skipped: true }
 
+    const start = Date.parse(refresh.scheduledFor)
+    if (!Number.isFinite(start) || nextWeekdayEveningRunMs(start - 1).scheduledFor !== refresh.scheduledFor)
+      return { skipped: true }
+    const { retry, weekend, cutoff } = refreshWindow(start)
+    if (now >= (Date.parse(refresh.dueAt) === weekend ? cutoff : start + 11 * hourMs)) return { skipped: true }
     const sessionDate = accountTradingDate(refresh.scheduledFor)
     const receipts = scorecardReceipts(
       sessionDate,
@@ -1112,9 +1284,10 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       storeScorecard(ctx, sessionDate, record)
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settleV51Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
     }
-    const retryAt = Date.parse(refresh.scheduledFor) + 10.5 * hourMs
-    if (error !== null && finished < retryAt) {
+    const retryAt = finished < retry ? retry : weekend
+    if (error !== null && retryAt !== null && finished < retryAt) {
       sendScorecardRefresh(ctx, { ...refresh, dueAt: new Date(retryAt).toISOString(), error }, finished)
     } else {
       ctx.set(stateKeys.scorecardRefresh, {
@@ -1137,21 +1310,23 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     await armScorecardRefresh(ctx)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }
   },
-  status: restate.handlers.object.shared(
-    async (ctx: restate.ObjectSharedContext): Promise<DailySleevesStatus> => ({
+  status: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<DailySleevesStatus> => {
+    const canary = paperReceiptStatus(await currentSleeveReceipt(ctx, 'canary'))
+    return {
       nextScheduledFor: (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null,
       lastRunAt: (await ctx.get<string>(stateKeys.lastRunAt)) ?? null,
       latestCore: (await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore)) ?? null,
-      latestCanary: paperReceiptStatus(await currentSleeveReceipt(ctx, 'canary')),
+      latestCanary: canary === null ? null : await canaryAllocation(ctx, canary),
       latestV3: paperReceiptStatus(await currentSleeveReceipt(ctx, 'v3')),
       latestScorecard: (await ctx.get<ScorecardRecord>(stateKeys.latestScorecard)) ?? null,
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
+      v51Shadow: await ctx.get<V51ShadowStatus>('latestV51Shadow'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
-    }),
-  ),
+    }
+  }),
 })
 
 export const makeBaynDailySleeves = (runtime: DailySleevesRuntime, hooks: readonly restate.HooksProvider[] = []) =>
