@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -18,10 +20,13 @@ from bayn_research.jev.afternoon_power_hour import (
     bootstrap_daily_mean,
     bootstrap_paired_delta,
     calculate_q4_2026_equity_fees,
+    load_jevdata_bundle,
     resolve_session_window,
+    scheduled_nyse_session_minutes,
     select_power_hour_targets,
     simulate_bundle,
     simulate_session,
+    simulate_v52_morning_signals,
 )
 
 _SYMS = ("AAPL", "AMD", "AMZN", "AVGO", "COHR", "GOOGL", "INTC", "META", "MRVL", "MSFT", "MU", "NFLX", "NVDA", "TSLA")
@@ -190,13 +195,100 @@ def test_stop_gap_through_intrabar_stop_and_time_flatten() -> None:
     assert by_sym[short_a].exit_minute == 384
 
 
-def test_q4_2026_fees_and_taf_cap() -> None:
-    small = calculate_q4_2026_equity_fees(100, 10_000.0)
-    assert small == pytest.approx(100 * 0.000166 + 2 * 100 * 0.00005 + 10_000.0 * 20.60 / 1_000_000.0)
-    # TAF caps at $8.30 (reached at 50,000 shares).
-    capped = calculate_q4_2026_equity_fees(100_000, 0.0)
-    assert capped == pytest.approx(8.30 + 2 * 100_000 * 0.00005)
+def test_effective_dated_fees_match_fees_ts_and_additive_frontier() -> None:
+    # Q4 2026 (2026-10-01..2026-12-31): TAF = $0, SEC = 0.206bp ceil to cent, CAT = 3 micros/sh both sides ceil to cent.
+    q4 = calculate_q4_2026_equity_fees(1000, 100_000.0, session_date="2026-11-10")
+    assert q4 == pytest.approx(2.06 + 0.01)
+    # Q3 2026 (before 2026-10-01): TAF = 195 micros/sell-share capped at $9.79, ceil to cent.
+    q3_capped = calculate_q4_2026_equity_fees(100_000, 0.0, session_date="2026-09-25")
+    assert q3_capped == pytest.approx(9.79 + 0.60)
     assert calculate_q4_2026_equity_fees(0, 10_000.0) == 0.0
+
+
+def test_execution_price_notional_cap_enforced_when_sip_exceeds_iex() -> None:
+    session = _make_divergent_session(opening_equity=92_905.77, volume=50_000.0)
+    history = _uniform_history()
+    # Inflate SIP prices 10% above IEX from entry minute onward.
+    sip_inflated = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
+    for sym in _SYMS:
+        for m in range(330, 390):
+            b = sip_inflated[sym][m]
+            sip_inflated[sym][m] = Bar1m(b.open * 1.1, b.high * 1.1, b.low * 1.1, b.close * 1.1, b.volume)
+    res = simulate_session(replace(session, sip_bars=sip_inflated), history, POWER_HOUR_V6_SCALE_POLICY)
+    assert len(res.legs) == 4
+    assert res.gross_notional <= 180_000.0
+    assert all(leg.notional <= min(session.opening_equity * 0.50, 117_000.0) for leg in res.legs)
+
+
+def test_missing_flatten_bar_never_backdates_exit() -> None:
+    session = _make_divergent_session(volume=50_000.0)
+    history = _uniform_history()
+    sip_copy = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
+    # Remove scheduled flatten bar 384 -> must fill forward at 385 (TIME_DELAYED), never backdate to 383.
+    for sym in _SYMS:
+        del sip_copy[sym][384]
+    res = simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
+    assert len(res.legs) == 4
+    assert all(leg.exit_minute == 385 and leg.exit_reason == "TIME_DELAYED" for leg in res.legs)
+
+    # Remove all bars from 384 through close -> fail loudly rather than backdating.
+    for sym in _SYMS:
+        for m in range(385, 390):
+            sip_copy[sym].pop(m, None)
+    with pytest.raises(ValueError, match="Missing flatten bar"):
+        simulate_session(replace(session, sip_bars=sip_copy), history, POWER_HOUR_V6_SCALE_POLICY)
+
+
+def test_morning_short_rejects_zero_or_missing_bid_depth() -> None:
+    session = _make_divergent_session(date="2026-11-24", volume=50_000.0)
+    # Row with zero displayed bid depth must be rejected.
+    row_zero = [
+        "2026-11-24",
+        60.0,
+        "NVDA",
+        -1,
+        "RESISTANCE_REJECTION",
+        100.0,
+        100.5,
+        99.0,
+        2.0,
+        0.0,
+        0.9,
+        0.9,
+        "UNKNOWN",
+        1.5,
+        0.0,
+        "v44",
+        100.0,
+        100.0,
+        92_905.77,
+        92_905.77,
+        [],
+    ]
+    res_zero = simulate_v52_morning_signals({"2026-11-24": session}, [row_zero])
+    assert res_zero["2026-11-24"] == 0.0
+
+    # Row with sufficient displayed bid depth is admitted and produces non-zero P&L.
+    row_ok = list(row_zero)
+    row_ok[14] = 5_000.0
+    res_ok = simulate_v52_morning_signals({"2026-11-24": session}, [row_ok])
+    assert res_ok["2026-11-24"] != 0.0
+
+
+def test_scheduled_session_minutes_ignores_missing_final_bar(tmp_path: Path) -> None:
+    assert scheduled_nyse_session_minutes("2026-11-27") == 210
+    assert scheduled_nyse_session_minutes("2026-12-24") == 210
+    assert scheduled_nyse_session_minutes("2026-12-11") == 390
+
+    (tmp_path / "iex").mkdir()
+    (tmp_path / "sip").mkdir()
+    # SIP missing final bar 389 -> still classified as scheduled 390m regular session.
+    bars_389 = {str(m): [100.0, 100.1, 99.9, 100.0, 1000.0] for m in range(389)}
+    (tmp_path / "iex" / "2026-12-11.json").write_text(json.dumps({"NVDA": bars_389}), encoding="utf-8")
+    (tmp_path / "sip" / "2026-12-11.json").write_text(json.dumps({"NVDA": bars_389}), encoding="utf-8")
+    tapes, _, _ = load_jevdata_bundle(tmp_path)
+    assert len(tapes) == 1
+    assert tapes[0].session_minutes == 390
 
 
 def test_risk_policy_v6_bounds_and_cluster_neutral() -> None:

@@ -19,8 +19,11 @@ import random
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import date as calendar_date
 from pathlib import Path
 from typing import Any
+
+from bayn_research.jev.additive_frontier import MICROS_PER_DOLLAR, calculate_session_fees_micros
 
 V52_SINGLE_NAME_EQUITIES: tuple[str, ...] = (
     "AAPL",
@@ -42,10 +45,6 @@ SEMICONDUCTOR_CLUSTER: tuple[str, ...] = ("AMD", "AVGO", "COHR", "INTC", "MRVL",
 MEGACAP_TECH_CLUSTER: tuple[str, ...] = ("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NFLX", "TSLA")
 
 DEFAULT_ACCOUNT_EQUITY_USD = 92_905.77
-_FINRA_TAF_RATE_PER_SHARE = 0.000166
-_FINRA_TAF_MAX_USD = 8.30
-_CAT_FEE_RATE_PER_SHARE = 0.00005
-_SEC_FEE_RATE_PER_DOLLAR = 20.60 / 1_000_000.0
 _BPS_SCALE = 10_000.0
 _TRADING_DAYS_PER_YEAR = 252.0
 _EXCLUDED_SETUPS = frozenset({"BASE_BREAKDOWN", "ORB30_BREAKDOWN_SHORT"})
@@ -270,14 +269,46 @@ class HistoricalSymbolState:
     trailing_count: int
 
 
-def calculate_q4_2026_equity_fees(shares: int, sell_notional: float) -> float:
-    """Return Q4-2026 US equity regulatory fees (FINRA TAF + CAT both sides + SEC sell fee)."""
+def calculate_q4_2026_equity_fees(
+    shares: int,
+    sell_notional: float,
+    *,
+    session_date: str = "2026-11-10",
+) -> float:
+    """Return effective-dated US equity regulatory fees matching ``fees.ts`` via ``additive_frontier``.
+
+    Delegates to ``calculate_session_fees_micros`` (SEC 0.206 bps on sells, TAF $0 in Q4 2026
+    and $0.000195/sell-share capped at $9.79/order otherwise, CAT $0.000003/share both sides,
+    each rounded up to the nearest cent per session).
+    """
     if shares <= 0 or sell_notional < 0.0:
         return 0.0
-    taf = min(shares * _FINRA_TAF_RATE_PER_SHARE, _FINRA_TAF_MAX_USD)
-    cat = 2.0 * shares * _CAT_FEE_RATE_PER_SHARE
-    sec = sell_notional * _SEC_FEE_RATE_PER_DOLLAR
-    return taf + cat + sec
+    fees = calculate_session_fees_micros(
+        session_date=session_date,
+        sell_notional_micros=round(sell_notional * MICROS_PER_DOLLAR),
+        total_shares_both_sides=2 * shares,
+        sell_order_shares=(shares,),
+    )
+    return fees["total_micros"] / MICROS_PER_DOLLAR
+
+
+def scheduled_nyse_session_minutes(date_str: str) -> int:
+    """Return scheduled NYSE regular session duration independently of bar coverage.
+
+    Early-close sessions (13:00 ET, 210 minutes) cover the Friday after Thanksgiving
+    (4th Thursday of November), July 3 when July 4 falls Tue-Fri, and December 24
+    on weekdays. All other trading dates return 390 minutes.
+    """
+    d = calendar_date.fromisoformat(date_str)
+    wd = d.weekday()  # Mon=0 .. Fri=4
+    # Day after 4th Thursday of November (4th Thursday is in days 22..28, Friday in 23..29).
+    if d.month == 11 and wd == 4 and 23 <= d.day <= 29:
+        return 210
+    if d.month == 7 and d.day == 3 and wd in (0, 1, 2, 3):
+        return 210
+    if d.month == 12 and d.day == 24 and wd in (0, 1, 2, 3, 4):
+        return 210
+    return 390
 
 
 def resolve_session_window(session_minutes: int, policy: PowerHourPolicy) -> tuple[int, int] | None:
@@ -509,7 +540,14 @@ def simulate_session(
         )
 
     slip = policy.slippage_bps_per_side / _BPS_SCALE
-    legs: list[SimulatedLeg] = []
+    target_gross = min(session.opening_equity * policy.gross_equity_multiplier, policy.max_gross_usd)
+    max_leg_usd = min(session.opening_equity * policy.max_symbol_weight, policy.max_symbol_usd)
+    gross_used = 0.0
+    raw_legs: list[tuple[LegTarget, int, int, float, float, float, str]] = []
+    sell_notional_micros = 0
+    total_shares_both_sides = 0
+    sell_order_shares: list[int] = []
+
     for target in targets:
         if target.planned_shares <= 0:
             continue
@@ -519,12 +557,17 @@ def simulate_session(
         entry_bar = bars.get(exec_entry_minute)
         if entry_bar is None or not math.isfinite(entry_bar.open) or entry_bar.open <= 0.0 or entry_bar.volume <= 0.0:
             continue
-        shares = min(target.planned_shares, int(entry_bar.volume * policy.entry_bar_volume_cap))
+        side = target.side
+        entry_price = entry_bar.open * (1.0 + side * slip)
+        if not math.isfinite(entry_price) or entry_price <= 0.0:
+            continue
+        remaining_gross = max(0.0, target_gross - gross_used)
+        leg_cap_usd = min(target.target_notional, max_leg_usd, remaining_gross)
+        exec_cap_shares = int(leg_cap_usd // entry_price)
+        shares = min(target.planned_shares, int(entry_bar.volume * policy.entry_bar_volume_cap), exec_cap_shares)
         if shares <= 0:
             continue
 
-        side = target.side
-        entry_price = entry_bar.open * (1.0 + side * slip)
         exit_price: float | None = None
         actual_exit_minute = exit_minute
         exit_reason = "TIME"
@@ -547,27 +590,58 @@ def simulate_session(
                     break
 
         if exit_price is None:
-            xm = exit_minute
-            while xm >= exec_entry_minute:
+            # Causal flatten: try scheduled exit_minute, else strictly forward up to session close (never backdate).
+            for xm in range(exit_minute, session.session_minutes):
                 bar = bars.get(xm)
                 if bar is not None and math.isfinite(bar.close) and bar.close > 0.0:
                     exit_price = bar.close * (1.0 - side * slip)
                     actual_exit_minute = xm
+                    exit_reason = "TIME" if xm == exit_minute else "TIME_DELAYED"
                     break
-                xm -= 1
             if exit_price is None:
-                continue
+                raise ValueError(
+                    f"Missing flatten bar for {target.symbol} on {session.date} at/after minute {exit_minute}"
+                )
 
         gross_pnl = side * (exit_price - entry_price) * shares
         sell_notional = (entry_price if side == -1 else exit_price) * shares
-        fees = calculate_q4_2026_equity_fees(shares, sell_notional)
-        net_pnl = gross_pnl - fees
         notional = shares * entry_price
+        gross_used += notional
+        sell_notional_micros += round(sell_notional * MICROS_PER_DOLLAR)
+        total_shares_both_sides += 2 * shares
+        sell_order_shares.append(shares)
+        raw_legs.append((target, actual_exit_minute, shares, entry_price, exit_price, gross_pnl, exit_reason))
+
+    if raw_legs:
+        session_fees_usd = (
+            calculate_session_fees_micros(
+                session_date=session.date,
+                sell_notional_micros=sell_notional_micros,
+                total_shares_both_sides=total_shares_both_sides,
+                sell_order_shares=sell_order_shares,
+            )["total_micros"]
+            / MICROS_PER_DOLLAR
+        )
+    else:
+        session_fees_usd = 0.0
+
+    legs: list[SimulatedLeg] = []
+    allocated_fees = 0.0
+    total_gross_notional = sum(shares * entry_price for _, _, shares, entry_price, _, _, _ in raw_legs)
+    for idx, (target, actual_exit_minute, shares, entry_price, exit_price, gross_pnl, exit_reason) in enumerate(
+        raw_legs
+    ):
+        notional = shares * entry_price
+        if idx == len(raw_legs) - 1:
+            leg_fees = session_fees_usd - allocated_fees
+        else:
+            leg_fees = (session_fees_usd * notional / total_gross_notional) if total_gross_notional > 0.0 else 0.0
+            allocated_fees += leg_fees
         legs.append(
             SimulatedLeg(
                 date=session.date,
                 symbol=target.symbol,
-                side=side,
+                side=target.side,
                 score=target.score,
                 entry_minute=exec_entry_minute,
                 exit_minute=actual_exit_minute,
@@ -575,16 +649,15 @@ def simulate_session(
                 entry_price=entry_price,
                 exit_price=exit_price,
                 gross_pnl=gross_pnl,
-                fees=fees,
-                net_pnl=net_pnl,
+                fees=leg_fees,
+                net_pnl=gross_pnl - leg_fees,
                 exit_reason=exit_reason,
                 notional=notional,
             )
         )
 
-    total_net = sum(leg.net_pnl for leg in legs)
     total_gross = sum(leg.gross_pnl for leg in legs)
-    total_fees = sum(leg.fees for leg in legs)
+    total_net = total_gross - session_fees_usd
     gross_notional = sum(leg.notional for leg in legs)
     net_notional = sum(leg.side * leg.notional for leg in legs)
     return SessionResult(
@@ -594,7 +667,7 @@ def simulate_session(
         exit_minute=exit_minute,
         net_pnl=total_net,
         gross_pnl=total_gross,
-        fees=total_fees,
+        fees=session_fees_usd,
         gross_notional=gross_notional,
         net_notional=net_notional,
         legs=tuple(legs),
@@ -785,6 +858,9 @@ def simulate_v52_morning_signals(
         open_pos: list[tuple[int, str, int, float]] = []
         cooldown: dict[tuple[str, int], int] = {}
         pnl_sum = 0.0
+        sell_notional_micros = 0
+        total_shares_both_sides = 0
+        sell_order_shares: list[int] = []
 
         for r in day_rows:
             mins = float(r[1])
@@ -834,14 +910,18 @@ def simulate_v52_morning_signals(
             if abs(cur_net + side * notional) > eq * 1.00:
                 continue
 
-            prior_vol = _prior_average_volume(session, sym, entry_m - 1, 5)
-            shares = min(int(notional // ref), int(prior_vol * 0.15), int(eb.volume * 0.25))
-            if shares <= 0:
+            entry_px = eb.open * (1.0 + side * slip)
+            if not math.isfinite(entry_px) or entry_px <= 0.0:
                 continue
-            if side == -1 and bid_sh > 0.0 and bid_sh < 0.90 * shares:
+            prior_vol = _prior_average_volume(session, sym, entry_m - 1, 5)
+            exec_cap_shares = int(min(eq * 0.50, max(0.0, eq * 1.50 - cur_gross)) // entry_px)
+            shares = min(int(notional // ref), int(prior_vol * 0.15), int(eb.volume * 0.25), exec_cap_shares)
+            if shares <= 0 or abs(cur_net + side * shares * entry_px) > eq * 1.00:
+                continue
+            # Matches alpha-gates.ts::evaluateShortDisplayedBidDepthGate: reject nonpositive/missing depth.
+            if side == -1 and (not math.isfinite(bid_sh) or bid_sh <= 0.0 or bid_sh * 10_000 < shares * 9_000):
                 continue
 
-            entry_px = eb.open * (1.0 + side * slip)
             cur_stop = entry_px - side * stop_dist
             eff_tgt = entry_px + side * (tgt_dist * 1.5)
             deadline_m = min(entry_m + 44, flatten_m)
@@ -873,22 +953,36 @@ def simulate_v52_morning_signals(
                     cur_stop = max(cur_stop, entry_px) if side == 1 else min(cur_stop, entry_px)
 
             if exit_px is None:
-                xm = deadline_m
-                while xm >= entry_m:
+                # Causal flatten: try deadline_m, else strictly forward to session close (never backdate).
+                for xm in range(deadline_m, session.session_minutes):
                     bar = bars.get(xm)
                     if bar is not None and math.isfinite(bar.close) and bar.close > 0.0:
                         exit_px = bar.close * (1.0 - side * slip)
+                        exit_m = xm
                         break
-                    xm -= 1
                 if exit_px is None:
-                    continue
+                    raise ValueError(f"Missing flatten bar for {sym} on {date_str} at/after minute {deadline_m}")
 
             sell_notional = (entry_px if side == -1 else exit_px) * shares
-            pnl_sum += side * (exit_px - entry_px) * shares - calculate_q4_2026_equity_fees(shares, sell_notional)
+            pnl_sum += side * (exit_px - entry_px) * shares
+            sell_notional_micros += round(sell_notional * MICROS_PER_DOLLAR)
+            total_shares_both_sides += 2 * shares
+            sell_order_shares.append(shares)
             open_pos.append((exit_m, sym, side, shares * entry_px))
             if stopped:
                 cooldown[(sym, side)] = exit_m + 15
 
+        if sell_order_shares:
+            session_fees = (
+                calculate_session_fees_micros(
+                    session_date=date_str,
+                    sell_notional_micros=sell_notional_micros,
+                    total_shares_both_sides=total_shares_both_sides,
+                    sell_order_shares=sell_order_shares,
+                )["total_micros"]
+                / MICROS_PER_DOLLAR
+            )
+            pnl_sum -= session_fees
         daily_pnl[date_str] = pnl_sum
     return daily_pnl
 
@@ -959,6 +1053,7 @@ def load_jevdata_bundle(
     data_dir: Path,
     *,
     default_equity: float = DEFAULT_ACCOUNT_EQUITY_USD,
+    session_minutes_by_date: Mapping[str, int] | None = None,
 ) -> tuple[list[SessionTape], dict[str, tuple[float, float]], list[list[Any]]]:
     """Load private ``/tmp/jevdata`` directory into typed ``SessionTape`` objects."""
     sessions_path = data_dir / "sessions.json"
@@ -977,15 +1072,20 @@ def load_jevdata_bundle(
         sip_path = sip_dir / f"{d}.json"
         iex_raw = json.loads(iex_path.read_text(encoding="utf-8")) if iex_path.exists() else {}
         sip_raw = json.loads(sip_path.read_text(encoding="utf-8")) if sip_path.exists() else {}
-        iex_bars, iex_len = _parse_bar_map(iex_raw)
-        sip_bars, sip_len = _parse_bar_map(sip_raw)
+        iex_bars, _ = _parse_bar_map(iex_raw)
+        sip_bars, _ = _parse_bar_map(sip_raw)
         eq, rec_pnl = sessions_meta.get(d, (default_equity, 0.0))
+        sess_mins = (
+            session_minutes_by_date[d]
+            if session_minutes_by_date is not None and d in session_minutes_by_date
+            else scheduled_nyse_session_minutes(d)
+        )
         tapes.append(
             SessionTape(
                 date=d,
                 opening_equity=eq,
                 recorded_pnl=rec_pnl,
-                session_minutes=sip_len if sip_len > 0 else iex_len,
+                session_minutes=sess_mins,
                 iex_bars=iex_bars,
                 sip_bars=sip_bars,
             )
