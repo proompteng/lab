@@ -1190,7 +1190,10 @@ describe('DISABLED ratchet mode and unchoked dynamic exit presets', () => {
       })
       const loosened = {
         ...baseSnap,
-        protection: { ...baseSnap.protection, stopPriceMicros: baseSnap.protection.initialStopPriceMicros - sign * 10_000n },
+        protection: {
+          ...baseSnap.protection,
+          stopPriceMicros: baseSnap.protection.initialStopPriceMicros - sign * 10_000n,
+        },
       }
       expect(evaluateDynamicExitPolicy(unchokedSessionHoldDynamicExitPolicy, loosened)).toMatchObject({
         failure: { reason: 'INVALID_GEOMETRY' },

@@ -55,10 +55,7 @@ describe('Jev exit economics policy schema', () => {
   })
 
   test('produces deterministic hashes for controls and candidates', () => {
-    for (const preset of [
-      ...Object.values(jevExitEconomicsControls),
-      ...Object.values(jevExitEconomicsCandidates),
-    ]) {
+    for (const preset of [...Object.values(jevExitEconomicsControls), ...Object.values(jevExitEconomicsCandidates)]) {
       expect(describeJevExitEconomicsPolicy(preset.id, preset.policy)).toEqual(preset)
     }
   })
@@ -198,10 +195,16 @@ describe('toDynamicExitPolicy bridge', () => {
       quote: { symbol: 'MSFT', observedAt: asOf, bidMicros: 100_300_000n, askMicros: 100_310_000n },
       completedBarMfe: { throughAt: asOf, peakPriceMicros: 100_350_000n },
     }
-    expect(Result.getOrThrow(evaluateDynamicExitPolicy(toDynamicExitPolicy(jevExitEconomicsControls.v52Extended45mBe20.policy), snap)).kind).toBe(
-      'RATCHET',
-    )
-    expect(Result.getOrThrow(evaluateDynamicExitPolicy(toDynamicExitPolicy(jevExitEconomicsCandidates.unchoked15xSessionHold.policy), snap))).toEqual({
+    expect(
+      Result.getOrThrow(
+        evaluateDynamicExitPolicy(toDynamicExitPolicy(jevExitEconomicsControls.v52Extended45mBe20.policy), snap),
+      ).kind,
+    ).toBe('RATCHET')
+    expect(
+      Result.getOrThrow(
+        evaluateDynamicExitPolicy(toDynamicExitPolicy(jevExitEconomicsCandidates.unchoked15xSessionHold.policy), snap),
+      ),
+    ).toEqual({
       initialRiskMicros: 500_000n,
       kind: 'HOLD',
       reason: 'NO_TIGHTENING',
@@ -295,8 +298,12 @@ describe('simulateCausalBracketExit', () => {
       regulatoryFeesMicros: 0n,
       bars: longBars,
     }
-    const chokedLong = Result.getOrThrow(simulateCausalBracketExit(baseLong, jevExitEconomicsControls.v52Extended45mBe20.policy))
-    const unchokedLong = Result.getOrThrow(simulateCausalBracketExit(baseLong, jevExitEconomicsCandidates.unchoked15xSessionHold.policy))
+    const chokedLong = Result.getOrThrow(
+      simulateCausalBracketExit(baseLong, jevExitEconomicsControls.v52Extended45mBe20.policy),
+    )
+    const unchokedLong = Result.getOrThrow(
+      simulateCausalBracketExit(baseLong, jevExitEconomicsCandidates.unchoked15xSessionHold.policy),
+    )
     expect(chokedLong).toMatchObject({ reason: 'BE_STOP', ratcheted: true, rawExitPriceMicros: 100_050_000n })
     expect(unchokedLong).toMatchObject({ reason: 'TARGET', ratcheted: false, rawExitPriceMicros: 100_900_000n })
     expect(unchokedLong.netPnlMicros).toBeGreaterThan(chokedLong.netPnlMicros)
@@ -320,8 +327,12 @@ describe('simulateCausalBracketExit', () => {
       regulatoryFeesMicros: 0n,
       bars: shortBars,
     }
-    const chokedShort = Result.getOrThrow(simulateCausalBracketExit(baseShort, jevExitEconomicsControls.v52Extended45mBe20.policy))
-    const unchokedShort = Result.getOrThrow(simulateCausalBracketExit(baseShort, jevExitEconomicsCandidates.unchoked15xSessionHold.policy))
+    const chokedShort = Result.getOrThrow(
+      simulateCausalBracketExit(baseShort, jevExitEconomicsControls.v52Extended45mBe20.policy),
+    )
+    const unchokedShort = Result.getOrThrow(
+      simulateCausalBracketExit(baseShort, jevExitEconomicsCandidates.unchoked15xSessionHold.policy),
+    )
     expect(chokedShort).toMatchObject({ reason: 'BE_STOP', ratcheted: true, rawExitPriceMicros: 99_950_000n })
     expect(unchokedShort).toMatchObject({ reason: 'TARGET', ratcheted: false, rawExitPriceMicros: 99_100_000n })
     expect(unchokedShort.netPnlMicros).toBeGreaterThan(chokedShort.netPnlMicros)
@@ -347,8 +358,12 @@ describe('simulateCausalBracketExit', () => {
       regulatoryFeesMicros: 0n,
       bars,
     }
-    const cutAt45 = Result.getOrThrow(simulateCausalBracketExit(input, jevExitEconomicsCandidates.unchoked15x45m.policy))
-    const held = Result.getOrThrow(simulateCausalBracketExit(input, jevExitEconomicsCandidates.unchoked15xSessionHold.policy))
+    const cutAt45 = Result.getOrThrow(
+      simulateCausalBracketExit(input, jevExitEconomicsCandidates.unchoked15x45m.policy),
+    )
+    const held = Result.getOrThrow(
+      simulateCausalBracketExit(input, jevExitEconomicsCandidates.unchoked15xSessionHold.policy),
+    )
     expect(cutAt45).toMatchObject({ reason: 'MAXIMUM_HOLD', exitMinute: 54 })
     expect(held).toMatchObject({ reason: 'TARGET', exitMinute: 80, rawExitPriceMicros: 100_900_000n })
   })
@@ -369,7 +384,9 @@ describe('simulateCausalBracketExit', () => {
       regulatoryFeesMicros: 0n,
       bars: [bar(10, 100.0, 100.25, 99.95, 100.01), bar(11, 100.01, 100.95, 99.99, 100.9)],
     }
-    const result = Result.getOrThrow(simulateCausalBracketExit(retraceInput, jevExitEconomicsControls.v52Extended45mBe20.policy))
+    const result = Result.getOrThrow(
+      simulateCausalBracketExit(retraceInput, jevExitEconomicsControls.v52Extended45mBe20.policy),
+    )
     expect(result).toMatchObject({ reason: 'TARGET', ratcheted: false, finalStopPriceMicros: 99_500_000n })
   })
 

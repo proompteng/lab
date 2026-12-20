@@ -25,7 +25,11 @@ export const JevExitEconomicsRatchetSchema = Schema.Union([
     kind: Schema.Literal('FIXED_BPS'),
     triggerBps: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
     bufferBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
-  }).check(Schema.makeFilter((ratchet) => ratchet.bufferBps <= ratchet.triggerBps || 'breakeven buffer must not exceed trigger')),
+  }).check(
+    Schema.makeFilter(
+      (ratchet) => ratchet.bufferBps <= ratchet.triggerBps || 'breakeven buffer must not exceed trigger',
+    ),
+  ),
 ])
 export type JevExitEconomicsRatchet = typeof JevExitEconomicsRatchetSchema.Type
 
@@ -79,7 +83,9 @@ export const computeExtendedTargetPriceMicros = (input: {
     multiplierBps < MIN_TARGET_EXTENSION_BPS ||
     multiplierBps > MAX_TARGET_EXTENSION_BPS
   ) {
-    return fail(`Target extension multiplierBps must be a safe integer in [${MIN_TARGET_EXTENSION_BPS}, ${MAX_TARGET_EXTENSION_BPS}]`)
+    return fail(
+      `Target extension multiplierBps must be a safe integer in [${MIN_TARGET_EXTENSION_BPS}, ${MAX_TARGET_EXTENSION_BPS}]`,
+    )
   }
   if (referencePriceMicros <= 0n || originalTargetPriceMicros <= 0n) {
     return fail('Target extension prices must be strictly positive micros')
@@ -93,14 +99,18 @@ export const computeExtendedTargetPriceMicros = (input: {
     return Result.succeed(originalTargetPriceMicros)
   }
   if (side === 'SHORT') {
-    const rawExtended = referencePriceMicros - ((referencePriceMicros - originalTargetPriceMicros) * multiplier) / BPS_SCALE
+    const rawExtended =
+      referencePriceMicros - ((referencePriceMicros - originalTargetPriceMicros) * multiplier) / BPS_SCALE
     if (rawExtended <= 0n) {
       return fail('Extended short target price must remain strictly positive')
     }
     const quantized = quantizeInstrumentPriceMicros(symbol, rawExtended, 'UP')
-    return Result.succeed(quantized > 0n && quantized < originalTargetPriceMicros ? quantized : originalTargetPriceMicros)
+    return Result.succeed(
+      quantized > 0n && quantized < originalTargetPriceMicros ? quantized : originalTargetPriceMicros,
+    )
   }
-  const rawExtended = referencePriceMicros + ((originalTargetPriceMicros - referencePriceMicros) * multiplier) / BPS_SCALE
+  const rawExtended =
+    referencePriceMicros + ((originalTargetPriceMicros - referencePriceMicros) * multiplier) / BPS_SCALE
   const quantized = quantizeInstrumentPriceMicros(symbol, rawExtended, 'DOWN')
   return Result.succeed(quantized > originalTargetPriceMicros ? quantized : originalTargetPriceMicros)
 }
@@ -146,7 +156,10 @@ export const resolveEffectiveExitDeadlineMs = (input: {
   })
 }
 
-export const toDynamicExitPolicy = (policy: JevExitEconomicsPolicy, maximumEvidenceAgeMs = 10_000): DynamicExitPolicy => {
+export const toDynamicExitPolicy = (
+  policy: JevExitEconomicsPolicy,
+  maximumEvidenceAgeMs = 10_000,
+): DynamicExitPolicy => {
   const decoded = decodeJevExitEconomicsPolicy(policy)
   return {
     maximumHoldingMinutes: decoded.maximumHoldingMinutes,
@@ -254,7 +267,11 @@ export const simulateCausalBracketExit = (
     if (!Number.isSafeInteger(slippageBps) || slippageBps < 0 || slippageBps >= MAX_SLIPPAGE_BPS) {
       return yield* fail('slippageBps must be a safe integer in [0, 9999]')
     }
-    if (!Number.isSafeInteger(entryBarMinute) || !Number.isSafeInteger(sessionCloseMinute) || sessionCloseMinute <= entryBarMinute) {
+    if (
+      !Number.isSafeInteger(entryBarMinute) ||
+      !Number.isSafeInteger(sessionCloseMinute) ||
+      sessionCloseMinute <= entryBarMinute
+    ) {
       return yield* fail('sessionCloseMinute must be a safe integer strictly after entryBarMinute')
     }
     const direction = signOf(side)
@@ -389,7 +406,11 @@ export const simulateCausalBracketExit = (
         if (mfe * BPS_SCALE >= entryPriceMicros * BigInt(policy.ratchet.triggerBps)) {
           const offset = (entryPriceMicros * BigInt(policy.ratchet.bufferBps) + BPS_SCALE - 1n) / BPS_SCALE
           const rawCandidate = entryPriceMicros + direction * offset
-          const quantizedCandidate = quantizeInstrumentPriceMicros(symbol, rawCandidate, side === 'LONG' ? 'DOWN' : 'UP')
+          const quantizedCandidate = quantizeInstrumentPriceMicros(
+            symbol,
+            rawCandidate,
+            side === 'LONG' ? 'DOWN' : 'UP',
+          )
           if (
             quantizedCandidate > 0n &&
             direction * (quantizedCandidate - activeStopMicros) > 0n &&
