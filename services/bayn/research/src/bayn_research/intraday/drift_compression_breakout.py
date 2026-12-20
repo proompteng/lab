@@ -310,6 +310,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
     parser.add_argument("--sha256", required=True, help="pinned lowercase 64-hex catalog dataset SHA-256 digest")
     parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
+    parser.add_argument("--max-notional-usd", type=float, default=18_000.0, help="per-trade notional cap in USD")
+    parser.add_argument("--max-stop-risk-usd", type=float, default=65.0, help="per-trade planned stop risk cap in USD")
     parser.add_argument("--allow-shorts", action="store_true", help="enable symmetric short ablation control")
     parser.add_argument("--include-trades", action="store_true", help="include per-trade audit records in JSON output")
     parser.add_argument("--verify-causality", action="store_true", help="run future-perturbation causality audit")
@@ -321,7 +323,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     rules = DriftCompressionBreakoutRules(allow_shorts=args.allow_shorts)
-    config = OneSlotReplayConfig(strict_unpriced_exit=args.strict_unpriced_exit)
+    config = OneSlotReplayConfig(
+        max_notional_usd=args.max_notional_usd,
+        max_stop_risk_usd=args.max_stop_risk_usd,
+        strict_unpriced_exit=args.strict_unpriced_exit,
+    )
     panel = load_compact_panel(
         args.dataset,
         args.sha256,

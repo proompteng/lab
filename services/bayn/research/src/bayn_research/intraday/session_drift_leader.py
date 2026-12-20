@@ -59,10 +59,14 @@ class SessionDriftLeaderRules:
 def default_session_drift_config(
     *,
     max_hold_minutes: int | None = 45,
+    max_notional_usd: float = 18_000.0,
+    max_stop_risk_usd: float = 65.0,
     strict_unpriced_exit: bool = False,
 ) -> OneSlotReplayConfig:
     """Default replay controls for v2: comparable 45m max hold, 1 trade/session, causal breakeven & trailing stop."""
     return OneSlotReplayConfig(
+        max_notional_usd=max_notional_usd,
+        max_stop_risk_usd=max_stop_risk_usd,
         max_hold_minutes=max_hold_minutes,
         max_trades_per_session=1,
         max_trades_per_symbol_per_session=1,
@@ -290,6 +294,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("dataset", type=Path, help="compact .npz panel path (e.g. DEV core-5m-2019-2022)")
     parser.add_argument("--sha256", required=True, help="pinned lowercase 64-hex catalog dataset SHA-256 digest")
     parser.add_argument("--bar-minutes", type=int, help="override inferred bar duration in minutes")
+    parser.add_argument("--max-notional-usd", type=float, default=18_000.0, help="per-trade notional cap in USD")
+    parser.add_argument("--max-stop-risk-usd", type=float, default=65.0, help="per-trade planned stop risk cap in USD")
     parser.add_argument(
         "--eod-diagnostic",
         action="store_true",
@@ -308,6 +314,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     max_hold_minutes = None if args.eod_diagnostic else 45
     config = default_session_drift_config(
         max_hold_minutes=max_hold_minutes,
+        max_notional_usd=args.max_notional_usd,
+        max_stop_risk_usd=args.max_stop_risk_usd,
         strict_unpriced_exit=args.strict_unpriced_exit,
     )
     panel = load_compact_panel(

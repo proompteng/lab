@@ -578,41 +578,38 @@ def _evaluate_exit_on_bar(
     stop_reason = "EXIT_TRAILING_STOP" if trailed else "EXIT_STOP_LOSS"
     stop_gap_reason = "EXIT_TRAILING_STOP_GAP" if trailed else "EXIT_STOP_GAP_LOSS"
 
+    # 1) Observable open-of-bar chronology (checked before deadline and intrabar collisions).
+    #    Check stop before target so any degenerate stop>=target configuration stays conservative.
+    open_stop_gap = open_p < stop if side == 1 else open_p > stop
+    if open_stop_gap:
+        return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_gap_reason, False, True)
+    if open_p == stop:
+        return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_reason, False, False)
+    open_target_hit = open_p >= target if side == 1 else open_p <= target
+    if open_target_hit:
+        return _build_closed_trade(session_date_str, pos, bar_idx, target, "EXIT_TAKE_PROFIT", False, False)
+
+    # 2) Deadline flatten at bar open (open_p is strictly between stop and target).
     if bar_idx >= pos.deadline_bar:
-        gapped_stop = open_p < stop if side == 1 else open_p > stop
-        if gapped_stop:
-            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_gap_reason, False, True)
-        if open_p == stop:
-            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_reason, False, False)
         reason = "EXIT_MAX_HOLD" if pos.deadline_bar < max_bar_count - 1 else "EXIT_INTRADAY_HARD_FLAT"
         return _build_closed_trade(session_date_str, pos, bar_idx, open_p, reason, False, False)
 
+    # 3) Intrabar checks (open_p strictly inside bracket; simultaneous touches are unobservable).
     stop_hit = low_p <= stop if side == 1 else high_p >= stop
     target_hit = high_p >= target if side == 1 else low_p <= target
-    stop_gapped = open_p < stop if side == 1 else open_p > stop
 
     if stop_hit and target_hit:
-        fill = open_p if stop_gapped else stop
         return _build_closed_trade(
             session_date_str,
             pos,
             bar_idx,
-            fill,
+            stop,
             "EXIT_ADVERSE_SAME_BAR_COLLISION",
             True,
-            stop_gapped,
+            False,
         )
     if stop_hit:
-        fill = open_p if stop_gapped else stop
-        return _build_closed_trade(
-            session_date_str,
-            pos,
-            bar_idx,
-            fill,
-            stop_gap_reason if stop_gapped else stop_reason,
-            False,
-            stop_gapped,
-        )
+        return _build_closed_trade(session_date_str, pos, bar_idx, stop, stop_reason, False, False)
     if target_hit:
         return _build_closed_trade(session_date_str, pos, bar_idx, target, "EXIT_TAKE_PROFIT", False, False)
     return None

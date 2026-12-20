@@ -1076,3 +1076,308 @@ def test_missing_hold_bar_with_resumed_prices_invalidates_trade_and_blocks_subse
     assert len(sess["trades"]) == 2
     assert sess["trades"][1]["exit_reason"] == "UNPRICED_MISSING_HOLD_BAR"
     assert sess["reason_counts"]["UNKNOWN_SLOT_OCCUPANCY_AFTER_HOLD_GAP"] == 1
+
+
+def test_exit_chronology_long_short_deadline_exact_touch_trailing_and_gaps() -> None:
+    def run_case(
+        *,
+        side: int,
+        stop: float,
+        target: float,
+        bar_ohlc: list[float],
+        entry_bar: int = 7,
+        exit_bar: int = 8,
+        cfg: OneSlotReplayConfig | None = None,
+        arm_bar_ohlc: list[float] | None = None,
+    ) -> dict:
+        p = np.full((1, 2, 78, 5), np.nan, dtype=np.float32)
+        v = np.full((1, 2, 78), np.nan, dtype=np.float32)
+        for n in range(2):
+            _fill_base_5m(p, v, 0, n)
+        p[0, 0, entry_bar] = [100.0, 100.4, 99.6, 100.2 if side == 1 else 99.8, 100.0]
+        if arm_bar_ohlc is not None:
+            p[0, 0, entry_bar + 1] = [*arm_bar_ohlc, arm_bar_ohlc[3]]
+        p[0, 0, exit_bar] = [*bar_ohlc, bar_ohlc[3]]
+        panel = CompactPanel(
+            dates=("2022-06-13",),
+            symbols=("AAPL", "AMZN"),
+            max_bars=np.full(1, 78, dtype=np.int32),
+            open_px=np.full((1, 2), 100.0, dtype=np.float32),
+            ohlcvw=p,
+            volume=v,
+            eligible_mask=np.ones((1, 2), dtype=bool),
+            bar_minutes=5,
+            sha256="1" * 64,
+        )
+
+        def sig(view: SessionView) -> list[SignalProposal]:
+            if view.bar_index == entry_bar - 1:
+                return [SignalProposal(symbol_index=0, side=side, stop_price=stop, target_price=target, score=1.0)]
+            return []
+
+        rep = run_one_slot_replay(panel, sig, cfg, strategy_name="chron", rules_hash="h", include_trades=True)
+        assert rep["totals"]["complete_net_available"] is True
+        return rep["sessions"][0]["trades"][0]
+
+    # 1) LONG target-crossing open + stop touch (review #4990617078 exact example)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[103.0, 104.0, 98.0, 100.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_TAKE_PROFIT",
+        102.0,
+        False,
+        False,
+    )
+
+    # 2) SHORT mirrored target-crossing open + stop touch
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[97.0, 102.0, 96.0, 100.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_TAKE_PROFIT",
+        98.0,
+        False,
+        False,
+    )
+
+    # 3) Exact-touch target at open + stop touch (LONG & SHORT)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[102.0, 103.0, 98.0, 99.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_TAKE_PROFIT",
+        102.0,
+        False,
+        False,
+    )
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[98.0, 102.0, 97.0, 101.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_TAKE_PROFIT",
+        98.0,
+        False,
+        False,
+    )
+
+    # 4) Stop gap at open + intrabar target touch (LONG & SHORT)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[98.0, 104.0, 97.0, 103.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_STOP_GAP_LOSS",
+        98.0,
+        False,
+        True,
+    )
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[102.0, 103.0, 97.0, 98.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_STOP_GAP_LOSS",
+        102.0,
+        False,
+        True,
+    )
+
+    # 5) Exact-touch stop at open + intrabar target touch (LONG & SHORT)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[99.0, 104.0, 98.0, 103.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_STOP_LOSS",
+        99.0,
+        False,
+        False,
+    )
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[101.0, 102.0, 97.0, 98.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_STOP_LOSS",
+        101.0,
+        False,
+        False,
+    )
+
+    # 6) Genuinely unobservable intrabar collision (open strictly inside bracket)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[100.5, 103.0, 98.5, 101.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_ADVERSE_SAME_BAR_COLLISION",
+        99.0,
+        True,
+        False,
+    )
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[99.5, 102.0, 97.0, 99.0])
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"], t["gap_through_stop"]) == (
+        "EXIT_ADVERSE_SAME_BAR_COLLISION",
+        101.0,
+        True,
+        False,
+    )
+
+    # 7) Deadline bar (max_hold_minutes=5 -> deadline_bar=8 on 5m panel)
+    dl_cfg = OneSlotReplayConfig(max_hold_minutes=5)
+    for ohlc in ([103.0, 104.0, 98.0, 100.0], [102.0, 103.0, 98.0, 99.0]):
+        t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=ohlc, cfg=dl_cfg)
+        assert (t["exit_reason"], t["exit_price"]) == ("EXIT_TAKE_PROFIT", 102.0)
+    for ohlc in ([97.0, 102.0, 96.0, 100.0], [98.0, 102.0, 97.0, 101.0]):
+        t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=ohlc, cfg=dl_cfg)
+        assert (t["exit_reason"], t["exit_price"]) == ("EXIT_TAKE_PROFIT", 98.0)
+
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[98.0, 103.0, 97.5, 101.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"], t["gap_through_stop"]) == ("EXIT_STOP_GAP_LOSS", 98.0, True)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[99.0, 103.0, 98.0, 101.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"], t["gap_through_stop"]) == ("EXIT_STOP_LOSS", 99.0, False)
+    t = run_case(side=1, stop=99.0, target=102.0, bar_ohlc=[100.5, 103.0, 98.0, 101.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"]) == ("EXIT_MAX_HOLD", 100.5)
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[102.0, 102.5, 97.0, 99.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"], t["gap_through_stop"]) == ("EXIT_STOP_GAP_LOSS", 102.0, True)
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[101.0, 102.0, 97.0, 99.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"], t["gap_through_stop"]) == ("EXIT_STOP_LOSS", 101.0, False)
+    t = run_case(side=-1, stop=101.0, target=98.0, bar_ohlc=[99.5, 102.0, 97.0, 99.0], cfg=dl_cfg)
+    assert (t["exit_reason"], t["exit_price"]) == ("EXIT_MAX_HOLD", 99.5)
+
+    # 8) Trailing stop chronology: LONG arm=1.5R (high 101.8 -> trail 100.55); SHORT mirror (low 98.2 -> trail 99.45).
+    trail_cfg = OneSlotReplayConfig(
+        max_hold_minutes=None,
+        breakeven_r_multiple=1.0,
+        trailing_arm_r_multiple=1.5,
+        trailing_offset_r_multiple=1.25,
+    )
+    trail_dl_cfg = OneSlotReplayConfig(
+        max_hold_minutes=10,
+        breakeven_r_multiple=1.0,
+        trailing_arm_r_multiple=1.5,
+        trailing_offset_r_multiple=1.25,
+    )
+    long_arm = [100.2, 101.8, 100.1, 101.2]
+    short_arm = [99.8, 99.9, 98.2, 98.8]
+
+    # LONG trailing cases
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[100.2, 107.0, 100.0, 106.5],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["gap_through_stop"], t["adverse_same_bar_collision"]) == (
+        "EXIT_TRAILING_STOP_GAP",
+        100.2,
+        True,
+        False,
+    )
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[100.55, 107.0, 100.0, 106.5],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["gap_through_stop"], t["adverse_same_bar_collision"]) == (
+        "EXIT_TRAILING_STOP",
+        100.55,
+        False,
+        False,
+    )
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[107.0, 108.0, 100.0, 101.0],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"]) == ("EXIT_TAKE_PROFIT", 106.0, False)
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[102.0, 107.0, 100.0, 101.0],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["adverse_same_bar_collision"]) == (
+        "EXIT_ADVERSE_SAME_BAR_COLLISION",
+        100.55,
+        True,
+    )
+    # Deadline bar with armed trailing stop
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[100.2, 107.0, 100.0, 106.5],
+        exit_bar=9,
+        cfg=trail_dl_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4)) == ("EXIT_TRAILING_STOP_GAP", 100.2)
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[100.55, 107.0, 100.0, 106.5],
+        exit_bar=9,
+        cfg=trail_dl_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4)) == ("EXIT_TRAILING_STOP", 100.55)
+    t = run_case(
+        side=1,
+        stop=99.0,
+        target=106.0,
+        bar_ohlc=[107.0, 108.0, 100.0, 101.0],
+        exit_bar=9,
+        cfg=trail_dl_cfg,
+        arm_bar_ohlc=long_arm,
+    )
+    assert (t["exit_reason"], t["exit_price"]) == ("EXIT_TAKE_PROFIT", 106.0)
+
+    # SHORT mirrored trailing cases
+    t = run_case(
+        side=-1,
+        stop=101.0,
+        target=94.0,
+        bar_ohlc=[99.8, 100.0, 93.0, 93.5],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=short_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["gap_through_stop"], t["adverse_same_bar_collision"]) == (
+        "EXIT_TRAILING_STOP_GAP",
+        99.8,
+        True,
+        False,
+    )
+    t = run_case(
+        side=-1,
+        stop=101.0,
+        target=94.0,
+        bar_ohlc=[99.45, 100.0, 93.0, 93.5],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=short_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["gap_through_stop"], t["adverse_same_bar_collision"]) == (
+        "EXIT_TRAILING_STOP",
+        99.45,
+        False,
+        False,
+    )
+    t = run_case(
+        side=-1,
+        stop=101.0,
+        target=94.0,
+        bar_ohlc=[93.0, 100.0, 92.0, 99.0],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=short_arm,
+    )
+    assert (t["exit_reason"], t["exit_price"], t["adverse_same_bar_collision"]) == ("EXIT_TAKE_PROFIT", 94.0, False)
+    t = run_case(
+        side=-1,
+        stop=101.0,
+        target=94.0,
+        bar_ohlc=[98.0, 100.0, 93.0, 99.0],
+        exit_bar=9,
+        cfg=trail_cfg,
+        arm_bar_ohlc=short_arm,
+    )
+    assert (t["exit_reason"], round(t["exit_price"], 4), t["adverse_same_bar_collision"]) == (
+        "EXIT_ADVERSE_SAME_BAR_COLLISION",
+        99.45,
+        True,
+    )
