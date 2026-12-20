@@ -251,7 +251,7 @@ def cache_dir() -> Path:
 
 def build_pack(cache: Path, *, synthetic: bool = False, shared: Path | None = None) -> DevPack:
     if synthetic:
-        source_key = "synthetic-v1"
+        source_key = "synthetic-v2"
     else:
         # Bind the cache index to the exporter and its replay dependency trees, not a changing branch name.
         inputs = ["HEAD:services/bayn/src", "HEAD:services/bayn/tools"]
