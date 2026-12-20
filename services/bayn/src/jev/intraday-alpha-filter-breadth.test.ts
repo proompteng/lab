@@ -1,10 +1,21 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { sha256 } from '../hash'
+import { quantityScale } from '../quantity'
+import {
+  optimizeSpreadAwareEntryLimit,
+  scoreEntryLimitSpreadQuality,
+  type EntryLimitObservation,
+} from './entry-limit-optimizer'
 import { FlowExhaustionRejectionReason } from './flow-exhaustion-gate'
-import { IntradayAlphaSide } from './intraday-alpha-filter'
+import { IntradayAlphaSetup, IntradayAlphaSide, evaluateIntradayAlphaFilter } from './intraday-alpha-filter'
 import { prepareIntradayBreadthExhaustion } from './intraday-alpha-filter-breadth'
 import { IntradayRegimeRejectionReason, type IntradayRegimeBar } from './intraday-regime-policy'
+import { allocateConcurrentPortfolioRisk, type PortfolioRiskCandidate } from './portfolio-risk-allocator'
+import { candidateJevProtocolV53Document } from './protocol'
+import { RiskParitySide } from './risk-parity-sizing'
+import { equityAlphaFilterPolicyForProtocol, portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
 const { Long, Short } = IntradayAlphaSide
 const sessionOpenAt = '2026-12-18T14:30:00.000Z'
@@ -106,7 +117,10 @@ describe('opt-in breadth and flow exhaustion', () => {
     const signal = prepare([...bars, ...[-1, 10, 11].map((m) => bar('NVDA', m, 10_000_000n))].reverse())
     const candidate = { symbol: 'NVDA', side: Long, evaluatedAt: observedAt }
     Object.assign(bars[9]!, bar('NVDA', 9, 5_000_000n))
-    expect(Result.getOrThrow(signal(candidate))).toEqual(baseline)
+    const verdict = Result.getOrThrow(signal(candidate))
+    expect(verdict).toEqual(baseline)
+    expect(Object.isFrozen(verdict.breadth)).toBe(true)
+    expect(Object.isFrozen(verdict.flipExit)).toBe(true)
     expect(Result.getOrThrow(signal({ ...candidate, side: Short })).breadth.alignedBreadthBps).toBe(0)
     expect(Result.isFailure(signal({ ...candidate, symbol: '' }))).toBe(true)
     for (const evaluatedAt of [at(9), '2026-12-18T14:40:00.000000001Z', 'invalid'])
@@ -123,4 +137,113 @@ describe('opt-in breadth and flow exhaustion', () => {
       expect(Result.isFailure(prepareIntradayBreadthExhaustion(input))).toBe(true)
     }
   })
+})
+
+test('shadow replay ranks only surviving quotes, reserves four slots and preserves the exact v53 bytes', () => {
+  const protocol = candidateJevProtocolV53Document
+  const before = JSON.stringify(protocol)
+  expect(sha256(before)).toBe('eb9710691477fdbaa8853151168670e9b00e4fef959dfa8768ff3d14cda47b08')
+  const bars = protocol.candidateSymbols.flatMap((symbol, index) => {
+    const move = symbol === 'NVDA' ? 260_000n : index < 8 ? 100_000n : -100_000n
+    return Array.from({ length: 10 }, (_, m) => bar(symbol, m, m === 9 ? move : 0n))
+  })
+  const signal = prepare(bars)
+  const price = 100_000_000n
+  const depth = 100n * quantityScale
+  const policy = equityAlphaFilterPolicyForProtocol(protocol)
+  const eligible: { quality: bigint; candidate: PortfolioRiskCandidate }[] = []
+  const rejected = new Map<string, string>()
+  for (const [symbol, side, spreadBps] of [
+    ['NVDA', Long, 1n],
+    ['AMD', Long, 50n],
+    ['COHR', Short, 2n],
+    ['SMH', Long, 5n],
+    ['MSFT', Short, 1n],
+    ['META', Long, 2n],
+    ['AAPL', Short, 3n],
+    ['AVGO', Long, 4n],
+  ] as const) {
+    const alpha = Result.getOrThrow(
+      evaluateIntradayAlphaFilter(
+        {
+          symbol,
+          side,
+          setup: side === Long ? IntradayAlphaSetup.SupportRecovery : IntradayAlphaSetup.ResistanceRejection,
+          modeledGainMicros: '100000000',
+          modeledLossMicros: '100000000',
+          referencePriceMicros: price.toString(),
+          stopDistanceMicros: '1000000',
+          targetDistanceMicros: '1000000',
+          plannedTargetQuantityAtoms: depth.toString(),
+          displayedBidQuantityAtoms: depth.toString(),
+          evaluatedAt: observedAt,
+        },
+        policy,
+      ),
+    )
+    expect(alpha.admitted).toBe(true)
+    const overlay = Result.getOrThrow(signal(alpha.candidate))
+    expect(overlay.breadth.admitted).toBe(true)
+    if (!overlay.admitted) {
+      rejected.set(symbol, overlay.flow.rejectionReasons.join(','))
+      continue
+    }
+    const halfSpread = (price * spreadBps) / 20_000n
+    const signedDistance = side === Long ? 1_000_000n : -1_000_000n
+    const input: EntryLimitObservation = {
+      symbol,
+      side,
+      observedAt,
+      quote: {
+        feed: 'iex',
+        source: 'ws',
+        eventAt: symbol === 'COHR' ? at(9) : observedAt,
+        ingestedAt: observedAt,
+        bidPriceMicros: price - halfSpread,
+        askPriceMicros: price + halfSpread,
+        bidQuantityAtoms: depth,
+        askQuantityAtoms: depth,
+      },
+      trade: { feed: 'iex', eventAt: observedAt, ingestedAt: observedAt, priceMicros: price },
+      stopPriceMicros: price - signedDistance,
+      takeProfitPriceMicros: price + signedDistance,
+    }
+    const score = scoreEntryLimitSpreadQuality(input)
+    if (!score.admitted) {
+      rejected.set(symbol, score.reason)
+      continue
+    }
+    const limit = optimizeSpreadAwareEntryLimit(input)
+    if (!limit.admitted) throw new Error(limit.reason)
+    eligible.push({
+      quality: score.spreadQualityBps,
+      candidate: {
+        symbol,
+        side: side === Long ? RiskParitySide.Long : RiskParitySide.Short,
+        plannedEntryPriceMicros: price.toString(),
+        effectiveEntryPriceMicros: limit.entryLimitPriceMicros.toString(),
+        stopPriceMicros: input.stopPriceMicros.toString(),
+        maximumShares: (depth / quantityScale).toString(),
+      },
+    })
+  }
+  expect(Object.fromEntries(rejected)).toEqual({
+    NVDA: FlowExhaustionRejectionReason.RelativeFlowExtensionExceeded,
+    AMD: 'DISPLAYED_SPREAD_TOO_WIDE',
+    COHR: 'STALE_QUOTE',
+  })
+  const equity = '100000000000'
+  const candidates = eligible.sort((a, b) => Number(b.quality - a.quality)).map(({ candidate }) => candidate)
+  const allocation = Result.getOrThrow(
+    allocateConcurrentPortfolioRisk({
+      policy: portfolioRiskPolicyForProtocol(protocol),
+      book: { cashMicros: equity, buyingPowerMicros: equity, positions: [] },
+      candidates,
+      reservations: [],
+      drawdown: { highWaterEquityMicros: equity, halted: false },
+    }),
+  )
+  expect(allocation.reservations.map(({ symbol }) => symbol)).toEqual(['MSFT', 'META', 'AAPL', 'AVGO'])
+  expect(allocation.decisions[4]).toEqual({ admitted: false, reason: 'SLOT_LIMIT' })
+  expect(JSON.stringify(protocol)).toBe(before)
 })

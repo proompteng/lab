@@ -419,8 +419,6 @@ describe('IEX entry limit optimizer', () => {
 })
 
 describe('opt-in spread budget', () => {
-  const score = ({ quote, observedAt }: EntryLimitObservation) => scoreEntryLimitSpreadQuality({ quote, observedAt })
-
   test('scores remaining spread headroom and prices the exact residual, not the rounded score', () => {
     for (const side of ['LONG', 'SHORT'] as const) {
       const sign = side === 'LONG' ? 1n : -1n
@@ -433,7 +431,9 @@ describe('opt-in spread budget', () => {
       ] as const) {
         const anchor = 100_000_000n
         const input = atPrices(side, anchor - half, anchor, anchor + half)
-        expect(score(input)).toEqual({ admitted: true, spreadQualityBps: quality })
+        const score = scoreEntryLimitSpreadQuality(input)
+        expect(score).toEqual({ admitted: true, spreadQualityBps: quality })
+        expect(scoreEntryLimitSpreadQuality({ observedAt: input.observedAt, quote: input.quote })).toEqual(score)
         const guarded = admitted(optimizeSpreadAwareEntryLimit(input))
         expect(guarded.entryLimitPriceMicros).toBe(anchor + sign * premium)
         expect(guarded.policyHash).toBe(spreadAwareEntryLimitPolicyHash)
@@ -450,7 +450,7 @@ describe('opt-in spread budget', () => {
       reason: Extract<EntryLimitDecision, { admitted: false }>['reason'],
     ) => {
       const rejection = { admitted: false, reason } satisfies EntryLimitDecision
-      expect(score(input)).toEqual(rejection)
+      expect(scoreEntryLimitSpreadQuality(input)).toEqual(rejection)
       expect(optimizeSpreadAwareEntryLimit({ ...input, trade: null })).toEqual(rejection)
     }
     for (const field of ['bidPriceMicros', 'askPriceMicros'] as const)
@@ -459,7 +459,7 @@ describe('opt-in spread budget', () => {
       rejectBoth(observation('LONG', { ...quoteAt(0n), [field]: 0n }), 'INSUFFICIENT_DISPLAYED_DEPTH')
     for (const source of ['ws', 'rest'] as const) {
       const cap = ENTRY_LIMIT_QUOTE_AGE_CAP_NS[source]
-      expect(score(observation('LONG', quoteAt(cap, source))).admitted).toBe(true)
+      expect(scoreEntryLimitSpreadQuality(observation('LONG', quoteAt(cap, source))).admitted).toBe(true)
       rejectBoth(observation('LONG', { ...quoteAt(cap + 1n, source), ingestedAt: time(0n) }), 'STALE_QUOTE')
     }
     rejectBoth(observation('LONG', quoteAt(-1n)), 'INVALID_QUOTE_CLOCK')

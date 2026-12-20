@@ -1,5 +1,6 @@
 import { Result, Schema, Struct } from 'effect'
 
+import { freezeEvidence } from '../immutable-evidence'
 import { compareIntradayInstants, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { UtcSourceTimestampSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
@@ -69,6 +70,15 @@ export const prepareIntradayBreadthExhaustion = (input: typeof CutSchema.Type) =
       bars: completed.filter((bar) => fresh.has(bar.symbol)),
       policy: breadthPolicy,
     })
+    const regimeFor = (side: IntradayRegimeSide) => {
+      const regime = { side, snapshot, policy: breadthPolicy }
+      return Result.all({
+        breadth: evaluateIntradayRegimeEntryGate(regime),
+        flipExit: evaluateIntradayRegimeFlipExit(regime),
+      }).pipe(Result.map(freezeEvidence))
+    }
+    const longRegime = yield* regimeFor(IntradayRegimeSide.Long)
+    const shortRegime = yield* regimeFor(IntradayRegimeSide.Short)
     for (const window of trailing.values())
       window.sort((left, right) => compareIntradayInstants(left.barStartAt, right.barStartAt))
 
@@ -79,9 +89,7 @@ export const prepareIntradayBreadthExhaustion = (input: typeof CutSchema.Type) =
             new JevContractError({ message: 'Expected a direction at the prepared signal cut' }),
           )
         const long = candidate.side === IntradayAlphaSide.Long
-        const side = long ? IntradayRegimeSide.Long : IntradayRegimeSide.Short
-        const breadth = yield* evaluateIntradayRegimeEntryGate({ side, snapshot, policy: breadthPolicy })
-        const flipExit = yield* evaluateIntradayRegimeFlipExit({ side, snapshot, policy: breadthPolicy })
+        const { breadth, flipExit } = long ? longRegime : shortRegime
         const flow = evaluateFlowExhaustionGate(
           {
             symbol: candidate.symbol,

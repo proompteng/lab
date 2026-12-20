@@ -158,7 +158,7 @@ const decodeQuoteCut = Schema.decodeUnknownResult(
 
 /** Fraction of the 5 bp budget left after one displayed spread, in basis points of the budget. */
 export const scoreEntryLimitSpreadQuality = (input: Pick<EntryLimitObservation, 'observedAt' | 'quote'>) => {
-  const cut = decodeQuoteCut(input)
+  const cut = decodeQuoteCut({ observedAt: input?.observedAt, quote: input?.quote })
   if (Result.isFailure(cut)) return reject('INVALID_OBSERVATION')
   const metrics = quoteMetrics(cut.success.quote, intradayInstantNanos(cut.success.observedAt), tightQuotePolicy)
   if (!metrics.admitted) return metrics
