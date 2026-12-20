@@ -436,6 +436,20 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     assert perm_inc["incompleteDraws"] > 0
     assert perm_inc["pValue"] == 1.0
 
+    # 10) P2: Extended target directional penny quantization (LONG DOWN: 100 + 1.5*1.01 = 101.515 -> 101.51).
+    bars_tgt_q = _flat_bars(100.0)
+    bars_tgt_q[12] = _bar(100.50, 101.51, 100.40, 101.20)
+    p_tgt_q = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=99.0, target_price=101.01)
+    out_tgt_q, skip_tgt_q = simulate_compound_outcome(
+        p_tgt_q,
+        bars_tgt_q,
+        CompoundReplayConfig(exit_mode="unchoked_session", max_holding_minutes=385, slippage_bps_per_side=0.0),
+    )
+    assert skip_tgt_q is None and out_tgt_q is not None
+    assert out_tgt_q.exit_reason == "TARGET"
+    assert out_tgt_q.exit_minute == 12
+    assert out_tgt_q.exit_price_usd == pytest.approx(101.51)
+
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"
     syms = sorted(V54_CANDIDATE_SYMBOLS)[:10]

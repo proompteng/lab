@@ -670,7 +670,13 @@ def simulate_compound_outcome(
     ext_tgt: float | None = None
     if use_target:
         tgt_dist = abs(proposal.target_price_usd - proposal.entry_proxy_usd) * cfg.target_extension_multiplier
-        ext_tgt = proposal.entry_proxy_usd + d_sign * tgt_dist
+        raw_ext = proposal.entry_proxy_usd + d_sign * tgt_dist
+        # Match computeExtendedTargetPriceMicros (exit-economics.ts): LONG DOWN, SHORT UP.
+        quant_ext = _quantize_penny(raw_ext, "DOWN" if d_sign == 1 else "UP")
+        if d_sign == 1:
+            ext_tgt = quant_ext if quant_ext > proposal.target_price_usd else proposal.target_price_usd
+        else:
+            ext_tgt = quant_ext if (0.0 < quant_ext < proposal.target_price_usd) else proposal.target_price_usd
         if (d_sign == 1 and fill_in >= ext_tgt) or (d_sign == -1 and fill_in <= ext_tgt):
             return None, "ALREADY_PAST_TARGET"
 
