@@ -623,3 +623,64 @@ def test_depth_cap_enforced_per_slice_on_price_jump() -> None:
     )
     assert res.max_slice_to_depth_ratio is not None
     assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6
+
+
+def test_depth_cap_enforced_on_scheduled_exit_slices() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_sides = {t.symbol: t.side for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE}
+    # Enter at IEX reference price, exit opens jump +20% favorably so 5x $4k entry becomes ~$24k (>5 exit slices!)
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        mutated = dict(smap)
+        side = morn_sides.get(sym, 0)
+        if side != 0:
+            ep = target_tape.iex_bars[sym][1].close
+            for m in range(2, 113):
+                mutated[m] = Bar1m(ep, ep * 1.001, ep * 0.999, ep, 50_000.0)
+            px = ep * (1.0 + 0.20 * side)
+            for m in range(113, 130):
+                mutated[m] = Bar1m(px, px * 1.001, px * 0.999, px, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+    p50_depths = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
+
+    res = run_replay(
+        tapes,
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        ExecutionModelConfig(depth_stress_mode="p50", slip_bps=0.0, include_trade_details=True),
+        p50_depth_table=p50_depths,
+    )
+    assert res.max_slice_to_depth_ratio is not None
+    assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert any(t.exit_end_minute >= 118 for t in morn_trades)
+
+
+def test_paper_benchmark_uses_observed_session_count(tmp_path: Path) -> None:
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    for tape in _make_synthetic_tapes(num_days=9):
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+    (tmp_path / "paper.json").write_text(
+        json.dumps({"2026-10-08": ["bayn.jev.protocol.v44", 100.0], "2026-10-09": ["bayn.jev.protocol.v44", 200.0]}),
+        encoding="utf-8",
+    )
+
+    report = run_full_evaluation(tmp_path, include_trade_details=False, include_stress_suite=False)
+    ds = report["data_summary"]
+    assert math.isclose(ds["recent_14_paper_total_usd"], 300.0, abs_tol=1e-9)
+    assert math.isclose(ds["recent_14_paper_per_day_usd"], 150.0, abs_tol=1e-9)
+    assert math.isclose(ds["target_10x_per_day_usd"], 1500.0, abs_tol=1e-9)

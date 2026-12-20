@@ -1058,19 +1058,35 @@ def _execute_sleeve_twap(
             if leg.pos_shares > 0 and m >= exit_start_minute:
                 if leg.exit_slices is None:
                     leg.exit_slices = _split_shares(leg.pos_shares, policy.twap_slices)
+                sh_out = 0
                 if leg.exit_slice_idx < policy.twap_slices and m >= exit_start_minute + leg.exit_slice_idx:
                     sh_out = min(leg.pos_shares, leg.exit_slices[leg.exit_slice_idx])
                     leg.exit_slice_idx += 1
-                    # Drain any zero-share slices cleanly
                     while leg.exit_slice_idx < policy.twap_slices and leg.exit_slices[leg.exit_slice_idx] == 0:
                         leg.exit_slice_idx += 1
-                    if sh_out > 0:
-                        eff_slip = _effective_slip(leg.symbol, sh_out * op)
-                        _close_shares(leg, sh_out, op, eff_slip, m)
-                    # If final scheduled slice was reached, ensure no rounding dust remains
-                    if leg.exit_slice_idx >= policy.twap_slices and leg.pos_shares > 0:
-                        eff_slip = _effective_slip(leg.symbol, leg.pos_shares * op)
-                        _close_shares(leg, leg.pos_shares, op, eff_slip, m)
+                    # Once the final scheduled slice index is reached, drain remaining residual shares
+                    if leg.exit_slice_idx >= policy.twap_slices:
+                        sh_out = leg.pos_shares
+                elif leg.exit_slice_idx >= policy.twap_slices:
+                    # Continue unwinding any depth-capped residual on subsequent minutes
+                    sh_out = leg.pos_shares
+                if (
+                    sh_out > 0
+                    and config.depth_stress_mode in ("p50", "p25")
+                    and active_depth_table
+                    and leg.symbol in active_depth_table
+                ):
+                    max_depth_sh = int(active_depth_table[leg.symbol] // op) if op > 0.0 else 0
+                    sh_out = min(sh_out, max_depth_sh)
+                if sh_out > 0:
+                    slice_notional = sh_out * op
+                    if walk_ref_depth_table and leg.symbol in walk_ref_depth_table:
+                        ref_d = walk_ref_depth_table[leg.symbol]
+                        if ref_d > 0.0:
+                            ratio = slice_notional / ref_d
+                            max_slice_ratio = ratio if max_slice_ratio is None else max(max_slice_ratio, ratio)
+                    eff_slip = _effective_slip(leg.symbol, slice_notional)
+                    _close_shares(leg, sh_out, op, eff_slip, m)
 
             # Intrabar protective stop remains active on ALL remaining shares through the final exit slice
             if leg.pos_shares > 0:
@@ -1588,8 +1604,8 @@ def run_full_evaluation(
             "fixed_equity_usd": DEFAULT_EQUITY_USD,
             "recent_14_jev_dates": recent14,
             "recent_14_paper_total_usd": paper_recent14_total,
-            "recent_14_paper_per_day_usd": round(paper_recent14_total / 14.0, 3) if recent14 else 0.0,
-            "target_10x_per_day_usd": round(paper_recent14_total * 10.0 / 14.0, 2) if recent14 else 347.15,
+            "recent_14_paper_per_day_usd": round(paper_recent14_total / len(recent14), 3) if recent14 else 0.0,
+            "target_10x_per_day_usd": round(paper_recent14_total * 10.0 / len(recent14), 2) if recent14 else 347.15,
         },
         "primary": {
             "periods": primary_periods,
