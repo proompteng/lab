@@ -165,6 +165,13 @@ class Bar1m:
     close: float
     volume: float
 
+    def has_trades(self) -> bool:
+        return (
+            0.0 < self.volume < math.inf
+            and 0.0 < self.low <= self.open <= self.high < math.inf
+            and self.low <= self.close <= self.high
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SessionTape:
@@ -554,7 +561,7 @@ def simulate_session(
         if not bars:
             continue
         entry_bar = bars.get(exec_entry_minute)
-        if entry_bar is None or not math.isfinite(entry_bar.open) or entry_bar.open <= 0.0 or entry_bar.volume <= 0.0:
+        if entry_bar is None or not (0.0 < entry_bar.open < math.inf and 0.0 < entry_bar.volume < math.inf):
             continue
         side = target.side
         entry_price = entry_bar.open * (1.0 + side * slip)
@@ -580,7 +587,7 @@ def simulate_session(
             stop_price = entry_price * (1.0 - side * policy.protective_stop_bps / _BPS_SCALE)
             for m in range(exec_entry_minute, exit_minute + 1):
                 bar = bars.get(m)
-                if bar is None or not (0.0 < bar.low <= bar.open <= bar.high < math.inf):
+                if bar is None or not bar.has_trades():
                     raise ValueError(f"Incomplete stop evidence for {target.symbol} on {session.date} at minute {m}")
                 if (side == 1 and bar.open <= stop_price) or (side == -1 and bar.open >= stop_price):
                     exit_price = bar.open * (1.0 - side * slip)
@@ -596,7 +603,7 @@ def simulate_session(
         if exit_price is None:
             # A later close cannot establish the scheduled fill or uninterrupted stop coverage.
             flatten = bars.get(exit_minute)
-            if flatten is None or not math.isfinite(flatten.close) or flatten.close <= 0.0:
+            if flatten is None or not flatten.has_trades():
                 raise ValueError(f"Missing flatten bar for {target.symbol} on {session.date} at minute {exit_minute}")
             exit_price = flatten.close * (1.0 - side * slip)
 

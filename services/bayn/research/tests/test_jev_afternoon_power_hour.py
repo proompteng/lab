@@ -224,15 +224,19 @@ def test_execution_price_notional_cap_enforced_when_sip_exceeds_iex() -> None:
 
 
 @pytest.mark.parametrize("minute", [335, 384])
-@pytest.mark.parametrize("missing", [True, False])
-def test_incomplete_stop_evidence_invalidates_replay(minute: int, missing: bool) -> None:
+@pytest.mark.parametrize("fault", ["missing", "low", "volume", "close"])
+def test_incomplete_stop_evidence_invalidates_replay(minute: int, fault: str) -> None:
     session = _make_divergent_session(volume=50_000.0)
     history = _uniform_history()
     policy = replace(POWER_HOUR_V6_SCALE_POLICY, protective_stop_bps=250.0)
     symbol = select_power_hour_targets(session, history, 330, policy)[0].symbol
     sip = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
-    if missing:
+    if fault == "missing":
         del sip[symbol][minute]
+    elif fault == "volume":
+        sip[symbol][minute] = replace(sip[symbol][minute], volume=0.0)
+    elif fault == "close":
+        sip[symbol][minute] = replace(sip[symbol][minute], close=float("inf"))
     else:
         sip[symbol][minute] = replace(sip[symbol][minute], low=float("nan"))
     sip[symbol][385] = replace(sip[symbol][385], open=90.0, low=89.0)
@@ -240,12 +244,16 @@ def test_incomplete_stop_evidence_invalidates_replay(minute: int, missing: bool)
         simulate_session(replace(session, sip_bars=sip), history, policy)
 
 
-def test_missing_flatten_bar_never_substitutes_a_later_close() -> None:
+@pytest.mark.parametrize("volume", [None, 0.0, float("nan"), float("inf")])
+def test_missing_flatten_bar_never_substitutes_a_later_close(volume: float | None) -> None:
     session = _make_divergent_session(volume=50_000.0)
     history = _uniform_history()
     sip = {sym: dict(bars) for sym, bars in session.sip_bars.items()}
     for sym in _SYMS:
-        del sip[sym][384]
+        if volume is None:
+            del sip[sym][384]
+        else:
+            sip[sym][384] = replace(sip[sym][384], volume=volume)
     with pytest.raises(ValueError, match="Missing flatten bar"):
         simulate_session(
             replace(session, sip_bars=sip), history, replace(POWER_HOUR_V6_SCALE_POLICY, protective_stop_bps=None)
