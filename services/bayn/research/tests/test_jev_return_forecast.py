@@ -67,7 +67,7 @@ def _make_synthetic_panel(
 
 
 def test_policy_validation() -> None:
-    assert DEFAULT_SECTOR_MATCHED_POLICY.target_gross_weight_bps == 15_000
+    assert DEFAULT_SECTOR_MATCHED_POLICY.target_gross_weight_bps == 13_332
     assert DEFAULT_SECTOR_MATCHED_POLICY.hard_halt_drawdown_bps == 180
     with pytest.raises(ValueError, match="max_per_position_weight_bps"):
         ReturnForecastPolicy(max_per_position_weight_bps=10_001)
@@ -125,7 +125,7 @@ def test_score_cluster_day_selection_and_causality() -> None:
     assert by_key[("SEMICONDUCTORS", -1)].symbol == "NVDA"
     assert by_key[("MEGACAP_TECH", 1)].symbol == "AAPL"
     assert by_key[("MEGACAP_TECH", -1)].symbol == "META"
-    assert all(leg.weight_bps == 3_750 for leg in legs)
+    assert all(leg.weight_bps == 3_333 for leg in legs)
 
 
 def test_sign_symmetry() -> None:
@@ -165,14 +165,19 @@ def test_sign_symmetry() -> None:
 
 
 def test_alpaca_fees_taf_cap() -> None:
-    small = compute_alpaca_fees(1_000, 100_000.0)
-    expected_small = 100_000.0 * 0.206e-4 + 1_000 * 0.000195 + 1_000 * 0.000003 * 2.0
-    assert small == pytest.approx(expected_small)
+    # Q4 2026 (Oct 1 - Dec 31): TAF rate is 0, SEC + CAT ceil to $0.01 -> exact $2.07
+    q4 = compute_alpaca_fees(1_000, 100_000.0, session_date="2026-12-10")
+    assert q4 == pytest.approx(2.07)
 
-    huge = compute_alpaca_fees(100_000, 10_000_000.0)
-    expected_huge = 10_000_000.0 * 0.206e-4 + 9.79 + 100_000 * 0.000003 * 2.0
-    assert huge == pytest.approx(expected_huge)
-    assert compute_alpaca_fees(0, 100.0) == 0.0
+    # Q3 2026 (Sep 30): TAF active at 195 micros/sell share, ceil to $0.01 -> $2.06 + $0.20 + $0.01 = $2.27
+    q3 = compute_alpaca_fees(1_000, 100_000.0, session_date="2026-09-30")
+    assert q3 == pytest.approx(2.27)
+
+    # TAF max per order cap ($9.79) in Q3 2026
+    huge = compute_alpaca_fees(100_000, 10_000_000.0, session_date="2026-09-30")
+    # SEC = ceil(206.00) = 206.00, TAF = ceil(9.79) = 9.79, CAT = ceil(0.60) = 0.60
+    assert huge == pytest.approx(216.39)
+    assert compute_alpaca_fees(0, 100.0, session_date="2026-12-10") == 0.0
 
 
 def test_simulate_day_halt_participation_and_half_day() -> None:
@@ -307,6 +312,101 @@ def test_exit_minutes_zero_peak_drawdown_halt_and_unclosed_halt() -> None:
     assert res_unclosed.halted is True
     assert res_unclosed.evaluable is False
     assert "AMD" in res_unclosed.unclosed_symbols
+
+    # 4. Pending halt liquidation resumes at minute 386 (after t_exit=385, before day_len=390) -> evaluable!
+    e_open_resume = e_open_halt.copy()
+    e_vol_resume = e_vol_halt.copy()
+    e_open_resume[d, 0, 386] = 55.0
+    e_vol_resume[d, 0, 386] = 10_000.0
+    res_resume = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open_resume,
+        exec_close_ff=e_close_halt,
+        exec_vol=e_vol_resume,
+        scores=scores,
+    )
+    assert res_resume.halted is True
+    assert res_resume.evaluable is True
+    assert res_resume.unclosed_symbols == ()
+
+
+def test_funding_collateral_and_volume_bounded_exit_slicing() -> None:
+    symbols = ["AMD", "NVDA", "AVGO", "MU", "AAPL", "META", "MSFT", "AMZN"]
+    d_open, d_close, e_open, e_close, e_vol, raw_stds = _make_synthetic_panel(symbols, num_minutes=390)
+    d = 7
+    scores = score_cluster_day(d, symbols, d_open, d_close, e_close, raw_stds)
+
+    # 1. Even if caller requests 15,000 bps (4 * 3,750), 150% short collateral caps total funding cleanly
+    # AMD (L) $37,500, NVDA (S) $37,500 -> free cash left = $43,750
+    # AAPL (L) $37,500 -> free cash left = $6,250
+    # META (S) capped at $6,250 / 0.5 = $12,500 (125 shares) instead of $37,500!
+    # Check PnL when only META drops from 100 -> 90 (+$10/sh): capped short earns ~$1,250, not $3,750!
+    e_close_meta = e_close.copy()
+    meta_idx = symbols.index("META")
+    e_close_meta[d, meta_idx, 385:] = 90.0
+    p_over = ReturnForecastPolicy(target_gross_weight_bps=15_000)
+    res_over = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open,
+        exec_close_ff=e_close_meta,
+        exec_vol=e_vol,
+        scores=scores,
+        policy=p_over,
+        slip_bps=0.0,
+    )
+    assert res_over.evaluable is True
+    assert res_over.gross_pnl == pytest.approx(1_250.0, abs=1.0)
+    assert res_over.long_pnl + res_over.short_pnl == pytest.approx(res_over.net_pnl)
+    assert sum(res_over.cluster_pnl.values()) == pytest.approx(res_over.net_pnl)
+
+    # 2. Volume-bounded exit slicing across bars 385 (cap 100 sh) and 386 (cap 500 sh) for 333-sh AMD position
+    e_vol_slice = e_vol.copy()
+    e_close_slice = e_close.copy()
+    e_vol_slice[d, 0, 385] = 400.0  # 25% = 100 sh
+    e_close_slice[d, 0, 385] = 101.0
+    e_vol_slice[d, 0, 386] = 2_000.0  # 25% = 500 sh
+    e_close_slice[d, 0, 386] = 102.0
+    res_slice = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open,
+        exec_close_ff=e_close_slice,
+        exec_vol=e_vol_slice,
+        scores=scores,
+        slip_bps=0.0,
+    )
+    assert res_slice.evaluable is True
+    # 100 sh * +$1 + 233 sh * +$2 = +$566
+    assert res_slice.gross_pnl == pytest.approx(566.0, abs=1.0)
+
+    # 3. Insufficient total exit volume across 385..389 -> unevaluable!
+    e_vol_tiny = e_vol.copy()
+    e_vol_tiny[d, 0, 385:] = 4.0  # 25% = 1 sh/bar * 5 bars = 5 sh < 333 sh
+    res_tiny = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open,
+        exec_close_ff=e_close_slice,
+        exec_vol=e_vol_tiny,
+        scores=scores,
+        slip_bps=0.0,
+    )
+    assert res_tiny.evaluable is False
+    assert "AMD" in res_tiny.unclosed_symbols
 
 
 def test_permutation_and_bootstrap_helpers() -> None:

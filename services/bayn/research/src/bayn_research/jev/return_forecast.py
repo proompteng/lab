@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from bayn_research.jev.selection_counterfactual import calculate_session_fees_micros
+
 MIN_VOLATILITY_FLOOR = 1e-4
 STD_EPSILON = 1e-12
 
@@ -51,7 +53,8 @@ class ReturnForecastPolicy:
     z_score_clip: float = 3.0
     positions_per_cluster_side: int = 1
     active_clusters: tuple[str, ...] = ("SEMICONDUCTORS", "MEGACAP_TECH")
-    target_gross_weight_bps: int = 15_000
+    # Max fundable dollar-neutral gross under 150% short collateral: 4 * 3_333 = 13_332 bps.
+    target_gross_weight_bps: int = 13_332
     max_per_position_weight_bps: int = 5_000
     hard_halt_drawdown_bps: int = 180
     participation_cap_bps: int = 2_500
@@ -238,14 +241,17 @@ def select_cluster_pairs(
     return tuple(SelectedLeg(symbol=s, cluster=c, side=sd, weight_bps=weight_bps, score=sc) for s, c, sd, sc in pairs)
 
 
-def compute_alpaca_fees(shares: int, sell_notional: float) -> float:
-    """Alpaca brokerage regulatory fee schedule (2026-10-12): SEC sell + TAF sell (capped) + CAT both sides."""
+def compute_alpaca_fees(shares: int, sell_notional: float, *, session_date: str = "2026-12-10") -> float:
+    """Effective-dated Alpaca regulatory fee schedule matching `src/strategy/execution-model/fees.ts`."""
     if shares <= 0:
         return 0.0
-    sec = max(0.0, sell_notional) * 0.206e-4
-    taf = min(shares * 0.000195, 9.79)
-    cat = shares * 0.000003 * 2.0
-    return sec + taf + cat
+    result = calculate_session_fees_micros(
+        session_date=session_date,
+        sell_notional_micros=round(max(0.0, sell_notional) * 1_000_000),
+        total_shares_both_sides=2 * shares,
+        sell_order_shares=(shares,),
+    )
+    return result["total_micros"] / 1_000_000.0
 
 
 def simulate_day(
@@ -304,7 +310,18 @@ def simulate_day(
     )
     cap_frac = policy.participation_cap_bps / 10_000.0
 
-    # Fill already-selected legs only if entry bar has executable price & volume (no retrospective replacement).
+    # Fill already-selected legs only if entry bar has executable price & volume (no retrospective replacement),
+    # enforcing sequential cash and 150% short-collateral funding matching `portfolio-risk-allocator.ts`.
+    ledger_cash = equity
+    buying_power = equity
+    short_collateral = 0.0
+    gross_notional = 0.0
+    gross_limit = equity * (policy.target_gross_weight_bps / 10_000.0) * scale
+    pos_limit = equity * (policy.max_per_position_weight_bps / 10_000.0)
+    sell_notional_micros = 0
+    total_shares_both_sides = 0
+    sell_order_shares: list[int] = []
+
     positions: list[tuple[SelectedLeg, int, int, float]] = []
     for leg in legs:
         si = sym_to_idx[leg.symbol]
@@ -314,10 +331,34 @@ def simulate_day(
             continue
         ent_px = raw_o * (1.0 + slip) if leg.side == 1 else raw_o * (1.0 - slip)
         weight = (leg.weight_bps / 10_000.0) * scale
+        available_cash = ledger_cash - short_collateral
+        available_funding = min(available_cash, buying_power)
+        if available_funding <= 0.0:
+            continue
+        max_funding_notional = (available_funding / 0.5) if leg.side == -1 else available_funding
+        rem_gross = max(0.0, gross_limit - gross_notional)
         target_shares = int(equity * weight / ent_px)
         cap_shares = int(cap_frac * bar_v)
-        shares = min(target_shares, cap_shares)
+        shares = min(
+            target_shares,
+            cap_shares,
+            int(pos_limit / ent_px),
+            int(max_funding_notional / ent_px),
+            int(rem_gross / ent_px),
+        )
         if shares > 0:
+            notional = shares * ent_px
+            if leg.side == -1:
+                ledger_cash += notional
+                short_collateral += 1.5 * notional
+                buying_power -= 0.5 * notional
+                sell_notional_micros += round(notional * 1_000_000)
+                sell_order_shares.append(shares)
+            else:
+                ledger_cash -= notional
+                buying_power -= notional
+            total_shares_both_sides += shares
+            gross_notional += notional
             positions.append((leg, si, shares, ent_px))
 
     # Peak-equity drawdown halt matching v52 `observeDrawdown` in `portfolio-risk-allocator.ts`.
@@ -331,44 +372,68 @@ def simulate_day(
             if cur_equity > peak_equity:
                 peak_equity = cur_equity
             if peak_equity - cur_equity >= peak_equity * halt_frac:
-                halted_at = min(t + 1, t_exit)
+                halted_at = min(t + 1, day_len - 1)
                 break
 
     gross_pnl = 0.0
-    total_fees = 0.0
-    long_pnl = 0.0
-    short_pnl = 0.0
-    cluster_pnl: dict[str, float] = {}
+    pos_gross: list[tuple[SelectedLeg, int, float]] = []
     unclosed: list[str] = []
 
     for leg, si, sh, ep in positions:
-        raw_exit: float | None = None
-        if halted_at is not None:
-            for k in range(halted_at, t_exit + 1):
-                cand_o = float(exec_open[day_index, si, k])
-                cand_v = float(exec_vol[day_index, si, k])
-                if np.isfinite(cand_o) and cand_o > 0.0 and np.isfinite(cand_v) and cand_v > 0.0:
-                    raw_exit = cand_o
-                    break
-        else:
-            for k in range(t_exit, day_len):
-                cand_c = float(exec_close_ff[day_index, si, k])
-                cand_v = float(exec_vol[day_index, si, k])
-                if np.isfinite(cand_c) and cand_c > 0.0 and np.isfinite(cand_v) and cand_v > 0.0:
-                    raw_exit = cand_c
-                    break
+        remaining = sh
+        leg_gp = 0.0
+        filled_exit = 0
+        start_k = halted_at if halted_at is not None else t_exit
+        for k in range(start_k, day_len):
+            cand_px = float(exec_open[day_index, si, k] if halted_at is not None else exec_close_ff[day_index, si, k])
+            cand_v = float(exec_vol[day_index, si, k])
+            if not (np.isfinite(cand_px) and cand_px > 0.0 and np.isfinite(cand_v) and cand_v > 0.0):
+                continue
+            bar_cap = int(cap_frac * cand_v)
+            fill_sh = min(remaining, bar_cap)
+            if fill_sh <= 0:
+                continue
+            ex_px = cand_px * (1.0 - slip) if leg.side == 1 else cand_px * (1.0 + slip)
+            leg_gp += leg.side * fill_sh * (ex_px - ep)
+            total_shares_both_sides += fill_sh
+            filled_exit += fill_sh
+            if leg.side == 1:
+                sell_notional_micros += round(fill_sh * ex_px * 1_000_000)
+                sell_order_shares.append(fill_sh)
+            remaining -= fill_sh
+            if remaining == 0:
+                break
 
-        if raw_exit is None:
+        if remaining > 0:
             unclosed.append(leg.symbol)
-            continue
+        gross_pnl += leg_gp
+        pos_gross.append((leg, sh + filled_exit, leg_gp))
 
-        ex_px = raw_exit * (1.0 - slip) if leg.side == 1 else raw_exit * (1.0 + slip)
-        sell_notional = sh * (ex_px if leg.side == 1 else ep)
-        fee = compute_alpaca_fees(sh, sell_notional)
-        gp = leg.side * sh * (ex_px - ep)
-        npnl = gp - fee
-        gross_pnl += gp
-        total_fees += fee
+    total_fees = (
+        calculate_session_fees_micros(
+            session_date=date,
+            sell_notional_micros=sell_notional_micros,
+            total_shares_both_sides=total_shares_both_sides,
+            sell_order_shares=sell_order_shares,
+        )["total_micros"]
+        / 1_000_000.0
+        if total_shares_both_sides > 0
+        else 0.0
+    )
+
+    long_pnl = 0.0
+    short_pnl = 0.0
+    cluster_pnl: dict[str, float] = {}
+    allocated_fees = 0.0
+    for idx, (leg, pos_shares, leg_gp) in enumerate(pos_gross):
+        if idx == len(pos_gross) - 1:
+            pos_fee = total_fees - allocated_fees
+        elif total_shares_both_sides > 0:
+            pos_fee = total_fees * (pos_shares / total_shares_both_sides)
+        else:
+            pos_fee = 0.0
+        allocated_fees += pos_fee
+        npnl = leg_gp - pos_fee
         if leg.side == 1:
             long_pnl += npnl
         else:

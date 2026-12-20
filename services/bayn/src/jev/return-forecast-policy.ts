@@ -83,7 +83,9 @@ export const defaultSectorMatchedReturnForecastPolicy: JevReturnForecastPolicy =
   zScoreClip: 3,
   positionsPerClusterSide: 1,
   activeClusters: Object.freeze(['SEMICONDUCTORS', 'MEGACAP_TECH'] as const),
-  targetGrossWeightBps: 15_000,
+  // Max fundable dollar-neutral gross under 150% short collateral: 4 * 3_333 = 13_332 bps
+  // (6_666 long + 0.5 * 6_666 short = 9_999 bps <= 10_000 bps free cash).
+  targetGrossWeightBps: 13_332,
   maxPerPositionWeightBps: 5_000,
   hardHaltDrawdownBps: 180,
   participationCapBps: 2_500,

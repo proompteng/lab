@@ -174,8 +174,17 @@ describe('Jev return forecast policy', () => {
     expect(decision.excludedSymbols).toEqual(['QQQ'])
 
     expect(decision.legs.length).toBe(4)
-    expect(decision.grossWeightBps).toBe(15_000)
+    expect(decision.grossWeightBps).toBe(13_332)
     expect(decision.netWeightBps).toBe(0)
+
+    const longWeightBps = decision.legs
+      .filter((leg) => leg.side === 'LONG')
+      .reduce((acc, leg) => acc + leg.weightBps, 0)
+    const shortWeightBps = decision.legs
+      .filter((leg) => leg.side === 'SHORT')
+      .reduce((acc, leg) => acc + leg.weightBps, 0)
+    // Exact 150% short-collateral cash fundability: long + 0.5 * short <= 100% equity
+    expect(longWeightBps + Math.ceil((shortWeightBps * 5_000) / 10_000)).toBeLessThanOrEqual(10_000)
 
     const semiLegs = decision.legs.filter((leg) => leg.cluster === 'SEMICONDUCTORS')
     const megaLegs = decision.legs.filter((leg) => leg.cluster === 'MEGACAP_TECH')
@@ -187,7 +196,7 @@ describe('Jev return forecast policy', () => {
     expect(megaLegs.find((leg) => leg.side === 'SHORT')?.symbol).toBe('META')
 
     for (const leg of decision.legs) {
-      expect(leg.weightBps).toBe(3_750)
+      expect(leg.weightBps).toBe(3_333)
       expect(leg.weightBps).toBeLessThanOrEqual(5_000)
     }
 
