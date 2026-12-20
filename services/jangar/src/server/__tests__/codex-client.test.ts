@@ -1,5 +1,5 @@
 import { Effect } from 'effect'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { construct } = vi.hoisted(() => ({ construct: vi.fn() }))
 vi.mock('@proompteng/codex', () => ({
@@ -14,7 +14,10 @@ vi.mock('@proompteng/codex', () => ({
 import { getCodexClient, resetCodexClient } from '~/server/codex-client'
 import { resolveCodexClientConfig } from '~/server/runtime-tooling-config'
 
-const DEFAULT_OPENRESEARCH_MCP_URL = 'http://openresearch-library.openresearch.svc.cluster.local:8080/mcp'
+const defaultServers = {
+  memories: { url: 'http://agents.agents.svc.cluster.local/mcp' },
+  atlas: { url: 'http://127.0.0.1:8080/mcp' },
+}
 
 const flamingoEnv = {
   JANGAR_FLAMINGO_MODEL: 'qwen38-flash-next-flamingo',
@@ -23,45 +26,25 @@ const flamingoEnv = {
 }
 
 describe('Codex provider selection', () => {
+  beforeEach(() => {
+    for (const name of [
+      'ALPACA_API_KEY',
+      'ALPACA_SECRET_KEY',
+      'ALPACA_MCP_SERVER_COMMAND',
+      'AGENTS_MCP_URL',
+      'AGENTS_SERVICE_BASE_URL',
+      'JANGAR_ATLAS_MCP_URL',
+      'JANGAR_MCP_URL',
+      'UI_PORT',
+      'PORT',
+    ])
+      vi.stubEnv(name, undefined)
+  })
+
   afterEach(() => {
     resetCodexClient()
     construct.mockClear()
     vi.unstubAllEnvs()
-  })
-
-  it('defaults OpenResearch MCP URL while preserving existing MCP URLs', () => {
-    expect(resolveCodexClientConfig({})).toMatchObject({
-      agentsMcpUrl: 'http://agents.agents.svc.cluster.local/mcp',
-      atlasMcpUrl: 'http://127.0.0.1:8080/mcp',
-      openresearchMcpUrl: DEFAULT_OPENRESEARCH_MCP_URL,
-    })
-  })
-
-  it('supports OPENRESEARCH_MCP_URL and JANGAR_OPENRESEARCH_MCP_URL overrides with precedence', () => {
-    expect(
-      resolveCodexClientConfig({
-        JANGAR_OPENRESEARCH_MCP_URL: 'http://openresearch-alt.openresearch.svc.cluster.local:8080/mcp',
-      }).openresearchMcpUrl,
-    ).toBe('http://openresearch-alt.openresearch.svc.cluster.local:8080/mcp')
-
-    expect(
-      resolveCodexClientConfig({
-        OPENRESEARCH_MCP_URL: 'http://openresearch-primary.openresearch.svc.cluster.local:8080/mcp',
-        JANGAR_OPENRESEARCH_MCP_URL: 'http://openresearch-alt.openresearch.svc.cluster.local:8080/mcp',
-      }).openresearchMcpUrl,
-    ).toBe('http://openresearch-primary.openresearch.svc.cluster.local:8080/mcp')
-  })
-
-  it('rejects invalid OPENRESEARCH_MCP_URL values', () => {
-    for (const invalidUrl of [
-      'not-a-url',
-      'ftp://openresearch-library.openresearch.svc.cluster.local:8080/mcp',
-      'http://user:pass@openresearch-library.openresearch.svc.cluster.local:8080/mcp',
-      'http://openresearch-library.openresearch.svc.cluster.local:8080/mcp?token=abc',
-      'http://openresearch-library.openresearch.svc.cluster.local:8080/mcp#frag',
-    ]) {
-      expect(() => resolveCodexClientConfig({ OPENRESEARCH_MCP_URL: invalidUrl })).toThrow('OPENRESEARCH_MCP_URL')
-    }
   })
 
   it('routes the configured Flamingo model to its Responses provider without OpenAI credentials', async () => {
@@ -82,57 +65,41 @@ describe('Codex provider selection', () => {
         threadConfig: expect.objectContaining({
           model_provider: 'flamingo',
           web_search: 'disabled',
-          mcp_servers: {
-            memories: { url: 'http://agents.agents.svc.cluster.local/mcp' },
-            atlas: { url: 'http://127.0.0.1:8080/mcp' },
-            openresearch: { url: DEFAULT_OPENRESEARCH_MCP_URL },
-          },
+          mcp_servers: defaultServers,
         }),
       }),
     )
-    const options = construct.mock.calls[0]?.[0] as { threadConfig: { mcp_servers: { openresearch: object } } }
-    expect(Object.keys(options.threadConfig.mcp_servers.openresearch)).toEqual(['url'])
+    const options = construct.mock.calls[0]?.[0] as { threadConfig: { mcp_servers: Record<string, unknown> } }
+    expect(options.threadConfig.mcp_servers).toStrictEqual(defaultServers)
   })
 
-  it('routes an explicitly selected GPT-6.3 Astra request to OpenAI with OpenResearch MCP registered', async () => {
+  it('routes an explicitly selected GPT-6.3 Astra request to OpenAI', async () => {
     for (const [name, value] of Object.entries(flamingoEnv)) vi.stubEnv(name, value)
     await Effect.runPromise(getCodexClient({ defaultModel: 'gpt-6.3-astra' }))
     const options = construct.mock.calls[0]?.[0] as {
       defaultModel: string
       defaultEffort?: string
       cliConfigOverrides: string[]
-      threadConfig: { web_search: string; mcp_servers: Record<string, Record<string, unknown>> }
+      threadConfig: { web_search: string; mcp_servers: Record<string, unknown> }
     }
-    expect(options).toMatchObject({
-      defaultModel: 'gpt-6.3-astra',
-      threadConfig: {
-        web_search: 'live',
-        mcp_servers: {
-          memories: { url: 'http://agents.agents.svc.cluster.local/mcp' },
-          atlas: { url: 'http://127.0.0.1:8080/mcp' },
-          openresearch: { url: DEFAULT_OPENRESEARCH_MCP_URL },
-        },
-      },
-    })
-    expect(Object.keys(options.threadConfig.mcp_servers.openresearch)).toEqual(['url'])
+    expect(options.defaultModel).toBe('gpt-6.3-astra')
+    expect(options.threadConfig.web_search).toBe('live')
+    expect(options.threadConfig.mcp_servers).toStrictEqual(defaultServers)
     expect(options.cliConfigOverrides).not.toContain('model_provider="flamingo"')
     expect(options.cliConfigOverrides).not.toContain('features.apps=false')
     expect(options.defaultEffort).toBeUndefined()
   })
 
-  it('propagates OPENRESEARCH_MCP_URL override while preserving conditional alpaca registration', async () => {
-    vi.stubEnv('OPENRESEARCH_MCP_URL', 'http://127.0.0.1:19090/mcp')
+  it('registers only the additional Alpaca server when credentials are present', async () => {
     vi.stubEnv('ALPACA_API_KEY', 'test-key')
     vi.stubEnv('ALPACA_SECRET_KEY', 'test-secret')
     await Effect.runPromise(getCodexClient({ defaultModel: 'gpt-6.3-astra' }))
     const options = construct.mock.calls[0]?.[0] as {
       threadConfig: { mcp_servers: Record<string, Record<string, unknown>> }
     }
-    expect(options.threadConfig.mcp_servers.openresearch).toEqual({ url: 'http://127.0.0.1:19090/mcp' })
-    expect(options.threadConfig.mcp_servers.memories).toEqual({ url: 'http://agents.agents.svc.cluster.local/mcp' })
-    expect(options.threadConfig.mcp_servers.atlas).toEqual({ url: 'http://127.0.0.1:8080/mcp' })
-    expect(options.threadConfig.mcp_servers.alpaca).toMatchObject({
-      command: '/usr/local/bin/alpaca-mcp-server',
+    expect(options.threadConfig.mcp_servers).toEqual({
+      ...defaultServers,
+      alpaca: expect.objectContaining({ command: '/usr/local/bin/alpaca-mcp-server' }),
     })
   })
 

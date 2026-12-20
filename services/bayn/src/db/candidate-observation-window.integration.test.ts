@@ -323,6 +323,75 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
                 schemaVersion: 'bayn.intraday-alpha-observation.v1',
               }),
             ).toEqual(Option.some(alphaEnd))
+            const alphaV4End = '2026-09-04T19:05:00.000Z'
+            yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
+              VALUES ('alpha-v4-window', ${cycleId}, ${alphaV4End}, ${sql.json({
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+                manifest: { rangeEndAt: alphaV4End },
+                portfolio: { purpose: JevPurpose.Entry },
+              })})`
+            expect([...(yield* readWindows)]).toEqual(expected)
+            expect(
+              yield* store.latestJevWindowEnd({
+                cycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              }),
+            ).toEqual(Option.some(alphaV4End))
+            expect(
+              yield* store.latestJevWindowEnd({
+                cycleId: peerCycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              }),
+            ).toEqual(Option.some(alphaV4End))
+            yield* sql`CREATE INDEX intraday_candidate_observations_alpha_v4_entry_window
+              ON intraday_candidate_observations (
+                (payload #>> '{portfolio,purpose}'), (payload #>> '{manifest,rangeEndAt}') DESC, cycle_id
+              ) WHERE payload ->> 'schemaVersion' = 'bayn.intraday-alpha-observation.v4'`
+            yield* sql`ANALYZE intraday_candidate_observations`
+            const v4Plan = yield* sql`EXPLAIN (ANALYZE,FORMAT JSON)
+              ${latestJevObservationWindowQuery(sql, {
+                cycleId,
+                purpose: JevPurpose.Entry,
+                schemaVersion: 'bayn.intraday-alpha-observation.v4',
+              })}`
+            expect(JSON.stringify(v4Plan)).toContain('intraday_candidate_observations_alpha_v4_entry_window')
+            expect(JSON.stringify(v4Plan)).toContain('"Node Type":"Limit"')
+            expect(JSON.stringify(v4Plan)).not.toContain('"Node Type":"Sort"')
+
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text, decision_hash text, document jsonb
+            ) ON COMMIT DROP`
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES
+              (${cycleId}, 'v4-noise', ${sql.json({
+                orderedIntentIds: ['intent-qqq'],
+                strategyDecision: {
+                  schemaVersion: 'bayn.intraday-alpha-target.v4',
+                  phase: 'NOISE_AREA_TREND',
+                  selectedSymbols: ['QQQ'],
+                },
+              })}),
+              (${peerCycleId}, 'v4-afternoon', ${sql.json({
+                orderedIntentIds: ['intent-wdc', 'intent-amd'],
+                strategyDecision: {
+                  schemaVersion: 'bayn.intraday-alpha-target.v4',
+                  phase: 'MIDDAY_REVERSION',
+                  selectedSymbols: ['AMD', 'WDC'],
+                },
+              })})`
+            expect(
+              yield* store.readIntradayAlphaSessionState({
+                cycleId,
+                accountId: scope.account_id,
+                sessionDate: scope.execution_session_date,
+                strategyProtocolHash: scope.strategy_protocol_hash,
+              }),
+            ).toEqual({
+              morningOrbTakenSymbols: [],
+              middayReversionCompleted: true,
+              noiseAreaTakenSymbols: ['QQQ'],
+            })
           }),
         )
       }),

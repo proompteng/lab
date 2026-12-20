@@ -9,7 +9,12 @@ import { isJevProtocolV52 } from './jev/protocol-features'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
 import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
-import { decodePureEtfPolicy, makePureEtfPolicy } from './strategy/intraday-alpha/policy'
+import {
+  decodeIntradayAlphaV4Policy,
+  decodePureEtfPolicy,
+  makeIntradayAlphaV4Policy,
+  makePureEtfPolicy,
+} from './strategy/intraday-alpha/policy'
 
 /** Shared Jev protocol supplying execution-model, market-profile, and session bounds. */
 export const loadSharedJevProtocol = () => decodeJevProtocol(defaultJevProtocolDocument)
@@ -22,6 +27,11 @@ export const makeJevStrategyRuntime = (protocol: JevProtocol, provenance: Runtim
 
 export const loadPureEtfPolicy = () =>
   loadSharedJevProtocol().pipe(Result.flatMap((shared) => decodePureEtfPolicy(makePureEtfPolicy(shared))))
+
+export const loadIntradayAlphaV4Policy = () =>
+  loadSharedJevProtocol().pipe(
+    Result.flatMap((shared) => decodeIntradayAlphaV4Policy(makeIntradayAlphaV4Policy(shared))),
+  )
 
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
@@ -54,7 +64,8 @@ export const isRepeatedMomentumRuntime = (runtime: StrategyRuntime): runtime is 
 
 export const isIntradayAlphaRuntime = (runtime: StrategyRuntime): runtime is IntradayAlphaStrategyRuntime =>
   runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v2' ||
-  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v3'
+  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
+  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v4'
 
 export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol => {
   const parameters = runtime.definition.parameters

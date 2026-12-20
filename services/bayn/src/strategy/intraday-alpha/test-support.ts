@@ -34,8 +34,10 @@ import {
   intradayAlphaBenchmarkSymbol,
   intradayAlphaCandidateSymbols,
   intradayAlphaEquityMarketProfile,
+  isIntradayAlphaV4Policy,
   makeIntradayAlphaPolicy,
   makePureEtfPolicy,
+  type IntradayAlphaPolicy,
 } from './policy'
 import { makeIntradayAlphaEntryQuery } from './runtime'
 
@@ -165,11 +167,12 @@ export const makeAlphaStreamingSnapshot = (input: {
   readonly quoteBidSize?: number
   readonly quoteAskSize?: number
   readonly pureEtf?: boolean
+  readonly policy?: IntradayAlphaPolicy
   readonly prematureSymbol?: string
   readonly nanosecondOpeningBarTimestamp?: boolean
   readonly snapshotCalendar?: typeof calendar
 }) => {
-  const activePolicy = input.pureEtf === true ? makePureEtfPolicy(protocol) : policy
+  const activePolicy = input.policy ?? (input.pureEtf === true ? makePureEtfPolicy(protocol) : policy)
   const effectiveCalendar = input.snapshotCalendar ?? calendar
   const session = effectiveCalendar.providerSessions[0]
   if (session === undefined) throw new Error('Expected a fixture session')
@@ -213,10 +216,11 @@ export const makeAlphaStreamingSnapshot = (input: {
     for (let m = 0; m < input.minutesFromOpen; m++) {
       if (gapSet.has(m) && m !== input.minutesFromOpen - 1) continue
       const barTime = utcInstantFromEpochMillis(sessionOpenMs + m * 60_000)
+      const strictCompletedBars = input.pureEtf === true || isIntradayAlphaV4Policy(activePolicy)
       const ingestedAt = utcInstantFromEpochMillis(
         sessionOpenMs +
           (m + 1) * 60_000 -
-          (input.pureEtf !== true || (symbol === input.prematureSymbol && m === input.minutesFromOpen - 1) ? 1_000 : 0),
+          (!strictCompletedBars || (symbol === input.prematureSymbol && m === input.minutesFromOpen - 1) ? 1_000 : 0),
       )
       const frac = m / totalSteps
       let close = Number((profile.basePrice * (1 + (profile.endReturnBps / 10_000) * frac)).toFixed(2))

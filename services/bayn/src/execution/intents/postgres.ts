@@ -816,7 +816,9 @@ const makeStore = Effect.gen(function* () {
             AND latest.parent_broker_order_id IS NOT NULL AND EXISTS (
               SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
                 AND d.document -> 'orderedIntentIds' ? i.intent_id
-                AND d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                  OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
+                    AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
           AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')

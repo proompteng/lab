@@ -150,7 +150,9 @@ export const bindReplayImagePolicy = (
             : ResearchStrategyEngine.Jev)
       const selected = entries.find((entry) => entry.engine === engine)
       const compiledRoot = entries.find((entry) => entry.engine === root.engine)
-      const expectedEngineCount = entries.some((entry) => entry.engine === ResearchStrategyEngine.PureEtf) ? 5 : 4
+      const hasIntradayAlphaV4 = entries.some((entry) => entry.engine === ResearchStrategyEngine.IntradayAlphaV4)
+      const hasPureEtf = entries.some((entry) => entry.engine === ResearchStrategyEngine.PureEtf)
+      const expectedEngineCount = hasIntradayAlphaV4 ? 6 : hasPureEtf ? 5 : 4
       if (
         entries.length !== expectedEngineCount ||
         new Set(entries.map((entry) => entry.engine)).size !== entries.length ||
