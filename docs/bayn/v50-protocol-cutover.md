@@ -32,12 +32,21 @@ performance require new forward observations. The LIVE qualification gate stays 
 either change had execution authority. The candidate now uses its own v51 identity and the same Jev 1.16.0 model
 as v50. It tests four changes together.
 
-- Require modeled reward of at least 0.50 per unit of planned loss.
-- Stop opening positions 45 minutes before the close.
-- Model a 20 basis point protective limit offset for initial and replacement stops.
+- Require modeled reward of at least 0.05 per unit of planned loss while retaining the `[0.25, 0.50)` dead-zone exclusion (`v51TimedCooldownIntradayAlphaFilterPolicy`), evaluated against the 5 basis point reference stop-limit decoupled from the 20 basis point broker protective collar.
+- Stop opening positions 60 minutes before the close (`v51IntradayExecutionModel`, `submissionCutoffBeforeCloseMs: 3_600_000`) so 45-minute holds clear the `15:55 ET` flatten window.
+- Place a 20 basis point protective limit offset on initial and BE30 replacement stops (`v51ProtectiveStopLimitSlippageBps = 20`).
 - Exclude MU from entries.
 
 The v50 trading protocol retains the five basis point protective limit offset, full candidate set, original
 reward and risk filter, and original entry cutoff. Its PostgreSQL admission and sealed mandate exclude the v51
 candidate. The observations that motivated the candidate come from the same five sessions used to design it.
-Evaluate each change on new sessions with fees and stressed costs before considering a separate mandate.
+Evaluate each change on new sessions with fees and stressed costs before considering a separate mandate:
+
+- `parameterSchemaVersion`: `bayn.jev.protocol.v51`
+- `equityPolicyHash`: `53c580ba1bd4498a0254ff131940f6410fa39bbdf170901c8894cab7089d1c6d`
+- `parameterHash`: `fcffb624369480e4de56ea52016a7722f805641ab1bec1c130da1c9647c31c2a`
+- `protocolHash`: `e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b`
+- Daily paired out-of-sample shadow attribution (`v51Shadow` in `BaynDailySleeves/daily/status` and
+  `BaynDailySleeves/daily/v51ShadowResult`) scores joint `v51` and isolated single-gate deltas
+  (`RR_EXCLUDED`, `PRE_CLOSE_60M_CUTOFF`, `EXCLUDED_SYMBOL`) plus `middayWindow` diagnostics using modeled net payoffs,
+  posted fees, and `1bp/side` stressed costs over a 20-session rolling track.

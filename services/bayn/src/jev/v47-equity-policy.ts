@@ -13,10 +13,10 @@ import {
   selectCausalBenchmarkBarPair,
   type CrossAssetBenchmarkBar,
 } from './cross-asset-alpha-signal'
-import { sp100EntrySymbols } from '../strategy/intraday-market'
+import { intradayExecutionModel, sp100EntrySymbols } from '../strategy/intraday-market'
 import {
-  floor50TimedCooldownIntradayAlphaFilterPolicy,
   timedCooldownIntradayAlphaFilterPolicy,
+  v51TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import { hasCompositeEntryProtocol, isJevProtocolV51 } from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
@@ -27,15 +27,26 @@ export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPol
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
 export const v51ProtectiveStopLimitSlippageBps = 20
+export const v51EntryCutoffMinutesBeforeClose = 60
 export const v51CandidateSymbols = Object.freeze(sp100EntrySymbols.filter((symbol) => symbol !== 'MU'))
+export const v51IntradayExecutionModel = Object.freeze({
+  ...intradayExecutionModel,
+  order: Object.freeze({
+    ...intradayExecutionModel.order,
+    submissionCutoffBeforeCloseMs: v51EntryCutoffMinutesBeforeClose * 60_000,
+  }),
+})
 
 export const protectiveStopLimitSlippageBps = (protocol: {
   readonly schemaVersion: string
   readonly maximumEntryLimitSlippageBps: number
 }): number => (isJevProtocolV51(protocol) ? v51ProtectiveStopLimitSlippageBps : protocol.maximumEntryLimitSlippageBps)
 
+export const rewardRiskStopLimitSlippageBps = (protocol: { readonly maximumEntryLimitSlippageBps: number }): number =>
+  protocol.maximumEntryLimitSlippageBps
+
 export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV51(protocol) ? floor50TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
+  isJevProtocolV51(protocol) ? v51TimedCooldownIntradayAlphaFilterPolicy : timedCooldownIntradayAlphaFilterPolicy
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
@@ -65,7 +76,8 @@ export const v51EquityPolicyHash = Result.getOrThrow(
     sizing: v47RiskParityPolicy,
     macro: neutralFallbackCrossAssetLeadLagPolicy,
     pricing: defaultTradeAnchoredEntryPolicy,
-    filter: floor50TimedCooldownIntradayAlphaFilterPolicy,
+    filter: v51TimedCooldownIntradayAlphaFilterPolicy,
+    rewardRiskStopLimitSlippageBps: 5,
     exit: {
       policy: be30Policy,
       bufferBps: be30BufferBps,

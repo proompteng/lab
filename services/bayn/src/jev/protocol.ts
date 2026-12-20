@@ -47,7 +47,13 @@ import {
 import { compositeChartQuestionPolicy, retainedCompositeChartQuestionPolicy } from './chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from './composite-questions'
 import type { JevInstructions } from './instructions-contract'
-import { v47EquityPolicyHash, v51CandidateSymbols, v51EquityPolicyHash } from './v47-equity-policy'
+import {
+  v47EquityPolicyHash,
+  v51CandidateSymbols,
+  v51EntryCutoffMinutesBeforeClose,
+  v51EquityPolicyHash,
+  v51IntradayExecutionModel,
+} from './v47-equity-policy'
 import {
   V48DeterministicCoreProtocolSchema,
   v48DeterministicCoreProtocolDocument,
@@ -177,7 +183,7 @@ type ProtocolFields = Omit<
   readonly entryQuestionPolicyHash: string
   readonly maximumEntryQuoteDriftBps: 5 | 10
   readonly maximumEntryLimitSlippageBps: 5 | 10
-  readonly entryCutoffMinutesBeforeClose: 5 | 45
+  readonly entryCutoffMinutesBeforeClose: 5 | typeof v51EntryCutoffMinutesBeforeClose
 }
 const validateProtocol = (
   protocol: ProtocolFields,
@@ -218,9 +224,20 @@ const validateProtocol = (
       path: ['horizonMinutes'],
       issue: 'must equal the holding horizon and fit its completed source window',
     })
-  const expectedModel = canonicalHashV1Result(currentFees ? intradayExecutionModel : retainedIntradayExecutionModel)
+  const expectedModel = canonicalHashV1Result(
+    currentFees
+      ? protocol.entryCutoffMinutesBeforeClose === v51EntryCutoffMinutesBeforeClose
+        ? v51IntradayExecutionModel
+        : intradayExecutionModel
+      : retainedIntradayExecutionModel,
+  )
   const actualModel = canonicalHashV1Result(protocol.executionModel)
-  if (Result.isFailure(expectedModel) || Result.isFailure(actualModel) || expectedModel.success !== actualModel.success)
+  if (
+    protocol.executionModel.order.submissionCutoffBeforeCloseMs !== protocol.entryCutoffMinutesBeforeClose * 60_000 ||
+    Result.isFailure(expectedModel) ||
+    Result.isFailure(actualModel) ||
+    expectedModel.success !== actualModel.success
+  )
     issues.push({ path: ['executionModel'], issue: 'must preserve the reviewed session-limit execution contract' })
   return issues
 }
@@ -272,7 +289,7 @@ export const JevProtocolSchema = Schema.Struct({
   model: Schema.Literals([retainedJevModelV49, jevModel]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
-  entryCutoffMinutesBeforeClose: Schema.Literals([5, 45]),
+  entryCutoffMinutesBeforeClose: Schema.Literals([5, v51EntryCutoffMinutesBeforeClose]),
   positionPolicy: Schema.Literals(['long-only', 'equity-long-short']),
   entryQuestionPolicyHash: Schema.Literals([
     entryQuestionPolicyHash,
@@ -313,7 +330,7 @@ export const JevProtocolSchema = Schema.Struct({
     )
       ? []
       : [{ path: ['equityPolicyHash'], issue: 'only composite protocols bind the equity execution policy' }]),
-    ...(protocol.entryCutoffMinutesBeforeClose === (isJevProtocolV51(protocol) ? 45 : 5)
+    ...(protocol.entryCutoffMinutesBeforeClose === (isJevProtocolV51(protocol) ? v51EntryCutoffMinutesBeforeClose : 5)
       ? []
       : [{ path: ['entryCutoffMinutesBeforeClose'], issue: 'entry cutoff must match the protocol version' }]),
     ...((
@@ -702,8 +719,9 @@ export const candidateJevProtocolV51Document = Object.freeze({
   ...defaultJevProtocolDocument,
   schemaVersion: 'bayn.jev.protocol.v51',
   equityPolicyHash: v51EquityPolicyHash,
-  entryCutoffMinutesBeforeClose: 45,
+  entryCutoffMinutesBeforeClose: v51EntryCutoffMinutesBeforeClose,
   candidateSymbols: v51CandidateSymbols,
+  executionModel: v51IntradayExecutionModel,
 } as const)
 
 // The variant compiler replaces the instruction module. Bind its receipt to the document that

@@ -24,6 +24,8 @@ import { etfs, historyLength, wave5dRevision } from '@/tools/macro-canary-runner
 import type { IntradayResult } from './paper-results'
 import { reentryPolicy } from './reentry'
 import { pressurePolicy, pricePressure } from './pressure'
+import { v51ShadowPolicy } from './v51-shadow'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { bootstrapSchedule } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves-server'
 import {
   baynDailySleevesName,
@@ -306,6 +308,43 @@ describe('overnight fee refresh', () => {
         units: '0',
         buckets: reentryPolicy.groups.map((group) => ({ group, count: 0, pnlMicros: '0', units: '0' })),
       },
+      v51ShadowDay: {
+        date: sessionDate,
+        accountHash: 'a'.repeat(64),
+        controlCohort: jevPrograms.JEV_V50.cohort,
+        controlProtocol: jevPrograms.JEV_V50.strategyProtocol,
+        policy: v51ShadowPolicy.hash,
+        open: sessionDate + 'T14:30:00.000Z',
+        nextOpen,
+        evidenceHash: 'd'.repeat(64),
+        episodes: 0,
+        unpricedProtection: 0,
+        paired: {
+          skipped: 0,
+          controlMicros: '0',
+          shadowMicros: '0',
+          deltaMicros: '0',
+          stressedControlMicros: '0',
+          stressedShadowMicros: '0',
+          stressedDeltaMicros: '0',
+          controlTurnoverMicros: '0',
+          shadowTurnoverMicros: '0',
+          retainedBps: null,
+        },
+        byGate: v51ShadowPolicy.gates.map((gate) => ({
+          gate,
+          count: 0,
+          pnlMicros: '0',
+          units: '0',
+          standaloneDeltaMicros: '0',
+          standaloneStressedDeltaMicros: '0',
+        })),
+        middayWindow: {
+          retainedEntries: 0,
+          pnlMicros: '0',
+          stressedPnlMicros: '0',
+        },
+      },
     }))
     await handlers.ensureScheduled(ctx)
     expect((await handlers.status(ctx)).reentry).toBeNull()
@@ -332,6 +371,16 @@ describe('overnight fee refresh', () => {
     expect((await handlers.status(ctx)).pressure).toEqual(pressure)
     expect(await handlers.reentryResult(ctx, { session: sessionDate })).toEqual(result)
     expect(await handlers.reentryResult(ctx, { session: 'invalid' })).toBeNull()
+    const v51Shadow = (await handlers.status(ctx)).v51Shadow
+    expect(v51Shadow).toMatchObject({
+      mode: 'shadow',
+      session: sessionDate,
+      controlCohort: 'JEV_V50',
+      paired: { skipped: 0, deltaMicros: '0' },
+      rolling: { pairedSessions: 1, deltaMicros: '0' },
+    })
+    expect(await handlers.v51ShadowResult(ctx, { session: sessionDate })).toEqual(v51Shadow)
+    expect(await handlers.v51ShadowResult(ctx, { session: 'invalid' })).toBeNull()
   })
 
   test('zero pending rows do not settle a missing cut, a cash mismatch or an unpriced day', async () => {

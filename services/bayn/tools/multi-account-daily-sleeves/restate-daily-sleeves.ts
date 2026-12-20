@@ -21,6 +21,7 @@ import { CanaryReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard
 import type { DailyReceipts, IntradayResult } from './paper-results'
 import { learnReentries, reentryPolicy, type ReentryDay, type ReentryTrack } from './reentry'
 import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack } from './pressure'
+import { learnV51Shadow, v51ShadowPolicy, type V51ShadowDay, type V51ShadowTrack } from './v51-shadow'
 import { shadowKey, shadowService } from './intraday-shadow/runtime'
 
 export const baynDailySleevesName = 'BaynDailySleeves'
@@ -197,6 +198,7 @@ export interface ScorecardRecord {
   readonly intraday?: IntradayResult
   readonly reentryDay?: ReentryDay | null
   readonly pressureDay?: PressureResult | null
+  readonly v51ShadowDay?: V51ShadowDay | null
   readonly error?: string
 }
 
@@ -210,6 +212,7 @@ export interface DailySleevesStatus {
   readonly scorecardRefresh: ScorecardRefresh | null
   readonly reentry: ReentryStatus | null
   readonly pressure: PressureStatus | null
+  readonly v51Shadow: V51ShadowStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
 }
@@ -1001,6 +1004,36 @@ const settleReentry = async (
   ctx.set(reentryKey + ':' + intraday.date, status)
 }
 
+type V51ShadowStatus =
+  | NonNullable<ReturnType<typeof learnV51Shadow>>['report']
+  | { mode: 'shadow'; session: string; blocked: 'evidence' | 'continuity' }
+const v51ShadowKey = 'v51Shadow:' + v51ShadowPolicy.hash
+const settleV51Shadow = async (
+  ctx: restate.ObjectContext,
+  record: ScorecardRecord,
+  frozenAt: string,
+  revision: string,
+) => {
+  const day = record.v51ShadowDay
+  const intraday = record.intraday!
+  const complete =
+    day != null &&
+    day.date === intraday.date &&
+    day.paired.controlMicros === intraday.netRealizedMicros &&
+    !intraday.alerts.includes('NO_SESSION_CONTROLLER_PASSES') &&
+    !intraday.alerts.includes('POST_REGULAR_CLOSE_ACTIVITY') &&
+    !intraday.alerts.includes('REGULAR_CLOSE_BREACH')
+  const result = complete ? learnV51Shadow(await ctx.get<V51ShadowTrack>(v51ShadowKey), day, frozenAt, revision) : null
+  if (result !== null) ctx.set(v51ShadowKey, result.track)
+  const status: V51ShadowStatus = result?.report ?? {
+    mode: 'shadow',
+    session: intraday.date,
+    blocked: complete ? 'continuity' : 'evidence',
+  }
+  ctx.set('latestV51Shadow', status)
+  ctx.set(v51ShadowKey + ':' + intraday.date, status)
+}
+
 const armNextWeekdayRun = async (ctx: restate.ObjectContext) => {
   if (ctx.key !== dailyOwner) throw new restate.TerminalError('The evening schedule requires the daily owner')
   const nowMs = await ctx.date.now()
@@ -1131,6 +1164,13 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<ReentryStatus>(reentryKey + ':' + input.session)
     },
   ),
+  v51ShadowResult: restate.handlers.object.shared(
+    async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V51ShadowStatus | null> => {
+      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
+        return null
+      return ctx.get<V51ShadowStatus>(v51ShadowKey + ':' + input.session)
+    },
+  ),
   intradayResult: restate.handlers.object.shared(
     {
       input: restate.serde.json.schema<{ session: string }>({
@@ -1222,6 +1262,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       storeScorecard(ctx, sessionDate, record)
       await settleReentry(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
       await settlePressure(ctx, record, sessionDate, new Date(finished).toISOString(), runtime.sourceRevision)
+      await settleV51Shadow(ctx, record, new Date(finished).toISOString(), runtime.sourceRevision)
     }
     const retryAt = finished < retry ? retry : weekend
     if (error !== null && retryAt !== null && finished < retryAt) {
@@ -1259,6 +1300,7 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       scorecardRefresh: (await ctx.get<ScorecardRefresh>(stateKeys.scorecardRefresh)) ?? null,
       reentry: await ctx.get<ReentryStatus>('latestReentry'),
       pressure: await ctx.get<PressureStatus>('latestPressure'),
+      v51Shadow: await ctx.get<V51ShadowStatus>('latestV51Shadow'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
     }

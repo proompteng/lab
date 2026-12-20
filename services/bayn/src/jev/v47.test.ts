@@ -1,8 +1,11 @@
 import { expect, test } from 'bun:test'
 import { Effect, Option, Result, Schema } from 'effect'
 
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { makeIntradayCycleDraft, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
 import { quantityScale } from '../quantity'
@@ -19,7 +22,9 @@ import {
   entryEvaluationRequestFixture,
   fixtureEntryAnswers,
 } from './entry-inference.test-support'
-import { hasRequiredRewardRiskRatio, meetsMinimumProtectiveStopDistance } from './entry-proposals'
+import { makeNativeChartEvidence } from './chart-evidence'
+import { jevEntryEconomics } from './entry-economics'
+import { hasRequiredRewardRiskRatio, makeEntryProposals, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { nativeJevFixture, jevObservationForSnapshot, nativeJevDecisionEvidence } from './native.test-support'
 import { makeJevEntryQuery } from './observation-query'
@@ -32,7 +37,8 @@ import {
   retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
 } from './protocol'
-import { compileJevEntry } from './runtime'
+import { JevPurpose } from './portfolio'
+import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
@@ -40,9 +46,12 @@ import {
   equityMacroContext,
   equityRiskParityMode,
   protectiveStopLimitSlippageBps,
+  rewardRiskStopLimitSlippageBps,
   v47RiskParityPolicy,
   v51CandidateSymbols,
+  v51EntryCutoffMinutesBeforeClose,
   v51EquityPolicyHash,
+  v51IntradayExecutionModel,
   v51ProtectiveStopLimitSlippageBps,
   MacroContextSchema,
 } from './v47-equity-policy'
@@ -464,17 +473,22 @@ test('a missing interior minute excludes only that v50 symbol and leaves the v46
   }
 })
 
-test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp protective stop-limit collar, and MU exclusion without altering v49 hashes', () => {
+test('v51 enforces decoupled 5bp R:R with 0.05R micro-floor + [0.25, 0.50) dead-zone, 60m pre-close cutoff, 20bp broker stop-limit collar, and MU exclusion without altering v49/v50 hashes', () => {
   const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
   expect(decodedV51.schemaVersion).toBe('bayn.jev.protocol.v51')
-  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(45)
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(v51EntryCutoffMinutesBeforeClose)
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(60)
   expect(decodedV51.model).toBe('jev-1.16.0')
   expect(protocol.entryCutoffMinutesBeforeClose).toBe(5)
   expect(protocol.candidateSymbols).toContain('MU')
   expect(decodedV51.maximumEntryLimitSlippageBps).toBe(5)
   expect(protectiveStopLimitSlippageBps(decodedV51)).toBe(v51ProtectiveStopLimitSlippageBps)
   expect(protectiveStopLimitSlippageBps(protocol)).toBe(5)
+  expect(rewardRiskStopLimitSlippageBps(decodedV51)).toBe(5)
+  expect(rewardRiskStopLimitSlippageBps(protocol)).toBe(5)
   expect(decodedV51.equityPolicyHash).toBe(v51EquityPolicyHash)
+  expect(decodedV51.executionModel).toEqual(v51IntradayExecutionModel)
+  expect(decodedV51.executionModel.order.submissionCutoffBeforeCloseMs).toBe(60 * 60_000)
   expect(decodedV51.candidateSymbols).toEqual(v51CandidateSymbols)
   expect(decodedV51.candidateSymbols.includes('MU')).toBe(false)
   expect(candidateJevProtocolV51Identity.parameterHash).toBe(hash(candidateJevProtocolV51Document))
@@ -483,19 +497,165 @@ test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp 
   expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
   for (const direction of ['long', 'short'] as const) {
     expect(
-      [100n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
+      [100n, 499n, 500n, 2499n, 2500n, 4999n, 5000n].map((gain) =>
         hasRequiredRewardRiskRatio(candidateJevProtocolV51Document, MarketKind.Equity, gain, 10_000n, direction),
       ),
-    ).toEqual([false, false, false, false, true])
+    ).toEqual([false, false, true, true, false, false, true])
   }
 
   for (const invalid of [
     { ...candidateJevProtocolV51Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV51Document, executionModel: protocol.executionModel },
     { ...candidateJevProtocolV51Document, equityPolicyHash: protocol.equityPolicyHash },
     { ...candidateJevProtocolV51Document, candidateSymbols: protocol.candidateSymbols },
-    { ...protocol, entryCutoffMinutesBeforeClose: 45 as const },
+    { ...protocol, entryCutoffMinutesBeforeClose: 60 as const },
+    { ...protocol, executionModel: v51IntradayExecutionModel },
     { ...protocol, equityPolicyHash: v51EquityPolicyHash },
   ]) {
     expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
   }
+
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const calendar = native.snapshot.manifest.calendar
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  if (v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+    throw new Error('Expected v3 cycle execution policy')
+  }
+  const sessionDate = native.snapshot.manifest.sessionDate
+  const session = calendar.sessions.find((entry) => entry.date === sessionDate)!
+  const v51CutoffIso = new Date(Date.parse(session.closeAt) - 60 * 60_000).toISOString()
+  const beforeCutoffIso = new Date(Date.parse(v51CutoffIso) - 1_000).toISOString()
+  const postCutoffManageIso = new Date(Date.parse(v51CutoffIso) + 61_000).toISOString()
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, beforeCutoffIso)?.date).toBe(sessionDate)
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, v51CutoffIso)).toBeUndefined()
+
+  const v51Draft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v51ExecutionPolicy,
+      },
+      calendar,
+      session,
+      1,
+    ),
+  )
+  expect(v51Draft.window.submissionCutoffAt).toBe(v51CutoffIso)
+  expect(Result.isSuccess(jevObservationQuery(v51Draft, decodedV51, calendar, beforeCutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(Result.isFailure(jevObservationQuery(v51Draft, decodedV51, calendar, v51CutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(
+    Result.isSuccess(
+      jevPricingQuery(
+        v51Draft,
+        decodedV51,
+        calendar,
+        postCutoffManageIso,
+        ['NVDA'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    ),
+  ).toBe(true)
+
+  const evaluateLongTarget = (targetHigh: number, targetProtocol = decodedV51) => {
+    const bars = [101, 101, 101, 101, 101, targetHigh, 101].map((high, index) => {
+      const minuteBeforeWindowEnd = 7 - index
+      return {
+        minuteBeforeWindowEnd,
+        high,
+        low: minuteBeforeWindowEnd === 7 ? 97 : 99,
+        open: 100,
+        close: 100,
+        volume: 100,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt: '2026-11-24T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const presence = { status: 'ASSESSED', probability: 0.9 } as const
+    const absent = { status: 'NOT_IDENTIFIED' } as const
+    const assessments = {
+      schemaVersion: 'bayn.chart-assessments.v4' as const,
+      symbol: chart.symbol,
+      windowEndAt: chart.windowEndAt,
+      barsHash: chart.barsHash,
+      pngHash: chart.pngHash,
+      support: { presence, anchor: { ...presence, barId: barId(7) } },
+      resistance: { presence, anchor: { ...presence, barId: barId(2) } },
+      base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+    }
+    const base = {
+      chart,
+      protocol: targetProtocol,
+      bidMicros: 100_000_000n,
+      askMicros: 100_020_000n,
+      capitalMicros: '100000000000',
+    }
+    const economics = Result.getOrThrow(
+      jevEntryEconomics({ ...base, feeAt: chart.windowEndAt, symbol: chart.symbol, cryptoFeeTier: null }),
+    )!
+    return Result.getOrThrow(makeEntryProposals({ ...base, assessments, economics })).proposals
+  }
+
+  // Micro-target (~0.02R < 0.05R): v50 admits, v51 rejects
+  expect(evaluateLongTarget(100.18, protocol)).toHaveLength(1)
+  expect(evaluateLongTarget(100.18, decodedV51)).toHaveLength(0)
+  // Core [0.05R, 0.25R) winner (~0.055R): v51 admits and binds 20bp protective stop-limit ($96.80 vs v50 $96.95)
+  expect(evaluateLongTarget(100.32, decodedV51)[0]?.stopLimitPriceMicros).toBe('96800000')
+  expect(evaluateLongTarget(100.32, protocol)[0]?.stopLimitPriceMicros).toBe('96950000')
+  // Decoupled 0.50R boundary ($101.75 -> ~5140 bps at 5bp ref, which would fall into [2500, 5000) if coupled to 20bp): v51 admits
+  expect(evaluateLongTarget(101.75, decodedV51)[0]?.stopLimitPriceMicros).toBe('96800000')
+
+  const evaluateShortTarget = (supportLow: number, targetProtocol = decodedV51) => {
+    const bars = [100, 100, 100, 100, 100, 100, 100].map((_, index) => {
+      const minuteBeforeWindowEnd = 7 - index
+      return {
+        minuteBeforeWindowEnd,
+        high: minuteBeforeWindowEnd === 7 ? 103 : 101,
+        low: minuteBeforeWindowEnd === 2 ? supportLow : 99.5,
+        open: 100,
+        close: 100,
+        volume: 100,
+      }
+    })
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt: '2026-11-24T15:00:00.000Z', bars }),
+    )
+    const barId = (m: number) => chart.bars.find((b) => b.minuteBeforeWindowEnd === m)!.id
+    const presence = { status: 'ASSESSED', probability: 0.9 } as const
+    const absent = { status: 'NOT_IDENTIFIED' } as const
+    return Result.getOrThrow(
+      makeShortEntryProposals({
+        chart,
+        protocol: targetProtocol,
+        bidMicros: 100_000_000n,
+        askMicros: 100_020_000n,
+        capitalMicros: '100000000000',
+        displayedBidQuantityAtoms: 250_000_000_000n,
+        assessments: {
+          schemaVersion: 'bayn.chart-assessments.v4' as const,
+          symbol: chart.symbol,
+          windowEndAt: chart.windowEndAt,
+          barsHash: chart.barsHash,
+          pngHash: chart.pngHash,
+          support: { presence, anchor: { ...presence, barId: barId(2) } },
+          resistance: { presence, anchor: { ...presence, barId: barId(7) } },
+          base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+        },
+      }),
+    )
+  }
+
+  expect(evaluateShortTarget(99.82, protocol)).toHaveLength(1)
+  expect(evaluateShortTarget(99.82, decodedV51)).toHaveLength(0)
+  expect(evaluateShortTarget(99.7, decodedV51)[0]?.stopLimitPriceMicros).toBe('103210000')
+  expect(evaluateShortTarget(99.7, protocol)[0]?.stopLimitPriceMicros).toBe('103060000')
+  expect(evaluateShortTarget(98.3, decodedV51)[0]?.stopLimitPriceMicros).toBe('103210000')
 })

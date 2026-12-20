@@ -5,6 +5,7 @@ import {
   equityRiskParityMode,
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
+  rewardRiskStopLimitSlippageBps,
 } from './v47-equity-policy'
 import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -263,8 +264,17 @@ const evaluateShortProposalFunding = (input: {
     }
     const proceeds = BigInt(economics.saleNetProceedsMicros)
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + rrSlippageBps)) / 10_000n, 'DOWN')
+    const rrStopPnl =
+      rrStopLimit === stopLimit
+        ? stopPnl
+        : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
-    if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) return null
+    if (stopPnl >= 0n || !isShortPayoffFunded(protocol, targetPnl, rrStopPnl)) return null
     return { stopLimit, stopPnl, targetPnl } as const
   })
 
@@ -583,9 +593,19 @@ const evaluateOptInShortProposal = (input: {
     if (proceeds <= 0n) return null
 
     const common = { protocol, symbol, feeAt, quantityAtoms }
+    const stopSlippageBps = protectiveStopLimitSlippageBps(protocol)
+    const rrSlippageBps = rewardRiskStopLimitSlippageBps(protocol)
+    const rrStopLimit =
+      rrSlippageBps === stopSlippageBps
+        ? stopLimit
+        : quantizeInstrumentPriceMicros(symbol, (stop * BigInt(10_000 + rrSlippageBps)) / 10_000n, 'DOWN')
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
+    const rrStopPnl =
+      rrStopLimit === stopLimit
+        ? stopPnl
+        : proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: rrStopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
-    if (stopPnl >= 0n || targetPnl <= 0n) return null
+    if (stopPnl >= 0n || rrStopPnl >= 0n || targetPnl <= 0n) return null
     if (usesTimedAlphaFilter(protocol)) {
       if (input.displayedBidQuantityAtoms === undefined || input.displayedBidQuantityAtoms < 0n) return null
       const alphaDecision = yield* evaluateIntradayAlphaFilter(
@@ -597,7 +617,7 @@ const evaluateOptInShortProposal = (input: {
               ? IntradayAlphaSetup.BaseBreakdown
               : IntradayAlphaSetup.ResistanceRejection,
           modeledGainMicros: targetPnl.toString(),
-          modeledLossMicros: (-stopPnl).toString(),
+          modeledLossMicros: (-rrStopPnl).toString(),
           plannedTargetQuantityAtoms: quantityAtoms.toString(),
           displayedBidQuantityAtoms: input.displayedBidQuantityAtoms.toString(),
           evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? feeAt,
@@ -609,7 +629,7 @@ const evaluateOptInShortProposal = (input: {
         return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone
           ? rewardRiskDeadZone
           : null
-    } else if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) {
+    } else if (!isShortPayoffFunded(protocol, targetPnl, rrStopPnl)) {
       return null
     }
 
