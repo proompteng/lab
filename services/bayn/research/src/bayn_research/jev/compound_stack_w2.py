@@ -23,9 +23,11 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+import exchange_calendars as xcals
 import numpy as np
 
 from bayn_research.jev.jev_metalabel_calibration import (
@@ -260,6 +262,26 @@ class BreadthSnapshot:
         return self.long_breadth_bps if direction == 1 else self.short_breadth_bps
 
 
+def _to_micros(value: float) -> int:
+    """Convert a float price or volume to exact fixed-point integer micros (1e6 scale)."""
+    return int((Decimal(str(value)) * Decimal(1_000_000)).to_integral_value())
+
+
+def resolve_session_close_minutes(dates: Sequence[str], calendar_name: str = "XNYS") -> dict[str, int]:
+    """Derive authoritative regular-session length (minutes from open) from the exchange calendar."""
+    cal = xcals.get_calendar(calendar_name)
+    out: dict[str, int] = {}
+    for d in dates:
+        if cal.is_session(d):
+            mins = int((cal.session_close(d) - cal.session_open(d)).total_seconds() // 60)
+            if mins <= 0:
+                raise ValueError(f"Non-positive session length {mins} for {d}")
+            out[d] = mins
+        else:
+            out[d] = 390
+    return out
+
+
 def precompute_causal_breadth(
     rth_bars: Mapping[tuple[str, str], Mapping[int, MinuteBar]],
     dates: Sequence[str],
@@ -271,18 +293,19 @@ def precompute_causal_breadth(
 ) -> dict[tuple[str, int], BreadthSnapshot]:
     """Precompute causal open+cumulative-VWAP breadth matching ``intraday-regime-policy.ts`` (#17428).
 
-    Requires an authoritative 09:30 ET opening bar (minute 0) and nonzero cumulative volume.
-    Uses tie-free strict inequalities against session open and typical-price cumulative VWAP.
+    Requires an authoritative 09:30 ET opening bar (minute 0) with positive volume.
+    Uses exact integer cross-multiplication (1e6 micros scale) so VWAP ties count neither side.
     """
     snapshots: dict[tuple[str, int], BreadthSnapshot] = {}
     for session_date in dates:
-        # Per-symbol running state: [open_ref, last_close, cum_tpv3, cum_vol]
-        sym_states: list[tuple[Mapping[int, MinuteBar], list[float]]] = []
+        # Per-symbol exact-int running state: [open_ref_micros, last_close_micros, cum_tpv3, cum_vol_micros]
+        sym_states: list[tuple[Mapping[int, MinuteBar], list[int]]] = []
         for sym in sorted(universe_symbols):
             bars = rth_bars.get((sym, session_date))
             # Match intraday-regime-policy.ts: discard zero-volume bars before requiring session-open bar 0.
             if bars is not None and 0 in bars and bars[0].open > 0.0 and bars[0].volume > 0.0:
-                sym_states.append((bars, [bars[0].open, bars[0].open, 0.0, 0.0]))
+                open_m = _to_micros(bars[0].open)
+                sym_states.append((bars, [open_m, open_m, 0, 0]))
 
         for m in range(max_minute + 1):
             obs = 0
@@ -293,11 +316,15 @@ def precompute_causal_breadth(
             for bars, st in sym_states:
                 bar = bars.get(m)
                 if bar is not None and bar.volume > 0.0:
-                    st[1] = bar.close
-                    st[2] += (bar.high + bar.low + bar.close) * bar.volume
-                    st[3] += bar.volume
+                    h_m = _to_micros(bar.high)
+                    l_m = _to_micros(bar.low)
+                    c_m = _to_micros(bar.close)
+                    v_m = _to_micros(bar.volume)
+                    st[1] = c_m
+                    st[2] += (h_m + l_m + c_m) * v_m
+                    st[3] += v_m
                 cum_vol = st[3]
-                if cum_vol <= 0.0:
+                if cum_vol <= 0:
                     continue
                 obs += 1
                 last_close = st[1]
@@ -306,7 +333,7 @@ def precompute_causal_breadth(
                     long_open += 1
                 elif last_close < open_ref:
                     short_open += 1
-                lhs = 3.0 * last_close * cum_vol
+                lhs = 3 * last_close * cum_vol
                 cum_tpv3 = st[2]
                 if lhs > cum_tpv3:
                     long_vwap += 1
@@ -612,6 +639,7 @@ def simulate_compound_outcome(
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
     fixed_collar_bps: float = 20.0,
     target_shares: int = 1,
+    session_close_minute: int = 390,
 ) -> tuple[CompoundTradeOutcome | None, str | None]:
     """Strictly causal next-bar-open fill and exit simulator for all W2 ladder rungs."""
     if bars is None:
@@ -646,8 +674,10 @@ def simulate_compound_outcome(
         if (d_sign == 1 and fill_in >= ext_tgt) or (d_sign == -1 and fill_in <= ext_tgt):
             return None, "ALREADY_PAST_TARGET"
 
-    max_hold = cfg.max_holding_minutes if cfg.exit_mode == "v54_be20_45m" else cfg.flatten_minute
-    end_min = min(m_ent + max_hold, cfg.flatten_minute)
+    effective_flatten_min = min(cfg.flatten_minute, session_close_minute - 5)
+    effective_max_session_min = max(effective_flatten_min, session_close_minute - 1)
+    max_hold = cfg.max_holding_minutes if cfg.exit_mode == "v54_be20_45m" else effective_flatten_min
+    end_min = min(m_ent + max_hold, effective_flatten_min)
 
     cur_stop = proposal.stop_price_usd
     ratcheted = False
@@ -712,6 +742,7 @@ def simulate_compound_outcome(
                     is_ratcheted=ratcheted,
                     ratcheted_reason=ratcheted_reason,
                     ratcheted_gap_reason=ratcheted_gap_reason,
+                    max_session_minute=effective_max_session_min,
                 )
                 if exit_reason == "INCOMPLETE_EXIT":
                     exit_price = None
@@ -793,8 +824,8 @@ def simulate_compound_outcome(
                     flip_exit_due = True
 
     if exit_price is None and not passive_incomplete:
-        # Never backdate: scan forward up to minute 389 (even when end_min == 385).
-        for fm in range(end_min + 1, 390):
+        # Never backdate: scan forward up to the actual session close minute.
+        for fm in range(end_min + 1, effective_max_session_min + 1):
             bar = bars.get(fm)
             if bar is not None and bar.volume > 0.0:
                 if (d_sign == 1 and bar.open <= cur_stop) or (d_sign == -1 and bar.open >= cur_stop):
@@ -815,6 +846,7 @@ def simulate_compound_outcome(
                         is_ratcheted=ratcheted,
                         ratcheted_reason=ratcheted_reason,
                         ratcheted_gap_reason=ratcheted_gap_reason,
+                        max_session_minute=effective_max_session_min,
                     )
                     if exit_reason == "INCOMPLETE_EXIT":
                         exit_price = None
@@ -1010,6 +1042,7 @@ def replay_compound_portfolio(
     breadth_by_date_minute: Mapping[tuple[str, int], BreadthSnapshot] | None = None,
     exclude_symbol: str | None = None,
     only_direction: int | None = None,
+    session_close_minutes_by_date: Mapping[str, int] | None = None,
     outcome_cache: dict[tuple[str, str, int, str, int, int], tuple[CompoundTradeOutcome | None, str | None]] | None = (
         None
     ),
@@ -1139,6 +1172,11 @@ def replay_compound_portfolio(
                             cfg,
                             breadth_by_date_minute=breadth_by_date_minute,
                             target_shares=max(1, exit_shares),
+                            session_close_minute=(
+                                session_close_minutes_by_date.get(_sd, 390)
+                                if session_close_minutes_by_date is not None
+                                else 390
+                            ),
                         )
                         if outcome_cache is not None:
                             outcome_cache[cache_key] = (outcome, skip_reason)
@@ -1295,7 +1333,12 @@ def replay_compound_portfolio(
                     skip_counts["POST_STOP_COOLDOWN"] += 1
                     continue
                 delayed_entry_m = math.floor(p.decision_minute) + 1 + cfg.entry_delay_bars
-                if delayed_entry_m >= cfg.flatten_minute:
+                sess_close_m = (
+                    session_close_minutes_by_date.get(session_date, 390)
+                    if session_close_minutes_by_date is not None
+                    else 390
+                )
+                if delayed_entry_m >= min(cfg.flatten_minute, sess_close_m - 5):
                     skip_counts["PAST_FLATTEN_CUTOFF"] += 1
                     continue
                 if (
@@ -1547,6 +1590,7 @@ def _run_compound_loso(
     *,
     flow_admitted: Mapping[tuple[str, str], bool] | None,
     breadth_map: Mapping[tuple[str, int], BreadthSnapshot] | None,
+    session_close_minutes_by_date: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     symbols = sorted({p.symbol for d in eval_dates for p in proposals_by_date.get(d, ())})
     if not symbols:
@@ -1565,6 +1609,7 @@ def _run_compound_loso(
             flow_exhaustion_admitted=flow_admitted,
             breadth_by_date_minute=breadth_map,
             exclude_symbol=sym,
+            session_close_minutes_by_date=session_close_minutes_by_date,
             outcome_cache=cand_cache,
         ).replay
         r0 = replay_compound_portfolio(
@@ -1574,6 +1619,7 @@ def _run_compound_loso(
             _unit_multiplier,
             ctrl_cfg,
             exclude_symbol=sym,
+            session_close_minutes_by_date=session_close_minutes_by_date,
             outcome_cache=ctrl_cache,
         ).replay
         totals[sym] = rc.total_pnl_usd
@@ -1601,6 +1647,7 @@ def _run_compound_permutation(
     *,
     flow_admitted: Mapping[tuple[str, str], bool] | None,
     breadth_map: Mapping[tuple[str, int], BreadthSnapshot] | None,
+    session_close_minutes_by_date: Mapping[str, int] | None = None,
     n_draws: int = 1_000,
     seed: int = 42,
 ) -> dict[str, float]:
@@ -1613,6 +1660,7 @@ def _run_compound_permutation(
         cand_cfg,
         flow_exhaustion_admitted=flow_admitted,
         breadth_by_date_minute=breadth_map,
+        session_close_minutes_by_date=session_close_minutes_by_date,
         outcome_cache=cache,
     ).replay.total_pnl_usd
 
@@ -1635,6 +1683,7 @@ def _run_compound_permutation(
             cand_cfg,
             flow_exhaustion_admitted=flow_admitted,
             breadth_by_date_minute=breadth_map,
+            session_close_minutes_by_date=session_close_minutes_by_date,
             outcome_cache=cache,
         ).replay.total_pnl_usd
 
@@ -1856,9 +1905,10 @@ def run_w2_fullstack_study(
     cal_only_mfn = _make_model_multiplier(cal_only_fit.models_by_date)
     cal_4dof_mfn = _make_model_multiplier(cal_4dof_fit.models_by_date)
 
-    # Precompute causal #17436 flow-exhaustion gate and #17428 breadth snapshots ONCE.
+    # Precompute causal #17436 flow-exhaustion gate, #17428 breadth snapshots, and authoritative session closes ONCE.
     flow_admitted = precompute_flow_exhaustion(v54_proposals, rth_bars, oos_dates)
     breadth_map = precompute_causal_breadth(rth_bars, oos_dates)
+    session_close_minutes = resolve_session_close_minutes(oos_dates)
 
     # Phase 1: compare exit modes both uncalibrated (S1, S1b) and paired with cal_only (S2_un, S2_tr)
     # so calibration/payoff alignment is captured honestly (and BOTH exit tracks stay in full-ladder CSCV PBO).
@@ -1868,11 +1918,46 @@ def run_w2_fullstack_study(
         best_exit_mode="unchoked_session",
         best_exit_max_hold=385,
     )
-    s0_2 = replay_compound_portfolio(v54_proposals, oos_dates, rth_bars, _unit_multiplier, init_cfgs["S0"][0])
-    s1_2 = replay_compound_portfolio(v54_proposals, oos_dates, rth_bars, _unit_multiplier, init_cfgs["S1"][0])
-    s1b_2 = replay_compound_portfolio(v54_proposals, oos_dates, rth_bars, _unit_multiplier, init_cfgs["S1b"][0])
-    s2_un_2 = replay_compound_portfolio(v54_proposals, oos_dates, rth_bars, cal_only_mfn, init_cfgs["S1"][0])
-    s2_tr_2 = replay_compound_portfolio(v54_proposals, oos_dates, rth_bars, cal_only_mfn, init_cfgs["S1b"][0])
+    s0_2 = replay_compound_portfolio(
+        v54_proposals,
+        oos_dates,
+        rth_bars,
+        _unit_multiplier,
+        init_cfgs["S0"][0],
+        session_close_minutes_by_date=session_close_minutes,
+    )
+    s1_2 = replay_compound_portfolio(
+        v54_proposals,
+        oos_dates,
+        rth_bars,
+        _unit_multiplier,
+        init_cfgs["S1"][0],
+        session_close_minutes_by_date=session_close_minutes,
+    )
+    s1b_2 = replay_compound_portfolio(
+        v54_proposals,
+        oos_dates,
+        rth_bars,
+        _unit_multiplier,
+        init_cfgs["S1b"][0],
+        session_close_minutes_by_date=session_close_minutes,
+    )
+    s2_un_2 = replay_compound_portfolio(
+        v54_proposals,
+        oos_dates,
+        rth_bars,
+        cal_only_mfn,
+        init_cfgs["S1"][0],
+        session_close_minutes_by_date=session_close_minutes,
+    )
+    s2_tr_2 = replay_compound_portfolio(
+        v54_proposals,
+        oos_dates,
+        rth_bars,
+        cal_only_mfn,
+        init_cfgs["S1b"][0],
+        session_close_minutes_by_date=session_close_minutes,
+    )
 
     if s2_un_2.replay.complete and (not s2_tr_2.replay.complete or s2_un_2.replay.sharpe >= s2_tr_2.replay.sharpe):
         best_exit_arm = "S1"
@@ -1907,6 +1992,7 @@ def run_w2_fullstack_study(
                 cfg,
                 flow_exhaustion_admitted=flow_admitted,
                 breadth_by_date_minute=breadth_map,
+                session_close_minutes_by_date=session_close_minutes,
             )
 
     best_v6_arm, selection_notes = _select_best_minimal_dof_arm(ladder_grid["2"], best_exit_arm)
@@ -1928,6 +2014,7 @@ def run_w2_fullstack_study(
         replace(best_v6_cfg_2bp, enable_passive_timed_exit=False),
         flow_exhaustion_admitted=flow_admitted,
         breadth_by_date_minute=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
     )
     passive_on_best_2bp = replay_compound_portfolio(
         v54_proposals,
@@ -1937,6 +2024,7 @@ def run_w2_fullstack_study(
         replace(best_v6_cfg_2bp, enable_passive_timed_exit=True),
         flow_exhaustion_admitted=flow_admitted,
         breadth_by_date_minute=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
     )
     passive_sensitivity: dict[str, dict[str, Any]] = {}
     for bp in (2.0, 3.0, 5.0):
@@ -1953,6 +2041,7 @@ def run_w2_fullstack_study(
                 bar_passive_cfg,
                 flow_exhaustion_admitted=flow_admitted,
                 breadth_by_date_minute=breadth_map,
+                session_close_minutes_by_date=session_close_minutes,
             )
         )
         for bonus in EMPIRICAL_PASSIVE_EXIT_SENSITIVITY_BPS:
@@ -1966,6 +2055,7 @@ def run_w2_fullstack_study(
                     sens_cfg,
                     flow_exhaustion_admitted=flow_admitted,
                     breadth_by_date_minute=breadth_map,
+                    session_close_minutes_by_date=session_close_minutes,
                 )
             )
 
@@ -1978,6 +2068,7 @@ def run_w2_fullstack_study(
         cfgs_2bp["S2"][0],
         flow_exhaustion_admitted=flow_admitted,
         breadth_by_date_minute=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
     )
 
     # Disclosed S6_v7 Reg-T 4x leveraged scaling ladder (2.5x, 3.0x, 3.5x inside Account #1 BP).
@@ -2006,6 +2097,7 @@ def run_w2_fullstack_study(
                 s6_cfg,
                 flow_exhaustion_admitted=flow_admitted,
                 breadth_by_date_minute=breadth_map,
+                session_close_minutes_by_date=session_close_minutes,
             )
             leveraged_scaling[g_key][str(int(bp))] = _summarize_compound_result(s6_res)
 
@@ -2025,6 +2117,7 @@ def run_w2_fullstack_study(
                 flow_exhaustion_admitted=flow_admitted,
                 breadth_by_date_minute=breadth_map,
                 only_direction=side_val,
+                session_close_minutes_by_date=session_close_minutes,
             )
             side_splits[arm][side_name] = {
                 "meanDailyUsd": round(sr.replay.mean_daily_pnl_usd, 2),
@@ -2075,6 +2168,7 @@ def run_w2_fullstack_study(
         best_v6_cfg_2bp,
         flow_admitted=flow_admitted,
         breadth_map=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
         n_draws=n_permutations,
         seed=seed,
     )
@@ -2087,6 +2181,7 @@ def run_w2_fullstack_study(
         cfgs_2bp["S0"][0],
         flow_admitted=flow_admitted,
         breadth_map=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
     )
 
     # Also compute S6_v7_disclosed 3.0x LOSO & side splits for full blueprint disclosure.
@@ -2110,6 +2205,7 @@ def run_w2_fullstack_study(
         cfgs_2bp["S0"][0],
         flow_admitted=flow_admitted,
         breadth_map=breadth_map,
+        session_close_minutes_by_date=session_close_minutes,
     )
 
     # Marginal contributions along the ladder @2bp.

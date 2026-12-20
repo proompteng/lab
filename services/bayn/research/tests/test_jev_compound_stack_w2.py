@@ -339,6 +339,32 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert skip_del == "INCOMPLETE_EXIT" and out_del is not None and out_del.exit_reason == "INCOMPLETE_EXIT"
 
+    # 4) P2: Exact integer VWAP tie preservation ($99.99 identical OHLC bars -> 0 bps breadth, not 5000 bps).
+    d_tie = "2026-11-10"
+    syms_tie = sorted(V54_CANDIDATE_SYMBOLS)[:10]
+    rth_tie = {
+        (sym, d_tie): {m: _bar(99.99, 99.99, 99.99, 99.99, volume=10_000.0) for m in range(6)} for sym in syms_tie
+    }
+    snaps_tie = precompute_causal_breadth(
+        rth_tie, [d_tie], universe_symbols=frozenset(syms_tie), min_universe_symbols=10
+    )
+    assert snaps_tie[(d_tie, 5)].sufficient
+    assert snaps_tie[(d_tie, 5)].long_breadth_bps == 0
+    assert snaps_tie[(d_tie, 5)].short_breadth_bps == 0
+
+    # 5) P2: Shortened session (210m half-day like 2026-11-27) flattens at minute 205 instead of 385.
+    bars_half = _flat_bars(100.0, start_m=0, end_m=209, volume=10_000.0)
+    p_half = _proposal(decision_minute=10.5, entry_proxy=100.0, stop_price=95.0, target_price=110.0)
+    out_half, skip_half = simulate_compound_outcome(
+        p_half,
+        bars_half,
+        CompoundReplayConfig(exit_mode="unchoked_session", max_holding_minutes=385, slippage_bps_per_side=0.0),
+        session_close_minute=210,
+    )
+    assert skip_half is None and out_half is not None
+    assert out_half.exit_reason == "TIME"
+    assert out_half.exit_minute == 205
+
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"
     syms = sorted(V54_CANDIDATE_SYMBOLS)[:10]
