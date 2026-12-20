@@ -1,9 +1,7 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
-import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { defaultMinimumShortBidDepthCoverageBps } from './alpha-gates'
 import type { Anchor, ChartAssessments, ChartAssessmentsMaterial } from './chart-assessments'
 import type { NativeChartEvidence } from './chart-evidence'
@@ -27,13 +25,7 @@ import {
 } from './contract'
 import { jevEntryEconomics } from './entry-economics'
 import type { EntryInferenceInput } from './entry-inference-input'
-import {
-  EntrySetup,
-  makeEntryProposals,
-  makeEntrySourceCandidates,
-  meetsMinimumProtectiveStopDistance,
-  ProposalRejection,
-} from './entry-proposals'
+import { EntrySetup, makeEntryProposals, makeEntrySourceCandidates, ProposalRejection } from './entry-proposals'
 import { entryJudgmentThresholds } from './judgment-policy'
 import {
   isShortEntryProposal,
@@ -42,7 +34,7 @@ import {
   type NativeEntryProposal,
 } from './native-entry-proposal'
 import { hasEquityShortProtocol, hasPostStopCooldownProtocol, usesTimedAlphaFilter } from './protocol-features'
-import { makeShortEntryProposals, ShortEntrySetup } from './short-entry'
+import { makeShortEntryProposals, mayHaveFundableShortSource, ShortEntrySetup } from './short-entry'
 import { labelTargetObstruction } from './target-obstruction'
 import { DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS } from './trade-anchored-entry'
 import { equityRiskParityMode, type MacroContext } from './v47-equity-policy'
@@ -76,13 +68,6 @@ export const jev116ResearchCandidatePolicy = Object.freeze({
 })
 
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
-
-const sourcePriceMicros = (value: number) =>
-  Result.gen(function* () {
-    yield* numberToMicros(value, 'candidate source price')
-    const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'floor' })
-    return yield* scaledNumber(Number(BigDecimal.scale(rounded, 6).value), 'candidate source price', 1)
-  })
 
 export const candidateChartDefinitions = {
   support: {
@@ -195,57 +180,20 @@ export interface FundedBoxResolution {
   readonly diagnostics: FundedBoxResolutionDiagnostics
 }
 
-const computeShortFundedBarSets = (
-  chart: NativeChartEvidence,
-  protocol: ChartDecisionSource['protocol'],
-  funding: EntryInferenceInput['funding'],
-) => {
-  const shortResistanceBarIds = new Set<string>()
-  const shortSupportBarIds = new Set<string>()
-  if (!hasEquityShortProtocol(protocol)) return { shortSupportBarIds, shortResistanceBarIds }
-  const cooldownSides = hasPostStopCooldownProtocol(protocol) ? (funding.postStopCooldownSides ?? []) : []
-  if (cooldownSides.includes('SHORT')) return { shortSupportBarIds, shortResistanceBarIds }
-  if (funding.equityShortEligibility === undefined) return { shortSupportBarIds, shortResistanceBarIds }
-  const askMicros = BigInt(funding.askMicros)
-  const bidMicros = BigInt(funding.bidMicros)
-  for (const bar of chart.bars) {
-    const highResult = sourcePriceMicros(bar.high)
-    if (Result.isSuccess(highResult)) {
-      const stop = quantizeInstrumentPriceMicros(chart.symbol, highResult.success + 1n, 'UP')
-      if (
-        stop > askMicros &&
-        meetsMinimumProtectiveStopDistance({
-          protocol,
-          side: 'short',
-          referenceMicros: askMicros,
-          stopPriceMicros: stop,
-        })
-      ) {
-        shortResistanceBarIds.add(bar.id)
-      }
-    }
-    const lowResult = sourcePriceMicros(bar.low)
-    if (Result.isSuccess(lowResult)) {
-      const target = quantizeInstrumentPriceMicros(chart.symbol, lowResult.success + 1n, 'UP')
-      if (target > 0n && target < bidMicros) {
-        shortSupportBarIds.add(bar.id)
-      }
-    }
-  }
-  if (shortResistanceBarIds.size === 0) {
-    shortSupportBarIds.clear()
-  }
-  return { shortSupportBarIds, shortResistanceBarIds }
-}
-
 /**
  * Resolves Stage-1 Box coordinates strictly onto source-funded candidate bars:
  * - Never invents a structure when presence <= 0.3, box is zero-area, box lies in the volume panel,
- *   or no funded candidate lies inside the box.
- * - Support picks the lowest funded low inside the box.
- * - Resistance picks the highest funded high inside the box (fixing v50's inverted `<=` shoulder bug).
- * - Base clips out the newest breakout bar when `marginX` overlaps it, rather than aborting the whole base,
- *   and matches strictly against contiguous funded base windows.
+ *   or no production-funded long or short pair lies inside the box.
+ * - Binds BOTH long and short anchor resolution directly to the production funding functions
+ *   (`makeEntrySourceCandidates`, `makeEntryProposals`, `mayHaveFundableShortSource`, and
+ *   `makeShortEntryProposals`) so an unfundable short (e.g., low displayed bid depth or dead-zone
+ *   R:R) can never displace a genuinely funded long anchor through shared candidate sets.
+ * - Support prefers the lowest funded low inside the box; resistance prefers the highest funded
+ *   high inside the box (fixing v50's inverted `<=` shoulder bug).
+ * - When both sides have funded in-box pairs, prefers a dual-funded pair if one exists, otherwise
+ *   deterministically selects the canonical funded long pair.
+ * - Base clips out the newest breakout bar when `marginX` overlaps it, rather than aborting the
+ *   whole base, and matches strictly against contiguous funded base windows.
  */
 export const resolveFundedChartAssessmentsFromBoxes = (
   source: CandidateChartDecisionSource,
@@ -332,9 +280,29 @@ export const resolveFundedChartAssessmentsFromBoxes = (
               : {}),
           })
 
-    const { shortSupportBarIds, shortResistanceBarIds } = computeShortFundedBarSets(chart, protocol, funding)
-    const fundedSupportIds = new Set<string>([...longCandidates.supportBarIds, ...shortSupportBarIds])
-    const fundedResistanceIds = new Set<string>([...longCandidates.resistanceBarIds, ...shortResistanceBarIds])
+    const shortEligible =
+      hasEquityShortProtocol(protocol) &&
+      !cooldownSides.includes('SHORT') &&
+      funding.equityShortEligibility !== undefined
+    const shortPossible = shortEligible
+      ? yield* mayHaveFundableShortSource({
+          chart,
+          protocol,
+          bidMicros: BigInt(funding.bidMicros),
+          askMicros: BigInt(funding.askMicros),
+          capitalMicros: funding.capitalMicros,
+          ...(macro === undefined ? {} : { sizingMode: equityRiskParityMode(protocol, macro.short) }),
+          ...(funding.displayedBidQuantityAtoms === undefined
+            ? {}
+            : { displayedBidQuantityAtoms: BigInt(funding.displayedBidQuantityAtoms) }),
+          ...(usesEquityFunding && funding.tradeAnchoredContext !== undefined
+            ? { tradeAnchoredContext: funding.tradeAnchoredContext }
+            : {}),
+        })
+      : false
+
+    const longSupportIdSet = new Set<string>(longCandidates.supportBarIds)
+    const longResistanceIdSet = new Set<string>(longCandidates.resistanceBarIds)
 
     const absent: typeof Anchor.Type = { status: 'NOT_IDENTIFIED' }
     const presence = (name: 'support' | 'resistance' | 'base') => {
@@ -356,39 +324,202 @@ export const resolveFundedChartAssessmentsFromBoxes = (
       return { answer, selected }
     }
 
-    const resolveAnchor = (name: 'support' | 'resistance'): typeof Anchor.Type => {
-      if (presence(name).probability <= jev116ResearchCandidatePolicy.negativeAtMost) return absent
-      const { answer, selected } = region(name)
-      const allowed = name === 'support' ? fundedSupportIds : fundedResistanceIds
-      const matching = selected.filter(
+    const supportPresence = presence('support')
+    const resistancePresence = presence('resistance')
+    const basePresence = presence('base')
+    const supportRegion = region('support')
+    const resistanceRegion = region('resistance')
+
+    const inBoxMatching = (name: 'support' | 'resistance') => {
+      const evidence = name === 'support' ? supportPresence : resistancePresence
+      if (evidence.probability <= jev116ResearchCandidatePolicy.negativeAtMost) return []
+      const { answer, selected } = name === 'support' ? supportRegion : resistanceRegion
+      return selected.filter(
         (bar) =>
-          allowed.has(bar.source.id) &&
           bar.low >= answer.box.top * projection.height - marginY &&
           bar.high <= answer.box.bottom * projection.height + marginY,
       )
-      const chosen = matching.reduce<(typeof matching)[number] | undefined>((best, bar) => {
-        if (best === undefined) return bar
-        if (name === 'support') {
-          return bar.source.low < best.source.low ||
-            (bar.source.low === best.source.low && bar.source.minuteBeforeWindowEnd < best.source.minuteBeforeWindowEnd)
-            ? bar
-            : best
-        }
-        // Fix v50 inverted `<=`: pick the highest defining resistance peak inside the boxed shelf.
-        return bar.source.high > best.source.high ||
-          (bar.source.high === best.source.high && bar.source.minuteBeforeWindowEnd < best.source.minuteBeforeWindowEnd)
-          ? bar
-          : best
-      }, undefined)
-      return chosen === undefined
-        ? absent
-        : { status: 'ASSESSED', barId: chosen.source.id, probability: answer.confidence }
     }
 
+    const dedupeSorted = <T extends (typeof projection.bars)[number]>(
+      bars: readonly T[],
+      compare: (a: T, b: T) => number,
+      keyOf: (bar: T) => number,
+    ): readonly T[] => {
+      const seen = new Set<number>()
+      const result: T[] = []
+      for (const bar of bars.toSorted(compare)) {
+        const key = keyOf(bar)
+        if (seen.has(key)) continue
+        seen.add(key)
+        result.push(bar)
+      }
+      return result
+    }
+
+    const inBoxSupport = dedupeSorted(
+      inBoxMatching('support'),
+      (a, b) => a.source.low - b.source.low || a.source.minuteBeforeWindowEnd - b.source.minuteBeforeWindowEnd,
+      (bar) => bar.source.low,
+    )
+    const inBoxResistance = dedupeSorted(
+      inBoxMatching('resistance'),
+      (a, b) => b.source.high - a.source.high || a.source.minuteBeforeWindowEnd - b.source.minuteBeforeWindowEnd,
+      (bar) => bar.source.high,
+    )
+    const longInBoxSupport = inBoxSupport.filter((bar) => longSupportIdSet.has(bar.source.id))
+    const longInBoxResistance = inBoxResistance.filter((bar) => longResistanceIdSet.has(bar.source.id))
+
+    type ProjectedBar = (typeof projection.bars)[number]
+    const makePairProbe = (sup: ProjectedBar, res: ProjectedBar): ChartAssessments => ({
+      schemaVersion: 'bayn.chart-assessments.v4',
+      symbol: chart.symbol,
+      windowEndAt: chart.windowEndAt,
+      barsHash: chart.barsHash,
+      pngHash: chart.pngHash,
+      support: {
+        presence: supportPresence,
+        anchor: { status: 'ASSESSED', barId: sup.source.id, probability: supportRegion.answer.confidence },
+      },
+      resistance: {
+        presence: resistancePresence,
+        anchor: { status: 'ASSESSED', barId: res.source.id, probability: resistanceRegion.answer.confidence },
+      },
+      base: { presence: basePresence, first: absent, last: absent },
+    })
+
+    const longPairCache = new Map<string, boolean>()
+    const shortPairCache = new Map<string, boolean>()
+    const verifiedShortSupportIds = new Set<string>()
+    const verifiedShortResistanceIds = new Set<string>()
+
+    const isLongPairFunded = (sup: ProjectedBar, res: ProjectedBar): Result.Result<boolean, JevContractError> => {
+      if (
+        longBlocked ||
+        economics === null ||
+        !longSupportIdSet.has(sup.source.id) ||
+        !longResistanceIdSet.has(res.source.id)
+      ) {
+        return Result.succeed(false)
+      }
+      const key = `${sup.source.id}:${res.source.id}`
+      const cached = longPairCache.get(key)
+      if (cached !== undefined) return Result.succeed(cached)
+      return makeEntryProposals({
+        ...(macro === undefined ? {} : { sizingMode: equityRiskParityMode(protocol, macro.long) }),
+        chart,
+        assessments: makePairProbe(sup, res),
+        economics,
+        protocol,
+        bidMicros: BigInt(funding.bidMicros),
+        ...(usesEquityFunding
+          ? {
+              capitalMicros: funding.capitalMicros,
+              ...(funding.tradeAnchoredContext === undefined
+                ? {}
+                : { tradeAnchoredContext: funding.tradeAnchoredContext }),
+            }
+          : {}),
+      }).pipe(
+        Result.map((evalResult) => {
+          const funded = evalResult.proposals.some((p) => p.source.setup === EntrySetup.SupportRecovery)
+          longPairCache.set(key, funded)
+          return funded
+        }),
+      )
+    }
+
+    const isShortPairFunded = (sup: ProjectedBar, res: ProjectedBar): Result.Result<boolean, JevContractError> => {
+      if (!shortPossible) return Result.succeed(false)
+      const key = `${sup.source.id}:${res.source.id}`
+      const cached = shortPairCache.get(key)
+      if (cached !== undefined) return Result.succeed(cached)
+      return makeShortEntryProposals({
+        ...(macro === undefined ? {} : { sizingMode: equityRiskParityMode(protocol, macro.short) }),
+        chart,
+        assessments: makePairProbe(sup, res),
+        protocol,
+        bidMicros: BigInt(funding.bidMicros),
+        askMicros: BigInt(funding.askMicros),
+        capitalMicros: funding.capitalMicros,
+        ...(funding.displayedBidQuantityAtoms === undefined
+          ? {}
+          : { displayedBidQuantityAtoms: BigInt(funding.displayedBidQuantityAtoms) }),
+        ...(usesEquityFunding && funding.tradeAnchoredContext !== undefined
+          ? { tradeAnchoredContext: funding.tradeAnchoredContext }
+          : {}),
+      }).pipe(
+        Result.map((proposals) => {
+          const funded = proposals.some((p) => p.source.setup === ShortEntrySetup.ResistanceRejection)
+          shortPairCache.set(key, funded)
+          if (funded) {
+            verifiedShortSupportIds.add(sup.source.id)
+            verifiedShortResistanceIds.add(res.source.id)
+          }
+          return funded
+        }),
+      )
+    }
+
+    type AnchorPair = { readonly sup: ProjectedBar; readonly res: ProjectedBar }
+    let longPair: AnchorPair | undefined
+    for (const sup of longInBoxSupport) {
+      for (const res of longInBoxResistance) {
+        if (yield* isLongPairFunded(sup, res)) {
+          longPair = { sup, res }
+          break
+        }
+      }
+      if (longPair !== undefined) break
+    }
+
+    let shortPair: AnchorPair | undefined
+    if (shortPossible) {
+      for (const sup of inBoxSupport) {
+        for (const res of inBoxResistance) {
+          if (yield* isShortPairFunded(sup, res)) {
+            shortPair = { sup, res }
+            break
+          }
+        }
+        if (shortPair !== undefined) break
+      }
+    }
+
+    let chosenPair: AnchorPair | undefined
+    if (longPair !== undefined && shortPair !== undefined) {
+      if (yield* isShortPairFunded(longPair.sup, longPair.res)) {
+        chosenPair = longPair
+      } else if (yield* isLongPairFunded(shortPair.sup, shortPair.res)) {
+        chosenPair = shortPair
+      } else {
+        for (const sup of longInBoxSupport) {
+          for (const res of longInBoxResistance) {
+            if ((yield* isLongPairFunded(sup, res)) && (yield* isShortPairFunded(sup, res))) {
+              chosenPair = { sup, res }
+              break
+            }
+          }
+          if (chosenPair !== undefined) break
+        }
+        chosenPair ??= longPair
+      }
+    } else {
+      chosenPair = longPair ?? shortPair
+    }
+
+    const supportAnchor: typeof Anchor.Type =
+      chosenPair === undefined
+        ? absent
+        : { status: 'ASSESSED', barId: chosenPair.sup.source.id, probability: supportRegion.answer.confidence }
+    const resistanceAnchor: typeof Anchor.Type =
+      chosenPair === undefined
+        ? absent
+        : { status: 'ASSESSED', barId: chosenPair.res.source.id, probability: resistanceRegion.answer.confidence }
+
     const resolveBase = () => {
-      const evidence = presence('base')
-      if (evidence.probability <= jev116ResearchCandidatePolicy.negativeAtMost) {
-        return { presence: evidence, first: absent, last: absent }
+      if (basePresence.probability <= jev116ResearchCandidatePolicy.negativeAtMost) {
+        return { presence: basePresence, first: absent, last: absent }
       }
       const { answer, selected } = region('base')
       const newestBarId = chart.bars.at(-1)?.id
@@ -414,17 +545,17 @@ export const resolveFundedChartAssessmentsFromBoxes = (
         })
         .toSorted((a, b) => b.lastIdx - b.firstIdx - (a.lastIdx - a.firstIdx) || b.lastIdx - a.lastIdx)[0]
       if (matchedWindow === undefined) {
-        return { presence: evidence, first: absent, last: absent }
+        return { presence: basePresence, first: absent, last: absent }
       }
       return {
-        presence: evidence,
+        presence: basePresence,
         first: { status: 'ASSESSED' as const, barId: matchedWindow.firstBarId, probability: answer.confidence },
         last: { status: 'ASSESSED' as const, barId: matchedWindow.lastBarId, probability: answer.confidence },
       }
     }
 
-    const supportAnchor = resolveAnchor('support')
-    const resistanceAnchor = resolveAnchor('resistance')
+    const fundedSupportIds = new Set<string>([...longCandidates.supportBarIds, ...verifiedShortSupportIds])
+    const fundedResistanceIds = new Set<string>([...longCandidates.resistanceBarIds, ...verifiedShortResistanceIds])
     const base = resolveBase()
     const assessments: ChartAssessments = {
       schemaVersion: 'bayn.chart-assessments.v4',
@@ -432,8 +563,8 @@ export const resolveFundedChartAssessmentsFromBoxes = (
       windowEndAt: chart.windowEndAt,
       barsHash: chart.barsHash,
       pngHash: chart.pngHash,
-      support: { presence: presence('support'), anchor: supportAnchor },
-      resistance: { presence: presence('resistance'), anchor: resistanceAnchor },
+      support: { presence: supportPresence, anchor: supportAnchor },
+      resistance: { presence: resistancePresence, anchor: resistanceAnchor },
       base,
     }
 

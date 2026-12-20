@@ -14,6 +14,7 @@ import { compositeQuestionNames } from './composite-scoring'
 import { decodeJevResponse, jevModel, retainedJevModelV49, type JevResponse } from './contract'
 import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { EntrySetup } from './entry-proposals'
+import { ShortEntrySetup } from './short-entry'
 import {
   buildJev116CandidateChartRequest,
   buildJev116CandidateEntryRequest,
@@ -1085,5 +1086,152 @@ describe('Jev 1.16 research candidate', () => {
     expect(newOut.additiveArm.comparison.recoveryMechanism).toBe('RESISTANCE_ONLY')
     expect(newOut.additiveArm.comparison.requiresFreshStage2Inference).toBe(true)
     expect(newOut.additiveArm.comparison.reusesBaselineStage2Judgment).toBe(false)
+  })
+
+  test('unfundable short lacking displayed bid depth cannot displace a funded long support anchor (#4990690995)', () => {
+    const bars = make60Bars({
+      19: [99.85, 100.04, 99.1, 99.9], // geometrically valid short target, long R:R dead zone (~0.41)
+      20: [99.9, 100.05, 99.55, 99.95], // genuinely funded long support (~0.75 R:R against bar 39)
+      38: [100.02, 100.04, 99.98, 100.01], // lower shoulder
+      39: [100.01, 100.55, 99.98, 100.08], // peak
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const chart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars }))
+    const funding = {
+      bidMicros: '100000000',
+      askMicros: '100020000',
+      capitalMicros: '92773000000',
+      cryptoFeeTier: null,
+      accountId: 'test-short-depth',
+      equityShortEligibility: shortEligibilityFixture('test-short-depth', 'AAPL', windowEndAt),
+      displayedBidQuantityAtoms: '1000000000', // 1 share — fails 90% short bid depth gate
+    }
+    const prepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding }))
+    const resp = stage1Response({
+      supportPresent: 0.92,
+      supportBox: boxFor(chart, 19, 20),
+      resistancePresent: 0.95,
+      resistanceBox: boxFor(chart, 38, 39),
+      basePresent: 0.1,
+      baseBox: boxFor(chart, 10, 12),
+    })
+
+    const resolved = Result.getOrThrow(
+      resolveFundedChartAssessmentsFromBoxes({ chart, protocol, funding, macro: neutralMacro }, prepared, resp),
+    )
+    expect(resolved.assessments.support.anchor).toMatchObject({ status: 'ASSESSED', barId: chart.bars[20]!.id })
+    expect(resolved.assessments.resistance.anchor).toMatchObject({ status: 'ASSESSED', barId: chart.bars[39]!.id })
+    const props = Result.getOrThrow(
+      buildProposalsFromAssessments({ chart, protocol, funding, macro: neutralMacro }, resolved.assessments),
+    )
+    expect(props).toHaveLength(1)
+    expect(props[0]?.source.setup).toBe(EntrySetup.SupportRecovery)
+
+    const additive = Result.getOrThrow(
+      resolveAdditiveStage1Recovery({ chart, protocol, funding, macro: neutralMacro }, prepared, resp),
+    )
+    expect(additive.baseline.proposals).toHaveLength(0)
+    expect(additive.additiveArm.comparison.receiptClass).toBe('GENUINELY_NEW_ROW_RECOVERED')
+    expect(additive.additiveArm.proposals).toHaveLength(1)
+    expect(additive.additiveArm.proposals[0]?.source.setup).toBe(EntrySetup.SupportRecovery)
+  })
+
+  test('cross-side anchor pairing prefers dual-funded pairs, never forms unfunded mismatches, and preserves short-only recovery', () => {
+    const bars = make60Bars({
+      19: [99.85, 100.04, 99.1, 99.9], // short-only funded (~1.04 R:R), long dead zone (~0.41)
+      20: [99.9, 100.05, 99.55, 99.95], // long funded (~0.75 R:R), short dead zone
+      38: [100.02, 100.04, 99.98, 100.01], // shoulder
+      39: [100.01, 100.55, 99.98, 100.08], // peak
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const chart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars }))
+    const fullDepthFunding = {
+      bidMicros: '100000000',
+      askMicros: '100020000',
+      capitalMicros: '92773000000',
+      cryptoFeeTier: null,
+      accountId: 'test-short-full',
+      equityShortEligibility: shortEligibilityFixture('test-short-full', 'AAPL', windowEndAt),
+      displayedBidQuantityAtoms: '500000000000',
+    }
+    const prepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding: fullDepthFunding }))
+    const resp = stage1Response({
+      supportPresent: 0.92,
+      supportBox: boxFor(chart, 19, 20),
+      resistancePresent: 0.95,
+      resistanceBox: boxFor(chart, 38, 39),
+      basePresent: 0.1,
+      baseBox: boxFor(chart, 10, 12),
+    })
+
+    // 1) Mutually exclusive long-only and short-only bars: picks the funded long pair deterministically.
+    const incompatible = Result.getOrThrow(
+      resolveFundedChartAssessmentsFromBoxes(
+        { chart, protocol, funding: fullDepthFunding, macro: neutralMacro },
+        prepared,
+        resp,
+      ),
+    )
+    expect(incompatible.assessments.support.anchor).toMatchObject({ status: 'ASSESSED', barId: chart.bars[20]!.id })
+    expect(incompatible.assessments.resistance.anchor).toMatchObject({ status: 'ASSESSED', barId: chart.bars[39]!.id })
+    const incompatProps = Result.getOrThrow(
+      buildProposalsFromAssessments(
+        { chart, protocol, funding: fullDepthFunding, macro: neutralMacro },
+        incompatible.assessments,
+      ),
+    )
+    expect(incompatProps.some((p) => p.source.setup === EntrySetup.SupportRecovery)).toBe(true)
+
+    // 2) Short-only recovery still works when LONG is in post-stop cooldown.
+    const shortOnlyFunding = { ...fullDepthFunding, postStopCooldownSides: ['LONG' as const] }
+    const shortOnlyPrepared = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding: shortOnlyFunding }))
+    const shortOnly = Result.getOrThrow(
+      resolveFundedChartAssessmentsFromBoxes(
+        { chart, protocol, funding: shortOnlyFunding, macro: neutralMacro },
+        shortOnlyPrepared,
+        resp,
+      ),
+    )
+    expect(shortOnly.assessments.support.anchor).toMatchObject({ status: 'ASSESSED', barId: chart.bars[19]!.id })
+    const shortOnlyProps = Result.getOrThrow(
+      buildProposalsFromAssessments(
+        { chart, protocol, funding: shortOnlyFunding, macro: neutralMacro },
+        shortOnly.assessments,
+      ),
+    )
+    expect(shortOnlyProps.some((p) => p.source.setup === ShortEntrySetup.ResistanceRejection)).toBe(true)
+
+    // 3) Dual-funded pair wins over a lower short-only pair when both exist in the box.
+    const dualBars = make60Bars({
+      19: [99.85, 100.04, 98.8, 99.9], // lower, short-only (long risk 1.32 vs reward 1.12? Check: res 101.20 -> long reward 1.07, long R:R 0.81!)
+      20: [99.9, 100.05, 99.2, 99.95], // higher, funded on BOTH long and short against 101.20
+      39: [100.01, 101.2, 99.98, 100.08],
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const dualChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars: dualBars }))
+    const dualPrep = Result.getOrThrow(buildChartJevRequest({ chart: dualChart, protocol, funding: fullDepthFunding }))
+    const dualResp = stage1Response({
+      supportPresent: 0.92,
+      supportBox: boxFor(dualChart, 19, 20),
+      resistancePresent: 0.95,
+      resistanceBox: boxFor(dualChart, 39, 39),
+      basePresent: 0.1,
+      baseBox: boxFor(dualChart, 10, 12),
+    })
+    const dualResolved = Result.getOrThrow(
+      resolveFundedChartAssessmentsFromBoxes(
+        { chart: dualChart, protocol, funding: fullDepthFunding, macro: neutralMacro },
+        dualPrep,
+        dualResp,
+      ),
+    )
+    const dualProps = Result.getOrThrow(
+      buildProposalsFromAssessments(
+        { chart: dualChart, protocol, funding: fullDepthFunding, macro: neutralMacro },
+        dualResolved.assessments,
+      ),
+    )
+    expect(dualProps.some((p) => p.source.setup === EntrySetup.SupportRecovery)).toBe(true)
+    expect(dualProps.some((p) => p.source.setup === ShortEntrySetup.ResistanceRejection)).toBe(true)
   })
 })
