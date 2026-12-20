@@ -18,7 +18,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from bayn_research.harness._storage import canonical
+from bayn_research.harness._storage import SHA256, canonical
+from bayn_research.harness.catalog import CATALOG, Split
 from bayn_research.harness.evaluator import (
     COST_BPS as HARNESS_RT_BPS,
 )
@@ -33,6 +34,8 @@ from bayn_research.intraday.dataset import session_date, verified_file
 
 __all__ = [
     "CORE_5M_SHA256",
+    "DEV_CATALOG_CADENCE",
+    "DEV_CATALOG_MAX_BARS",
     "DISCOVERY_END_DATE",
     "HARNESS_RT_BPS",
     "JEV_PRIMARY_SYMBOLS",
@@ -44,6 +47,8 @@ __all__ = [
     "OPEN_1M_SHA256",
     "PER_SIDE_STRESS_BPS",
     "PRE_FROZEN_ARMS",
+    "UNCONSTRAINED_DIAGNOSTIC_ARMS",
+    "V50_ELIGIBLE_ARMS",
     "V50_RISK_BUDGET_BPS",
     "VALIDATION_START_DATE",
     "ArmResult",
@@ -53,9 +58,11 @@ __all__ = [
     "evaluate_family_with_harness",
     "family_sha256",
     "load_dev_panel",
+    "load_synthetic_panel_for_test",
     "replay_arm",
     "run_arm_adversarial_stresses",
     "slice_panel",
+    "validate_selection_eligible_arm",
     "verify_strict_causality",
 ]
 
@@ -98,6 +105,17 @@ VALIDATION_START_DATE = "2021-07-01"
 OPEN_1M_SHA256 = "dc8808c0d27dedb99b2075a48f5936bfe5f6826328246034e667f3e9f9a3eb5b"
 CORE_5M_SHA256 = "83de6569fe6e8131f21df0b30dc28882e7fa337e6f0d6677af8597efa2fc2f42"
 
+# Authorized whole-object DEV panels registered in bayn_research.harness.catalog.CATALOG.
+DEV_CATALOG_CADENCE: dict[str, int] = {
+    "open-1m-2019-2022": 1,
+    "core-5m-2019-2022": 5,
+}
+DEV_CATALOG_MAX_BARS: dict[str, int] = {
+    "open-1m-2019-2022": 120,
+    "core-5m-2019-2022": 78,
+}
+_SEALED_CATALOG_SHA256S = frozenset(entry.sha256 for entry in CATALOG.values() if entry.sealed)
+
 PER_SIDE_STRESS_BPS: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 3.0, 5.0)
 ANNUAL_SESSIONS = 252
 
@@ -139,9 +157,154 @@ class ArmSpec:
     target_price_offset_bps: float | None = None
     benchmark_symbol: str = "QQQ"
     min_dollar_volume_usd: float = MIN_BAR_DOLLAR_VOLUME_USD
+    eligible_for_selection: bool = True
 
 
-PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
+def validate_selection_eligible_arm(arm: ArmSpec) -> None:
+    """Fail closed unless `arm` satisfies live v50 risk-parity, hold, and selection constraints."""
+    if not arm.eligible_for_selection:
+        raise ValueError(f"arm {arm.name!r} is marked diagnostic-only (not eligible for selection)")
+    if arm.risk_budget_bps is None or not (0.0 < arm.risk_budget_bps <= V50_RISK_BUDGET_BPS):
+        raise ValueError(
+            f"arm {arm.name!r} violates v50 risk budget: expected 0 < risk_budget_bps <= {V50_RISK_BUDGET_BPS}, "
+            f"got {arm.risk_budget_bps!r}"
+        )
+    if not (1 <= arm.max_hold_min <= MAX_HOLD_MINUTES) or not (1 <= arm.bar0_hold_min <= MAX_HOLD_MINUTES):
+        raise ValueError(
+            f"arm {arm.name!r} exceeds v50 max hold ({MAX_HOLD_MINUTES}m): "
+            f"bar0_hold_min={arm.bar0_hold_min}, max_hold_min={arm.max_hold_min}"
+        )
+
+
+# Selection-eligible v50-sized family: unchanged signals/thresholds/stops/holds, strictly 18bp portfolio stop risk.
+V50_ELIGIBLE_ARMS: tuple[ArmSpec, ...] = (
+    ArmSpec(
+        name="V50_M1_BAR0_100_15M",
+        panel="open-1m",
+        mode="bar0",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=15,
+        vwap_thr_bps=None,
+        stop_bps=250.0,
+        max_hold_min=15,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=1,
+        min_dec_bar=0,
+        max_dec_bar=0,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M1_BAR0_125_15M",
+        panel="open-1m",
+        mode="bar0",
+        bar0_thr_bps=125.0,
+        bar0_hold_min=15,
+        vwap_thr_bps=None,
+        stop_bps=250.0,
+        max_hold_min=15,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=1,
+        min_dec_bar=0,
+        max_dec_bar=0,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M1_BAR0_100_30M_S150",
+        panel="open-1m",
+        mode="bar0",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=30,
+        vwap_thr_bps=None,
+        stop_bps=150.0,
+        max_hold_min=30,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=1,
+        min_dec_bar=0,
+        max_dec_bar=0,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M2_IDIO_VWAP_150_1M",
+        panel="open-1m",
+        mode="idio_vwap",
+        bar0_thr_bps=None,
+        vwap_thr_bps=150.0,
+        stop_bps=250.0,
+        max_hold_min=45,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=4,
+        cooldown_min=15,
+        min_dec_bar=5,
+        max_dec_bar=74,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M2_IDIO_VWAP_200_1M",
+        panel="open-1m",
+        mode="idio_vwap",
+        bar0_thr_bps=None,
+        vwap_thr_bps=200.0,
+        stop_bps=250.0,
+        max_hold_min=45,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=4,
+        cooldown_min=15,
+        min_dec_bar=5,
+        max_dec_bar=74,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M2_IDIO_VWAP_200_1M_S150",
+        panel="open-1m",
+        mode="idio_vwap",
+        bar0_thr_bps=None,
+        vwap_thr_bps=200.0,
+        stop_bps=150.0,
+        max_hold_min=45,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=4,
+        cooldown_min=15,
+        min_dec_bar=5,
+        max_dec_bar=74,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M3_HYBRID_OPEN_1M",
+        panel="open-1m",
+        mode="hybrid",
+        bar0_thr_bps=100.0,
+        bar0_hold_min=15,
+        vwap_thr_bps=200.0,
+        stop_bps=250.0,
+        max_hold_min=45,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=4,
+        cooldown_min=15,
+        min_dec_bar=5,
+        max_dec_bar=74,
+        eligible_for_selection=True,
+    ),
+    ArmSpec(
+        name="V50_M4_IDIO_VWAP_200_5M",
+        panel="core-5m",
+        mode="idio_vwap",
+        bar0_thr_bps=None,
+        vwap_thr_bps=200.0,
+        stop_bps=250.0,
+        max_hold_min=45,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+        max_trades_day=6,
+        cooldown_min=15,
+        min_dec_bar=1,
+        max_dec_bar=None,
+        no_new_entry_last_min=60,
+        skip_early_closes=True,
+        eligible_for_selection=True,
+    ),
+)
+
+# Diagnostic-only unconstrained slot-cap arms (risk_budget_bps=None). NEVER eligible for selection or freeze.
+UNCONSTRAINED_DIAGNOSTIC_ARMS: tuple[ArmSpec, ...] = (
     ArmSpec(
         name="M1_BAR0_100_15M",
         panel="open-1m",
@@ -155,6 +318,7 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         max_trades_day=1,
         min_dec_bar=0,
         max_dec_bar=0,
+        eligible_for_selection=False,
     ),
     ArmSpec(
         name="M1_BAR0_125_15M",
@@ -169,20 +333,7 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         max_trades_day=1,
         min_dec_bar=0,
         max_dec_bar=0,
-    ),
-    ArmSpec(
-        name="M1_BAR0_100_30M_V50RISK",
-        panel="open-1m",
-        mode="bar0",
-        bar0_thr_bps=100.0,
-        bar0_hold_min=30,
-        vwap_thr_bps=None,
-        stop_bps=150.0,
-        max_hold_min=30,
-        risk_budget_bps=V50_RISK_BUDGET_BPS,
-        max_trades_day=1,
-        min_dec_bar=0,
-        max_dec_bar=0,
+        eligible_for_selection=False,
     ),
     ArmSpec(
         name="M2_IDIO_VWAP_150_1M",
@@ -197,6 +348,7 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         cooldown_min=15,
         min_dec_bar=5,
         max_dec_bar=74,
+        eligible_for_selection=False,
     ),
     ArmSpec(
         name="M2_IDIO_VWAP_200_1M",
@@ -211,20 +363,7 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         cooldown_min=15,
         min_dec_bar=5,
         max_dec_bar=74,
-    ),
-    ArmSpec(
-        name="M2_IDIO_VWAP_200_1M_V50RISK",
-        panel="open-1m",
-        mode="idio_vwap",
-        bar0_thr_bps=None,
-        vwap_thr_bps=200.0,
-        stop_bps=150.0,
-        max_hold_min=45,
-        risk_budget_bps=V50_RISK_BUDGET_BPS,
-        max_trades_day=4,
-        cooldown_min=15,
-        min_dec_bar=5,
-        max_dec_bar=74,
+        eligible_for_selection=False,
     ),
     ArmSpec(
         name="M3_HYBRID_OPEN_1M",
@@ -240,6 +379,7 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         cooldown_min=15,
         min_dec_bar=5,
         max_dec_bar=74,
+        eligible_for_selection=False,
     ),
     ArmSpec(
         name="M4_IDIO_VWAP_200_5M",
@@ -256,8 +396,11 @@ PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = (
         max_dec_bar=None,
         no_new_entry_last_min=60,
         skip_early_closes=True,
+        eligible_for_selection=False,
     ),
 )
+
+PRE_FROZEN_ARMS: tuple[ArmSpec, ...] = V50_ELIGIBLE_ARMS
 
 
 def family_sha256(arms: Sequence[ArmSpec] = PRE_FROZEN_ARMS) -> str:
@@ -330,15 +473,17 @@ def _mask_meta_pre_cutover(
     return masked
 
 
-def load_dev_panel(
+def _decode_verified_npz(
     path: str,
-    expected_sha256: str | None = None,
+    expected_sha256: str,
     *,
     bar_minutes: int,
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> DevPanel:
     """Verify SHA-256 before decoding a compact NPZ panel and mask META before 2022-06-09."""
+    if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
+        raise PermissionError("expected a pinned 64-character lowercase SHA-256 digest")
     if bar_minutes not in (1, 5):
         raise ValueError("bar_minutes must be 1 or 5")
     if start_date is not None:
@@ -418,6 +563,73 @@ def load_dev_panel(
     if start_date is not None or end_date is not None:
         return slice_panel(panel, start_date=start_date, end_date=end_date)
     return panel
+
+
+def load_dev_panel(
+    path: str,
+    catalog_name: str,
+    *,
+    expected_sha256: str | None = None,
+    bar_minutes: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> DevPanel:
+    """Enforce the registered DEV catalog BEFORE any disk I/O, then decode and mask META."""
+    if catalog_name not in CATALOG:
+        raise PermissionError(f"unregistered catalog object: {catalog_name}")
+    entry = CATALOG[catalog_name]
+    if entry.sealed or entry.splits != (Split.DEV,):
+        raise PermissionError(f"sealed or mixed-split catalog object refused: {catalog_name}")
+    if catalog_name not in DEV_CATALOG_CADENCE:
+        raise PermissionError(f"unsupported DEV catalog cadence: {catalog_name}")
+    expected_cadence = DEV_CATALOG_CADENCE[catalog_name]
+    if bar_minutes is not None and bar_minutes != expected_cadence:
+        raise ValueError(f"cadence mismatch for {catalog_name}: expected {expected_cadence}m, got {bar_minutes}m")
+    if expected_sha256 is not None and (not expected_sha256 or expected_sha256 != entry.sha256):
+        raise PermissionError(f"expected_sha256 does not match registered DEV catalog digest for {catalog_name}")
+
+    panel = _decode_verified_npz(
+        path,
+        entry.sha256,
+        bar_minutes=expected_cadence,
+        start_date=None,
+        end_date=None,
+    )
+    if panel.dates[0] < entry.start or panel.dates[-1] > entry.end:
+        raise ValueError(
+            f"panel date bounds [{panel.dates[0]}, {panel.dates[-1]}] exceed registered {catalog_name} "
+            f"[{entry.start}, {entry.end}]"
+        )
+    if panel.num_bars > DEV_CATALOG_MAX_BARS[catalog_name]:
+        raise ValueError(
+            f"panel bar count {panel.num_bars} exceeds registered {catalog_name} cap "
+            f"{DEV_CATALOG_MAX_BARS[catalog_name]}"
+        )
+    if start_date is not None or end_date is not None:
+        return slice_panel(panel, start_date=start_date, end_date=end_date)
+    return panel
+
+
+def load_synthetic_panel_for_test(
+    path: str,
+    expected_sha256: str,
+    *,
+    bar_minutes: int,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> DevPanel:
+    """Decode a SHA-pinned synthetic fixture for unit tests (refuses sealed catalog digests)."""
+    if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
+        raise PermissionError("synthetic fixture requires a valid 64-character lowercase SHA-256")
+    if expected_sha256 in _SEALED_CATALOG_SHA256S:
+        raise PermissionError("sealed catalog digest refused in synthetic test loader")
+    return _decode_verified_npz(
+        path,
+        expected_sha256,
+        bar_minutes=bar_minutes,
+        start_date=start_date,
+        end_date=end_date,
+    )
 
 
 def slice_panel(panel: DevPanel, *, start_date: str | None = None, end_date: str | None = None) -> DevPanel:
@@ -501,16 +713,19 @@ class ArmResult:
     entry_events: tuple[tuple[str, str, int, int, int, int, float, float], ...]
     skipped_early_closes: int
     unpriced_exit_count: int
+    unpriced_session_mask: np.ndarray
     complete_net_available: bool
     execution_gaps: dict[str, int]
     by_exit_reason: dict[str, int]
     by_symbol: dict[str, dict[str, float | int]]
-    by_year: dict[str, dict[str, float | int]]
+    by_year: dict[str, dict[str, float | int | None]]
     long_summary: dict[str, float | int]
     short_summary: dict[str, float | int]
-    tier_metrics: dict[str, dict[str, float | int | None]]
+    tier_metrics: dict[str, dict[str, float | int | bool | None]]
 
     def summary_dict(self, *, include_trades: bool = False) -> dict[str, Any]:
+        complete = self.complete_net_available
+        gross_total = float(self.daily_gross_usd.sum()) if complete else None
         out: dict[str, Any] = {
             "arm": asdict(self.arm),
             "sessions": len(self.dates),
@@ -521,12 +736,14 @@ class ArmResult:
             "active_sessions": int((self.daily_trades > 0).sum()),
             "skipped_early_closes": self.skipped_early_closes,
             "unpriced_exit_count": self.unpriced_exit_count,
-            "complete_net_available": self.complete_net_available,
-            "total_gross_usd": round(float(self.daily_gross_usd.sum()), 4),
+            "complete_net_available": complete,
+            "total_gross_usd": None if gross_total is None else round(gross_total, 4),
             "total_fees_usd_2026_proxy": round(float(self.daily_fees_usd.sum()), 4),
             "total_fees_usd_taf2023_sens": round(float(self.daily_fees_taf2023_usd.sum()), 4),
             "total_turnover_usd": round(float(self.daily_turnover_usd.sum()), 2),
-            "gross_bps_per_rt": _safe_bps(float(self.daily_gross_usd.sum()), float(self.daily_turnover_usd.sum())),
+            "gross_bps_per_rt": None
+            if gross_total is None
+            else _safe_bps(gross_total, float(self.daily_turnover_usd.sum())),
             "tier_metrics_per_side_bp": self.tier_metrics,
             "long_summary": self.long_summary,
             "short_summary": self.short_summary,
@@ -560,7 +777,36 @@ def _compute_cvar(sorted_losses_desc: np.ndarray, confidence_pct: int) -> float:
     return (head + frac) / tail_mass
 
 
-def _tier_summary(net_usd: np.ndarray, turnover_usd: np.ndarray, nav_usd: float) -> dict[str, float | int | None]:
+def _unavailable_tier_summary(unpriced_exit_count: int) -> dict[str, float | int | bool | None]:
+    return {
+        "complete_net_available": False,
+        "unpriced_exit_count": unpriced_exit_count,
+        "total_net_usd": None,
+        "mean_daily_net_usd": None,
+        "net_bps_per_rt": None,
+        "days_ge_500": None,
+        "pct_days_ge_500": None,
+        "days_gt_1000": None,
+        "pct_days_gt_1000": None,
+        "sharpe": None,
+        "sortino": None,
+        "max_drawdown_usd": None,
+        "max_drawdown_pct": None,
+        "cvar_95_usd": None,
+        "cvar_99_usd": None,
+        "worst_1d_usd": None,
+        "worst_5d_usd": None,
+        "best_1d_usd": None,
+        "top5_day_share": None,
+        "leave_top5_out_net_usd": None,
+    }
+
+
+def _tier_summary(
+    net_usd: np.ndarray, turnover_usd: np.ndarray, nav_usd: float, *, unpriced_exit_count: int = 0
+) -> dict[str, float | int | bool | None]:
+    if unpriced_exit_count > 0 or not bool(np.isfinite(net_usd).all()):
+        return _unavailable_tier_summary(unpriced_exit_count)
     n = net_usd.size
     eq = np.concatenate(([0.0], np.cumsum(net_usd)))
     peaks = np.maximum.accumulate(eq)
@@ -587,6 +833,8 @@ def _tier_summary(net_usd: np.ndarray, turnover_usd: np.ndarray, nav_usd: float)
     gt_1000 = int((net_usd > 1000.0).sum())
 
     return {
+        "complete_net_available": True,
+        "unpriced_exit_count": 0,
         "total_net_usd": round(total, 2),
         "mean_daily_net_usd": round(mean_usd, 4),
         "net_bps_per_rt": _safe_bps(total, float(turnover_usd.sum())),
@@ -692,7 +940,6 @@ def _replay_session_bars(
     unpriced = 0
     sell_notional = 0.0
     total_shares_both_legs = 0.0
-    taf2023_sell_shares = 0.0
     taf2023_fee = 0.0
 
     pos: dict[str, Any] | None = None
@@ -710,8 +957,10 @@ def _replay_session_bars(
                 cum_pv[si] += wb * vb
                 cum_v[si] += vb
 
-        # 1. Manage open position on bar b
+        # 1. Manage open position on bar b (never before delayed entry_bar fills)
         if pos is not None:
+            if b < pos["entry_bar"]:
+                continue
             si = pos["si"]
             side = pos["side"]
             o_b, h_b, l_b, c_b = opens[si, b], highs[si, b], lows[si, b], closes[si, b]
@@ -720,6 +969,16 @@ def _replay_session_bars(
             )
             if not bar_ok:
                 if b >= last_exit_bar:
+                    # Retain entry-leg turnover and fees so the unpriced trade is never treated as zero-cost.
+                    sh = pos["shares"]
+                    en_px = pos["entry_px"]
+                    total_shares_both_legs += float(sh)
+                    if side == -1:
+                        sell_notional += sh * en_px
+                        taf2023_fee += min(
+                            _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
+                            TAF_2023_MAX_PER_ORDER_USD,
+                        )
                     gaps["unpriced_missing_exit"] += 1
                     unpriced += 1
                     pos = None
@@ -765,6 +1024,8 @@ def _replay_session_bars(
                         ex_px, reason = targ, "TARGET"
 
             if ex_px is not None and reason is not None:
+                if b < pos["entry_bar"]:
+                    raise RuntimeError(f"exit before entry: entry_bar={pos['entry_bar']} exit_bar={b}")
                 sh = pos["shares"]
                 en_px = pos["entry_px"]
                 gross = side * sh * (ex_px - en_px)
@@ -772,9 +1033,8 @@ def _replay_session_bars(
                 sell_not = sh * (ex_px if side == 1 else en_px)
                 sell_notional += sell_not
                 total_shares_both_legs += 2.0 * sh
-                taf2023_sell_shares = float(sh)
                 taf2023_fee += min(
-                    _ceil_cent(taf2023_sell_shares * TAF_2023_SELL_PER_SHARE_USD),
+                    _ceil_cent(float(sh) * TAF_2023_SELL_PER_SHARE_USD),
                     TAF_2023_MAX_PER_ORDER_USD,
                 )
                 trades.append(
@@ -1005,6 +1265,7 @@ def replay_arm(
     fill_list: list[int] = []
     agg_gaps: dict[str, int] = {}
     exit_counts: dict[str, int] = {}
+    unpriced_session_mask = np.zeros(t_count, dtype=bool)
     skipped_early = 0
     unpriced_total = 0
 
@@ -1041,6 +1302,14 @@ def replay_arm(
         )
 
         unpriced_total += day_unpriced
+        if day_unpriced > 0:
+            unpriced_session_mask[t] = True
+            for ev in day_entries:
+                # Account for entry-leg notional on unpriced trade if not already in completed trades
+                if not any(
+                    tr.symbol == ev[1] and tr.entry_bar == ev[5] and tr.decision_bar == ev[4] for tr in day_trades
+                ):
+                    daily_turn[t] += ev[3] * ev[6]
         for k, v in day_gaps.items():
             agg_gaps[k] = agg_gaps.get(k, 0) + v
         for tr in day_trades:
@@ -1059,11 +1328,17 @@ def replay_arm(
             dec_list.append(d_ns)
             fill_list.append(f_ns)
 
+    if unpriced_total > 0:
+        daily_gross[unpriced_session_mask] = np.nan
+
     daily_net_by_side = {bp: daily_gross - daily_fees - daily_turn * (bp / 1e4) for bp in PER_SIDE_STRESS_BPS}
     daily_decimal_net_rt = {
         rt_bp: (daily_gross - daily_fees - daily_turn * (rt_bp / 20_000.0)) / nav_usd for rt_bp in HARNESS_RT_BPS
     }
-    tier_metrics = {f"{bp:g}": _tier_summary(daily_net_by_side[bp], daily_turn, nav_usd) for bp in PER_SIDE_STRESS_BPS}
+    tier_metrics = {
+        f"{bp:g}": _tier_summary(daily_net_by_side[bp], daily_turn, nav_usd, unpriced_exit_count=unpriced_total)
+        for bp in PER_SIDE_STRESS_BPS
+    }
 
     by_symbol: dict[str, dict[str, float | int]] = {}
     for sym in sorted({tr.symbol for tr in all_trades}):
@@ -1080,21 +1355,22 @@ def replay_arm(
         }
 
     years = sorted({d[:4] for d in panel.dates})
-    by_year: dict[str, dict[str, float | int]] = {}
+    by_year: dict[str, dict[str, float | int | None]] = {}
     for yr in years:
         ymask = np.asarray([d.startswith(yr) for d in panel.dates], dtype=bool)
+        yr_incomplete = bool(unpriced_session_mask[ymask].any())
         yr_net1 = daily_net_by_side[1.0][ymask]
         yr_net2 = daily_net_by_side[2.0][ymask]
         yr_net5 = daily_net_by_side[5.0][ymask]
         by_year[yr] = {
             "sessions": int(ymask.sum()),
             "trades": int(daily_trades[ymask].sum()),
-            "gross_usd": round(float(daily_gross[ymask].sum()), 2),
-            "mean_daily_net_1bp_usd": round(float(yr_net1.mean()), 4),
-            "mean_daily_net_2bp_usd": round(float(yr_net2.mean()), 4),
-            "mean_daily_net_5bp_usd": round(float(yr_net5.mean()), 4),
-            "days_ge_500_1bp": int((yr_net1 >= 500.0).sum()),
-            "days_gt_1000_1bp": int((yr_net1 > 1000.0).sum()),
+            "gross_usd": None if yr_incomplete else round(float(daily_gross[ymask].sum()), 2),
+            "mean_daily_net_1bp_usd": None if yr_incomplete else round(float(yr_net1.mean()), 4),
+            "mean_daily_net_2bp_usd": None if yr_incomplete else round(float(yr_net2.mean()), 4),
+            "mean_daily_net_5bp_usd": None if yr_incomplete else round(float(yr_net5.mean()), 4),
+            "days_ge_500_1bp": None if yr_incomplete else int((yr_net1 >= 500.0).sum()),
+            "days_gt_1000_1bp": None if yr_incomplete else int((yr_net1 > 1000.0).sum()),
         }
 
     return ArmResult(
@@ -1112,11 +1388,12 @@ def replay_arm(
         observed_at_ns=np.asarray(obs_list, dtype=np.int64),
         decided_at_ns=np.asarray(dec_list, dtype=np.int64),
         filled_at_ns=np.asarray(fill_list, dtype=np.int64),
-        peak_active_symbols=1 if len(all_trades) > 0 else 0,
+        peak_active_symbols=1 if len(all_trades) > 0 or unpriced_total > 0 else 0,
         trades=tuple(all_trades),
         entry_events=tuple(all_entry_events),
         skipped_early_closes=skipped_early,
         unpriced_exit_count=unpriced_total,
+        unpriced_session_mask=unpriced_session_mask,
         complete_net_available=unpriced_total == 0,
         execution_gaps=agg_gaps,
         by_exit_reason=exit_counts,
@@ -1372,6 +1649,14 @@ def evaluate_family_with_harness(
         raise ValueError("require at least one arm result")
     if benchmark_panel.dates != dates:
         raise ValueError("benchmark_panel dates must match candidate dates identically")
+    for res in arm_results:
+        if not res.complete_net_available or res.unpriced_exit_count > 0:
+            raise ValueError(
+                f"cannot run complete-return inference on arm {res.arm.name!r} "
+                f"with {res.unpriced_exit_count} unpriced exit(s)"
+            )
+        if any(not bool(np.isfinite(res.daily_decimal_net_rt[bp]).all()) for bp in HARNESS_RT_BPS):
+            raise ValueError(f"cannot run complete-return inference on arm {res.arm.name!r} with non-finite returns")
 
     names = tuple(r.arm.name for r in arm_results)
     cand_net = {

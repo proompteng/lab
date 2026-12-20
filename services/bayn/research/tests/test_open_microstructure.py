@@ -1,4 +1,4 @@
-"""Deterministic unit and integration tests for opening-microstructure replay & study."""
+"""Deterministic unit and regression tests for v50-sized opening-microstructure replay & study."""
 
 from __future__ import annotations
 
@@ -12,20 +12,25 @@ import pytest
 
 from bayn_research.intraday.open_microstructure import (
     HARNESS_RT_BPS,
+    MAX_HOLD_MINUTES,
     MAX_SLOT_WEIGHT,
     NAV_USD,
-    PRE_FROZEN_ARMS,
+    OPEN_1M_SHA256,
+    UNCONSTRAINED_DIAGNOSTIC_ARMS,
+    V50_ELIGIBLE_ARMS,
     V50_RISK_BUDGET_BPS,
     ArmSpec,
     DevPanel,
     compute_opportunity_ceiling,
     evaluate_family_with_harness,
     load_dev_panel,
+    load_synthetic_panel_for_test,
     replay_arm,
     run_arm_adversarial_stresses,
+    validate_selection_eligible_arm,
     verify_strict_causality,
 )
-from bayn_research.intraday.open_microstructure_study import main as study_main
+from bayn_research.intraday.open_microstructure_study import _select_discovery_winner, run_study
 
 
 def _write_npz(
@@ -83,7 +88,73 @@ def _make_panel(
     )
 
 
-def test_load_dev_panel_verifies_sha256_and_masks_meta_before_cutover(tmp_path: Path) -> None:
+def _synthetic_year_files(tmp_path: Path) -> tuple[str, str, dict[str, str]]:
+    sessions = list(xcals.get_calendar("XNYS").sessions_in_range("2021-01-04", "2021-12-31").strftime("%Y-%m-%d"))
+    t = len(sessions)
+    syms = ["NVDA", "TSLA", "META", "QQQ", "SPY"]
+    open_px = np.full((t, 5), 100.0, dtype=np.float32)
+    px_1m = np.full((t, 5, 120, 5), 100.0, dtype=np.float64)
+    vol_1m = np.full((t, 5, 120), 20_000.0, dtype=np.float64)
+    px_5m = np.full((t, 5, 78, 5), 100.0, dtype=np.float64)
+    vol_5m = np.full((t, 5, 78), 20_000.0, dtype=np.float64)
+
+    for i in range(t):
+        end_px = 100.0 * (1.0 + (0.0015 if i % 2 == 0 else -0.0015))
+        px_5m[i, 3, -1, :] = end_px
+        px_5m[i, 4, -1, :] = end_px * 1.0002
+        if i % 5 == 0:
+            px_1m[i, 0, 0, :] = [100.0, 100.2, 98.2, 98.5, 99.0]
+            px_1m[i, 0, 1:40, :] = [98.5, 100.0, 98.4, 99.5, 99.2]
+            px_5m[i, 1, 2:10, :] = [97.5, 97.8, 97.2, 97.5, 97.5]
+            px_5m[i, 1, 10:25, :] = [97.6, 99.2, 97.5, 99.0, 98.5]
+
+    p1 = tmp_path / "open1m.npz"
+    p5 = tmp_path / "core5m.npz"
+    h1 = _write_npz(p1, sessions, syms, np.full(t, 120, dtype=np.int16), open_px, px_1m, vol_1m)
+    h5 = _write_npz(
+        p5, sessions, syms, np.full(t, 78, dtype=np.int16), open_px, px_5m, vol_5m, include_prev_close=False
+    )
+    return str(p1), str(p5), {"open-1m-2019-2022": h1, "core-5m-2019-2022": h5}
+
+
+def test_load_dev_panel_enforces_registered_dev_catalog(tmp_path: Path) -> None:
+    dummy = tmp_path / "missing.npz"
+    # Unknown, sealed holdout, and mixed-boundary objects must fail closed before any disk I/O
+    with pytest.raises(PermissionError, match="unregistered"):
+        load_dev_panel(str(dummy), "unknown-panel")
+    for sealed_name in (
+        "core-5m-2026",
+        "open-1m-2017-2018",
+        "core-5m-2023-2025",
+        "open-1m-2023-2025",
+        "fresh-5m-2019-2024",
+    ):
+        with pytest.raises(PermissionError, match="sealed or mixed-split"):
+            load_dev_panel(str(dummy), sealed_name)
+    # Cadence mismatch and empty/arbitrary digest overrides must fail closed
+    with pytest.raises(ValueError, match="cadence mismatch"):
+        load_dev_panel(str(dummy), "open-1m-2019-2022", bar_minutes=5)
+    with pytest.raises(PermissionError, match="expected_sha256"):
+        load_dev_panel(str(dummy), "open-1m-2019-2022", expected_sha256="")
+    with pytest.raises(PermissionError, match="expected_sha256"):
+        load_dev_panel(str(dummy), "open-1m-2019-2022", expected_sha256="a" * 64)
+
+    # Tampered bytes under valid catalog name/hash must raise SHA-256 mismatch
+    tampered = tmp_path / "tampered.npz"
+    tampered.write_bytes(b"not-the-real-dev-panel")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_dev_panel(str(tampered), "open-1m-2019-2022", expected_sha256=OPEN_1M_SHA256)
+
+    # Synthetic loader rejects empty/invalid digest and sealed catalog digests
+    with pytest.raises(PermissionError, match="valid 64-character"):
+        load_synthetic_panel_for_test(str(dummy), "", bar_minutes=1)
+    with pytest.raises(PermissionError, match="sealed catalog digest"):
+        load_synthetic_panel_for_test(
+            str(dummy), "1b026af824800711a6fdcfc939b9edb2db5dca31cdefce24d1be2c9594e82d25", bar_minutes=5
+        )
+
+
+def test_load_synthetic_panel_masks_meta_before_cutover_and_checks_max_bars(tmp_path: Path) -> None:
     dates = ["2022-06-08", "2022-06-09"]
     symbols = ["NVDA", "META", "QQQ"]
     max_bars = np.array([10, 10], dtype=np.int16)
@@ -94,10 +165,7 @@ def test_load_dev_panel_verifies_sha256_and_masks_meta_before_cutover(tmp_path: 
     npz_path = tmp_path / "sample.npz"
     digest = _write_npz(npz_path, dates, symbols, max_bars, open_px, prices, volume)
 
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_dev_panel(str(npz_path), "f" * 64, bar_minutes=1)
-
-    panel = load_dev_panel(str(npz_path), digest, bar_minutes=1)
+    panel = load_synthetic_panel_for_test(str(npz_path), digest, bar_minutes=1)
     assert panel.meta_masked_sessions == 1
     assert not bool(panel.eligible_mask[0, 1])
     assert np.isnan(panel.open_px[0, 1])
@@ -106,11 +174,73 @@ def test_load_dev_panel_verifies_sha256_and_masks_meta_before_cutover(tmp_path: 
     assert bool(panel.eligible_mask[1, 1])
     assert np.isfinite(panel.open_px[1, 1])
 
-    # Reject finite bar at or beyond max_bars
     bad_path = tmp_path / "bad.npz"
     bad_digest = _write_npz(bad_path, dates, symbols, np.array([8, 10], dtype=np.int16), open_px, prices, volume)
     with pytest.raises(ValueError, match="finite price at or beyond max_bars"):
-        load_dev_panel(str(bad_path), bad_digest, bar_minutes=1)
+        load_synthetic_panel_for_test(str(bad_path), bad_digest, bar_minutes=1)
+
+
+def test_v50_selection_rejects_unconstrained_and_overhold_arms() -> None:
+    for arm in V50_ELIGIBLE_ARMS:
+        validate_selection_eligible_arm(arm)
+        assert arm.risk_budget_bps == V50_RISK_BUDGET_BPS
+        assert arm.max_hold_min <= MAX_HOLD_MINUTES
+        assert arm.bar0_hold_min <= MAX_HOLD_MINUTES
+        assert arm.eligible_for_selection is True
+
+    for diag in UNCONSTRAINED_DIAGNOSTIC_ARMS:
+        assert diag.eligible_for_selection is False
+        assert diag.risk_budget_bps is None
+        with pytest.raises(ValueError, match="diagnostic-only"):
+            validate_selection_eligible_arm(diag)
+
+    sneaky_unconstrained = ArmSpec(
+        name="SNEAKY_NONE", panel="open-1m", mode="bar0", bar0_thr_bps=125.0, risk_budget_bps=None
+    )
+    with pytest.raises(ValueError, match="v50 risk budget"):
+        validate_selection_eligible_arm(sneaky_unconstrained)
+
+    over_hold = ArmSpec(
+        name="OVER_HOLD", panel="open-1m", mode="bar0", bar0_thr_bps=125.0, risk_budget_bps=18.0, max_hold_min=60
+    )
+    with pytest.raises(ValueError, match="max hold"):
+        validate_selection_eligible_arm(over_hold)
+
+    panel = _make_panel(("2022-06-10",), ("NVDA", "QQQ"), num_bars=25, bar_minutes=1)
+    bad_res = replay_arm(panel, sneaky_unconstrained)
+    with pytest.raises(ValueError, match="v50 risk budget"):
+        _select_discovery_winner(
+            {"SNEAKY_NONE": bad_res}, {"SNEAKY_NONE": run_arm_adversarial_stresses(panel, sneaky_unconstrained)}
+        )
+
+
+def test_delayed_fill_does_not_manage_position_before_entry_bar() -> None:
+    # Regression test for Codex P1 #4990624468:
+    # Decision at bar 0 with extra_delay_bars=1 enters at bar 2. Bar 1 crashes below stop,
+    # bar 2..15 recover. Bar 1 MUST NOT trigger a stop exit before entry_bar=2.
+    panel = _make_panel(("2022-06-10",), ("NVDA", "QQQ"), num_bars=25, bar_minutes=1)
+    panel.ohlcvw[0, 0, 0, :] = [100.0, 100.2, 98.0, 98.5, 99.0]  # LONG fade signal
+    panel.ohlcvw[0, 0, 1, :] = [98.5, 98.6, 90.0, 98.4, 95.0]  # intervening crash BEFORE fill
+    panel.ohlcvw[0, 0, 2:17, :] = [98.5, 99.5, 98.3, 99.2, 98.9]  # actual entry at 98.5, holds cleanly
+    panel.ohlcvw[0, 0, 17:20, :] = [99.2, 99.6, 99.0, 99.4, 99.3]  # TIME exit at bar 17 open = 99.2
+
+    arm = ArmSpec(
+        name="DELAY_CHECK",
+        panel="open-1m",
+        mode="bar0",
+        bar0_thr_bps=100.0,
+        stop_bps=100.0,
+        max_hold_min=10,
+        risk_budget_bps=V50_RISK_BUDGET_BPS,
+    )
+    res = replay_arm(panel, arm, extra_delay_bars=1)
+    assert len(res.trades) == 1
+    tr = res.trades[0]
+    assert tr.decision_bar == 0
+    assert tr.entry_bar == 2
+    assert tr.exit_bar >= tr.entry_bar
+    assert tr.exit_reason == "TIME"
+    assert tr.gross_usd > 0.0
 
 
 def test_bar0_and_idio_vwap_strict_causality_and_future_dropout() -> None:
@@ -118,13 +248,14 @@ def test_bar0_and_idio_vwap_strict_causality_and_future_dropout() -> None:
     symbols = ("NVDA", "TSLA", "QQQ")
     panel = _make_panel(dates, symbols, num_bars=40, bar_minutes=1)
 
-    # Inject bar-0 spike up on NVDA day 0 -> short fade; and bar-6 dislocation down on TSLA day 1 -> long fade
     panel.ohlcvw[0, 0, 0, :] = [100.0, 102.0, 99.9, 101.8, 101.0]
     panel.ohlcvw[0, 0, 1:20, :] = [101.7, 101.8, 100.2, 100.5, 100.8]
     panel.ohlcvw[1, 1, 6, :] = [97.0, 97.5, 96.8, 97.2, 97.1]
     panel.ohlcvw[1, 1, 7:30, :] = [97.3, 99.0, 97.2, 98.8, 98.4]
 
-    arm_bar0 = ArmSpec(name="TEST_BAR0", panel="open-1m", mode="bar0", bar0_thr_bps=100.0, max_hold_min=15)
+    arm_bar0 = ArmSpec(
+        name="TEST_BAR0", panel="open-1m", mode="bar0", bar0_thr_bps=100.0, max_hold_min=15, risk_budget_bps=18.0
+    )
     arm_vwap = ArmSpec(
         name="TEST_VWAP",
         panel="open-1m",
@@ -133,6 +264,7 @@ def test_bar0_and_idio_vwap_strict_causality_and_future_dropout() -> None:
         max_hold_min=20,
         min_dec_bar=5,
         max_dec_bar=20,
+        risk_budget_bps=18.0,
     )
 
     c1 = verify_strict_causality(panel, arm_bar0, sample_cuts=[(0, 1), (1, 10)])
@@ -148,13 +280,12 @@ def test_bar0_and_idio_vwap_strict_causality_and_future_dropout() -> None:
     assert r2.trades[0].side == 1 and r2.trades[0].symbol == "TSLA"
 
 
-def test_adverse_first_stop_gap_and_unpriced_exit_handling() -> None:
+def test_adverse_first_stop_gap_and_unpriced_exit_excluded_from_inference() -> None:
     symbols = ("NVDA", "QQQ")
-    # 1. Gap-through-stop on bar 2 exits at worse open (GAP_STOP)
     p_gap = _make_panel(("2022-06-10",), symbols, num_bars=25, bar_minutes=1)
-    p_gap.ohlcvw[0, 0, 0, :] = [100.0, 100.1, 98.0, 98.5, 99.0]  # LONG fade
-    p_gap.ohlcvw[0, 0, 1, :] = [98.5, 98.8, 98.2, 98.6, 98.5]  # entry bar
-    p_gap.ohlcvw[0, 0, 2, :] = [96.0, 99.5, 95.8, 99.0, 97.5]  # opens below stop 97.515 -> GAP_STOP at 96.0
+    p_gap.ohlcvw[0, 0, 0, :] = [100.0, 100.1, 98.0, 98.5, 99.0]
+    p_gap.ohlcvw[0, 0, 1, :] = [98.5, 98.8, 98.2, 98.6, 98.5]
+    p_gap.ohlcvw[0, 0, 2, :] = [96.0, 99.5, 95.8, 99.0, 97.5]
     arm = ArmSpec(
         name="TEST_STOP",
         panel="open-1m",
@@ -163,22 +294,22 @@ def test_adverse_first_stop_gap_and_unpriced_exit_handling() -> None:
         stop_bps=100.0,
         max_hold_min=15,
         target_price_offset_bps=50.0,
+        risk_budget_bps=18.0,
     )
     res_gap = replay_arm(p_gap, arm)
     assert res_gap.trades[0].exit_reason == "GAP_STOP"
     assert res_gap.trades[0].exit_px == pytest.approx(96.0)
     assert res_gap.execution_gaps["gap_stop_exits"] == 1
 
-    # 2. Same-bar stop + target collision on bar 2 -> STOP wins (and entry-bar target suppressed)
     p_col = _make_panel(("2022-06-10",), symbols, num_bars=25, bar_minutes=1)
     p_col.ohlcvw[0, 0, 0, :] = [100.0, 100.1, 98.0, 98.5, 99.0]
-    p_col.ohlcvw[0, 0, 1, :] = [98.5, 105.0, 98.2, 98.6, 98.5]  # favorable high on entry bar ignored
-    p_col.ohlcvw[0, 0, 2, :] = [98.5, 102.0, 97.0, 99.0, 98.5]  # hits both stop & target -> STOP wins
+    p_col.ohlcvw[0, 0, 1, :] = [98.5, 105.0, 98.2, 98.6, 98.5]
+    p_col.ohlcvw[0, 0, 2, :] = [98.5, 102.0, 97.0, 99.0, 98.5]
     res_col = replay_arm(p_col, arm)
     assert res_col.trades[0].exit_reason == "STOP"
     assert res_col.execution_gaps["same_bar_stop_target_collision"] == 1
 
-    # 3. Missing final bar exit sets complete_net_available=False (never silently scored as 0)
+    # Regression test for Codex P2 #4990624471: unpriced exit yields NaN/None and fails harness inference
     p_unp = _make_panel(("2022-06-10",), symbols, num_bars=10, bar_minutes=1)
     p_unp.ohlcvw[0, 0, 0, :] = [100.0, 100.1, 98.0, 98.5, 99.0]
     p_unp.ohlcvw[0, 0, 1:9, :] = [98.5, 98.8, 98.2, 98.6, 98.5]
@@ -186,6 +317,13 @@ def test_adverse_first_stop_gap_and_unpriced_exit_handling() -> None:
     res_unp = replay_arm(p_unp, arm)
     assert res_unp.unpriced_exit_count == 1
     assert res_unp.complete_net_available is False
+    assert np.isnan(res_unp.daily_net_by_side_bp[1.0][0])
+    assert res_unp.daily_turnover_usd[0] > 0.0
+    assert res_unp.tier_metrics["1"]["total_net_usd"] is None
+    assert res_unp.tier_metrics["1"]["sharpe"] is None
+    assert res_unp.summary_dict()["total_gross_usd"] is None
+    with pytest.raises(ValueError, match="unpriced exit"):
+        evaluate_family_with_harness(p_unp.dates, [res_unp], p_unp, n_eff=2, groups=2, purge=0, embargo=0)
 
 
 def test_v50_risk_parity_vs_full_slot_sizing_and_fees() -> None:
@@ -201,6 +339,7 @@ def test_v50_risk_parity_vs_full_slot_sizing_and_fees() -> None:
         stop_bps=150.0,
         max_hold_min=15,
         risk_budget_bps=None,
+        eligible_for_selection=False,
     )
     v50_arm = ArmSpec(
         name="V50_RISK",
@@ -221,25 +360,20 @@ def test_v50_risk_parity_vs_full_slot_sizing_and_fees() -> None:
     assert r_full.trades[0].shares == expected_full_sh
     assert r_v50.trades[0].shares == expected_v50_sh
     assert r_v50.trades[0].shares < r_full.trades[0].shares
-    # Session ceiling fees must be strictly positive (SEC ceil $0.01 + CAT ceil $0.01)
     assert r_full.daily_fees_usd[0] >= 0.02
     assert r_full.daily_fees_taf2023_usd[0] >= r_full.daily_fees_usd[0]
 
 
 def test_opportunity_ceiling_dp_exactness() -> None:
     panel = _make_panel(("2022-06-10",), ("NVDA", "QQQ"), num_bars=25, bar_minutes=1, base_price=100.0)
-    # Two clean strictly monotonic non-overlapping moves separated by >10 bars:
-    # bar 0..4 = 100.0, bar 5..18 = 102.0 (+2.0%), bar 19..24 = 105.06 (+3.0% from 102.0)
     panel.ohlcvw[0, 0, 0:5, 0] = 100.0
     panel.ohlcvw[0, 0, 5:19, 0] = 102.0
     panel.ohlcvw[0, 0, 19:, 0] = 105.06
 
     oc = compute_opportunity_ceiling(panel, nav_usd=100_000.0, max_weight=0.20, max_hold_minutes=10, rt_bps=2.0)
     slot = 20_000.0
-    # Single best 10-bar trade is +3% (102 -> 105.06 => $600 gross, -$4 at 2bp RT = $596 net)
     assert oc["single_trade_0bp_gross"]["max_usd"] == pytest.approx(slot * 0.03, rel=1e-4)
     assert oc["single_trade_net"]["max_usd"] == pytest.approx(slot * (0.03 - 0.0002), rel=1e-4)
-    # 2 non-overlapping 10-bar trades: +2% + +3% = 5% gross less 4bp = $992 net
     assert oc["two_trade_nonoverlap_net"]["max_usd"] == pytest.approx(slot * (0.05 - 0.0004), rel=1e-4)
     assert oc["single_trade_0bp_gross"]["days_ge_500"] == 1
     assert oc["diagnostic_only"] is True and oc["tradable_evidence"] is False
@@ -250,7 +384,6 @@ def test_harness_evaluator_and_adversarial_integration() -> None:
     rng = np.random.default_rng(7)
     panel = _make_panel(sessions, ("NVDA", "TSLA", "QQQ"), num_bars=30, bar_minutes=1)
     for t in range(len(sessions)):
-        # Give QQQ realistic small intraday variation so vol-matching in harness is non-degenerate
         q_end = 100.0 * (1.0 + (0.001 if t % 2 == 0 else -0.001))
         panel.ohlcvw[t, 2, -1, :] = q_end
         if t % 3 == 0:
@@ -266,8 +399,8 @@ def test_harness_evaluator_and_adversarial_integration() -> None:
             panel.ohlcvw[t, 0, 1:20, :] = rebound
 
     arms = (
-        ArmSpec(name="A1", panel="open-1m", mode="bar0", bar0_thr_bps=100.0, max_hold_min=15),
-        ArmSpec(name="A2", panel="open-1m", mode="bar0", bar0_thr_bps=125.0, max_hold_min=10),
+        ArmSpec(name="A1", panel="open-1m", mode="bar0", bar0_thr_bps=100.0, max_hold_min=15, risk_budget_bps=18.0),
+        ArmSpec(name="A2", panel="open-1m", mode="bar0", bar0_thr_bps=125.0, max_hold_min=10, risk_budget_bps=18.0),
     )
     results = [replay_arm(panel, a) for a in arms]
     h = evaluate_family_with_harness(sessions, results, panel, n_eff=8, seed=7, groups=6, purge=1, embargo=1)
@@ -296,64 +429,84 @@ def test_harness_evaluator_and_adversarial_integration() -> None:
         assert key in stresses
 
 
-def test_cli_study_runner_end_to_end(tmp_path: Path) -> None:
-    sessions = list(xcals.get_calendar("XNYS").sessions_in_range("2021-01-04", "2021-12-31").strftime("%Y-%m-%d"))
-    t = len(sessions)
-    syms_1m = ["NVDA", "TSLA", "META", "QQQ", "SPY"]
-    syms_5m = ["NVDA", "TSLA", "META", "QQQ", "SPY"]
-    open_px = np.full((t, 5), 100.0, dtype=np.float32)
-    px_1m = np.full((t, 5, 120, 5), 100.0, dtype=np.float64)
-    vol_1m = np.full((t, 5, 120), 20_000.0, dtype=np.float64)
-    px_5m = np.full((t, 5, 78, 5), 100.0, dtype=np.float64)
-    vol_5m = np.full((t, 5, 78), 20_000.0, dtype=np.float64)
+def test_run_study_rejects_overlapping_dates_and_enforces_immutable_freeze(tmp_path: Path) -> None:
+    p1, p5, digests = _synthetic_year_files(tmp_path)
 
-    # Inject deterministic signals in both Discovery and Validation + non-constant SPY/QQQ closes
-    for i in range(t):
-        end_px = 100.0 * (1.0 + (0.0015 if i % 2 == 0 else -0.0015))
-        px_5m[i, 3, -1, :] = end_px  # QQQ
-        px_5m[i, 4, -1, :] = end_px * 1.0002  # SPY
-        if i % 5 == 0:
-            px_1m[i, 0, 0, :] = [100.0, 100.2, 98.2, 98.5, 99.0]
-            px_1m[i, 0, 1:40, :] = [98.5, 100.0, 98.4, 99.5, 99.2]
-            px_5m[i, 1, 2:10, :] = [97.5, 97.8, 97.2, 97.5, 97.5]
-            px_5m[i, 1, 10:25, :] = [97.6, 99.2, 97.5, 99.0, 98.5]
-
-    p1 = tmp_path / "open1m.npz"
-    p5 = tmp_path / "core5m.npz"
-    h1 = _write_npz(p1, sessions, syms_1m, np.full(t, 120, dtype=np.int16), open_px, px_1m, vol_1m)
-    h5 = _write_npz(
-        p5, sessions, syms_5m, np.full(t, 78, dtype=np.int16), open_px, px_5m, vol_5m, include_prev_close=False
-    )
+    def synth_loader(path: str, catalog_name: str) -> DevPanel:
+        cadence = 1 if catalog_name == "open-1m-2019-2022" else 5
+        return load_synthetic_panel_for_test(path, digests[catalog_name], bar_minutes=cadence)
 
     out_dir = tmp_path / "out"
-    rc = study_main(
-        [
-            "--open-1m",
-            str(p1),
-            "--open-1m-sha256",
-            h1,
-            "--core-5m",
-            str(p5),
-            "--core-5m-sha256",
-            h5,
-            "--out-dir",
-            str(out_dir),
-            "--discovery-end",
-            "2021-06-30",
-            "--validation-start",
-            "2021-07-01",
-            "--n-eff",
-            "8",
-        ]
+    # Regression: Codex P2 #4990624472 (overlapping discovery/validation dates)
+    for d_end, v_start in (("2021-07-01", "2021-07-01"), ("2021-07-02", "2021-07-01")):
+        with pytest.raises(ValueError, match="overlapping split bounds"):
+            run_study(
+                open_1m_path=p1,
+                core_5m_path=p5,
+                out_dir=out_dir,
+                discovery_end=d_end,
+                validation_start=v_start,
+                verify_causality=False,
+                panel_loader=synth_loader,
+            )
+
+    # First run creates freeze.json; idempotent retry succeeds without modifying bytes
+    subset = (V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[1])
+    res1 = run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
     )
-    assert rc == 0
-    assert (out_dir / "freeze.json").exists()
-    assert (out_dir / "study_results.json").exists()
-    assert (out_dir / "summary.md").exists()
+    freeze_path = out_dir / "freeze.json"
+    original_bytes = freeze_path.read_bytes()
+    assert res1["freeze_reused_idempotent"] is False
+
+    # Regression: Codex P2 #4990624478 (custom arm subset rendered cleanly without KeyError)
+    md = (out_dir / "summary.md").read_text()
+    assert "V50_M1_BAR0_100_15M" in md
+    assert "V50_M1_BAR0_125_15M" in md
+    assert "V50_M4_IDIO_VWAP_200_5M" not in md
+    assert "post_review_v50_sizing_reanalysis" in md
+
+    res2 = run_study(
+        open_1m_path=p1,
+        core_5m_path=p5,
+        out_dir=out_dir,
+        discovery_end="2021-06-30",
+        validation_start="2021-07-01",
+        n_eff=8,
+        verify_causality=False,
+        arms=subset,
+        unconstrained_diagnostic_arms=(),
+        panel_loader=synth_loader,
+    )
+    assert res2["freeze_reused_idempotent"] is True
+    assert freeze_path.read_bytes() == original_bytes
+
+    # Changing the arm family against an existing freeze.json must FAIL CLOSED
+    with pytest.raises(FileExistsError, match="different decision"):
+        run_study(
+            open_1m_path=p1,
+            core_5m_path=p5,
+            out_dir=out_dir,
+            discovery_end="2021-06-30",
+            validation_start="2021-07-01",
+            n_eff=8,
+            verify_causality=False,
+            arms=(V50_ELIGIBLE_ARMS[0], V50_ELIGIBLE_ARMS[2]),
+            unconstrained_diagnostic_arms=(),
+            panel_loader=synth_loader,
+        )
+    assert freeze_path.read_bytes() == original_bytes
 
     report = json.loads((out_dir / "study_results.json").read_text())
-    assert len(report["discovery"]["arms"]) == len(PRE_FROZEN_ARMS)
-    assert len(report["validation"]["arms"]) == len(PRE_FROZEN_ARMS)
-    assert report["causality_all_passed"] is True
-    assert report["all_complete_net_available"] is True
+    assert report["analysis_kind"] == "post_review_v50_sizing_reanalysis"
+    assert report["validation_previously_observed"] is True
     assert "ohlcvw" not in json.dumps(report)

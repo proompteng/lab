@@ -1,10 +1,12 @@
 """Reproducible Discovery -> Freeze -> Independent Validation CLI study runner.
 
-Evaluates the pre-frozen 8-arm 1m/5m opening-microstructure family strictly separating
-Discovery (<=2021-06-30) from Independent Validation (>=2021-07-01), writes a canonical
-freeze receipt before opening Validation, scores both splits through
-`bayn_research.harness.evaluator`, runs adversarial stresses and clean-room causality
-checks, and writes digest-verified JSON + Markdown summaries outside Git.
+Evaluates the pre-frozen v50-sized 1m/5m opening-microstructure family (strictly 18bp
+portfolio stop risk, max 20% weight, <=45m hold) separating Discovery (<=2021-06-30) from
+Independent Validation (>=2021-07-01), writes an immutable create-only freeze receipt before
+opening Validation, scores both splits through `bayn_research.harness.evaluator`, reports
+unconstrained diagnostics separately (never eligible for selection or freeze), runs
+adversarial stresses and clean-room causality checks, and writes digest-verified JSON +
+Markdown summaries outside Git.
 """
 
 from __future__ import annotations
@@ -12,19 +14,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from bayn_research.harness._storage import canonical
+from bayn_research.intraday.dataset import session_date
 
 from .open_microstructure import (
-    CORE_5M_SHA256,
     DISCOVERY_END_DATE,
     NAV_USD,
-    OPEN_1M_SHA256,
-    PRE_FROZEN_ARMS,
+    UNCONSTRAINED_DIAGNOSTIC_ARMS,
+    V50_ELIGIBLE_ARMS,
+    V50_RISK_BUDGET_BPS,
     VALIDATION_START_DATE,
     ArmResult,
     ArmSpec,
@@ -36,41 +39,74 @@ from .open_microstructure import (
     replay_arm,
     run_arm_adversarial_stresses,
     slice_panel,
+    validate_selection_eligible_arm,
     verify_strict_causality,
 )
 
 # Cumulative effective trials accounting for prior Discovery X-ray scans plus the 8 pre-frozen arms.
 DEFAULT_N_EFF = 32
+DEFAULT_ANALYSIS_KIND = "post_review_v50_sizing_reanalysis"
+_FREEZE_SEMANTIC_KEYS = (
+    "schema",
+    "analysis_kind",
+    "validation_previously_observed",
+    "family_sha256",
+    "discovery_result_sha256",
+    "discovery_range",
+    "validation_range",
+    "locked_arm",
+    "discovery_gate_passed",
+    "selection_evaluations",
+)
+
+PanelLoader = Callable[[str, str], DevPanel]
+
+
+def _default_dev_loader(path: str, catalog_name: str) -> DevPanel:
+    return load_dev_panel(path, catalog_name)
 
 
 def _select_discovery_winner(
     discovery_results: dict[str, ArmResult],
     discovery_stresses: dict[str, dict[str, dict[str, float | int | None]]],
 ) -> tuple[str, bool, dict[str, Any]]:
-    """Select one locked candidate strictly from Discovery metrics before inspecting Validation."""
+    """Select one locked v50-eligible candidate strictly from Discovery metrics."""
+    if not discovery_results:
+        raise ValueError("cannot select from an empty arm family")
+
     evaluations: dict[str, dict[str, Any]] = {}
     passing: list[tuple[float, str]] = []
     fallback: list[tuple[float, str]] = []
 
     for name, res in discovery_results.items():
+        validate_selection_eligible_arm(res.arm)
         t1 = res.tier_metrics["1"]
-        sr1 = float(t1["sharpe"] or 0.0)
+        sr1_raw = t1["sharpe"]
+        sr1 = float(sr1_raw) if isinstance(sr1_raw, (int, float)) else 0.0
         trades = int(res.daily_trades.sum())
-        pos_years = sum(1 for y in res.by_year.values() if float(y["mean_daily_net_1bp_usd"]) > 0.0)
+        pos_years = sum(
+            1
+            for y in res.by_year.values()
+            if isinstance(y["mean_daily_net_1bp_usd"], (int, float)) and float(y["mean_daily_net_1bp_usd"]) > 0.0
+        )
         n_years = len(res.by_year)
-        lat_sr = float(discovery_stresses[name]["latency_plus_1bar"]["sharpe"] or 0.0)
+        lat_raw = discovery_stresses[name]["latency_plus_1bar"]["sharpe"]
+        lat_ok = isinstance(lat_raw, (int, float))
+        lat_sr = float(lat_raw) if lat_ok else 0.0
         passed = (
             trades >= 40
             and res.complete_net_available
+            and isinstance(sr1_raw, (int, float))
             and pos_years >= max(1, (2 * n_years + 2) // 3)
+            and lat_ok
             and lat_sr >= 0.0
         )
         evaluations[name] = {
             "trades": trades,
             "complete_net_available": res.complete_net_available,
             "positive_years_1bp": f"{pos_years}/{n_years}",
-            "latency_plus_1bar_sharpe_1bp": round(lat_sr, 4),
-            "discovery_sharpe_1bp_side": round(sr1, 4),
+            "latency_plus_1bar_sharpe_1bp": round(lat_sr, 4) if lat_ok else None,
+            "discovery_sharpe_1bp_side": round(sr1, 4) if isinstance(sr1_raw, (int, float)) else None,
             "gate_passed": passed,
         }
         fallback.append((sr1, name))
@@ -84,6 +120,36 @@ def _select_discovery_winner(
     return fallback[0][1], False, evaluations
 
 
+def _write_or_verify_freeze(freeze_path: Path, freeze_doc: dict[str, Any]) -> tuple[bytes, bool]:
+    """Create freeze.json atomically or verify idempotent equality; never overwrite a different decision."""
+    if freeze_path.exists():
+        existing_bytes = freeze_path.read_bytes()
+        try:
+            existing_doc = json.loads(existing_bytes)
+        except json.JSONDecodeError as exc:
+            raise FileExistsError(f"existing {freeze_path} is not valid JSON; refusing to overwrite") from exc
+        if not isinstance(existing_doc, dict):
+            raise FileExistsError(f"existing {freeze_path} is not a JSON object; refusing to overwrite")
+        existing_sem = {k: existing_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
+        new_sem = {k: freeze_doc.get(k) for k in _FREEZE_SEMANTIC_KEYS}
+        if existing_sem != new_sem:
+            raise FileExistsError(
+                f"existing {freeze_path} binds a different decision "
+                f"(locked_arm={existing_doc.get('locked_arm')!r} vs {freeze_doc.get('locked_arm')!r}); "
+                "refusing to overwrite"
+            )
+        return existing_bytes, True
+
+    freeze_bytes = canonical(freeze_doc)
+    with freeze_path.open("xb") as stream:
+        stream.write(freeze_bytes)
+    return freeze_bytes, False
+
+
+def _fmt_opt(val: Any, fmt: str, fallback: str = "n/a") -> str:
+    return format(val, fmt) if isinstance(val, (int, float)) and not isinstance(val, bool) else fallback
+
+
 def _format_arm_row(name: str, res: ArmResult, harness_tier: dict[str, Any] | None) -> str:
     m1 = res.tier_metrics["1"]
     m2 = res.tier_metrics["2"]
@@ -93,37 +159,46 @@ def _format_arm_row(name: str, res: ArmResult, harness_tier: dict[str, Any] | No
     if harness_tier is not None and name in harness_tier["arms"]:
         dsr_val = harness_tier["arms"][name]["dsr"]
         rw_val = harness_tier["arms"][name]["romano_wolf_p_vs_cash"]
-        dsr_str = f"{dsr_val:.3f}" if dsr_val is not None else "n/a"
-        rw_str = f"{rw_val:.3f}" if rw_val is not None else "n/a"
-    gbp = res.summary_dict()["gross_bps_per_rt"]
-    gbp_str = f"{gbp:+.1f}" if gbp is not None else "n/a"
+        dsr_str = _fmt_opt(dsr_val, ".3f")
+        rw_str = _fmt_opt(rw_val, ".3f")
+    gbp_str = _fmt_opt(res.summary_dict()["gross_bps_per_rt"], "+.1f")
     return (
         f"| `{name}` | {int(res.daily_trades.sum())} | {int((res.daily_trades > 0).sum())} | "
-        f"{gbp_str} | {m1['mean_daily_net_usd']:+.2f} | {m2['mean_daily_net_usd']:+.2f} | "
-        f"{m5['mean_daily_net_usd']:+.2f} | {m1['sharpe']:+.2f} | {m1['max_drawdown_usd']:.0f} | "
-        f"{m1['days_ge_500']} | {m1['days_gt_1000']} | {m1['best_1d_usd']:+.0f} | {dsr_str} | {rw_str} |"
+        f"{gbp_str} | {_fmt_opt(m1['mean_daily_net_usd'], '+.2f')} | {_fmt_opt(m2['mean_daily_net_usd'], '+.2f')} | "
+        f"{_fmt_opt(m5['mean_daily_net_usd'], '+.2f')} | {_fmt_opt(m1['sharpe'], '+.2f')} | "
+        f"{_fmt_opt(m1['max_drawdown_usd'], '.0f')} | {_fmt_opt(m1['days_ge_500'], 'd')} | "
+        f"{_fmt_opt(m1['days_gt_1000'], 'd')} | {_fmt_opt(m1['best_1d_usd'], '+.0f')} | {dsr_str} | {rw_str} |"
     )
 
 
 def _render_summary_markdown(
-    report: dict[str, Any], disc_res: dict[str, ArmResult], val_res: dict[str, ArmResult]
+    report: dict[str, Any],
+    arms: Sequence[ArmSpec],
+    disc_res: dict[str, ArmResult],
+    val_res: dict[str, ArmResult],
+    unconstrained_arms: Sequence[ArmSpec],
+    unconstrained_disc: dict[str, ArmResult],
+    unconstrained_val: dict[str, ArmResult],
 ) -> str:
     lines: list[str] = [
         "# Bayn 1m Opening-Microstructure Study (`@openalpha`)",
         "",
         f"- **Generated (UTC)**: `{report['generated_at_utc']}`",
-        f"- **Family SHA-256**: `{report['family_sha256']}`",
+        f"- **Analysis Kind**: `{report['analysis_kind']}` "
+        f"(validation previously observed: `{report['validation_previously_observed']}`)",
+        f"- **Selection-Eligible Family SHA-256**: `{report['family_sha256']}`",
         f"- **Discovery Split**: `{report['discovery']['start_date']}` .. `{report['discovery']['end_date']}` "
         f"({report['discovery']['sessions']} sessions)",
-        f"- **Independent Validation Split**: `{report['validation']['start_date']}` .. "
+        f"- **Validation Split**: `{report['validation']['start_date']}` .. "
         f"`{report['validation']['end_date']}` ({report['validation']['sessions']} sessions)",
-        f"- **Locked Arm (from Discovery ONLY)**: `{report['freeze']['locked_arm']}` "
+        f"- **Locked v50-Eligible Arm (from Discovery ONLY)**: `{report['freeze']['locked_arm']}` "
         f"(discovery gate passed: `{report['freeze']['discovery_gate_passed']}`)",
         f"- **META Pre-Cutover Masking**: `open-1m` masked "
         f"`{report['datasets']['open_1m']['meta_masked_sessions']}` sessions; "
         f"`core-5m` masked `{report['datasets']['core_5m']['meta_masked_sessions']}` sessions (`< 2022-06-09`)",
-        f"- **Limits**: NAV `${NAV_USD:,.0f}`, 1 capital slot, 20% max weight (`${NAV_USD * 0.20:,.2f}`), "
-        "max 45m hold, no leverage, 0 overnight.",
+        f"- **v50 Limits (selection-eligible arms)**: NAV `${NAV_USD:,.0f}`, 1 capital slot, "
+        f"20% max weight (`${NAV_USD * 0.20:,.2f}`), `{V50_RISK_BUDGET_BPS:.0f}bp` portfolio stop risk "
+        f"(`${NAV_USD * V50_RISK_BUDGET_BPS / 1e4:,.2f}`), max 45m hold, no leverage, 0 overnight.",
         "",
         "## Opportunity Ceiling (Hindsight Oracle, 1 Slot x 20% NAV x 45m Hold)",
         "",
@@ -154,9 +229,24 @@ def _render_summary_markdown(
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
+    val_label = (
+        "Validation Split (Re-analysis, previously observed, ZERO retuning)"
+        if report["validation_previously_observed"]
+        else "Independent Validation Split (ZERO retuning)"
+    )
     for split_key, title, results_map in (
-        ("discovery", "Discovery Split (2019-01-02 .. 2021-06-30)", disc_res),
-        ("validation", "Independent Validation Split (2021-07-01 .. 2022-12-30, ZERO Retuning)", val_res),
+        (
+            "discovery",
+            f"Discovery Split — v50-Eligible Arms ({report['discovery']['start_date']} .. "
+            f"{report['discovery']['end_date']})",
+            disc_res,
+        ),
+        (
+            "validation",
+            f"{val_label} — v50-Eligible Arms ({report['validation']['start_date']} .. "
+            f"{report['validation']['end_date']})",
+            val_res,
+        ),
     ):
         ht = report[split_key]["harness"]["tiers"]["2bp_rt"]
         lines.extend(
@@ -170,8 +260,24 @@ def _render_summary_markdown(
                 *header,
             ]
         )
-        for arm in PRE_FROZEN_ARMS:
+        for arm in arms:
             lines.append(_format_arm_row(arm.name, results_map[arm.name], ht))
+
+    if unconstrained_arms:
+        lines.extend(
+            [
+                "",
+                "## Unconstrained Slot-Cap Diagnostics (NOT ELIGIBLE FOR SELECTION OR FREEZE)",
+                "",
+                "Prior `risk_budget_bps=None` diagnostics retained separately to quantify the v50 "
+                "18bp stop-risk sizing constraint only. Excluded from selection, freeze, and harness inference.",
+                *header,
+            ]
+        )
+        for split_tag, results_map in (("DISC", unconstrained_disc), ("VAL", unconstrained_val)):
+            for arm in unconstrained_arms:
+                row = _format_arm_row(f"{split_tag}:{arm.name}", results_map[arm.name], None)
+                lines.append(row)
 
     locked = report["freeze"]["locked_arm"]
     lines.extend(
@@ -185,9 +291,10 @@ def _render_summary_markdown(
     )
     for scen, vals in report["validation"]["stresses"][locked].items():
         lines.append(
-            f"| `{scen}` | {vals['trades']} | {vals['mean_daily_net_usd']:+.2f} | "
-            f"{vals['total_net_usd']:+.2f} | {vals['sharpe']:+.2f} | {vals['max_drawdown_usd']:.0f} | "
-            f"{vals['days_ge_500']} | {vals['days_gt_1000']} |"
+            f"| `{scen}` | {vals['trades']} | {_fmt_opt(vals['mean_daily_net_usd'], '+.2f')} | "
+            f"{_fmt_opt(vals['total_net_usd'], '+.2f')} | {_fmt_opt(vals['sharpe'], '+.2f')} | "
+            f"{_fmt_opt(vals['max_drawdown_usd'], '.0f')} | {_fmt_opt(vals['days_ge_500'], 'd')} | "
+            f"{_fmt_opt(vals['days_gt_1000'], 'd')} |"
         )
 
     lines.extend(
@@ -196,7 +303,8 @@ def _render_summary_markdown(
             "## Causality & Data Integrity",
             "",
             f"- All causality checks passed: `{report['causality_all_passed']}`",
-            f"- All arms complete net (zero unpriced exits): `{report['all_complete_net_available']}`",
+            "- All selection-eligible arms complete net (zero unpriced exits): "
+            f"`{report['all_complete_net_available']}`",
             "- `v47` control placeholder unavailable in pod (`reference='cash'`): `True`",
             "",
         ]
@@ -207,23 +315,39 @@ def _render_summary_markdown(
 def run_study(
     *,
     open_1m_path: str,
-    open_1m_sha256: str | None,
     core_5m_path: str,
-    core_5m_sha256: str | None,
     out_dir: str | Path,
     discovery_end: str = DISCOVERY_END_DATE,
     validation_start: str = VALIDATION_START_DATE,
     n_eff: int = DEFAULT_N_EFF,
     seed: int = 49,
     verify_causality: bool = True,
-    arms: Sequence[ArmSpec] = PRE_FROZEN_ARMS,
+    arms: Sequence[ArmSpec] = V50_ELIGIBLE_ARMS,
+    unconstrained_diagnostic_arms: Sequence[ArmSpec] = UNCONSTRAINED_DIAGNOSTIC_ARMS,
+    analysis_kind: str = DEFAULT_ANALYSIS_KIND,
+    validation_previously_observed: bool = True,
+    panel_loader: PanelLoader | None = None,
 ) -> dict[str, Any]:
-    """Execute the full Discovery -> Freeze -> Independent Validation study and persist artifacts."""
+    """Execute the Discovery -> immutable Freeze -> Validation study and persist artifacts."""
+    session_date(discovery_end)
+    session_date(validation_start)
+    if discovery_end >= validation_start:
+        raise ValueError(
+            f"overlapping split bounds: discovery_end ({discovery_end}) must be < validation_start ({validation_start})"
+        )
+    if not arms:
+        raise ValueError("require at least one selection-eligible arm")
+    for arm in arms:
+        validate_selection_eligible_arm(arm)
+    if any(arm.eligible_for_selection for arm in unconstrained_diagnostic_arms):
+        raise ValueError("unconstrained_diagnostic_arms must all have eligible_for_selection=False")
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    panel_1m = load_dev_panel(open_1m_path, open_1m_sha256, bar_minutes=1)
-    panel_5m = load_dev_panel(core_5m_path, core_5m_sha256, bar_minutes=5)
+    loader = _default_dev_loader if panel_loader is None else panel_loader
+    panel_1m = loader(open_1m_path, "open-1m-2019-2022")
+    panel_5m = loader(core_5m_path, "core-5m-2019-2022")
     if panel_1m.dates != panel_5m.dates:
         raise ValueError("open-1m and core-5m panels must share identical XNYS dates")
 
@@ -231,11 +355,13 @@ def run_study(
     disc_5m = slice_panel(panel_5m, end_date=discovery_end)
     val_1m = slice_panel(panel_1m, start_date=validation_start)
     val_5m = slice_panel(panel_5m, start_date=validation_start)
+    if disc_5m.dates[-1] >= val_5m.dates[0] or not set(disc_5m.dates).isdisjoint(val_5m.dates):
+        raise ValueError("discovery and validation slices overlap")
 
     def panel_for(arm: ArmSpec, split_1m: DevPanel, split_5m: DevPanel) -> DevPanel:
         return split_1m if arm.panel == "open-1m" else split_5m
 
-    # --- Phase 1: DISCOVERY ONLY ---
+    # --- Phase 1: DISCOVERY ONLY (selection-eligible v50 arms) ---
     disc_results: dict[str, ArmResult] = {}
     disc_stresses: dict[str, dict[str, dict[str, float | int | None]]] = {}
     for arm in arms:
@@ -255,20 +381,25 @@ def run_study(
         "core_5m": compute_opportunity_ceiling(disc_5m),
     }
 
-    # --- Phase 2: FREEZE ONE DECISION BEFORE OPENING VALIDATION ---
+    # --- Phase 2: IMMUTABLE CREATE-ONLY FREEZE BEFORE OPENING VALIDATION ---
     locked_arm, gate_passed, gate_evals = _select_discovery_winner(disc_results, disc_stresses)
     fam_hash = family_sha256(arms)
+    disc_harness_deterministic = {k: v for k, v in disc_harness.items() if k != "elapsed_seconds"}
     disc_payload = {
+        "analysis_kind": analysis_kind,
+        "validation_previously_observed": validation_previously_observed,
         "family_sha256": fam_hash,
         "arms": {k: v.summary_dict() for k, v in disc_results.items()},
-        "harness": disc_harness,
+        "harness": disc_harness_deterministic,
         "opportunity_ceiling": disc_oc,
         "selection_evaluations": gate_evals,
     }
     disc_hash = hashlib.sha256(canonical(disc_payload)).hexdigest()
     frozen_at = datetime.now(UTC).isoformat()
     freeze_doc = {
-        "schema": "bayn.open-microstructure.freeze.v1",
+        "schema": "bayn.open-microstructure.freeze.v2",
+        "analysis_kind": analysis_kind,
+        "validation_previously_observed": validation_previously_observed,
         "frozen_at_utc": frozen_at,
         "family_sha256": fam_hash,
         "discovery_result_sha256": disc_hash,
@@ -278,10 +409,9 @@ def run_study(
         "discovery_gate_passed": gate_passed,
         "selection_evaluations": gate_evals,
     }
-    freeze_bytes = canonical(freeze_doc)
-    (out_path / "freeze.json").write_bytes(freeze_bytes)
+    freeze_bytes, freeze_reused = _write_or_verify_freeze(out_path / "freeze.json", freeze_doc)
 
-    # --- Phase 3: ONE-SHOT INDEPENDENT VALIDATION (ZERO RETUNING) ---
+    # --- Phase 3: VALIDATION (ZERO RETUNING; labeled if previously observed) ---
     val_results: dict[str, ArmResult] = {}
     val_stresses: dict[str, dict[str, dict[str, float | int | None]]] = {}
     for arm in arms:
@@ -302,11 +432,16 @@ def run_study(
         "core_5m": compute_opportunity_ceiling(val_5m),
     }
 
+    # --- Phase 3b: SEPARATE UNCONSTRAINED DIAGNOSTICS (never eligible for selection) ---
+    unconstrained_disc: dict[str, ArmResult] = {}
+    unconstrained_val: dict[str, ArmResult] = {}
+    for arm in unconstrained_diagnostic_arms:
+        unconstrained_disc[arm.name] = replay_arm(panel_for(arm, disc_1m, disc_5m), arm)
+        unconstrained_val[arm.name] = replay_arm(panel_for(arm, val_1m, val_5m), arm)
+
     # --- Phase 4: CLEAN-ROOM CAUSALITY PROOFS ---
     causality_checks: list[dict[str, Any]] = []
     if verify_causality:
-        # Use a contiguous representative window (up to 40 sessions) spanning META cutover / early close
-        # so multi-day + intraday shock/NaN mutation proofs run cleanly without multi-GB copies.
         if panel_1m.num_sessions > 40 and panel_1m.dates[0] <= "2022-06-01" and panel_1m.dates[-1] >= "2022-07-15":
             c_1m = slice_panel(panel_1m, start_date="2022-06-01", end_date="2022-07-15")
             c_5m = slice_panel(panel_5m, start_date="2022-06-01", end_date="2022-07-15")
@@ -323,18 +458,23 @@ def run_study(
     causality_ok = all(c["passed"] for c in causality_checks) if verify_causality else False
 
     report: dict[str, Any] = {
-        "schema": "bayn.open-microstructure.study-report.v1",
+        "schema": "bayn.open-microstructure.study-report.v2",
+        "analysis_kind": analysis_kind,
+        "validation_previously_observed": validation_previously_observed,
         "generated_at_utc": frozen_at,
         "family_sha256": fam_hash,
         "freeze_sha256": hashlib.sha256(freeze_bytes).hexdigest(),
+        "freeze_reused_idempotent": freeze_reused,
         "datasets": {
             "open_1m": {
+                "catalog_name": "open-1m-2019-2022",
                 "sha256": panel_1m.sha256,
                 "sessions": panel_1m.num_sessions,
                 "symbols": list(panel_1m.symbols),
                 "meta_masked_sessions": panel_1m.meta_masked_sessions,
             },
             "core_5m": {
+                "catalog_name": "core-5m-2019-2022",
                 "sha256": panel_5m.sha256,
                 "sessions": panel_5m.num_sessions,
                 "symbols": list(panel_5m.symbols),
@@ -360,6 +500,11 @@ def run_study(
             "opportunity_ceiling": val_oc,
             "stresses": val_stresses,
         },
+        "unconstrained_diagnostics": {
+            "label": "DIAGNOSTIC_ONLY_NOT_ELIGIBLE_FOR_SELECTION",
+            "discovery": {k: v.summary_dict() for k, v in unconstrained_disc.items()},
+            "validation": {k: v.summary_dict() for k, v in unconstrained_val.items()},
+        },
         "causality_checks": causality_checks,
         "causality_all_passed": causality_ok,
         "all_complete_net_available": all_complete,
@@ -369,17 +514,28 @@ def run_study(
     (out_path / "study_results.json").write_bytes(report_bytes)
     report_sha = hashlib.sha256(report_bytes).hexdigest()
 
-    md = _render_summary_markdown(report, disc_results, val_results)
+    md = _render_summary_markdown(
+        report,
+        arms,
+        disc_results,
+        val_results,
+        unconstrained_diagnostic_arms,
+        unconstrained_disc,
+        unconstrained_val,
+    )
     md_bytes = md.encode("utf-8")
     (out_path / "summary.md").write_bytes(md_bytes)
     md_sha = hashlib.sha256(md_bytes).hexdigest()
 
     return {
         "out_dir": str(out_path),
+        "analysis_kind": analysis_kind,
+        "validation_previously_observed": validation_previously_observed,
         "locked_arm": locked_arm,
         "discovery_gate_passed": gate_passed,
         "causality_all_passed": causality_ok,
         "all_complete_net_available": all_complete,
+        "freeze_reused_idempotent": freeze_reused,
         "freeze_sha256": report["freeze_sha256"],
         "study_results_sha256": report_sha,
         "summary_md_sha256": md_sha,
@@ -387,30 +543,32 @@ def run_study(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run 1m opening-microstructure DEV study.")
+    parser = argparse.ArgumentParser(description="Run v50-sized 1m opening-microstructure DEV study.")
     parser.add_argument("--open-1m", default="/workspace/bayn-dev/open-1m-2019-2022.npz")
-    parser.add_argument("--open-1m-sha256", default=OPEN_1M_SHA256)
     parser.add_argument("--core-5m", default="/workspace/bayn-dev/core-5m-2019-2022.npz")
-    parser.add_argument("--core-5m-sha256", default=CORE_5M_SHA256)
     parser.add_argument("--out-dir", default="/workspace/bayn-dev/results")
     parser.add_argument("--discovery-end", default=DISCOVERY_END_DATE)
     parser.add_argument("--validation-start", default=VALIDATION_START_DATE)
     parser.add_argument("--n-eff", type=int, default=DEFAULT_N_EFF)
     parser.add_argument("--seed", type=int, default=49)
     parser.add_argument("--skip-causality", action="store_true")
+    parser.add_argument("--skip-unconstrained-diagnostics", action="store_true")
+    parser.add_argument("--analysis-kind", default=DEFAULT_ANALYSIS_KIND)
+    parser.add_argument("--fresh-validation", action="store_true")
     args = parser.parse_args(argv)
 
     result = run_study(
         open_1m_path=args.open_1m,
-        open_1m_sha256=args.open_1m_sha256 or None,
         core_5m_path=args.core_5m,
-        core_5m_sha256=args.core_5m_sha256 or None,
         out_dir=args.out_dir,
         discovery_end=args.discovery_end,
         validation_start=args.validation_start,
         n_eff=args.n_eff,
         seed=args.seed,
         verify_causality=not args.skip_causality,
+        unconstrained_diagnostic_arms=() if args.skip_unconstrained_diagnostics else UNCONSTRAINED_DIAGNOSTIC_ARMS,
+        analysis_kind=args.analysis_kind,
+        validation_previously_observed=not args.fresh_validation,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
