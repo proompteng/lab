@@ -28,8 +28,11 @@ metadata:
 spec:
   headers:
     customRequestHeaders:
-      Host: "127.0.0.1:4791"
-      Origin: "http://127.0.0.1:4791"
+      # Use the private Service address as the internal HTTP authority. A
+      # loopback Host would select a browser callback inside the pod instead
+      # of the upstream device sign-in flow. Routing uses the Service by name.
+      Host: "10.99.196.213:4791"
+      Origin: "http://10.99.196.213:4791"
       Tailscale-User-Login: ""
 ---
 # Release the old LoadBalancer name before the operator provisions HTTPS.

@@ -1,5 +1,6 @@
 """Verify the upstream dashboard and the only path to its unauthenticated terminal."""
 
+from ipaddress import ip_address
 from pathlib import Path
 
 import yaml
@@ -107,4 +108,8 @@ def test_private_https_listener():
     assert f"Header(`Origin`, `https://{host}`)" in router["match"]
     assert "!HeaderRegexp(`Upgrade`, `.+`)" in router["match"]
     headers = middleware["spec"]["headers"]["customRequestHeaders"]
-    assert headers["Origin"] == "http://" + headers["Host"] == "http://127.0.0.1:4791"
+    assert headers["Origin"] == "http://" + headers["Host"]
+    address, port = headers["Host"].split(":")
+    assert port == "4791"
+    ip = ip_address(address)
+    assert ip.is_private and not ip.is_loopback and not ip.is_unspecified
