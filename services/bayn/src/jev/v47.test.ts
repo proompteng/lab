@@ -1629,6 +1629,31 @@ test('v52 outside-envelope trade-anchored recovery clamps passive quote side so 
   }
   const planWithPerSymbolFallback = Result.getOrThrow(compileJevEntry(target, cut, pricingCutWithOnlyOtherSymbolTrade))
   expect(planWithPerSymbolFallback.askPriceMicros['AAPL']).toBe('102060000')
+
+  // Verify nanosecond timestamp precision comparison selects chronologically later trade (.9Z > .100000Z),
+  // not lexicographically larger string (.100000Z > .9Z in some edge comparisons / mixed precisions).
+  const earlierLongPrecision = {
+    ...trades[0]!,
+    eventAt: eventAt.replace('.000Z', '.100000Z'),
+    ingestedAt: eventAt.replace('.000Z', '.100000Z'),
+    price: 101.95,
+  }
+  const laterShortPrecision = {
+    ...trades[0]!,
+    eventAt: eventAt.replace('.000Z', '.9Z'),
+    ingestedAt: eventAt.replace('.000Z', '.9Z'),
+    price: 102.02,
+  }
+  const planWithMixedPrecision = Result.getOrThrow(
+    compileJevEntry(target, cut, {
+      ...cut,
+      trades: [laterShortPrecision, earlierLongPrecision],
+    }),
+  )
+  expect(planWithMixedPrecision.tradeAnchoredDecisions?.['AAPL']).toMatchObject({
+    admitted: true,
+    anchorPriceMicros: '102020000',
+  })
 }, 30_000)
 
 test('short-entry bisection discovers valid <0.25R short target even when farthest target is in [0.25, 0.50) dead-zone and nearest is below floor', () => {
