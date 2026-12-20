@@ -2359,3 +2359,67 @@ def test_cli_rejects_corrupt_saved_evidence_and_input_collisions(
             _main([*args, str(dest)])
     assert hashlib.sha256(decisions.read_bytes()).hexdigest() == dec_hash
     assert hashlib.sha256(prices.read_bytes()).hexdigest() == price_hash
+
+
+def test_reconciliation_ranks_after_cooldown_and_never_pairs_opposite_sides() -> None:
+    from bayn_research.jev.selection_counterfactual import (
+        ObservedTape,
+        ObservedTrip,
+        build_policies,
+        reconcile_observed_tape,
+    )
+
+    first = _make_proposal(selected_row=True)
+    long = _make_proposal(selected_row=True, decided="2026-12-16T15:05:05.000Z", proposal_id="1" * 64)
+    short = _make_proposal(
+        selected_row=True,
+        decided=long.decided,
+        side="SHORT",
+        setup="RESISTANCE_REJECTION",
+        stop=100.50,
+        stop_limit=100.55,
+        target=99.40,
+        proposal_id="2" * 64,
+    )
+    policy = next(p for p in build_policies(PROTOCOL_V49) if p.name == "actual_recorded")
+    assert policy.rank_key(long) < policy.rank_key(short)
+    cuts = [
+        Cut(PROTOCOL_V49, p.session, p.decided, p.decided_min, p.entry_min, p.closes_min, (), siblings)
+        for p, siblings in ((first, (first,)), (long, (long, short)))
+    ]
+    bars = {("AAPL", p.entry_min): _make_bar("AAPL", p.entry_min, 100.00, 100.10, 99.30, 99.60) for p in (first, short)}
+    bars[("AAPL", short.entry_min + 1)] = _make_bar("AAPL", short.entry_min + 1, 99.60, 99.80, 99.20, 99.30)
+    days = [first.session]
+    cfg = SimConfig()
+    replay = replay_policy(cuts, days, policy, bars, cfg)
+    assert replay["trades_filled"] == 2
+    trip = ObservedTrip(
+        symbol=long.symbol,
+        side=long.side,
+        session=long.session,
+        decided=long.decided,
+        placed=long.decided,
+        first_fill_at=long.decided,
+        last_entry_at=long.decided,
+        first_exit_at="2026-12-16T15:06:09.000Z",
+        last_exit_at="2026-12-16T15:06:09.000Z",
+        shares=long.shares,
+        entry_micros=10_000_000_000,
+        exit_micros=9_950_000_000,
+        plan_reward_micros=long.modeled_gain_micros,
+        plan_risk_micros=long.modeled_loss_micros,
+    )
+    fee = calculate_session_fees_micros(
+        session_date=first.session,
+        sell_notional_micros=trip.exit_micros,
+        total_shares_both_sides=2 * trip.shares,
+        sell_order_shares=[trip.shares],
+    )["total_micros"]
+    observed = ObservedTape("0" * 64, PROTOCOL_V49, (trip,), {first.session: fee})
+    result = reconcile_observed_tape(observed, cuts, days, bars, cfg, {"actual_recorded": replay})
+    assert result["proxy_vs_observed_headline"]["sim_trades"] == 2
+    assert result["proxy_vs_observed_headline"]["exact_identity_verified"] is True
+    assert result["matched_attribution"]["matched_count"] == 0
+    assert result["unmatched_breakdown"]["observed_only_count"] == 1
+    assert result["unmatched_breakdown"]["sim_only_count"] == 2
+    assert result["daily_divergence"][0]["matched_trades"] == 0

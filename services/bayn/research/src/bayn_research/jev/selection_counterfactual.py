@@ -18,7 +18,7 @@ import json
 import math
 import statistics
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -1259,6 +1259,44 @@ def _slot_free_decided_min(exit_min: int, exit_reason: str) -> int:
     return exit_min if exit_reason in OPEN_EXIT_REASONS else exit_min + 1
 
 
+def _replay_session(
+    cuts: Sequence[Cut],
+    policy: PolicySpec,
+    bars: Mapping[tuple[str, int], Bar],
+    cfg: SimConfig,
+) -> Iterator[TradeResult]:
+    """One chronology for policy statistics and settled-ledger attribution."""
+    slot_free_min = -1
+    unknown = False
+    cooldown_until: dict[tuple[str, str], int] = {}
+    for cut in sorted(cuts, key=lambda c: (c.decided_min, c.decided)):
+        candidates = [p for p in cut.proposals if policy.predicate(p)]
+        if not candidates:
+            continue
+        if unknown or cut.decided_min < slot_free_min:
+            yield TradeResult(UNKNOWN_SLOT_STATUS if unknown else "SLOT_OCCUPIED", min(candidates, key=policy.rank_key))
+            continue
+        eligible = [p for p in candidates if cooldown_until.get((p.symbol, p.side), -1) <= cut.decided_min]
+        if not eligible:
+            yield TradeResult("COOLDOWN_BLOCKED", min(candidates, key=policy.rank_key))
+            continue
+        chosen = min(eligible, key=policy.rank_key)
+        result = simulate_proposal(chosen, bars, cfg)
+        if result.status == "FILLED":
+            assert result.exit_min is not None and result.exit_reason is not None
+            slot_free_min = _slot_free_decided_min(result.exit_min, result.exit_reason)
+            if cfg.post_stop_cooldown_minutes and result.exit_reason in {
+                "STOP",
+                "STOP_GAP",
+                "BE30_STOP",
+                "BE30_STOP_GAP",
+            }:
+                cooldown_until[chosen.symbol, chosen.side] = slot_free_min + cfg.post_stop_cooldown_minutes
+        elif result.status in INCOMPLETE_PRICING_STATUSES:
+            unknown = True
+        yield result
+
+
 def replay_policy(
     cuts: Sequence[Cut],
     sessions: Sequence[str],
@@ -1271,7 +1309,6 @@ def replay_policy(
     for cut in cuts:
         cuts_by_session[cut.session].append(cut)
 
-    stop_reasons = {"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
     per_session: list[dict[str, Any]] = []
     all_trades: list[TradeResult] = []
     unpriced_exits = 0
@@ -1283,9 +1320,6 @@ def replay_policy(
     exit_reasons: collections.Counter[str] = collections.Counter()
 
     for sess in sessions:
-        slot_free_decided_min = -1
-        slot_state_unknown = False
-        cooldown_until: dict[tuple[str, str], int] = {}
         trades: list[TradeResult] = []
         sess_slot_occupied = 0
         sess_unknown_slot = 0
@@ -1294,41 +1328,19 @@ def replay_policy(
         sess_incomplete: collections.Counter[str] = collections.Counter()
         sess_unpriced = 0
 
-        for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
-            if slot_state_unknown:
-                if any(policy.predicate(p) for p in cut.proposals):
-                    sess_unknown_slot += 1
-                continue
-            if cut.decided_min < slot_free_decided_min:
-                if any(policy.predicate(p) for p in cut.proposals):
-                    sess_slot_occupied += 1
-                continue
-            eligible: list[Proposal] = []
-            blocked_by_cd = False
-            for p in cut.proposals:
-                if not policy.predicate(p):
-                    continue
-                if cfg.post_stop_cooldown_minutes > 0 and cooldown_until.get((p.symbol, p.side), -1) > cut.decided_min:
-                    blocked_by_cd = True
-                    continue
-                eligible.append(p)
-            if not eligible:
-                if blocked_by_cd:
-                    sess_cooldown_blocked += 1
-                continue
-            chosen = min(eligible, key=policy.rank_key)
-            res = simulate_proposal(chosen, bars, cfg)
-            if res.status == "FILLED":
+        for res in _replay_session(cuts_by_session[sess], policy, bars, cfg):
+            if res.status == UNKNOWN_SLOT_STATUS:
+                sess_unknown_slot += 1
+            elif res.status == "SLOT_OCCUPIED":
+                sess_slot_occupied += 1
+            elif res.status == "COOLDOWN_BLOCKED":
+                sess_cooldown_blocked += 1
+            elif res.status == "FILLED":
                 trades.append(res)
                 all_trades.append(res)
-                assert res.exit_min is not None and res.exit_reason is not None
-                slot_free_decided_min = _slot_free_decided_min(res.exit_min, res.exit_reason)
+                assert res.exit_reason is not None
                 exit_reasons[res.exit_reason] += 1
-                if cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
-                    cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
-                    cooldown_until[(chosen.symbol, chosen.side)] = cd_start + cfg.post_stop_cooldown_minutes
             elif res.status in INCOMPLETE_PRICING_STATUSES:
-                slot_state_unknown = True
                 sess_unpriced += 1
                 unpriced_exits += 1
                 sess_incomplete[res.status] += 1
@@ -2203,53 +2215,36 @@ def reconcile_observed_tape(
         cuts_by_session[cut.session].append(cut)
 
     # Replay actual_recorded deterministically to capture exact status and TradeResult per selected cut
-    stop_reasons = {"STOP", "STOP_GAP", "BE30_STOP", "BE30_STOP_GAP"}
     sim_trades_by_key: dict[tuple[str, str], TradeResult] = {}
     sim_status_by_key: dict[tuple[str, str], str] = {}
     incomplete_sessions: set[str] = set()
     incomplete_pricing_counts: collections.Counter[str] = collections.Counter()
     unknown_slot_skips = 0
+    policy = next(p for p in build_policies(observed.protocol) if p.name == "actual_recorded")
     for sess in sessions:
-        slot_free_decided_min = -1
-        slot_state_unknown = False
-        cooldown_until: dict[tuple[str, str], int] = {}
-        for cut in sorted(cuts_by_session[sess], key=lambda c: (c.decided_min, c.decided)):
-            acc = [p for p in cut.proposals if p.selected_row and p.accepted_for(observed.protocol)]
-            if not acc:
-                continue
-            chosen = min(acc, key=lambda p: tie_break_key(p, p.scores.composite_rank))
-            key = (cut.decided, chosen.symbol)
-            if slot_state_unknown:
-                sim_status_by_key[key] = UNKNOWN_SLOT_STATUS
+        for result in _replay_session(cuts_by_session[sess], policy, bars, primary_cfg):
+            proposal = result.proposal
+            key = (proposal.decided, proposal.symbol)
+            # A cooldown can leave only the opposite-side sibling eligible. It is
+            # a new simulated trade, never a different fill of the recorded plan.
+            sim_status_by_key[key] = "COOLDOWN_BLOCKED" if proposal != selected_by_key[key] else result.status
+            if result.status == "FILLED":
+                sim_trades_by_key[key] = result
+            elif result.status == UNKNOWN_SLOT_STATUS:
                 unknown_slot_skips += 1
-                continue
-            if cut.decided_min < slot_free_decided_min:
-                sim_status_by_key[key] = "SLOT_OCCUPIED"
-                continue
-            if (
-                primary_cfg.post_stop_cooldown_minutes > 0
-                and cooldown_until.get((chosen.symbol, chosen.side), -1) > cut.decided_min
-            ):
-                sim_status_by_key[key] = "COOLDOWN_BLOCKED"
-                continue
-            res = simulate_proposal(chosen, bars, primary_cfg)
-            sim_status_by_key[key] = res.status
-            if res.status == "FILLED":
-                sim_trades_by_key[key] = res
-                assert res.exit_min is not None and res.exit_reason is not None
-                slot_free_decided_min = _slot_free_decided_min(res.exit_min, res.exit_reason)
-                if primary_cfg.post_stop_cooldown_minutes > 0 and res.exit_reason in stop_reasons:
-                    cd_start = _slot_free_decided_min(res.exit_min, res.exit_reason)
-                    cooldown_until[(chosen.symbol, chosen.side)] = cd_start + primary_cfg.post_stop_cooldown_minutes
-            elif res.status in INCOMPLETE_PRICING_STATUSES:
-                slot_state_unknown = True
+            elif result.status in INCOMPLETE_PRICING_STATUSES:
                 incomplete_sessions.add(sess)
-                incomplete_pricing_counts[res.status] += 1
+                incomplete_pricing_counts[result.status] += 1
 
     obs_by_key = {t.key: t for t in observed.trips}
-    matched_keys = sorted(set(obs_by_key) & set(sim_trades_by_key))
-    obs_only_keys = sorted(set(obs_by_key) - set(sim_trades_by_key))
-    sim_only_keys = sorted(set(sim_trades_by_key) - set(obs_by_key))
+    matched = {
+        key
+        for key in obs_by_key.keys() & sim_trades_by_key.keys()
+        if sim_trades_by_key[key].proposal == selected_by_key[key]
+    }
+    matched_keys = sorted(matched)
+    obs_only_keys = sorted(obs_by_key.keys() - matched)
+    sim_only_keys = sorted(sim_trades_by_key.keys() - matched)
     unfilled_both_keys = sorted(set(selected_by_key) - set(obs_by_key) - set(sim_trades_by_key))
 
     # Exact matched-trade decomposition (integer microdollars)
@@ -2436,9 +2431,9 @@ def reconcile_observed_tape(
                 "sim_complete_net_available": s_complete,
                 "observed_trades": len(s_obs),
                 "sim_trades": len(s_sim),
-                "matched_trades": len(s_obs_keys & s_sim_keys),
-                "observed_only_trades": len(s_obs_keys - s_sim_keys),
-                "sim_only_trades": len(s_sim_keys - s_obs_keys),
+                "matched_trades": len(s_obs_keys & matched),
+                "observed_only_trades": len(s_obs_keys - matched),
+                "sim_only_trades": len(s_sim_keys - matched),
                 "observed_gross_usd": micros_to_usd(s_obs_g),
                 "sim_gross_usd": micros_to_usd(s_sim_g) if s_complete else None,
                 "gross_gap_usd": micros_to_usd(s_sim_g - s_obs_g) if s_complete else None,
