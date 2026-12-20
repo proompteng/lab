@@ -99,6 +99,32 @@ describe('opt-in breadth and flow exhaustion', () => {
     }
   })
 
+  test('rolls flow on the exact minute boundary while keeping the session open in breadth', () => {
+    const rows = panel(Long, 6).map((row) =>
+      row.symbol === 'NVDA' && row.barStartAt === at(0)
+        ? { ...row, openPriceMicros: '99000000', lowPriceMicros: '99000000' }
+        : row,
+    )
+    const next = rows.filter((row) => row.barStartAt === at(9)).map((row) => ({ ...row, barStartAt: at(10) }))
+    const bars = [...rows, ...next]
+    const replay = (evaluatedAt: string) => {
+      const signal = Result.getOrThrow(
+        prepareIntradayBreadthExhaustion({ sessionOpenAt, observedAt: evaluatedAt, bars }),
+      )
+      return Result.getOrThrow(signal({ symbol: 'NVDA', side: Long, evaluatedAt }))
+    }
+    const before = replay('2026-12-18T14:40:59.999999999Z')
+    expect(before.flow.rejectionReasons).toEqual([FlowExhaustionRejectionReason.RelativeFlowExtensionExceeded])
+    const after = replay(at(11))
+    expect(after.flow).toMatchObject({
+      ownWindowBarCount: 10,
+      benchmarkWindowBarCount: 10,
+      signedRelativeExtensionBpsMicros: '10000000',
+    })
+    expect(after.breadth.alignedBreadthBps).toBe(3_000)
+    expect(after.admitted).toBe(true)
+  })
+
   test('stale breadth cannot admit or force a flip, and an exit does not need a passing flow gate', () => {
     const stale = panel(Long, 6).filter((row) => row.barStartAt !== at(9) || ['NVDA', 'QQQ'].includes(row.symbol))
     const result = evaluate(stale)
@@ -136,6 +162,10 @@ describe('opt-in breadth and flow exhaustion', () => {
       const input = { sessionOpenAt, observedAt, bars: [...panel(Long, 6), invalid] }
       expect(Result.isFailure(prepareIntradayBreadthExhaustion(input))).toBe(true)
     }
+    const bars = [...panel(Long, 6), bar('NVDA', 9.5)]
+    const midMinute = (observedAt: string) => prepareIntradayBreadthExhaustion({ sessionOpenAt, observedAt, bars })
+    expect(Result.isSuccess(midMinute('2026-12-18T14:40:29.999999999Z'))).toBe(true)
+    expect(Result.isFailure(midMinute(at(10.5)))).toBe(true)
   })
 })
 

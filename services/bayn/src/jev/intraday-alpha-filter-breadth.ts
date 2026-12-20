@@ -53,7 +53,7 @@ export const prepareIntradayBreadthExhaustion = (input: typeof CutSchema.Type) =
     const fresh = new Set<string>()
     for (const bar of bars) {
       const start = intradayInstantNanos(bar.barStartAt)
-      if (start < open || start > lastStart) continue
+      if (start < open || start + minute > now) continue
       if ((start - open) % minute !== 0n)
         return yield* Result.fail(new JevContractError({ message: 'Expected session-aligned one-minute bars' }))
       completed.push(bar)
