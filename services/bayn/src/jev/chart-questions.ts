@@ -1,6 +1,11 @@
 import { Result } from 'effect'
 
-import { hasEquityShortProtocol, hasCompositeEntryProtocol, isJevProtocolV52, usesJev116 } from './protocol-features'
+import {
+  hasEquityShortProtocol,
+  hasCompositeEntryProtocol,
+  isConcurrentJevProtocol,
+  usesJev116,
+} from './protocol-features'
 import { decodeJevResponse, jevModel, retainedJevModelV49, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -120,7 +125,7 @@ const chartReferencePriceMicros = (
   funding: EntryInferenceInput['funding'],
 ): string => {
   if (
-    isJevProtocolV52(protocol) &&
+    isConcurrentJevProtocol(protocol) &&
     funding.tradeAnchoredContext !== undefined &&
     /^[1-9][0-9]*$/.test(funding.tradeAnchoredContext.freshTrade.priceMicros)
   ) {
@@ -201,7 +206,7 @@ export const chartAssessmentsFromBoxes = (
             )
       return { answer, selected }
     }
-    const isV52 = isJevProtocolV52(source.protocol)
+    const isV52 = isConcurrentJevProtocol(source.protocol)
     const anchor = (name: 'support' | 'resistance'): typeof Anchor.Type => {
       if (presence(name).probability <= entryJudgmentThresholds.negativeAtMost) return absent
       const { answer, selected } = region(name)

@@ -7,7 +7,7 @@ import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
 
 import { operationalError } from '../errors'
 import { FillSchema, OrderStatus } from '../execution/contracts'
-import { isJevProtocolV52 } from '../jev/protocol-features'
+import { isConcurrentJevProtocol } from '../jev/protocol-features'
 import {
   decodeJevPortfolio,
   currentProtectionEvidenceVersion,
@@ -476,7 +476,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
         `,
         )
         const concurrentDisjointManage =
-          entry.protocolVersion !== null && isJevProtocolV52({ schemaVersion: entry.protocolVersion })
+          entry.protocolVersion !== null && isConcurrentJevProtocol({ schemaVersion: entry.protocolVersion })
         const portfolio = yield* Effect.fromResult(
           decodeJevPortfolio({
             purpose: JevPurpose.Manage,

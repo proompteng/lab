@@ -7,6 +7,7 @@ import { makeIntradayCycleDraft, selectIntradayExecutionSession } from '../cycle
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
+import { TechnicalReadiness } from '../market-data/features/feature-core'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
@@ -20,7 +21,7 @@ import { buildChartJevRequest } from './chart-questions'
 import { makeCompositeEntryJudgmentRequest } from './composite-questions'
 import { compositeEvidenceVersion, compositeQuestionNames } from './composite-scoring'
 import { decodeJevResponse, type JevResponse } from './contract'
-import { decideJevEntry, selectJevEntryCandidatesFromSupported } from './decision'
+import { decideJevEntry, passesV53VwapRegimePullbackGate, selectJevEntryCandidatesFromSupported } from './decision'
 import { decodeEntryHandoff } from './entry-inference-evidence'
 import {
   entryCompletionFixture,
@@ -42,6 +43,8 @@ import {
   candidateJevProtocolV51Identity,
   candidateJevProtocolV52Document,
   candidateJevProtocolV52Identity,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV53Identity,
   decodeJevProtocol,
   defaultJevProtocolDocument as protocol,
   retainedJevProtocolV46Document,
@@ -49,6 +52,7 @@ import {
   retainedJevProtocolV47Document,
 } from './protocol'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
+import { isConcurrentJevProtocol, isJevProtocolV53 } from './protocol-features'
 import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals, mayHaveFundableShortSource } from './short-entry'
@@ -58,6 +62,7 @@ import {
   bePolicyForProtocol,
   equityMacroContext,
   equityRiskParityMode,
+  portfolioRiskPolicyForProtocol,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
   targetExtensionMultiplierBpsForProtocol,
@@ -80,6 +85,9 @@ import {
   v52RiskParityPolicy,
   v52TargetExtensionMultiplierBps,
   v52TradeAnchoredEntryPolicy,
+  v53EquityPolicyHash,
+  v53PortfolioRiskPolicy,
+  v53VwapRegimePullbackPolicy,
   MacroContextSchema,
 } from './v47-equity-policy'
 
@@ -1813,4 +1821,110 @@ test('v52 concurrent open-risk headroom preserves exact 1-share affordability ac
   const zeroShareEv = nativeJevDecisionEvidence({ observation: zeroShareObs, protocol: decodedV52 })
   const zeroShareTarget = Result.getOrThrow(decideJevEntry(zeroShareEv))
   expect(zeroShareTarget.selectedSymbols).toEqual([])
+})
+
+test('bayn.jev.protocol.v53 locks exact production hashes, concurrent policy, and disables BE ratchet', () => {
+  const decodedV53 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV53Document))
+  expect(decodedV53.schemaVersion).toBe('bayn.jev.protocol.v53')
+  expect(decodedV53.maximumPositions).toBe(6)
+  expect(decodedV53.maximumGrossWeight).toBe(3.8)
+  expect(decodedV53.maximumSymbolWeight).toBe(1.25)
+  expect(decodedV53.maximumHoldingMinutes).toBe(360)
+  expect(candidateJevProtocolV53Identity.behaviorHash).toBe(
+    '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
+  )
+  expect(candidateJevProtocolV53Identity.parameterHash).toBe(
+    '120e911409045ce308548ad8d7f1c233862cf723392d998522e00f64b1ac29fa',
+  )
+  expect(v53EquityPolicyHash).toBe('38f8317325133da8aee547607726fd3c71875426e599ce06202f71d811a6072c')
+  expect(candidateJevProtocolV53Identity.protocolHash).toBe(
+    'e8453c3171b1c51b172ce9cda907aa6947c631c36e62e29211e145aca39e17d2',
+  )
+  expect(isJevProtocolV53(decodedV53)).toBe(true)
+  expect(isConcurrentJevProtocol(decodedV53)).toBe(true)
+  expect(portfolioRiskPolicyForProtocol(decodedV53)).toEqual(v53PortfolioRiskPolicy)
+  expect(v53VwapRegimePullbackPolicy.benchmarkSymbol).toBe('QQQ')
+  expect(v53VwapRegimePullbackPolicy.openDelayMinutes).toBe(30)
+  expect(candidateJevProtocolV52Identity.protocolHash).toBe(
+    'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40',
+  )
+})
+
+test('passesV53VwapRegimePullbackGate enforces QQQ regime + symbol VWAP pullback with technical and rolling fallback', () => {
+  const makeBar = (symbol: string, close: number, eventAt: string) =>
+    ({
+      symbol,
+      open: close,
+      high: close,
+      low: close,
+      close,
+      volume: 1000,
+      eventAt,
+    }) as never
+
+  // Rolling VWAP fallback (no manifest.streaming.technical):
+  // QQQ bars: 500 -> 510 (rolling VWAP = 505, close = 510 > VWAP -> bull regime)
+  // NVDA bars: 120 -> 110 (rolling VWAP = 115, close = 110 <= VWAP -> pullback)
+  const bullPullbackSnapshot = {
+    manifest: { streaming: {} },
+    bars: [
+      makeBar('QQQ', 500, '2026-12-18T15:00:00Z'),
+      makeBar('QQQ', 510, '2026-12-18T15:01:00Z'),
+      makeBar('NVDA', 120, '2026-12-18T15:00:00Z'),
+      makeBar('NVDA', 110, '2026-12-18T15:01:00Z'),
+    ],
+  } as never
+  expect(passesV53VwapRegimePullbackGate(bullPullbackSnapshot, 'NVDA', 'LONG')).toBe(true)
+  expect(passesV53VwapRegimePullbackGate(bullPullbackSnapshot, 'NVDA', 'SHORT')).toBe(false)
+
+  // Bear regime (QQQ 510 -> 500, close < VWAP) + bounce (NVDA 110 -> 120, close >= VWAP):
+  const bearBounceSnapshot = {
+    manifest: { streaming: {} },
+    bars: [
+      makeBar('QQQ', 510, '2026-12-18T15:00:00Z'),
+      makeBar('QQQ', 500, '2026-12-18T15:01:00Z'),
+      makeBar('NVDA', 110, '2026-12-18T15:00:00Z'),
+      makeBar('NVDA', 120, '2026-12-18T15:01:00Z'),
+    ],
+  } as never
+  expect(passesV53VwapRegimePullbackGate(bearBounceSnapshot, 'NVDA', 'SHORT')).toBe(true)
+  expect(passesV53VwapRegimePullbackGate(bearBounceSnapshot, 'NVDA', 'LONG')).toBe(false)
+
+  // Streaming session VWAP (TechnicalReadiness.Ready) overrides rolling fallback:
+  const technicalSnapshot = {
+    manifest: {
+      streaming: {
+        schemaVersion: 'bayn.streaming-input-cut.v1',
+        technical: {
+          features: [
+            {
+              value: {
+                material: {
+                  symbol: 'QQQ',
+                  windowEndMs: 2000,
+                  values: {
+                    vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '505000000' },
+                  },
+                },
+              },
+            },
+            {
+              value: {
+                material: {
+                  symbol: 'NVDA',
+                  windowEndMs: 2000,
+                  values: {
+                    vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '115000000' },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+    bars: [makeBar('QQQ', 510, '2026-12-18T15:01:00Z'), makeBar('NVDA', 112, '2026-12-18T15:01:00Z')],
+  } as never
+  expect(passesV53VwapRegimePullbackGate(technicalSnapshot, 'NVDA', 'LONG')).toBe(true)
+  expect(passesV53VwapRegimePullbackGate(technicalSnapshot, 'NVDA', 'SHORT')).toBe(false)
 })

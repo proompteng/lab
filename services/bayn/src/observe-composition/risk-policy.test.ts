@@ -6,8 +6,7 @@ import { canonicalHashV1Result } from '../hash'
 import { executionMandateAllocationCapitalMicros } from '../execution/mandate'
 import { fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
 import { retainedJevProtocolV40Document } from '../jev/protocol'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
-import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeExecutionRiskPolicy, makeV53PaperRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { accountEntryProtectionReasons, accountLossMicros, PolicySchema, Reason } from '../risk'
 
 test('removes sandbox turnover cap while preserving the complete live policy and other sandbox limits', () => {
@@ -177,4 +176,24 @@ test('rebinding a sandbox mandate preserves turnover above the former million-do
     )
     expect(capital).toBe(environment === BrokerEnvironment.Sandbox ? 100_000_000_000n : 0n)
   }
+})
+
+test('v53 sandbox execution risk policy (v7) widens single-order and portfolio caps while keeping live on v3', () => {
+  const v7 = Result.getOrThrow(makeV53PaperRiskPolicy('test-account', fixtureProtocol.universe))
+  expect(v7.schemaVersion).toBe('bayn.execution-risk-policy.v7')
+  expect(v7.maxOrderNotionalMicros).toBe('125000000000')
+  expect(v7.maxSymbolExposureMicros).toBe('125000000000')
+  expect(v7.maxGrossExposureMicros).toBe('360000000000')
+  expect(v7.maxNetExposureMicros).toBe('330000000000')
+  expect(v7.maxDailyTradedNotionalMicros).toBeNull()
+  expect(v7.maxDailyLossMicros).toBe('10000000000')
+  expect(v7.maxDrawdownMicros).toBe('15000000000')
+
+  const v7Hash = Result.getOrThrow(canonicalHashV1Result(v7))
+  expect(
+    Result.getOrThrow(strategyExecutionRiskPolicy('test-account', fixtureRuntime, BrokerEnvironment.Sandbox, v7Hash)),
+  ).toEqual(v7)
+  expect(
+    Result.isFailure(strategyExecutionRiskPolicy('test-account', fixtureRuntime, BrokerEnvironment.Live, v7Hash)),
+  ).toBe(true)
 })

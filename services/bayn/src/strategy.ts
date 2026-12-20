@@ -5,13 +5,13 @@ import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
 import {
-  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   type JevProtocol,
 } from './jev/protocol'
-import { isJevProtocolV52 } from './jev/protocol-features'
+import { isConcurrentJevProtocol } from './jev/protocol-features'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
 import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
@@ -42,7 +42,7 @@ export const loadIntradayAlphaV4Policy = () =>
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
 export const activeStrategyBehaviorHash = jevBehaviorHash
-export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV52Document)
+export const loadActiveStrategyProtocol = () => decodeJevProtocol(candidateJevProtocolV53Document)
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<
@@ -79,4 +79,4 @@ export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol =
 }
 
 export const supportsConcurrentDisjointPositions = (runtime: StrategyRuntime): boolean =>
-  isIntradayAlphaRuntime(runtime) || isJevProtocolV52(strategyTradingProtocol(runtime))
+  isIntradayAlphaRuntime(runtime) || isConcurrentJevProtocol(strategyTradingProtocol(runtime))

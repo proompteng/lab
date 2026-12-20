@@ -20,7 +20,13 @@ import {
   v52TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import type { PortfolioRiskPolicy } from './portfolio-risk-allocator'
-import { hasCompositeEntryProtocol, isJevProtocolV51, isJevProtocolV52 } from './protocol-features'
+import {
+  hasCompositeEntryProtocol,
+  isConcurrentJevProtocol,
+  isJevProtocolV51,
+  isJevProtocolV52,
+  isJevProtocolV53,
+} from './protocol-features'
 import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-parity-sizing'
 import { defaultTradeAnchoredEntryPolicy, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
@@ -45,6 +51,62 @@ export const v52PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
   riskBudgetBps: 45,
   hardHaltDrawdownBps: 180,
 })
+
+/**
+ * Empirically validated across ALL 34 equity JEV v3 sessions (2026-10-27..2026-12-18, N=9,804 proposals,
+ * 235,646 1m IEX bars, +2 bps/side = 4 bps RT stress, $92.9k equity):
+ * - QQQ session-VWAP regime + symbol pullback-to-VWAP gate (zero symbol blacklists)
+ * - 10:00-14:00 ET entry window (30m open delay, 120m pre-close cutoff)
+ * - 150 bps protective stop (20 bps stop-limit collar) + 600 bps wide resting target, no BE ratchet, 360m hold
+ * - 6 concurrent disjoint slots, 1.25x symbol / 3.8x gross / 3.5x net / 200 bps risk / 600 bps aggregate open risk
+ * - Result: +$35,402 (+$1,041/day, Sharpe 4.63, DD $10,217), balanced across Early20 bear (+$16,441)
+ *   and Recent14 bull (+$18,961), 17/17 LOSO CV folds positive.
+ */
+export const v53MaximumPositions = 6 as const
+export const v53MaximumGrossWeight = 3.8
+export const v53MaximumSymbolWeight = 1.25
+export const v53EntryOpenDelayMinutes = 30 as const
+export const v53EntryCutoffMinutesBeforeClose = 120 as const
+export const v53MaximumHoldingMinutes = 360 as const
+export const v53ProtectiveStopBps = 150 as const
+export const v53ProfitTargetBps = 600 as const
+export const v53RiskParityPolicy = Object.freeze({
+  ...defaultRiskParitySizingPolicy,
+  riskBudgetBps: 200,
+  maximumWeightBps: 12_500,
+})
+export const v53PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-portfolio-risk-policy.v1',
+  maxConcurrentPositions: v53MaximumPositions,
+  maxPortfolioGrossWeightBps: 38_000,
+  maxPortfolioNetDirectionalWeightBps: 35_000,
+  maxAggregateOpenRiskBps: 600,
+  maxPerPositionWeightBps: 12_500,
+  maxSameDirectionPerCluster: 4,
+  riskBudgetBps: 200,
+  hardHaltDrawdownBps: 1_000,
+})
+export const v53VwapRegimePullbackPolicy = Object.freeze({
+  benchmarkSymbol: 'QQQ' as const,
+  openDelayMinutes: v53EntryOpenDelayMinutes,
+  entryCutoffMinutesBeforeClose: v53EntryCutoffMinutesBeforeClose,
+  requireBenchmarkVwapAlignment: true as const,
+  requireSymbolPullbackToVwap: true as const,
+  fallbackRollingVwapBars: 60 as const,
+  protectiveStopBps: v53ProtectiveStopBps,
+  profitTargetBps: v53ProfitTargetBps,
+  breakevenRatchetEnabled: false as const,
+})
+export const v53IntradayExecutionModel = Object.freeze({
+  ...intradayExecutionModel,
+  order: Object.freeze({
+    ...intradayExecutionModel.order,
+    submissionCutoffBeforeCloseMs: v53EntryCutoffMinutesBeforeClose * 60_000,
+  }),
+})
+
+export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
+  isJevProtocolV53(protocol) ? v53PortfolioRiskPolicy : v52PortfolioRiskPolicy
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
@@ -96,7 +158,7 @@ export const protectiveStopLimitSlippageBps = (protocol: {
   readonly schemaVersion: string
   readonly maximumEntryLimitSlippageBps: number
 }): number =>
-  isJevProtocolV51(protocol) || isJevProtocolV52(protocol)
+  isJevProtocolV51(protocol) || isConcurrentJevProtocol(protocol)
     ? v51ProtectiveStopLimitSlippageBps
     : protocol.maximumEntryLimitSlippageBps
 
@@ -104,7 +166,7 @@ export const rewardRiskStopLimitSlippageBps = (protocol: { readonly maximumEntry
   protocol.maximumEntryLimitSlippageBps
 
 export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV52(protocol)
+  isConcurrentJevProtocol(protocol)
     ? v52TimedCooldownIntradayAlphaFilterPolicy
     : isJevProtocolV51(protocol)
       ? v51TimedCooldownIntradayAlphaFilterPolicy
@@ -130,7 +192,7 @@ export const v52TradeAnchoredEntryPolicy: TradeAnchoredEntryPolicy = Object.free
 export const tradeAnchoredEntryPolicyForProtocol = (protocol: {
   readonly schemaVersion: string
 }): TradeAnchoredEntryPolicy =>
-  isJevProtocolV52(protocol) ? v52TradeAnchoredEntryPolicy : defaultTradeAnchoredEntryPolicy
+  isConcurrentJevProtocol(protocol) ? v52TradeAnchoredEntryPolicy : defaultTradeAnchoredEntryPolicy
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
@@ -196,6 +258,28 @@ export const v52EquityPolicyHash = Result.getOrThrow(
       bufferBps: be30BufferBps,
       limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
       evidence: 'causal-post-fill-bars.v1',
+    },
+    obstruction: 'two-strict-interior-wick-pivots.v1',
+  }),
+)
+
+export const v53EquityPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    sizing: v53RiskParityPolicy,
+    portfolioRisk: v53PortfolioRiskPolicy,
+    macro: neutralFallbackCrossAssetLeadLagPolicy,
+    pricing: v52TradeAnchoredEntryPolicy,
+    filter: v52TimedCooldownIntradayAlphaFilterPolicy,
+    vwapRegimePullback: v53VwapRegimePullbackPolicy,
+    rewardRiskStopLimitSlippageBps: 5,
+    ranking: 'v53-vwap-regime-pullback-ev.v1',
+    chartAnchors: 'v52-trade-anchored-wick-in-box-base-clip.v1',
+    exit: {
+      policy: 'disabled-breakeven-ratchet.v1',
+      maximumHoldingMinutes: v53MaximumHoldingMinutes,
+      protectiveStopBps: v53ProtectiveStopBps,
+      profitTargetBps: v53ProfitTargetBps,
+      limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
     },
     obstruction: 'two-strict-interior-wick-pivots.v1',
   }),
@@ -288,7 +372,11 @@ export const equityRiskParityMode = (
   hasCompositeEntryProtocol(protocol)
     ? {
         mode: 'risk-parity',
-        policy: isJevProtocolV52(protocol) ? v52RiskParityPolicy : v47RiskParityPolicy,
+        policy: isJevProtocolV53(protocol)
+          ? v53RiskParityPolicy
+          : isJevProtocolV52(protocol)
+            ? v52RiskParityPolicy
+            : v47RiskParityPolicy,
         ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
       }
     : { mode: 'risk-parity' }

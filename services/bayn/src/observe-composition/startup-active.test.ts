@@ -26,7 +26,7 @@ const prepare = (strategy: StrategyRuntime) =>
 
 test('autonomous startup admits the exact source-selected JEV active identity', () => {
   const activePolicy = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v52')
+  expect(activePolicy.schemaVersion).toBe('bayn.jev.protocol.v53')
   expect(activePolicy.model).toBe('jev-1.16.0')
   const provenance = Result.getOrThrow(
     makeRuntimeProvenanceResult({
@@ -42,7 +42,7 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
   const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40')
+  expect(result.strategyProtocolHash).toBe('e8453c3171b1c51b172ce9cda907aa6947c631c36e62e29211e145aca39e17d2')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {

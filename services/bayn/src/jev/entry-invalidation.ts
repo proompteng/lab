@@ -5,7 +5,7 @@ import { jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
-import { isJevProtocolV52 } from './protocol-features'
+import { isConcurrentJevProtocol } from './protocol-features'
 import { jevEntryQuoteExclusion } from './trading-signals'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -80,5 +80,5 @@ export const jevPendingEntryBoundaryCrossed = (
         new JevContractError({ message: 'Pending entry cancellation evidence cannot precede its decision or quote' }),
       )
     if (!jevProtectiveQuoteIsFresh(quote, evaluatedAt, protocol.maximumQuoteAgeMs)) return false
-    return yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52(protocol))
+    return yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isConcurrentJevProtocol(protocol))
   })

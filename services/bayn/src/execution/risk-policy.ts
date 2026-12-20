@@ -98,6 +98,30 @@ const retainedPaperRiskPolicy = (accountId: string, allowedSymbols: readonly str
     maxDrawdownMicros: dollarsToMicros(10_000n),
   }))
 
+/** Sandbox paper risk policy for v53 concurrent intraday JEV (fixes the $40k single-order cap bug). */
+export const makeV53PaperRiskPolicy = (accountId: string, allowedSymbols: readonly string[]) =>
+  Schema.decodeUnknownResult(
+    PolicySchema,
+    strictParseOptions,
+  )({
+    schemaVersion: 'bayn.execution-risk-policy.v7',
+    accountId,
+    brokerMode: BrokerMode.Execution,
+    allowedSymbols: [...allowedSymbols].sort(),
+    allowedOrderTypes: [OrderType.Limit, OrderType.StopLimit],
+    allowedTimeInForce: [TimeInForce.Day, TimeInForce.GoodUntilCanceled, TimeInForce.ImmediateOrCancel],
+    maxOpenOrders: allowedSymbols.length,
+    ...observeRiskLimits,
+    maxOrderNotionalMicros: dollarsToMicros(125_000n),
+    maxSymbolExposureMicros: dollarsToMicros(125_000n),
+    maxGrossExposureMicros: dollarsToMicros(360_000n),
+    maxNetExposureMicros: dollarsToMicros(330_000n),
+    maxDailyTradedNotionalMicros: null,
+    maxDailyLossMicros: dollarsToMicros(10_000n),
+    maxDrawdownMicros: dollarsToMicros(15_000n),
+    maxAdverseSlippageBps: pureEtfEntryCollarBps,
+  })
+
 export const makeBuildContractRiskPolicy = (symbols: readonly string[]) =>
   makeExecutionRiskPolicy('build-contract', symbols, BrokerEnvironment.Sandbox, true)
 
@@ -108,6 +132,7 @@ export const approvedExecutionRiskPolicyHashes = (accountId: string, allowedSymb
       makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox),
       makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Sandbox, true),
       makeExecutionRiskPolicy(accountId, allowedSymbols, BrokerEnvironment.Live, true),
+      makeV53PaperRiskPolicy(accountId, allowedSymbols),
       retainedUncappedPaperRiskPolicy(accountId, allowedSymbols),
       retainedPaperRiskPolicy(accountId, allowedSymbols),
     ].map((policy) => Result.flatMap(policy, canonicalHashV1Result)),
@@ -119,8 +144,13 @@ export const resolveExecutionRiskPolicy = (
   brokerEnvironment: BrokerEnvironment = BrokerEnvironment.Live,
   riskPolicyHash?: string,
   pureEtf = false,
+  v53Paper = false,
 ) =>
   Result.gen(function* () {
+    if (brokerEnvironment === BrokerEnvironment.Sandbox && (v53Paper || riskPolicyHash !== undefined)) {
+      const v7Policy = yield* makeV53PaperRiskPolicy(accountId, symbols)
+      if (riskPolicyHash === undefined || riskPolicyHash === (yield* canonicalHashV1Result(v7Policy))) return v7Policy
+    }
     if (pureEtf || riskPolicyHash !== undefined) {
       const etfPolicy = yield* makeExecutionRiskPolicy(accountId, symbols, brokerEnvironment, true)
       if (riskPolicyHash === undefined || riskPolicyHash === (yield* canonicalHashV1Result(etfPolicy))) return etfPolicy
@@ -169,4 +199,5 @@ export const strategyExecutionRiskPolicy = (
     riskPolicyHash,
     strategy.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v3' ||
       strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v52',
+    strategy.definition.parameters.schemaVersion === 'bayn.jev.protocol.v53',
   )

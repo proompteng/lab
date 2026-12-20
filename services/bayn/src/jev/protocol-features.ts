@@ -5,8 +5,10 @@ export const isJevProtocolV46 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV50 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v50'
 export const isJevProtocolV51 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v51'
 export const isJevProtocolV52 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v52'
+export const isJevProtocolV53 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v53'
+export const isConcurrentJevProtocol = (protocol: Version) => isJevProtocolV52(protocol) || isJevProtocolV53(protocol)
 export const usesJev116 = (protocol: Version) =>
-  isJevProtocolV50(protocol) || isJevProtocolV51(protocol) || isJevProtocolV52(protocol)
+  isJevProtocolV50(protocol) || isJevProtocolV51(protocol) || isJevProtocolV52(protocol) || isJevProtocolV53(protocol)
 export const hasVerifiedStopProtocol = (protocol: Version) =>
   protocol.schemaVersion === 'bayn.jev.protocol.v49' || usesJev116(protocol)
 export const hasCompositeEntryProtocol = (protocol: Version) =>

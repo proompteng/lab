@@ -54,17 +54,18 @@ export const PortfolioRiskSymbolSchema = Schema.String.pipe(
 )
 const SideSchema = Schema.Enum(RiskParitySide)
 const PositiveBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000))
-const PositiveGrossBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(20_000))
+const PositiveSymbolWeightBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(15_000))
+const PositiveGrossBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
+const NonNegativeNetBps = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
 
 export const PortfolioRiskPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v1'),
   maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
   maxPortfolioGrossWeightBps: PositiveGrossBps,
-  maxPortfolioNetDirectionalWeightBps: NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000)),
+  maxPortfolioNetDirectionalWeightBps: NonNegativeNetBps,
   maxAggregateOpenRiskBps: PositiveBps,
-  maxPerPositionWeightBps: PositiveBps,
-  // The relaxed research cap may allow a pair, but no policy permits stacking three.
-  maxSameDirectionPerCluster: Schema.Literals([1, 2]),
+  maxPerPositionWeightBps: PositiveSymbolWeightBps,
+  maxSameDirectionPerCluster: Schema.Literals([1, 2, 4]),
   riskBudgetBps: PositiveBps,
   hardHaltDrawdownBps: PositiveBps,
 }).check(
