@@ -513,6 +513,10 @@ describeNativeJevPostgres((postgres) => {
         expect(
           Result.isFailure(yield* insert('jev', '7'.repeat(64), 3, 'bayn.jev.protocol.v24').pipe(Effect.result)),
         ).toBe(true)
+        yield* insert('jev', '6'.repeat(64), 3, 'bayn.intraday-alpha-policy.v4')
+        expect(
+          yield* sql`SELECT strategy_parameter_schema_version FROM authority_generations WHERE generation_hash = ${'6'.repeat(64)}`,
+        ).toEqual([{ strategy_parameter_schema_version: 'bayn.intraday-alpha-policy.v4' }])
         expect(
           yield* sql`SELECT strategy_parameter_schema_version FROM authority_generations WHERE generation_hash = ${'9'.repeat(64)}`,
         ).toEqual([{ strategy_parameter_schema_version: protocol.schemaVersion }])
@@ -770,6 +774,33 @@ describeNativeJevPostgres((postgres) => {
           },
         ])
           expect(Result.isFailure(yield* store.read(input).pipe(Effect.result))).toBe(true)
+      }),
+    )
+  })
+
+  test('verifyJevPortfolioSources admits bayn.intraday-alpha-target.v4 entries for durable position management', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const { portfolio } = yield* seedManagedPosition()
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP
+              AS SELECT * FROM public.autonomous_cycle_shadow_decisions`
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions
+              SET document = jsonb_set(document, '{strategyDecision,schemaVersion}', '"bayn.intraday-alpha-target.v4"'::jsonb)
+              WHERE cycle_id = ${nativeInput.cycleId} AND decision_hash = ${portfolio.entryDecisionHash}`
+            yield* verifyJevPortfolioSources(sql, nativeInput.cycleId, portfolio)
+            yield* sql`UPDATE autonomous_cycle_shadow_decisions
+              SET document = jsonb_set(document, '{strategyDecision,schemaVersion}', '"bayn.intraday-alpha-target.v99"'::jsonb)
+              WHERE cycle_id = ${nativeInput.cycleId} AND decision_hash = ${portfolio.entryDecisionHash}`
+            expect(
+              Result.isFailure(
+                yield* verifyJevPortfolioSources(sql, nativeInput.cycleId, portfolio).pipe(Effect.result),
+              ),
+            ).toBe(true)
+          }),
+        )
       }),
     )
   })

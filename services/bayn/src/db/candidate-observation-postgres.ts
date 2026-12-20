@@ -131,13 +131,15 @@ export const latestJevObservationWindowQuery = (
   { cycleId, purpose, schemaVersion }: Parameters<CandidateObservationStore['Service']['latestJevWindowEnd']>[0],
 ) => {
   const schema =
-    schemaVersion === 'bayn.intraday-alpha-observation.v3'
-      ? sql`'bayn.intraday-alpha-observation.v3'`
-      : schemaVersion === 'bayn.intraday-alpha-observation.v2'
-        ? sql`'bayn.intraday-alpha-observation.v2'`
-        : schemaVersion === 'bayn.intraday-alpha-observation.v1'
-          ? sql`'bayn.intraday-alpha-observation.v1'`
-          : sql`'bayn.jev-observation.v1'`
+    schemaVersion === 'bayn.intraday-alpha-observation.v4'
+      ? sql`'bayn.intraday-alpha-observation.v4'`
+      : schemaVersion === 'bayn.intraday-alpha-observation.v3'
+        ? sql`'bayn.intraday-alpha-observation.v3'`
+        : schemaVersion === 'bayn.intraday-alpha-observation.v2'
+          ? sql`'bayn.intraday-alpha-observation.v2'`
+          : schemaVersion === 'bayn.intraday-alpha-observation.v1'
+            ? sql`'bayn.intraday-alpha-observation.v1'`
+            : sql`'bayn.jev-observation.v1'`
   return purpose !== JevPurpose.Entry
     ? sql`
         SELECT max(payload #>> '{manifest,rangeEndAt}') AS at FROM intraday_candidate_observations
@@ -220,7 +222,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
             WHERE c.account_id = ${accountId}
               AND c.execution_session_date = ${sessionDate}
               AND c.strategy_protocol_hash = ${strategyProtocolHash}
-              AND d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
+              AND d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
               AND jsonb_array_length(COALESCE(d.document -> 'orderedIntentIds', '[]'::jsonb)) > 0
           `,
         )

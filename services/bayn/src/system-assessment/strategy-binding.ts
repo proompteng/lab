@@ -15,6 +15,7 @@ import { JevProtocolSchema, jevBehaviorHash, usesJevOnlyInference, type JevProto
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import {
   IntradayAlphaV2PolicySchema,
+  IntradayAlphaV4PolicySchema,
   PureEtfPolicySchema,
   intradayAlphaPromptPolicy,
   intradayAlphaStrategyIdentity,
@@ -37,6 +38,7 @@ export enum ResearchStrategyEngine {
   Jev = 'JEV_V44',
   IntradayAlpha = 'INTRADAY_ALPHA_V2',
   PureEtf = 'INTRADAY_ALPHA_V3',
+  IntradayAlphaV4 = 'INTRADAY_ALPHA_V4',
   EntryAblation = 'ENTRY_ABLATION_V1',
   RepeatedMomentum = 'REPEATED_MOMENTUM_V1',
   FrozenDeployed = 'FROZEN_DEPLOYED_V3',
@@ -54,16 +56,30 @@ const PureEtfMaterialSchema = Schema.Struct({
   engine: Schema.Literal(ResearchStrategyEngine.PureEtf),
   parameters: PureEtfPolicySchema,
 })
+const AlphaV4MaterialSchema = Schema.Struct({
+  engine: Schema.Literal(ResearchStrategyEngine.IntradayAlphaV4),
+  parameters: IntradayAlphaV4PolicySchema,
+})
 export const isAlphaEngine = (
   engine: ResearchStrategyEngine | undefined,
-): engine is ResearchStrategyEngine.IntradayAlpha | ResearchStrategyEngine.PureEtf =>
-  engine === ResearchStrategyEngine.IntradayAlpha || engine === ResearchStrategyEngine.PureEtf
+): engine is
+  | ResearchStrategyEngine.IntradayAlpha
+  | ResearchStrategyEngine.PureEtf
+  | ResearchStrategyEngine.IntradayAlphaV4 =>
+  engine === ResearchStrategyEngine.IntradayAlpha ||
+  engine === ResearchStrategyEngine.PureEtf ||
+  engine === ResearchStrategyEngine.IntradayAlphaV4
 
 export const isAlphaBinding = (
   binding: { readonly engine: ResearchStrategyEngine } | null | undefined,
 ): binding is Extract<
   ResearchStrategyBinding,
-  { readonly engine: ResearchStrategyEngine.IntradayAlpha | ResearchStrategyEngine.PureEtf }
+  {
+    readonly engine:
+      | ResearchStrategyEngine.IntradayAlpha
+      | ResearchStrategyEngine.PureEtf
+      | ResearchStrategyEngine.IntradayAlphaV4
+  }
 > => isAlphaEngine(binding?.engine)
 
 const AblationMaterialSchema = Schema.Struct({
@@ -83,6 +99,7 @@ const ResearchStrategyMaterialSchema = Schema.Union([
   JevMaterialSchema,
   AlphaMaterialSchema,
   PureEtfMaterialSchema,
+  AlphaV4MaterialSchema,
   AblationMaterialSchema,
   MomentumMaterialSchema,
   FrozenMaterialSchema,
@@ -98,6 +115,7 @@ export const ServingResearchStrategyBindingSchema = Schema.Union([
   Schema.Struct({ ...bindingFields, ...JevMaterialSchema.fields }),
   Schema.Struct({ ...bindingFields, ...AlphaMaterialSchema.fields }),
   Schema.Struct({ ...bindingFields, ...PureEtfMaterialSchema.fields }),
+  Schema.Struct({ ...bindingFields, ...AlphaV4MaterialSchema.fields }),
 ])
 export type ServingResearchStrategyBinding = typeof ServingResearchStrategyBindingSchema.Type
 export const ResearchStrategyBindingSchema = Schema.Union([
@@ -128,6 +146,7 @@ const strategyIdentity = (material: ResearchStrategyMaterial) =>
     switch (material.engine) {
       case ResearchStrategyEngine.PureEtf:
       case ResearchStrategyEngine.IntradayAlpha:
+      case ResearchStrategyEngine.IntradayAlphaV4:
         return yield* intradayAlphaStrategyIdentity(material.parameters)
       case ResearchStrategyEngine.EntryAblation:
         return yield* entryAblationStrategyIdentity(material.parameters)
@@ -225,6 +244,7 @@ export const researchStrategyInferenceModels = (
     case ResearchStrategyEngine.FrozenDeployed:
     case ResearchStrategyEngine.RepeatedMomentum:
     case ResearchStrategyEngine.PureEtf:
+    case ResearchStrategyEngine.IntradayAlphaV4:
       return []
     case ResearchStrategyEngine.IntradayAlpha:
       return binding.parameters.catalystVeto.enabled
@@ -262,7 +282,10 @@ export const researchStrategyPolicyMaterial = (binding: ResearchStrategyBinding)
     }
   if (isAlphaBinding(binding))
     return {
-      prompts: binding.engine === ResearchStrategyEngine.PureEtf ? { inference: false } : intradayAlphaPromptPolicy,
+      prompts:
+        binding.engine === ResearchStrategyEngine.PureEtf || binding.engine === ResearchStrategyEngine.IntradayAlphaV4
+          ? { inference: false }
+          : intradayAlphaPromptPolicy,
       continuationAndExits: {
         schemaVersion: 'bayn.native-alpha-continuation-policy.v1' as const,
         policy: binding.parameters,

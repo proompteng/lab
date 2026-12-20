@@ -49,15 +49,6 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: openresearch
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openresearch-library
-      ports:
-        - {port: 8080, protocol: TCP}
-    - to:
-        - namespaceSelector:
-            matchLabels:
               kubernetes.io/metadata.name: kube-system
           podSelector:
             matchLabels:

@@ -2,7 +2,6 @@ type EnvSource = Record<string, string | undefined>
 
 const DEFAULT_HTTP_TIMEOUT_MS = 2_000
 const DEFAULT_AGENTS_SERVICE_BASE_URL = 'http://agents.agents.svc.cluster.local'
-const DEFAULT_OPENRESEARCH_MCP_URL = 'http://openresearch-library.openresearch.svc.cluster.local:8080/mcp'
 
 const normalizeNonEmpty = (value: string | undefined | null) => {
   const normalized = value?.trim()
@@ -51,7 +50,6 @@ export type TerminalRuntimeConfig = {
 export type CodexClientConfig = {
   agentsMcpUrl: string
   atlasMcpUrl: string
-  openresearchMcpUrl: string
   binaryPath: string
   flamingo: {
     model: string
@@ -122,29 +120,6 @@ const resolveFlamingoConfig = (env: EnvSource): CodexClientConfig['flamingo'] =>
   return { model, baseUrl: baseUrl.replace(/\/+$/, ''), reasoningEffort }
 }
 
-const resolveOpenResearchMcpUrl = (env: EnvSource): string => {
-  const raw =
-    normalizeNonEmpty(env.OPENRESEARCH_MCP_URL) ??
-    normalizeNonEmpty(env.JANGAR_OPENRESEARCH_MCP_URL) ??
-    DEFAULT_OPENRESEARCH_MCP_URL
-  let endpoint: URL
-  try {
-    endpoint = new URL(raw)
-  } catch {
-    throw new Error('OPENRESEARCH_MCP_URL must be an absolute HTTP(S) URL')
-  }
-  if (
-    !['http:', 'https:'].includes(endpoint.protocol) ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.search ||
-    endpoint.hash
-  ) {
-    throw new Error('OPENRESEARCH_MCP_URL must be an HTTP(S) URL without credentials, query or fragment')
-  }
-  return raw
-}
-
 export const resolveCodexClientConfig = (env: EnvSource = process.env): CodexClientConfig => {
   const port = normalizeNonEmpty(env.UI_PORT) ?? normalizeNonEmpty(env.PORT) ?? '8080'
   const agentsServiceBaseUrl = normalizeNonEmpty(env.AGENTS_SERVICE_BASE_URL) ?? DEFAULT_AGENTS_SERVICE_BASE_URL
@@ -154,7 +129,6 @@ export const resolveCodexClientConfig = (env: EnvSource = process.env): CodexCli
       normalizeNonEmpty(env.JANGAR_ATLAS_MCP_URL) ??
       normalizeNonEmpty(env.JANGAR_MCP_URL) ??
       `http://127.0.0.1:${port}/mcp`,
-    openresearchMcpUrl: resolveOpenResearchMcpUrl(env),
     binaryPath: normalizeNonEmpty(env.JANGAR_CODEX_BINARY) ?? 'codex',
     flamingo: resolveFlamingoConfig(env),
   }

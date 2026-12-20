@@ -172,7 +172,7 @@ export const readSystemAlphaObservations = (
       SELECT observation.content_hash AS "contentHash", observation.payload,
         to_char(observation.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
       FROM intraday_candidate_observations AS observation
-      WHERE observation.payload->>'schemaVersion' IN ('bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3')
+      WHERE observation.payload->>'schemaVersion' IN ('bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3', 'bayn.intraday-alpha-observation.v4')
         AND observation.payload->>'authorityGenerationHash' = ${generationHash}
         AND observation.payload #>> '{portfolio,brokerState,account,accountId}' = ${accountId}
         AND observation.observed_at <= ${asOf}::timestamptz

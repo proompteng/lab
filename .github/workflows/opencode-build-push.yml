@@ -79,7 +79,9 @@ jobs:
     with:
       image_name: opencode
       package_attr: opencode-image
-      tmpfs: true
+      # Skopeo precomputes layer digests in /var/tmp. ARM64 needs the warm
+      # 64 GiB pool to hold the archive and its temporary layers together.
+      tmpfs: false
       amd64_tmpfs_large: true
       tag: sha-${{ github.sha }}
       publish_kargo_tag: true

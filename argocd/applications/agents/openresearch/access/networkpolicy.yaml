@@ -35,7 +35,7 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: openresearch
-  policyTypes: [Ingress, Egress]
+  policyTypes: [Ingress]
   ingress:
     - from:
         - namespaceSelector:
@@ -44,76 +44,8 @@ spec:
           podSelector:
             matchLabels:
               tailscale.com/managed: "true"
-              tailscale.com/parent-resource: openresearch-tailscale
+              tailscale.com/parent-resource: openresearch
               tailscale.com/parent-resource-ns: openresearch
-              tailscale.com/parent-resource-type: ingress
+              tailscale.com/parent-resource-type: svc
       ports:
-        - {port: 8081, protocol: TCP}
-  egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openresearch-library
-      ports:
-        - {port: 8080, protocol: TCP}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: research-contributors
-  namespace: openresearch
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: openresearch-library
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openresearch
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: agents-shell
-              app.kubernetes.io/instance: agents
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agents
-          podSelector:
-            matchExpressions:
-              - key: agents.proompteng.ai/agent
-                operator: In
-                values: [agy-ultra, codex-agent, agents-primitives-agent, codex-smoke-agent, anypi-agent]
-              - key: agents.proompteng.ai/run-uid
-                operator: Exists
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: jangar
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/instance: jangar-openwebui
-              app.kubernetes.io/component: open-webui
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: jangar
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jangar
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: opencode
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: opencode
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: hermes
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: hermes
-              app.kubernetes.io/component: gateway
-      ports:
-        - {port: 8080, protocol: TCP}
+        - {port: 4791, protocol: TCP}
