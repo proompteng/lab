@@ -80,7 +80,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
                   AND c.account_id = i.account_id
                   AND c.state = 'ACTIVE'
                   AND c.cycle_id <> ${cycleId}
-                  AND cl.document -> 'orderedIntentIds' ? i.intent_id
+                  AND cl.document #> '{document,orderedIntentIds}' ? i.intent_id
               )
             )
           )

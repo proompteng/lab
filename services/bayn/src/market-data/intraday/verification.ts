@@ -358,6 +358,11 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   )
     return Result.fail(failure('request', 'protection excursion requires one current IEX symbol'))
   if (
+    request.allowSparseExcursionBars !== undefined &&
+    (request.allowSparseExcursionBars !== true || request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion)
+  )
+    return Result.fail(failure('request', 'sparse excursion bars require a protection excursion query'))
+  if (
     request.purpose === IntradaySnapshotPurpose.PositionCheckpoint &&
     (request.feed !== 'iex' ||
       requestedSymbols.length !== 1 ||

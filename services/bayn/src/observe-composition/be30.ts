@@ -106,15 +106,16 @@ export const advanceBe30 = (input: {
     const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
     const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
     if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
+    const allowSparseBars = isJevProtocolV52(protocol)
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
       rangeStartAt: utcInstantFromEpochMillis(start),
+      ...(allowSparseBars ? { allowSparseExcursionBars: true as const } : {}),
     }).pipe(
       Effect.catch((error) => (isIntradaySnapshotPending(error.cause) ? Effect.void : Effect.fail(error))),
       Effect.timeoutOption(Duration.seconds(1)),
     )
     const excursion = Option.getOrUndefined(read)
-    const allowSparseBars = isJevProtocolV52(protocol)
     const barsValid =
       excursion !== undefined &&
       (allowSparseBars
