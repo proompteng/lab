@@ -18,12 +18,14 @@ import {
   defaultV4ShadowVariant,
   evaluateV4ShadowTick,
   finalizeV4ShadowSession,
+  jevPowerHourVariant,
   learnV4Shadow,
   measureV4Shadow,
   settleV4ShadowCut,
   sipAuditKey,
   v4AllSymbols,
   v4DueTimeForMinute,
+  v4EntryShortCheckSymbols,
   v4NextDueMinute,
   v4ShadowCanonicalPolicy,
   v4ShadowHandlers,
@@ -380,7 +382,12 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     expect(receipt).not.toBeNull()
     expect(receipt!.warmedUpBeforeOpen).toBe(true)
     expect(receipt!.auditComplete).toBe(true)
-    expect(receipt!.variants.map((v) => v.variantId)).toEqual(['v4-baseline', 'v4-2pair-130', 'v4-staggered-2pair'])
+    expect(receipt!.variants.map((v) => v.variantId)).toEqual([
+      'v4-baseline',
+      'v4-2pair-130',
+      'v4-staggered-2pair',
+      'jev-power-hour-100',
+    ])
 
     const results = await handlers.results(harness.ctx, { session: '2026-12-21' })
     expect(results?.journal).not.toBeNull()
@@ -422,6 +429,44 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     const staggeredS2 = tickets.filter((t) => t.variantId === 'v4-staggered-2pair' && t.sleeve === 'MIDDAY_REVERSION')
     expect(staggeredS2.filter((t) => t.turnId === 'afternoon-1330')).toHaveLength(4)
     expect(staggeredS2.filter((t) => t.turnId === 'afternoon-1430')).toHaveLength(4)
+
+    const powerHour = tickets.filter((ticket) => ticket.variantId === jevPowerHourVariant.id)
+    expect(powerHour).toHaveLength(4)
+    expect(powerHour.filter((ticket) => ticket.direction === 'LONG')).toHaveLength(2)
+    expect(new Set(powerHour.map((ticket) => ticket.symbol)).size).toBe(4)
+    for (const ticket of powerHour) {
+      expect(jevPowerHourVariant.equitySymbols).toContain(ticket.symbol)
+      expect(ticket.sleeve).toBe('MIDDAY_REVERSION')
+      expect(ticket.decidedMinute).toBe(329)
+      expect(ticket.exitDecidedMinute).toBe(384)
+      expect(ticket.open).toBe(false)
+      expect(BigInt(ticket.entryLimitMicros) * BigInt(ticket.shares)).toBeLessThanOrEqual(23_250_000_000n)
+    }
+    const isolated = [jevPowerHourVariant]
+    const fresh = { ...results!.journal!, tickets: [], completedTurnsByVariant: {} }
+    expect(v4NextDueMinute(mondaySession, -1, fresh, isolated)).toBe(329)
+    expect(v4NextDueMinute(mondaySession, 329, fresh, isolated)).toBeNull()
+    expect(v4NextDueMinute(christmasEveHalfDay, -1, fresh, isolated)).toBeNull()
+    expect(v4EntryShortCheckSymbols(mondaySession, 329, fresh, isolated)).toEqual([
+      'AAPL',
+      'AMD',
+      'AMZN',
+      'AVGO',
+      'COHR',
+      'GOOGL',
+      'INTC',
+      'META',
+      'MRVL',
+      'MSFT',
+      'MU',
+      'NFLX',
+      'NVDA',
+      'TSLA',
+    ])
+    expect(receipt!.primaryVariantId).toBe('v4-baseline')
+    const powerSummary = receipt!.variants.find((v) => v.variantId === jevPowerHourVariant.id)!
+    expect(powerSummary.sip.closedLegs).toBe(4)
+    expect(powerSummary.sip.displayedNetPnlMicros).toBe(powerSummary.sip.netPnlMicros)
 
     // 4. Scorecard pairing (measureV4Shadow) and rolling track continuity + missed-open reset (learnV4Shadow)
     const auditSession: AuditSession = {
@@ -491,7 +536,10 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     expect(learned1).not.toBeNull()
     expect(learned1!.report.continuity).toBe('continuous')
     expect(learned1!.report.rolling.pairedSessions).toBe(1)
-    expect(learned1!.report.rolling.variants).toHaveLength(3)
+    expect(learned1!.report.rolling.variants).toHaveLength(4)
+    expect(
+      learned1!.report.rolling.variants.find((v) => v.variantId === jevPowerHourVariant.id)?.displayedSipNetMicros,
+    ).toBe(powerSummary.sip.netPnlMicros)
 
     // Missing Tuesday -> Wednesday resets continuity cleanly instead of stitching a gap
     const wednesdayDay = {
@@ -942,6 +990,29 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
     })
     expect(r1.evidenceHash).toBe(r2.evidenceHash)
     expect(BigInt(r1.primary.sip.netPnlMicros)).toBeGreaterThan(0n)
+    // The complete journal contains other orders without consolidated quotes.
+    expect(r1.primary.sip.missingQuotes).toBeGreaterThan(0)
+    expect(r1.primary.sip.displayedNetPnlMicros).toBeNull()
+    const exitKey = sipAuditKey('QQQ', qqq.exitDecidedAt!)
+    const entryKey = sipAuditKey('QQQ', qqq.decidedAt)
+    const displayed = (askSize: number, bidSize: number, repeat = false) =>
+      finalizeV4ShadowSession({
+        journal: { ...journal, tickets: repeat ? [qqq, { ...qqq, ticketId: 'second' }] : [qqq] },
+        sipQuotes: {
+          [entryKey]: { ...explicitSip[entryKey]!, askSize },
+          [exitKey]: { ...explicitSip[exitKey]!, bidSize },
+        },
+        auditComplete: true,
+        nextOpenAt: r1.nextOpenAt,
+        auditedAt: r1.auditedAt,
+        variants: [defaultV4ShadowVariant],
+      }).primary.sip
+    const size = Number(qqq.shares)
+    const covered = displayed(size, size)
+    expect(covered.displayedNetPnlMicros).toBe(covered.netPnlMicros)
+    expect(displayed(size - 1, size).displayedNetPnlMicros).toBeNull()
+    expect(displayed(size, size - 1).displayedNetPnlMicros).toBeNull()
+    expect(displayed(size * 2, size, true).displayedNetPnlMicros).toBeNull()
     expect(v4TwoPairScaledVariant.sleeve2Turns[0]?.targetPairs).toBe(2)
     expect(v4StaggeredTwoPairVariant.sleeve2Turns).toHaveLength(2)
     expect(v4ShadowPolicy.hash).toMatch(/^[a-f0-9]{64}$/)
