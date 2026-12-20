@@ -65,7 +65,7 @@ extraEnvVars:
   - name: ENABLE_TOOL_SERVERS
     value: "true"
   - name: TOOL_SERVER_CONNECTIONS
-    value: '[{"type":"mcp","url":"http://agents.agents.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"agents","name":"Agents Memory & Runs","description":"Lab memory persistence/retrieval and AgentRun orchestration MCP"}},{"type":"mcp","url":"http://jangar.jangar.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"atlas","name":"Jangar Atlas","description":"Repository code search and index statistics MCP"}}]'
+    value: '[{"type":"mcp","url":"http://agents.agents.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"agents","name":"Agents Memory & Runs","description":"Lab memory persistence/retrieval and AgentRun orchestration MCP"}},{"type":"mcp","url":"http://jangar.jangar.svc.cluster.local/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"atlas","name":"Jangar Atlas","description":"Repository code search and index statistics MCP"}},{"type":"mcp","url":"http://openresearch-library.openresearch.svc.cluster.local:8080/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,"access_grants":[]},"info":{"id":"openresearch","name":"OpenResearch Library","description":"OpenResearch paper search, reading, and evidence contribution MCP"}}]'
   # Forward chat/user identifiers to the upstream OpenAI-compatible backend
   - name: ENABLE_FORWARD_USER_INFO_HEADERS
     value: "true"
