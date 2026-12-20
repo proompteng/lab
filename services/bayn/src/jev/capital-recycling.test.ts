@@ -294,4 +294,92 @@ describe('Jev capital recycling policy', () => {
     expect(r1.trades[0]?.exitMinute).toBe(30)
     expect(r1.trades[0]?.exitPriceMicros).toBeLessThan(95_000_000n)
   })
+
+  test('excludes pending delayed entries from mark-to-market drawdown halt checks', () => {
+    const bars = buildLinearBars(0, 389, 102, 102)
+    // Entry bar is 15 + 2 = 17, gapping dramatically to 130 so marking at bar 15/16 against 102 would halt falsely.
+    bars.set(17, makeBar(130, 130.5, 129.5, 130, 100_000n))
+    for (let m = 18; m <= 389; m += 1) bars.set(m, makeBar(130, 130.5, 129.5, 130, 100_000n))
+    const policy = {
+      ...v52MorningControlRecyclingPolicy,
+      waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15] }],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(
+      policy,
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, bars)],
+      },
+      { slippageBpsPerSide: 0, delayBars: 2 },
+    )
+    expect(result.halted).toBe(false)
+    expect(result.trades[0]?.entryMinute).toBe(17)
+  })
+
+  test('enforces cluster limits across overlapping waves', () => {
+    const bars = buildLinearBars(0, 389, 103, 103)
+    const policy = {
+      ...v52MorningControlRecyclingPolicy,
+      waves: [
+        { ...v52MorningControlRecyclingPolicy.waves[0]!, id: 'W1', entryMinutes: [15], holdMinutes: 60 },
+        { ...v52MorningControlRecyclingPolicy.waves[0]!, id: 'W2', entryMinutes: [25], holdMinutes: 60 },
+      ],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(
+      policy,
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: ['AMD', 'NVDA', 'MU'].map((s) => makeSym(s, 100, 103, 100, bars)),
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    expect(new Set(result.trades.map((t) => t.symbol))).toEqual(new Set(['AMD', 'MU']))
+    expect(result.trades.some((t) => t.symbol === 'NVDA')).toBe(false)
+  })
+
+  test('charges short-sale SEC fee on the entry sell leg and rejects missing flatMinute bars', () => {
+    const bars = buildLinearBars(0, 389, 97, 97)
+    // Short enters at 97, exits near 50 at EOD => sell leg is 97, not 50.
+    for (let m = 200; m <= 389; m += 1) bars.set(m, makeBar(50, 50.5, 49.5, 50, 100_000n))
+    const policy = {
+      ...v52MorningControlRecyclingPolicy,
+      waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [15], holdMinutes: 250 }],
+    }
+    const result = simulateMultiWaveCapitalRecyclingSession(
+      policy,
+      {
+        sessionDate: '2026-10-16',
+        sessionLengthMinutes: 390,
+        openingEquityMicros: 93_000n * USD,
+        symbols: [makeSym('COHR', 100, 103, 100, bars)],
+      },
+      { slippageBpsPerSide: 0 },
+    )
+    const tr = result.trades[0]!
+    expect(tr.side).toBe('SHORT')
+    expect(tr.feesMicros).toBe(computeRoundTripRegulatoryFeesMicros(tr.shares, tr.entryPriceMicros))
+
+    // Missing flatMinute bar throws explicitly instead of fabricating entry-price fill.
+    const missingFlatBars = new Map(bars)
+    missingFlatBars.delete(385)
+    expect(() =>
+      simulateMultiWaveCapitalRecyclingSession(
+        {
+          ...v52MorningControlRecyclingPolicy,
+          waves: [{ ...v52MorningControlRecyclingPolicy.waves[0]!, entryMinutes: [350], holdMinutes: 100 }],
+        },
+        {
+          sessionDate: '2026-10-16',
+          sessionLengthMinutes: 390,
+          openingEquityMicros: 93_000n * USD,
+          symbols: [makeSym('COHR', 100, 103, 100, missingFlatBars)],
+        },
+        { slippageBpsPerSide: 0 },
+      ),
+    ).toThrow('Missing liquidation close bar')
+  })
 })

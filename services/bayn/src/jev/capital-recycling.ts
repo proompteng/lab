@@ -98,10 +98,9 @@ export type PositionReplacementPolicy = typeof PositionReplacementPolicySchema.T
 export const JevCapitalRecyclingPolicySchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-capital-recycling-policy.v1'),
   waves: Schema.Array(CapitalRecyclingWaveSpecSchema).check(
-    Schema.makeFilter(
-      (waves) => waves.length > 0 && new Set(waves.map(({ id }) => id)).size === waves.length,
-      { expected: 'non-empty waves with unique ids' },
-    ),
+    Schema.makeFilter((waves) => waves.length > 0 && new Set(waves.map(({ id }) => id)).size === waves.length, {
+      expected: 'non-empty waves with unique ids',
+    }),
   ),
   riskEnvelope: CapitalRecyclingRiskEnvelopeSchema,
   replacement: PositionReplacementPolicySchema,
@@ -111,7 +110,10 @@ export type JevCapitalRecyclingPolicy = typeof JevCapitalRecyclingPolicySchema.T
 export const decodeJevCapitalRecyclingPolicy = (
   input: unknown,
 ): Result.Result<JevCapitalRecyclingPolicy, JevContractError> =>
-  Schema.decodeUnknownResult(JevCapitalRecyclingPolicySchema, strictParseOptions)(input).pipe(
+  Schema.decodeUnknownResult(
+    JevCapitalRecyclingPolicySchema,
+    strictParseOptions,
+  )(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Invalid capital recycling policy', cause })),
   )
 
@@ -237,12 +239,17 @@ const minBigInt = (left: bigint, right: bigint): bigint => (left < right ? left 
 const maxBigInt = (left: bigint, right: bigint): bigint => (left > right ? left : right)
 const absBigInt = (value: bigint): bigint => (value < 0n ? -value : value)
 
-/** Compute exact round-trip regulatory fees in micros (CAT both sides + TAF sell capped + SEC sell). */
-export const computeRoundTripRegulatoryFeesMicros = (shares: bigint, exitPriceMicros: bigint): bigint => {
-  if (shares <= 0n || exitPriceMicros <= 0n) return 0n
+/**
+ * Compute exact round-trip regulatory fees in micros:
+ * - CAT both sides ($0.0000265/sh each side = 53 micros/sh round-trip)
+ * - TAF sell ($0.000166/sh, capped at $8.30)
+ * - SEC sell ($0.0000278 * sell notional; sell leg is exit for LONG, entry for SHORT)
+ */
+export const computeRoundTripRegulatoryFeesMicros = (shares: bigint, sellPriceMicros: bigint): bigint => {
+  if (shares <= 0n || sellPriceMicros <= 0n) return 0n
   const cat = shares * CAT_ROUND_TRIP_MICROS_PER_SHARE
   const taf = minBigInt(TAF_MAX_MICROS, shares * TAF_PER_SHARE_MICROS)
-  const sellNotionalMicros = shares * exitPriceMicros
+  const sellNotionalMicros = shares * sellPriceMicros
   const sec = ceilDiv(sellNotionalMicros * SEC_NUM, SEC_DEN)
   return cat + taf + sec
 }
@@ -519,7 +526,8 @@ export const simulateMultiWaveCapitalRecyclingSession = (
     const exitPriceMicros = applyAdverseSlippage(rawExitPriceMicros, position.side, false, slipBps)
     const dir = position.side === 'LONG' ? 1n : -1n
     const grossPnlMicros = dir * (exitPriceMicros - position.entryPriceMicros) * position.shares
-    const feesMicros = computeRoundTripRegulatoryFeesMicros(position.shares, exitPriceMicros)
+    const sellPriceMicros = position.side === 'LONG' ? exitPriceMicros : position.entryPriceMicros
+    const feesMicros = computeRoundTripRegulatoryFeesMicros(position.shares, sellPriceMicros)
     const netPnlMicros = grossPnlMicros - feesMicros
     const exitNotionalMicros = position.shares * exitPriceMicros
     realizedNetPnlMicros += netPnlMicros
@@ -581,11 +589,12 @@ export const simulateMultiWaveCapitalRecyclingSession = (
 
     let tranchePicks = 0
     const clusterCounts = new Map<string, number>()
+    const countedSymbols = new Set<string>()
     for (const position of openPositions) {
-      if (position.waveId === wave.id) {
-        const key = `${position.cluster}:${position.side}`
-        clusterCounts.set(key, (clusterCounts.get(key) ?? 0) + 1)
-      }
+      if (countedSymbols.has(position.symbol)) continue
+      countedSymbols.add(position.symbol)
+      const key = `${position.cluster}:${position.side}`
+      clusterCounts.set(key, (clusterCounts.get(key) ?? 0) + 1)
     }
 
     for (const candidate of candidates) {
@@ -637,8 +646,7 @@ export const simulateMultiWaveCapitalRecyclingSession = (
       const directionalExposure = candidate.side === 'LONG' ? currentNet : -currentNet
       const remNet = maxBigInt(0n, netCap - directionalExposure)
       const remSym = maxBigInt(0n, symCap - currentSym)
-      const slotTarget =
-        grossCap / (BigInt(riskEnvelope.maxConcurrentSymbols) * BigInt(trancheCount))
+      const slotTarget = grossCap / (BigInt(riskEnvelope.maxConcurrentSymbols) * BigInt(trancheCount))
       const wantNotional = minBigInt(minBigInt(slotTarget, remSym), minBigInt(remGross, remNet))
       if (wantNotional < entryPriceMicros) continue
 
@@ -720,9 +728,10 @@ export const simulateMultiWaveCapitalRecyclingSession = (
     }
     openPositions = stillOpen
 
-    // Mark-to-market drawdown halt check after bar close.
+    // Mark-to-market drawdown halt check after bar close (exclude pending future-entry positions).
     let unrealized = 0n
     for (const position of openPositions) {
+      if (position.entryMinute > minute) continue
       const bar = symbolByName.get(position.symbol)?.executionBars.get(minute)
       const mark = bar !== undefined && bar.closeMicros > 0n ? bar.closeMicros : position.entryPriceMicros
       const dir = position.side === 'LONG' ? 1n : -1n
@@ -755,11 +764,16 @@ export const simulateMultiWaveCapitalRecyclingSession = (
     }
   }
 
-  // Force flat any leftover position that had a missing bar at flatMinute.
+  // Fail closed if any still-open position lacks a valid liquidation bar at flatMinute (never fabricate entry-price fills).
   for (const position of openPositions) {
     const symInput = symbolByName.get(position.symbol)
-    const fallback = symInput?.executionBars.get(flatMinute)?.closeMicros ?? position.entryPriceMicros
-    closePosition(position, flatMinute, fallback, 'EOD')
+    const flatBar = symInput?.executionBars.get(flatMinute)
+    if (flatBar === undefined || flatBar.closeMicros <= 0n) {
+      throw new RangeError(
+        `Missing liquidation close bar for ${position.symbol} at flatMinute=${flatMinute} on ${session.sessionDate}`,
+      )
+    }
+    closePosition(position, flatMinute, flatBar.closeMicros, 'EOD')
   }
 
   const waveNetPnlMicros: Record<string, bigint> = {}

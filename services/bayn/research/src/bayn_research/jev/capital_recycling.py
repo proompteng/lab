@@ -61,12 +61,13 @@ TAF_MAX_USD = 8.30
 SEC_RATE_SELL = 0.0000278
 
 
-def calc_round_trip_fees(shares: int, exit_price: float) -> float:
-    if shares <= 0 or exit_price <= 0.0:
+def calc_round_trip_fees(shares: int, sell_price: float) -> float:
+    """Round-trip regulatory fees: CAT both sides, TAF sell (capped $8.30), SEC on sell leg."""
+    if shares <= 0 or sell_price <= 0.0:
         return 0.0
     cat = shares * CAT_PER_SHARE_SIDE * 2.0
     taf = min(TAF_MAX_USD, shares * TAF_PER_SHARE_SELL)
-    sec = shares * exit_price * SEC_RATE_SELL
+    sec = shares * sell_price * SEC_RATE_SELL
     return cat + taf + sec
 
 
@@ -465,7 +466,8 @@ def simulate_session(
         px = raw_px * (1.0 - slip) if side_sign == 1 else raw_px * (1.0 + slip)
         shares = int(pos["shares"])
         ent_px = float(pos["ent_px"])
-        fees = calc_round_trip_fees(shares, px)
+        sell_px = px if side_sign == 1 else ent_px
+        fees = calc_round_trip_fees(shares, sell_px)
         net = side_sign * (px - ent_px) * shares - fees
         realized += net
         turnover += shares * px
@@ -515,9 +517,13 @@ def simulate_session(
 
         tranche_picks = 0
         cl_cnt: dict[tuple[str, int], int] = defaultdict(int)
+        counted_syms: set[int] = set()
         for p in open_pos:
-            if p["wave_id"] == wave.wave_id:
-                cl_cnt[(CLUSTER_BY_IDX[int(p["i"])], int(p["side_sign"]))] += 1
+            sym_i = int(p["i"])
+            if sym_i in counted_syms:
+                continue
+            counted_syms.add(sym_i)
+            cl_cnt[(CLUSTER_BY_IDX[sym_i], int(p["side_sign"]))] += 1
 
         tranche_frac = 1.0 / len(wave.entry_minutes)
         for _, side_sign, idx in cands:
@@ -614,6 +620,8 @@ def simulate_session(
 
         unr = 0.0
         for p in open_pos:
+            if int(p["ent_m"]) > m:
+                continue
             idx = int(p["i"])
             mark = sc[idx, m]
             if not np.isfinite(mark):
@@ -639,8 +647,10 @@ def simulate_session(
 
     for p in list(open_pos):
         idx = int(p["i"])
-        raw_px = sc[idx, flat_m] if np.isfinite(sc[idx, flat_m]) else float(p["ent_px"])
-        close_pos(p, flat_m, float(raw_px), "EOD")
+        flat_px = sc[idx, flat_m]
+        if not (np.isfinite(flat_px) and flat_px > 0.0):
+            raise ValueError(f"Missing liquidation close bar for {V52_SYMBOLS[idx]} at flat_m={flat_m} on {tape.date}")
+        close_pos(p, flat_m, float(flat_px), "EOD")
 
     return SessionResult(
         date=tape.date,
@@ -702,7 +712,7 @@ def run_multiwave_backtest(
     std = float(arr.std())
     sharpe = float(mean / (std + 1e-12) * math.sqrt(252.0))
     ex_best = float((total - arr.max()) / max(1, len(arr) - 1)) if len(arr) > 1 else 0.0
-    eq_curve = np.cumsum(arr)
+    eq_curve = np.concatenate(([0.0], np.cumsum(arr)))
     mdd = float(np.max(np.maximum.accumulate(eq_curve) - eq_curve)) if len(eq_curve) else 0.0
     return EvaluationSummary(
         policy_name=policy.name,
@@ -822,7 +832,8 @@ def run_signal_stream_replacement_replay(
             shares = int(p["shares"])
             notional = float(p["notional"])
             ret = side_sign * (px - ent_px) / ent_px
-            fees = calc_round_trip_fees(shares, px)
+            sell_px = px if side_sign == 1 else ent_px
+            fees = calc_round_trip_fees(shares, sell_px)
             day_pnl += notional * ret - fees
             ntr += 1
             if reason == "STOP":
@@ -939,7 +950,8 @@ def run_signal_stream_replacement_replay(
                             "remaining_reward_bps": rem_bps,
                         }
                     )
-                should, evict_sym, _ = evaluate_replacement_opportunity(rep, incumbents, sym, tb * tgt_mult, ent_m)
+                cand_remaining_bps = max(0.0, side * (eff_tgt - ent_px) / ent_px * 1e4)
+                should, evict_sym, _ = evaluate_replacement_opportunity(rep, incumbents, sym, cand_remaining_bps, ent_m)
                 if not should or evict_sym is None:
                     continue
                 ev_p = next((p for p in open_pos if str(p["sym"]) == evict_sym), None)
