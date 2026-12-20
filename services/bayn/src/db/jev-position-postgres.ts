@@ -66,10 +66,24 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       yield* requireMatch(
         yield* sql`
       SELECT (
-        SELECT count(*)::integer FROM intents
-        WHERE account_id = ${state.account.accountId}
-          AND intent_id = ANY(${verifiedExternalIntentIds}::text[])
-          AND protection IS NOT NULL
+        SELECT count(*)::integer FROM intents i
+        WHERE i.account_id = ${state.account.accountId}
+          AND i.intent_id = ANY(${verifiedExternalIntentIds}::text[])
+          AND (
+            i.protection IS NOT NULL
+            OR (
+              i.order_type = 'LIMIT'
+              AND EXISTS (
+                SELECT 1 FROM autonomous_cycle_paper_closures cl
+                JOIN autonomous_cycles c ON c.cycle_id = cl.cycle_id
+                WHERE cl.cycle_id = i.cycle_id
+                  AND c.account_id = i.account_id
+                  AND c.state = 'ACTIVE'
+                  AND c.cycle_id <> ${cycleId}
+                  AND cl.document -> 'orderedIntentIds' ? i.intent_id
+              )
+            )
+          )
       ) = ${verifiedExternalIntentIds.length} AS matches
     `,
       )

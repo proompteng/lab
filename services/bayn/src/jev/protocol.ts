@@ -131,6 +131,7 @@ const retainedMarketQuestionPolicyHash = Result.getOrThrow(
 
 const Minutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60))
 const Weight = UnitIntervalSchema.check(Schema.isGreaterThan(0))
+const GrossWeight = Schema.Finite.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(2))
 
 const protocolFields = (entryQuestionPolicyHash: string) => ({
   entrySizingPolicy: Schema.Literal('capital-weighted-session-limit'),
@@ -313,6 +314,7 @@ export const JevProtocolSchema = Schema.Struct({
     v52EntryCutoffMinutesBeforeClose,
   ]),
   maximumPositions: Schema.Literals([1, v52MaximumPositions]),
+  maximumGrossWeight: GrossWeight,
   positionPolicy: Schema.Literals(['long-only', 'equity-long-short']),
   entryQuestionPolicyHash: Schema.Literals([
     entryQuestionPolicyHash,
@@ -403,6 +405,7 @@ export const JevProtocolSchema = Schema.Struct({
             protocol.entryQuestionPolicyHash === symmetricQuestionPolicyHash &&
             protocol.maximumEntryQuoteDriftBps === 5 &&
             protocol.maximumEntryLimitSlippageBps === 5 &&
+            protocol.maximumGrossWeight <= 1 &&
             Schema.is(CurrentJevMarketProfilesSchema)(protocol.marketProfiles) &&
             protocol.candidateSymbols.every((symbol) => currentJevCandidateSymbols.includes(symbol))
           : protocol.schemaVersion === 'bayn.jev.protocol.v41'
@@ -410,12 +413,14 @@ export const JevProtocolSchema = Schema.Struct({
               protocol.entryQuestionPolicyHash === longShortQuestionPolicyHash &&
               protocol.maximumEntryQuoteDriftBps === 10 &&
               protocol.maximumEntryLimitSlippageBps === 10 &&
+              protocol.maximumGrossWeight <= 1 &&
               Schema.is(CurrentJevMarketProfilesSchema)(protocol.marketProfiles) &&
               protocol.candidateSymbols.every((symbol) => currentJevCandidateSymbols.includes(symbol))
             : protocol.positionPolicy === 'long-only' &&
               protocol.entryQuestionPolicyHash === entryQuestionPolicyHash &&
               protocol.maximumEntryQuoteDriftBps === 10 &&
               protocol.maximumEntryLimitSlippageBps === 10 &&
+              protocol.maximumGrossWeight <= 1 &&
               Schema.is(JevMarketProfilesSchema)(protocol.marketProfiles)
     )
       ? []

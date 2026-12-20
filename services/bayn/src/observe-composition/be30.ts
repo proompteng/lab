@@ -15,7 +15,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPurpose } from '../jev/portfolio'
-import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV52 } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
@@ -114,6 +114,26 @@ export const advanceBe30 = (input: {
       Effect.timeoutOption(Duration.seconds(1)),
     )
     const excursion = Option.getOrUndefined(read)
+    const allowSparseBars = isJevProtocolV52(protocol)
+    const barsValid =
+      excursion !== undefined &&
+      (allowSparseBars
+        ? excursion.bars.length > 0 &&
+          excursion.bars.every((bar, index) => {
+            const eventMs = Date.parse(bar.eventAt)
+            const prevMs = index > 0 ? Date.parse(excursion.bars[index - 1]!.eventAt) : -Infinity
+            return (
+              bar.symbol === symbol &&
+              eventMs >= start &&
+              eventMs < end &&
+              (eventMs - start) % 60_000 === 0 &&
+              eventMs > prevMs
+            )
+          })
+        : excursion.bars.length === (end - start) / 60_000 &&
+          excursion.bars.every(
+            (bar, index) => bar.symbol === symbol && Date.parse(bar.eventAt) === start + index * 60_000,
+          ))
     if (
       excursion === undefined ||
       excursion.manifest.purpose !== IntradaySnapshotPurpose.ProtectionExcursion ||
@@ -121,8 +141,7 @@ export const advanceBe30 = (input: {
       excursion.manifest.rangeEndAt !== query.rangeEndAt ||
       excursion.manifest.rangeStartAt !== utcInstantFromEpochMillis(start) ||
       excursion.manifest.feed !== 'iex' ||
-      excursion.bars.length !== (end - start) / 60_000 ||
-      excursion.bars.some((bar, index) => bar.symbol !== symbol || Date.parse(bar.eventAt) !== start + index * 60_000)
+      !barsValid
     )
       return
 

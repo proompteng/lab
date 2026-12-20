@@ -584,7 +584,7 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
     })
   })
 
-  it('v52 trade-anchored policy recovers >50bp IEX stub spreads and penny-outside-stale-quote prints while failing closed on >250bp books or >10bp drift', () => {
+  it('v52 trade-anchored policy recovers >50bp IEX stub spreads, 20bp fast morning breakouts, and penny-outside-stale-quote prints while failing closed on >250bp books or >25bp drift', () => {
     const wideStubLong: TradeAnchoredEntryObservation = {
       symbol: 'TSLA',
       side: TradeAnchoredEntrySide.Long,
@@ -648,6 +648,17 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
       admitted: false,
       rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
     })
+    // 20bp fast breakout drift (388.00 trade vs 387.23 bar close = 19.88bp): rejected in default (10bp), admitted in v52 (25bp).
+    expect(
+      evaluateTradeAnchoredEntryPrice({
+        observation: { ...wideStubLong, completedBarClosePriceMicros: '387230000' },
+        policy: v52TradeAnchoredEntryPolicy,
+      }),
+    ).toMatchObject({
+      admitted: true,
+      anchorPriceMicros: '388000000',
+    })
+    // >25bp drift (388.00 trade vs 387.00 bar close = 25.84bp): fails closed in v52.
     expect(
       evaluateTradeAnchoredEntryPrice({
         observation: { ...wideStubLong, completedBarClosePriceMicros: '387000000' },

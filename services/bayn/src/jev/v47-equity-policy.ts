@@ -17,6 +17,7 @@ import { intradayExecutionModel, sp100EntrySymbols } from '../strategy/intraday-
 import {
   timedCooldownIntradayAlphaFilterPolicy,
   v51TimedCooldownIntradayAlphaFilterPolicy,
+  v52TimedCooldownIntradayAlphaFilterPolicy,
 } from './intraday-alpha-filter'
 import type { PortfolioRiskPolicy } from './portfolio-risk-allocator'
 import { hasCompositeEntryProtocol, isJevProtocolV51, isJevProtocolV52 } from './protocol-features'
@@ -24,24 +25,25 @@ import { defaultRiskParitySizingPolicy, type EntrySizingMode } from './risk-pari
 import { defaultTradeAnchoredEntryPolicy, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
 export const v47RiskParityPolicy = Object.freeze({ ...defaultRiskParitySizingPolicy, riskBudgetBps: 18 })
-export const v52MaximumPositions = 3 as const
-export const v52MaximumGrossWeight = 1
-export const v52MaximumSymbolWeight = 0.4
+export const v52MaximumPositions = 4 as const
+export const v52MaximumGrossWeight = 1.5
+export const v52MaximumSymbolWeight = 0.5
+export const v52TargetExtensionMultiplierBps = 15_000 as const
 export const v52RiskParityPolicy = Object.freeze({
   ...defaultRiskParitySizingPolicy,
-  riskBudgetBps: 36,
-  maximumWeightBps: 4_000,
+  riskBudgetBps: 45,
+  maximumWeightBps: 5_000,
 })
 export const v52PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
   schemaVersion: 'bayn.jev-portfolio-risk-policy.v1',
   maxConcurrentPositions: v52MaximumPositions,
-  maxPortfolioGrossWeightBps: 10_000,
-  maxPortfolioNetDirectionalWeightBps: 7_000,
-  maxAggregateOpenRiskBps: 108,
-  maxPerPositionWeightBps: 4_000,
-  maxSameDirectionPerCluster: 1,
-  riskBudgetBps: 36,
-  hardHaltDrawdownBps: 120,
+  maxPortfolioGrossWeightBps: 15_000,
+  maxPortfolioNetDirectionalWeightBps: 10_000,
+  maxAggregateOpenRiskBps: 180,
+  maxPerPositionWeightBps: 5_000,
+  maxSameDirectionPerCluster: 2,
+  riskBudgetBps: 45,
+  hardHaltDrawdownBps: 180,
 })
 
 export const be30BufferBps = 5
@@ -59,9 +61,9 @@ export const v51IntradayExecutionModel = Object.freeze({
 
 export const v52EntryCutoffMinutesBeforeClose = 240
 /**
- * 16 already-streaming torghut-core-equity-v3 liquid symbols (100% contiguous 1m IEX bars,
- * 35-392 IEX trades/min, excluding illiquid wide-spread MU and populating all 3 diversification
- * clusters: MEGACAP_TECH [7], SEMICONDUCTORS [7], BROAD_INDEX [2]).
+ * 17 already-streaming torghut-core-equity-v3 liquid symbols (zero symbol blacklists — MU retained,
+ * 100% contiguous 1m IEX bars, 35-392 IEX trades/min, populating all 3 diversification clusters:
+ * MEGACAP_TECH [7], SEMICONDUCTORS [8], BROAD_INDEX [2]).
  */
 export const v52CandidateSymbols = Object.freeze([
   'AAPL',
@@ -75,6 +77,7 @@ export const v52CandidateSymbols = Object.freeze([
   'META',
   'MRVL',
   'MSFT',
+  'MU',
   'NFLX',
   'NVDA',
   'QQQ',
@@ -101,20 +104,26 @@ export const rewardRiskStopLimitSlippageBps = (protocol: { readonly maximumEntry
   protocol.maximumEntryLimitSlippageBps
 
 export const equityAlphaFilterPolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
-  isJevProtocolV51(protocol) || isJevProtocolV52(protocol)
-    ? v51TimedCooldownIntradayAlphaFilterPolicy
-    : timedCooldownIntradayAlphaFilterPolicy
+  isJevProtocolV52(protocol)
+    ? v52TimedCooldownIntradayAlphaFilterPolicy
+    : isJevProtocolV51(protocol)
+      ? v51TimedCooldownIntradayAlphaFilterPolicy
+      : timedCooldownIntradayAlphaFilterPolicy
+
+export const targetExtensionMultiplierBpsForProtocol = (protocol: { readonly schemaVersion: string }): number =>
+  isJevProtocolV52(protocol) ? v52TargetExtensionMultiplierBps : 10_000
 
 /**
  * Empirically verified free-IEX trade-anchored recovery for v52:
- * Recovers 71.4% of morning false spread exclusions (TSLA/META/AMZN/GOOGL/MSFT/AAPL) where a
- * fresh <=10s executed trade agrees within 10 bps of the completed 1m bar close despite IEX's
- * sparse stub displayed quote (>50 bps or lagged by a penny), while failing closed on broken
- * books (>250 bps), stale trades (>10s), or fast drift (>10 bps).
+ * Recovers sparse single-venue IEX stub quotes (<=250 bps) when a fresh <=10s executed trade
+ * agrees within 25 bps of the completed 1m bar close (preventing adverse selection against fast
+ * morning breakouts during 5-8s inference while failing closed on broken books >250 bps or
+ * stale trades >10s).
  */
 export const v52TradeAnchoredEntryPolicy: TradeAnchoredEntryPolicy = Object.freeze({
   ...defaultTradeAnchoredEntryPolicy,
   maximumDisplayedIexSpreadBps: 250,
+  maximumTradeToBarCloseDriftBps: 25,
   allowTradeOutsideQuoteEnvelope: true,
 })
 
@@ -177,14 +186,16 @@ export const v52EquityPolicyHash = Result.getOrThrow(
     portfolioRisk: v52PortfolioRiskPolicy,
     macro: neutralFallbackCrossAssetLeadLagPolicy,
     pricing: v52TradeAnchoredEntryPolicy,
-    filter: v51TimedCooldownIntradayAlphaFilterPolicy,
+    filter: v52TimedCooldownIntradayAlphaFilterPolicy,
+    targetExtensionMultiplierBps: v52TargetExtensionMultiplierBps,
     rewardRiskStopLimitSlippageBps: 5,
     ranking: 'composite-rank-capped-2r-ev.v1',
+    chartAnchors: 'v52-trade-anchored-wick-in-box-base-clip.v1',
     exit: {
       policy: v52Be20Policy,
       bufferBps: be30BufferBps,
       limitSlippageBps: v51ProtectiveStopLimitSlippageBps,
-      evidence: 'contiguous-full-post-fill-bars.v1',
+      evidence: 'causal-post-fill-bars.v1',
     },
     obstruction: 'two-strict-interior-wick-pivots.v1',
   }),
