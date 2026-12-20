@@ -294,7 +294,7 @@ def test_risk_controls_during_slicing_and_causal_halt() -> None:
 def test_fails_closed_on_truncated_exit_bars() -> None:
     symbols, pc, bars = _build_synthetic_universe(390)
     truncated = {s: {m: b for m, b in m_map.items() if m <= 12} for s, m_map in bars.items()}
-    with pytest.raises(RuntimeError, match="unclosed pair"):
+    with pytest.raises(RuntimeError, match=r"Incomplete risk mark|unclosed pair"):
         simulate_paired_twap_session(
             date="2026-10-15",
             opening_equity_micros=EQ0,
@@ -304,3 +304,71 @@ def test_fails_closed_on_truncated_exit_bars() -> None:
             trigger_bars_by_symbol=truncated,
             execution_bars_by_symbol=truncated,
         )
+
+
+def test_incomplete_risk_mark_fails_closed_and_short_entry_taf_per_slice() -> None:
+    symbols, pc, bars = _build_synthetic_universe(390)
+    del bars["MSFT"][21]
+    with pytest.raises(RuntimeError, match="Incomplete risk mark"):
+        simulate_paired_twap_session(
+            date="2026-10-15",
+            opening_equity_micros=EQ0,
+            session_length_minutes=390,
+            symbols=symbols,
+            prior_close_by_symbol_micros=pc,
+            trigger_bars_by_symbol=bars,
+            execution_bars_by_symbol=bars,
+        )
+
+    # 3 short entry orders of 53,333 sh ($9.79 cap each) + 1 long exit order of 159,999 sh ($9.79 cap) = $39.16 TAF.
+    fee_check = calculate_paired_twap_fees_micros(
+        date="2026-09-30",
+        sell_notional_micros=10_000_000_000_000,
+        sell_order_shares=[53_333, 53_333, 53_333, 159_999],
+        total_shares=319_998,
+    )
+    assert fee_check["tafMicros"] == 39_160_000
+
+
+def test_continues_liquidating_short_leg_after_long_reaches_zero() -> None:
+    from dataclasses import replace
+
+    from bayn_research.jev.paired_twap_strategy import PairedTwapSleevePolicy
+
+    symbols, pc, bars = _build_synthetic_universe(390)
+    for m in range(118):
+        bars["NVDA"][m] = _make_bar(105.0, volume=10 if m <= 11 else 0)
+        bars["MSFT"][m] = _make_bar(50.0, volume=30 if m <= 11 else 0)
+        bars["AMD"][m] = _make_bar(102.0, volume=100)
+        bars["AAPL"][m] = _make_bar(99.0, volume=100)
+    for m in range(118, 390):
+        bars["MSFT"][m] = _make_bar(50.0, volume=100)
+    pc["MSFT"] = 55 * MICROS
+    policy = replace(
+        V53_PAIRED_TWAP_POLICY,
+        pairs_per_side=1,
+        slice_count=3,
+        afternoon_sleeve=PairedTwapSleevePolicy(
+            enabled=False,
+            direction="REVERSION",
+            signal_minute=334,
+            entry_start_minute=335,
+            exit_end_minute=385,
+            skip_half_day=True,
+        ),
+    )
+    res = simulate_paired_twap_session(
+        date="2026-10-15",
+        opening_equity_micros=800 * MICROS,
+        session_length_minutes=390,
+        symbols=symbols,
+        prior_close_by_symbol_micros=pc,
+        trigger_bars_by_symbol=bars,
+        execution_bars_by_symbol=bars,
+        policy=policy,
+    )
+    pair0 = [t for t in res["trades"] if t["pairIndex"] == 0]
+    assert len(pair0) == 2
+    assert next(t for t in pair0 if t["side"] == "LONG")["shares"] == "1"
+    assert next(t for t in pair0 if t["side"] == "SHORT")["shares"] == "2"
+    assert all(t["exitMinute"] == 119 for t in pair0)

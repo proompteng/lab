@@ -404,4 +404,97 @@ describe('paired-twap-policy', () => {
     })
     expect(Result.isFailure(res)).toBe(true)
   })
+
+  test('continues liquidating short leg after long leg reaches zero on small entry', () => {
+    const u = buildSyntheticUniverse(390)
+    // At m=12: prior5m avg vol NVDA=10 -> capShL=1 ($105.021), MSFT=30 -> capShS=3 ($149.97).
+    // With openingEquityMicros=$800, sliceTarget ~$240 -> pairedNotional=$105.021 -> slL=1, slS=2.
+    // At m=13..14: prior5m avg vol NVDA<=8 -> capShL=0, so only slice 12 fills (1 long, 2 short).
+    // At m=118 (remSlices=3): exits 1 long (remL=0) and 1 short (remS=1); at m=119 exits final short share.
+    // Keep MSFT at $50 (not $94 at m=15!) so the pair does not hit the 3% session halt at m=15.
+    for (let m = 0; m < 118; m += 1) {
+      u.bars.get('NVDA')!.set(m, makeBar(105, 105, 105, 105, m <= 11 ? 10 : 0))
+      u.bars.get('MSFT')!.set(m, makeBar(50, 50, 50, 50, m <= 11 ? 30 : 0))
+      u.bars.get('AMD')!.set(m, makeBar(102, 102, 102, 102, 100))
+      u.bars.get('AAPL')!.set(m, makeBar(99, 99, 99, 99, 100))
+    }
+    for (let m = 118; m < 390; m += 1) {
+      u.bars.get('MSFT')!.set(m, makeBar(50, 50, 50, 50, 100))
+    }
+    u.priorClose.set('MSFT', 55n * MICROS)
+    const res = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-10-15',
+        openingEquityMicros: 800n * MICROS,
+        sessionLengthMinutes: 390,
+        symbols: u.symbols,
+        priorCloseBySymbolMicros: u.priorClose,
+        triggerBarsBySymbol: u.bars,
+        executionBarsBySymbol: u.bars,
+        policy: {
+          ...v53PairedTwapPolicy,
+          pairsPerSide: 1,
+          sliceCount: 3,
+          afternoonSleeve: { ...v53PairedTwapPolicy.afternoonSleeve, enabled: false },
+        },
+      }),
+    )
+    const pair0 = res.trades.filter((t) => t.pairIndex === 0)
+    expect(pair0).toHaveLength(2)
+    expect(pair0.find((t) => t.side === 'LONG')!.shares).toBe('1')
+    expect(pair0.find((t) => t.side === 'SHORT')!.shares).toBe('2')
+    expect(pair0.find((t) => t.side === 'LONG')!.exitMinute).toBe(119)
+    expect(pair0.find((t) => t.side === 'SHORT')!.exitMinute).toBe(119)
+  })
+
+  test('fails closed on incomplete risk mark for an open pair', () => {
+    const u = buildSyntheticUniverse(390)
+    u.bars.get('MSFT')!.delete(21)
+    const res = simulatePairedTwapSession({
+      date: '2026-10-15',
+      openingEquityMicros: EQ0,
+      sessionLengthMinutes: 390,
+      symbols: u.symbols,
+      priorCloseBySymbolMicros: u.priorClose,
+      triggerBarsBySymbol: u.bars,
+      executionBarsBySymbol: u.bars,
+    })
+    expect(Result.isFailure(res)).toBe(true)
+  })
+
+  test('records short-sale TAF order cap per entry slice, not per exit order', () => {
+    const u = buildSyntheticUniverse(390)
+    // Crash NVDA at m=20 so the 3 entry slices all exit in ONE stop order.
+    u.bars.get('NVDA')!.set(20, makeBar(105, 105, 90, 90, 100_000))
+    const q3 = Result.getOrThrow(
+      simulatePairedTwapSession({
+        date: '2026-09-30',
+        openingEquityMicros: 50_000_000_000_000n, // $50M scaled so single-name hits cap
+        sessionLengthMinutes: 390,
+        symbols: u.symbols,
+        priorCloseBySymbolMicros: u.priorClose,
+        triggerBarsBySymbol: u.bars,
+        executionBarsBySymbol: u.bars,
+        policy: {
+          ...v53PairedTwapPolicy,
+          maxAbsoluteGrossMicros: '20000000000000',
+          maxAbsoluteSingleMicros: '15000000000000',
+          prior5mVolCapBps: 10_000,
+          afternoonSleeve: { ...v53PairedTwapPolicy.afternoonSleeve, enabled: false },
+        },
+      }),
+    )
+    // Direct unit check on calculatePairedTwapFeesMicros: 3 short entry orders of 53,333 sh ($9.79 cap each = $29.37)
+    // + 1 long exit order of 159,999 sh ($9.79 cap) = $39.16 (NOT $19.58!).
+    const feeCheck = Result.getOrThrow(
+      calculatePairedTwapFeesMicros({
+        date: '2026-09-30',
+        sellNotionalMicros: 10_000_000_000_000n,
+        sellOrderShares: [53_333n, 53_333n, 53_333n, 159_999n],
+        totalShares: 319_998n,
+      }),
+    )
+    expect(feeCheck.tafMicros).toBe(39_160_000n)
+    expect(BigInt(q3.receipt.tafFeeMicros)).toBeGreaterThan(19_580_000n)
+  })
 })

@@ -516,15 +516,24 @@ export const simulatePairedTwapSession = (
         minute: number,
         reason: JevPairedTwapExitReason,
       ): void => {
-        const basisL = exL === p.remLongShares ? p.remLongCostMicros : (p.remLongCostMicros * exL) / p.remLongShares
+        const basisL =
+          exL === 0n
+            ? 0n
+            : exL === p.remLongShares
+              ? p.remLongCostMicros
+              : (p.remLongCostMicros * exL) / p.remLongShares
         const basisS =
-          exS === p.remShortShares ? p.remShortProceedsMicros : (p.remShortProceedsMicros * exS) / p.remShortShares
+          exS === 0n
+            ? 0n
+            : exS === p.remShortShares
+              ? p.remShortProceedsMicros
+              : (p.remShortProceedsMicros * exS) / p.remShortShares
         const proceedsL = exL * xpL
         const costS = exS * xpS
         realizedGrossMicros += proceedsL - basisL + (basisS - costS)
         sellNotionalMicros += proceedsL + basisS
-        sellOrderShares.push(exL, exS)
-        totalShares += 2n * exL + 2n * exS
+        if (exL > 0n) sellOrderShares.push(exL)
+        totalShares += exL + exS
 
         p.remLongShares -= exL
         p.remLongCostMicros -= basisL
@@ -548,18 +557,21 @@ export const simulatePairedTwapSession = (
       // Single strictly chronological minute loop covering entry slicing, holding, exit slicing,
       // and any queued post-effXm stop liquidation through session close.
       for (let m = em0; m < input.sessionLengthMinutes; m += 1) {
-        if (m >= entryEndExclusive && pairs.every((p) => p.done || p.remLongShares === 0n)) {
+        if (
+          m >= entryEndExclusive &&
+          pairs.every((p) => p.done || (p.remLongShares === 0n && p.remShortShares === 0n))
+        ) {
           break
         }
 
         // 1. Execute queued stop/halt exits from minute m-1 at bar m open.
         for (const p of pairs) {
-          if (p.done || p.pendingExit === null || p.remLongShares <= 0n) continue
-          const bl = input.executionBarsBySymbol.get(p.longSymbol)?.get(m)
-          const bs = input.executionBarsBySymbol.get(p.shortSymbol)?.get(m)
-          if (bl === undefined || bs === undefined) continue
-          const xpL = applyAdverseSlippage(BigInt(bl.openMicros), 'SELL', stopSlipBps)
-          const xpS = applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', stopSlipBps)
+          if (p.done || p.pendingExit === null || (p.remLongShares <= 0n && p.remShortShares <= 0n)) continue
+          const bl = p.remLongShares > 0n ? input.executionBarsBySymbol.get(p.longSymbol)?.get(m) : undefined
+          const bs = p.remShortShares > 0n ? input.executionBarsBySymbol.get(p.shortSymbol)?.get(m) : undefined
+          if ((p.remLongShares > 0n && bl === undefined) || (p.remShortShares > 0n && bs === undefined)) continue
+          const xpL = bl !== undefined ? applyAdverseSlippage(BigInt(bl.openMicros), 'SELL', stopSlipBps) : 0n
+          const xpS = bs !== undefined ? applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', stopSlipBps) : 0n
           executePairExitSlice(p, p.remLongShares, p.remShortShares, xpL, xpS, m, p.pendingExit)
         }
 
@@ -613,6 +625,8 @@ export const simulatePairedTwapSession = (
               p.remLongCostMicros += addCostL
               p.remShortProceedsMicros += addProcS
               p.entrySlices += 1
+              sellOrderShares.push(slS)
+              totalShares += slL + slS
               if (p.remLongCostMicros > maxSymMicros) maxSymMicros = p.remLongCostMicros
               if (p.remShortProceedsMicros > maxSymMicros) maxSymMicros = p.remShortProceedsMicros
             }
@@ -621,7 +635,7 @@ export const simulatePairedTwapSession = (
           let activeGross = 0n
           let activeNetSigned = 0n
           for (const p of pairs) {
-            if (!p.done && p.remLongShares > 0n) {
+            if (!p.done && (p.remLongShares > 0n || p.remShortShares > 0n)) {
               activeGross += p.remLongCostMicros + p.remShortProceedsMicros
               activeNetSigned += p.remLongCostMicros - p.remShortProceedsMicros
             }
@@ -635,30 +649,41 @@ export const simulatePairedTwapSession = (
         if (m >= exitStart) {
           const remSlices = BigInt(Math.max(1, effXm - m + 1))
           for (const p of pairs) {
-            if (p.done || p.pendingExit !== null || p.remLongShares <= 0n) continue
-            const bl = input.executionBarsBySymbol.get(p.longSymbol)?.get(m)
-            const bs = input.executionBarsBySymbol.get(p.shortSymbol)?.get(m)
-            if (bl === undefined || bs === undefined) continue
-            const exL = remSlices === 1n ? p.remLongShares : ceilDiv(p.remLongShares, remSlices)
-            const exS = remSlices === 1n ? p.remShortShares : ceilDiv(p.remShortShares, remSlices)
-            const xpL = applyAdverseSlippage(BigInt(bl.openMicros), 'SELL', slipBps)
-            const xpS = applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', slipBps)
+            if (p.done || p.pendingExit !== null || (p.remLongShares <= 0n && p.remShortShares <= 0n)) continue
+            const bl = p.remLongShares > 0n ? input.executionBarsBySymbol.get(p.longSymbol)?.get(m) : undefined
+            const bs = p.remShortShares > 0n ? input.executionBarsBySymbol.get(p.shortSymbol)?.get(m) : undefined
+            if ((p.remLongShares > 0n && bl === undefined) || (p.remShortShares > 0n && bs === undefined)) continue
+            const exL =
+              p.remLongShares === 0n ? 0n : remSlices === 1n ? p.remLongShares : ceilDiv(p.remLongShares, remSlices)
+            const exS =
+              p.remShortShares === 0n ? 0n : remSlices === 1n ? p.remShortShares : ceilDiv(p.remShortShares, remSlices)
+            const xpL = bl !== undefined ? applyAdverseSlippage(BigInt(bl.openMicros), 'SELL', slipBps) : 0n
+            const xpS = bs !== undefined ? applyAdverseSlippage(BigInt(bs.openMicros), 'BUY', slipBps) : 0n
             executePairExitSlice(p, exL, exS, xpL, xpS, m, 'TWAP_EXIT')
           }
         }
 
         // 4. End of minute m: compute synchronized MTM equity strictly from bar m data FIRST,
         // before queuing any next-minute (m+1) stop or session-halt exits.
-        const activePairs = pairs.filter((p) => !p.done && p.remLongShares > 0n)
+        // Fail closed on incomplete risk marks rather than substituting zero unrealized P&L.
+        const activePairs = pairs.filter((p) => !p.done && (p.remLongShares > 0n || p.remShortShares > 0n))
         let openMtmMicros = 0n
         for (const p of activePairs) {
-          const bl = input.executionBarsBySymbol.get(p.longSymbol)?.get(m)
-          const bs = input.executionBarsBySymbol.get(p.shortSymbol)?.get(m)
-          if (bl === undefined || bs === undefined) continue
-          openMtmMicros +=
-            p.remLongShares * BigInt(bl.closeMicros) -
-            p.remLongCostMicros +
-            (p.remShortProceedsMicros - p.remShortShares * BigInt(bs.closeMicros))
+          const bl = p.remLongShares > 0n ? input.executionBarsBySymbol.get(p.longSymbol)?.get(m) : undefined
+          const bs = p.remShortShares > 0n ? input.executionBarsBySymbol.get(p.shortSymbol)?.get(m) : undefined
+          if ((p.remLongShares > 0n && bl === undefined) || (p.remShortShares > 0n && bs === undefined)) {
+            return yield* Result.fail(
+              new JevContractError({
+                message: `Incomplete risk mark for open pair ${p.longSymbol}/${p.shortSymbol} at minute ${m} on ${date}`,
+              }),
+            )
+          }
+          if (bl !== undefined) {
+            openMtmMicros += p.remLongShares * BigInt(bl.closeMicros) - p.remLongCostMicros
+          }
+          if (bs !== undefined) {
+            openMtmMicros += p.remShortProceedsMicros - p.remShortShares * BigInt(bs.closeMicros)
+          }
         }
 
         const curEqMicros = input.openingEquityMicros + realizedGrossMicros + openMtmMicros
@@ -679,22 +704,24 @@ export const simulatePairedTwapSession = (
 
         for (const p of activePairs) {
           if (p.pendingExit !== null) continue
-          const bl = input.executionBarsBySymbol.get(p.longSymbol)?.get(m)
-          const bs = input.executionBarsBySymbol.get(p.shortSymbol)?.get(m)
-          if (bl === undefined || bs === undefined) continue
-          const entryL = ceilDiv(p.remLongCostMicros, p.remLongShares)
-          const entryS = p.remShortProceedsMicros / p.remShortShares
-          const lStopPx = (entryL * (BPS - legStopBps)) / BPS
-          const sStopPx = ceilDiv(entryS * (BPS + legStopBps), BPS)
-          const legHit = BigInt(bl.lowMicros) <= lStopPx || BigInt(bs.highMicros) >= sStopPx
-
-          const mtmCheck = intrabarPairStress
-            ? p.remLongShares * BigInt(bl.lowMicros) -
-              p.remLongCostMicros +
-              (p.remShortProceedsMicros - p.remShortShares * BigInt(bs.highMicros))
-            : p.remLongShares * BigInt(bl.closeMicros) -
-              p.remLongCostMicros +
-              (p.remShortProceedsMicros - p.remShortShares * BigInt(bs.closeMicros))
+          const bl = p.remLongShares > 0n ? input.executionBarsBySymbol.get(p.longSymbol)?.get(m) : undefined
+          const bs = p.remShortShares > 0n ? input.executionBarsBySymbol.get(p.shortSymbol)?.get(m) : undefined
+          let legHit = false
+          let mtmCheck = 0n
+          if (bl !== undefined) {
+            const entryL = ceilDiv(p.remLongCostMicros, p.remLongShares)
+            const lStopPx = (entryL * (BPS - legStopBps)) / BPS
+            if (BigInt(bl.lowMicros) <= lStopPx) legHit = true
+            mtmCheck +=
+              p.remLongShares * BigInt(intrabarPairStress ? bl.lowMicros : bl.closeMicros) - p.remLongCostMicros
+          }
+          if (bs !== undefined) {
+            const entryS = p.remShortProceedsMicros / p.remShortShares
+            const sStopPx = ceilDiv(entryS * (BPS + legStopBps), BPS)
+            if (BigInt(bs.highMicros) >= sStopPx) legHit = true
+            mtmCheck +=
+              p.remShortProceedsMicros - p.remShortShares * BigInt(intrabarPairStress ? bs.highMicros : bs.closeMicros)
+          }
           const pairNotional = p.remLongCostMicros + p.remShortProceedsMicros
           const pairHit = -mtmCheck * BPS >= pairStopBps * pairNotional
 
