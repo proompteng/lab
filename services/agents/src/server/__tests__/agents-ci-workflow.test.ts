@@ -179,6 +179,8 @@ describe('agents-ci workflow', () => {
       'nix/images/agents.nix',
       'nix/images/bun-workspace-service.nix',
       'nix/images/antigravity-cli.nix',
+      'nix/images/openresearch-cli.nix',
+      'nix/images/openresearch.json',
       'nix/images/openai-codex-cli.nix',
       'nix/packages.nix',
       'packages/scripts/src/shared/nix-oci-deploy.ts',

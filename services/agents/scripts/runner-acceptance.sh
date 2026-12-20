@@ -6,12 +6,17 @@ smoke() (
   temporary="$(mktemp -d)"
   trap 'rm -rf "$temporary"' EXIT
   test -x /usr/bin/env
-  for command in bun node codex python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium tini kubectl; do
+  for command in bun node codex orx python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium tini kubectl; do
     command -v "$command" >/dev/null
   done
   test -x /usr/local/bin/agent-runner
   /usr/bin/env node --version
   codex --version
+  orx --version
+  orx skill orx-lit-review > "$temporary/guide.md"
+  grep -q '^name: orx-lit-review$' "$temporary/guide.md"
+  ORX_DATA_DIR="$temporary/orx" orx projects --json | jq -e 'length == 0'
+  test -s "$temporary/orx/orx.db"
   buf --version
   cargo --version
   rustc --version
