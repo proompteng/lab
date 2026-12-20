@@ -445,6 +445,8 @@ class _OpenPosition:
     active_stop_price: float
     peak_favorable_price: float
     missing_bars_during_hold: int = 0
+    first_missing_hold_bar: int | None = None
+    resumed_after_missing_hold_bar: bool = False
 
 
 def _tighten_stop_causally(
@@ -582,12 +584,7 @@ def _evaluate_exit_on_bar(
             return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_gap_reason, False, True)
         if open_p == stop:
             return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_reason, False, False)
-        if bar_idx > pos.deadline_bar:
-            reason = "EXIT_LATE_FLATTEN_AFTER_DATA_GAP"
-        elif pos.deadline_bar < max_bar_count - 1:
-            reason = "EXIT_MAX_HOLD"
-        else:
-            reason = "EXIT_INTRADAY_HARD_FLAT"
+        reason = "EXIT_MAX_HOLD" if pos.deadline_bar < max_bar_count - 1 else "EXIT_INTRADAY_HARD_FLAT"
         return _build_closed_trade(session_date_str, pos, bar_idx, open_p, reason, False, False)
 
     stop_hit = low_p <= stop if side == 1 else high_p >= stop
@@ -857,6 +854,7 @@ def run_one_slot_replay(
         filled_count: dict[int, int] = {}
         pending_entry: tuple[SignalProposal, int] | None = None
         open_pos: _OpenPosition | None = None
+        slot_state_unknown = False
 
         day_ohlcvw = panel.ohlcvw[t_idx]
         day_vol = panel.volume[t_idx]
@@ -968,7 +966,15 @@ def run_one_slot_replay(
                 vol = float(day_vol[sym_idx, b_idx])
                 if not _is_valid_bar(open_p, high_p, low_p, close_p, vol):
                     open_pos.missing_bars_during_hold += 1
+                    if open_pos.first_missing_hold_bar is None:
+                        open_pos.first_missing_hold_bar = b_idx
                     reasons["HOLD_MISSING_BAR_GAP"] += 1
+                    slot_state_unknown = True
+                elif slot_state_unknown:
+                    # Valid prices resumed after an unobserved hold bar: stop/target/trailing
+                    # execution during the gap and slot occupancy are unknown; never fabricate
+                    # an exit fill or release the slot.
+                    open_pos.resumed_after_missing_hold_bar = True
                 else:
                     closed = _evaluate_exit_on_bar(session_str, open_pos, b_idx, max_bar_count, open_p, high_p, low_p)
                     if closed is not None:
@@ -989,6 +995,9 @@ def run_one_slot_replay(
             selected: SignalProposal | None = None
             for prop in proposals:
                 sym_idx = prop.symbol_index
+                if slot_state_unknown:
+                    reasons["UNKNOWN_SLOT_OCCUPANCY_AFTER_HOLD_GAP"] += 1
+                    continue
                 if b_idx + 1 >= no_new_entry_from_bar:
                     reasons["LAST_HOUR_NO_NEW_ENTRY"] += 1
                     continue
@@ -1017,16 +1026,25 @@ def run_one_slot_replay(
                 pending_entry = (selected, b_idx + 1)
 
         if open_pos is not None:
-            if cfg.strict_unpriced_exit:
-                raise ValueError(
-                    f"Incomplete session {session_str}: no valid bar to flatten open {open_pos.symbol} position"
-                )
+            if open_pos.resumed_after_missing_hold_bar:
+                if cfg.strict_unpriced_exit:
+                    raise ValueError(
+                        f"Incomplete session {session_str}: missing hold bar {open_pos.first_missing_hold_bar} "
+                        f"for open {open_pos.symbol} position (exit and slot occupancy unobservable after gap)"
+                    )
+                unpriced_reason = "UNPRICED_MISSING_HOLD_BAR"
+            else:
+                if cfg.strict_unpriced_exit:
+                    raise ValueError(
+                        f"Incomplete session {session_str}: no valid bar to flatten open {open_pos.symbol} position"
+                    )
+                unpriced_reason = "UNPRICED_MISSING_EXIT"
             unpriced = _build_closed_trade(
                 session_str,
                 open_pos,
                 None,
                 None,
-                "UNPRICED_MISSING_EXIT",
+                unpriced_reason,
                 False,
                 False,
             )

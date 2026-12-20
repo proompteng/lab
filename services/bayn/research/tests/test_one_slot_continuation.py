@@ -929,3 +929,150 @@ def test_catalog_authority_rejects_unlisted_sealed_and_renamed_before_deserializ
     )
     with pytest.raises(PermissionError, match="sealed or mixed"):
         load_compact_panel(renamed_file, allow_synthetic=True)
+
+
+def test_missing_hold_bar_with_resumed_prices_invalidates_trade_and_blocks_subsequent_entries() -> None:
+    def make_panel(prices: np.ndarray, volumes: np.ndarray, dates: tuple[str, ...]) -> CompactPanel:
+        t_len, n_len = prices.shape[0], prices.shape[1]
+        return CompactPanel(
+            dates=dates,
+            symbols=("AAPL", "AMZN"),
+            max_bars=np.full(t_len, 78, dtype=np.int32),
+            open_px=np.full((t_len, n_len), 100.0, dtype=np.float32),
+            ohlcvw=prices.astype(np.float32),
+            volume=volumes.astype(np.float32),
+            eligible_mask=np.ones((t_len, n_len), dtype=bool),
+            bar_minutes=5,
+            sha256="f" * 64,
+        )
+
+    def blank(t_len: int) -> tuple[np.ndarray, np.ndarray]:
+        p = np.full((t_len, 2, 78, 5), np.nan, dtype=np.float32)
+        v = np.full((t_len, 2, 78), np.nan, dtype=np.float32)
+        for t in range(t_len):
+            for n in range(2):
+                _fill_base_5m(p, v, t, n)
+        return p, v
+
+    # 1) Mid-hold missing bar (bar 8) followed by resumed target bar (bar 9),
+    #    with subsequent AMZN proposals on bars 8 and 12, plus a clean Day 1 trade on AAPL.
+    p1, v1 = blank(2)
+    p1[0, 0, 7] = [100.0, 100.4, 99.6, 100.2, 100.0]
+    p1[0, 0, 8] = np.nan
+    v1[0, 0, 8] = np.nan
+    p1[0, 0, 9] = [100.2, 104.0, 100.1, 103.8, 102.0]
+    p1[1, 0, 7] = [100.0, 100.4, 99.6, 100.2, 100.0]
+    p1[1, 0, 8] = [100.2, 104.0, 100.1, 103.8, 102.0]
+
+    def sig_mid_gap(view: SessionView) -> list[SignalProposal]:
+        if view.day_index == 0:
+            if view.bar_index == 6:
+                return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+            if view.bar_index in (8, 12):
+                return [SignalProposal(symbol_index=1, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        elif view.day_index == 1 and view.bar_index == 6:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        return []
+
+    panel_mid = make_panel(p1, v1, ("2022-06-13", "2022-06-14"))
+    rep_mid = run_one_slot_replay(panel_mid, sig_mid_gap, strategy_name="gap", rules_hash="h", include_trades=True)
+    day0, day1 = rep_mid["sessions"]
+    assert day0["complete_net_available"] is False
+    assert day0["priced_trades_count"] == 0
+    assert day0["unpriced_exits_count"] == 1
+    assert day0["gross_usd"] is None
+    assert day0["net_by_stress_bps"] is None
+    assert len(day0["trades"]) == 1
+    gap_trade = day0["trades"][0]
+    assert gap_trade["symbol"] == "AAPL"
+    assert gap_trade["exit_bar"] is None
+    assert gap_trade["exit_price"] is None
+    assert gap_trade["gross_usd"] is None
+    assert gap_trade["exit_reason"] == "UNPRICED_MISSING_HOLD_BAR"
+    assert gap_trade["missing_bars_during_hold"] == 1
+    assert day0["reason_counts"]["HOLD_MISSING_BAR_GAP"] == 1
+    assert day0["reason_counts"]["UNKNOWN_SLOT_OCCUPANCY_AFTER_HOLD_GAP"] == 2
+
+    # Session isolation: Day 1 remains complete and priced.
+    assert day1["complete_net_available"] is True
+    assert day1["priced_trades_count"] == 1
+    assert day1["gross_usd"] > 0.0
+
+    totals = rep_mid["totals"]
+    assert totals["complete_net_available"] is False
+    assert totals["unpriced_exits_count"] == 1
+    assert totals["priced_trades_count"] == 1
+    assert totals["gross_usd"] is None
+    assert totals["net_by_stress_bps"] is None
+    assert totals["mean_daily_net_by_stress_bps"] is None
+    assert totals["by_year"]["2022"]["complete_net_available"] is False
+    assert totals["by_year"]["2022"]["gross_usd"] is None
+
+    with pytest.raises(ValueError, match="missing hold bar 8"):
+        run_one_slot_replay(
+            panel_mid,
+            sig_mid_gap,
+            OneSlotReplayConfig(strict_unpriced_exit=True),
+            strategy_name="gap",
+            rules_hash="h",
+        )
+
+    # 2) Missing deadline bar (bar 16 under 45m max hold) followed by valid bars 17..77.
+    p2, v2 = blank(1)
+    for b in range(7, 16):
+        p2[0, 0, b] = [100.0, 100.4, 99.6, 100.2, 100.0]
+    p2[0, 0, 16] = np.nan
+    v2[0, 0, 16] = np.nan
+
+    def sig_deadline_gap(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index == 6:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        return []
+
+    panel_dl = make_panel(p2, v2, ("2022-06-13",))
+    rep_dl = run_one_slot_replay(
+        panel_dl, sig_deadline_gap, strategy_name="dl_gap", rules_hash="h", include_trades=True
+    )
+    assert rep_dl["totals"]["complete_net_available"] is False
+    assert rep_dl["sessions"][0]["trades"][0]["exit_reason"] == "UNPRICED_MISSING_HOLD_BAR"
+    assert rep_dl["sessions"][0]["trades"][0]["exit_price"] is None
+    with pytest.raises(ValueError, match="missing hold bar 16"):
+        run_one_slot_replay(
+            panel_dl,
+            sig_deadline_gap,
+            OneSlotReplayConfig(strict_unpriced_exit=True),
+            strategy_name="dl_gap",
+            rules_hash="h",
+        )
+
+    # 3) Clean earlier trade on AAPL (bars 7..8), second trade on AMZN hits gap-and-resume (bar 13 NaN, bar 14 target),
+    #    third candidate on AAPL at bar 20 is blocked because slot occupancy is unknown.
+    p3, v3 = blank(1)
+    p3[0, 0, 7] = [100.0, 100.4, 99.6, 100.2, 100.0]
+    p3[0, 0, 8] = [100.2, 104.0, 100.1, 103.8, 102.0]
+    p3[0, 1, 12] = [100.0, 100.4, 99.6, 100.2, 100.0]
+    p3[0, 1, 13] = np.nan
+    v3[0, 1, 13] = np.nan
+    p3[0, 1, 14] = [100.2, 104.0, 100.1, 103.8, 102.0]
+
+    def sig_mixed(view: SessionView) -> list[SignalProposal]:
+        if view.bar_index == 6:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        if view.bar_index == 11:
+            return [SignalProposal(symbol_index=1, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        if view.bar_index == 20:
+            return [SignalProposal(symbol_index=0, side=1, stop_price=99.0, target_price=103.5, score=2.0)]
+        return []
+
+    panel_mixed = make_panel(p3, v3, ("2022-06-13",))
+    rep_mixed = run_one_slot_replay(panel_mixed, sig_mixed, strategy_name="mixed", rules_hash="h", include_trades=True)
+    sess = rep_mixed["sessions"][0]
+    assert sess["complete_net_available"] is False
+    assert sess["priced_trades_count"] == 1
+    assert sess["unpriced_exits_count"] == 1
+    assert sess["gross_usd"] is None
+    assert sess["net_by_stress_bps"] is None
+    assert sess["priced_only_gross_usd"] > 0.0
+    assert len(sess["trades"]) == 2
+    assert sess["trades"][1]["exit_reason"] == "UNPRICED_MISSING_HOLD_BAR"
+    assert sess["reason_counts"]["UNKNOWN_SLOT_OCCUPANCY_AFTER_HOLD_GAP"] == 1
