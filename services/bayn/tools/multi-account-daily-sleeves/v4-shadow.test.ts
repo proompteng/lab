@@ -452,13 +452,27 @@ describe('BaynV4Shadow live read-only engine, multi-variant books, half-day, and
       auditSession,
       { netRealizedMicros: '25000000', alerts: [] },
       {
-        strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+        strategyProtocol: jevPrograms.JEV_V52.strategyProtocol,
         nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
       },
       receipt,
     )
     expect(day1).not.toBeNull()
+    expect(day1!.controlCohort).toBe('JEV_V52')
     expect(BigInt(day1!.sipDeltaVsControlMicros)).toBe(BigInt(receipt!.primary.sip.netPnlMicros) - 25_000_000n)
+
+    const day1V50 = measureV4Shadow(
+      'acct-1',
+      auditSession,
+      { netRealizedMicros: '25000000', alerts: [] },
+      {
+        strategyProtocol: jevPrograms.JEV_V50.strategyProtocol,
+        nextOpen: utcInstantFromEpochMillis(tuesdaySession.openMs),
+      },
+      receipt,
+    )
+    expect(day1V50).not.toBeNull()
+    expect(day1V50!.controlCohort).toBe('JEV_V50')
 
     const learned1 = learnV4Shadow(null, day1!, '2026-12-21T22:00:00.000Z', 'a'.repeat(40))
     expect(learned1).not.toBeNull()
