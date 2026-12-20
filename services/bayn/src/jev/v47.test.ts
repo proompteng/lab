@@ -1,8 +1,11 @@
 import { expect, test } from 'bun:test'
 import { Effect, Option, Result, Schema } from 'effect'
 
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { makeIntradayCycleDraft, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
 import { quantityScale } from '../quantity'
@@ -32,7 +35,8 @@ import {
   retainedJevProtocolV49Document,
   retainedJevProtocolV47Document,
 } from './protocol'
-import { compileJevEntry } from './runtime'
+import { JevPurpose } from './portfolio'
+import { compileJevEntry, jevObservationQuery, jevPricingQuery } from './runtime'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { makeShortEntryProposals } from './short-entry'
 import { obstructionFixture } from './target-obstruction.test-support'
@@ -42,8 +46,12 @@ import {
   protectiveStopLimitSlippageBps,
   v47RiskParityPolicy,
   v51CandidateSymbols,
+  v51EntryCutoffMinutesBeforeClose,
   v51EquityPolicyHash,
+  v51IntradayExecutionModel,
+  v51MaximumGrossWeight,
   v51ProtectiveStopLimitSlippageBps,
+  v51RiskParityPolicy,
   MacroContextSchema,
 } from './v47-equity-policy'
 
@@ -464,20 +472,50 @@ test('a missing interior minute excludes only that v50 symbol and leaves the v46
   }
 })
 
-test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp protective stop-limit collar, and MU exclusion without altering v49 hashes', () => {
+test('v51 enforces 0.50 R:R floor, 12:00 ET morning prime cutoff, 36bp/40% cash sizing, reward-weighted ranking, 20bp stop collar, and MU exclusion without altering v49/v50 hashes', () => {
   const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
   expect(decodedV51.schemaVersion).toBe('bayn.jev.protocol.v51')
-  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(45)
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(v51EntryCutoffMinutesBeforeClose)
+  expect(decodedV51.entryCutoffMinutesBeforeClose).toBe(240)
+  expect(decodedV51.maximumGrossWeight).toBe(v51MaximumGrossWeight)
+  expect(decodedV51.maximumSymbolWeight).toBe(v51MaximumGrossWeight)
+  expect(equityRiskParityMode(decodedV51)).toEqual({ mode: 'risk-parity', policy: v51RiskParityPolicy })
+  expect(equityRiskParityMode(protocol)).toEqual({ mode: 'risk-parity', policy: v47RiskParityPolicy })
   expect(decodedV51.model).toBe('jev-1.16.0')
   expect(protocol.entryCutoffMinutesBeforeClose).toBe(5)
+  expect(protocol.maximumGrossWeight).toBe(0.2)
   expect(protocol.candidateSymbols).toContain('MU')
   expect(decodedV51.maximumEntryLimitSlippageBps).toBe(5)
   expect(protectiveStopLimitSlippageBps(decodedV51)).toBe(v51ProtectiveStopLimitSlippageBps)
   expect(protectiveStopLimitSlippageBps(protocol)).toBe(5)
   expect(decodedV51.equityPolicyHash).toBe(v51EquityPolicyHash)
+  expect(decodedV51.executionModel).toEqual(v51IntradayExecutionModel)
+  expect(decodedV51.executionModel.order.submissionCutoffBeforeCloseMs).toBe(240 * 60_000)
   expect(decodedV51.candidateSymbols).toEqual(v51CandidateSymbols)
   expect(decodedV51.candidateSymbols.includes('MU')).toBe(false)
   expect(candidateJevProtocolV51Identity.parameterHash).toBe(hash(candidateJevProtocolV51Document))
+
+  // Reward-weighted composite ranking selects high-R:R winners (1.67R NVDA) over marginally higher-rank micro-R:R (0.51R AAPL), while v50 keeps unweighted compositeRank.
+  const compositeCandidates = [
+    {
+      symbol: 'AAPL',
+      proposalId: 'aapl-low-rr',
+      structuralSupport: 0.75,
+      compositeRank: 18_000_000n,
+      modeledGainMicros: 5_100n,
+      modeledLossMicros: 10_000n,
+    },
+    {
+      symbol: 'NVDA',
+      proposalId: 'nvda-high-rr',
+      structuralSupport: 0.75,
+      compositeRank: 17_500_000n,
+      modeledGainMicros: 16_700n,
+      modeledLossMicros: 10_000n,
+    },
+  ] as const
+  expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, false)[0]?.symbol).toBe('AAPL')
+  expect(selectJevEntryCandidatesFromSupported(compositeCandidates, 1, false, true)[0]?.symbol).toBe('NVDA')
 
   expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
   expect(hash(retainedJevProtocolV49Document)).toBe('f798921adaf56442526402debbe3a72022e5f097d9c2af182b122f4b48f3ec94')
@@ -491,11 +529,171 @@ test('v51 enforces the 0.50 reward/risk floor, 45m pre-close entry cutoff, 20bp 
 
   for (const invalid of [
     { ...candidateJevProtocolV51Document, entryCutoffMinutesBeforeClose: 5 as const },
+    { ...candidateJevProtocolV51Document, maximumGrossWeight: 0.2, maximumSymbolWeight: 0.2 },
+    { ...candidateJevProtocolV51Document, executionModel: protocol.executionModel },
     { ...candidateJevProtocolV51Document, equityPolicyHash: protocol.equityPolicyHash },
     { ...candidateJevProtocolV51Document, candidateSymbols: protocol.candidateSymbols },
-    { ...protocol, entryCutoffMinutesBeforeClose: 45 as const },
+    { ...protocol, entryCutoffMinutesBeforeClose: 240 as const },
+    { ...protocol, maximumGrossWeight: 0.4, maximumSymbolWeight: 0.4 },
+    { ...protocol, executionModel: v51IntradayExecutionModel },
     { ...protocol, equityPolicyHash: v51EquityPolicyHash },
   ]) {
     expect(Result.isFailure(decodeJevProtocol(invalid))).toBe(true)
   }
+
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const calendar = native.snapshot.manifest.calendar
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  if (v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+    throw new Error('Expected v3 cycle execution policy')
+  }
+  const sessionDate = native.snapshot.manifest.sessionDate
+  const session = calendar.sessions.find((entry) => entry.date === sessionDate)!
+  const v51CutoffIso = new Date(Date.parse(session.closeAt) - 240 * 60_000).toISOString()
+  const beforeCutoffIso = new Date(Date.parse(v51CutoffIso) - 1_000).toISOString()
+  const postCutoffManageIso = new Date(Date.parse(v51CutoffIso) + 61_000).toISOString()
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, beforeCutoffIso)?.date).toBe(sessionDate)
+  expect(selectIntradayExecutionSession(calendar, v51ExecutionPolicy, v51CutoffIso)).toBeUndefined()
+
+  const v51Draft = Result.getOrThrow(
+    makeIntradayCycleDraft(
+      {
+        cycleBindingId: native.draft.identity.qualificationRunId,
+        strategyName: 'jev',
+        strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+        accountId: native.draft.identity.accountId,
+        executionPolicy: v51ExecutionPolicy,
+      },
+      calendar,
+      session,
+      1,
+    ),
+  )
+  expect(v51Draft.window.submissionCutoffAt).toBe(v51CutoffIso)
+  expect(Result.isSuccess(jevObservationQuery(v51Draft, decodedV51, calendar, beforeCutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(Result.isFailure(jevObservationQuery(v51Draft, decodedV51, calendar, v51CutoffIso, JevPurpose.Entry))).toBe(
+    true,
+  )
+  expect(
+    Result.isSuccess(
+      jevPricingQuery(
+        v51Draft,
+        decodedV51,
+        calendar,
+        postCutoffManageIso,
+        ['NVDA'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    ),
+  ).toBe(true)
+})
+
+test('v51 reward-weighted composite ranking preserves strict weak ordering across all permutations with unscorable candidates', () => {
+  const a = {
+    symbol: 'AAPL',
+    proposalId: 'a-low-rr',
+    structuralSupport: 0.75,
+    compositeRank: 20_000_000n,
+    modeledGainMicros: 5_100n,
+    modeledLossMicros: 10_000n,
+  }
+  const b = {
+    symbol: 'MSFT',
+    proposalId: 'b-unscorable',
+    structuralSupport: 0.75,
+    compositeRank: 15_000_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const c = {
+    symbol: 'NVDA',
+    proposalId: 'c-high-rr',
+    structuralSupport: 0.75,
+    compositeRank: 12_000_000n,
+    modeledGainMicros: 20_000n,
+    modeledLossMicros: 10_000n,
+  }
+  const permutations = [
+    [a, b, c],
+    [a, c, b],
+    [b, a, c],
+    [b, c, a],
+    [c, a, b],
+    [c, b, a],
+  ] as const
+  for (const permutation of permutations) {
+    expect(selectJevEntryCandidatesFromSupported(permutation, 3, false, true).map(({ symbol }) => symbol)).toEqual([
+      'NVDA',
+      'AAPL',
+      'MSFT',
+    ])
+  }
+})
+
+test('v51 skips 210m early-close sessions under its 240m cutoff while v50 remains admissible with locked hashes', () => {
+  const decodedV51 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV51Document))
+  const v51ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(decodedV51.executionModel))
+  const v50ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (
+    v51ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3' ||
+    v50ExecutionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3'
+  ) {
+    throw new Error('Expected v3 cycle execution policies')
+  }
+  const native = nativeJevFixture(JevPurpose.Entry)
+  const earlyCloseSession = {
+    date: '2026-11-27',
+    openAt: '2026-11-27T14:30:00.000Z',
+    closeAt: '2026-11-27T18:00:00.000Z',
+  }
+  const earlyCalendar = {
+    ...native.snapshot.manifest.calendar,
+    sessions: [earlyCloseSession],
+    providerSessions: [
+      {
+        date: earlyCloseSession.date,
+        regularOpenAt: earlyCloseSession.openAt,
+        regularCloseAt: earlyCloseSession.closeAt,
+        sessionOpenAt: earlyCloseSession.openAt,
+        sessionCloseAt: earlyCloseSession.closeAt,
+      },
+    ],
+  }
+  const middayEarlyIso = '2026-11-27T15:30:00.000Z'
+  expect(selectIntradayExecutionSession(earlyCalendar, v51ExecutionPolicy, middayEarlyIso)).toBeUndefined()
+  const v51EarlyDraft = makeIntradayCycleDraft(
+    {
+      cycleBindingId: native.draft.identity.qualificationRunId,
+      strategyName: 'jev',
+      strategyProtocolHash: candidateJevProtocolV51Identity.protocolHash,
+      accountId: native.draft.identity.accountId,
+      executionPolicy: v51ExecutionPolicy,
+    },
+    earlyCalendar,
+    earlyCloseSession,
+    1,
+  )
+  expect(Result.isFailure(v51EarlyDraft)).toBe(true)
+  if (Result.isFailure(v51EarlyDraft)) {
+    expect(v51EarlyDraft.failure.reason).toBe('submission-window')
+  }
+  expect(selectIntradayExecutionSession(earlyCalendar, v50ExecutionPolicy, middayEarlyIso)?.date).toBe('2026-11-27')
+  expect(hash(protocol)).toBe('7006b277beb1dca2375ca148f63a7b146e6eb26e8591567a19952603e4d7baaa')
+  expect(
+    Result.isSuccess(
+      makeIntradayCycleDraft(
+        {
+          cycleBindingId: native.draft.identity.qualificationRunId,
+          strategyName: 'jev',
+          strategyProtocolHash: '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a',
+          accountId: native.draft.identity.accountId,
+          executionPolicy: v50ExecutionPolicy,
+        },
+        earlyCalendar,
+        earlyCloseSession,
+        1,
+      ),
+    ),
+  ).toBe(true)
 })
