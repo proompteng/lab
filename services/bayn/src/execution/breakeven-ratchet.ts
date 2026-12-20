@@ -20,10 +20,13 @@ import {
 } from '../broker/alpaca/protection-group'
 import {
   buildAtomicStopReplaceRequest,
+  deriveStopReplaceClientOrderId,
   isActiveWorkingOrderStatus,
+  microsToAlpacaDecimal,
   type AtomicStopReplaceRequest,
   type StopLegReplaceRequestInput,
 } from '../broker/alpaca/replace-order'
+import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import {
   computeCausalRatchetedStopMicros,
@@ -351,12 +354,41 @@ export const planCausalBreakevenStopRatchet = (
     }
 
     let limitSlippageBps = input.limitSlippageBps
+    const replaceInputBase: StopLegReplaceRequestInput = {
+      brokerOrderId: input.brokerOrderId,
+      symbol: input.symbol,
+      side: input.side,
+      currentStopPriceMicros: input.currentStopPriceMicros,
+      stopPriceMicros: targetStopPriceMicros,
+      ...(input.takeProfitLimitPriceMicros === undefined
+        ? {}
+        : { takeProfitLimitPriceMicros: input.takeProfitLimitPriceMicros }),
+      limitSlippageBps,
+      currentClientOrderId: input.currentClientOrderId,
+      ...(input.existingClientOrderIds === undefined ? {} : { existingClientOrderIds: input.existingClientOrderIds }),
+      ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
+    }
+
+    const baseRequest = yield* buildAtomicStopReplaceRequest(replaceInputBase).pipe(
+      Result.mapError(
+        (cause) =>
+          new BreakevenRatchetError({
+            reason: 'REPLACE_REQUEST_BUILD_FAILED',
+            message: cause.message,
+            ...(cause.field === undefined ? {} : { field: cause.field }),
+          }),
+      ),
+    )
+
+    let replaceInput: StopLegReplaceRequestInput = replaceInputBase
+    let request: AtomicStopReplaceRequest = baseRequest
+
     if (input.adaptiveStopCollar !== undefined) {
       const collar = yield* deriveAdaptiveStopLimitCollar(
         {
           symbol: input.symbol,
           positionSide: toProfitabilitySide(input.side),
-          stopPriceMicros: targetStopPriceMicros,
+          stopPriceMicros: baseRequest.stopPriceMicros,
           priorBarRangeBps: input.adaptiveStopCollar.priorBarRangeBps,
           displayedSpreadBps: input.adaptiveStopCollar.displayedSpreadBps,
         },
@@ -372,33 +404,75 @@ export const planCausalBreakevenStopRatchet = (
         ),
       )
       limitSlippageBps = collar.effectiveCollarBps
+      const stopLimitPriceMicros = collar.stopLimitPriceMicros
+      if (
+        stopLimitPriceMicros <= 0n ||
+        stopLimitPriceMicros > U128_MAX ||
+        (long ? stopLimitPriceMicros > baseRequest.stopPriceMicros : stopLimitPriceMicros < baseRequest.stopPriceMicros)
+      ) {
+        return yield* failPlan(
+          'REPLACE_REQUEST_BUILD_FAILED',
+          long
+            ? 'adaptive long stop-limit floor must be positive and at or below stopPriceMicros'
+            : 'adaptive short stop-limit cap must be positive and at or above stopPriceMicros',
+          'adaptiveStopCollar',
+        )
+      }
+      const clientOrderId = yield* deriveStopReplaceClientOrderId({
+        brokerOrderId: baseRequest.brokerOrderId,
+        symbol: baseRequest.symbol,
+        side: baseRequest.positionSide,
+        stopPriceMicros: baseRequest.stopPriceMicros,
+        stopLimitPriceMicros,
+        ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
+      }).pipe(
+        Result.mapError(
+          (cause) =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: cause.message,
+              ...(cause.field === undefined ? {} : { field: cause.field }),
+            }),
+        ),
+      )
+      if (
+        clientOrderId === input.currentClientOrderId ||
+        input.existingClientOrderIds?.includes(clientOrderId) === true
+      ) {
+        return yield* failPlan(
+          'REPLACE_REQUEST_BUILD_FAILED',
+          'derived adaptive stop replacement client_order_id collides with an existing order',
+          'client_order_id',
+        )
+      }
+      const body = {
+        stop_price: microsToAlpacaDecimal(baseRequest.stopPriceMicros),
+        limit_price: microsToAlpacaDecimal(stopLimitPriceMicros),
+        client_order_id: clientOrderId,
+      }
+      const requestHash = yield* canonicalHashV1Result({
+        method: 'PATCH' as const,
+        path: baseRequest.path,
+        body,
+      }).pipe(
+        Result.mapError(
+          () =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: 'adaptive stop replacement request cannot be canonically hashed',
+              field: 'requestHash',
+            }),
+        ),
+      )
+      replaceInput = { ...replaceInputBase, limitSlippageBps }
+      request = {
+        ...baseRequest,
+        stopLimitPriceMicros,
+        clientOrderId,
+        body,
+        requestHash,
+      }
     }
-
-    const replaceInput: StopLegReplaceRequestInput = {
-      brokerOrderId: input.brokerOrderId,
-      symbol: input.symbol,
-      side: input.side,
-      currentStopPriceMicros: input.currentStopPriceMicros,
-      stopPriceMicros: targetStopPriceMicros,
-      ...(input.takeProfitLimitPriceMicros === undefined
-        ? {}
-        : { takeProfitLimitPriceMicros: input.takeProfitLimitPriceMicros }),
-      limitSlippageBps,
-      currentClientOrderId: input.currentClientOrderId,
-      ...(input.existingClientOrderIds === undefined ? {} : { existingClientOrderIds: input.existingClientOrderIds }),
-      ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
-    }
-
-    const request = yield* buildAtomicStopReplaceRequest(replaceInput).pipe(
-      Result.mapError(
-        (cause) =>
-          new BreakevenRatchetError({
-            reason: 'REPLACE_REQUEST_BUILD_FAILED',
-            message: cause.message,
-            ...(cause.field === undefined ? {} : { field: cause.field }),
-          }),
-      ),
-    )
 
     return {
       _tag: 'Replace',

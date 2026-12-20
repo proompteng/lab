@@ -664,6 +664,47 @@ describe('executeCausalBreakevenStopRatchet end-to-end with Alpaca HTTP transpor
     expect(shortAdaptive.request.stopLimitPriceMicros).toBeGreaterThanOrEqual(shortAdaptive.request.stopPriceMicros)
     expect(shortAdaptive.targetStopPriceMicros).toBeLessThan(201_000_000n)
 
+    // Adverse quantization preservation: a $10.00 stop with default 8bp collar MUST produce
+    // $9.99 (LONG) and $10.01 (SHORT), never collapse to $10.00 via static inward rounding.
+    const tenDollarLong = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        entryPriceMicros: 10_000_000n,
+        initialStopPriceMicros: 9_900_000n,
+        currentStopPriceMicros: 9_900_000n,
+        peakFavorablePriceMicros: 10_040_000n,
+        currentMarketPriceMicros: 10_030_000n,
+        takeProfitLimitPriceMicros: 10_300_000n,
+        adaptiveStopCollar: { priorBarRangeBps: 4, displayedSpreadBps: 1 },
+      }),
+    )
+    expect(tenDollarLong._tag).toBe('Replace')
+    if (tenDollarLong._tag === 'Replace') {
+      expect(tenDollarLong.request.stopPriceMicros).toBe(10_000_000n)
+      expect(tenDollarLong.request.stopLimitPriceMicros).toBe(9_990_000n)
+      expect(tenDollarLong.request.body.limit_price).toBe('9.99')
+    }
+
+    const tenDollarShort = Result.getOrThrow(
+      planCausalBreakevenStopRatchet({
+        ...longPlanInput,
+        side: PositionSide.Short,
+        entryPriceMicros: 10_000_000n,
+        initialStopPriceMicros: 10_100_000n,
+        currentStopPriceMicros: 10_100_000n,
+        peakFavorablePriceMicros: 9_960_000n,
+        currentMarketPriceMicros: 9_970_000n,
+        takeProfitLimitPriceMicros: 9_700_000n,
+        adaptiveStopCollar: { priorBarRangeBps: 4, displayedSpreadBps: 1 },
+      }),
+    )
+    expect(tenDollarShort._tag).toBe('Replace')
+    if (tenDollarShort._tag === 'Replace') {
+      expect(tenDollarShort.request.stopPriceMicros).toBe(10_000_000n)
+      expect(tenDollarShort.request.stopLimitPriceMicros).toBe(10_010_000n)
+      expect(tenDollarShort.request.body.limit_price).toBe('10.01')
+    }
+
     const invalidAdaptive = planCausalBreakevenStopRatchet({
       ...longPlanInput,
       adaptiveStopCollar: {

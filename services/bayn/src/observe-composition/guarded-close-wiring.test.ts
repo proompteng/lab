@@ -4,7 +4,9 @@ import { TestClock } from 'effect/testing'
 
 import { atTestTime } from '../effect-test-support'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
+import { MutationEventType } from '../execution/mutations/model'
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
 import { DecisionConstruction } from '../decision-construction'
 import { BrokerAccess, grantedCapitalAuthority } from '../execution/authority'
@@ -21,6 +23,7 @@ import {
   type Intent,
 } from '../execution/contracts'
 import { deriveAdaptiveStopLimitCollar } from '../execution/exit-pricing'
+import { decidePositionProtection } from '../execution/position-protection'
 import { planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
@@ -838,6 +841,254 @@ describe('advancePositionProtection opt-in adaptive stop-limit collar wiring', (
     expect(longOco.committedIntent.protection.stopLimitPriceMicros).toBe(expectedOco.stopLimitPriceMicros.toString())
     expect(longOco.committedIntent.protection.stopPriceMicros).toBe(longOco.plan.levels.stopPriceMicros)
     expect(longOco.committedIntent.protection.profitLimitPriceMicros).toBe(longOco.plan.levels.profitLimitPriceMicros)
+  })
+
+  test('armed adaptive protection stays bound to its DB-sealed collar across spread/range changes or omitted context, while broker drift still cancels', async () => {
+    // 1. Arm fractional LONG STOP_LIMIT matching the static document's DB-sealed collar
+    //    (JevPortfolioSchema requires open StopLimit limitPriceMicros to match exitPolicy.plans[symbol]).
+    const armedRun = await runArming({
+      short: false,
+      quantityAtoms: '5500000000',
+    })
+    const sealedIntent = armedRun.committedIntent
+    if (sealedIntent === undefined) throw new Error('Expected committed protection intent')
+    const document = (await makeEntryFixture('AAPL')).entryDocument
+    const target = document.strategyDecision
+    if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected Jev entry target')
+    const plan = target.exitPolicy.plans['AAPL']
+    if (plan === undefined) throw new Error('Expected AAPL plan')
+    expect(sealedIntent.limitPriceMicros).toBe(plan.levels.stopLimitPriceMicros)
+    if (plan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1') {
+      throw new Error('Expected long AAPL plan')
+    }
+    const entryPrice = plan.levels.maximumEntryPriceMicros
+    const observedAt = new Date(Date.parse(document.createdAt) + 60_000).toISOString()
+    const policy = await runWithConstruction(Effect.fromResult(strategyExecutionRiskPolicy(accountId, fixtureRuntime)))
+    if (managed.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const entryIntentId = document.orderedIntentIds[0]!
+    const entryOrder = {
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: 'entry-order',
+      clientOrderId: 'entry-client',
+      intentId: entryIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '5500000000',
+      filledQuantityAtoms: '5500000000',
+      limitPriceMicros: entryPrice,
+      status: OrderStatus.Filled,
+      observedAt,
+    }
+    const entryFill = {
+      schemaVersion: 'bayn.fill.v2' as const,
+      accountId,
+      fillId: 'fill-0',
+      brokerOrderId: 'entry-order',
+      clientOrderId: 'entry-client',
+      intentId: entryIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      quantityAtoms: '5500000000',
+      priceAtoms: (BigInt(entryPrice) * 1000n).toString(),
+      feeMicros: '0',
+      occurredAt: document.createdAt,
+    }
+    const storedProtection: StoredIntent = {
+      intent: { ...sealedIntent, state: IntentState.Acknowledged },
+      stateVersion: 2,
+      updatedAt: observedAt,
+    }
+    const cycle = decodeFixtureCycle({
+      ...native.draft,
+      state: CycleState.Active,
+      bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+      stateVersion: 2,
+      createdAt: document.createdAt,
+      updatedAt: document.createdAt,
+    })
+    const quoteMid = Number(entryPrice) / 1_000_000
+    const checkArmed = async (opts: {
+      readonly brokerLimitMicros: string
+      readonly adaptiveStopCollar?: { readonly priorBarRangeBps: number; readonly displayedSpreadBps: number }
+    }) => {
+      const stopOrder = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId,
+        brokerOrderId: 'stop-order',
+        clientOrderId: sealedIntent.clientOrderId,
+        intentId: sealedIntent.intentId,
+        symbol: 'AAPL',
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: '5500000000',
+        filledQuantityAtoms: '0',
+        stopPriceMicros: sealedIntent.protection!.stopPriceMicros,
+        limitPriceMicros: opts.brokerLimitMicros,
+        status: OrderStatus.New,
+        observedAt,
+      }
+      const baseRecon = makeHeldFacts(observedAt, 'AAPL', '5500000000', entryPrice, entryPrice)
+      const recon = withBrokerCut(baseRecon, {
+        ...baseRecon.brokerState,
+        orders: [entryOrder, stopOrder],
+        ordersObservedAt: observedAt,
+      })
+      let cancelCalls = 0
+      const unused = () => Effect.die(new Error('Unexpected execution program call'))
+      const result = await Effect.runPromise(
+        TestClock.setTime(Date.parse(observedAt)).pipe(
+          Effect.andThen(
+            advancePositionProtection({
+              input: {
+                accountId,
+                authorityGenerationHash: generationHash,
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 30_000,
+                strategy: fixtureRuntime,
+                intradayMarketData: makeQuoteMarket('AAPL', quoteMid - 0.01, quoteMid + 0.01),
+              },
+              cycle,
+              document,
+              protocol: fixtureRuntime.definition.parameters,
+              policy,
+              reconciliation: recon,
+              capability: {
+                _tag: 'Mutation',
+                executionProgram: {
+                  _tag: 'ExecutionProgram',
+                  schemaVersion: 'bayn.execution-program.v1',
+                  authority: {
+                    brokerAccess: BrokerAccess.Mutation,
+                    brokerIdentity: {
+                      schemaVersion: 'bayn.broker-identity.v2',
+                      provider: BrokerProvider.Alpaca,
+                      environment: BrokerEnvironment.Sandbox,
+                      accountId,
+                      identityHash: 'd'.repeat(64),
+                    },
+                    capitalAuthority: grantedCapitalAuthority(generationHash),
+                    strategy: fixtureRuntime.provenance.strategy,
+                  },
+                  recordReconciliation: unused,
+                  invalidateBrokerState: unused(),
+                  dryRunSubmit: unused,
+                  submit: unused,
+                  submitProtectionClose: unused,
+                  cancel: unused,
+                  recover: unused,
+                  cancelProtectionOrder: () =>
+                    Effect.sync(() => {
+                      cancelCalls += 1
+                      return { _tag: 'NotEligible' as const }
+                    }),
+                },
+              },
+              closeDue: false,
+              closeExpiresAt: cycle.window.executionCloseAt,
+              ...(opts.adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar: opts.adaptiveStopCollar }),
+            }),
+          ),
+          withFixtureIntentStore({
+            ...noProtection,
+            read: () => Effect.succeed(Option.none()),
+            protectionForCycle: () => Effect.succeed([storedProtection]),
+          }),
+          withFixtureMutationStore({
+            latest: (_id, operation) =>
+              Effect.succeed(
+                operation === MutationOperation.Submit
+                  ? {
+                      schemaVersion: 'bayn.paper-mutation-event.v1' as const,
+                      eventId: '1'.repeat(64),
+                      mutationId: '2'.repeat(64),
+                      intentId: sealedIntent.intentId,
+                      sequence: 1,
+                      operation: MutationOperation.Submit,
+                      eventType: MutationEventType.SubmitAccepted,
+                      requestHash: '3'.repeat(64),
+                      consistencyDelayMs: 0,
+                      brokerOrderId: 'stop-order',
+                      occurredAt: observedAt,
+                    }
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: () =>
+              Effect.succeed({
+                ...managed,
+                entryDecisionHash: document.contentHash,
+                entryIntentIds: [entryIntentId],
+                entryFills: [entryFill],
+                exitPolicy: target.exitPolicy,
+                exitRequestedAt: null,
+                profitExitRequested: false,
+                protectionIntentIds: [sealedIntent.intentId],
+                brokerState: { ...recon.brokerState, unknownOrderCount: 0 as const },
+              }),
+          }),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { result, cancelCalls }
+    }
+
+    // Changed adaptive context (35bp wider than sealed) -> stays protected, zero cancel!
+    const wider = await checkArmed({
+      brokerLimitMicros: sealedIntent.limitPriceMicros,
+      adaptiveStopCollar: { priorBarRangeBps: 20, displayedSpreadBps: 50 },
+    })
+    expect(wider.cancelCalls).toBe(0)
+    expect(wider.result).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+    // Changed adaptive context (8bp tighter than sealed) -> stays protected, zero cancel!
+    const changed = await checkArmed({
+      brokerLimitMicros: sealedIntent.limitPriceMicros,
+      adaptiveStopCollar: { priorBarRangeBps: 4, displayedSpreadBps: 1 },
+    })
+    expect(changed.cancelCalls).toBe(0)
+    expect(changed.result).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+    // Omitted adaptive context -> stays protected, zero cancel!
+    const omitted = await checkArmed({ brokerLimitMicros: sealedIntent.limitPriceMicros })
+    expect(omitted.cancelCalls).toBe(0)
+    expect(omitted.result).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+    // Broker stop-limit drifted away from DB-sealed intent:
+    // 1. advancePositionProtection fails closed inside JevPortfolioSchema (never holds a drifted stop).
+    const driftedLimitMicros = (BigInt(sealedIntent.limitPriceMicros) - 500_000n).toString()
+    let driftedError: unknown
+    try {
+      await checkArmed({ brokerLimitMicros: driftedLimitMicros })
+    } catch (error) {
+      driftedError = error
+    }
+    expect(driftedError).toBeInstanceOf(Error)
+    expect(String(driftedError)).toContain('Strategy protection could not advance')
+    // 2. decidePositionProtection directly cancels when the broker stop-limit drifts from the DB-sealed collar.
+    const driftedAction = decidePositionProtection({
+      plan,
+      prices: { ...plan.levels, stopLimitPriceMicros: sealedIntent.limitPriceMicros },
+      entry: { _tag: 'Settled' },
+      quantityAtoms: 5_500_000_000n,
+      protection: {
+        _tag: 'Armed',
+        intentId: sealedIntent.intentId,
+        method: 'STOP_LIMIT',
+        quantityAtoms: 5_500_000_000n,
+        stopPriceMicros: BigInt(sealedIntent.protection!.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(driftedLimitMicros),
+        profitLimitPriceMicros: null,
+      },
+      exitDue: false,
+      fillAnchored: false,
+      observedAt,
+    })
+    expect(driftedAction).toEqual({ _tag: 'CancelProtection', intentId: sealedIntent.intentId })
   })
 
   test('pinned v47..v54 policy and protocol hashes remain completely unchanged', () => {

@@ -293,42 +293,6 @@ export const advancePositionProtection = (request: {
       }
       const fillAnchored = isIntradayAlphaExitPlan(plan) && plan.levels.fillAnchored !== undefined
       let prices = plan.levels
-      const protocolAdaptivePolicy =
-        'adaptiveStopCollarPolicy' in protocol
-          ? (protocol as { readonly adaptiveStopCollarPolicy?: AdaptiveStopCollarPolicy }).adaptiveStopCollarPolicy
-          : undefined
-      const effectiveAdaptiveCollar =
-        request.adaptiveStopCollar === undefined
-          ? undefined
-          : {
-              ...request.adaptiveStopCollar,
-              ...(request.adaptiveStopCollar.policy !== undefined
-                ? {}
-                : protocolAdaptivePolicy !== undefined
-                  ? { policy: protocolAdaptivePolicy }
-                  : {}),
-            }
-      let resolvedAdaptiveStop: ProtectiveStopLimitResolution | undefined
-      if (!fillAnchored && effectiveAdaptiveCollar !== undefined && instrumentMarket(symbol) === MarketKind.Equity) {
-        resolvedAdaptiveStop = yield* Effect.fromResult(
-          resolveProtectiveStopLimitPrices({
-            symbol,
-            positionSide: short ? 'SHORT' : 'LONG',
-            stopPriceMicros: prices.stopPriceMicros,
-            staticStopLimitPriceMicros: prices.stopLimitPriceMicros,
-            adaptive: effectiveAdaptiveCollar,
-          }),
-        ).pipe(
-          Effect.mapError((cause) =>
-            mutationRunnerError({
-              message: `Adaptive stop-limit collar failed for ${symbol}: ${cause.message}`,
-              cause,
-              failure: 'contract',
-            }),
-          ),
-        )
-        prices = { ...prices, stopLimitPriceMicros: resolvedAdaptiveStop.stopLimitPriceMicros }
-      }
       if (fillAnchored && manageOpenPosition) {
         const portfolio = yield* JevPositionStore.pipe(
           Effect.flatMap((store) =>
@@ -574,6 +538,71 @@ export const advancePositionProtection = (request: {
           stopPriceMicros: group.be30.stopPriceMicros,
           stopLimitPriceMicros: group.be30.stopLimitPriceMicros,
         }
+      } else if (!fillAnchored && protection._tag === 'Armed' && group?.verifiedRatchet === undefined) {
+        // Keep armed protection bound to its persisted DB-sealed collar so subsequent spread/range
+        // changes or omitted adaptiveStopCollar context never trigger cancel/rearm churn.
+        const armedOwner = protective.find((record) => record.intent.intentId === protection.intentId)
+        const sealed = armedOwner?.intent.protection
+        if (sealed !== undefined && isOcoProtection(sealed) && sealed.entryDecisionHash === document.contentHash) {
+          if (
+            sealed.stopPriceMicros === prices.stopPriceMicros &&
+            sealed.profitLimitPriceMicros === prices.profitLimitPriceMicros
+          ) {
+            prices = { ...prices, stopLimitPriceMicros: sealed.stopLimitPriceMicros }
+          }
+        } else if (
+          sealed !== undefined &&
+          isStopProtection(sealed) &&
+          sealed.entryDecisionHash === document.contentHash &&
+          sealed.stopPriceMicros === prices.stopPriceMicros
+        ) {
+          const sealedLimit = BigInt(armedOwner!.intent.limitPriceMicros)
+          const stopPrice = BigInt(prices.stopPriceMicros)
+          if (sealedLimit > 0n && (short ? sealedLimit >= stopPrice : sealedLimit <= stopPrice)) {
+            prices = { ...prices, stopLimitPriceMicros: armedOwner!.intent.limitPriceMicros }
+          }
+        }
+      }
+      const protocolAdaptivePolicy =
+        'adaptiveStopCollarPolicy' in protocol
+          ? (protocol as { readonly adaptiveStopCollarPolicy?: AdaptiveStopCollarPolicy }).adaptiveStopCollarPolicy
+          : undefined
+      const effectiveAdaptiveCollar =
+        request.adaptiveStopCollar === undefined
+          ? undefined
+          : {
+              ...request.adaptiveStopCollar,
+              ...(request.adaptiveStopCollar.policy !== undefined
+                ? {}
+                : protocolAdaptivePolicy !== undefined
+                  ? { policy: protocolAdaptivePolicy }
+                  : {}),
+            }
+      let resolvedAdaptiveStop: ProtectiveStopLimitResolution | undefined
+      if (
+        protection._tag === 'Absent' &&
+        !fillAnchored &&
+        effectiveAdaptiveCollar !== undefined &&
+        instrumentMarket(symbol) === MarketKind.Equity
+      ) {
+        resolvedAdaptiveStop = yield* Effect.fromResult(
+          resolveProtectiveStopLimitPrices({
+            symbol,
+            positionSide: short ? 'SHORT' : 'LONG',
+            stopPriceMicros: prices.stopPriceMicros,
+            staticStopLimitPriceMicros: prices.stopLimitPriceMicros,
+            adaptive: effectiveAdaptiveCollar,
+          }),
+        ).pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({
+              message: `Adaptive stop-limit collar failed for ${symbol}: ${cause.message}`,
+              cause,
+              failure: 'contract',
+            }),
+          ),
+        )
+        prices = { ...prices, stopLimitPriceMicros: resolvedAdaptiveStop.stopLimitPriceMicros }
       }
       const action = decidePositionProtection({
         ...(!be30 || group?.verifiedRatchet === undefined ? {} : { verifiedRatchet: group.verifiedRatchet }),
