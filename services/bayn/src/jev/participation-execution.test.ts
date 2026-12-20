@@ -1,12 +1,22 @@
 import { describe, expect, test } from 'bun:test'
+import { Result } from 'effect'
 
 import {
+  DEFAULT_WIDE_SPREAD_ROUTING_THRESHOLD_BPS,
   adaptiveMultiSliceParticipationPolicy,
   adaptiveQuoteOnlyParticipationPolicy,
   computeAdaptiveEntryLimitPriceMicros,
+  emergencyMarketableExitPolicy,
+  exitParticipationPolicyHash,
+  marketableOneShotExitPolicy,
   oneShotIocParticipationPolicy,
   participationPolicyHash,
+  passiveFirstEscalatingExitPolicy,
+  selectSpreadRegimeEntryMode,
+  simulateExitParticipationExecution,
   simulateParticipationExecution,
+  type ExitParticipationExecutionInput,
+  type ExitParticipationExecutionOutcome,
   type ParticipationChildBar,
   type ParticipationExecutionInput,
   type ParticipationExecutionOutcome,
@@ -557,5 +567,212 @@ describe('simulateParticipationExecution', () => {
     expect(result.quoteSlicesCount).toBe(1)
     expect(result.childBarSlicesCount).toBe(0)
     expect(result.sameBarStopTriggered).toBe(true)
+  })
+})
+
+const unwrapExit = (outcome: ExitParticipationExecutionOutcome) => {
+  if (!outcome.ok) throw new Error(`Expected exit execution success, got ${outcome.reason}`)
+  return outcome.result
+}
+
+const longExitInput = (overrides: Partial<ExitParticipationExecutionInput> = {}): ExitParticipationExecutionInput => ({
+  symbol: 'NVDA',
+  positionSide: 'LONG',
+  targetShares: 500n,
+  bars: [
+    bar(1, 100_000_000n, 100_050_000n, 99_980_000n, 100_020_000n, 3_000n),
+    bar(2, 100_020_000n, 100_080_000n, 99_990_000n, 100_040_000n, 3_000n),
+    bar(3, 100_030_000n, 100_060_000n, 99_970_000n, 100_010_000n, 6_000n),
+  ],
+  ...overrides,
+})
+
+describe('selectSpreadRegimeEntryMode', () => {
+  test('routes tight spreads (< 6bp full) to adaptive multi-slice and wide spreads (>= 6bp) to passive midpoint', () => {
+    expect(DEFAULT_WIDE_SPREAD_ROUTING_THRESHOLD_BPS).toBe(6)
+    expect(Result.getOrThrow(selectSpreadRegimeEntryMode(0))).toBe('ADAPTIVE_MULTI_SLICE')
+    expect(Result.getOrThrow(selectSpreadRegimeEntryMode(5))).toBe('ADAPTIVE_MULTI_SLICE')
+    expect(Result.getOrThrow(selectSpreadRegimeEntryMode(6))).toBe('PASSIVE_FIRST_MIDPOINT')
+    expect(Result.getOrThrow(selectSpreadRegimeEntryMode(54))).toBe('PASSIVE_FIRST_MIDPOINT')
+    expect(Result.isFailure(selectSpreadRegimeEntryMode(-1))).toBe(true)
+    expect(Result.isFailure(selectSpreadRegimeEntryMode(3.5))).toBe(true)
+    expect(Result.isFailure(selectSpreadRegimeEntryMode(4, -1))).toBe(true)
+  })
+})
+
+describe('simulateExitParticipationExecution', () => {
+  test('exit preset hashes are deterministic, distinct, and reject invalid >120s passive policies', () => {
+    const hMarketable = exitParticipationPolicyHash(marketableOneShotExitPolicy)
+    const hPassive = exitParticipationPolicyHash(passiveFirstEscalatingExitPolicy)
+    const hEmergency = exitParticipationPolicyHash(emergencyMarketableExitPolicy)
+
+    expect(hMarketable).toMatch(/^[a-f0-9]{64}$/)
+    expect(hPassive).toBe(exitParticipationPolicyHash({ ...passiveFirstEscalatingExitPolicy }))
+    expect(hMarketable).not.toBe(hPassive)
+    expect(hPassive).not.toBe(hEmergency)
+
+    expect(
+      simulateExitParticipationExecution(longExitInput(), {
+        ...passiveFirstEscalatingExitPolicy,
+        maxPassiveWindowMs: 120_001,
+      }),
+    ).toEqual({ ok: false, reason: 'INVALID_POLICY' })
+    expect(
+      simulateExitParticipationExecution(longExitInput(), {
+        ...marketableOneShotExitPolicy,
+        maxPassiveBars: 1,
+        maxPassiveWindowMs: 60_000,
+      }),
+    ).toEqual({ ok: false, reason: 'INVALID_POLICY' })
+    expect(simulateExitParticipationExecution(longExitInput({ bars: [] }))).toEqual({ ok: false, reason: 'NO_BARS' })
+  })
+
+  test('fills passively across 2 bars with strict trade-through and zero spread cross for LONG and SHORT', () => {
+    const longRes = unwrapExit(simulateExitParticipationExecution(longExitInput(), passiveFirstEscalatingExitPolicy))
+    expect(longRes.filledShares).toBe('500')
+    expect(longRes.passiveFilledShares).toBe('500')
+    expect(longRes.marketableFilledShares).toBe('0')
+    expect(longRes.escalatedReason).toBe('NONE')
+    expect(longRes.passiveSlicesCount).toBe(2)
+    expect(longRes.slices[0]).toMatchObject({ source: 'passive-bar', shares: '300', priceMicros: '100000000' })
+    expect(longRes.slices[1]).toMatchObject({ source: 'passive-bar', shares: '200', priceMicros: '100020000' })
+    expect(longRes.vwapPriceMicros).toBe('100008000')
+    expect(longRes.receiptHash).toMatch(/^[a-f0-9]{64}$/)
+
+    const shortRes = unwrapExit(
+      simulateExitParticipationExecution(
+        {
+          symbol: 'INTC',
+          positionSide: 'SHORT',
+          targetShares: 500n,
+          bars: [
+            bar(1, 100_000_000n, 100_020_000n, 99_950_000n, 99_970_000n, 3_000n),
+            bar(2, 99_980_000n, 100_000_000n, 99_930_000n, 99_960_000n, 3_000n),
+          ],
+        },
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(shortRes.passiveFilledShares).toBe('500')
+    expect(shortRes.marketableFilledShares).toBe('0')
+    expect(shortRes.vwapPriceMicros).toBe('99992000')
+  })
+
+  test('strict trade-through rejects touch-only bars and escalates after 2 bars timeout', () => {
+    const res = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 400n,
+          bars: [
+            // high === open (touch only, does NOT clear +1 tick)
+            bar(1, 100_000_000n, 100_000_000n, 99_960_000n, 99_980_000n, 5_000n),
+            bar(2, 99_980_000n, 99_980_000n, 99_950_000n, 99_970_000n, 5_000n),
+            bar(3, 99_970_000n, 100_020_000n, 99_950_000n, 100_000_000n, 5_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(res.passiveFilledShares).toBe('0')
+    expect(res.marketableFilledShares).toBe('400')
+    expect(res.escalatedReason).toBe('TIMEOUT')
+    // 99.97 * (1 - 3/10000) floored = 99.940009
+    expect(res.vwapPriceMicros).toBe('99940009')
+  })
+
+  test('aborts immediately to marketable completion on >8bp adverse move and honors protective stop precedence', () => {
+    const aborted = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 400n,
+          bars: [
+            bar(1, 100_000_000n, 100_000_000n, 99_920_000n, 99_930_000n, 5_000n),
+            // Bar 2 opens -9bp below bar 1 open -> triggers ADVERSE_REVERSAL abort immediately (even though high > open + tick!)
+            bar(2, 99_910_000n, 100_050_000n, 99_900_000n, 100_020_000n, 5_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(aborted.escalatedReason).toBe('ADVERSE_REVERSAL')
+    expect(aborted.passiveFilledShares).toBe('0')
+    expect(aborted.marketableFilledShares).toBe('400')
+
+    const stopped = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 400n,
+          protectiveStopPriceMicros: 99_500_000n,
+          bars: [
+            // Both high > open + tick AND low <= stop -> protective stop takes precedence!
+            bar(1, 100_000_000n, 100_100_000n, 99_400_000n, 99_600_000n, 5_000n),
+          ],
+        }),
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(stopped.stopTriggeredDuringExit).toBe(true)
+    expect(stopped.escalatedReason).toBe('PROTECTIVE_STOP')
+    expect(stopped.passiveFilledShares).toBe('0')
+    expect(stopped.marketableFilledShares).toBe('400')
+    expect(stopped.slices[0]).toMatchObject({ source: 'stop-bar', shares: '400' })
+  })
+
+  test('emergency multi-slice bypasses passive wait and decodes wire decimal strings identically', () => {
+    const emergency = unwrapExit(
+      simulateExitParticipationExecution(
+        longExitInput({
+          targetShares: 500n,
+          bars: [
+            bar(1, 100_000_000n, 100_100_000n, 99_950_000n, 100_050_000n, 3_000n),
+            bar(2, 100_050_000n, 100_120_000n, 99_990_000n, 100_080_000n, 3_000n),
+          ],
+        }),
+        emergencyMarketableExitPolicy,
+      ),
+    )
+    expect(emergency.escalatedReason).toBe('IMMEDIATE')
+    expect(emergency.passiveFilledShares).toBe('0')
+    expect(emergency.marketableFilledShares).toBe('500')
+    expect(emergency.marketableSlicesCount).toBe(2)
+
+    const native = unwrapExit(simulateExitParticipationExecution(longExitInput(), passiveFirstEscalatingExitPolicy))
+    const wire = unwrapExit(
+      simulateExitParticipationExecution(
+        {
+          symbol: 'NVDA',
+          positionSide: 'LONG',
+          targetShares: '500',
+          bars: [
+            {
+              minuteIndex: 1,
+              openPriceMicros: '100000000',
+              highPriceMicros: '100050000',
+              lowPriceMicros: '99980000',
+              closePriceMicros: '100020000',
+              volumeShares: '3000',
+            },
+            {
+              minuteIndex: 2,
+              openPriceMicros: '100020000',
+              highPriceMicros: '100080000',
+              lowPriceMicros: '99990000',
+              closePriceMicros: '100040000',
+              volumeShares: '3000',
+            },
+            {
+              minuteIndex: 3,
+              openPriceMicros: '100030000',
+              highPriceMicros: '100060000',
+              lowPriceMicros: '99970000',
+              closePriceMicros: '100010000',
+              volumeShares: '6000',
+            },
+          ],
+        },
+        passiveFirstEscalatingExitPolicy,
+      ),
+    )
+    expect(wire.receiptHash).toBe(native.receiptHash)
   })
 })
