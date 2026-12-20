@@ -18,9 +18,6 @@ export const buildCodexMcpServers = (
     atlas: {
       url: config.atlasMcpUrl,
     },
-    openresearch: {
-      url: config.openresearchMcpUrl,
-    },
   }
   if (env.ALPACA_API_KEY && env.ALPACA_SECRET_KEY) {
     servers.alpaca = {

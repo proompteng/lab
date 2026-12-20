@@ -3165,7 +3165,12 @@ postgres('PostgreSQL prospective system qualification', () => {
     const registered = await runtime.runPromise(
       Effect.gen(function* () {
         const saved = yield* insertPriorRegistration(value)
-        if (!retained) yield* postgresMigrations
+        if (!retained) {
+          const sql = yield* PgClient.PgClient
+          yield* postgresMigrations
+          yield* sql`GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA public TO ${sql(role)}`
+          yield* sql`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${sql(role)}`
+        }
         return saved
       }),
     )

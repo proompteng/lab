@@ -725,7 +725,14 @@ describe('intraday shadow decision', () => {
                 const [query, parameters] = statement.compile()
                 if (query === 'clock_timestamp()') return statement
                 if (query.includes('INSERT INTO autonomous_cycle_shadow_decisions'))
-                  return Effect.succeed([{ document_digest: digest }])
+                  return Effect.succeed([
+                    {
+                      decision_hash: persisted.contentHash,
+                      tuple_version: '1:1:(0,1):1:0',
+                      document_digest: digest,
+                      document_bytes: Buffer.byteLength(JSON.stringify(stored), 'utf8'),
+                    },
+                  ])
                 if (query.includes('UPDATE autonomous_cycles'))
                   return Effect.succeed([{ cycle_id: input.cycle.identity.cycleId }])
                 if (missing) return Effect.succeed([])

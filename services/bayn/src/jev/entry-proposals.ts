@@ -26,25 +26,26 @@ import { maximumAllocatedBuyQuantities } from './entry-sizing'
 import { chartPresenceIsAbsent } from './judgment-policy'
 import { jevExitLimitValue } from './liquidation-economics'
 import {
-  evaluateIntradayAlphaFilter,
   evaluateModeledRewardRiskDeadZoneGate,
   IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
+  prepareIntradayAlphaFilterEvaluator,
 } from './intraday-alpha-filter'
 import type { JevProtocolMaterial } from './protocol'
 import {
   defaultEntrySizingMode,
   defaultRiskParitySizingPolicy,
-  evaluateRiskParityEntrySizing,
+  evaluatePreparedRiskParityStopSizing,
   RiskParityRejectionReason,
   RiskParitySide,
   type EntrySizingMode,
 } from './risk-parity-sizing'
 import {
-  evaluateTradeAnchoredEntryPrice,
+  prepareTradeAnchoredBracketEvaluator,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
+  type TradeAnchoredBracketEvaluation,
   type TradeAnchoredProposalContext,
 } from './trade-anchored-entry'
 
@@ -595,15 +596,15 @@ const prepareOptInStopFunding = (
       const policy = sizingMode.policy ?? defaultRiskParitySizingPolicy
       const quantityIncrementAtoms =
         instrumentMarket(symbol) === MarketKind.Equity
-          ? quantityScale.toString()
-          : protocol.executionModel.precision.quantityIncrementAtoms
-      const decision = yield* evaluateRiskParityEntrySizing(
+          ? quantityScale
+          : BigInt(protocol.executionModel.precision.quantityIncrementAtoms)
+      const decision = yield* evaluatePreparedRiskParityStopSizing(
         {
           side: RiskParitySide.Long,
-          equityMicros: capitalMicros,
-          plannedEntryPriceMicros: plannedEntryMicros.toString(),
-          effectiveEntryPriceMicros: effectiveEntryMicros.toString(),
-          stopPriceMicros: stop.toString(),
+          equityMicros: BigInt(capitalMicros),
+          plannedEntryPriceMicros: plannedEntryMicros,
+          effectiveEntryPriceMicros: effectiveEntryMicros,
+          stopPriceMicros: stop,
           quantityIncrementAtoms,
         },
         policy,
@@ -619,8 +620,8 @@ const prepareOptInStopFunding = (
       quantityAtoms = fundedRiskParityQuantity(
         protocol,
         sizingMode,
-        BigInt(decision.targetQuantityAtoms),
-        BigInt(quantityIncrementAtoms),
+        decision.targetQuantityAtoms,
+        quantityIncrementAtoms,
       )
       const weightCap = Math.min(
         protocol.maximumGrossWeight,
@@ -726,6 +727,15 @@ const completeOptInTargetFunding = (
   setup: EntrySetup,
   target: bigint,
   targetNetCache?: Map<string, bigint>,
+  alphaEvaluator?: (candidate: {
+    readonly modeledGainMicros: bigint
+    readonly modeledLossMicros: bigint
+    readonly plannedTargetQuantityAtoms: bigint
+    readonly displayedBidQuantityAtoms: bigint
+  }) => Result.Result<
+    { readonly admitted: boolean; readonly rejectionReasons: readonly IntradayAlphaFilterRejectionReason[] },
+    JevContractError
+  >,
 ) =>
   Result.gen(function* () {
     const { chart, symbol, protocol } = input
@@ -748,21 +758,25 @@ const completeOptInTargetFunding = (
     }
     const crypto = instrumentMarket(symbol) === MarketKind.Crypto
     if (usesTimedAlphaFilter(protocol) && !crypto) {
-      const alphaDecision = yield* evaluateIntradayAlphaFilter(
-        {
-          symbol,
-          side: IntradayAlphaSide.Long,
-          setup:
-            setup === EntrySetup.BaseBreakout ? IntradayAlphaSetup.BaseBreakout : IntradayAlphaSetup.SupportRecovery,
-          modeledGainMicros: modeledGain.toString(),
-          modeledLossMicros: stopFunding.rewardRiskModeledLoss.toString(),
-          plannedTargetQuantityAtoms: stopFunding.maximumQuantityAtoms.toString(),
-          displayedBidQuantityAtoms: '0',
-          evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
-          ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
-        },
-        equityAlphaFilterPolicyForProtocol(protocol),
-      )
+      const evaluateAlpha =
+        alphaEvaluator ??
+        (yield* prepareIntradayAlphaFilterEvaluator(
+          {
+            symbol,
+            side: IntradayAlphaSide.Long,
+            setup:
+              setup === EntrySetup.BaseBreakout ? IntradayAlphaSetup.BaseBreakout : IntradayAlphaSetup.SupportRecovery,
+            evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
+            ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
+          },
+          equityAlphaFilterPolicyForProtocol(protocol),
+        ))
+      const alphaDecision = yield* evaluateAlpha({
+        modeledGainMicros: modeledGain,
+        modeledLossMicros: stopFunding.rewardRiskModeledLoss,
+        plannedTargetQuantityAtoms: stopFunding.maximumQuantityAtoms,
+        displayedBidQuantityAtoms: 0n,
+      })
       if (!alphaDecision.admitted) {
         const cooldownRejected =
           alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.PostStopCooldownActive) ||
@@ -797,6 +811,19 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
   const stopFundingCache = new Map<string, OptInStopFundingResult>()
   const targetNetCache = new Map<string, bigint>()
   const rejectedTradeAnchoredStops = new Set<bigint>()
+  const alphaEvaluators = new Map<
+    EntrySetup,
+    (candidate: {
+      readonly modeledGainMicros: bigint
+      readonly modeledLossMicros: bigint
+      readonly plannedTargetQuantityAtoms: bigint
+      readonly displayedBidQuantityAtoms: bigint
+    }) => Result.Result<
+      { readonly admitted: boolean; readonly rejectionReasons: readonly IntradayAlphaFilterRejectionReason[] },
+      JevContractError
+    >
+  >()
+  let tradeAnchoredEvaluator: ((stop: bigint, takeProfit: bigint) => TradeAnchoredBracketEvaluation) | undefined
   let completedBarClosePriceMicros: string | undefined
   let anchorRejected = false
   let cooldownRejected = false
@@ -843,36 +870,40 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
             new JevContractError({ message: 'Trade-anchored entry pricing requires tradeAnchoredContext evidence' }),
           )
         }
-        if (completedBarClosePriceMicros === undefined) {
-          const lastBar = chart.bars.at(-1)
-          if (lastBar === undefined) {
-            return yield* Result.fail(
-              new JevContractError({ message: 'Proposal requires completed bars for bar close' }),
-            )
+        if (tradeAnchoredEvaluator === undefined) {
+          if (completedBarClosePriceMicros === undefined) {
+            const lastBar = chart.bars.at(-1)
+            if (lastBar === undefined) {
+              return yield* Result.fail(
+                new JevContractError({ message: 'Proposal requires completed bars for bar close' }),
+              )
+            }
+            completedBarClosePriceMicros =
+              context.completedBarClosePriceMicros ?? (yield* sourcePrice(lastBar.close)).toString()
           }
-          completedBarClosePriceMicros =
-            context.completedBarClosePriceMicros ?? (yield* sourcePrice(lastBar.close)).toString()
-        }
-        const barClose = completedBarClosePriceMicros
-        const anchored = yield* Result.try({
-          try: () =>
-            evaluateTradeAnchoredEntryPrice({
-              policy: tradeAnchoredEntryPolicyForProtocol(protocol),
-              observation: {
-                symbol,
+          const barClose = completedBarClosePriceMicros
+          tradeAnchoredEvaluator = yield* Result.try({
+            try: () =>
+              prepareTradeAnchoredBracketEvaluator({
+                policy: tradeAnchoredEntryPolicyForProtocol(protocol),
                 side: TradeAnchoredEntrySide.Long,
-                feed: context.feed,
-                observedAt: context.observedAt,
-                quote: context.quote,
-                freshTrade: context.freshTrade,
-                completedBarClosePriceMicros: barClose,
-                stopPriceMicros: stop.toString(),
-                takeProfitPriceMicros: target.toString(),
-              },
-            }),
-          catch: (cause) =>
-            new JevContractError({ message: 'Trade-anchored entry price evaluation failed contract decoding', cause }),
-        })
+                observation: {
+                  symbol,
+                  feed: context.feed,
+                  observedAt: context.observedAt,
+                  quote: context.quote,
+                  freshTrade: context.freshTrade,
+                  completedBarClosePriceMicros: barClose,
+                },
+              }),
+            catch: (cause) =>
+              new JevContractError({
+                message: 'Trade-anchored entry price evaluation failed contract decoding',
+                cause,
+              }),
+          })
+        }
+        const anchored = tradeAnchoredEvaluator(stop, target)
         if (!anchored.admitted || anchored.anchorPriceMicros === null || anchored.entryLimitPriceMicros === null) {
           if (anchored.rejectionReason === TradeAnchoredEntryRejectionReason.InvalidBracketPrices) {
             return {
@@ -963,7 +994,33 @@ const makeOptInProposalFunder = (input: OptInFundingContext) => {
           targetTooLow: false,
         } as const
       }
-      const completed = yield* completeOptInTargetFunding(input, stopFunding, setup, target, targetNetCache)
+      let alphaEvaluator = alphaEvaluators.get(setup)
+      if (
+        alphaEvaluator === undefined &&
+        usesTimedAlphaFilter(protocol) &&
+        instrumentMarket(symbol) !== MarketKind.Crypto
+      ) {
+        alphaEvaluator = yield* prepareIntradayAlphaFilterEvaluator(
+          {
+            symbol,
+            side: IntradayAlphaSide.Long,
+            setup:
+              setup === EntrySetup.BaseBreakout ? IntradayAlphaSetup.BaseBreakout : IntradayAlphaSetup.SupportRecovery,
+            evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
+            ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
+          },
+          equityAlphaFilterPolicyForProtocol(protocol),
+        )
+        alphaEvaluators.set(setup, alphaEvaluator)
+      }
+      const completed = yield* completeOptInTargetFunding(
+        input,
+        stopFunding,
+        setup,
+        target,
+        targetNetCache,
+        alphaEvaluator,
+      )
       if (completed.status === 'FUNDED') return completed
       if (completed.reason === ProposalRejection.PostStopCooldown) {
         cooldownRejected = true

@@ -1557,11 +1557,11 @@ export const makeBrokerObservationStore = (
           AND recorded_at > notification_fence_at)
         AND (${intentId}::text IS NULL OR NOT EXISTS (
           SELECT 1 FROM (
-            SELECT DISTINCT ON (mutation.mutation_id) mutation.intent_id, mutation.event_type, mutation.operation, intent.state
+            SELECT DISTINCT ON (mutation.mutation_id) mutation.intent_id, mutation.event_type, mutation.operation
             FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-            WHERE intent.account_id = ${accountId}
+            WHERE intent.account_id = ${accountId} AND intent.state <> 'TERMINAL'
             ORDER BY mutation.mutation_id, mutation.sequence DESC
-          ) AS latest WHERE latest.state <> 'TERMINAL' AND (
+          ) AS latest WHERE (
             latest.event_type IN ('SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
               'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN')
             OR (latest.operation = 'CANCEL' AND latest.event_type = 'RECOVERY_FOUND')
