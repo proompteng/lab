@@ -29,37 +29,6 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: research-owner
-  namespace: openresearch
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: openresearch
-  policyTypes: [Ingress, Egress]
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: tailscale
-          podSelector:
-            matchLabels:
-              tailscale.com/managed: "true"
-              tailscale.com/parent-resource: openresearch-tailscale
-              tailscale.com/parent-resource-ns: openresearch
-              tailscale.com/parent-resource-type: ingress
-      ports:
-        - {port: 8081, protocol: TCP}
-  egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openresearch-library
-      ports:
-        - {port: 8080, protocol: TCP}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
   name: research-contributors
   namespace: openresearch
 spec:
@@ -69,9 +38,6 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: openresearch
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: agents
