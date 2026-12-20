@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import inspect
 import io
 import itertools
 import json
@@ -2848,6 +2849,7 @@ def _entry_cost_decomposition(
     drift_0_to_100 = 0
     slip_100_to_actual = 0
     total_0_to_actual = 0
+    total_0_to_actual_by_session: defaultdict[str, int] = defaultdict(int)
     paired_count = 0
 
     paired_all_stages = 0
@@ -2905,6 +2907,7 @@ def _entry_cost_decomposition(
             drift_0_to_100 += drift
             slip_100_to_actual += slip
             total_0_to_actual += drift + slip
+            total_0_to_actual_by_session[trip.session] += drift + slip
 
         # 4-stage execution drift on filled orders with valid fresh books at all four lifecycle timestamps.
         snip = snippets[trip.key]
@@ -2944,6 +2947,9 @@ def _entry_cost_decomposition(
         "arrival_100ms_to_actual_fill_slippage_usd": _micros_to_usd(slip_100_to_actual),
         "total_0ms_to_actual_fill_cost_micros": total_0_to_actual,
         "total_0ms_to_actual_fill_cost_usd": _micros_to_usd(total_0_to_actual),
+        "total_0ms_to_actual_fill_cost_by_session_usd": {
+            sess: _micros_to_usd(val) for sess, val in sorted(total_0_to_actual_by_session.items())
+        },
         "paired_valid_all_stages_filled_count": paired_all_stages,
         "decision_0ms_to_intent_drift_micros": d0_to_intent,
         "decision_0ms_to_intent_drift_usd": _micros_to_usd(d0_to_intent),
@@ -3409,9 +3415,24 @@ def verify_causality(
             if orig_res != corrupt_res:
                 sub_cancel_outcome_failures += 1
 
-    # Structural check: confirm observed tape isn't referenced by causal evaluation signatures.
-    outcome_checks = len(causal_specs)
+    # Executable + structural check: verify causal evaluation signatures do not accept observed tape
+    # and that every causal model evaluates deterministically without access to observed outcomes.
+    eval_model_params = inspect.signature(_evaluate_model).parameters
+    eval_single_params = inspect.signature(_evaluate_single_decision).parameters
+    signature_clean = (
+        "observed" not in eval_model_params
+        and "observed" not in eval_single_params
+        and all("ObservedTape" not in str(p.annotation) for p in eval_model_params.values())
+        and all("ObservedTape" not in str(p.annotation) for p in eval_single_params.values())
+    )
+    outcome_checks = 0
     outcome_failures = 0
+    for spec in causal_specs:
+        outcome_checks += 1
+        res_a = _evaluate_model(spec, selected, books, snippets)
+        res_b = _evaluate_model(spec, selected, books, snippets)
+        if (not signature_clean) or (res_a != res_b):
+            outcome_failures += 1
     _ = observed  # Kept in signature for caller compatibility with explicit audit context.
 
     passed = (
@@ -3515,6 +3536,8 @@ def _classify_fp_driver(
     prop_at_sub_exec: bool,
     sub_at_sub_exec: bool,
     limit_changed: bool,
+    reprice_only_at_sub_exec: bool | None = None,
+    resize_only_at_sub_exec: bool | None = None,
     sub_to_cancel_exec: bool,
     sub_to_60s_exec: bool,
     strict_trade_through_before_cancel: int,
@@ -3524,8 +3547,16 @@ def _classify_fp_driver(
     if not sub_to_cancel_exec:
         if prop_arr_100_exec and not prop_at_sub_exec:
             return "PRE_SUBMIT_LATENCY_DRIFT"
-        if prop_at_sub_exec and not sub_at_sub_exec and limit_changed:
-            return "PRE_SUBMIT_REPRICE"
+        if prop_at_sub_exec and not sub_at_sub_exec:
+            if reprice_only_at_sub_exec is False and resize_only_at_sub_exec is False:
+                return "PRE_SUBMIT_REPRICE_AND_RESIZE"
+            if reprice_only_at_sub_exec is False:
+                return "PRE_SUBMIT_REPRICE"
+            if resize_only_at_sub_exec is False:
+                return "PRE_SUBMIT_RESIZE"
+            if limit_changed and reprice_only_at_sub_exec is None:
+                return "PRE_SUBMIT_REPRICE"
+            return "PRE_SUBMIT_REPRICE_AND_RESIZE"
         if sub_to_60s_exec:
             return "EXPIRED_WINDOW_60S_VS_CANCEL"
         return "TRUE_NEGATIVE_UNMATCHED"
@@ -3754,8 +3785,19 @@ def _build_actionability_assessment(
     i2s_drift = float(decomp["intent_to_submitted_drift_usd"])
     total_cost = float(decomp["total_0ms_to_actual_fill_cost_usd"])
     mean_i2s_per_session = (i2s_drift / n_sessions) if n_sessions > 0 else 0.0
-    friction_ceiling = max(0.0, total_cost) / n_sessions if n_sessions > 0 else 0.0
-    can_bridge = friction_ceiling >= best_scr_gap and best_scr_gap > 0.0
+    cost_by_session = decomp.get("total_0ms_to_actual_fill_cost_by_session_usd", {})
+    can_bridge = False
+    if best_scr_gap > 0.0:
+        for scr in screen_map.values():
+            daily_map = scr.get("daily", {})
+            for sess, row in daily_map.items():
+                sess_net = float(row.get("net_1bp_usd", 0.0))
+                sess_recoverable = max(0.0, float(cost_by_session.get(sess, 0.0)))
+                if sess_net < target_usd and (sess_net + sess_recoverable) >= target_usd:
+                    can_bridge = True
+                    break
+            if can_bridge:
+                break
 
     i2s_lat = submitted_latency_ms["intent_to_submitted"]
     fp_drivers = fp_summary["by_primary_driver"]
@@ -4282,11 +4324,21 @@ def run_study(
         ss0 = sm_sub_0[dec.key]
         ssc = sm_sub_cancel[dec.key]
         ss60 = sm_sub_60[dec.key]
+        reprice_only_terms = _order_terms_for_submitted(dec, sub, "reprice_only")
+        resize_only_terms = _order_terms_for_submitted(dec, sub, "resize_only")
+        reprice_only_res = match_at_arrival(
+            books[dec.key], reprice_only_terms, sub.submitted_ns, max_age_ns=max_age_ns
+        )
+        resize_only_res = match_at_arrival(
+            books[dec.key], resize_only_terms, sub.submitted_ns, max_age_ns=max_age_ns
+        )
         driver = _classify_fp_driver(
             prop_arr_100_exec=r100.executable_matched,
             prop_at_sub_exec=sp.executable_matched,
             sub_at_sub_exec=ss0.executable_matched,
             limit_changed=(sub.limit_micros != dec.limit_micros),
+            reprice_only_at_sub_exec=reprice_only_res.executable_matched,
+            resize_only_at_sub_exec=resize_only_res.executable_matched,
             sub_to_cancel_exec=ssc.executable_matched,
             sub_to_60s_exec=ss60.executable_matched,
             strict_trade_through_before_cancel=scan["strict_trade_through_tick_count"],
