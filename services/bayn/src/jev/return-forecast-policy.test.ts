@@ -312,6 +312,7 @@ describe('Jev return forecast policy', () => {
     expect(res.success.excludedSymbols).toEqual(['AMD', 'INTC'])
     expect(res.success.exitMinute).toBe(205)
     expect(resolveForecastExitMinute(210, 5, 6)).toBe(205)
+    expect(resolveForecastExitMinute(390, 0, 6)).toBe(389)
     expect(resolveForecastExitMinute(10, 5, 6)).toBe(6)
     expect(res.success.legs.length).toBe(2)
     expect(res.success.legs[0]?.weightBps).toBe(5_000) // capped at maxPerPositionWeightBps

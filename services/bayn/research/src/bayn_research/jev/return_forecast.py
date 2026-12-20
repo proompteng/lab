@@ -18,11 +18,15 @@ CLUSTERS: dict[str, str] = {
     "AMD": "SEMICONDUCTORS",
     "AVGO": "SEMICONDUCTORS",
     "COHR": "SEMICONDUCTORS",
+    "CRDO": "SEMICONDUCTORS",
     "INTC": "SEMICONDUCTORS",
+    "LITE": "SEMICONDUCTORS",
     "MRVL": "SEMICONDUCTORS",
     "MU": "SEMICONDUCTORS",
     "NVDA": "SEMICONDUCTORS",
     "SMH": "SEMICONDUCTORS",
+    "SNDK": "SEMICONDUCTORS",
+    "WDC": "SEMICONDUCTORS",
     "AAPL": "MEGACAP_TECH",
     "AMZN": "MEGACAP_TECH",
     "GOOGL": "MEGACAP_TECH",
@@ -57,22 +61,30 @@ class ReturnForecastPolicy:
     opening_move_weight: float = -1.0
 
     def __post_init__(self) -> None:
-        if self.volatility_lookback_days < 1:
-            raise ValueError("volatility_lookback_days must be >= 1")
-        if self.multi_day_reversal_end_lag_days < 2:
-            raise ValueError("multi_day_reversal_end_lag_days must be >= 2")
-        if self.entry_decision_minute < 1:
-            raise ValueError("entry_decision_minute must be >= 1")
-        if self.entry_fill_delay_minutes < 1:
-            raise ValueError("entry_fill_delay_minutes must be >= 1")
-        if self.exit_minutes_before_close < 0:
-            raise ValueError("exit_minutes_before_close must be >= 0")
-        if self.z_score_clip <= 0:
-            raise ValueError("z_score_clip must be > 0")
-        if self.positions_per_cluster_side < 1:
-            raise ValueError("positions_per_cluster_side must be >= 1")
+        if not 1 <= self.volatility_lookback_days <= 60:
+            raise ValueError("volatility_lookback_days must be in [1, 60]")
+        if not 2 <= self.multi_day_reversal_end_lag_days <= 60:
+            raise ValueError("multi_day_reversal_end_lag_days must be in [2, 60]")
+        if not 1 <= self.entry_decision_minute <= 120:
+            raise ValueError("entry_decision_minute must be in [1, 120]")
+        if not 1 <= self.entry_fill_delay_minutes <= 30:
+            raise ValueError("entry_fill_delay_minutes must be in [1, 30]")
+        if not 0 <= self.exit_minutes_before_close <= 60:
+            raise ValueError("exit_minutes_before_close must be in [0, 60]")
+        if not 0 < self.z_score_clip <= 10:
+            raise ValueError("z_score_clip must be in (0, 10]")
+        if not 1 <= self.positions_per_cluster_side <= 2:
+            raise ValueError("positions_per_cluster_side must be in [1, 2]")
         if not self.active_clusters or len(set(self.active_clusters)) != len(self.active_clusters):
             raise ValueError("active_clusters must be non-empty and unique")
+        if not 1 <= self.target_gross_weight_bps <= 20_000:
+            raise ValueError("target_gross_weight_bps must be in [1, 20_000]")
+        if not 1 <= self.max_per_position_weight_bps <= 10_000:
+            raise ValueError("max_per_position_weight_bps must be in [1, 10_000]")
+        if not 1 <= self.hard_halt_drawdown_bps <= 10_000:
+            raise ValueError("hard_halt_drawdown_bps must be in [1, 10_000]")
+        if not 1 <= self.participation_cap_bps <= 10_000:
+            raise ValueError("participation_cap_bps must be in [1, 10_000]")
         if self.max_per_position_weight_bps > self.target_gross_weight_bps:
             raise ValueError("max_per_position_weight_bps cannot exceed target_gross_weight_bps")
 
@@ -100,6 +112,8 @@ class DaySimulationResult:
     long_pnl: float
     short_pnl: float
     cluster_pnl: dict[str, float]
+    evaluable: bool = True
+    unclosed_symbols: tuple[str, ...] = ()
 
 
 def compute_causal_vol(raw_daily_stds: np.ndarray, day_index: int, lookback_days: int = 10) -> np.ndarray:
@@ -253,8 +267,7 @@ def simulate_day(
     """Simulate a single trading session strictly causally with Alpaca fees, participation cap, and daily halt."""
     delay = policy.entry_fill_delay_minutes if delay_minutes is None else delay_minutes
     t_fill = policy.entry_decision_minute + delay
-    t_exit = max(t_fill, day_len - policy.exit_minutes_before_close)
-    if t_fill >= day_len:
+    if day_len <= 0 or t_fill >= day_len:
         return DaySimulationResult(
             date=date,
             net_pnl=0.0,
@@ -266,16 +279,11 @@ def simulate_day(
             short_pnl=0.0,
             cluster_pnl={},
         )
+    t_exit = min(day_len - 1, max(t_fill, day_len - policy.exit_minutes_before_close))
 
-    valid = (
-        np.isfinite(exec_open[day_index, :, t_fill])
-        & (exec_open[day_index, :, t_fill] > 0)
-        & np.isfinite(exec_close_ff[day_index, :, t_exit])
-        & np.isfinite(exec_vol[day_index, :, t_fill])
-        & (exec_vol[day_index, :, t_fill] > 0)
-        & np.isfinite(scores)
-    )
-    legs = select_cluster_pairs(symbols, scores, valid, policy)
+    # Select pairs using strictly decision-time eligibility (no peeking at t_fill or t_exit bars).
+    decision_eligible = np.isfinite(scores)
+    legs = select_cluster_pairs(symbols, scores, decision_eligible, policy)
     if not legs:
         return DaySimulationResult(
             date=date,
@@ -296,40 +304,64 @@ def simulate_day(
     )
     cap_frac = policy.participation_cap_bps / 10_000.0
 
+    # Fill already-selected legs only if entry bar has executable price & volume (no retrospective replacement).
     positions: list[tuple[SelectedLeg, int, int, float]] = []
     for leg in legs:
         si = sym_to_idx[leg.symbol]
         raw_o = float(exec_open[day_index, si, t_fill])
+        bar_v = float(exec_vol[day_index, si, t_fill])
+        if not (np.isfinite(raw_o) and raw_o > 0.0 and np.isfinite(bar_v) and bar_v > 0.0):
+            continue
         ent_px = raw_o * (1.0 + slip) if leg.side == 1 else raw_o * (1.0 - slip)
         weight = (leg.weight_bps / 10_000.0) * scale
         target_shares = int(equity * weight / ent_px)
-        cap_shares = int(cap_frac * float(exec_vol[day_index, si, t_fill]))
+        cap_shares = int(cap_frac * bar_v)
         shares = min(target_shares, cap_shares)
         if shares > 0:
             positions.append((leg, si, shares, ent_px))
 
+    # Peak-equity drawdown halt matching v52 `observeDrawdown` in `portfolio-risk-allocator.ts`.
+    peak_equity = equity
     halted_at: int | None = None
-    if policy.hard_halt_drawdown_bps > 0:
-        halt_usd = equity * (policy.hard_halt_drawdown_bps / 10_000.0)
+    if positions and policy.hard_halt_drawdown_bps > 0:
+        halt_frac = policy.hard_halt_drawdown_bps / 10_000.0
         for t in range(t_fill, t_exit):
             mtm = sum(leg.side * sh * (float(exec_close_ff[day_index, si, t]) - ep) for leg, si, sh, ep in positions)
-            if -mtm >= halt_usd:
+            cur_equity = equity + mtm
+            if cur_equity > peak_equity:
+                peak_equity = cur_equity
+            if peak_equity - cur_equity >= peak_equity * halt_frac:
                 halted_at = min(t + 1, t_exit)
                 break
 
-    ex_t = halted_at if halted_at is not None else t_exit
     gross_pnl = 0.0
     total_fees = 0.0
     long_pnl = 0.0
     short_pnl = 0.0
     cluster_pnl: dict[str, float] = {}
+    unclosed: list[str] = []
 
     for leg, si, sh, ep in positions:
-        raw_exit = (
-            float(exec_open[day_index, si, ex_t])
-            if halted_at is not None and np.isfinite(exec_open[day_index, si, ex_t])
-            else float(exec_close_ff[day_index, si, ex_t])
-        )
+        raw_exit: float | None = None
+        if halted_at is not None:
+            for k in range(halted_at, t_exit + 1):
+                cand_o = float(exec_open[day_index, si, k])
+                cand_v = float(exec_vol[day_index, si, k])
+                if np.isfinite(cand_o) and cand_o > 0.0 and np.isfinite(cand_v) and cand_v > 0.0:
+                    raw_exit = cand_o
+                    break
+        else:
+            for k in range(t_exit, day_len):
+                cand_c = float(exec_close_ff[day_index, si, k])
+                cand_v = float(exec_vol[day_index, si, k])
+                if np.isfinite(cand_c) and cand_c > 0.0 and np.isfinite(cand_v) and cand_v > 0.0:
+                    raw_exit = cand_c
+                    break
+
+        if raw_exit is None:
+            unclosed.append(leg.symbol)
+            continue
+
         ex_px = raw_exit * (1.0 - slip) if leg.side == 1 else raw_exit * (1.0 + slip)
         sell_notional = sh * (ex_px if leg.side == 1 else ep)
         fee = compute_alpaca_fees(sh, sell_notional)
@@ -353,6 +385,8 @@ def simulate_day(
         long_pnl=long_pnl,
         short_pnl=short_pnl,
         cluster_pnl=cluster_pnl,
+        evaluable=len(unclosed) == 0,
+        unclosed_symbols=tuple(unclosed),
     )
 
 

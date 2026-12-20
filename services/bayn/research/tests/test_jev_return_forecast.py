@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from bayn_research.jev.return_forecast import (
+    CLUSTERS,
     DEFAULT_SECTOR_MATCHED_POLICY,
     ReturnForecastPolicy,
     compute_alpaca_fees,
@@ -69,11 +70,27 @@ def test_policy_validation() -> None:
     assert DEFAULT_SECTOR_MATCHED_POLICY.target_gross_weight_bps == 15_000
     assert DEFAULT_SECTOR_MATCHED_POLICY.hard_halt_drawdown_bps == 180
     with pytest.raises(ValueError, match="max_per_position_weight_bps"):
-        ReturnForecastPolicy(max_per_position_weight_bps=16_000, target_gross_weight_bps=15_000)
+        ReturnForecastPolicy(max_per_position_weight_bps=10_001)
+    with pytest.raises(ValueError, match="target_gross_weight_bps"):
+        ReturnForecastPolicy(target_gross_weight_bps=100_000)
+    with pytest.raises(ValueError, match="participation_cap_bps"):
+        ReturnForecastPolicy(participation_cap_bps=20_000)
+    with pytest.raises(ValueError, match="hard_halt_drawdown_bps"):
+        ReturnForecastPolicy(hard_halt_drawdown_bps=0)
+    with pytest.raises(ValueError, match="hard_halt_drawdown_bps"):
+        ReturnForecastPolicy(hard_halt_drawdown_bps=-1)
+    with pytest.raises(ValueError, match="max_per_position_weight_bps cannot exceed"):
+        ReturnForecastPolicy(max_per_position_weight_bps=10_000, target_gross_weight_bps=8_000)
     with pytest.raises(ValueError, match="active_clusters"):
         ReturnForecastPolicy(active_clusters=("SEMICONDUCTORS", "SEMICONDUCTORS"))
     with pytest.raises(ValueError, match="multi_day_reversal_end_lag_days"):
         ReturnForecastPolicy(multi_day_reversal_end_lag_days=1)
+
+
+def test_cluster_taxonomy_parity_includes_full_semi_roster() -> None:
+    for sym in ("CRDO", "LITE", "SNDK", "WDC"):
+        assert CLUSTERS[sym] == "SEMICONDUCTORS"
+    assert len(CLUSTERS) == 22
 
 
 def test_causal_vol_and_zscore() -> None:
@@ -203,7 +220,9 @@ def test_simulate_day_halt_participation_and_half_day() -> None:
     assert res.halted is True
     assert res.net_pnl < -1_800.0
     assert res.fees > 0.0
-    # Missing bar-6 open excludes AMD cleanly (no crash)
+    assert res.evaluable is True
+
+    # Missing bar-6 open does NOT retrospectively replace AMD with another symbol
     e_open_missing = e_open.copy()
     e_open_missing[d, 0, 6] = np.nan
     res_miss = simulate_day(
@@ -214,10 +233,80 @@ def test_simulate_day_halt_participation_and_half_day() -> None:
         day_len=210,
         exec_open=e_open_missing,
         exec_close_ff=e_close,
-        exec_vol=e_vol,
+        exec_vol=e_vol_full,
         scores=scores,
     )
-    assert "AMD" not in {leg.symbol for leg in res_miss.legs}
+    assert "AMD" in {leg.symbol for leg in res_miss.legs}
+    assert "AVGO" not in {leg.symbol for leg in res_miss.legs}
+    assert "MU" not in {leg.symbol for leg in res_miss.legs}
+
+
+def test_exit_minutes_zero_peak_drawdown_halt_and_unclosed_halt() -> None:
+    symbols = ["AMD", "NVDA", "AVGO", "MU"]
+    d_open, d_close, e_open, e_close, e_vol, raw_stds = _make_synthetic_panel(symbols, num_minutes=390)
+    d = 7
+    scores = score_cluster_day(d, symbols, d_open, d_close, e_close, raw_stds)
+
+    # 1. exit_minutes_before_close=0 resolves cleanly to day_len - 1 (389), no IndexError
+    p_close = ReturnForecastPolicy(exit_minutes_before_close=0)
+    res_close = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open,
+        exec_close_ff=e_close,
+        exec_vol=e_vol,
+        scores=scores,
+        policy=p_close,
+    )
+    assert res_close.evaluable is True
+
+    # 2. Peak-equity drawdown halt: profit up to +$4,000 ($104k peak), then pull back to +$1,000 ($101k)
+    # Drawdown from peak = $3,000 / $104,000 = 288 bp >= 180 bp even though still ABOVE opening equity!
+    e_close_peak = e_close.copy()
+    e_open_peak = e_open.copy()
+    e_close_peak[d, 0, 10:20] = 108.0  # 500 sh * +$8 = +$4,000
+    e_close_peak[d, 0, 20:] = 102.0  # 500 sh * +$2 = +$1,000 (above $100k open equity!)
+    e_open_peak[d, 0, 21:] = 102.0
+    res_peak = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open_peak,
+        exec_close_ff=e_close_peak,
+        exec_vol=e_vol,
+        scores=scores,
+        slip_bps=0.0,
+    )
+    assert res_peak.halted is True
+    assert res_peak.evaluable is True
+    assert res_peak.net_pnl > 0.0
+
+    # 3. Missing executable open/volume after halt marks day unevaluable (no fabricated fill)
+    e_close_halt = e_close.copy()
+    e_open_halt = e_open.copy()
+    e_vol_halt = e_vol.copy()
+    e_close_halt[d, 0, 20:] = 50.0
+    e_open_halt[d, 0, 21:] = np.nan
+    e_vol_halt[d, 0, 21:] = 0.0
+    res_unclosed = simulate_day(
+        date="2026-12-10",
+        day_index=d,
+        equity=100_000.0,
+        symbols=symbols,
+        day_len=390,
+        exec_open=e_open_halt,
+        exec_close_ff=e_close_halt,
+        exec_vol=e_vol_halt,
+        scores=scores,
+    )
+    assert res_unclosed.halted is True
+    assert res_unclosed.evaluable is False
+    assert "AMD" in res_unclosed.unclosed_symbols
 
 
 def test_permutation_and_bootstrap_helpers() -> None:

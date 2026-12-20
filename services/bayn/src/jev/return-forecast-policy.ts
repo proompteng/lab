@@ -307,7 +307,10 @@ export const resolveForecastExitMinute = (
   sessionLengthMinutes: number,
   exitMinutesBeforeClose: number,
   entryFillMinute: number,
-): number => Math.max(entryFillMinute, Math.max(0, sessionLengthMinutes - exitMinutesBeforeClose))
+): number => {
+  const maxMinute = Math.max(0, sessionLengthMinutes - 1)
+  return Math.min(maxMinute, Math.max(entryFillMinute, Math.max(0, sessionLengthMinutes - exitMinutesBeforeClose)))
+}
 
 /**
  * Evaluates the zero-parameter sector-matched 4-feature intraday return forecast.
