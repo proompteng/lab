@@ -28,6 +28,16 @@ desired_namespaces=$(
         jq -e '.items | length > 0' >/dev/null; then
       printf '%s\n' jangar
     fi
+    if kubectl -n kube-system get namespace openresearch >/dev/null 2>&1 &&
+      kubectl -n openresearch get networkpolicies.networking.k8s.io -o json |
+        jq -e '.items | length > 0' >/dev/null; then
+      printf '%s\n' openresearch
+    fi
+    if kubectl -n kube-system get namespace openresearch-jobs >/dev/null 2>&1 &&
+      kubectl -n openresearch-jobs get networkpolicies.networking.k8s.io -o json |
+        jq -e '.items | length > 0' >/dev/null; then
+      printf '%s\n' openresearch-jobs
+    fi
   } | sort -u
 )
 actual_namespaces=$(

@@ -81,6 +81,7 @@ targets:
       - argocd/applications/kargo/smoke-access.yaml
       - argocd/applications/keycloak/network-policy.yaml
       - argocd/applications/ofz/control-plane/network-policy.yaml
+      - argocd/applications/agents/openresearch/networkpolicy.yaml
       - argocd/applications/opencode/networkpolicy.yaml
       - argocd/applications/opencode/research.yaml
       - argocd/applications/paperless/network.yaml
