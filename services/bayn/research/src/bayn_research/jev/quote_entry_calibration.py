@@ -2787,6 +2787,7 @@ def _entry_cost_decomposition(
     selected: Sequence[SelectedDecision],
     submitted_by_key: Mapping[tuple[str, int], SubmittedOrder],
     observed: ObservedTape,
+    snippets: Mapping[tuple[str, int], QuoteSnippet],
     books: Mapping[tuple[str, int], QuoteBook],
     arr_0ms: Sequence[EntryMatchResult],
     arr_100ms: Sequence[EntryMatchResult],
@@ -2860,6 +2861,13 @@ def _entry_cost_decomposition(
             total_0_to_actual += drift + slip
 
         # 4-stage execution drift on filled orders with valid fresh books at all four lifecycle timestamps.
+        snip = snippets[trip.key]
+        if not (
+            snip.start_ns <= sub.intent_ns < snip.end_ns
+            and snip.start_ns <= sub.submitted_ns < snip.end_ns
+            and snip.start_ns <= sub.accepted_ns < snip.end_ns
+        ):
+            continue
         book = books[trip.key]
         sub_terms = _order_terms_for_submitted(dec, sub, "submitted")
         ri = match_at_arrival(book, dec, sub.intent_ns, max_age_ns=max_age_ns)
@@ -4126,6 +4134,7 @@ def run_study(
         selected,
         submitted_by_key,
         observed,
+        snippets,
         books,
         matches_by_model["arrival_0ms"],
         matches_by_model["arrival_100ms"],
@@ -4207,12 +4216,11 @@ def run_study(
 
         snip = snippets[dec.key]
         sub_terms = _order_terms_for_submitted(dec, sub, "submitted")
-        end_ns = min(
-            sub.cancel_started_ns
-            if sub.cancel_started_ns is not None
-            else sub.submitted_ns + ENTRY_VALIDITY_MS * NS_PER_MS,
-            snip.end_ns - 1,
+        fallback_end_ns = sub.submitted_ns + ENTRY_VALIDITY_MS * NS_PER_MS
+        raw_end_ns = (
+            min(sub.cancel_started_ns, fallback_end_ns) if sub.cancel_started_ns is not None else fallback_end_ns
         )
+        end_ns = min(raw_end_ns, snip.end_ns - 1)
         scan = _scan_before_cancel_quotes(books[dec.key], sub_terms, sub.submitted_ns, end_ns)
         first_exec_lead_ms = (
             None

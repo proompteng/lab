@@ -1980,3 +1980,101 @@ def test_submitted_arrival_order_consumption_uses_submitted_shares_not_filled_sh
     assert by_key[s1.key].executable_status == BookStatus.DEPTH
     assert by_key[s1.key].stale_quantity_reuse_blocked is True
     assert by_key[s1.key].executable_remaining_shares == 40
+
+
+def test_four_stage_drift_skips_orders_outside_snippet_coverage(tmp_path: Path):
+    d_iso = "2026-12-15T15:00:00Z"
+    d_ns = parse_iso_utc_ns(d_iso)
+    sel_rows = [
+        {
+            "session": "2026-12-15",
+            "decided": d_iso,
+            "symbol": "AAPL",
+            "side": "LONG",
+            "shares": 10,
+            "limitMicros": 200_000_000,
+            "stopMicros": 199_000_000,
+            "stopLimitMicros": 198_900_000,
+            "targetMicros": 200_500_000,
+            "setup": "SUPPORT_RECOVERY",
+        }
+    ]
+    # Snippet ends at +50ms, while acceptedAt is +100ms (>= snippet.endNs).
+    sub_rows = [
+        _make_submitted_row(
+            decided=d_iso,
+            intent_at="2026-12-15T15:00:00.010Z",
+            submitted_at="2026-12-15T15:00:00.020Z",
+            accepted_at="2026-12-15T15:00:00.100Z",
+            shares=10,
+            filled_shares=10,
+            fill_count=1,
+            outcome="FILLED",
+        )
+    ]
+    trip = ObservedTrip(
+        "AAPL",
+        "LONG",
+        d_iso,
+        d_ns,
+        "2026-12-15T15:00:00.010Z",
+        d_ns + 10 * NS_PER_MS,
+        "2026-12-15T15:00:00.200Z",
+        d_ns + 200 * NS_PER_MS,
+        "2026-12-15T15:00:00.200Z",
+        d_ns + 200 * NS_PER_MS,
+        "2026-12-15T15:01:00Z",
+        d_ns + 60 * NS_PER_SEC,
+        "2026-12-15T15:01:00Z",
+        d_ns + 60 * NS_PER_SEC,
+        10,
+        10 * 200_000_000,
+        10 * 200_100_000,
+        None,
+        None,
+    )
+    obs_obj = {
+        "protocol": "bayn.jev.protocol.v49",
+        "trips": [
+            {
+                "symbol": trip.symbol,
+                "side": trip.side,
+                "decided": trip.decided,
+                "placed": trip.placed,
+                "firstFillAt": trip.first_fill_at,
+                "lastEntryAt": trip.last_entry_at,
+                "firstExitAt": trip.first_exit_at,
+                "lastExitAt": trip.last_exit_at,
+                "shares": trip.shares,
+                "entryMicros": trip.entry_micros,
+                "exitMicros": trip.exit_micros,
+            }
+        ],
+        "feesMicrosByDay": compute_q4_2026_session_fees_micros([trip]),
+    }
+    snip_rows = [
+        {
+            "symbol": "AAPL",
+            "decided": d_iso,
+            "startNs": d_ns - NS_PER_SEC,
+            "endNs": d_ns + 50 * NS_PER_MS,
+            "quotes": [[d_ns, 199_980_000, 199_990_000, 100, 100, ["R"]]],
+        }
+    ]
+    sp, op, subp, qp = _write_synthetic_bundle(
+        tmp_path,
+        selected_rows=sel_rows,
+        observed_obj=obs_obj,
+        submitted_rows=sub_rows,
+        snippet_rows=snip_rows,
+        gzip_snippets=False,
+    )
+    rep = run_study(
+        selected_path=sp,
+        observed_path=op,
+        submitted_path=subp,
+        snippets_path=qp,
+        run_causality_check=True,
+    ).report
+    assert rep["causality_verification"]["passed"] is True
+    assert rep["entry_cost_decomposition"]["paired_valid_all_stages_filled_count"] == 0
