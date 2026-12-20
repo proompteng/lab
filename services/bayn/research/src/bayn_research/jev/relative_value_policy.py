@@ -765,11 +765,6 @@ def simulate_relative_value_session(
                     part = abs(delta) / fill_vol
                     if part > max_part:
                         max_part = part
-                if delta > 0 and reason == "rebalance":
-                    for k in range(num_tranches):
-                        sk = slots[k]
-                        if sk is not None and sk[0] == sym and slot_filled_minute[k] is None:
-                            slot_filled_minute[k] = fill_minute
                 fills.append(
                     FillRecord(
                         minute=fill_minute,
@@ -784,10 +779,6 @@ def simulate_relative_value_session(
                 )
             shares[sym] = pos
 
-        for sym in list(exiting_symbols):
-            if shares[sym] <= 0:
-                exiting_symbols.discard(sym)
-
         if reason == "rebalance":
             update_exposure_maxima(shares, prices)
 
@@ -801,6 +792,14 @@ def simulate_relative_value_session(
             active_retry_weights = pending_orders.pop(0)[1]
         if active_retry_weights is not None and apply_target_weights(active_retry_weights, m, "rebalance"):
             active_retry_weights = None
+
+        for k in range(num_tranches):
+            sk = slots[k]
+            if sk is not None and slot_filled_minute[k] is None and m >= sk[1] + delay and shares[sk[0]] > 0:
+                slot_filled_minute[k] = m
+        for sym in list(exiting_symbols):
+            if shares[sym] <= 0:
+                exiting_symbols.discard(sym)
 
         # Mark open inventory strictly at the current simulation minute open.
         mark_open_positions(m)
@@ -855,7 +854,7 @@ def simulate_relative_value_session(
                     slot_filled_minute[k] = None
                     changed = True
                     exited_this_bar = True
-                    if not any(s is not None and s[0] == sym_cur for s in slots):
+                    if not any(s is not None and s[0] == sym_cur for s in slots) and shares[sym_cur] > 0:
                         exiting_symbols.add(sym_cur)
 
             if allow_new_entries and not exited_this_bar and slots[k] is None and eligible:

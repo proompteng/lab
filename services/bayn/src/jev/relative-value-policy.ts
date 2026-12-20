@@ -676,13 +676,6 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           const part = Math.abs(delta) / fillVol
           if (part > maxParticipationRate) maxParticipationRate = part
         }
-        if (delta > 0 && reason === 'rebalance') {
-          for (let k = 0; k < numTranches; k++) {
-            if (slots[k]?.symbol === sym && slotFilledMinute[k] === null) {
-              slotFilledMinute[k] = fillMinute
-            }
-          }
-        }
         fills.push({
           minute: fillMinute,
           symbol: sym,
@@ -695,12 +688,6 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
         })
       }
       shares[sym] = pos
-    }
-
-    for (const sym of exitingSymbols) {
-      if ((shares[sym] ?? 0) <= 0) {
-        exitingSymbols.delete(sym)
-      }
     }
 
     if (reason === 'rebalance') {
@@ -720,6 +707,21 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
     if (activeRetryWeights !== null) {
       const done = applyTargetWeights(activeRetryWeights, m, 'rebalance')
       if (done) activeRetryWeights = null
+    }
+
+    for (let k = 0; k < numTranches; k++) {
+      const slot = slots[k]
+      if (
+        slot != null &&
+        slotFilledMinute[k] === null &&
+        m >= slot.entryMinute + delay &&
+        (shares[slot.symbol] ?? 0) > 0
+      ) {
+        slotFilledMinute[k] = m
+      }
+    }
+    for (const sym of exitingSymbols) {
+      if ((shares[sym] ?? 0) <= 0) exitingSymbols.delete(sym)
     }
 
     // Mark open inventory strictly at the current simulation minute open.
@@ -765,7 +767,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
       const cur = slots[k]
       let exitedThisBar = false
       if (cur != null) {
-        const filledAt = slotFilledMinute[k]
+        const filledAt = slotFilledMinute[k] ?? null
         const hasLag = Object.hasOwn(lags, cur.symbol)
         const curLag = hasLag ? lags[cur.symbol]! : undefined
         const convergenceExit =
@@ -781,7 +783,7 @@ export const simulateCausalRelativeValueSession = (input: RelativeValueSessionIn
           changed = true
           exitedThisBar = true
           const stillActiveInOtherSlot = slots.some((s) => s?.symbol === cur.symbol)
-          if (!stillActiveInOtherSlot) {
+          if (!stillActiveInOtherSlot && (shares[cur.symbol] ?? 0) > 0) {
             exitingSymbols.add(cur.symbol)
           }
         }
