@@ -1925,7 +1925,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
       : undefined
     const requestedLeg =
-      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
+      (entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
+        entryDocument.strategyDecision.phase === 'NOISE_AREA_TREND')
         ? request.exitTarget?.symbols
         : undefined
     const closingPass = selectClosingSymbolPass(

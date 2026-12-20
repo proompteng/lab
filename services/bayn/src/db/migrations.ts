@@ -1,3 +1,4 @@
+import intradayAlphaV4Admission from '../../migrations/0251_intraday_alpha_v4_admission'
 import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
 import cycleLiquidityBlocks from '../../migrations/0249_cycle_liquidity_blocks'
 import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
@@ -251,6 +252,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
   '250_v50_protocol_cutover': v50ProtocolCutover,
   '249_cycle_liquidity_blocks': cycleLiquidityBlocks,
   '248_v49_protocol_cutover': v49ProtocolCutover,
