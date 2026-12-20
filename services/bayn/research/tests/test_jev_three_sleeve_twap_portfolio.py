@@ -554,3 +554,72 @@ def test_sleeve_attribution_matches_fallback_period_boundaries(tmp_path: Path) -
         assert math.isclose(attr[sl_name]["first_per_day_usd"], exp_first, abs_tol=1e-2)
         assert math.isclose(attr[sl_name]["last_per_day_usd"], exp_last, abs_tol=1e-2)
     assert any(attr[sl]["first_per_day_usd"] != 0.0 for sl in (MORNING_SLEEVE, MIDDAY_SLEEVE, POWER_HOUR_SLEEVE))
+
+
+def test_waterfill_redistributes_clipped_excess_to_remaining_capacity() -> None:
+    pol = replace(V53_THREE_SLEEVE_TWAP5_POLICY, pairs_per_side=3, max_symbol_weight=0.35)
+    weights = allocate_side_waterfill(
+        symbols=("COHR", "MRVL", "NVDA"),
+        atrs={"COHR": 0.02, "MRVL": 0.02, "NVDA": 0.02},
+        trailing_dvs={"COHR": 4_000_000.0, "MRVL": 6_400_000.0, "NVDA": 16_000_000.0},
+        side_target_usd=90_000.0,
+        equity_usd=100_000.0,
+        policy=pol,
+    )
+    assert math.isclose(weights["COHR"], 20_000.0, abs_tol=1e-6)
+    assert math.isclose(weights["MRVL"], 32_000.0, abs_tol=1e-6)
+    assert math.isclose(weights["NVDA"], 35_000.0, abs_tol=1e-6)
+
+    # When NVDA has spare room ($40k cap), clipped excess ($3k) from MRVL must flow into NVDA
+    pol_room = replace(V53_THREE_SLEEVE_TWAP5_POLICY, pairs_per_side=3, max_symbol_weight=0.40)
+    weights_room = allocate_side_waterfill(
+        symbols=("COHR", "MRVL", "NVDA"),
+        atrs={"COHR": 0.02, "MRVL": 0.02, "NVDA": 0.02},
+        trailing_dvs={"COHR": 4_000_000.0, "MRVL": 6_400_000.0, "NVDA": 16_000_000.0},
+        side_target_usd=90_000.0,
+        equity_usd=100_000.0,
+        policy=pol_room,
+    )
+    assert math.isclose(weights_room["COHR"], 20_000.0, abs_tol=1e-6)
+    assert math.isclose(weights_room["MRVL"], 32_000.0, abs_tol=1e-6)
+    assert math.isclose(weights_room["NVDA"], 38_000.0, abs_tol=1e-6)
+    assert math.isclose(sum(weights_room.values()), 90_000.0, abs_tol=1e-6)
+
+
+def test_missing_entry_bars_fail_closed() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    base_res = run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+    morn_longs = {t.symbol for t in base_res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE and t.side == 1}
+    new_sip = {
+        sym: ({m: b for m, b in smap.items() if not (2 <= m <= 6)} if sym in morn_longs else smap)
+        for sym, smap in target_tape.sip_bars.items()
+    }
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    with pytest.raises(ValueError, match="Unavailable entry bars"):
+        run_replay(tapes, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+
+
+def test_depth_cap_enforced_per_slice_on_price_jump() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        ref_px = target_tape.iex_bars[sym][1].close
+        mutated = dict(smap)
+        for m in range(2, 120):
+            jp = ref_px * 1.10
+            mutated[m] = Bar1m(jp, jp * 1.001, jp * 0.999, jp, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+    p50_depths = {sym: 4_000.0 for sym in V53_SINGLE_NAME_EQUITIES}
+
+    res = run_replay(
+        tapes,
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        ExecutionModelConfig(depth_stress_mode="p50", slip_bps=0.0, include_trade_details=True),
+        p50_depth_table=p50_depths,
+    )
+    assert res.max_slice_to_depth_ratio is not None
+    assert res.max_slice_to_depth_ratio <= 1.0 + 1e-6

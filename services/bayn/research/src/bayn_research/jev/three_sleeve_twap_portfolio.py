@@ -768,19 +768,24 @@ def allocate_side_waterfill(
             sym_cap = min(sym_cap, max(0.0, extra_caps_usd[s]))
         caps[s] = sym_cap
 
-    for _ in range(5):
-        over = [s for s in symbols if weights[s] > caps[s]]
-        if not over:
+    weights = {s: 0.0 for s in symbols}
+    remaining = min(side_target_usd, sum(caps.values()))
+    while remaining > 1e-6:
+        uncapped = [s for s in symbols if weights[s] < caps[s] - 1e-6]
+        if not uncapped:
             break
-        excess = sum(weights[s] - caps[s] for s in over)
-        for s in over:
-            weights[s] = caps[s]
-        under = [s for s in symbols if s not in over and weights[s] < caps[s] - 1.0]
-        if not under or excess <= 1.0:
+        u_raw = sum(raw[s] for s in uncapped)
+        if u_raw <= 0.0:
             break
-        under_raw = sum(raw[s] for s in under)
-        for s in under:
-            weights[s] = min(caps[s], weights[s] + excess * (raw[s] / under_raw))
+        allocated_this_round = 0.0
+        for s in uncapped:
+            add = remaining * (raw[s] / u_raw)
+            take = min(caps[s] - weights[s], add)
+            weights[s] += take
+            allocated_this_round += take
+        if allocated_this_round <= 1e-9:
+            break
+        remaining -= allocated_this_round
     return weights
 
 
@@ -849,6 +854,7 @@ def _execute_sleeve_twap(
     equity_usd: float,
     policy: ThreeSleeveTwapPolicy,
     config: ExecutionModelConfig,
+    active_depth_table: Mapping[str, float] | None = None,
     walk_ref_depth_table: Mapping[str, float] | None,
 ) -> tuple[list[TradeRecord], float, int, list[int], float | None, bool]:
     """Simulate all legs of a sleeve synchronously minute-by-minute.
@@ -965,8 +971,11 @@ def _execute_sleeve_twap(
                 continue
             bar = leg.sip_bars.get(m)
             if bar is None or not bar.is_valid():
-                if m == entry_start_minute + policy.twap_slices - 1 and leg.total_entry_filled == 0:
-                    leg.done = True
+                if not halted and m >= entry_start_minute + policy.twap_slices - 1 and leg.total_entry_filled == 0:
+                    raise ValueError(
+                        f"Unavailable entry bars for {leg.symbol} on {date_str} "
+                        f"during minutes {entry_start_minute}..{m}"
+                    )
                 continue
             leg.last_bar = bar
             active_bars[idx] = bar
@@ -1006,6 +1015,14 @@ def _execute_sleeve_twap(
                     unit_notional = op * (1.0 + max(0.0, leg.side * prelim_slip / 10_000.0))
                     max_budget_sh = int(remaining_budget // unit_notional) if unit_notional > 0.0 else 0
                     add_sh = min(add_sh, max_budget_sh)
+                if (
+                    add_sh > 0
+                    and config.depth_stress_mode in ("p50", "p25")
+                    and active_depth_table
+                    and leg.symbol in active_depth_table
+                ):
+                    max_depth_sh = int(active_depth_table[leg.symbol] // op) if op > 0.0 else 0
+                    add_sh = min(add_sh, max_depth_sh)
                 if add_sh > 0:
                     slice_notional = add_sh * op
                     if walk_ref_depth_table and leg.symbol in walk_ref_depth_table:
@@ -1029,6 +1046,11 @@ def _execute_sleeve_twap(
                     leg.total_shares_both += add_sh
 
             if leg.total_entry_filled == 0 and m >= entry_start_minute + policy.twap_slices - 1:
+                if not halted:
+                    raise ValueError(
+                        f"Unavailable entry bars for {leg.symbol} on {date_str} "
+                        f"during minutes {entry_start_minute}..{m}"
+                    )
                 leg.done = True
                 continue
 
@@ -1270,6 +1292,7 @@ def run_replay(
                 equity_usd=equity,
                 policy=policy,
                 config=cfg,
+                active_depth_table=active_depth_table,
                 walk_ref_depth_table=p50_depth_table,
             )
             if s_ratio is not None:
