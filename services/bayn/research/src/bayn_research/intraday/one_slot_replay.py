@@ -39,6 +39,24 @@ _OHLC_TOLERANCE_REL = 1e-5
 _ROUND_EPS = 1e-12
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _CATALOG_BY_SHA256: dict[str, tuple[str, Entry]] = {entry.sha256: (name, entry) for name, entry in CATALOG.items()}
+_CATALOG_FAMILY_BAR_MINUTES: dict[str, int] = {
+    "core-5m": 5,
+    "fresh-5m": 5,
+    "open-1m": 1,
+}
+_STOP_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "EXIT_STOP_LOSS",
+        "EXIT_STOP_GAP_LOSS",
+        "EXIT_TRAILING_STOP",
+        "EXIT_TRAILING_STOP_GAP",
+        "EXIT_ADVERSE_SAME_BAR_COLLISION",
+        "EXIT_BE30_RETRACE_CLOSE",
+        "EXIT_STOP_LIMIT_FILL",
+        "EXIT_MAX_HOLD_AFTER_UNFILLED_STOP_LIMIT",
+        "EXIT_INTRADAY_HARD_FLAT_AFTER_UNFILLED_STOP_LIMIT",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -120,9 +138,29 @@ class OneSlotReplayConfig:
     post_exit_cooldown_minutes: int = 20
     max_trades_per_symbol_per_session: int = 2
     max_trades_per_session: int | None = None
+    entry_delay_bars: int = 0
+    sizing_basis: Literal["entry_open", "causal_decision_conservative"] = "entry_open"
+    entry_limit_slippage_bps: float | None = None
+    entry_quote_drift_cap_bps: float | None = None
+    entry_fill_mode: Literal["open", "adverse_bar_mid", "adverse_bar_extreme"] = "open"
+    min_effective_stop_bps: float | None = None
+    override_proposal_max_hold: bool = False
+    post_stop_cooldown_minutes: int | None = None
     breakeven_r_multiple: float | None = None
     trailing_arm_r_multiple: float | None = None
     trailing_offset_r_multiple: float | None = None
+    breakeven_trigger_bps: float | None = None
+    breakeven_offset_bps: float = 0.0
+    breakeven_trigger_basis: Literal["mfe_high_low", "close"] = "mfe_high_low"
+    breakeven_min_market_separation_usd: float = 0.0
+    breakeven_on_retrace: Literal["hold_existing_stop", "immediate_exit_next_open"] = "hold_existing_stop"
+    price_tick_size_usd: float = 0.0
+    trailing_arm_bps: float | None = None
+    trailing_offset_bps: float | None = None
+    protective_stop_limit_collar_bps: float | None = None
+    protective_stop_limit_mode: Literal["audit_only", "resting_limit"] = "audit_only"
+    truncated_window_panel: bool = False
+    exclude_sessions: tuple[str, ...] = ()
     min_effective_rr_after_entry_gap: float = 1.2
     skip_early_closes: bool = True
     stress_bps_per_side: tuple[float, ...] = (1.0, 2.0, 5.0)
@@ -147,12 +185,34 @@ class OneSlotReplayConfig:
             raise ValueError("no_new_entry_last_minutes must be non-negative")
         if self.trigger_cooldown_minutes < 0 or self.post_exit_cooldown_minutes < 0:
             raise ValueError("cooldown minutes must be non-negative")
+        if self.post_stop_cooldown_minutes is not None and (
+            type(self.post_stop_cooldown_minutes) is not int or self.post_stop_cooldown_minutes < 0
+        ):
+            raise ValueError("post_stop_cooldown_minutes must be a non-negative integer or None")
         if self.max_trades_per_symbol_per_session <= 0:
             raise ValueError("max_trades_per_symbol_per_session must be positive")
         if self.max_trades_per_session is not None and (
             type(self.max_trades_per_session) is not int or self.max_trades_per_session <= 0
         ):
             raise ValueError("max_trades_per_session must be a positive integer or None")
+        if type(self.entry_delay_bars) is not int or self.entry_delay_bars < 0:
+            raise ValueError("entry_delay_bars must be a non-negative integer")
+        if self.sizing_basis not in ("entry_open", "causal_decision_conservative"):
+            raise ValueError("sizing_basis must be 'entry_open' or 'causal_decision_conservative'")
+        if self.entry_limit_slippage_bps is not None and not (
+            math.isfinite(self.entry_limit_slippage_bps) and self.entry_limit_slippage_bps >= 0
+        ):
+            raise ValueError("entry_limit_slippage_bps must be finite and non-negative or None")
+        if self.entry_quote_drift_cap_bps is not None and not (
+            math.isfinite(self.entry_quote_drift_cap_bps) and self.entry_quote_drift_cap_bps >= 0
+        ):
+            raise ValueError("entry_quote_drift_cap_bps must be finite and non-negative or None")
+        if self.entry_fill_mode not in ("open", "adverse_bar_mid", "adverse_bar_extreme"):
+            raise ValueError("entry_fill_mode must be 'open', 'adverse_bar_mid', or 'adverse_bar_extreme'")
+        if self.min_effective_stop_bps is not None and not (
+            math.isfinite(self.min_effective_stop_bps) and self.min_effective_stop_bps > 0
+        ):
+            raise ValueError("min_effective_stop_bps must be finite and positive or None")
         if self.breakeven_r_multiple is not None and not (
             math.isfinite(self.breakeven_r_multiple) and self.breakeven_r_multiple > 0
         ):
@@ -168,12 +228,79 @@ class OneSlotReplayConfig:
             and float(self.trailing_offset_r_multiple) > 0  # type: ignore[arg-type]
         ):
             raise ValueError("trailing stop R multiples must be finite and positive")
+        if not (math.isfinite(self.breakeven_offset_bps) and self.breakeven_offset_bps >= 0):
+            raise ValueError("breakeven_offset_bps must be finite and non-negative")
+        if self.breakeven_trigger_bps is not None:
+            if not (math.isfinite(self.breakeven_trigger_bps) and self.breakeven_trigger_bps > 0):
+                raise ValueError("breakeven_trigger_bps must be finite and positive or None")
+            if self.breakeven_offset_bps > self.breakeven_trigger_bps:
+                raise ValueError("breakeven_offset_bps must not exceed breakeven_trigger_bps")
+        if self.breakeven_trigger_basis not in ("mfe_high_low", "close"):
+            raise ValueError("breakeven_trigger_basis must be 'mfe_high_low' or 'close'")
+        if not (
+            math.isfinite(self.breakeven_min_market_separation_usd) and self.breakeven_min_market_separation_usd >= 0
+        ):
+            raise ValueError("breakeven_min_market_separation_usd must be finite and non-negative")
+        if self.breakeven_on_retrace not in ("hold_existing_stop", "immediate_exit_next_open"):
+            raise ValueError("breakeven_on_retrace must be 'hold_existing_stop' or 'immediate_exit_next_open'")
+        if not (math.isfinite(self.price_tick_size_usd) and self.price_tick_size_usd >= 0):
+            raise ValueError("price_tick_size_usd must be finite and non-negative")
+        has_t_arm_bps = self.trailing_arm_bps is not None
+        has_t_off_bps = self.trailing_offset_bps is not None
+        if has_t_arm_bps != has_t_off_bps:
+            raise ValueError("trailing_arm_bps and trailing_offset_bps must be set together")
+        if has_t_arm_bps:
+            t_arm = float(self.trailing_arm_bps)  # type: ignore[arg-type]
+            t_off = float(self.trailing_offset_bps)  # type: ignore[arg-type]
+            if not (math.isfinite(t_arm) and t_arm > 0 and math.isfinite(t_off) and t_off > 0 and t_off <= t_arm):
+                raise ValueError("trailing_arm_bps and trailing_offset_bps must be positive with offset <= arm")
+        if self.protective_stop_limit_collar_bps is not None and not (
+            math.isfinite(self.protective_stop_limit_collar_bps) and self.protective_stop_limit_collar_bps >= 0
+        ):
+            raise ValueError("protective_stop_limit_collar_bps must be finite and non-negative or None")
+        if self.protective_stop_limit_mode not in ("audit_only", "resting_limit"):
+            raise ValueError("protective_stop_limit_mode must be 'audit_only' or 'resting_limit'")
+        for dt in self.exclude_sessions:
+            session_date(dt)
         if not (math.isfinite(self.min_effective_rr_after_entry_gap) and self.min_effective_rr_after_entry_gap > 0):
             raise ValueError("min_effective_rr_after_entry_gap must be finite and positive")
         if not self.stress_bps_per_side or any(not math.isfinite(bp) or bp < 0 for bp in self.stress_bps_per_side):
             raise ValueError("stress_bps_per_side must be non-empty non-negative finite values")
         if len(set(self.allowed_symbols)) != len(self.allowed_symbols) or not self.allowed_symbols:
             raise ValueError("allowed_symbols must be unique and non-empty")
+
+
+def v50_protective_replay_config(
+    *,
+    max_notional_usd: float = 18_554.68,
+    max_stop_risk_usd: float = 166.99,
+    max_hold_minutes: int | None = 45,
+    breakeven_on_retrace: Literal["hold_existing_stop", "immediate_exit_next_open"] = "hold_existing_stop",
+    protective_stop_limit_mode: Literal["audit_only", "resting_limit"] = "resting_limit",
+    **overrides: object,
+) -> OneSlotReplayConfig:
+    """Return ``OneSlotReplayConfig`` matching sealed Bayn Jev 1.16 v50 protective mechanics."""
+    kwargs: dict[str, object] = {
+        "max_notional_usd": max_notional_usd,
+        "max_stop_risk_usd": max_stop_risk_usd,
+        "max_hold_minutes": max_hold_minutes,
+        "sizing_basis": "causal_decision_conservative",
+        "entry_limit_slippage_bps": 5.0,
+        "min_effective_stop_bps": 15.0,
+        "breakeven_trigger_bps": 30.0,
+        "breakeven_offset_bps": 5.0,
+        "breakeven_trigger_basis": "mfe_high_low",
+        "breakeven_min_market_separation_usd": 0.01,
+        "breakeven_on_retrace": breakeven_on_retrace,
+        "price_tick_size_usd": 0.01,
+        "protective_stop_limit_collar_bps": 5.0,
+        "protective_stop_limit_mode": protective_stop_limit_mode,
+        "trigger_cooldown_minutes": 20,
+        "post_exit_cooldown_minutes": 0,
+        "post_stop_cooldown_minutes": 15,
+    }
+    kwargs.update(overrides)
+    return OneSlotReplayConfig(**kwargs)  # type: ignore[arg-type]
 
 
 def _labels(values: np.ndarray, name: str) -> tuple[str, ...]:
@@ -283,7 +410,18 @@ def load_compact_panel(
             if rel.dtype != np.float16 or rel.ndim != 4 or rel.shape[:2] != (t_len, n_len) or rel.shape[-1] != 5:
                 raise ValueError("expected rel_ohlcvw (T, N, B, 5) float16")
             b_len = int(rel.shape[2])
-            inferred_minutes = _infer_bar_minutes(b_len, bar_minutes)
+            catalog_match = _CATALOG_BY_SHA256.get(digest) if catalog_name else None
+            catalog_family = catalog_match[1].family if catalog_match is not None else None
+            expected_bar_min = _CATALOG_FAMILY_BAR_MINUTES.get(catalog_family) if catalog_family else None
+            if expected_bar_min is not None:
+                if bar_minutes is not None and bar_minutes != expected_bar_min:
+                    raise ValueError(
+                        f"bar_minutes={bar_minutes} mismatches catalog family {catalog_family!r} "
+                        f"(expected {expected_bar_min})"
+                    )
+                inferred_minutes = _infer_bar_minutes(b_len, expected_bar_min)
+            else:
+                inferred_minutes = _infer_bar_minutes(b_len, bar_minutes)
             if not np.all((max_bars >= 1) & (max_bars <= b_len)):
                 raise ValueError("max_bars outside [1, B]")
 
@@ -432,6 +570,24 @@ def _make_session_view(
     )
 
 
+def _quantize_price(value: float, tick: float, direction: Literal["UP", "DOWN"]) -> float:
+    if tick <= 0.0:
+        return value
+    scaled = value / tick
+    if direction == "UP":
+        return math.ceil(scaled - _ROUND_EPS) * tick
+    return math.floor(scaled + _ROUND_EPS) * tick
+
+
+def _compute_stop_limit_price(stop_price: float, side: Literal[1, -1], collar_bps: float, tick: float) -> float:
+    """Compute protective stop-limit price matching ``replace-order.ts:281-294`` conservative rounding."""
+    if side == 1:
+        raw_limit = stop_price * (1.0 - collar_bps / 10_000.0)
+        return _quantize_price(raw_limit, tick, "UP")
+    raw_limit = stop_price * (1.0 + collar_bps / 10_000.0)
+    return _quantize_price(raw_limit, tick, "DOWN")
+
+
 @dataclass
 class _OpenPosition:
     proposal: SignalProposal
@@ -444,6 +600,12 @@ class _OpenPosition:
     deadline_bar: int
     active_stop_price: float
     peak_favorable_price: float
+    decision_bar: int = 0
+    decision_close: float = 0.0
+    unclamped_deadline_bar: int = 0
+    be30_armed: bool = False
+    pending_retrace_close: bool = False
+    working_stop_limit: float | None = None
     missing_bars_during_hold: int = 0
     first_missing_hold_bar: int | None = None
     resumed_after_missing_hold_bar: bool = False
@@ -455,23 +617,29 @@ def _tighten_stop_causally(
     low_p: float,
     close_p: float,
     cfg: OneSlotReplayConfig,
+    reasons: Counter[str] | None = None,
 ) -> None:
     """Update active stop strictly from completed bar data for subsequent bars only."""
     side = pos.proposal.side
     r_dist = pos.effective_stop_dist
+    entry = pos.entry_price
+    target = pos.proposal.target_price
+    tick = cfg.price_tick_size_usd
+    min_sep = cfg.breakeven_min_market_separation_usd
+
     if side == 1:
         if high_p > pos.peak_favorable_price:
             pos.peak_favorable_price = high_p
         if (
             cfg.breakeven_r_multiple is not None
-            and (close_p - pos.entry_price) >= cfg.breakeven_r_multiple * r_dist
-            and pos.entry_price > pos.active_stop_price
+            and (close_p - entry) >= cfg.breakeven_r_multiple * r_dist
+            and entry > pos.active_stop_price
         ):
-            pos.active_stop_price = pos.entry_price
+            pos.active_stop_price = entry
         if (
             cfg.trailing_arm_r_multiple is not None
             and cfg.trailing_offset_r_multiple is not None
-            and (pos.peak_favorable_price - pos.entry_price) >= cfg.trailing_arm_r_multiple * r_dist
+            and (pos.peak_favorable_price - entry) >= cfg.trailing_arm_r_multiple * r_dist
         ):
             candidate_stop = pos.peak_favorable_price - cfg.trailing_offset_r_multiple * r_dist
             if candidate_stop > pos.active_stop_price:
@@ -481,18 +649,56 @@ def _tighten_stop_causally(
             pos.peak_favorable_price = low_p
         if (
             cfg.breakeven_r_multiple is not None
-            and (pos.entry_price - close_p) >= cfg.breakeven_r_multiple * r_dist
-            and pos.entry_price < pos.active_stop_price
+            and (entry - close_p) >= cfg.breakeven_r_multiple * r_dist
+            and entry < pos.active_stop_price
         ):
-            pos.active_stop_price = pos.entry_price
+            pos.active_stop_price = entry
         if (
             cfg.trailing_arm_r_multiple is not None
             and cfg.trailing_offset_r_multiple is not None
-            and (pos.entry_price - pos.peak_favorable_price) >= cfg.trailing_arm_r_multiple * r_dist
+            and (entry - pos.peak_favorable_price) >= cfg.trailing_arm_r_multiple * r_dist
         ):
             candidate_stop = pos.peak_favorable_price + cfg.trailing_offset_r_multiple * r_dist
             if candidate_stop < pos.active_stop_price:
                 pos.active_stop_price = candidate_stop
+
+    # Exact fixed-bps BE30 ratchet matching dynamic-exit-policy.ts & observe-composition/be30.ts.
+    if cfg.breakeven_trigger_bps is not None and not pos.be30_armed:
+        mfe_val = pos.peak_favorable_price if cfg.breakeven_trigger_basis == "mfe_high_low" else close_p
+        favorable = side * (mfe_val - entry)
+        if favorable + _ROUND_EPS >= entry * (cfg.breakeven_trigger_bps / 10_000.0):
+            raw_target = entry + side * (entry * (cfg.breakeven_offset_bps / 10_000.0))
+            quant_dir: Literal["UP", "DOWN"] = "UP" if side == 1 else "DOWN"
+            target_stop = _quantize_price(raw_target, tick, quant_dir)
+            if side * (target_stop - pos.active_stop_price) > _ROUND_EPS:
+                if side * (target - target_stop) < min_sep - _ROUND_EPS:
+                    if reasons is not None:
+                        reasons["BE30_SEALED_TARGET"] += 1
+                elif side * (close_p - target_stop) < min_sep - _ROUND_EPS:
+                    if reasons is not None:
+                        reasons["BE30_RETRACE_DEFERRED"] += 1
+                    if cfg.breakeven_on_retrace == "immediate_exit_next_open":
+                        pos.pending_retrace_close = True
+                else:
+                    pos.active_stop_price = target_stop
+                    pos.be30_armed = True
+                    if reasons is not None:
+                        reasons["BE30_ARMED"] += 1
+
+    # Causal fixed-bps trailing stop (disabled in production v50; enabled for trailing sensitivity).
+    if cfg.trailing_arm_bps is not None and cfg.trailing_offset_bps is not None:
+        favorable = side * (pos.peak_favorable_price - entry)
+        if favorable + _ROUND_EPS >= entry * (cfg.trailing_arm_bps / 10_000.0):
+            raw_cand = pos.peak_favorable_price - side * (entry * (cfg.trailing_offset_bps / 10_000.0))
+            # Quantize toward less protection, matching profitability-policy.ts:127.
+            trail_dir: Literal["UP", "DOWN"] = "DOWN" if side == 1 else "UP"
+            cand_stop = _quantize_price(raw_cand, tick, trail_dir)
+            if (
+                side * (cand_stop - pos.active_stop_price) > _ROUND_EPS
+                and side * (target - cand_stop) >= min_sep - _ROUND_EPS
+                and side * (close_p - cand_stop) >= min_sep - _ROUND_EPS
+            ):
+                pos.active_stop_price = cand_stop
 
 
 def _build_closed_trade(
@@ -570,6 +776,9 @@ def _evaluate_exit_on_bar(
     open_p: float,
     high_p: float,
     low_p: float,
+    close_p: float | None = None,
+    cfg: OneSlotReplayConfig | None = None,
+    reasons: Counter[str] | None = None,
 ) -> dict | None:
     side = pos.proposal.side
     stop = pos.active_stop_price
@@ -577,11 +786,61 @@ def _evaluate_exit_on_bar(
     target = pos.proposal.target_price
     stop_reason = "EXIT_TRAILING_STOP" if trailed else "EXIT_STOP_LOSS"
     stop_gap_reason = "EXIT_TRAILING_STOP_GAP" if trailed else "EXIT_STOP_GAP_LOSS"
+    truncated_last = (
+        cfg is not None
+        and cfg.truncated_window_panel
+        and bar_idx == max_bar_count - 1
+        and pos.unclamped_deadline_bar > max_bar_count - 1
+    )
+
+    # 0a) Immediate exit at next open requested by BE30 retrace guard (v48-management.ts:224).
+    if pos.pending_retrace_close:
+        return _build_closed_trade(session_date_str, pos, bar_idx, open_p, "EXIT_BE30_RETRACE_CLOSE", False, False)
+
+    # 0b) Working resting stop-limit order left unfilled from a prior collar breach.
+    if pos.working_stop_limit is not None:
+        w_lim = pos.working_stop_limit
+        open_recovers = open_p >= w_lim - _ROUND_EPS if side == 1 else open_p <= w_lim + _ROUND_EPS
+        if open_recovers:
+            return _build_closed_trade(session_date_str, pos, bar_idx, w_lim, "EXIT_STOP_LIMIT_FILL", False, True)
+        if bar_idx >= pos.deadline_bar and not truncated_last:
+            reason = (
+                "EXIT_MAX_HOLD_AFTER_UNFILLED_STOP_LIMIT"
+                if pos.deadline_bar < max_bar_count - 1
+                else "EXIT_INTRADAY_HARD_FLAT_AFTER_UNFILLED_STOP_LIMIT"
+            )
+            return _build_closed_trade(session_date_str, pos, bar_idx, open_p, reason, False, True)
+        bar_recovers = high_p >= w_lim - _ROUND_EPS if side == 1 else low_p <= w_lim + _ROUND_EPS
+        if bar_recovers:
+            return _build_closed_trade(session_date_str, pos, bar_idx, w_lim, "EXIT_STOP_LIMIT_FILL", False, True)
+        if reasons is not None:
+            reasons["STOP_LIMIT_GAP_UNFILLED_EXPOSED"] += 1
+        return None
+
+    collar_bps = cfg.protective_stop_limit_collar_bps if cfg is not None else None
+    collar_mode = cfg.protective_stop_limit_mode if cfg is not None else "audit_only"
+    tick = cfg.price_tick_size_usd if cfg is not None else 0.0
 
     # 1) Observable open-of-bar chronology (checked before deadline and intrabar collisions).
     #    Check stop before target so any degenerate stop>=target configuration stays conservative.
     open_stop_gap = open_p < stop if side == 1 else open_p > stop
     if open_stop_gap:
+        if collar_bps is not None:
+            stop_limit = _compute_stop_limit_price(stop, side, collar_bps, tick)
+            breached_collar = open_p < stop_limit - _ROUND_EPS if side == 1 else open_p > stop_limit + _ROUND_EPS
+            if breached_collar:
+                if reasons is not None:
+                    reasons["STOP_LIMIT_GAP_COLLAR_BREACH"] += 1
+                if collar_mode == "resting_limit":
+                    bar_recovers = high_p >= stop_limit - _ROUND_EPS if side == 1 else low_p <= stop_limit + _ROUND_EPS
+                    if bar_recovers:
+                        return _build_closed_trade(
+                            session_date_str, pos, bar_idx, stop_limit, "EXIT_STOP_LIMIT_FILL", False, True
+                        )
+                    pos.working_stop_limit = stop_limit
+                    if reasons is not None:
+                        reasons["STOP_LIMIT_GAP_UNFILLED_EXPOSED"] += 1
+                    return None
         return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_gap_reason, False, True)
     if open_p == stop:
         return _build_closed_trade(session_date_str, pos, bar_idx, open_p, stop_reason, False, False)
@@ -590,13 +849,19 @@ def _evaluate_exit_on_bar(
         return _build_closed_trade(session_date_str, pos, bar_idx, target, "EXIT_TAKE_PROFIT", False, False)
 
     # 2) Deadline flatten at bar open (open_p is strictly between stop and target).
-    if bar_idx >= pos.deadline_bar:
+    #    On a truncated-window panel, do NOT fabricate an EOD flatten before the real deadline.
+    if bar_idx >= pos.deadline_bar and not truncated_last:
         reason = "EXIT_MAX_HOLD" if pos.deadline_bar < max_bar_count - 1 else "EXIT_INTRADAY_HARD_FLAT"
         return _build_closed_trade(session_date_str, pos, bar_idx, open_p, reason, False, False)
 
     # 3) Intrabar checks (open_p strictly inside bracket; simultaneous touches are unobservable).
     stop_hit = low_p <= stop if side == 1 else high_p >= stop
     target_hit = high_p >= target if side == 1 else low_p <= target
+
+    if stop_hit and collar_bps is not None and close_p is not None and reasons is not None:
+        stop_limit = _compute_stop_limit_price(stop, side, collar_bps, tick)
+        if (side == 1 and close_p < stop_limit - _ROUND_EPS) or (side == -1 and close_p > stop_limit + _ROUND_EPS):
+            reasons["STOP_LIMIT_INTRABAR_CLOSE_BELOW_COLLAR"] += 1
 
     if stop_hit and target_hit:
         return _build_closed_trade(
@@ -613,6 +878,81 @@ def _evaluate_exit_on_bar(
     if target_hit:
         return _build_closed_trade(session_date_str, pos, bar_idx, target, "EXIT_TAKE_PROFIT", False, False)
     return None
+
+
+def _resolve_entry_fill(
+    prop: SignalProposal,
+    decision_close: float,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    cfg: OneSlotReplayConfig,
+) -> tuple[float, int, float, float] | str:
+    """Validate entry friction/sizing guards and return ``(fill_p, shares, eff_stop, planned_risk)`` or reason."""
+    side = prop.side
+    tick = cfg.price_tick_size_usd
+
+    if cfg.entry_quote_drift_cap_bps is not None and decision_close > 0.0:
+        drift_frac = abs(open_p - decision_close) / decision_close
+        if drift_frac > cfg.entry_quote_drift_cap_bps / 10_000.0 + _ROUND_EPS:
+            return "ENTRY_QUOTE_DRIFT_EXCEEDED"
+
+    limit_price: float | None = None
+    if cfg.entry_limit_slippage_bps is not None and decision_close > 0.0:
+        if side == 1:
+            raw_lim = decision_close * (1.0 + cfg.entry_limit_slippage_bps / 10_000.0)
+            limit_price = _quantize_price(raw_lim, tick, "UP")
+            if open_p > limit_price + _ROUND_EPS:
+                return "ENTRY_LIMIT_EXCEEDED_AT_OPEN"
+        else:
+            raw_lim = decision_close * (1.0 - cfg.entry_limit_slippage_bps / 10_000.0)
+            limit_price = _quantize_price(raw_lim, tick, "DOWN")
+            if open_p < limit_price - _ROUND_EPS:
+                return "ENTRY_LIMIT_EXCEEDED_AT_OPEN"
+
+    if cfg.entry_fill_mode == "open":
+        fill_p = open_p
+    elif cfg.entry_fill_mode == "adverse_bar_mid":
+        fill_p = 0.5 * (open_p + high_p) if side == 1 else 0.5 * (open_p + low_p)
+    else:
+        fill_p = high_p if side == 1 else low_p
+
+    if limit_price is not None:
+        fill_p = min(fill_p, limit_price) if side == 1 else max(fill_p, limit_price)
+
+    gapped_past_stop = fill_p <= prop.stop_price if side == 1 else fill_p >= prop.stop_price
+    gapped_past_target = fill_p >= prop.target_price if side == 1 else fill_p <= prop.target_price
+    if gapped_past_stop:
+        return "ENTRY_GAP_PAST_STOP"
+    if gapped_past_target:
+        return "ENTRY_GAP_PAST_TARGET"
+
+    eff_stop = (fill_p - prop.stop_price) if side == 1 else (prop.stop_price - fill_p)
+    eff_target = (prop.target_price - fill_p) if side == 1 else (fill_p - prop.target_price)
+    if (
+        cfg.min_effective_stop_bps is not None
+        and eff_stop / fill_p < cfg.min_effective_stop_bps / 10_000.0 - _ROUND_EPS
+    ):
+        return "ENTRY_EFFECTIVE_STOP_TOO_TIGHT"
+    if eff_target + _ROUND_EPS < cfg.min_effective_rr_after_entry_gap * eff_stop:
+        return "ENTRY_GAP_ERODED_REWARD_RISK"
+
+    if cfg.sizing_basis == "causal_decision_conservative" and decision_close > 0.0:
+        planned_stop = (decision_close - prop.stop_price) if side == 1 else (prop.stop_price - decision_close)
+        sizing_price = max(decision_close, fill_p)
+        sizing_stop_dist = max(planned_stop, eff_stop)
+        if sizing_stop_dist <= 0.0:
+            return "INSUFFICIENT_SIZE_FOR_LIMITS"
+        max_by_notional = math.floor(cfg.max_notional_usd / sizing_price)
+        max_by_risk = math.floor(cfg.max_stop_risk_usd / sizing_stop_dist)
+    else:
+        max_by_notional = math.floor(cfg.max_notional_usd / fill_p)
+        max_by_risk = math.floor(cfg.max_stop_risk_usd / eff_stop)
+
+    shares = min(max_by_notional, max_by_risk)
+    if shares <= 0:
+        return "INSUFFICIENT_SIZE_FOR_LIMITS"
+    return (fill_p, shares, eff_stop, shares * eff_stop)
 
 
 def _validate_proposal(
@@ -801,7 +1141,13 @@ def run_one_slot_replay(
     default_hold_bars = None if cfg.max_hold_minutes is None else max(1, cfg.max_hold_minutes // bar_min)
     cutoff_bars = max(1, cfg.no_new_entry_last_minutes // bar_min)
     trigger_cd_bars = max(1, cfg.trigger_cooldown_minutes // bar_min)
-    post_exit_cd_bars = max(1, cfg.post_exit_cooldown_minutes // bar_min)
+    post_exit_cd_bars = 0 if cfg.post_exit_cooldown_minutes == 0 else max(1, cfg.post_exit_cooldown_minutes // bar_min)
+    post_stop_cd_bars = (
+        None
+        if cfg.post_stop_cooldown_minutes is None
+        else (0 if cfg.post_stop_cooldown_minutes == 0 else max(1, cfg.post_stop_cooldown_minutes // bar_min))
+    )
+    excluded_sessions_set = set(cfg.exclude_sessions)
     allowed_set = set(cfg.allowed_symbols)
     stress_keys = [_bp_key(bp) for bp in cfg.stress_bps_per_side]
 
@@ -827,6 +1173,16 @@ def run_one_slot_replay(
 
     for t_idx, session_str in enumerate(panel.dates):
         max_bar_count = int(panel.max_bars[t_idx])
+        if session_str in excluded_sessions_set:
+            skipped_sessions.append(
+                {
+                    "session": session_str,
+                    "reason": "EXCLUDED_SESSION",
+                    "max_bars": max_bar_count,
+                    "full_bars": full_bars,
+                }
+            )
+            continue
         if cfg.skip_early_closes and max_bar_count < full_bars:
             skipped_sessions.append(
                 {
@@ -848,8 +1204,9 @@ def run_one_slot_replay(
         closed_trades: list[dict] = []
         last_trigger: dict[int, int] = {}
         last_exit: dict[int, int] = {}
+        last_stop_exit: dict[int, int] = {}
         filled_count: dict[int, int] = {}
-        pending_entry: tuple[SignalProposal, int] | None = None
+        pending_entry: tuple[SignalProposal, int, int, float] | None = None
         open_pos: _OpenPosition | None = None
         slot_state_unknown = False
 
@@ -865,6 +1222,7 @@ def run_one_slot_replay(
             _closed: list[dict] = closed_trades,
             _reasons: Counter[str] = reasons,
             _last_exit: dict[int, int] = last_exit,
+            _last_stop_exit: dict[int, int] = last_stop_exit,
         ) -> None:
             _closed.append(trade)
             _reasons[trade["exit_reason"]] += 1
@@ -872,13 +1230,16 @@ def run_one_slot_replay(
                 _reasons["REALIZED_LOSS_EXCEEDED_PLANNED_STOP"] += 1
             if exit_bar_idx is not None:
                 _last_exit[sym_idx] = exit_bar_idx
+                if trade["exit_reason"] in _STOP_EXIT_REASONS:
+                    _last_stop_exit[sym_idx] = exit_bar_idx
 
         for b_idx in range(max_bar_count):
-            was_occupied = open_pos is not None
+            was_occupied = open_pos is not None or pending_entry is not None
 
             if pending_entry is not None and pending_entry[1] == b_idx:
-                prop = pending_entry[0]
+                prop, _, dec_bar, dec_close = pending_entry
                 pending_entry = None
+                was_occupied = False
                 sym_idx = prop.symbol_index
                 open_p = float(day_ohlcvw[sym_idx, b_idx, 0])
                 high_p = float(day_ohlcvw[sym_idx, b_idx, 1])
@@ -888,72 +1249,68 @@ def run_one_slot_replay(
                 if not _is_valid_bar(open_p, high_p, low_p, close_p, vol):
                     reasons["MISSING_ENTRY_BAR"] += 1
                 else:
-                    gapped_past_stop = open_p <= prop.stop_price if prop.side == 1 else open_p >= prop.stop_price
-                    gapped_past_target = open_p >= prop.target_price if prop.side == 1 else open_p <= prop.target_price
-                    if gapped_past_stop:
-                        reasons["ENTRY_GAP_PAST_STOP"] += 1
-                    elif gapped_past_target:
-                        reasons["ENTRY_GAP_PAST_TARGET"] += 1
+                    resolved = _resolve_entry_fill(prop, dec_close, open_p, high_p, low_p, cfg)
+                    if isinstance(resolved, str):
+                        reasons[resolved] += 1
                     else:
-                        eff_stop = (open_p - prop.stop_price) if prop.side == 1 else (prop.stop_price - open_p)
-                        eff_target = (prop.target_price - open_p) if prop.side == 1 else (open_p - prop.target_price)
-                        if eff_target + _ROUND_EPS < cfg.min_effective_rr_after_entry_gap * eff_stop:
-                            reasons["ENTRY_GAP_ERODED_REWARD_RISK"] += 1
+                        fill_p, shares, eff_stop, planned_risk = resolved
+                        was_occupied = True
+                        filled_count[sym_idx] = filled_count.get(sym_idx, 0) + 1
+                        if cfg.override_proposal_max_hold:
+                            hold_bars = default_hold_bars
+                        elif default_hold_bars is None:
+                            hold_bars = prop.max_hold_bars
                         else:
-                            max_by_notional = math.floor(cfg.max_notional_usd / open_p)
-                            max_by_risk = math.floor(cfg.max_stop_risk_usd / eff_stop)
-                            shares = min(max_by_notional, max_by_risk)
-                            if shares <= 0:
-                                reasons["INSUFFICIENT_SIZE_FOR_LIMITS"] += 1
-                            else:
-                                was_occupied = True
-                                filled_count[sym_idx] = filled_count.get(sym_idx, 0) + 1
-                                if default_hold_bars is None:
-                                    deadline_bar = (
-                                        max_bar_count - 1
-                                        if prop.max_hold_bars is None
-                                        else min(b_idx + prop.max_hold_bars, max_bar_count - 1)
-                                    )
-                                else:
-                                    hold_bars = (
-                                        default_hold_bars
-                                        if prop.max_hold_bars is None
-                                        else min(default_hold_bars, prop.max_hold_bars)
-                                    )
-                                    deadline_bar = min(b_idx + hold_bars, max_bar_count - 1)
-                                pos = _OpenPosition(
-                                    proposal=prop,
-                                    symbol=panel.symbols[sym_idx],
-                                    entry_bar=b_idx,
-                                    entry_price=open_p,
-                                    shares=shares,
-                                    effective_stop_dist=eff_stop,
-                                    planned_stop_risk_usd=shares * eff_stop,
-                                    deadline_bar=deadline_bar,
-                                    active_stop_price=prop.stop_price,
-                                    peak_favorable_price=open_p,
+                            hold_bars = (
+                                default_hold_bars
+                                if prop.max_hold_bars is None
+                                else min(default_hold_bars, prop.max_hold_bars)
+                            )
+                        unclamped_deadline = max_bar_count - 1 if hold_bars is None else b_idx + hold_bars
+                        deadline_bar = min(unclamped_deadline, max_bar_count - 1)
+                        pos = _OpenPosition(
+                            proposal=prop,
+                            symbol=panel.symbols[sym_idx],
+                            entry_bar=b_idx,
+                            entry_price=fill_p,
+                            shares=shares,
+                            effective_stop_dist=eff_stop,
+                            planned_stop_risk_usd=planned_risk,
+                            deadline_bar=deadline_bar,
+                            active_stop_price=prop.stop_price,
+                            peak_favorable_price=fill_p,
+                            decision_bar=dec_bar,
+                            decision_close=dec_close,
+                            unclamped_deadline_bar=unclamped_deadline,
+                        )
+                        # Conservative entry bar: stop can trigger; favorable target cannot.
+                        entry_stop_hit = low_p <= prop.stop_price if prop.side == 1 else high_p >= prop.stop_price
+                        entry_target_hit = high_p >= prop.target_price if prop.side == 1 else low_p <= prop.target_price
+                        if entry_stop_hit:
+                            if cfg.protective_stop_limit_collar_bps is not None:
+                                sl_p = _compute_stop_limit_price(
+                                    prop.stop_price,
+                                    prop.side,
+                                    cfg.protective_stop_limit_collar_bps,
+                                    cfg.price_tick_size_usd,
                                 )
-                                # Conservative entry bar: stop can trigger; favorable target cannot.
-                                entry_stop_hit = (
-                                    low_p <= prop.stop_price if prop.side == 1 else high_p >= prop.stop_price
-                                )
-                                entry_target_hit = (
-                                    high_p >= prop.target_price if prop.side == 1 else low_p <= prop.target_price
-                                )
-                                if entry_stop_hit:
-                                    trade = _build_closed_trade(
-                                        session_str,
-                                        pos,
-                                        b_idx,
-                                        prop.stop_price,
-                                        "EXIT_ADVERSE_SAME_BAR_COLLISION" if entry_target_hit else "EXIT_STOP_LOSS",
-                                        entry_target_hit,
-                                        False,
-                                    )
-                                    record_closed(trade, b_idx, sym_idx)
-                                else:
-                                    _tighten_stop_causally(pos, high_p, low_p, close_p, cfg)
-                                    open_pos = pos
+                                if (prop.side == 1 and close_p < sl_p - _ROUND_EPS) or (
+                                    prop.side == -1 and close_p > sl_p + _ROUND_EPS
+                                ):
+                                    reasons["STOP_LIMIT_INTRABAR_CLOSE_BELOW_COLLAR"] += 1
+                            trade = _build_closed_trade(
+                                session_str,
+                                pos,
+                                b_idx,
+                                prop.stop_price,
+                                "EXIT_ADVERSE_SAME_BAR_COLLISION" if entry_target_hit else "EXIT_STOP_LOSS",
+                                entry_target_hit,
+                                False,
+                            )
+                            record_closed(trade, b_idx, sym_idx)
+                        else:
+                            _tighten_stop_causally(pos, high_p, low_p, close_p, cfg, reasons)
+                            open_pos = pos
             elif open_pos is not None:
                 sym_idx = open_pos.proposal.symbol_index
                 open_p = float(day_ohlcvw[sym_idx, b_idx, 0])
@@ -973,12 +1330,23 @@ def run_one_slot_replay(
                     # an exit fill or release the slot.
                     open_pos.resumed_after_missing_hold_bar = True
                 else:
-                    closed = _evaluate_exit_on_bar(session_str, open_pos, b_idx, max_bar_count, open_p, high_p, low_p)
+                    closed = _evaluate_exit_on_bar(
+                        session_str,
+                        open_pos,
+                        b_idx,
+                        max_bar_count,
+                        open_p,
+                        high_p,
+                        low_p,
+                        close_p=close_p,
+                        cfg=cfg,
+                        reasons=reasons,
+                    )
                     if closed is not None:
                         record_closed(closed, b_idx, sym_idx)
                         open_pos = None
                     else:
-                        _tighten_stop_causally(open_pos, high_p, low_p, close_p, cfg)
+                        _tighten_stop_causally(open_pos, high_p, low_p, close_p, cfg, reasons)
 
             if b_idx >= max_bar_count - 1:
                 continue
@@ -990,19 +1358,28 @@ def run_one_slot_replay(
             proposals.sort(key=lambda p: (-p.score, -p.tie_breaker, -p.dollar_volume, panel.symbols[p.symbol_index]))
 
             selected: SignalProposal | None = None
+            target_entry_bar = b_idx + 1 + cfg.entry_delay_bars
             for prop in proposals:
                 sym_idx = prop.symbol_index
                 if slot_state_unknown:
                     reasons["UNKNOWN_SLOT_OCCUPANCY_AFTER_HOLD_GAP"] += 1
                     continue
-                if b_idx + 1 >= no_new_entry_from_bar:
+                if target_entry_bar >= no_new_entry_from_bar or target_entry_bar >= max_bar_count:
                     reasons["LAST_HOUR_NO_NEW_ENTRY"] += 1
                     continue
                 if sym_idx in last_trigger and b_idx - last_trigger[sym_idx] < trigger_cd_bars:
                     reasons["RECENT_TRIGGER_COOLDOWN"] += 1
                     continue
-                if sym_idx in last_exit and b_idx - last_exit[sym_idx] < post_exit_cd_bars:
+                if post_exit_cd_bars > 0 and sym_idx in last_exit and b_idx - last_exit[sym_idx] < post_exit_cd_bars:
                     reasons["POST_EXIT_SYMBOL_COOLDOWN"] += 1
+                    continue
+                if (
+                    post_stop_cd_bars is not None
+                    and post_stop_cd_bars > 0
+                    and sym_idx in last_stop_exit
+                    and b_idx - last_stop_exit[sym_idx] < post_stop_cd_bars
+                ):
+                    reasons["POST_STOP_SYMBOL_COOLDOWN"] += 1
                     continue
                 if filled_count.get(sym_idx, 0) >= cfg.max_trades_per_symbol_per_session:
                     reasons["MAX_SYMBOL_TRADES_PER_SESSION"] += 1
@@ -1020,7 +1397,8 @@ def run_one_slot_replay(
                 selected = prop
 
             if selected is not None:
-                pending_entry = (selected, b_idx + 1)
+                dec_close = float(day_ohlcvw[selected.symbol_index, b_idx, 3])
+                pending_entry = (selected, target_entry_bar, b_idx, dec_close)
 
         if open_pos is not None:
             if open_pos.resumed_after_missing_hold_bar:
@@ -1030,6 +1408,17 @@ def run_one_slot_replay(
                         f"for open {open_pos.symbol} position (exit and slot occupancy unobservable after gap)"
                     )
                 unpriced_reason = "UNPRICED_MISSING_HOLD_BAR"
+            elif (
+                cfg.truncated_window_panel
+                and not slot_state_unknown
+                and open_pos.unclamped_deadline_bar > max_bar_count - 1
+            ):
+                if cfg.strict_unpriced_exit:
+                    raise ValueError(
+                        f"Truncated session {session_str}: {open_pos.symbol} hold exceeds "
+                        f"panel max_bars={max_bar_count}"
+                    )
+                unpriced_reason = "UNPRICED_TRUNCATED_PANEL_COVERAGE"
             else:
                 if cfg.strict_unpriced_exit:
                     raise ValueError(
