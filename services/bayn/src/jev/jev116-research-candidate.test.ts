@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
@@ -23,6 +23,8 @@ import {
   checkRegimeOrderStability,
   evaluateJev116CandidateProposals,
   jev116ResearchCandidatePolicy,
+  proposalEconomicIdentityHash,
+  resolveAdditiveStage1Recovery,
   resolveFundedChartAssessmentsFromBoxes,
   rewardToRiskBucket,
   selectJev116CandidateEntries,
@@ -601,7 +603,7 @@ describe('Jev 1.16 research candidate', () => {
 
   test('offline benchmark compares Stage-2 under identical probability assumptions with explicit modeling labels', () => {
     const report = runJev116CandidateBenchmark()
-    expect(report.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v2')
+    expect(report.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v3')
     expect(report.mode).toBe('BENCHMARK_SYNTHETIC_CONTROL_VS_CANDIDATE')
     expect(report.executionAuthority).toBe('none')
     expect(report.labeledGroundTruth).toBe('SYNTHETIC_FIXTURE_LABELS_ONLY')
@@ -720,11 +722,46 @@ describe('Jev 1.16 research candidate', () => {
         visualResponseHash: hash(v49BoxResp),
       }
 
-      // 1) Compact JSON array replay
+      // 1) Compact JSON array replay across 2 cuts (1 empty-recovered, 1 baseline-funded altered, 1 baseline-funded identical, 1 empty)
+      const secondCutEndAt = '2026-12-18T16:01:00.000Z'
+      const alteredBars = make60Bars({
+        20: [99.9, 100.05, 99.45, 99.95], // funded support
+        38: [100.01, 100.8, 99.98, 100.05], // funded lower peak (baseline <= picks this!)
+        39: [100.01, 101.6, 99.98, 100.1], // higher peak (replacement > picks this -> alters target!)
+        59: [99.96, 100.06, 99.94, 100.01],
+      })
+      const alteredChartSource = { symbol: 'MSFT', windowEndAt: secondCutEndAt, bars: alteredBars }
+      const alteredChart = Result.getOrThrow(makeNativeChartEvidence(alteredChartSource))
+      const alteredPrepared = Result.getOrThrow(
+        buildChartJevRequest({ chart: alteredChart, protocol: v49Protocol, funding }),
+      )
+      const alteredResp = stage1Response(
+        {
+          supportPresent: 0.92,
+          supportBox: boxFor(alteredChart, 20, 20),
+          resistancePresent: 0.95,
+          resistanceBox: boxFor(alteredChart, 38, 39),
+          basePresent: 0.1,
+          baseBox: boxFor(alteredChart, 10, 12),
+        },
+        retainedJevModelV49,
+      )
+      const alteredReceipt = {
+        receiptId: 'v49-altered-1',
+        chartSource: alteredChartSource,
+        funding,
+        boxResponse: alteredResp,
+        protocolVersion: 'bayn.jev.protocol.v49',
+        macro: neutralMacro,
+        visualRequestHash: alteredPrepared.requestHash,
+        visualResponseHash: hash(alteredResp),
+      }
+
       const compactJsonPath = join(dir, 'compact.json')
-      writeFileSync(compactJsonPath, JSON.stringify([compactReceipt]))
-      const jsonReport = runJev116CandidateBenchmark(compactJsonPath)
-      expect(jsonReport.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v2')
+      const exportedPath = join(dir, 'recovered.ndjson')
+      writeFileSync(compactJsonPath, JSON.stringify([compactReceipt, alteredReceipt]))
+      const jsonReport = runJev116CandidateBenchmark(compactJsonPath, { exportRecoveredPath: exportedPath })
+      expect(jsonReport.schemaVersion).toBe('bayn.jev116-candidate-benchmark.v3')
       expect(jsonReport.mode).toBe('OFFLINE_UNLABELED_STAGE1_BOX_REPLAY')
       expect(jsonReport.researchOnly).toBe(true)
       expect(jsonReport.executionAuthority).toBe('none')
@@ -733,18 +770,64 @@ describe('Jev 1.16 research candidate', () => {
         expect(jsonReport.modelRelabelingPerformed).toBe(false)
         expect(jsonReport.liveModelCallsMade).toBe(0)
         expect(jsonReport.labeledGroundTruth).toBe('NONE_UNLABELED_INPUT')
-        expect(jsonReport.stage1.totalInputRows).toBe(1)
-        expect(jsonReport.stage1.replayedBoxReceipts).toBe(1)
-        expect(jsonReport.stage1.protocolVersionsObserved).toEqual({ 'bayn.jev.protocol.v49': 1 })
-        expect(jsonReport.stage1.sourceModelsObserved).toEqual({ 'jev-1.14.0': 1 })
+        expect(jsonReport.stage1.totalInputRows).toBe(2)
+        expect(jsonReport.stage1.replayedBoxReceipts).toBe(2)
+        expect(jsonReport.stage1.protocolVersionsObserved).toEqual({ 'bayn.jev.protocol.v49': 2 })
+        expect(jsonReport.stage1.sourceModelsObserved).toEqual({ 'jev-1.14.0': 2 })
         expect(jsonReport.stage1.hashBindingsVerified).toEqual({
-          requestHashChecksPassed: 1,
-          responseHashChecksPassed: 1,
+          requestHashChecksPassed: 2,
+          responseHashChecksPassed: 2,
         })
-        expect(jsonReport.stage1.baseline.totalProposals).toBe(0)
-        expect(jsonReport.stage1.candidateDeterministicAnchor.totalProposals).toBe(1)
-        expect(jsonReport.stage1.candidateDeterministicAnchor.recoveredAnchors.resistance).toBe(1)
-        expect(jsonReport.stage1.delta.totalProposals).toBe(1)
+        expect(jsonReport.stage1.baseline.totalProposals).toBe(1)
+
+        // Replacement control alters the existing MSFT row AND recovers AAPL.
+        expect(jsonReport.stage1.replacementControl.totalProposals).toBe(2)
+        expect(jsonReport.stage1.replacementControl.receiptDecomposition.genuinelyNewRowRecovered).toBe(1)
+        expect(jsonReport.stage1.replacementControl.receiptDecomposition.existingRowAlteredOrDropped).toBe(1)
+        expect(jsonReport.stage1.replacementControl.proposalDecomposition.alteredOriginalProposals).toBe(1)
+        expect(jsonReport.stage1.replacementControl.proposalDecomposition.unchangedExactProposalId).toBe(0)
+        expect(jsonReport.stage1.decisionBudgetAnalysis.replacementControl.reusedBaselineStage2Calls).toBe(0)
+        expect(jsonReport.stage1.decisionBudgetAnalysis.replacementControl.freshStage2CallsRequired).toBe(2)
+
+        // Additive arm preserves MSFT byte-for-byte (reusing its baseline Stage-2 judgment) and recovers AAPL.
+        expect(jsonReport.stage1.additiveArm.policy).toBe('ADDITIVE_EMPTY_BASELINE_ONLY')
+        expect(jsonReport.stage1.additiveArm.totalProposals).toBe(2)
+        expect(jsonReport.stage1.additiveArm.receiptDecomposition.genuinelyNewRowRecovered).toBe(1)
+        expect(jsonReport.stage1.additiveArm.receiptDecomposition.noChangeIdenticalRow).toBe(1)
+        expect(jsonReport.stage1.additiveArm.receiptDecomposition.existingRowAlteredOrDropped).toBe(0)
+        expect(jsonReport.stage1.additiveArm.receiptDecomposition.sameEconomicsDifferentProposalId).toBe(0)
+        expect(jsonReport.stage1.additiveArm.proposalDecomposition.unchangedExactProposalId).toBe(1)
+        expect(jsonReport.stage1.additiveArm.proposalDecomposition.alteredOriginalProposals).toBe(0)
+        expect(jsonReport.stage1.additiveArm.proposalDecomposition.droppedOriginalProposals).toBe(0)
+        expect(jsonReport.stage1.additiveArm.proposalDecomposition.addedOnEmptyBaselineRows).toBe(1)
+        expect(jsonReport.stage1.additiveArm.byRecoveryMechanismOnEmptyBaseline.RESISTANCE_ONLY).toBe(1)
+
+        // Decision-budget metrics across the 2 distinct windowEndAt cuts.
+        const budget = jsonReport.stage1.decisionBudgetAnalysis
+        expect(budget.budgetLimits.totalCutsObserved).toBe(2)
+        expect(budget.budgetLimits.maxSymbolsPerCutObserved).toBe(1)
+        expect(budget.baseline.totalStage2CallsRequired).toBe(1)
+        expect(budget.additiveArm.totalStage2CallsRequired).toBe(2)
+        expect(budget.additiveArm.reusedBaselineStage2Calls).toBe(1)
+        expect(budget.additiveArm.freshStage2CallsRequired).toBe(1)
+        expect(budget.additiveArm.incrementalFreshStage2Calls).toBe(1)
+        expect(budget.additiveArm.stage2CallMultiplierVsBaseline).toBe(2)
+        expect(budget.additiveArm.within32QuestionLimit).toBe(true)
+        expect(budget.additiveArm.within128KbLimit).toBe(true)
+
+        // Exported NDJSON contains ONLY the genuinely new empty-baseline AAPL proposal, never MSFT.
+        expect(jsonReport.stage1.exportedRecoveredProposalsCount).toBe(1)
+        const exportedLines = readFileSync(exportedPath, 'utf8').trim().split('\n')
+        expect(exportedLines).toHaveLength(1)
+        const exportedRow = JSON.parse(exportedLines[0]!) as Record<string, unknown>
+        expect(exportedRow['symbol']).toBe('AAPL')
+        expect(exportedRow['receiptId']).toBe('v49-compact-1')
+        expect(exportedRow['sourceModel']).toBe('jev-1.14.0')
+        expect(exportedRow['requiresFreshStage2Inference']).toBe(true)
+        expect(exportedRow['recoveryMechanism']).toBe('RESISTANCE_ONLY')
+        expect(typeof exportedRow['economicIdentityHash']).toBe('string')
+        expect(typeof exportedRow['proposalId']).toBe('string')
+
         // Fabricated ground-truth label fields MUST NOT exist on unlabeled replay output.
         for (const forbidden of [
           'positiveScenarios',
@@ -756,6 +839,11 @@ describe('Jev 1.16 research candidate', () => {
           expect(forbidden in jsonReport.stage1).toBe(false)
         }
       }
+
+      // --export-recovered without --input must fail closed.
+      expect(() => runJev116CandidateBenchmark(undefined, { exportRecoveredPath: exportedPath })).toThrow(
+        '--export-recovered requires --input',
+      )
 
       // 2) Compact NDJSON replay
       const ndjsonPath = join(dir, 'compact.ndjson')
@@ -820,5 +908,182 @@ describe('Jev 1.16 research candidate', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('resolveAdditiveStage1Recovery decomposes all 5 receipt classes and preserves original funded rows byte-for-byte', () => {
+    const v49Protocol = Result.getOrThrow(decodeJevProtocol(v49))
+    const funding = {
+      bidMicros: '100000000',
+      askMicros: '100020000',
+      capitalMicros: '92773000000',
+      cryptoFeeTier: null,
+      displayedBidQuantityAtoms: '500000000000',
+    }
+
+    // 1) NO_CHANGE_EMPTY
+    const flatChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars: make60Bars({}) }))
+    const flatPrep = Result.getOrThrow(buildChartJevRequest({ chart: flatChart, protocol: v49Protocol, funding }))
+    const emptyOut = Result.getOrThrow(
+      resolveAdditiveStage1Recovery(
+        { chart: flatChart, protocol: v49Protocol, funding, macro: neutralMacro },
+        flatPrep,
+        stage1Response(
+          {
+            supportPresent: 0.1,
+            supportBox: boxFor(flatChart, 20, 20),
+            resistancePresent: 0.1,
+            resistanceBox: boxFor(flatChart, 39, 39),
+            basePresent: 0.1,
+            baseBox: boxFor(flatChart, 10, 12),
+          },
+          retainedJevModelV49,
+        ),
+      ),
+    )
+    expect(emptyOut.replacementControl.comparison.receiptClass).toBe('NO_CHANGE_EMPTY')
+    expect(emptyOut.additiveArm.comparison.receiptClass).toBe('NO_CHANGE_EMPTY')
+    expect(emptyOut.additiveArm.comparison.requiresFreshStage2Inference).toBe(false)
+
+    // 2) NO_CHANGE_IDENTICAL_ROW
+    const cleanBars = make60Bars({
+      20: [99.9, 100.05, 99.45, 99.95],
+      39: [100.01, 101.05, 99.98, 100.08],
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const cleanChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars: cleanBars }))
+    const cleanPrep = Result.getOrThrow(buildChartJevRequest({ chart: cleanChart, protocol: v49Protocol, funding }))
+    const identicalOut = Result.getOrThrow(
+      resolveAdditiveStage1Recovery(
+        { chart: cleanChart, protocol: v49Protocol, funding, macro: neutralMacro },
+        cleanPrep,
+        stage1Response(
+          {
+            supportPresent: 0.92,
+            supportBox: boxFor(cleanChart, 20, 20),
+            resistancePresent: 0.95,
+            resistanceBox: boxFor(cleanChart, 39, 39),
+            basePresent: 0.1,
+            baseBox: boxFor(cleanChart, 10, 12),
+          },
+          retainedJevModelV49,
+        ),
+      ),
+    )
+    expect(identicalOut.baseline.proposals).toHaveLength(1)
+    expect(identicalOut.replacementControl.comparison.receiptClass).toBe('NO_CHANGE_IDENTICAL_ROW')
+    expect(identicalOut.additiveArm.comparison.receiptClass).toBe('NO_CHANGE_IDENTICAL_ROW')
+    expect(identicalOut.additiveArm.comparison.reusesBaselineStage2Judgment).toBe(true)
+    expect(identicalOut.additiveArm.proposals[0]?.proposalId).toBe(identicalOut.baseline.proposals[0]?.proposalId)
+
+    // 3) SAME_ECONOMICS_CHANGED_PROPOSAL_ID (replacement recovers base window that alters chartAssessmentsHash without changing SUPPORT_RECOVERY economics, AND may add BASE_BREAKOUT)
+    const siblingBars = make60Bars({
+      20: [99.9, 100.05, 99.45, 99.95],
+      39: [100.01, 101.05, 99.98, 100.08],
+      55: [99.75, 99.98, 99.15, 99.8],
+      56: [99.8, 99.96, 99.18, 99.82],
+      57: [99.82, 99.98, 99.2, 99.84],
+      58: [99.84, 99.97, 99.19, 99.86],
+      59: [99.95, 100.12, 99.93, 100.08],
+    })
+    const siblingChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'NVDA', windowEndAt, bars: siblingBars }))
+    const siblingPrep = Result.getOrThrow(buildChartJevRequest({ chart: siblingChart, protocol: v49Protocol, funding }))
+    const siblingOut = Result.getOrThrow(
+      resolveAdditiveStage1Recovery(
+        { chart: siblingChart, protocol: v49Protocol, funding, macro: neutralMacro },
+        siblingPrep,
+        stage1Response(
+          {
+            supportPresent: 0.92,
+            supportBox: boxFor(siblingChart, 20, 20),
+            resistancePresent: 0.95,
+            resistanceBox: boxFor(siblingChart, 39, 39),
+            basePresent: 0.94,
+            baseBox: boxFor(siblingChart, 55, 59),
+          },
+          retainedJevModelV49,
+        ),
+      ),
+    )
+    expect(siblingOut.baseline.proposals).toHaveLength(1)
+    const baseProp = siblingOut.baseline.proposals[0]!
+    const repMatch = siblingOut.replacementControl.proposals.find((p) => p.source.setup === baseProp.source.setup)!
+    expect(repMatch.proposalId).not.toBe(baseProp.proposalId)
+    expect(Result.getOrThrow(proposalEconomicIdentityHash(repMatch))).toBe(
+      Result.getOrThrow(proposalEconomicIdentityHash(baseProp)),
+    )
+    expect(siblingOut.replacementControl.comparison.unchangedEconomicPlanChangedProposalId).toBe(1)
+    expect(siblingOut.replacementControl.comparison.reusesBaselineStage2Judgment).toBe(false)
+    expect(siblingOut.additiveArm.comparison.receiptClass).toBe('NO_CHANGE_IDENTICAL_ROW')
+    expect(siblingOut.additiveArm.comparison.unchangedExactProposalId).toBe(1)
+    expect(siblingOut.additiveArm.comparison.reusesBaselineStage2Judgment).toBe(true)
+    expect(siblingOut.additiveArm.proposals[0]?.proposalId).toBe(baseProp.proposalId)
+    expect(siblingOut.additiveArm.sameRowMissingSetupCandidatesExcluded).toBeGreaterThanOrEqual(1)
+
+    // 4) EXISTING_ROW_ALTERED_OR_DROPPED (baseline funded on shoulder, replacement switches target to higher peak)
+    const altBars = make60Bars({
+      20: [99.9, 100.05, 99.45, 99.95],
+      38: [100.01, 100.8, 99.98, 100.05],
+      39: [100.01, 101.6, 99.98, 100.1],
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const altChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'MSFT', windowEndAt, bars: altBars }))
+    const altPrep = Result.getOrThrow(buildChartJevRequest({ chart: altChart, protocol: v49Protocol, funding }))
+    const altOut = Result.getOrThrow(
+      resolveAdditiveStage1Recovery(
+        { chart: altChart, protocol: v49Protocol, funding, macro: neutralMacro },
+        altPrep,
+        stage1Response(
+          {
+            supportPresent: 0.92,
+            supportBox: boxFor(altChart, 20, 20),
+            resistancePresent: 0.95,
+            resistanceBox: boxFor(altChart, 38, 39),
+            basePresent: 0.1,
+            baseBox: boxFor(altChart, 10, 12),
+          },
+          retainedJevModelV49,
+        ),
+      ),
+    )
+    expect(altOut.replacementControl.comparison.receiptClass).toBe('EXISTING_ROW_ALTERED_OR_DROPPED')
+    expect(altOut.replacementControl.comparison.alteredOriginalProposals).toBe(1)
+    expect(altOut.additiveArm.comparison.receiptClass).toBe('NO_CHANGE_IDENTICAL_ROW')
+    expect(altOut.additiveArm.comparison.unchangedExactProposalId).toBe(1)
+    expect(altOut.additiveArm.comparison.reusesBaselineStage2Judgment).toBe(true)
+    expect(altOut.additiveArm.proposals).toEqual(altOut.baseline.proposals)
+
+    // 5) GENUINELY_NEW_ROW_RECOVERED
+    const newBars = make60Bars({
+      20: [99.9, 100.05, 99.45, 99.95],
+      38: [100.02, 100.04, 99.98, 100.01],
+      39: [100.01, 101.05, 99.98, 100.08],
+      59: [99.96, 100.06, 99.94, 100.01],
+    })
+    const newChart = Result.getOrThrow(makeNativeChartEvidence({ symbol: 'AAPL', windowEndAt, bars: newBars }))
+    const newPrep = Result.getOrThrow(buildChartJevRequest({ chart: newChart, protocol: v49Protocol, funding }))
+    const newOut = Result.getOrThrow(
+      resolveAdditiveStage1Recovery(
+        { chart: newChart, protocol: v49Protocol, funding, macro: neutralMacro },
+        newPrep,
+        stage1Response(
+          {
+            supportPresent: 0.92,
+            supportBox: boxFor(newChart, 20, 20),
+            resistancePresent: 0.95,
+            resistanceBox: boxFor(newChart, 38, 39),
+            basePresent: 0.1,
+            baseBox: boxFor(newChart, 10, 12),
+          },
+          retainedJevModelV49,
+        ),
+      ),
+    )
+    expect(newOut.baseline.proposals).toHaveLength(0)
+    expect(newOut.replacementControl.comparison.receiptClass).toBe('GENUINELY_NEW_ROW_RECOVERED')
+    expect(newOut.additiveArm.comparison.receiptClass).toBe('GENUINELY_NEW_ROW_RECOVERED')
+    expect(newOut.additiveArm.comparison.addedOnEmptyBaselineRows).toBe(1)
+    expect(newOut.additiveArm.comparison.recoveryMechanism).toBe('RESISTANCE_ONLY')
+    expect(newOut.additiveArm.comparison.requiresFreshStage2Inference).toBe(true)
+    expect(newOut.additiveArm.comparison.reusesBaselineStage2Judgment).toBe(false)
   })
 })

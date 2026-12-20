@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { constants, zstdCompressSync } from 'node:zlib'
 import { Result, Schema } from 'effect'
 
@@ -26,15 +26,20 @@ import {
   checkRegimeOrderStability,
   evaluateJev116CandidateProposals,
   jev116ResearchCandidatePolicy,
+  proposalEconomicIdentityHash,
+  resolveAdditiveStage1Recovery,
   resolveFundedChartAssessmentsFromBoxes,
   selectJev116CandidateEntries,
   speculativeContinuationQuestionName,
+  type Stage1ArmComparison,
 } from '@/src/jev/jev116-research-candidate'
 import {
+  isShortEntryProposal,
   nativeModeledGainMicros,
   nativeModeledLossMicros,
   type NativeEntryProposal,
 } from '@/src/jev/native-entry-proposal'
+import { ShortEntrySetup } from '@/src/jev/short-entry'
 import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
@@ -469,7 +474,261 @@ const incrementCounter = (counts: Record<string, number>, key: string) => {
   counts[key] = (counts[key] ?? 0) + 1
 }
 
-const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
+const nearestRankP95 = (values: readonly number[]): number => {
+  if (values.length === 0) return 0
+  const sorted = values.toSorted((a, b) => a - b)
+  const index = Math.max(0, Math.ceil(sorted.length * 0.95) - 1)
+  return sorted[index] ?? 0
+}
+
+interface ArmDecompositionAccumulator {
+  totalProposals: number
+  receiptsWithProposal: number
+  receiptDecomposition: {
+    noChangeEmpty: number
+    noChangeIdenticalRow: number
+    sameEconomicsDifferentProposalId: number
+    genuinelyNewRowRecovered: number
+    existingRowAlteredOrDropped: number
+  }
+  proposalDecomposition: {
+    baselineTotalProposals: number
+    armTotalProposals: number
+    unchangedExactProposalId: number
+    unchangedEconomicPlanChangedProposalId: number
+    alteredOriginalProposals: number
+    droppedOriginalProposals: number
+    addedOnEmptyBaselineRows: number
+    addedOnExistingFundedRows: number
+  }
+  bySetupRecoveredOnEmptyBaseline: Record<string, number>
+  byRecoveryMechanismOnEmptyBaseline: {
+    RESISTANCE_ONLY: number
+    BASE_ONLY: number
+    SUPPORT_ONLY: number
+    MULTIPLE: number
+  }
+  recoveredEmptyBaselineProposalsWithRrGe5000Bps: number
+  sameRowMissingSetupCandidatesExcluded: number
+  stage2CallsByCut: Map<string, number>
+  incrementalFreshStage2CallsByCut: Map<string, number>
+  totalStage2CallsRequired: number
+  reusedBaselineStage2Calls: number
+  freshStage2CallsRequired: number
+  incrementalFreshStage2Calls: number
+  stage2SerializedCalls: number
+  stage2SkippedNonCompositeProposals: number
+  stage2TotalQuestions: number
+  stage2MaxQuestionsPerCall: number
+  stage2JsonBytesSum: number
+  stage2ZstdBytesSum: number
+  stage2MaxJsonBytes: number
+}
+
+const makeArmAccumulator = (): ArmDecompositionAccumulator => ({
+  totalProposals: 0,
+  receiptsWithProposal: 0,
+  receiptDecomposition: {
+    noChangeEmpty: 0,
+    noChangeIdenticalRow: 0,
+    sameEconomicsDifferentProposalId: 0,
+    genuinelyNewRowRecovered: 0,
+    existingRowAlteredOrDropped: 0,
+  },
+  proposalDecomposition: {
+    baselineTotalProposals: 0,
+    armTotalProposals: 0,
+    unchangedExactProposalId: 0,
+    unchangedEconomicPlanChangedProposalId: 0,
+    alteredOriginalProposals: 0,
+    droppedOriginalProposals: 0,
+    addedOnEmptyBaselineRows: 0,
+    addedOnExistingFundedRows: 0,
+  },
+  bySetupRecoveredOnEmptyBaseline: {
+    SUPPORT_RECOVERY: 0,
+    BASE_BREAKOUT: 0,
+    RESISTANCE_REJECTION: 0,
+    BASE_BREAKDOWN: 0,
+  },
+  byRecoveryMechanismOnEmptyBaseline: {
+    RESISTANCE_ONLY: 0,
+    BASE_ONLY: 0,
+    SUPPORT_ONLY: 0,
+    MULTIPLE: 0,
+  },
+  recoveredEmptyBaselineProposalsWithRrGe5000Bps: 0,
+  sameRowMissingSetupCandidatesExcluded: 0,
+  stage2CallsByCut: new Map<string, number>(),
+  incrementalFreshStage2CallsByCut: new Map<string, number>(),
+  totalStage2CallsRequired: 0,
+  reusedBaselineStage2Calls: 0,
+  freshStage2CallsRequired: 0,
+  incrementalFreshStage2Calls: 0,
+  stage2SerializedCalls: 0,
+  stage2SkippedNonCompositeProposals: 0,
+  stage2TotalQuestions: 0,
+  stage2MaxQuestionsPerCall: 0,
+  stage2JsonBytesSum: 0,
+  stage2ZstdBytesSum: 0,
+  stage2MaxJsonBytes: 0,
+})
+
+const recordStage2PayloadSize = (
+  acc: ArmDecompositionAccumulator,
+  input: {
+    readonly model: JevResponse['model']
+    readonly chart: NativeChartEvidence
+    readonly assessments: Parameters<typeof makeCompositeEntryJudgmentRequest>[0]['assessments']
+    readonly proposals: readonly NativeEntryProposal[]
+    readonly funding: Parameters<typeof makeCompositeEntryJudgmentRequest>[0]['funding']
+    readonly macro: MacroContext
+  },
+) => {
+  const compositeProposals = input.proposals.filter((p) => p.source.setup !== ShortEntrySetup.BaseBreakdown)
+  acc.stage2SkippedNonCompositeProposals += input.proposals.length - compositeProposals.length
+  if (compositeProposals.length === 0) return
+  const preparedEntry = Result.getOrThrow(
+    makeCompositeEntryJudgmentRequest({
+      model: input.model,
+      chart: input.chart,
+      assessments: input.assessments,
+      proposals: compositeProposals,
+      funding: input.funding,
+      macro: input.macro,
+      expectedBarCount: input.chart.barCount,
+    }),
+  )
+  if (preparedEntry === null) return
+  const jsonBytes = Buffer.byteLength(preparedEntry.body)
+  const compressedBytes = zstdBytes(preparedEntry.body)
+  const questionCount = Object.keys(preparedEntry.request.questions).length
+  acc.stage2SerializedCalls++
+  acc.stage2TotalQuestions += questionCount
+  if (questionCount > acc.stage2MaxQuestionsPerCall) acc.stage2MaxQuestionsPerCall = questionCount
+  acc.stage2JsonBytesSum += jsonBytes
+  acc.stage2ZstdBytesSum += compressedBytes
+  if (jsonBytes > acc.stage2MaxJsonBytes) acc.stage2MaxJsonBytes = jsonBytes
+}
+
+const recordArmComparison = (
+  acc: ArmDecompositionAccumulator,
+  baselineProposals: readonly NativeEntryProposal[],
+  armProposals: readonly NativeEntryProposal[],
+  comparison: Stage1ArmComparison,
+  windowEndAt: string,
+  sameRowMissingSetupCandidatesExcluded = 0,
+) => {
+  acc.totalProposals += armProposals.length
+  if (armProposals.length > 0) acc.receiptsWithProposal++
+  acc.sameRowMissingSetupCandidatesExcluded += sameRowMissingSetupCandidatesExcluded
+
+  switch (comparison.receiptClass) {
+    case 'NO_CHANGE_EMPTY':
+      acc.receiptDecomposition.noChangeEmpty++
+      break
+    case 'NO_CHANGE_IDENTICAL_ROW':
+      acc.receiptDecomposition.noChangeIdenticalRow++
+      break
+    case 'SAME_ECONOMICS_CHANGED_PROPOSAL_ID':
+      acc.receiptDecomposition.sameEconomicsDifferentProposalId++
+      break
+    case 'GENUINELY_NEW_ROW_RECOVERED':
+      acc.receiptDecomposition.genuinelyNewRowRecovered++
+      if (comparison.recoveryMechanism !== 'NONE') {
+        acc.byRecoveryMechanismOnEmptyBaseline[comparison.recoveryMechanism]++
+      }
+      for (const p of armProposals) {
+        incrementCounter(acc.bySetupRecoveredOnEmptyBaseline, p.source.setup)
+        const gain = nativeModeledGainMicros(p)
+        const loss = nativeModeledLossMicros(p)
+        if (loss > 0n && gain * 10_000n >= loss * 5_000n) {
+          acc.recoveredEmptyBaselineProposalsWithRrGe5000Bps++
+        }
+      }
+      break
+    case 'EXISTING_ROW_ALTERED_OR_DROPPED':
+      acc.receiptDecomposition.existingRowAlteredOrDropped++
+      break
+  }
+
+  acc.proposalDecomposition.baselineTotalProposals += baselineProposals.length
+  acc.proposalDecomposition.armTotalProposals += armProposals.length
+  acc.proposalDecomposition.unchangedExactProposalId += comparison.unchangedExactProposalId
+  acc.proposalDecomposition.unchangedEconomicPlanChangedProposalId += comparison.unchangedEconomicPlanChangedProposalId
+  acc.proposalDecomposition.alteredOriginalProposals += comparison.alteredOriginalProposals
+  acc.proposalDecomposition.droppedOriginalProposals += comparison.droppedOriginalProposals
+  acc.proposalDecomposition.addedOnEmptyBaselineRows += comparison.addedOnEmptyBaselineRows
+  acc.proposalDecomposition.addedOnExistingFundedRows += comparison.addedOnExistingFundedRows
+
+  if (armProposals.length > 0) {
+    acc.totalStage2CallsRequired++
+    acc.stage2CallsByCut.set(windowEndAt, (acc.stage2CallsByCut.get(windowEndAt) ?? 0) + 1)
+    if (comparison.reusesBaselineStage2Judgment) {
+      acc.reusedBaselineStage2Calls++
+    }
+    if (comparison.requiresFreshStage2Inference) {
+      acc.freshStage2CallsRequired++
+      acc.incrementalFreshStage2Calls++
+      acc.incrementalFreshStage2CallsByCut.set(
+        windowEndAt,
+        (acc.incrementalFreshStage2CallsByCut.get(windowEndAt) ?? 0) + 1,
+      )
+    }
+  }
+}
+
+const summarizeArmAccumulator = (acc: ArmDecompositionAccumulator, includeExcludedCount: boolean) => ({
+  totalProposals: acc.totalProposals,
+  receiptsWithProposal: acc.receiptsWithProposal,
+  receiptDecomposition: acc.receiptDecomposition,
+  proposalDecomposition: {
+    ...acc.proposalDecomposition,
+    totalOriginalEconomicPlansPreserved:
+      acc.proposalDecomposition.unchangedExactProposalId +
+      acc.proposalDecomposition.unchangedEconomicPlanChangedProposalId,
+  },
+  bySetupRecoveredOnEmptyBaseline: acc.bySetupRecoveredOnEmptyBaseline,
+  byRecoveryMechanismOnEmptyBaseline: acc.byRecoveryMechanismOnEmptyBaseline,
+  recoveredEmptyBaselineProposalsWithRrGe5000Bps: acc.recoveredEmptyBaselineProposalsWithRrGe5000Bps,
+  ...(includeExcludedCount ? { sameRowMissingSetupCandidatesExcluded: acc.sameRowMissingSetupCandidatesExcluded } : {}),
+})
+
+const summarizeArmStage2Budget = (acc: ArmDecompositionAccumulator, baselineStage2Calls: number) => {
+  const cutCounts = [...acc.stage2CallsByCut.values()]
+  const activeCuts = cutCounts.length
+  const totalCalls = acc.totalStage2CallsRequired
+  return {
+    totalStage2CallsRequired: totalCalls,
+    reusedBaselineStage2Calls: acc.reusedBaselineStage2Calls,
+    freshStage2CallsRequired: acc.freshStage2CallsRequired,
+    incrementalFreshStage2Calls: acc.incrementalFreshStage2Calls,
+    stage2CallMultiplierVsBaseline:
+      baselineStage2Calls > 0 ? Number((totalCalls / baselineStage2Calls).toFixed(4)) : null,
+    cutsWithStage2: activeCuts,
+    cutsWithIncrementalStage2: acc.incrementalFreshStage2CallsByCut.size,
+    meanStage2CallsPerActiveCut: activeCuts > 0 ? Number((totalCalls / activeCuts).toFixed(4)) : 0,
+    p95Stage2CallsPerActiveCut: nearestRankP95(cutCounts),
+    maxStage2CallsInSingleCut: cutCounts.length > 0 ? Math.max(...cutCounts) : 0,
+    cutsExceeding4Stage2Calls: cutCounts.filter((c) => c > 4).length,
+    cutsExceeding6Stage2Calls: cutCounts.filter((c) => c > 6).length,
+    cutsExceeding8Stage2Calls: cutCounts.filter((c) => c > 8).length,
+    stage2SerializedCalls: acc.stage2SerializedCalls,
+    stage2SkippedNonCompositeProposals: acc.stage2SkippedNonCompositeProposals,
+    meanStage2QuestionsPerCall:
+      acc.stage2SerializedCalls > 0 ? Number((acc.stage2TotalQuestions / acc.stage2SerializedCalls).toFixed(2)) : 0,
+    maxStage2QuestionsPerCall: acc.stage2MaxQuestionsPerCall,
+    within32QuestionLimit: acc.stage2MaxQuestionsPerCall <= 32,
+    meanStage2JsonBytes:
+      acc.stage2SerializedCalls > 0 ? Math.round(acc.stage2JsonBytesSum / acc.stage2SerializedCalls) : 0,
+    meanStage2ZstdBytes:
+      acc.stage2SerializedCalls > 0 ? Math.round(acc.stage2ZstdBytesSum / acc.stage2SerializedCalls) : 0,
+    maxStage2JsonBytes: acc.stage2MaxJsonBytes,
+    within128KbLimit: acc.stage2MaxJsonBytes <= 128_000,
+  }
+}
+
+const runUnlabeledStage1Replay = (rawRows: readonly unknown[], exportRecoveredPath?: string) => {
   let replayedBoxReceipts = 0
   const skippedNonBoxDispositions = {
     SOURCE_INFEASIBLE: 0,
@@ -483,18 +742,29 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
 
   let baselineProposals = 0
   let baselineReceiptsWithProposal = 0
-  let candidateProposals = 0
-  let candidateReceiptsWithProposal = 0
   let baselineInvalidPrices = 0
   let baselineStructureNotId = 0
-  let candidateRecoveredSupport = 0
-  let candidateRecoveredResistance = 0
-  let candidateRecoveredBase = 0
   let baselineJsonBytes = 0
   let baselineZstdBytes = 0
+  let stage2SizingNeutralMacroFallbacks = 0
+
+  const symbolsByCut = new Map<string, Set<string>>()
+  const baselineStage2CallsByCut = new Map<string, number>()
+  let baselineStage2SerializedCalls = 0
+  let baselineStage2SkippedNonCompositeProposals = 0
+  let baselineStage2TotalQuestions = 0
+  let baselineStage2MaxQuestionsPerCall = 0
+  let baselineStage2JsonBytesSum = 0
+  let baselineStage2ZstdBytesSum = 0
+  let baselineStage2MaxJsonBytes = 0
+
+  const replacementControl = makeArmAccumulator()
+  const additiveArm = makeArmAccumulator()
+  const exportedRecoveredLines: string[] = []
 
   for (let i = 0; i < rawRows.length; i++) {
     const row = decodeRetainedReceipt(rawRows[i])
+    let receiptId: string
     let chart: NativeChartEvidence
     let rowProtocol: ReturnType<typeof decodeJevProtocol> extends Result.Result<infer A, infer _> ? A : never
     let funding: Parameters<typeof buildChartJevRequest>[0]['funding']
@@ -522,6 +792,7 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
       if (row.handoff.inputHash !== verifiedInput.requestHash) {
         throw new Error(`Receipt ${i + 1}: handoff inputHash differs from verified input hash`)
       }
+      receiptId = row.handoff.requestId
       chart = Result.getOrThrow(makeNativeChartEvidence(row.input.chartSource))
       rowProtocol = row.input.protocol
       funding = row.input.funding
@@ -562,6 +833,7 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
       if (!hasBoxChartProtocol(rowProtocol)) {
         throw new Error(`Receipt ${i + 1}: protocol ${rowProtocol.schemaVersion} does not use Stage-1 Box charts`)
       }
+      receiptId = row.receiptId ?? `receipt-${i + 1}`
       chart = Result.getOrThrow(makeNativeChartEvidence(row.chartSource))
       funding = row.funding
       boxResponse = row.boxResponse
@@ -602,11 +874,10 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
       funding,
       ...(macro === undefined ? {} : { macro }),
     }
-    const baselineAssessed = Result.getOrThrow(chartAssessmentsFromBoxes(source, prepared, validatedResponse))
-    const baselineProps = Result.getOrThrow(buildProposalsFromAssessments(source, baselineAssessed))
-
-    const resolved = Result.getOrThrow(resolveFundedChartAssessmentsFromBoxes(source, prepared, validatedResponse))
-    const candProps = Result.getOrThrow(buildProposalsFromAssessments(source, resolved.assessments))
+    const outcome = Result.getOrThrow(resolveAdditiveStage1Recovery(source, prepared, validatedResponse))
+    const baseProps = outcome.baseline.proposals
+    const repProps = outcome.replacementControl.proposals
+    const addProps = outcome.additiveArm.proposals
 
     replayedBoxReceipts++
     incrementCounter(protocolVersionsObserved, rowProtocol.schemaVersion)
@@ -614,18 +885,143 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
     baselineJsonBytes += Buffer.byteLength(prepared.body)
     baselineZstdBytes += zstdBytes(prepared.body)
 
-    baselineProposals += baselineProps.length
-    if (baselineProps.length > 0) baselineReceiptsWithProposal++
-    candidateProposals += candProps.length
-    if (candProps.length > 0) candidateReceiptsWithProposal++
-    if (resolved.diagnostics.recoveredAnchors.support) candidateRecoveredSupport++
-    if (resolved.diagnostics.recoveredAnchors.resistance) candidateRecoveredResistance++
-    if (resolved.diagnostics.recoveredAnchors.base) candidateRecoveredBase++
-    for (const r of resolved.diagnostics.v50WouldRejectReasons) {
+    let cutSymbols = symbolsByCut.get(chart.windowEndAt)
+    if (cutSymbols === undefined) {
+      cutSymbols = new Set<string>()
+      symbolsByCut.set(chart.windowEndAt, cutSymbols)
+    }
+    cutSymbols.add(chart.symbol)
+
+    baselineProposals += baseProps.length
+    if (baseProps.length > 0) {
+      baselineReceiptsWithProposal++
+      baselineStage2CallsByCut.set(chart.windowEndAt, (baselineStage2CallsByCut.get(chart.windowEndAt) ?? 0) + 1)
+    }
+    for (const r of outcome.resolutionDiagnostics.v50WouldRejectReasons) {
       if (r.reason === 'INVALID_PROTECTIVE_PRICES') baselineInvalidPrices++
       if (r.reason === 'STRUCTURE_NOT_IDENTIFIED') baselineStructureNotId++
     }
+
+    recordArmComparison(
+      replacementControl,
+      baseProps,
+      repProps,
+      outcome.replacementControl.comparison,
+      chart.windowEndAt,
+    )
+    recordArmComparison(
+      additiveArm,
+      baseProps,
+      addProps,
+      outcome.additiveArm.comparison,
+      chart.windowEndAt,
+      outcome.additiveArm.sameRowMissingSetupCandidatesExcluded,
+    )
+
+    // Serialize real Stage-2 request payloads for composite protocols to verify 32-question and 128 KB limits.
+    if (hasCompositeEntryProtocol(rowProtocol)) {
+      const sizingMacro = macro ?? neutralMacro
+      if (macro === undefined && (baseProps.length > 0 || repProps.length > 0 || addProps.length > 0)) {
+        stage2SizingNeutralMacroFallbacks++
+      }
+      if (baseProps.length > 0) {
+        const compositeBase = baseProps.filter((p) => p.source.setup !== ShortEntrySetup.BaseBreakdown)
+        baselineStage2SkippedNonCompositeProposals += baseProps.length - compositeBase.length
+        if (compositeBase.length > 0) {
+          const baseEntry = Result.getOrThrow(
+            makeCompositeEntryJudgmentRequest({
+              model: rowProtocol.model,
+              chart,
+              assessments: outcome.baseline.assessments,
+              proposals: compositeBase,
+              funding,
+              macro: sizingMacro,
+              expectedBarCount: chart.barCount,
+            }),
+          )
+          if (baseEntry !== null) {
+            const jsonBytes = Buffer.byteLength(baseEntry.body)
+            const compressedBytes = zstdBytes(baseEntry.body)
+            const qCount = Object.keys(baseEntry.request.questions).length
+            baselineStage2SerializedCalls++
+            baselineStage2TotalQuestions += qCount
+            if (qCount > baselineStage2MaxQuestionsPerCall) baselineStage2MaxQuestionsPerCall = qCount
+            baselineStage2JsonBytesSum += jsonBytes
+            baselineStage2ZstdBytesSum += compressedBytes
+            if (jsonBytes > baselineStage2MaxJsonBytes) baselineStage2MaxJsonBytes = jsonBytes
+          }
+        }
+      }
+      if (repProps.length > 0) {
+        recordStage2PayloadSize(replacementControl, {
+          model: rowProtocol.model,
+          chart,
+          assessments: outcome.replacementControl.assessments,
+          proposals: repProps,
+          funding,
+          macro: sizingMacro,
+        })
+      }
+      if (addProps.length > 0) {
+        recordStage2PayloadSize(additiveArm, {
+          model: rowProtocol.model,
+          chart,
+          assessments: outcome.additiveArm.assessments,
+          proposals: addProps,
+          funding,
+          macro: sizingMacro,
+        })
+      }
+    }
+
+    if (
+      exportRecoveredPath !== undefined &&
+      outcome.additiveArm.comparison.receiptClass === 'GENUINELY_NEW_ROW_RECOVERED'
+    ) {
+      for (const proposal of addProps) {
+        const economicIdentityHash = Result.getOrThrow(proposalEconomicIdentityHash(proposal))
+        const gain = nativeModeledGainMicros(proposal)
+        const loss = nativeModeledLossMicros(proposal)
+        const short = isShortEntryProposal(proposal)
+        exportedRecoveredLines.push(
+          JSON.stringify({
+            receiptId,
+            symbol: proposal.symbol,
+            windowEndAt: chart.windowEndAt,
+            protocolVersion: rowProtocol.schemaVersion,
+            sourceModel: validatedResponse.model,
+            setup: proposal.source.setup,
+            positionSide: short ? 'SHORT' : 'LONG',
+            proposalId: proposal.proposalId,
+            economicIdentityHash,
+            chartAssessmentsHash: proposal.chartAssessmentsHash,
+            entryLimitPriceMicros: short ? proposal.minimumEntryPriceMicros : proposal.maximumEntryPriceMicros,
+            stopPriceMicros: proposal.stopPriceMicros,
+            stopLimitPriceMicros: proposal.stopLimitPriceMicros,
+            profitLimitPriceMicros: proposal.profitLimitPriceMicros,
+            maximumQuantityAtoms: proposal.funding.maximumQuantityAtoms,
+            modeledGainMicros: gain.toString(),
+            modeledLossMicros: loss.toString(),
+            modeledRrBps: loss > 0n ? ((gain * 10_000n) / loss).toString() : '0',
+            recoveryMechanism: outcome.additiveArm.comparison.recoveryMechanism,
+            requiresFreshStage2Inference: true,
+            proposal,
+          }),
+        )
+      }
+    }
   }
+
+  if (exportRecoveredPath !== undefined) {
+    writeFileSync(
+      exportRecoveredPath,
+      exportedRecoveredLines.length > 0 ? `${exportedRecoveredLines.join('\n')}\n` : '',
+    )
+  }
+
+  const baselineCutCounts = [...baselineStage2CallsByCut.values()]
+  const symbolCounts = [...symbolsByCut.values()].map((s) => s.size)
+  const baselineActiveCuts = baselineCutCounts.length
 
   return {
     totalInputRows: rawRows.length,
@@ -645,20 +1041,60 @@ const runUnlabeledStage1Replay = (rawRows: readonly unknown[]) => {
       meanJsonBytes: replayedBoxReceipts > 0 ? Math.round(baselineJsonBytes / replayedBoxReceipts) : 0,
       meanZstdBytes: replayedBoxReceipts > 0 ? Math.round(baselineZstdBytes / replayedBoxReceipts) : 0,
     },
-    candidateDeterministicAnchor: {
-      totalProposals: candidateProposals,
-      receiptsWithProposal: candidateReceiptsWithProposal,
-      recoveredAnchors: {
-        support: candidateRecoveredSupport,
-        resistance: candidateRecoveredResistance,
-        base: candidateRecoveredBase,
+    replacementControl: summarizeArmAccumulator(replacementControl, false),
+    additiveArm: {
+      policy: 'ADDITIVE_EMPTY_BASELINE_ONLY' as const,
+      ...summarizeArmAccumulator(additiveArm, true),
+    },
+    decisionBudgetAnalysis: {
+      budgetLimits: {
+        protocolInferenceValidityMs: 10_000,
+        protocolMaximumDecisionLagMs: 60_000,
+        stage2MaxQuestionsLimit: 32,
+        requestMaxBytesLimit: 128_000,
+        totalCutsObserved: symbolsByCut.size,
+        maxSymbolsPerCutObserved: symbolCounts.length > 0 ? Math.max(...symbolCounts) : 0,
       },
-      requestPayloadNote: 'Unchanged retained request boxes; no candidate prompt or model call issued.',
+      stage2SizingNeutralMacroFallbacks,
+      baseline: {
+        totalStage2CallsRequired: baselineReceiptsWithProposal,
+        cutsWithStage2: baselineActiveCuts,
+        meanStage2CallsPerActiveCut:
+          baselineActiveCuts > 0 ? Number((baselineReceiptsWithProposal / baselineActiveCuts).toFixed(4)) : 0,
+        p95Stage2CallsPerActiveCut: nearestRankP95(baselineCutCounts),
+        maxStage2CallsInSingleCut: baselineCutCounts.length > 0 ? Math.max(...baselineCutCounts) : 0,
+        cutsExceeding4Stage2Calls: baselineCutCounts.filter((c) => c > 4).length,
+        cutsExceeding6Stage2Calls: baselineCutCounts.filter((c) => c > 6).length,
+        cutsExceeding8Stage2Calls: baselineCutCounts.filter((c) => c > 8).length,
+        stage2SerializedCalls: baselineStage2SerializedCalls,
+        stage2SkippedNonCompositeProposals: baselineStage2SkippedNonCompositeProposals,
+        meanStage2QuestionsPerCall:
+          baselineStage2SerializedCalls > 0
+            ? Number((baselineStage2TotalQuestions / baselineStage2SerializedCalls).toFixed(2))
+            : 0,
+        maxStage2QuestionsPerCall: baselineStage2MaxQuestionsPerCall,
+        within32QuestionLimit: baselineStage2MaxQuestionsPerCall <= 32,
+        meanStage2JsonBytes:
+          baselineStage2SerializedCalls > 0
+            ? Math.round(baselineStage2JsonBytesSum / baselineStage2SerializedCalls)
+            : 0,
+        meanStage2ZstdBytes:
+          baselineStage2SerializedCalls > 0
+            ? Math.round(baselineStage2ZstdBytesSum / baselineStage2SerializedCalls)
+            : 0,
+        maxStage2JsonBytes: baselineStage2MaxJsonBytes,
+        within128KbLimit: baselineStage2MaxJsonBytes <= 128_000,
+      },
+      replacementControl: summarizeArmStage2Budget(replacementControl, baselineReceiptsWithProposal),
+      additiveArm: summarizeArmStage2Budget(additiveArm, baselineReceiptsWithProposal),
+      falsificationProtocol: {
+        phase1ZeroCostOutcomeScreen:
+          'Export genuinely new empty-baseline proposals with --export-recovered <path.ndjson> and simulate under causal 1-slot occupancy, entry/stop gaps, and 1/2/5 bp stress on retained OHLCV BEFORE spending any Stage-2 inference.',
+        phase2BoundedStage2Replay:
+          'Only if Phase 1 survives costs and R:R screening, run fresh Stage-2 calls on the exported empty-baseline rows (never reusing stale judgments) and measure acceptance rate, p95/p99 latency against the 10,000 ms inferenceValidityMs budget, and HTTP 429/529 rate limits.',
+      },
     },
-    delta: {
-      totalProposals: candidateProposals - baselineProposals,
-      receiptsWithProposal: candidateReceiptsWithProposal - baselineReceiptsWithProposal,
-    },
+    ...(exportRecoveredPath !== undefined ? { exportedRecoveredProposalsCount: exportedRecoveredLines.length } : {}),
   }
 }
 
@@ -1265,11 +1701,17 @@ const runStage2Suite = () => {
   }
 }
 
-export const runJev116CandidateBenchmark = (privateInputPath?: string) => {
+export const runJev116CandidateBenchmark = (
+  privateInputPath?: string,
+  options?: { readonly exportRecoveredPath?: string },
+) => {
+  if (options?.exportRecoveredPath !== undefined && privateInputPath === undefined) {
+    throw new Error('--export-recovered requires --input <private-stage1-receipts>')
+  }
   if (privateInputPath !== undefined) {
     const rawRows = parseReceiptRows(readFileSync(privateInputPath, 'utf8'))
     return {
-      schemaVersion: 'bayn.jev116-candidate-benchmark.v2' as const,
+      schemaVersion: 'bayn.jev116-candidate-benchmark.v3' as const,
       mode: 'OFFLINE_UNLABELED_STAGE1_BOX_REPLAY' as const,
       researchOnly: true as const,
       executionAuthority: 'none' as const,
@@ -1287,15 +1729,15 @@ export const runJev116CandidateBenchmark = (privateInputPath?: string) => {
           'GROUND_TRUTH_PRECISION_OR_RECALL',
         ] as const,
         explanation:
-          'Replays unchanged retained Stage-1 boxes under each receipt protocol and model without relabeling or calling a new model. Counts observable funded-anchor differences only; cannot measure ground-truth recall, precision, false positives, or live EV.',
+          'Replays unchanged retained Stage-1 boxes under each receipt protocol and model without relabeling or calling a new model. Compares the replacement control against the non-displacing additive arm (ADDITIVE_EMPTY_BASELINE_ONLY) and reports incremental Stage-2 decision-budget load. Cannot measure ground-truth recall, precision, false positives, or live EV.',
       },
-      stage1: runUnlabeledStage1Replay(rawRows),
+      stage1: runUnlabeledStage1Replay(rawRows, options?.exportRecoveredPath),
       stage2: null,
     }
   }
 
   return {
-    schemaVersion: 'bayn.jev116-candidate-benchmark.v2' as const,
+    schemaVersion: 'bayn.jev116-candidate-benchmark.v3' as const,
     mode: 'BENCHMARK_SYNTHETIC_CONTROL_VS_CANDIDATE' as const,
     researchOnly: true as const,
     executionAuthority: 'none' as const,
@@ -1308,7 +1750,7 @@ export const runJev116CandidateBenchmark = (privateInputPath?: string) => {
 }
 
 const usage =
-  'Usage: bun services/bayn/tools/jev/jev116-candidate-benchmark.ts [--format json] [--input <private-stage1-receipts.json>] | --help'
+  'Usage: bun services/bayn/tools/jev/jev116-candidate-benchmark.ts [--format json] [--input <private-stage1-receipts.json|ndjson>] [--export-recovered <recovered.ndjson>] | --help'
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
@@ -1317,6 +1759,7 @@ if (import.meta.main) {
     process.exit(0)
   }
   let inputPath: string | undefined
+  let exportRecoveredPath: string | undefined
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]
     const value = args[i + 1]
@@ -1329,9 +1772,21 @@ if (import.meta.main) {
       }
       inputPath = value
       i++
+    } else if (flag === '--export-recovered') {
+      if (value === undefined || value.trim().length === 0 || value.startsWith('--')) {
+        throw new Error(`Missing --export-recovered path. ${usage}`)
+      }
+      exportRecoveredPath = value
+      i++
     } else {
       throw new Error(`Unknown argument: ${String(flag)}. ${usage}`)
     }
   }
-  console.log(JSON.stringify(runJev116CandidateBenchmark(inputPath), null, 2))
+  console.log(
+    JSON.stringify(
+      runJev116CandidateBenchmark(inputPath, exportRecoveredPath === undefined ? undefined : { exportRecoveredPath }),
+      null,
+      2,
+    ),
+  )
 }

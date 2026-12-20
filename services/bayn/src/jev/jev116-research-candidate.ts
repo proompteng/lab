@@ -523,6 +523,276 @@ export const buildProposalsFromAssessments = (
     return [...longProposals, ...shortProposals]
   })
 
+/**
+ * Canonical hash of order-economic fields only (excluding `proposalId`, `chartAssessmentsHash`,
+ * and anchor bar IDs) so offline audits can distinguish identical economic plans whose
+ * `proposalId` shifted solely because a sibling structure anchor changed.
+ */
+export const proposalEconomicIdentityHash = (
+  proposal: NativeEntryProposal,
+): Result.Result<string, JevContractError> => {
+  const material = isShortEntryProposal(proposal)
+    ? {
+        positionSide: 'SHORT' as const,
+        symbol: proposal.symbol,
+        setup: proposal.source.setup,
+        barsHash: proposal.barsHash,
+        sourceEndAt: proposal.sourceEndAt,
+        maximumHoldingMinutes: proposal.maximumHoldingMinutes,
+        entryLimitPriceMicros: proposal.minimumEntryPriceMicros,
+        stopPriceMicros: proposal.stopPriceMicros,
+        stopLimitPriceMicros: proposal.stopLimitPriceMicros,
+        profitLimitPriceMicros: proposal.profitLimitPriceMicros,
+        maximumQuantityAtoms: proposal.funding.maximumQuantityAtoms,
+        saleNetProceedsMicros: proposal.funding.saleNetProceedsMicros,
+        collateralMicros: proposal.funding.collateralMicros,
+        estimatedStopPnlMicros: proposal.funding.estimatedStopPnlMicros,
+        estimatedTargetPnlMicros: proposal.funding.estimatedTargetPnlMicros,
+      }
+    : {
+        positionSide: 'LONG' as const,
+        symbol: proposal.symbol,
+        setup: proposal.source.setup,
+        barsHash: proposal.barsHash,
+        sourceEndAt: proposal.sourceEndAt,
+        maximumHoldingMinutes: proposal.maximumHoldingMinutes,
+        entryLimitPriceMicros: proposal.maximumEntryPriceMicros,
+        stopPriceMicros: proposal.stopPriceMicros,
+        stopLimitPriceMicros: proposal.stopLimitPriceMicros,
+        profitLimitPriceMicros: proposal.profitLimitPriceMicros,
+        maximumQuantityAtoms: proposal.funding.maximumQuantityAtoms,
+        receivedQuantityAtoms: proposal.funding.receivedQuantityAtoms,
+        acquisitionCostMicros: proposal.funding.acquisitionCostMicros,
+        estimatedStopNetMicros: proposal.funding.estimatedStopNetMicros,
+        estimatedTargetNetMicros: proposal.funding.estimatedTargetNetMicros,
+      }
+  return canonicalHashV1Result(material).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'Failed to hash proposal economic identity', cause })),
+  )
+}
+
+export type RecoveryAnchorMechanism = 'NONE' | 'RESISTANCE_ONLY' | 'BASE_ONLY' | 'SUPPORT_ONLY' | 'MULTIPLE'
+
+export const classifyRecoveryAnchorMechanism = (recovered: {
+  readonly support: boolean
+  readonly resistance: boolean
+  readonly base: boolean
+}): RecoveryAnchorMechanism => {
+  const count = Number(recovered.support) + Number(recovered.resistance) + Number(recovered.base)
+  if (count === 0) return 'NONE'
+  if (count > 1) return 'MULTIPLE'
+  if (recovered.resistance) return 'RESISTANCE_ONLY'
+  if (recovered.base) return 'BASE_ONLY'
+  return 'SUPPORT_ONLY'
+}
+
+export type Stage1ReceiptOutcomeClass =
+  | 'NO_CHANGE_EMPTY'
+  | 'NO_CHANGE_IDENTICAL_ROW'
+  | 'SAME_ECONOMICS_CHANGED_PROPOSAL_ID'
+  | 'GENUINELY_NEW_ROW_RECOVERED'
+  | 'EXISTING_ROW_ALTERED_OR_DROPPED'
+
+export interface Stage1ArmComparison {
+  readonly receiptClass: Stage1ReceiptOutcomeClass
+  readonly recoveryMechanism: RecoveryAnchorMechanism
+  readonly reusesBaselineStage2Judgment: boolean
+  readonly requiresFreshStage2Inference: boolean
+  readonly unchangedExactProposalId: number
+  readonly unchangedEconomicPlanChangedProposalId: number
+  readonly alteredOriginalProposals: number
+  readonly droppedOriginalProposals: number
+  readonly addedOnEmptyBaselineRows: number
+  readonly addedOnExistingFundedRows: number
+}
+
+/**
+ * Classifies one Stage-1 receipt comparing an arm's proposals against the baseline's proposals
+ * at both exact `proposalId` level and economic-plan identity level.
+ */
+export const classifyStage1ArmComparison = (
+  baselineProposals: readonly NativeEntryProposal[],
+  armProposals: readonly NativeEntryProposal[],
+  recoveredAnchors: {
+    readonly support: boolean
+    readonly resistance: boolean
+    readonly base: boolean
+  },
+): Result.Result<Stage1ArmComparison, JevContractError> =>
+  Result.gen(function* () {
+    const baselineBySetup = new Map<string, { readonly proposal: NativeEntryProposal; readonly econHash: string }>()
+    for (const proposal of baselineProposals) {
+      baselineBySetup.set(proposal.source.setup, {
+        proposal,
+        econHash: yield* proposalEconomicIdentityHash(proposal),
+      })
+    }
+    const armBySetup = new Map<string, { readonly proposal: NativeEntryProposal; readonly econHash: string }>()
+    for (const proposal of armProposals) {
+      armBySetup.set(proposal.source.setup, {
+        proposal,
+        econHash: yield* proposalEconomicIdentityHash(proposal),
+      })
+    }
+
+    const sortedBaselineIds = baselineProposals.map((p) => p.proposalId).toSorted()
+    const sortedArmIds = armProposals.map((p) => p.proposalId).toSorted()
+    const sameIds =
+      sortedBaselineIds.length === sortedArmIds.length && sortedBaselineIds.every((id, idx) => id === sortedArmIds[idx])
+
+    const sortedBaselineEcon = [...baselineBySetup.values()].map((v) => v.econHash).toSorted()
+    const sortedArmEcon = [...armBySetup.values()].map((v) => v.econHash).toSorted()
+    const sameEcon =
+      sortedBaselineEcon.length === sortedArmEcon.length &&
+      sortedBaselineEcon.every((h, idx) => h === sortedArmEcon[idx])
+
+    let receiptClass: Stage1ReceiptOutcomeClass
+    if (baselineProposals.length === 0 && armProposals.length === 0) {
+      receiptClass = 'NO_CHANGE_EMPTY'
+    } else if (baselineProposals.length === 0 && armProposals.length > 0) {
+      receiptClass = 'GENUINELY_NEW_ROW_RECOVERED'
+    } else if (sameIds) {
+      receiptClass = 'NO_CHANGE_IDENTICAL_ROW'
+    } else if (sameEcon) {
+      receiptClass = 'SAME_ECONOMICS_CHANGED_PROPOSAL_ID'
+    } else {
+      receiptClass = 'EXISTING_ROW_ALTERED_OR_DROPPED'
+    }
+
+    let unchangedExactProposalId = 0
+    let unchangedEconomicPlanChangedProposalId = 0
+    let alteredOriginalProposals = 0
+    let droppedOriginalProposals = 0
+    let addedOnEmptyBaselineRows = 0
+    let addedOnExistingFundedRows = 0
+
+    for (const [setup, baseEntry] of baselineBySetup.entries()) {
+      const armEntry = armBySetup.get(setup)
+      if (armEntry === undefined) {
+        droppedOriginalProposals++
+      } else if (armEntry.proposal.proposalId === baseEntry.proposal.proposalId) {
+        unchangedExactProposalId++
+      } else if (armEntry.econHash === baseEntry.econHash) {
+        unchangedEconomicPlanChangedProposalId++
+      } else {
+        alteredOriginalProposals++
+      }
+    }
+
+    for (const setup of armBySetup.keys()) {
+      if (!baselineBySetup.has(setup)) {
+        if (baselineProposals.length === 0) {
+          addedOnEmptyBaselineRows++
+        } else {
+          addedOnExistingFundedRows++
+        }
+      }
+    }
+
+    const reusesBaselineStage2Judgment = baselineProposals.length > 0 && receiptClass === 'NO_CHANGE_IDENTICAL_ROW'
+    const requiresFreshStage2Inference = armProposals.length > 0 && !reusesBaselineStage2Judgment
+
+    return {
+      receiptClass,
+      recoveryMechanism:
+        receiptClass === 'GENUINELY_NEW_ROW_RECOVERED' ? classifyRecoveryAnchorMechanism(recoveredAnchors) : 'NONE',
+      reusesBaselineStage2Judgment,
+      requiresFreshStage2Inference,
+      unchangedExactProposalId,
+      unchangedEconomicPlanChangedProposalId,
+      alteredOriginalProposals,
+      droppedOriginalProposals,
+      addedOnEmptyBaselineRows,
+      addedOnExistingFundedRows,
+    }
+  })
+
+export interface AdditiveStage1RecoveryResult {
+  readonly baseline: {
+    readonly assessments: ChartAssessments
+    readonly proposals: readonly NativeEntryProposal[]
+  }
+  readonly replacementControl: {
+    readonly assessments: ChartAssessments
+    readonly proposals: readonly NativeEntryProposal[]
+    readonly comparison: Stage1ArmComparison
+  }
+  readonly additiveArm: {
+    readonly policy: 'ADDITIVE_EMPTY_BASELINE_ONLY'
+    readonly assessments: ChartAssessments
+    readonly proposals: readonly NativeEntryProposal[]
+    readonly comparison: Stage1ArmComparison
+    readonly sameRowMissingSetupCandidatesExcluded: number
+  }
+  readonly resolutionDiagnostics: FundedBoxResolutionDiagnostics
+}
+
+/**
+ * Offline non-displacing Stage-1 recovery arm (`ADDITIVE_EMPTY_BASELINE_ONLY`):
+ * - When the baseline already produces >= 1 funded proposal, preserves the baseline assessments
+ *   and proposals byte-for-byte (identical `proposalId`, `chartAssessmentsHash`, and economic plan)
+ *   so existing Stage-2 judgments remain valid and zero original rows are altered or dropped.
+ * - When the baseline produces 0 funded proposals, applies the candidate's funded-box recovery
+ *   (`resolveFundedChartAssessmentsFromBoxes`) and marks recovered rows as requiring fresh
+ *   Stage-2 inference (never reusing stale judgments).
+ */
+export const resolveAdditiveStage1Recovery = (
+  source: CandidateChartDecisionSource,
+  prepared: PreparedChartRequest,
+  responseInput: unknown,
+): Result.Result<AdditiveStage1RecoveryResult, JevContractError> =>
+  Result.gen(function* () {
+    const resolution = yield* resolveFundedChartAssessmentsFromBoxes(source, prepared, responseInput)
+    const baselineAssessments = resolution.diagnostics.v50Assessments
+    const baselineProposals = yield* buildProposalsFromAssessments(source, baselineAssessments)
+    const replacementAssessments = resolution.assessments
+    const replacementProposals = yield* buildProposalsFromAssessments(source, replacementAssessments)
+
+    const replacementComparison = yield* classifyStage1ArmComparison(
+      baselineProposals,
+      replacementProposals,
+      resolution.diagnostics.recoveredAnchors,
+    )
+
+    let additiveAssessments: ChartAssessments
+    let additiveProposals: readonly NativeEntryProposal[]
+    let sameRowMissingSetupCandidatesExcluded = 0
+    if (baselineProposals.length > 0) {
+      additiveAssessments = baselineAssessments
+      additiveProposals = baselineProposals
+      const baselineSetups = new Set(baselineProposals.map((p) => p.source.setup))
+      sameRowMissingSetupCandidatesExcluded = replacementProposals.filter(
+        (p) => !baselineSetups.has(p.source.setup),
+      ).length
+    } else {
+      additiveAssessments = replacementAssessments
+      additiveProposals = replacementProposals
+    }
+
+    const additiveComparison = yield* classifyStage1ArmComparison(
+      baselineProposals,
+      additiveProposals,
+      resolution.diagnostics.recoveredAnchors,
+    )
+
+    return {
+      baseline: { assessments: baselineAssessments, proposals: baselineProposals },
+      replacementControl: {
+        assessments: replacementAssessments,
+        proposals: replacementProposals,
+        comparison: replacementComparison,
+      },
+      additiveArm: {
+        policy: 'ADDITIVE_EMPTY_BASELINE_ONLY',
+        assessments: additiveAssessments,
+        proposals: additiveProposals,
+        comparison: additiveComparison,
+        sameRowMissingSetupCandidatesExcluded,
+      },
+      resolutionDiagnostics: resolution.diagnostics,
+    }
+  })
+
 const candidateQualityCriteria = {
   cleanliness: [
     'Chaotic whipsaw with overlapping wicks in both directions.',
