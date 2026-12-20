@@ -211,12 +211,6 @@ const listProviderSecurityPolicies = async (
   return { protectedProviders, isolatedProviders }
 }
 
-const listProtectedProviders = async (
-  kube: Pick<KubernetesClient, 'list'>,
-  namespace: string,
-): Promise<Map<string, { raw: Record<string, unknown>; auth: AgentProviderAuthorizationConfig }>> =>
-  (await listProviderSecurityPolicies(kube, namespace)).protectedProviders
-
 const resolveAgentProviderChain = async (
   kube: Pick<KubernetesClient, 'get'>,
   namespace: string,
@@ -303,14 +297,17 @@ const findMatchingWorkloadIsolatedProvidersForPodSpec = (
 ) => {
   const serviceAccountName = asString(podSpec.serviceAccountName)?.trim() || ''
   const claims = collectPodClaimNames(podSpec)
-  const matched: { isolation: AgentProviderWorkloadIsolationConfig }[] = []
+  const matched: { isolation: AgentProviderWorkloadIsolationConfig; writableProtectedClaims: string[] }[] = []
   for (const { isolation } of isolatedProviders.values()) {
     const usesSa = Boolean(
       isolation.protectedServiceAccount && serviceAccountName === isolation.protectedServiceAccount,
     )
-    const mountsProtected = claims.some((claim) => isolation.protectedVolumes.includes(claim.claimName))
-    if (usesSa || mountsProtected) {
-      matched.push({ isolation })
+    const mountedProtected = claims.filter((claim) => isolation.protectedVolumes.includes(claim.claimName))
+    if (usesSa || mountedProtected.length > 0) {
+      matched.push({
+        isolation,
+        writableProtectedClaims: mountedProtected.filter((claim) => !claim.readOnly).map((claim) => claim.claimName),
+      })
     }
   }
   return matched
@@ -362,8 +359,19 @@ const handleAgentProviderReview = async (
   const newAuth = req.object ? parseProviderAuthorization(req.object, namespace) : null
   const oldAuth = req.oldObject ? parseProviderAuthorization(req.oldObject, namespace) : null
   const affected = [newAuth, oldAuth].filter((item): item is AgentProviderAuthorizationConfig => item !== null)
-  if (affected.length === 0) return
+  const newIsolation = req.object ? parseProviderWorkloadIsolation(req.object, namespace) : null
+  const oldIsolation = req.oldObject ? parseProviderWorkloadIsolation(req.oldObject, namespace) : null
+  const affectedIsolated = [newIsolation, oldIsolation].filter(
+    (item): item is AgentProviderWorkloadIsolationConfig => item !== null,
+  )
+  if (affected.length === 0 && affectedIsolated.length === 0) return
   if (gitops.has(username)) return
+  if (affected.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(403, 'Service accounts cannot mutate workload-isolated AgentProviders')
+    }
+    return
+  }
   if (username === AGENTS_CONTROLLER_SA) {
     throw new ProviderAuthorizationError(403, 'Agents controller cannot mutate Ofz-authorized AgentProviders')
   }
@@ -394,14 +402,26 @@ const handleAgentReview = async (req: AdmissionReviewRequest, namespace: string,
     if (name) providerNames.add(name)
   }
   const protectedAuths: AgentProviderAuthorizationConfig[] = []
+  const isolatedConfigs: AgentProviderWorkloadIsolationConfig[] = []
   for (const providerName of providerNames) {
     const provider = await deps.kube.get(RESOURCE_MAP.AgentProvider, providerName, namespace)
     if (!provider) continue
     const auth = parseProviderAuthorization(provider, namespace)
     if (auth) protectedAuths.push(auth)
+    const isolation = parseProviderWorkloadIsolation(provider, namespace)
+    if (isolation) isolatedConfigs.push(isolation)
   }
-  if (protectedAuths.length === 0) return
+  if (protectedAuths.length === 0 && isolatedConfigs.length === 0) return
   if (gitops.has(username)) return
+  if (protectedAuths.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts cannot mutate Agents bound to workload-isolated providers',
+      )
+    }
+    return
+  }
   if (username === AGENTS_CONTROLLER_SA) {
     throw new ProviderAuthorizationError(403, 'Agents controller cannot mutate Agents bound to protected providers')
   }
@@ -925,8 +945,9 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     }
   }
 
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matchedByPodSpec = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
+  const matchedIsolatedByPodSpec = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
   const runOwner = ownerRefs(obj).find(
     (ref) => ref.apiVersion === 'agents.proompteng.ai/v1alpha1' && ref.kind === 'AgentRun',
   )
@@ -937,6 +958,11 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     agentName: string
     provider: Record<string, unknown>
     auth: AgentProviderAuthorizationConfig
+  } | null = null
+  let isolatedRunChain: {
+    runName: string
+    agentName: string
+    isolation: AgentProviderWorkloadIsolationConfig
   } | null = null
 
   if (runOwner) {
@@ -957,14 +983,21 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
             auth: chain.auth,
           }
         }
+        if (chain.isolation) {
+          isolatedRunChain = {
+            runName,
+            agentName,
+            isolation: chain.isolation,
+          }
+        }
       }
     }
   }
 
-  if (matchedByPodSpec.length === 0 && !runChain) return
+  if (matchedByPodSpec.length === 0 && !runChain && matchedIsolatedByPodSpec.length === 0 && !isolatedRunChain) return
 
-  // Enforce read-only mounts for EVERY protected provider volume.
-  for (const match of matchedByPodSpec) {
+  // Enforce read-only mounts for EVERY protected and workload-isolated provider volume regardless of caller.
+  for (const match of [...matchedByPodSpec, ...matchedIsolatedByPodSpec]) {
     if (match.writableProtectedClaims.length > 0) {
       throw new ProviderAuthorizationError(
         403,
@@ -984,6 +1017,51 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
     return
   }
 
+  // Workload-isolated provider with mode: none (no Ofz launch authorization required).
+  if (matchedByPodSpec.length === 0 && !runChain) {
+    if (username === AGENTS_CONTROLLER_SA) {
+      if (!isolatedRunChain) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Controller-created workload-isolated provider Jobs require a verified AgentRun ownerReference',
+        )
+      }
+      if (matchedIsolatedByPodSpec.some((m) => m.isolation.providerName !== isolatedRunChain!.isolation.providerName)) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Job mounts credentials or uses service account of a different workload-isolated provider',
+        )
+      }
+      if (
+        isolatedRunChain.isolation.protectedServiceAccount &&
+        sa !== isolatedRunChain.isolation.protectedServiceAccount
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          `Job must use provider serviceAccountName "${isolatedRunChain.isolation.protectedServiceAccount}"`,
+        )
+      }
+      if (
+        asString(podLabels['agents.proompteng.ai/agent-run']) !== isolatedRunChain.runName ||
+        asString(podLabels['agents.proompteng.ai/agent']) !== isolatedRunChain.agentName ||
+        asString(podLabels['agents.proompteng.ai/provider']) !== isolatedRunChain.isolation.providerName
+      ) {
+        throw new ProviderAuthorizationError(
+          403,
+          'Workload-isolated provider Job labels must match its owning AgentRun, Agent, and AgentProvider',
+        )
+      }
+      return
+    }
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts may not directly create Jobs for workload-isolated providers',
+      )
+    }
+    return
+  }
+
   if (username === AGENTS_CONTROLLER_SA) {
     if (!runChain) {
       throw new ProviderAuthorizationError(
@@ -991,7 +1069,10 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
         'Controller-created protected provider Jobs require a verified AgentRun ownerReference',
       )
     }
-    if (matchedByPodSpec.some((m) => m.auth.providerName !== runChain!.auth.providerName)) {
+    if (
+      matchedByPodSpec.some((m) => m.auth.providerName !== runChain!.auth.providerName) ||
+      matchedIsolatedByPodSpec.some((m) => m.isolation.providerName !== runChain!.auth.providerName)
+    ) {
       throw new ProviderAuthorizationError(
         403,
         'Job mounts credentials or uses service account of a different protected provider',
@@ -1124,12 +1205,13 @@ const handlePodReview = async (req: AdmissionReviewRequest, namespace: string, d
     }
   }
 
-  const protectedProviders = await listProtectedProviders(deps.kube, namespace)
+  const { protectedProviders, isolatedProviders } = await listProviderSecurityPolicies(deps.kube, namespace)
   const matched = findMatchingProtectedProvidersForPodSpec(podSpec, protectedProviders)
-  if (matched.length === 0) return
+  const matchedIsolated = findMatchingWorkloadIsolatedProvidersForPodSpec(podSpec, isolatedProviders)
+  if (matched.length === 0 && matchedIsolated.length === 0) return
 
   if (KUBE_JOB_CONTROLLERS.has(username)) {
-    for (const match of matched) {
+    for (const match of [...matched, ...matchedIsolated]) {
       if (match.writableProtectedClaims.length > 0) {
         throw new ProviderAuthorizationError(
           403,
@@ -1149,11 +1231,23 @@ const handlePodReview = async (req: AdmissionReviewRequest, namespace: string, d
     if (!liveJob || asString(readNested(liveJob, ['metadata', 'uid'])) !== jobUid) {
       throw new ProviderAuthorizationError(403, 'Owning Job for protected provider Pod could not be verified')
     }
-    const receiptId = asString(
-      readNested(liveJob, ['metadata', 'annotations', PROVIDER_AUTH_RECEIPT_ANNOTATION]),
-    )?.trim()
-    if (!receiptId) {
-      throw new ProviderAuthorizationError(403, 'Owning Job lacks a verified Ofz provider launch receipt')
+    if (matched.length > 0) {
+      const receiptId = asString(
+        readNested(liveJob, ['metadata', 'annotations', PROVIDER_AUTH_RECEIPT_ANNOTATION]),
+      )?.trim()
+      if (!receiptId) {
+        throw new ProviderAuthorizationError(403, 'Owning Job lacks a verified Ofz provider launch receipt')
+      }
+    }
+    return
+  }
+
+  if (matched.length === 0) {
+    if (!username || username.startsWith('system:')) {
+      throw new ProviderAuthorizationError(
+        403,
+        'Service accounts may not directly create Pods for workload-isolated providers',
+      )
     }
     return
   }
@@ -1214,7 +1308,7 @@ const handlePodSubresourceReview = async (
           chain.isolation &&
           !matchedIsolated.some((entry) => entry.isolation.providerName === chain.isolation!.providerName)
         ) {
-          matchedIsolated.push({ isolation: chain.isolation })
+          matchedIsolated.push({ isolation: chain.isolation, writableProtectedClaims: [] })
         }
       }
     }

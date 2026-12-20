@@ -1961,6 +1961,286 @@ spec:
         )
       ).response?.allowed,
     ).toBe(true)
+
+    // Jobs for mode: none workload-isolated providers enforce read-only mounts for ALL callers (including operators),
+    // immutable Job templates on UPDATE, and verified AgentRun ownership for agents-sa without requiring an Ofz receipt.
+    const manifestJob = {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'custom-owned-job-2',
+        namespace: 'agents',
+        uid: 'job-uid-owned-2',
+        ownerReferences: [
+          {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            name: 'custom-owned-run',
+            uid: 'run-uid-owned',
+            controller: true,
+          },
+        ],
+      },
+      spec: {
+        template: {
+          metadata: {
+            labels: {
+              'agents.proompteng.ai/agent-run': 'custom-owned-run',
+              'agents.proompteng.ai/agent': 'agy-ultra',
+              'agents.proompteng.ai/provider': 'agy-ultra',
+            },
+          },
+          spec: {
+            serviceAccountName: 'agy-ultra',
+            volumes: [
+              {
+                name: 'agy-session',
+                persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
+              },
+            ],
+          },
+        },
+      },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-controller-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: manifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Direct operator Job with read-only mount allowed, writable mount DENIED for both operator and controller.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-operator-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-ro-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'oidc:greg' },
+            object: {
+              ...manifestJob,
+              metadata: { name: 'operator-ro-job', namespace: 'agents', uid: 'job-uid-op-ro' },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const writableManifestJob = structuredClone(manifestJob)
+    writableManifestJob.spec.template.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
+    for (const caller of ['oidc:greg', 'admin', AGENTS_CONTROLLER_SA]) {
+      expect(
+        (
+          await evaluateProviderAdmissionReview(
+            review({
+              uid: `manifest-job-rw-deny-${caller}`,
+              operation: 'CREATE',
+              namespace: 'agents',
+              name: 'writable-ultra-job',
+              resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+              userInfo: { username: caller },
+              object: writableManifestJob,
+            }),
+            deps,
+          )
+        ).response?.allowed,
+      ).toBe(false)
+    }
+
+    // Other service accounts and unverified controller Jobs are denied.
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-other-sa-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'sneaky-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'system:serviceaccount:agents:codex-auto-ontology-runner' },
+            object: manifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-unowned-controller-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'unowned-job',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: { ...manifestJob, metadata: { name: 'unowned-job', namespace: 'agents', uid: 'job-uid-unowned' } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Job template mutation on UPDATE denied.
+    const mutatedManifestJob = structuredClone(manifestJob)
+    mutatedManifestJob.spec.template.spec.serviceAccountName = 'default'
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-job-update-deny',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2',
+            resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+            userInfo: { username: 'oidc:greg' },
+            oldObject: manifestJob,
+            object: mutatedManifestJob,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Pods created by job-controller require verified owning Job + read-only mount (no Ofz receipt);
+    // direct Pods are denied for service accounts while operator session-refresh Pods remain allowed.
+    put('job', manifestJob)
+    const manifestPod = {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'custom-owned-job-2-abcde',
+        namespace: 'agents',
+        uid: 'pod-uid-owned-2',
+        ownerReferences: [
+          {
+            apiVersion: 'batch/v1',
+            kind: 'Job',
+            name: 'custom-owned-job-2',
+            uid: 'job-uid-owned-2',
+            controller: true,
+          },
+        ],
+      },
+      spec: manifestJob.spec.template.spec,
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-jobctrl-ro-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+            object: manifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    const writableManifestPod = structuredClone(manifestPod)
+    writableManifestPod.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-jobctrl-rw-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'custom-owned-job-2-rw',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+            object: writableManifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-sa-direct-deny',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'sa-direct-ultra-pod',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: manifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-pod-operator-seed-ok',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'operator-session-refresh',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'oidc:greg' },
+            object: writableManifestPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Service accounts cannot mutate workload-isolated AgentProvider or Agent config (GitOps & operators allowed).
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-provider-sa-deny',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'agy-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentproviders' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            oldObject: agyUltraManifestProvider,
+            object: agyUltraManifestProvider,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'manifest-provider-gitops-ok',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'agy-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentproviders' },
+            userInfo: { username: ARGOCD_CONTROLLER_SA },
+            oldObject: agyUltraManifestProvider,
+            object: agyUltraManifestProvider,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
     expect(ofz.calls).toHaveLength(0)
   })
 })
