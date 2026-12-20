@@ -85,6 +85,10 @@ TIMED_EXIT_REASONS: frozenset[str] = frozenset(
     {
         "TIME",
         "TIME_DELAYED",
+        "TIME_DELAYED_PASSIVE",
+        "TIME_DELAYED_PASSIVE_PARTIAL",
+        "TIME_DELAYED_PASSIVE_ABORT",
+        "TIME_DELAYED_PASSIVE_TIMEOUT",
         "TIME_PASSIVE",
         "TIME_PASSIVE_PARTIAL",
         "TIME_PASSIVE_ABORT",
@@ -96,7 +100,7 @@ TIMED_EXIT_REASONS: frozenset[str] = frozenset(
         "REGIME_FLIP_PASSIVE_TIMEOUT",
     }
 )
-PASSIVE_FILLED_EXIT_REASONS: frozenset[str] = frozenset({"TIME_PASSIVE", "REGIME_FLIP_PASSIVE"})
+PASSIVE_FILLED_EXIT_REASONS: frozenset[str] = frozenset({"TIME_PASSIVE", "TIME_DELAYED_PASSIVE", "REGIME_FLIP_PASSIVE"})
 
 ExitMode = Literal["v54_be20_45m", "unchoked_session", "close_trail_uncapped"]
 MissingDataBehavior = Literal["fail_closed", "neutral_passthrough"]
@@ -799,6 +803,25 @@ def simulate_compound_outcome(
                     exit_reason = ratcheted_gap_reason if ratcheted else "STOP_GAP"
                     is_stop = True
                     _record_stop_collar(fm, bar.open, cur_stop)
+                elif cfg.enable_passive_timed_exit:
+                    exit_price, exit_minute, exit_reason, is_stop = simulate_passive_first_timed_exit(
+                        bars,
+                        fm,
+                        d_sign,
+                        cur_stop,
+                        cfg.slippage_bps_per_side,
+                        target_shares=target_shares,
+                        base_reason="TIME_DELAYED",
+                        is_ratcheted=ratcheted,
+                        ratcheted_reason=ratcheted_reason,
+                        ratcheted_gap_reason=ratcheted_gap_reason,
+                    )
+                    if exit_reason == "INCOMPLETE_EXIT":
+                        exit_price = None
+                        passive_incomplete = True
+                    elif is_stop:
+                        raw_px = bars[exit_minute].open if "GAP" in exit_reason else cur_stop
+                        _record_stop_collar(exit_minute, raw_px, cur_stop)
                 else:
                     exit_price = bar.open * (1.0 - d_sign * _effective_timed_slip())
                     exit_minute = fm

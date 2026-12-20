@@ -324,6 +324,21 @@ def test_codex_review_regressions_participation_breadth_loso_and_hash() -> None:
     )
     assert skip_thin == "INCOMPLETE_EXIT" and out_thin is not None and out_thin.exit_reason == "INCOMPLETE_EXIT"
 
+    # Delayed timed exit (missing deadline bar) must also obey passive participation limits.
+    del comp_thin_bars[56]  # entry_minute=11, max_holding_minutes=45 -> end_min=56
+    out_del, skip_del = simulate_compound_outcome(
+        p_thin,
+        comp_thin_bars,
+        CompoundReplayConfig(
+            exit_mode="v54_be20_45m",
+            max_holding_minutes=45,
+            enable_passive_timed_exit=True,
+            slippage_bps_per_side=2.0,
+        ),
+        target_shares=10_000,
+    )
+    assert skip_del == "INCOMPLETE_EXIT" and out_del is not None and out_del.exit_reason == "INCOMPLETE_EXIT"
+
     # 2) P2: Breadth snapshot excludes symbols whose minute-0 bar has zero volume.
     d = "2026-11-10"
     syms = sorted(V54_CANDIDATE_SYMBOLS)[:10]
