@@ -452,3 +452,105 @@ def test_trailing_liquidity_uses_median_not_mean() -> None:
     med_dv = history.trailing_median_1m_dv("NVDA")
     assert med_dv is not None
     assert math.isclose(med_dv, 1_000_000.0, rel_tol=1e-6)
+
+
+def test_actual_entry_price_jump_respects_notional_caps() -> None:
+    tapes = _make_synthetic_tapes(num_days=8)
+    target_tape = tapes[7]
+    # Jump all morning SIP execution prices to 110% of pre-decision IEX reference
+    new_sip = {}
+    for sym, smap in target_tape.sip_bars.items():
+        ref_px = target_tape.iex_bars[sym][1].close
+        mutated = dict(smap)
+        for m in range(2, 120):
+            jp = ref_px * 1.10
+            mutated[m] = Bar1m(jp, jp * 1.001, jp * 0.999, jp, 50_000.0)
+        new_sip[sym] = mutated
+    tapes[7] = replace(target_tape, sip_bars=new_sip)
+
+    res = run_replay(
+        tapes,
+        V53_THREE_SLEEVE_TWAP5_POLICY,
+        ExecutionModelConfig(slip_bps=0.0, include_trade_details=True),
+    )
+    morn_trades = [t for t in res.daily_results[7].trades if t.sleeve == MORNING_SLEEVE]
+    assert len(morn_trades) == 4
+    total_gross = sum(t.entry_notional_usd for t in morn_trades)
+    max_gross = min(DEFAULT_EQUITY_USD * V53_THREE_SLEEVE_TWAP5_POLICY.gross_multiplier, 180_000.0)
+    assert total_gross <= max_gross + 1e-6
+
+
+def test_empty_signals_json_reports_depth_stress_unavailable(tmp_path: Path) -> None:
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    for tape in _make_synthetic_tapes(num_days=9):
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+    (tmp_path / "signals.json").write_text("[]", encoding="utf-8")
+
+    report = run_full_evaluation(tmp_path, include_trade_details=False, include_stress_suite=True)
+    assert report["stress_suite"]["depth_stress"]["status"] == "unavailable"
+
+
+def test_truncated_regular_session_fails_closed_not_half_day(tmp_path: Path) -> None:
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    tapes = _make_synthetic_tapes(num_days=8)
+    for idx, tape in enumerate(tapes):
+        cutoff = 210 if idx == 7 else 390
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items() if m < cutoff}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items() if m < cutoff}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+
+    loaded = load_jevdata_tapes(tmp_path)
+    assert loaded[7].session_minutes == 390
+    with pytest.raises(ValueError, match="Unavailable exit bar"):
+        run_replay(loaded, V53_THREE_SLEEVE_TWAP5_POLICY, ExecutionModelConfig(include_trade_details=True))
+
+
+def test_sleeve_attribution_matches_fallback_period_boundaries(tmp_path: Path) -> None:
+    iex_dir = tmp_path / "iex"
+    sip_dir = tmp_path / "sip"
+    iex_dir.mkdir()
+    sip_dir.mkdir()
+    for tape in _make_synthetic_tapes(num_days=9):
+        iex_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.iex_bars.items()
+        }
+        sip_payload = {
+            sym: {str(m): [b.open, b.high, b.low, b.close, b.volume] for m, b in smap.items()}
+            for sym, smap in tape.sip_bars.items()
+        }
+        (iex_dir / f"{tape.date}.json").write_text(json.dumps(iex_payload), encoding="utf-8")
+        (sip_dir / f"{tape.date}.json").write_text(json.dumps(sip_payload), encoding="utf-8")
+
+    report = run_full_evaluation(tmp_path, include_trade_details=False, include_stress_suite=False)
+    daily = report["daily_net"]
+    # First period fallback is the first 4 sessions (dates[:4]), last period is final 5 (dates[4:])
+    attr = report["primary"]["sleeve_attribution_before_fees"]
+    for sl_name in (MORNING_SLEEVE, MIDDAY_SLEEVE, POWER_HOUR_SLEEVE):
+        exp_first = round(sum(r["sleeve_net_before_fees_usd"][sl_name] for r in daily[:4]) / 4, 2)
+        exp_last = round(sum(r["sleeve_net_before_fees_usd"][sl_name] for r in daily[4:]) / 5, 2)
+        assert math.isclose(attr[sl_name]["first_per_day_usd"], exp_first, abs_tol=1e-2)
+        assert math.isclose(attr[sl_name]["last_per_day_usd"], exp_last, abs_tol=1e-2)
+    assert any(attr[sl]["first_per_day_usd"] != 0.0 for sl in (MORNING_SLEEVE, MIDDAY_SLEEVE, POWER_HOUR_SLEEVE))

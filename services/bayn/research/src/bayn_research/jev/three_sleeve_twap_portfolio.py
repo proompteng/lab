@@ -37,6 +37,7 @@ import random
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import date as calendar_date
 from pathlib import Path
 from typing import Any
 
@@ -380,13 +381,22 @@ def _parse_bars_map(raw: Mapping[str, Any]) -> dict[str, dict[int, Bar1m]]:
     return out
 
 
-def _infer_session_minutes(date_str: str, sip_bars: Mapping[str, Mapping[int, Bar1m]]) -> int:
-    if date_str == "2026-11-27":
+def scheduled_nyse_session_minutes(date_str: str) -> int:
+    """Return scheduled NYSE regular session duration independently of bar coverage.
+
+    Early-close sessions (13:00 ET, 210 minutes) cover the Friday after Thanksgiving
+    (4th Thursday of November), July 3 when July 4 falls Tue-Fri, and December 24
+    on weekdays. All other trading dates return 390 minutes.
+    """
+    d = calendar_date.fromisoformat(date_str)
+    wd = d.weekday()  # Mon=0 .. Fri=4
+    if d.month == 11 and wd == 4 and 23 <= d.day <= 29:
         return 210
-    max_minute = max((max(m.keys()) for m in sip_bars.values() if m), default=-1)
-    if max_minute < 0:
-        return 0
-    return 210 if max_minute <= 215 else 390
+    if d.month == 7 and d.day == 3 and wd in (0, 1, 2, 3):
+        return 210
+    if d.month == 12 and d.day == 24 and wd in (0, 1, 2, 3, 4):
+        return 210
+    return 390
 
 
 def load_jevdata_tapes(
@@ -427,7 +437,7 @@ def load_jevdata_tapes(
             raise FileNotFoundError(f"Missing bar file for {d}: {iex_path} / {sip_path}")
         iex_bars = _parse_bars_map(json.loads(iex_path.read_text(encoding="utf-8")))
         sip_bars = _parse_bars_map(json.loads(sip_path.read_text(encoding="utf-8")))
-        sess_mins = _infer_session_minutes(d, sip_bars)
+        sess_mins = scheduled_nyse_session_minutes(d)
         tapes.append(
             SessionTape(
                 date=d,
@@ -482,7 +492,9 @@ def build_empirical_depth_tables(
     for sym in symbols:
         if len(samples[sym]) >= 10 and med_1m_dv[sym] > 0.0:
             ratios.append(statistics.median(samples[sym]) / med_1m_dv[sym])
-    proxy_ratio = statistics.median(ratios) if ratios else 0.0010
+    if not ratios:
+        return {}, {}
+    proxy_ratio = statistics.median(ratios)
 
     def _pct(vals: Sequence[float], q: float) -> float:
         svals = sorted(vals)
@@ -794,6 +806,7 @@ def _first_valid_sip_bar(
 class _ActiveLegState:
     symbol: str
     side: int
+    target_notional_usd: float
     ref_price: float
     prior_5m_vol: float
     stop_dist: float
@@ -859,6 +872,7 @@ def _execute_sleeve_twap(
             _ActiveLegState(
                 symbol=sym,
                 side=side,
+                target_notional_usd=target_n,
                 ref_price=ref_px,
                 prior_5m_vol=pv,
                 stop_dist=stop_dist,
@@ -986,6 +1000,12 @@ def _execute_sleeve_twap(
                 and m < exit_start_minute
             ):
                 add_sh = leg.slice_shares[m - entry_start_minute]
+                if add_sh > 0:
+                    remaining_budget = max(0.0, leg.target_notional_usd - max(leg.entry_cost_raw, leg.entry_cost_fill))
+                    prelim_slip = _effective_slip(leg.symbol, add_sh * op)
+                    unit_notional = op * (1.0 + max(0.0, leg.side * prelim_slip / 10_000.0))
+                    max_budget_sh = int(remaining_budget // unit_notional) if unit_notional > 0.0 else 0
+                    add_sh = min(add_sh, max_budget_sh)
                 if add_sh > 0:
                     slice_notional = add_sh * op
                     if walk_ref_depth_table and leg.symbol in walk_ref_depth_table:
@@ -1374,13 +1394,22 @@ def sign_flip_p_value(
     return round((exceed + 1) / (iterations + 1), 6)
 
 
+def _resolve_period_date_sets(daily_results: Sequence[DailyResult]) -> tuple[set[str], set[str]]:
+    first_dates = {r.date for r in daily_results if r.date <= "2026-09-21"}
+    last_dates = {r.date for r in daily_results if r.date >= "2026-09-22"}
+    if first_dates and last_dates:
+        return first_dates, last_dates
+    dates = [r.date for r in daily_results]
+    half = len(dates) // 2
+    return set(dates[:half]), set(dates[half:])
+
+
 def summarize_periods(
     daily_results: Sequence[DailyResult],
     recent14_dates: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compute matched period statistics keeping every eligible day in denominator."""
     vals = [r.net_pnl_usd for r in daily_results]
-    n = len(vals)
     dmap = {r.date: r.net_pnl_usd for r in daily_results}
 
     def _stats(sub_vals: Sequence[float]) -> dict[str, Any]:
@@ -1399,12 +1428,9 @@ def summarize_periods(
             "win_rate_pct": round(wins / len(sub_vals) * 100.0, 1),
         }
 
-    first_57 = [r.net_pnl_usd for r in daily_results if r.date <= "2026-09-21"]
-    last_63 = [r.net_pnl_usd for r in daily_results if r.date >= "2026-09-22"]
-    if not first_57 or not last_63:
-        half = n // 2
-        first_57 = vals[:half]
-        last_63 = vals[half:]
+    first_dates, last_dates = _resolve_period_date_sets(daily_results)
+    first_57 = [r.net_pnl_usd for r in daily_results if r.date in first_dates]
+    last_63 = [r.net_pnl_usd for r in daily_results if r.date in last_dates]
 
     monthly: dict[str, list[float]] = {}
     for r in daily_results:
@@ -1506,11 +1532,12 @@ def run_full_evaluation(
     primary = run_replay(tapes, policy, base_cfg, p50_depth_table=p50_depth, p25_depth_table=p25_depth)
     primary_periods = summarize_periods(primary.daily_results, recent14 or None)
 
+    first_dates, last_dates = _resolve_period_date_sets(primary.daily_results)
     sleeve_attr: dict[str, dict[str, float]] = {}
     for sl_name in (MORNING_SLEEVE, MIDDAY_SLEEVE, POWER_HOUR_SLEEVE):
         s_vals = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results]
-        s_h1 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date <= "2026-09-21"]
-        s_h2 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date >= "2026-09-22"]
+        s_h1 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date in first_dates]
+        s_h2 = [r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date in last_dates]
         s_r14 = [
             next(
                 (r.sleeve_net_before_fees_usd.get(sl_name, 0.0) for r in primary.daily_results if r.date == d),
