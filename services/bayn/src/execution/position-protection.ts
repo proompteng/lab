@@ -64,6 +64,8 @@ export interface PositionProtectionObservation {
   readonly exitDue: boolean
   readonly exitTarget?: JevExitTarget
   readonly fillAnchored?: boolean
+  readonly minimumProtectionQuantityAtoms?: bigint
+  readonly fractionalProtectionSupported?: boolean
   readonly observedAt: string
   readonly prices?: Pick<
     FundedEntryExitPlan['levels'],
@@ -125,6 +127,27 @@ type ProtectionEvent =
   | { readonly type: 'CHECK_LOOKUP'; readonly due: boolean }
 
 const exitRequested = (facts: PositionProtectionObservation): boolean => facts.exitDue || facts.exitTarget !== undefined
+const nonViableProtection = (facts: PositionProtectionObservation, exposure: bigint): boolean => {
+  if (exposure <= 0n) return false
+  if (facts.minimumProtectionQuantityAtoms !== undefined && exposure < facts.minimumProtectionQuantityAtoms) {
+    return true
+  }
+  if (
+    instrumentMarket(facts.plan.levels.symbol) === MarketKind.Equity &&
+    exposure % quantityScale !== 0n &&
+    (isShortExitPlan(facts.plan) || facts.fractionalProtectionSupported === false)
+  ) {
+    return true
+  }
+  const prices = facts.prices ?? facts.plan.levels
+  const limit = BigInt(
+    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt) === 'BRACKET'
+      ? prices.profitLimitPriceMicros
+      : prices.stopLimitPriceMicros,
+  )
+  const notional = (exposure * limit + (isShortExitPlan(facts.plan) ? quantityScale - 1n : 0n)) / quantityScale
+  return notional <= 0n
+}
 const unconfirmedIexStop = (facts: PositionProtectionObservation): boolean =>
   !facts.exitDue &&
   facts.exitTarget !== undefined &&
@@ -188,6 +211,7 @@ export const positionProtectionMachine = setup({
     exceedsPlan: ({ event }) =>
       event.type === 'OBSERVE' && event.exposure > BigInt(event.facts.plan.maximumQuantityAtoms),
     exitRequested: ({ event }) => event.type === 'OBSERVE' && exitRequested(event.facts),
+    nonViableProtection: ({ event }) => event.type === 'OBSERVE' && nonViableProtection(event.facts, event.exposure),
     reanchorBracket: ({ event }) => {
       if (event.type !== 'OBSERVE') return false
       const { facts, exposure } = event
@@ -220,6 +244,7 @@ export const positionProtectionMachine = setup({
           { guard: 'flat', target: 'Complete' },
           { guard: 'exceedsPlan', target: 'BlockUnbound' },
           { guard: 'exitRequested', target: 'LiquidateResidual' },
+          { guard: 'nonViableProtection', target: 'LiquidateResidual' },
           { guard: 'applicationOnly', target: 'WaitApplication' },
           { guard: 'nativePairAvailable', target: 'ArmOco' },
           { target: 'ArmStop' },
