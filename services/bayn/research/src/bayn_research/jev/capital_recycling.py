@@ -857,6 +857,7 @@ def run_signal_stream_replacement_replay(
         def adv(
             to_m: int,
             _sip: dict[str, dict[str, list[float]]] = sip,
+            _date: str = d,
         ) -> None:
             nonlocal open_pos
             still: list[dict[str, object]] = []
@@ -906,14 +907,12 @@ def run_signal_stream_replacement_replay(
                             break
                     p["last_m"] = m
                 if not closed and to_m >= int(p["end_m"]):
-                    b = None
-                    for mm in range(int(p["end_m"]), int(p["ent_m"]) - 1, -1):
-                        if str(mm) in bars:
-                            b = bars[str(mm)]
-                            break
-                    if b is not None:
-                        px = b[3] * (1.0 - slip_bps / 1e4) if int(p["side"]) == 1 else b[3] * (1.0 + slip_bps / 1e4)
-                        close_p(p, int(p["end_m"]), px, "TIME")
+                    end_m = int(p["end_m"])
+                    b = bars.get(str(end_m))
+                    if b is None or b[3] <= 0:
+                        raise ValueError(f"Missing scheduled exit bar for {p['sym']} at minute {end_m} on {_date}")
+                    px = b[3] * (1.0 - slip_bps / 1e4) if int(p["side"]) == 1 else b[3] * (1.0 + slip_bps / 1e4)
+                    close_p(p, end_m, px, "TIME")
                     closed = True
                 if not closed:
                     still.append(p)
@@ -979,7 +978,7 @@ def run_signal_stream_replacement_replay(
                     continue
                 ev_p = next((p for p in open_pos if str(p["sym"]) == evict_sym), None)
                 ev_b = sip.get(evict_sym, {}).get(str(ent_m)) if ev_p is not None else None
-                if ev_p is None or ev_b is None:
+                if ev_p is None or ev_b is None or ev_b[0] <= 0 or ev_b[4] <= 0:
                     continue
                 ev_px = ev_b[0] * (1.0 - slip_bps / 1e4) if int(ev_p["side"]) == 1 else ev_b[0] * (1.0 + slip_bps / 1e4)
                 # Verify candidate can afford >= 1 share under post-eviction exposure BEFORE closing incumbent.
