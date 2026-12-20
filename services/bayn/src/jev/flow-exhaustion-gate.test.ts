@@ -422,6 +422,68 @@ describe('flow-exhaustion-gate', () => {
     expect(zeroDecision.alignedOrderFlowImbalanceBps).toBeNull()
   })
 
+  it('aligns own and benchmark return intervals to common bar timestamps before comparing', () => {
+    // Own has 10 bars: +40 bps in minutes 10..17, flat in minutes 18..19.
+    // Benchmark only has the latest 2 bars (18..19, flat). Comparing unaligned endpoints would spuriously report +40 bps.
+    const ownBars = [
+      ...makeLinearSeries('NVDA', 10, 8, 100_000_000n, 100_400_000n),
+      ...makeLinearSeries('NVDA', 18, 2, 100_400_000n, 100_400_000n),
+    ]
+    const partialBench = makeLinearSeries('QQQ', 18, 2, 500_000_000n, 500_000_000n)
+    const aligned = evaluateFlowExhaustionGate({
+      symbol: 'NVDA',
+      side: FlowExhaustionSide.Long,
+      evaluatedAt: atMinute(20),
+      ownBars,
+      benchmarkBars: partialBench,
+    })
+    expect(aligned.admitted).toBe(true)
+    expect(aligned.ownWindowBarCount).toBe(2)
+    expect(aligned.benchmarkWindowBarCount).toBe(2)
+    expect(aligned.ownReturnBpsMicros).toBe('0')
+    expect(aligned.benchmarkReturnBpsMicros).toBe('0')
+    expect(aligned.signedRelativeExtensionBpsMicros).toBe('0')
+
+    // When fewer than minimumWindowBars timestamps overlap, classify as missing history.
+    const disjointOwn = [
+      makeBar('NVDA', 10, 100_000_000n, 100_000_000n),
+      makeBar('NVDA', 19, 100_400_000n, 100_400_000n),
+    ]
+    const disjointBench = [
+      makeBar('QQQ', 11, 500_000_000n, 500_000_000n),
+      makeBar('QQQ', 19, 500_000_000n, 500_000_000n),
+    ]
+    const closed = evaluateFlowExhaustionGate(
+      {
+        symbol: 'NVDA',
+        side: FlowExhaustionSide.Long,
+        evaluatedAt: atMinute(20),
+        ownBars: disjointOwn,
+        benchmarkBars: disjointBench,
+      },
+      defaultFlowExhaustionGatePolicy,
+    )
+    expect(closed.admitted).toBe(false)
+    expect(closed.neutralPassthrough).toBe(false)
+    expect(closed.ownWindowBarCount).toBe(1)
+    expect(closed.benchmarkWindowBarCount).toBe(1)
+    expect(closed.rejectionReasons).toEqual([FlowExhaustionRejectionReason.InsufficientBenchmarkHistory])
+
+    const passthrough = evaluateFlowExhaustionGate(
+      {
+        symbol: 'NVDA',
+        side: FlowExhaustionSide.Long,
+        evaluatedAt: atMinute(20),
+        ownBars: disjointOwn,
+        benchmarkBars: disjointBench,
+      },
+      neutralFallbackFlowExhaustionGatePolicy,
+    )
+    expect(passthrough.admitted).toBe(true)
+    expect(passthrough.neutralPassthrough).toBe(true)
+    expect(passthrough.rejectionReasons).toEqual([FlowExhaustionRejectionReason.InsufficientBenchmarkHistory])
+  })
+
   it('leaves pinned active protocol policy hashes completely unchanged', () => {
     expect(v47EquityPolicyHash).toBeString()
     expect(v51EquityPolicyHash).toBeString()

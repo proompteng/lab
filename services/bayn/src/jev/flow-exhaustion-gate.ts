@@ -456,10 +456,50 @@ export const evaluateFlowExhaustionGate = (
     })
   }
 
-  const ownFirst = ownSelection.bars[0]!
-  const ownLast = ownSelection.bars[ownSelection.bars.length - 1]!
-  const benchFirst = benchmarkSelection.bars[0]!
-  const benchLast = benchmarkSelection.bars[benchmarkSelection.bars.length - 1]!
+  // Align own and benchmark returns to common completed barStartAt timestamps so partial history or
+  // delayed bars cannot produce spurious relative extension from mismatched measurement intervals.
+  const benchmarkByStartNanos = new Map<bigint, FlowExhaustionBar>()
+  for (const bar of benchmarkSelection.bars) {
+    benchmarkByStartNanos.set(intradayInstantNanos(bar.barStartAt), bar)
+  }
+  const alignedOwnBars: FlowExhaustionBar[] = []
+  const alignedBenchmarkBars: FlowExhaustionBar[] = []
+  for (const ownBar of ownSelection.bars) {
+    const matchedBenchmark = benchmarkByStartNanos.get(intradayInstantNanos(ownBar.barStartAt))
+    if (matchedBenchmark !== undefined) {
+      alignedOwnBars.push(ownBar)
+      alignedBenchmarkBars.push(matchedBenchmark)
+    }
+  }
+
+  if (alignedOwnBars.length < policy.minimumWindowBars) {
+    const insufficientReason =
+      ownSelection.bars.length < benchmarkSelection.bars.length
+        ? FlowExhaustionRejectionReason.InsufficientOwnHistory
+        : FlowExhaustionRejectionReason.InsufficientBenchmarkHistory
+    const canPassthrough = policy.missingDataBehavior === FlowExhaustionMissingDataBehavior.NeutralPassthrough
+    return finalizeDecision({
+      schemaVersion: 'bayn.jev-flow-exhaustion-gate-decision.v1',
+      policyHash,
+      symbol: candidate.symbol,
+      side: candidate.side,
+      benchmarkSymbolUsed,
+      admitted: canPassthrough,
+      neutralPassthrough: canPassthrough,
+      rejectionReasons: [insufficientReason],
+      ownWindowBarCount: alignedOwnBars.length,
+      benchmarkWindowBarCount: alignedBenchmarkBars.length,
+      ownReturnBpsMicros: null,
+      benchmarkReturnBpsMicros: null,
+      signedRelativeExtensionBpsMicros: null,
+      alignedOrderFlowImbalanceBps: null,
+    })
+  }
+
+  const ownFirst = alignedOwnBars[0]!
+  const ownLast = alignedOwnBars[alignedOwnBars.length - 1]!
+  const benchFirst = alignedBenchmarkBars[0]!
+  const benchLast = alignedBenchmarkBars[alignedBenchmarkBars.length - 1]!
 
   const ownStart = BigInt(ownFirst.openPriceMicros)
   const ownEnd = BigInt(ownLast.closePriceMicros)
@@ -480,7 +520,7 @@ export const evaluateFlowExhaustionGate = (
     rejectionReasons.push(FlowExhaustionRejectionReason.RelativeFlowExtensionExceeded)
   }
 
-  const ofi = computeVolumeWeightedClvBps(ownSelection.bars, sideSign)
+  const ofi = computeVolumeWeightedClvBps(alignedOwnBars, sideSign)
   if (
     policy.maximumAlignedOrderFlowImbalanceBps !== undefined &&
     ofi.totalVolume > 0n &&
@@ -499,8 +539,8 @@ export const evaluateFlowExhaustionGate = (
     admitted: rejectionReasons.length === 0,
     neutralPassthrough: false,
     rejectionReasons,
-    ownWindowBarCount,
-    benchmarkWindowBarCount,
+    ownWindowBarCount: alignedOwnBars.length,
+    benchmarkWindowBarCount: alignedBenchmarkBars.length,
     ownReturnBpsMicros: ownReturnBpsMicros.toString(),
     benchmarkReturnBpsMicros: benchmarkReturnBpsMicros.toString(),
     signedRelativeExtensionBpsMicros: signedRelativeExtensionBpsMicros.toString(),
