@@ -31,6 +31,10 @@ import { quantityScale } from '../quantity'
 import {
   evaluateDynamicExitPolicy,
   planDynamicExitAlpacaReplacement,
+  unchokedHold45DynamicExitPolicy,
+  unchokedHold45DynamicExitPolicyHash,
+  unchokedSessionHoldDynamicExitPolicy,
+  unchokedSessionHoldDynamicExitPolicyHash,
   type DynamicExitPolicy,
   type DynamicExitSnapshot,
 } from './dynamic-exit-policy'
@@ -1146,6 +1150,67 @@ describe('dynamic exit study selection', () => {
     )
     expect(() => evaluateDynamicExitStudy({ ...tape, sessionDates: studyDates.slice(1) })).toThrow(
       'missing from the session manifest',
+    )
+  })
+})
+
+describe('DISABLED ratchet mode and unchoked dynamic exit presets', () => {
+  for (const side of sides) {
+    const sign = signOf(side)
+    test(`${side} holds across large MFE without emitting RATCHET while preserving stop/target/hold checks`, () => {
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 10 }), unchokedSessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'HOLD',
+        reason: 'NO_TIGHTENING',
+      })
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 45 }), unchokedHold45DynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'TIME_DECAY_EXIT',
+        reason: 'MAXIMUM_HOLD',
+      })
+      expect(decide(snapshot(side, { mfe: 2_500_000n, minutes: 385 }), unchokedSessionHoldDynamicExitPolicy)).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'TIME_DECAY_EXIT',
+        reason: 'MAXIMUM_HOLD',
+      })
+      expect(
+        decide(
+          snapshot(side, { mfe: 2_500_000n, market: entry - sign * 400_000n, minutes: 10 }),
+          unchokedSessionHoldDynamicExitPolicy,
+        ),
+      ).toEqual({
+        initialRiskMicros: 400_000n,
+        kind: 'RETRACE_EXIT_CHECK',
+        reason: 'ACTIVE_EXIT_AT_MARKET',
+      })
+      const baseSnap = snapshot(side, { mfe: 2_500_000n, minutes: 10 })
+      const stale = { ...baseSnap, quote: { ...baseSnap.quote, observedAt: at(1) } }
+      expect(evaluateDynamicExitPolicy(unchokedSessionHoldDynamicExitPolicy, stale)).toMatchObject({
+        failure: { reason: 'STALE_OR_FUTURE_EVIDENCE' },
+      })
+      const loosened = {
+        ...baseSnap,
+        protection: {
+          ...baseSnap.protection,
+          stopPriceMicros: baseSnap.protection.initialStopPriceMicros - sign * 10_000n,
+        },
+      }
+      expect(evaluateDynamicExitPolicy(unchokedSessionHoldDynamicExitPolicy, loosened)).toMatchObject({
+        failure: { reason: 'INVALID_GEOMETRY' },
+      })
+    })
+  }
+
+  test('exports validated, hash-bound unchoked presets', () => {
+    expect(unchokedHold45DynamicExitPolicy.ratchet).toEqual({ kind: 'DISABLED' })
+    expect(unchokedHold45DynamicExitPolicy.maximumHoldingMinutes).toBe(45)
+    expect(unchokedHold45DynamicExitPolicyHash).toBe(
+      Result.getOrThrow(canonicalHashV1Result(unchokedHold45DynamicExitPolicy)),
+    )
+    expect(unchokedSessionHoldDynamicExitPolicy.ratchet).toEqual({ kind: 'DISABLED' })
+    expect(unchokedSessionHoldDynamicExitPolicy.maximumHoldingMinutes).toBe(385)
+    expect(unchokedSessionHoldDynamicExitPolicyHash).toBe(
+      Result.getOrThrow(canonicalHashV1Result(unchokedSessionHoldDynamicExitPolicy)),
     )
   })
 })
