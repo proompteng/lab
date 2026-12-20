@@ -284,7 +284,7 @@ export const v4ShadowVariants: readonly V4ShadowVariantConfig[] = Object.freeze(
   v4StaggeredTwoPairVariant,
 ])
 
-const controlPrograms = [jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
+const controlPrograms = [jevPrograms.JEV_V52, jevPrograms.JEV_V50, jevPrograms.JEV_V49] as const
 
 const policyRule = {
   version: 'bayn.intraday-alpha.v4-shadow.v1' as const,
