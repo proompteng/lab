@@ -1518,6 +1518,26 @@ test('v52 headroom-capped evaluateFundedSellSizing gates short displayed bid dep
     }),
   )
   expect(oneShareSized.quantities['NVDA']).toBe('1000000000')
+
+  // Codex P2 exact share-ceiling preservation when short bid falls below planned minimumEntryPrice ($135 -> $133.33):
+  // 81 planned shares at $135 encodes $10,935 notional -> must stay capped at 81 shares (NOT expand to 82 shares at $133.33).
+  const eightyOneSharesWeight =
+    Number((81n * 135_000_000n * 1_000_000_000n + 93_000_000_000n - 1n) / 93_000_000_000n) / 1_000_000_000
+  const lowerBidSized = Result.getOrThrow(
+    evaluateFundedSellSizing({
+      bidPriceMicros: { NVDA: '133330000' },
+      bidSize: { NVDA: 200 },
+      targetWeights: { NVDA: -eightyOneSharesWeight },
+      capitalMicros: '93000000000',
+      precision: candidateJevProtocolV52Document.executionModel.precision,
+      plans: { NVDA: shortPlan },
+      minimumBidDepthCoverageBps: 10_000,
+      sizingMode: { mode: 'risk-parity', policy: v52RiskParityPolicy },
+      plannedEntryPriceMicros: { NVDA: '135000000' },
+      enforceTargetWeightCap: true,
+    }),
+  )
+  expect(lowerBidSized.quantities['NVDA']).toBe('81000000000')
 })
 
 test('v52 outside-envelope trade-anchored recovery clamps passive quote side so compiled reference prices satisfy bid <= ask', () => {

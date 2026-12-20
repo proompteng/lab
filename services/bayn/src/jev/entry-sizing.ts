@@ -84,16 +84,25 @@ const effectiveWeightCappedGrossExposureMicros = (
   capitalMicros: string,
   weight: number,
   maxPositionNotionalBps: number,
+  plannedEntryPriceMicros: string,
+  effectiveEntryPriceMicros: string,
   remainingGrossExposureMicros?: string,
   enforceTargetWeightCap = false,
 ): string | undefined => {
   if (!enforceTargetWeightCap) return remainingGrossExposureMicros
   const weightBillionths = BigInt(Math.round(weight * Number(WEIGHT_SCALE)))
-  const capFromWeight =
+  const rawWeightCap =
     weightBillionths > 0n && weightBillionths * 10_000n < BigInt(maxPositionNotionalBps) * WEIGHT_SCALE
       ? (BigInt(capitalMicros) * weightBillionths) / WEIGHT_SCALE
       : undefined
-  if (capFromWeight === undefined) return remainingGrossExposureMicros
+  if (rawWeightCap === undefined) return remainingGrossExposureMicros
+  const planned = BigInt(plannedEntryPriceMicros)
+  const effective = BigInt(effectiveEntryPriceMicros)
+  // Preserve the integer share ceiling derived at plannedEntryPrice even when executable price moves lower
+  // (e.g., short bid dropping below minimumEntryPrice must not expand shares past remaining open-risk budget).
+  const sharePreservingCap =
+    planned > 0n && effective > 0n && effective < planned ? (rawWeightCap / planned) * effective : rawWeightCap
+  const capFromWeight = sharePreservingCap < rawWeightCap ? sharePreservingCap : rawWeightCap
   if (remainingGrossExposureMicros === undefined) return capFromWeight.toString()
   const existing = BigInt(remainingGrossExposureMicros)
   return (capFromWeight < existing ? capFromWeight : existing).toString()
@@ -164,6 +173,8 @@ export const evaluateFundedBuySizing = (
         input.capitalMicros,
         weight,
         policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
         input.remainingGrossExposureMicros,
         input.enforceTargetWeightCap === true,
       )
@@ -280,6 +291,8 @@ export const evaluateFundedSellSizing = (
         input.capitalMicros,
         shortWeight,
         policy.maximumWeightBps,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
         input.remainingGrossExposureMicros,
         input.enforceTargetWeightCap === true,
       )
