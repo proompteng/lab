@@ -35,6 +35,9 @@ def test_direct_dashboard():
     assert app["readinessProbe"]["httpGet"] == {"path": "/api/health", "port": "dashboard"}
     assert app["readinessProbe"]["timeoutSeconds"] == 12
     assert app["resources"]["limits"]["cpu"] == "8"
+    assert app["resources"]["requests"]["memory"] == "4Gi"
+    assert app["resources"]["limits"]["memory"] == "12Gi"
+    assert {e["name"]: e["value"] for e in app["env"]}["TOKIO_WORKER_THREADS"] == "16"
     assert app["args"] == [
         "orx",
         "up",

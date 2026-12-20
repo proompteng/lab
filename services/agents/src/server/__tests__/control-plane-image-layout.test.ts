@@ -9,7 +9,7 @@ const agentsShellEntrypoint = () =>
   readFileSync(new URL('../../../scripts/agents-shell-entrypoint.sh', import.meta.url), 'utf8')
 const agentsNixImage = () => readFileSync(new URL('../../../../../nix/images/agents.nix', import.meta.url), 'utf8')
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url))
-const pstackCommit = '6d25df69f0baf6600807d82975d75139f3b1ab92'
+const pstackSource = JSON.parse(readFileSync(new URL('../../../scripts/pstack/source.json', import.meta.url), 'utf8'))
 
 const listProductionSources = (dir: string): string[] =>
   readdirSync(dir).flatMap((entry) => {
@@ -81,23 +81,18 @@ describe('Agents control-plane image layout', () => {
   })
 
   it('bundles the pinned Poteto pstack skills for agents-shell startup', () => {
-    const content = dockerfile()
     const bundleTarget = dockerfileTarget('pstack-bundle')
     const shellTarget = dockerfileTarget('agents-shell')
 
-    expect(content).toContain('ARG PSTACK_REPOSITORY=https://github.com/michael-denyer/pstack-claude.git')
-    expect(content).toContain(`ARG PSTACK_COMMIT=${pstackCommit}`)
-    expect(bundleTarget).toContain('FROM agents-tools AS pstack-bundle')
-    expect(bundleTarget).toContain(
-      'git -C /opt/agents-shell/pstack-source fetch -q --depth=1 origin "${PSTACK_COMMIT}"',
-    )
-    expect(bundleTarget).toContain('plugins/pstack/skills/poteto-mode/SKILL.md')
-    expect(bundleTarget).toContain('plugins/pstack/skills/poteto-mode/references/codex-tools.md')
-    expect(bundleTarget).toMatch(/SKILL\.md.*wc -l\)" = 68\b/)
+    expect(pstackSource.url).toMatch(/^https:\/\/codeload\.github\.com\/cursor\/plugins\/tar\.gz\/[0-9a-f]{40}$/)
+    expect(pstackSource.sha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(bundleTarget).toContain('COPY services/agents/scripts/pstack /tmp/pstack')
+    expect(bundleTarget).toContain('jq -r .url source.json')
+    expect(bundleTarget).toContain('jq -r .sha256 source.json')
+    expect(bundleTarget).toContain('sha256sum -c -')
+    expect(bundleTarget).toContain('python3 build.py pstack /opt/agents-shell/pstack')
     expect(bundleTarget).not.toContain('.codex-plugin/prompts')
-    expect(shellTarget).toContain(
-      'COPY --from=pstack-bundle /opt/agents-shell/pstack-source/plugins/pstack /opt/agents-shell/pstack',
-    )
+    expect(shellTarget).toContain('COPY --from=pstack-bundle /opt/agents-shell/pstack /opt/agents-shell/pstack')
     expect(shellTarget).toContain('chmod +x ./scripts/install-agents-shell-pstack.sh')
     expect(agentsShellEntrypoint()).toContain('./scripts/install-agents-shell-pstack.sh')
   })
@@ -105,12 +100,10 @@ describe('Agents control-plane image layout', () => {
   it('bundles the same pinned pstack tree in the production Nix agents-shell image', () => {
     const content = agentsNixImage()
 
-    expect(content).toContain('pstackVersion = "0.9.159"')
-    expect(content).toContain(`pstackCommit = "${pstackCommit}"`)
-    expect(content).toContain('hash = "sha256-dtC7o5ombOIT+Zbow5730fShruncV/YJMZzXVTEXotY="')
-    expect(content).toContain('pname = "agents-shell-pstack"')
-    expect(content).toContain('cp -R plugins/pstack "$out/opt/agents-shell/pstack"')
-    expect(content).toMatch(/SKILL\.md.*wc -l\)" = 68\b/)
+    expect(content).toContain('pstackDir = repoRoot + "/services/agents/scripts/pstack"')
+    expect(content).toContain('pstack = lib.importJSON (pstackDir + "/source.json")')
+    expect(content).toContain('inherit (pstack) url sha256')
+    expect(content).toContain('python3 ${pstackDir}/build.py pstack "$out/opt/agents-shell/pstack"')
     expect(content).not.toContain('.codex-plugin/prompts')
     expect(content).toContain('"$out/app/services/agents/scripts/install-agents-shell-pstack.sh"')
     const shellContents = content.match(/agentsShellContents\s*=\s*commonContents\s*\+\+\s*\[([\s\S]*?)\]/)?.[1]

@@ -12,6 +12,11 @@ smoke() (
   test -x /usr/local/bin/agent-runner
   /usr/bin/env node --version
   codex --version
+  local pstack=/opt/agents-shell/pstack
+  local skills=("$pstack"/skills/*/SKILL.md)
+  test "${#skills[@]}" -eq 60
+  grep -Fq '## Running pstack in Codex' "$pstack/skills/poteto-mode/SKILL.md"
+  test -x "$pstack/skills/poteto-mode/scripts/watch-pr/watch-pr"
   orx --version
   orx skill orx-lit-review > "$temporary/guide.md"
   grep -q '^name: orx-lit-review$' "$temporary/guide.md"
