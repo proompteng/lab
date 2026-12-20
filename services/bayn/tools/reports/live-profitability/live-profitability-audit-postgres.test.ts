@@ -147,6 +147,17 @@ test.each([
     const evidence = Result.getOrThrow(decodeAuditInput(input))
     expect(clocks.get(date)?.decisions.get(document.orderedIntentIds[0]!)).toBe(document.createdAt)
     expect(clocks.get(date)?.strategyProtocol).toBe(document.bindings.strategyProtocolHash)
+    const levels = target.exitPolicy.plans[leg.symbol]!.levels
+    expect(clocks.get(date)?.v53ExitPlans.get(document.orderedIntentIds[0]!)).toEqual(
+      sleeve === 'JEV_V53'
+        ? {
+            decisionHash: document.contentHash,
+            symbol: leg.symbol,
+            stopPriceMicros: levels.stopPriceMicros,
+            profitLimitPriceMicros: levels.profitLimitPriceMicros,
+          }
+        : undefined,
+    )
     expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
     expect(evidence.sessions[0]?.entries).toEqual([
       expect.objectContaining({
