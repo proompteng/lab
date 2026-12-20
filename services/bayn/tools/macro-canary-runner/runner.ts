@@ -15,8 +15,7 @@ import { computeSignals, historyLength, wave5dRevision } from '@/tools/macro-can
 export const usage =
   'Usage: bun services/bayn/tools/macro-canary-runner/run-macro-canary-etf-rebalance.ts --output <new-receipt.json>\n' +
   '  [--mode shadow|paper-submit] [--confirm-paper-account <uuid>] [--tif day|opg]\n' +
-  '  [--exclude-symbols QQQ,SMH] [--capital-budget-usd 50000] [--bootstrap-empty-book]\n' +
-  '  [--catchup-unfilled-buys] [--collar-bps 15]'
+  '  [--exclude-symbols QQQ,SMH] [--capital-budget-usd 50000] [--bootstrap-empty-book]'
 
 export const parseOptions = (args: readonly string[]) =>
   Result.gen(function* () {
@@ -32,8 +31,6 @@ export const parseOptions = (args: readonly string[]) =>
             'capital-budget-usd': { type: 'string' },
             tif: { type: 'string', default: TimeInForce.Open },
             'bootstrap-empty-book': { type: 'boolean', default: false },
-            'catchup-unfilled-buys': { type: 'boolean', default: false },
-            'collar-bps': { type: 'string' },
           },
           tokens: true,
         }),
@@ -46,8 +43,6 @@ export const parseOptions = (args: readonly string[]) =>
       'confirm-paper-account': accountId,
       'capital-budget-usd': budget,
       'bootstrap-empty-book': bootstrapEmptyBook,
-      'catchup-unfilled-buys': catchupUnfilledBuys,
-      'collar-bps': collarBpsRaw,
     } = values
     const excludeSymbols = values['exclude-symbols']?.split(',').map((symbol) => symbol.trim().toUpperCase()) ?? []
     if (
@@ -57,19 +52,12 @@ export const parseOptions = (args: readonly string[]) =>
       output === undefined ||
       output.trim().length === 0 ||
       excludeSymbols.some((symbol) => !/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) ||
-      (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget)) ||
-      (collarBpsRaw !== undefined && !/^[1-9]\d{0,2}$/.test(collarBpsRaw))
+      (budget !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/.test(budget))
     )
       return yield* Result.fail(failure('config', usage))
     const capitalBudgetCents = budget === undefined ? undefined : cents(budget)
     if (capitalBudgetCents !== undefined && (capitalBudgetCents <= 0 || capitalBudgetCents > overnightCapCents))
       return yield* Result.fail(failure('config', '--capital-budget-usd must be positive and no more than 150000'))
-    const parsedCollarBp = collarBpsRaw === undefined ? undefined : Number(collarBpsRaw)
-    if (
-      parsedCollarBp !== undefined &&
-      (!Number.isInteger(parsedCollarBp) || parsedCollarBp < 1 || parsedCollarBp > 100)
-    )
-      return yield* Result.fail(failure('config', '--collar-bps must be an integer between 1 and 100'))
     if (
       (mode === Mode.PaperSubmit && !Schema.is(AccountId)(accountId)) ||
       (mode === Mode.Shadow && accountId !== undefined)
@@ -85,8 +73,6 @@ export const parseOptions = (args: readonly string[]) =>
       ...(accountId === undefined ? {} : { confirmPaperAccount: accountId }),
       ...(capitalBudgetCents === undefined ? {} : { capitalBudgetCents }),
       ...(bootstrapEmptyBook ? { bootstrapEmptyBook: true } : {}),
-      ...(catchupUnfilledBuys ? { catchupUnfilledBuys: true } : {}),
-      ...(parsedCollarBp === undefined ? {} : { collarBp: parsedCollarBp }),
     } satisfies Options
   })
 

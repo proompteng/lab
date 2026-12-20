@@ -24,15 +24,6 @@ import { learnPressure, pressurePolicy, type PressureResult, type PressureTrack 
 import { learnV51Shadow, v51ShadowPolicy, type V51ShadowDay, type V51ShadowTrack } from './v51-shadow'
 import { learnV52Shadow, v52ShadowPolicy, type V52ShadowDay, type V52ShadowTrack } from './v52-shadow'
 import {
-  buildDailyMetaAllocationPlan,
-  learnMacroSwingGrowthShadow,
-  macroSwingGrowthShadowPolicy,
-  type DailyMetaAllocationSnapshot,
-  type MacroSwingGrowthShadowReceipt,
-  type MacroSwingGrowthShadowReport,
-  type MacroSwingGrowthShadowTrack,
-} from './macro-swing-growth-shadow'
-import {
   learnV4Shadow,
   v4ShadowKey,
   v4ShadowPolicy,
@@ -238,9 +229,6 @@ export interface DailySleevesStatus {
   readonly v4Shadow: V4ShadowStatus | null
   readonly latestCanaryExecution: PaperExecutionRecord | null
   readonly latestV3Execution: PaperExecutionRecord | null
-  readonly latestSwingGrowth?: SleeveReceiptRecord | null
-  readonly swingGrowthShadow?: MacroSwingGrowthShadowReport | null
-  readonly dailyMetaPlan?: DailyMetaAllocationSnapshot | null
 }
 
 export interface RunSessionInput {
@@ -284,7 +272,6 @@ export interface PaperSleeveRuntimeOps {
 export interface DailySleevesRuntime {
   readonly sourceRevision: string
   readonly runCore: (signal: AbortSignal) => Promise<SleeveReceiptRecord>
-  readonly runSwingGrowth?: (signal: AbortSignal) => Promise<SleeveReceiptRecord>
   readonly canary: PaperSleeveRuntimeOps
   readonly v3: PaperSleeveRuntimeOps
   readonly runScorecard: (receipts: DailyReceipts, signal: AbortSignal) => Promise<ScorecardRecord>
@@ -342,9 +329,6 @@ const stateKeys = {
   latestCore: 'latestCore',
   latestCanary: 'latestCanary',
   latestV3: 'latestV3',
-  latestSwingGrowth: 'latestSwingGrowth',
-  latestSwingGrowthShadow: 'latestSwingGrowthShadow',
-  latestDailyMetaPlan: 'latestDailyMetaPlan',
   latestScorecard: 'latestScorecard',
   scorecardRefresh: 'scorecardRefresh',
   nextScheduledFor: 'nextScheduledFor',
@@ -898,38 +882,6 @@ const storeScorecard = (ctx: restate.ObjectContext, sessionDate: string, record:
   if (record.ok && record.intraday?.date === sessionDate) ctx.set('intraday:' + sessionDate, record.intraday)
 }
 
-const swingGrowthShadowKey = 'swingGrowthShadow:' + macroSwingGrowthShadowPolicy.hash
-
-const extractEquityCents = (record: SleeveReceiptRecord | null): number | null => {
-  const receipt = record?.receipt
-  if (receipt === null || typeof receipt !== 'object') return null
-  const plan = (receipt as Record<string, unknown>)['plan']
-  if (plan === null || typeof plan !== 'object') return null
-  const equityCents = (plan as Record<string, unknown>)['equityCents']
-  return typeof equityCents === 'number' && Number.isFinite(equityCents) ? equityCents : null
-}
-
-const isSwingGrowthShadowReceipt = (value: unknown): value is MacroSwingGrowthShadowReceipt =>
-  value !== null &&
-  typeof value === 'object' &&
-  (value as Record<string, unknown>)['schemaVersion'] === 'bayn.macro-swing-growth-shadow-receipt.v1'
-
-const settleSwingGrowthShadow = async (
-  ctx: restate.ObjectContext,
-  record: SleeveReceiptRecord,
-  frozenAt: string,
-  revision: string,
-): Promise<MacroSwingGrowthShadowReport | null> => {
-  if (!record.ok || !isSwingGrowthShadowReceipt(record.receipt)) return null
-  const prior = await ctx.get<MacroSwingGrowthShadowTrack>(swingGrowthShadowKey)
-  const result = learnMacroSwingGrowthShadow(prior, record.receipt, frozenAt, revision)
-  if (result === null) return null
-  ctx.set(swingGrowthShadowKey, result.track)
-  ctx.set(stateKeys.latestSwingGrowthShadow, result.report)
-  ctx.set(swingGrowthShadowKey + ':' + result.report.session, result.report)
-  return result.report
-}
-
 const executeDailySession = async (
   ctx: restate.ObjectContext,
   runtime: DailySleevesRuntime,
@@ -946,34 +898,6 @@ const executeDailySession = async (
   const latestV3 = await stagePaperOpening(ctx, 'v3', runtime.v3, bootstrapEmptyBook, signal)
   const v4ShadowReceipt = await readV4ShadowReceipt(ctx, sessionDate)
 
-  const nowIso = new Date(await ctx.date.now()).toISOString()
-  let latestSwingGrowth: SleeveReceiptRecord | null = null
-  let swingGrowthReport: MacroSwingGrowthShadowReport | null =
-    (await ctx.get<MacroSwingGrowthShadowReport>(stateKeys.latestSwingGrowthShadow)) ?? null
-  if (runtime.runSwingGrowth !== undefined) {
-    latestSwingGrowth = await ctx.run('macro-swing-growth-shadow', () => runtime.runSwingGrowth!(signal), {
-      maxRetryAttempts: 1,
-    })
-    ctx.set(stateKeys.latestSwingGrowth, latestSwingGrowth)
-    const settled = await settleSwingGrowthShadow(ctx, latestSwingGrowth, nowIso, runtime.sourceRevision)
-    if (settled !== null) swingGrowthReport = settled
-  }
-
-  const priorMetaPlan = await ctx.get<DailyMetaAllocationSnapshot>(stateKeys.latestDailyMetaPlan)
-  const priorPeakMicros =
-    priorMetaPlan !== null && /^\d+$/.test(priorMetaPlan.portfolioPeakMicros)
-      ? BigInt(priorMetaPlan.portfolioPeakMicros)
-      : undefined
-  const dailyMetaPlan = buildDailyMetaAllocationPlan({
-    sessionDate,
-    computedAt: nowIso,
-    macroV3EquityCents: extractEquityCents(latestV3),
-    macroCanaryEquityCents: extractEquityCents(latestCanary),
-    swingGrowthReport,
-    priorPeakMicros,
-  })
-  if (dailyMetaPlan !== null) ctx.set(stateKeys.latestDailyMetaPlan, dailyMetaPlan)
-
   const latestScorecard = await ctx.run(
     'daily-scorecard',
     () =>
@@ -989,8 +913,6 @@ const executeDailySession = async (
     core: latestCore,
     canary: latestCanary,
     v3: latestV3,
-    ...(latestSwingGrowth === null ? {} : { swingGrowth: latestSwingGrowth }),
-    ...(dailyMetaPlan === null ? {} : { dailyMetaPlan }),
     scorecard: latestScorecard,
   }
 }
@@ -1436,16 +1358,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       return ctx.get<V52ShadowStatus>(v52ShadowKey + ':' + input.session)
     },
   ),
-  swingGrowthShadowResult: restate.handlers.object.shared(
-    async (
-      ctx: restate.ObjectSharedContext,
-      input: { session: string },
-    ): Promise<MacroSwingGrowthShadowReport | null> => {
-      if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
-        return null
-      return ctx.get<MacroSwingGrowthShadowReport>(swingGrowthShadowKey + ':' + input.session)
-    },
-  ),
   v4ShadowResult: restate.handlers.object.shared(
     async (ctx: restate.ObjectSharedContext, input: { session: string }): Promise<V4ShadowStatus | null> => {
       if (ctx.key !== dailyOwner || typeof input?.session !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.session))
@@ -1576,9 +1488,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   },
   status: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<DailySleevesStatus> => {
     const canary = paperReceiptStatus(await currentSleeveReceipt(ctx, 'canary'))
-    const latestSwingGrowth = (await ctx.get<SleeveReceiptRecord>(stateKeys.latestSwingGrowth)) ?? null
-    const swingGrowthShadow = (await ctx.get<MacroSwingGrowthShadowReport>(stateKeys.latestSwingGrowthShadow)) ?? null
-    const dailyMetaPlan = (await ctx.get<DailyMetaAllocationSnapshot>(stateKeys.latestDailyMetaPlan)) ?? null
     return {
       nextScheduledFor: (await ctx.get<string>(stateKeys.nextScheduledFor)) ?? null,
       lastRunAt: (await ctx.get<string>(stateKeys.lastRunAt)) ?? null,
@@ -1594,9 +1503,6 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
       v4Shadow: await ctx.get<V4ShadowStatus>('latestV4Shadow'),
       latestCanaryExecution: await currentPaperExecution(ctx, 'canary'),
       latestV3Execution: await currentPaperExecution(ctx, 'v3'),
-      ...(latestSwingGrowth === null ? {} : { latestSwingGrowth }),
-      ...(swingGrowthShadow === null ? {} : { swingGrowthShadow }),
-      ...(dailyMetaPlan === null ? {} : { dailyMetaPlan }),
     }
   }),
 })

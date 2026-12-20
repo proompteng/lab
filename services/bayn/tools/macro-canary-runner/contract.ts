@@ -21,8 +21,6 @@ export type Options = {
   excludeSymbols: readonly string[]
   capitalBudgetCents?: number
   bootstrapEmptyBook?: boolean
-  catchupUnfilledBuys?: boolean
-  collarBp?: number
   output: string
 }
 
