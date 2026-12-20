@@ -74,24 +74,21 @@ const compareSupportedEntryCandidates = (
   rankCompositeByRewardRisk = false,
 ) => {
   if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
-    if (
-      rankCompositeByRewardRisk &&
-      left.modeledGainMicros !== undefined &&
-      right.modeledGainMicros !== undefined &&
-      left.modeledLossMicros > 0n &&
-      right.modeledLossMicros > 0n
-    ) {
-      const leftCappedGain =
-        left.modeledGainMicros > left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
-          ? left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
-          : left.modeledGainMicros
-      const rightCappedGain =
-        right.modeledGainMicros > right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
-          ? right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
-          : right.modeledGainMicros
-      const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
-      const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
-      if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
+    if (rankCompositeByRewardRisk) {
+      const leftGain = left.modeledGainMicros
+      const rightGain = right.modeledGainMicros
+      const leftScorable = leftGain !== undefined && leftGain > 0n && left.modeledLossMicros > 0n
+      const rightScorable = rightGain !== undefined && rightGain > 0n && right.modeledLossMicros > 0n
+      if (leftScorable !== rightScorable) return leftScorable ? -1 : 1
+      if (leftScorable && rightScorable) {
+        const leftMaxGain = left.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const rightMaxGain = right.modeledLossMicros * MAX_COMPOSITE_RR_CAP_MULTIPLE
+        const leftCappedGain = leftGain > leftMaxGain ? leftMaxGain : leftGain
+        const rightCappedGain = rightGain > rightMaxGain ? rightMaxGain : rightGain
+        const leftScore = left.compositeRank * leftCappedGain * right.modeledLossMicros
+        const rightScore = right.compositeRank * rightCappedGain * left.modeledLossMicros
+        if (leftScore !== rightScore) return leftScore > rightScore ? -1 : 1
+      }
     }
     if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
   } else if (
