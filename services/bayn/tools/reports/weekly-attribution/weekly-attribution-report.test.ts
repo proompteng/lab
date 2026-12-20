@@ -451,12 +451,20 @@ const jevAudit = (date: Session['date'], slipBps: number, sleeve: keyof typeof j
   }
 }
 
-test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52'] as const)(
+test.each(['JEV_V49', 'JEV_V50', 'JEV_V51', 'JEV_V52', 'JEV_V53'] as const)(
   'preserves settled %s returns and keeps daily slippage separate from B0 qualification',
   (cohort) => {
     const program = jevPrograms[cohort]
     const other =
-      cohort === 'JEV_V49' ? 'JEV_V50' : cohort === 'JEV_V50' ? 'JEV_V49' : cohort === 'JEV_V51' ? 'JEV_V52' : 'JEV_V51'
+      cohort === 'JEV_V49'
+        ? 'JEV_V50'
+        : cohort === 'JEV_V50'
+          ? 'JEV_V49'
+          : cohort === 'JEV_V51'
+            ? 'JEV_V52'
+            : cohort === 'JEV_V52'
+              ? 'JEV_V53'
+              : 'JEV_V52'
     const input = fixture(2)
     input.audit = analyzeProfitability({
       schemaVersion: 'bayn.live-profitability-evidence.v3',

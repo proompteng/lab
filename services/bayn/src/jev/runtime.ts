@@ -1,5 +1,5 @@
-import { equityRiskParityMode, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
-import { hasCompositeEntryProtocol, isJevProtocolV52, usesTimedAlphaFilter } from './protocol-features'
+import { equityRiskParityMode, jevEquityEntryCutoffMs, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
+import { hasCompositeEntryProtocol, isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -23,7 +23,7 @@ import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { jevMarketForCycle, jevCycleCandidates } from './markets'
-import { isContinuousMarket, type MarketHours } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import {
   jevFirstSignalDueMs,
   jevSignalDueAtMs,
@@ -47,6 +47,7 @@ import {
   type IntradayMarketDataService,
 } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
@@ -123,6 +124,7 @@ export const jevObservationQuery = (
   observedAt: string,
   purpose: JevPurpose,
   candidates = jevCycleCandidates(cycle, protocol.candidateSymbols, protocol.marketProfiles),
+  enforceMorningEntryCutoff = true,
 ): Result.Result<IntradaySnapshotQuery, JevContractError | JevAwaitingEvidence> => {
   const end = jevSignalWindowEndMs(Date.parse(observedAt), protocol)
   if (
@@ -140,6 +142,24 @@ export const jevObservationQuery = (
         Date.parse(cycle.window.executionCloseAt) - protocol.entryCutoffMinutesBeforeClose * 60_000)
   )
     return Result.fail(new JevContractError({ message: 'Jev observation is outside its native purpose window' }))
+  if (
+    enforceMorningEntryCutoff &&
+    purpose === JevPurpose.Entry &&
+    !isContinuousMarket(calendar) &&
+    (() => {
+      const regularSession = regularEquitySessions(calendar).find(
+        (entry) => entry.date === cycle.identity.executionSessionDate,
+      )
+      return regularSession !== undefined && Date.parse(observedAt) >= jevEquityEntryCutoffMs(protocol, regularSession)
+    })()
+  )
+    return Result.fail(
+      new JevAwaitingEvidence({
+        message: 'Jev morning equity entry window has closed',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+        availableAt: cycle.window.submissionCutoffAt,
+      }),
+    )
   if (!isContinuousMarket(calendar) && end <= Date.parse(cycle.window.executionOpenAt))
     return Result.fail(
       new JevAwaitingEvidence({
@@ -591,12 +611,14 @@ export const compileJevEntry = (
         let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
         for (const trade of pricingSnapshot.trades) {
           if (trade.symbol !== symbol) continue
-          if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+          if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+            latestTrade = trade
         }
         if (latestTrade === undefined) {
           for (const trade of decisionSnapshot.trades) {
             if (trade.symbol !== symbol) continue
-            if (latestTrade === undefined || latestTrade.eventAt <= trade.eventAt) latestTrade = trade
+            if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0)
+              latestTrade = trade
           }
         }
         if (latestTrade === undefined) {
@@ -692,7 +714,7 @@ export const compileJevEntry = (
     }
 
     const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
-    const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52(protocol)
+    const enforceTargetWeightCap = !isIntradayAlpha && isJevProtocolV52OrNewer(protocol)
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,

@@ -15,7 +15,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { verifiedPositionQuote } from '../jev/exit'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPurpose } from '../jev/portfolio'
-import { hasCompositeEntryProtocol, isJevProtocolV52 } from '../jev/protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV52OrNewer } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import type { MarketHours } from '../market-hours'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
@@ -106,7 +106,7 @@ export const advanceBe30 = (input: {
     const earliest = asOf - BigInt(be30Config.maxQuoteAgeMs) * 1_000_000n
     const fresh = (at: bigint) => at >= BigInt(end) * 1_000_000n && at >= earliest && at <= asOf
     if (!fresh(intradayInstantNanos(group.parent.evidence.observedAt))) return
-    const allowSparseBars = isJevProtocolV52(protocol)
+    const allowSparseBars = isJevProtocolV52OrNewer(protocol)
     const read = yield* loadIntradaySnapshot(input.marketData, {
       ...query,
       rangeStartAt: utcInstantFromEpochMillis(start),

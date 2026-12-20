@@ -12,6 +12,7 @@ import {
 } from '../strategy/runtime-decision'
 import { isBalancedMiddayBasket } from '../strategy/intraday-alpha/decision'
 import { jevEntryPriceAllowances } from '../jev/entry-economics'
+import type { TradeAnchoredEntryDecision } from '../jev/trade-anchored-entry'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { accountTradingDate } from '../time'
@@ -107,7 +108,12 @@ import {
   type TargetPlannerFailure,
   type TargetPlanResult,
 } from '../target-planner/index'
-import { strategyTradingProtocol, supportsConcurrentDisjointPositions, type StrategyRuntime } from '../strategy'
+import {
+  isIntradayAlphaRuntime,
+  strategyTradingProtocol,
+  supportsConcurrentDisjointPositions,
+  type StrategyRuntime,
+} from '../strategy'
 import type { RuntimeStrategyDecision } from '../strategy/runtime-decision'
 import type { IsoDate } from '../types'
 import { mutationRunnerError } from './mutation-interpreter'
@@ -855,6 +861,7 @@ type CompiledObserveStrategyDecision = {
   readonly maximumBuyQuantityAtoms?: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms?: Readonly<Record<string, string>>
   readonly planningTargetWeights?: RuntimeStrategyDecision['targetWeights']
+  readonly tradeAnchoredDecisions?: Readonly<Record<string, TradeAnchoredEntryDecision>>
   readonly decisionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
   readonly executionMarketData?: import('../shadow-decision-contract').ExecutionMarketDataBinding
 }
@@ -936,7 +943,15 @@ const compileObserveStrategyDecision = <R>(
       })
     const protocol = yield* Effect.fromResult(nativeJevProtocol(input.strategy))
     const candidateQuery = yield* Effect.fromResult(
-      jevObservationQuery(input.cycle, protocol, executionSession.calendar, initialFacts.evaluatedAt, JevPurpose.Entry),
+      jevObservationQuery(
+        input.cycle,
+        protocol,
+        executionSession.calendar,
+        initialFacts.evaluatedAt,
+        JevPurpose.Entry,
+        undefined,
+        !isIntradayAlphaRuntime(input.strategy),
+      ),
     )
     const query = candidateQuery
     const admissionExpiresAt = unusedEntryExpiresAt(input.cycle)
@@ -1007,6 +1022,19 @@ const compileObserveStrategyDecision = <R>(
         component: 'strategy',
         operation: 'current-decision',
         message: 'Broker mutations changed during Jev inference',
+      })
+    if (
+      concurrentEntry &&
+      decision.selectedSymbols.some((symbol) =>
+        reconciliation.brokerState.positions.some(
+          (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
+        ),
+      )
+    )
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Selected symbol position opened during Jev inference',
       })
     yield* Effect.fromResult(
       requireDecisionAuthority(reconciliation, input.policy, input.authorityGenerationHash, requiredAuthority),
@@ -1587,19 +1615,25 @@ export function buildStrategyCycleDecision<R>(
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
       })
     }
+    const allTradeAnchored =
+      isProtectedEntryTarget(entryDecision) &&
+      entryDecision.selectedSymbols.length > 0 &&
+      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
     const entryLimitSlippageBps =
       requirements.documentMode === Authority.Execution
         ? isIntradayAlphaTarget(entryDecision)
           ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : isProtectedEntryTarget(entryDecision)
-            ? Math.min(
-                input.policy.maxAdverseSlippageBps,
-                ...entryDecision.selectedSymbols.map(
-                  (symbol) =>
-                    jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-                ),
-              )
-            : input.policy.maxAdverseSlippageBps
+          : allTradeAnchored
+            ? 0
+            : isProtectedEntryTarget(entryDecision)
+              ? Math.min(
+                  input.policy.maxAdverseSlippageBps,
+                  ...entryDecision.selectedSymbols.map(
+                    (symbol) =>
+                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+                  ),
+                )
+              : input.policy.maxAdverseSlippageBps
         : 0
     const riskInputs = yield* Effect.fromResult(
       reduceObserveRiskInputs(
