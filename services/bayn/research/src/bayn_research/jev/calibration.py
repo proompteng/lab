@@ -35,7 +35,7 @@ class Episode:
     session_close: datetime
     gain: int
     loss: int
-    jev: dict[str, float]
+    jev: dict[str, float | None]
     quant: Features
     net_return: float
 
@@ -57,7 +57,11 @@ class Episode:
             raise ValueError("Only pre-cutoff development sessions")
         if (
             not CORE.issubset(self.jev)
-            or not all(not isinstance(x, bool) and 0 <= x <= 1 for x in self.jev.values())
+            or not all(
+                (x is None and k not in CORE and k.endswith(".confidence"))
+                or (not isinstance(x, bool) and x is not None and 0 <= x <= 1)
+                for k, x in self.jev.items()
+            )
             or not any(k.endswith(".confidence") for k in self.jev)
         ):
             raise ValueError("Missing or invalid Jev evidence")
@@ -121,7 +125,7 @@ def predict(fold: Fold, model: Model) -> tuple[np.ndarray, dict]:
     train, check = fold.train, fold.check
     if any(r.jev.keys() != train[0].jev.keys() or r.quant.keys() != train[0].quant.keys() for r in train + check):
         raise ValueError("Inconsistent feature schema")
-    names = sorted(train[0].jev)
+    names = sorted(k for k in train[0].jev if any(r.jev[k] is not None for r in train))
     quant = [] if model == "linear" else sorted(k for k in train[0].quant if any(r.quant[k] is not None for r in train))
 
     def matrix(rows: list[Episode]) -> np.ndarray:

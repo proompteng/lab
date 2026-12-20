@@ -95,7 +95,7 @@ def _distribution(answer: dict, levels: dict) -> dict[str, float]:
     return probs
 
 
-def decode(request: dict, response: dict) -> dict[str, float]:
+def decode(request: dict, response: dict) -> dict[str, float | None]:
     questions = request["questions"]
     answers = response["answers"]
     if response["model"] != MODEL or request["model"] != MODEL or answers.keys() != questions.keys():
@@ -117,8 +117,7 @@ def decode(request: dict, response: dict) -> dict[str, float]:
             box = a["box"]
             if _unit(box["left"]) > _unit(box["right"]) or _unit(box["top"]) > _unit(box["bottom"]):
                 raise ValueError("Inverted box")
-            if a["confidence"] is not None:
-                result[key + ".confidence"] = _unit(a["confidence"])
+            result[key + ".confidence"] = None if a["confidence"] is None else _unit(a["confidence"])
             continue
         _unit(a["confidence"])
         if q["type"] == "choice":
@@ -148,7 +147,7 @@ class Context:
             requests.append(build_request(self.state, bank, image=self.image, reverse=True))
         return requests
 
-    def features(self, bank: Bank, answer: Answer) -> dict[str, float]:
+    def features(self, bank: Bank, answer: Answer) -> dict[str, float | None]:
         if not bank:
             return {}
         requests = self.requests(bank)

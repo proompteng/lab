@@ -209,5 +209,6 @@ def test_decode_accepts_nullable_box_confidence():
     null_conf = deepcopy(example())
     null_conf["answers"]["region"]["confidence"] = None
     decoded = decode(q, null_conf)
-    assert "ar.region.confidence" not in decoded
+    assert decoded["ar.region.confidence"] is None
+    assert decoded.keys() == decode(q, example()).keys()
     assert decoded["ar.shelf"] == 0.71
