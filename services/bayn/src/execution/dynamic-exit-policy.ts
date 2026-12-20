@@ -49,6 +49,9 @@ const Tier = Schema.Struct({
 })
 const Ratchet = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal('DISABLED'),
+  }),
+  Schema.Struct({
     kind: Schema.Literal('R_MULTIPLE'),
     tiers: Schema.Array(Tier).check(
       Schema.makeFilter(
@@ -182,6 +185,7 @@ const reachedLock = (
   risk: bigint,
   mfe: bigint,
 ): bigint | null => {
+  if (ratchet.kind === 'DISABLED') return null
   if (ratchet.kind === 'FIXED_BPS') return mfe * BPS_SCALE >= entry * BigInt(ratchet.triggerBps) ? 0n : null
   let lock = null
   for (const tier of ratchet.tiers) {
@@ -418,3 +422,35 @@ export const planDynamicExitAlpacaReplacement = (rawPolicy: unknown, rawSnapshot
     }
     return { ...decision, request }
   })
+
+const unchokedBase = {
+  maximumEvidenceAgeMs: 10_000,
+  ratchet: Object.freeze({ kind: 'DISABLED' as const }),
+  stall: null,
+} as const
+
+export const unchokedHold45DynamicExitPolicy: DynamicExitPolicy = Object.freeze(
+  Schema.decodeUnknownSync(
+    DynamicExitPolicySchema,
+    strictParseOptions,
+  )({
+    ...unchokedBase,
+    maximumHoldingMinutes: 45,
+  } satisfies DynamicExitPolicy),
+)
+export const unchokedHold45DynamicExitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(unchokedHold45DynamicExitPolicy),
+)
+
+export const unchokedSessionHoldDynamicExitPolicy: DynamicExitPolicy = Object.freeze(
+  Schema.decodeUnknownSync(
+    DynamicExitPolicySchema,
+    strictParseOptions,
+  )({
+    ...unchokedBase,
+    maximumHoldingMinutes: 385,
+  } satisfies DynamicExitPolicy),
+)
+export const unchokedSessionHoldDynamicExitPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result(unchokedSessionHoldDynamicExitPolicy),
+)
