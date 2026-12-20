@@ -43,7 +43,7 @@ import { type Policy } from '../risk'
 import type { CycleDecisionDocument, ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { TargetPlanReason, TargetPlanStatus } from '../target-planner/index'
-import { isIntradayAlphaRuntime, strategyTradingProtocol } from '../strategy'
+import { isIntradayAlphaRuntime, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../strategy'
 import { isBrokerManagedAlphaTarget } from '../strategy/runtime-decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import type { JevExitTarget } from '../jev/exit'
@@ -346,7 +346,10 @@ const terminalOrderStatuses = new Set<OrderStatus>([
 ])
 
 const ownedSymbolsForDocument = (document: ExecutionDecisionDocument): ReadonlySet<string> | undefined =>
-  isIntradayAlphaTarget(document.strategyDecision)
+  isIntradayAlphaTarget(document.strategyDecision) ||
+  (document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' &&
+    document.strategyDecision.evidence?.observation?.protocol.maximumPositions !== undefined &&
+    document.strategyDecision.evidence.observation.protocol.maximumPositions > 1)
     ? new Set(Object.keys(document.strategyDecision.exitPolicy.plans))
     : undefined
 
@@ -1759,7 +1762,13 @@ export const runRecoveryFirstCyclePass = (
     }
 
     const earliestHeld = earliestHeldResult(heldResults)
-    const concurrentMode = boundCycles.length > 0 && isIntradayAlphaRuntime(input.strategy)
+    const maxConcurrentBound = isIntradayAlphaRuntime(input.strategy)
+      ? Number.POSITIVE_INFINITY
+      : strategyTradingProtocol(input.strategy).maximumPositions
+    const concurrentMode =
+      boundCycles.length > 0 &&
+      supportsConcurrentDisjointPositions(input.strategy) &&
+      boundCycles.length < maxConcurrentBound
     if (boundCycles.length > 0 && (!concurrentMode || capability._tag !== 'Mutation')) {
       if (earliestHeld !== undefined) return earliestHeld
     }

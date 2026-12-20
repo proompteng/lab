@@ -51,6 +51,7 @@ import type { ExecutionProgram } from '../execution/runtime-program'
 import { WriterFence, type WriterFenceService } from '../execution/writer-fence'
 import { canonicalHashV1Result } from '../hash'
 import { JevExitReason, jevMaximumHoldDueAt, jevMaximumHoldSchedule } from '../jev/exit'
+import { candidateJevProtocolV52Document, decodeJevProtocol } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import {
   decodeJevPortfolio,
@@ -1548,6 +1549,83 @@ describe('Jev timed-exit outage recovery and signaling', () => {
 
     expect(result).toMatchObject({ _tag: 'Step', step: { _tag: 'Complete' } })
     expect(cancelCalls).toBe(0)
+  })
+
+  test('native protection completion allows co-held universe inventory for v52 concurrent cycles while failing closed for v50 and non-universe symbols', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const nowAt = utcInstantFromEpochMillis(Date.parse(f.maximumHoldDueAt) + 20_000)
+    const terminalProtection: StoredIntent = {
+      ...f.storedProtection,
+      intent: { ...f.storedProtection.intent, state: IntentState.Terminal, terminalOutcome: 'FILLED' as never },
+      updatedAt: nowAt,
+    }
+    const decodedV52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
+    const v52Document = {
+      ...(f.document as Record<string, unknown>),
+      strategyDecision: {
+        ...(f.document as { readonly strategyDecision: Record<string, unknown> }).strategyDecision,
+        evidence: { observation: { protocol: decodedV52 } },
+      },
+    } as never
+    const runWith = (doc: typeof f.document, coHeldSymbol: string, proto = f.native.protocol) => {
+      const recon = makeReconciliationAt(nowAt, {
+        positions: [{ ...makePosition(nowAt), symbol: coHeldSymbol }],
+        orders: [
+          { ...f.entryOrder, observedAt: nowAt },
+          { ...f.stopOrder, status: OrderStatus.Filled, filledQuantityAtoms: qtyAtoms, observedAt: nowAt },
+          { ...f.targetOrder, status: OrderStatus.Canceled, observedAt: nowAt },
+        ],
+      })
+      return Effect.runPromise(
+        Effect.result(
+          TestClock.setTime(Date.parse(nowAt)).pipe(
+            Effect.andThen(
+              advancePositionProtection({
+                input: makeDriverInput(noMarketData),
+                cycle: f.baseCycle,
+                document: doc,
+                protocol: proto,
+                policy,
+                reconciliation: recon,
+                capability: {
+                  _tag: 'Mutation',
+                  executionProgram: makeTestProgram({}),
+                },
+                closeDue: false,
+                closeExpiresAt: f.baseCycle.window.executionCloseAt,
+              }),
+            ),
+            withFixtureIntentStore({
+              read: (id) =>
+                Effect.succeed(Option.some(id === f.protectionIntent.intentId ? terminalProtection : f.storedEntry)),
+              protectionForCycle: () => Effect.succeed([terminalProtection]),
+            }),
+            withFixtureMutationStore({
+              latest: (_id, op) => Effect.succeed(op === MutationOperation.Submit ? f.submitEvent : undefined),
+            }),
+            Effect.provideService(JevPositionStore, {
+              read: () => Effect.die(new Error('unexpected portfolio read')),
+            }),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+      )
+    }
+
+    // 1. Single-position v50 rejects co-held NVDA inventory on completion.
+    const v50Result = await runWith(f.document, 'NVDA', f.native.protocol)
+    expect(v50Result._tag).toBe('Failure')
+
+    // 2. Concurrent disjoint v52 completes cleanly when another v52 cycle holds universe symbol NVDA.
+    const v52Result = await runWith(v52Document, 'NVDA', decodedV52)
+    expect(v52Result._tag).toBe('Success')
+    if (v52Result._tag === 'Success') {
+      expect(v52Result.success).toMatchObject({ _tag: 'Step', step: { _tag: 'Complete' } })
+    }
+
+    // 3. Even v52 fails closed when an unknown non-universe symbol is held.
+    const nonUniverseResult = await runWith(v52Document, 'ZZZ', decodedV52)
+    expect(nonUniverseResult._tag).toBe('Failure')
   })
 
   test('retry after durable cancel acceptance awaits publication without duplicate broker cancel', async () => {

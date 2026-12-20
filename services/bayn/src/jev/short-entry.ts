@@ -6,6 +6,7 @@ import {
   fundedRiskParityQuantity,
   protectiveStopLimitSlippageBps,
   rewardRiskStopLimitSlippageBps,
+  tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
 import { hasShortBidDepthGateProtocol, hasCompositeEntryProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -467,6 +468,7 @@ const evaluateOptInShortProposal = (input: {
       const anchored = yield* Result.try({
         try: () =>
           evaluateTradeAnchoredEntryPrice({
+            policy: tradeAnchoredEntryPolicyForProtocol(protocol),
             observation: {
               symbol,
               side: TradeAnchoredEntrySide.Short,
