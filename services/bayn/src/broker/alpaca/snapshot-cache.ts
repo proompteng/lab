@@ -7,7 +7,7 @@ import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
-import { BrokerPollFailureReason, BrokerReadError, configurationError } from './failures'
+import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
 import {
   OrderClass,
   OrderCollection,
@@ -315,45 +315,99 @@ const hasTerminalTime = (order: Order) =>
   order.failedAt !== undefined ||
   order.replacedAt !== undefined
 
-const isDormantPartialBracketLeg = (parent: Order, id: string): boolean => {
-  if (
-    parent.orderClass !== OrderClass.Bracket ||
-    parent.status !== OrderStatus.PartiallyFilled ||
-    parent.updatedAt === undefined ||
-    hasTerminalTime(parent) ||
-    parent.legs?.length !== 2 ||
-    !parent.legs.some((leg) => leg.brokerOrderId === id)
-  )
-    return false
+type DormantPartialBracketCheck =
+  | { readonly _tag: 'Dormant' }
+  | { readonly _tag: 'Rejected'; readonly reason: string; readonly message: string }
+
+const isPartialBracketParentCandidate = (parent: Order): boolean =>
+  parent.orderClass === OrderClass.Bracket &&
+  (parent.status === OrderStatus.PartiallyFilled || parent.status === OrderStatus.PendingCancel)
+
+const rejectDormantPartialBracket = (reason: string, message: string): DormantPartialBracketCheck => ({
+  _tag: 'Rejected',
+  reason,
+  message,
+})
+
+const inspectDormantPartialBracketLeg = (
+  parent: Order,
+  id: string,
+  observed: ReadonlyMap<string, Order>,
+): DormantPartialBracketCheck => {
+  if (!observed.has(parent.brokerOrderId))
+    return rejectDormantPartialBracket('parent_not_open', 'Partial bracket parent is missing from open broker orders')
+  if (hasTerminalTime(parent))
+    return rejectDormantPartialBracket(
+      'parent_terminal_timestamp',
+      'Partial bracket parent carries terminal timestamps',
+    )
+  if (parent.parentBrokerOrderId !== undefined || parent.notionalMicros !== undefined || parent.updatedAt === undefined)
+    return rejectDormantPartialBracket(
+      'parent_invalid_terms',
+      'Partial bracket parent lacks versioned share-quantity terms',
+    )
   const quantity = parsePositiveOrderMicros(parent.quantityAtoms)
   const filled = parsePositiveOrderMicros(parent.filledQuantityAtoms)
-  if (quantity === undefined || filled === undefined || filled >= quantity) return false
+  if (quantity === undefined || filled === undefined || filled >= quantity)
+    return rejectDormantPartialBracket(
+      'parent_fill_out_of_bounds',
+      'Partial bracket parent fill quantity is not strictly between zero and order quantity',
+    )
+  if (parent.legs?.length !== 2 || !parent.legs.some((leg) => leg.brokerOrderId === id))
+    return rejectDormantPartialBracket(
+      'missing_dormant_sibling',
+      'Partial bracket is missing one of its two dormant protection children',
+    )
   const profit = parent.legs.find((leg) => leg.orderType === OrderType.Limit)
   const stop = parent.legs.find((leg) => leg.orderType === OrderType.StopLimit)
   const target = parsePositiveOrderMicros(profit?.limitPriceMicros)
   const trigger = parsePositiveOrderMicros(stop?.stopPriceMicros)
   const limit = parsePositiveOrderMicros(stop?.limitPriceMicros)
-  if (target === undefined || trigger === undefined || limit === undefined || profit?.stopPriceMicros !== undefined)
-    return false
-  if (parent.side === OrderSide.Buy ? limit > trigger || trigger >= target : limit < trigger || trigger <= target)
-    return false
-  return parent.legs.every(
-    (leg) =>
-      leg.status === OrderStatus.Held &&
-      leg.updatedAt !== undefined &&
-      leg.filledQuantityAtoms === '0' &&
-      !hasTerminalTime(leg) &&
-      leg.filledAveragePriceMicros === undefined &&
-      leg.replaces === undefined &&
-      leg.accountId === parent.accountId &&
-      leg.assetId === parent.assetId &&
-      leg.assetClass === parent.assetClass &&
-      leg.symbol === parent.symbol &&
-      leg.side !== parent.side &&
-      leg.timeInForce === parent.timeInForce &&
-      leg.extendedHours === parent.extendedHours &&
-      leg.quantityAtoms === parent.quantityAtoms,
+  if (
+    target === undefined ||
+    trigger === undefined ||
+    limit === undefined ||
+    profit?.stopPriceMicros !== undefined ||
+    (parent.side === OrderSide.Buy ? limit > trigger || trigger >= target : limit < trigger || trigger <= target)
   )
+    return rejectDormantPartialBracket(
+      'invalid_protection_prices',
+      'Partial bracket dormant protection prices are invalid or crossed',
+    )
+  for (const leg of parent.legs) {
+    if (leg.status !== OrderStatus.Held)
+      return rejectDormantPartialBracket('leg_not_held', 'Partial bracket protection child is not held')
+    if (leg.updatedAt === undefined)
+      return rejectDormantPartialBracket('leg_unversioned', 'Partial bracket protection child is missing updatedAt')
+    if (hasTerminalTime(leg))
+      return rejectDormantPartialBracket(
+        'leg_terminal_timestamp',
+        'Partial bracket protection child carries terminal timestamps',
+      )
+    if (leg.filledQuantityAtoms !== '0' || leg.filledAveragePriceMicros !== undefined)
+      return rejectDormantPartialBracket(
+        'leg_has_fills',
+        'Partial bracket protection child has unexpected fill evidence',
+      )
+    if (
+      leg.replaces !== undefined ||
+      leg.replacedBy !== undefined ||
+      leg.notionalMicros !== undefined ||
+      leg.accountId !== parent.accountId ||
+      leg.assetId !== parent.assetId ||
+      leg.assetClass !== parent.assetClass ||
+      leg.symbol !== parent.symbol ||
+      leg.side === parent.side ||
+      leg.timeInForce !== parent.timeInForce ||
+      leg.extendedHours !== parent.extendedHours ||
+      leg.quantityAtoms !== parent.quantityAtoms
+    )
+      return rejectDormantPartialBracket(
+        'leg_terms_mismatch',
+        'Partial bracket protection child terms do not match parent',
+      )
+  }
+  return { _tag: 'Dormant' }
 }
 
 /** The full history supplies lineage. Each held leg omitted by the open filter requires an individual readback. */
@@ -479,8 +533,16 @@ const completeOpenOrders = (
         matchesLegOrTip(parent.legs[0]) &&
         observed.has(parent.brokerOrderId)
       const heldStop = order.orderType === OrderType.StopLimit && (bracketHeldStop || ocoHeldStop)
-      const dormantLeg =
-        parent !== undefined && observed.has(parent.brokerOrderId) && isDormantPartialBracketLeg(parent, id)
+      const partialBracketCheck =
+        parent !== undefined && isPartialBracketParentCandidate(parent)
+          ? inspectDormantPartialBracketLeg(parent, id, observed)
+          : parent === undefined && isPartialBracketParentCandidate(order)
+            ? rejectDormantPartialBracket(
+                'parent_not_open',
+                'Partial bracket parent is missing from open broker orders',
+              )
+            : undefined
+      const dormantLeg = partialBracketCheck?._tag === 'Dormant'
       if (
         order.status !== OrderStatus.Held ||
         order.updatedAt === undefined ||
@@ -491,9 +553,16 @@ const completeOpenOrders = (
           'broker.open_orders.missing_type': order.orderType,
           'broker.open_orders.missing_status': order.status,
           'broker.open_orders.missing_parent_status': parent?.status ?? 'none',
+          ...(partialBracketCheck?._tag === 'Rejected'
+            ? { 'broker.open_orders.partial_bracket_rejection_reason': partialBracketCheck.reason }
+            : {}),
         })
         return yield* Effect.fromResult(
-          unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+          unavailableOpenOrders(
+            partialBracketCheck?._tag === 'Rejected'
+              ? partialBracketCheck.message
+              : 'Open broker orders differ from the complete broker history',
+          ),
         )
       }
       if (dormantLeg)
@@ -509,18 +578,42 @@ const completeOpenOrders = (
       missingHeldLegs,
       ({ id, order, parentId }) =>
         Effect.gen(function* () {
-          const confirmed = yield* orderById(id)
+          const legRole = order.orderType === OrderType.Limit ? 'take-profit' : 'stop'
+          const confirmed = yield* orderById(id).pipe(
+            Effect.catchIf(
+              (error) => error.kind === BrokerReadErrorKind.NotFound,
+              (cause) =>
+                Effect.annotateCurrentSpan({
+                  'broker.open_orders.held_leg_not_found': true,
+                  'broker.open_orders.missing_type': order.orderType,
+                }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      observationUnavailable(
+                        `Held broker ${legRole} disappeared before individual readback`,
+                        cause,
+                        BrokerPollFailureReason.SnapshotRejected,
+                      ),
+                    ),
+                  ),
+                ),
+            ),
+          )
           const value = { ...confirmed.value, parentBrokerOrderId: parentId }
           if (
             confirmed.value.legs !== undefined ||
             (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
             !sameHeldLeg(order, value)
-          )
+          ) {
+            yield* Effect.annotateCurrentSpan({
+              'broker.open_orders.held_leg_mismatch': true,
+              'broker.open_orders.missing_type': order.orderType,
+              'broker.open_orders.direct_status': confirmed.value.status,
+            })
             return yield* Effect.fromResult(
-              unavailableOpenOrders(
-                `Held broker ${order.orderType === OrderType.Limit ? 'take-profit' : 'stop'} differs from the complete broker history`,
-              ),
+              unavailableOpenOrders(`Held broker ${legRole} differs from the complete broker history`),
             )
+          }
           return { id, value } as const
         }),
       { concurrency: heldLegReadbackConcurrency },
