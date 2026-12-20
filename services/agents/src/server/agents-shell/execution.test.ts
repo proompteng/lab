@@ -135,8 +135,11 @@ describe('one execution contract', () => {
   it('publishes one versioned catalog on both in-process and HTTP transports', async () => {
     const { client, runner } = await connect()
     const catalog = await client.listTools()
+    expect(catalog.tools.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining(['runtime_doctor', 'target_probe', 'inspect_trajectories', 'auto_ontology']),
+    )
     expect(catalog._meta?.['agents-shell/catalog']).toMatchObject({
-      version: '0.3.0',
+      version: '0.4.0',
       sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const handler = createAgentsShellRequestHandler(runner.config, runner)
@@ -150,6 +153,37 @@ describe('one execution contract', () => {
     expect(await response.json()).toMatchObject({ result: catalog })
     const result = await client.callTool({ name: 'status', arguments: {} })
     expect(result._meta?.['agents-shell/catalog']).toEqual(catalog._meta?.['agents-shell/catalog'])
+  })
+  it('checks local executables, rejects untrusted probe arguments and keeps diagnostics out of audit payloads', async () => {
+    const { client, runner } = await connect()
+    const audit = vi.spyOn(runner, 'audit')
+    const run = vi.spyOn(runner, 'runProcess')
+    const doctor = await client.callTool({
+      name: 'runtime_doctor',
+      arguments: { executables: ['sh', 'missing-example-test'] },
+    })
+    expect(doctor.structuredContent).toMatchObject({
+      executables: { sh: true, 'missing-example-test': false },
+      maxConcurrentJobs: 4,
+    })
+    expect(JSON.stringify(audit.mock.calls)).not.toContain('missing-example-test')
+    const target = { namespace: 'agents', pod: 'db-1', container: 'postgres' }
+    for (const args of [
+      { ...target, executables: ['-c'] },
+      { ...target, pod: '--help', executables: ['sh'] },
+      { ...target, postgres: { database: 'agents', schema: 'public', table: "x'; SELECT 1 --" } },
+    ]) {
+      expect((await client.callTool({ name: 'target_probe', arguments: args })).isError).toBe(true)
+    }
+    expect(run).not.toHaveBeenCalled()
+    for (const args of [
+      { subjectHash: 'other' },
+      { hours: 25 },
+      { offset: 25 },
+      { trace: 'a'.repeat(16), list: true },
+    ]) {
+      expect((await client.callTool({ name: 'inspect_trajectories', arguments: args })).isError).toBe(true)
+    }
   })
   it('returns a terminal receipt for a quick command and consumes output exactly once', async () => {
     const { client, sessionId } = await connect()
@@ -230,7 +264,17 @@ describe('one execution contract', () => {
     expect(later.jobId).toBe(output(first).jobId)
     const conflict = await client.callTool({ name: 'exec', arguments: { ...args, command: 'printf twice >> count' } })
     expect(conflict.isError).toBe(true)
-    expect(conflict.structuredContent).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
+    expect(conflict.structuredContent).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', jobId: later.jobId })
+    const reconciled = output(
+      await client.callTool({
+        name: 'read',
+        arguments: {
+          jobId: later.jobId,
+          cursor: Schema.decodeUnknownSync(Schema.Struct({ cursor: Schema.String }))(conflict.structuredContent).cursor,
+        },
+      }),
+    )
+    expect(reconciled.commandHash).toBe(later.commandHash)
     expect(readFileSync(join(root, 'count'), 'utf8')).toBe('once')
   })
 
@@ -346,6 +390,7 @@ describe('one execution contract', () => {
         },
       }),
     )
+    expect(Date.parse(timeout.deadlineAt) - Date.parse(timeout.startedAt)).toBe(1000)
     expect(timeout).toMatchObject({ state: 'timed_out', ok: false, signal: 'SIGKILL' })
   })
 

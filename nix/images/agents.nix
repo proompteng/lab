@@ -552,6 +552,9 @@ let
     pkgs.ipmitool
     agentsShellInterpreterCompat
     applyPatch
+    (pkgs.writeShellScriptBin "pstack-eval" ''
+      exec ${pkgs.python3}/bin/python3 -I /app/services/agents/scripts/practice.py "$@"
+    '')
     pstackBundle
     pkgs.gh
     pkgs.openssh
