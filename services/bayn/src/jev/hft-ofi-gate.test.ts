@@ -94,10 +94,7 @@ describe('hft-ofi-gate', () => {
       makeQuote('NVDA', -10, 155_860_000n, 156_260_000n, 600n, 300n, 2_700n),
       makeQuote('NVDA', -5, 156_190_000n, 156_220_000n, 100n, 400n, -23_500n),
     ]
-    const trades = [
-      makeTrade('NVDA', -10, 1_000n, 400n, 500n),
-      makeTrade('NVDA', -5, 1_200n, 300n, 700n),
-    ]
+    const trades = [makeTrade('NVDA', -10, 1_000n, 400n, 500n), makeTrade('NVDA', -5, 1_200n, 300n, 700n)]
 
     // LONG sees negative OFI (-20_800), negative depth skew (-300), negative trade imb (-500) -> VETO
     const longDec = evaluateHftOfiGate({
@@ -243,7 +240,7 @@ describe('hft-ofi-gate', () => {
     expect(d3.alignedCksOfiAtoms).toBe('49000')
   })
 
-  it('distinguishes fail-closed vs neutral passthrough for missing/stale data while failing closed on invalid series', () => {
+  it('distinguishes fail-closed vs neutral passthrough for missing/stale data and invalid series', () => {
     // Missing quotes
     const missFail = evaluateHftOfiGate({
       symbol: 'INTC',

@@ -19,10 +19,12 @@ from bayn_research.jev.hft_ofi_microstructure import (
     HftTradeBucket5s,
     _compute_cscv_pbo_metric,
     _net_bps_after_fees_and_slip,
+    _next_post_decision_bucket_ms,
     _parse_utc_ms,
     _session_open_utc_ms,
     _trunc_div,
     evaluate_hft_ofi_gate,
+    evaluate_overlay_multiplier,
     format_proof_and_metrics,
     run_standalone_hft_study,
 )
@@ -354,4 +356,46 @@ def test_standalone_synthetic_smoke_and_metrics_schema(tmp_path: Path) -> None:
         "nextCompoundingStep",
     }
     assert required.issubset(metrics.keys())
+    assert metrics["verdict"] == "INCREMENTAL_WIN"
     json.dumps(metrics)
+
+    # Regression test: invalid/crossed quote decision must fail closed (multiplier 0.0), not pass through.
+    crossed_q = [_q("NVDA", -5, 100_020_000, 100_010_000, 100, 100, 0)]
+    crossed_dec = evaluate_hft_ofi_gate("NVDA", 1, BASE_MS + 4_252, crossed_q, [])
+    assert not crossed_dec.admitted
+    assert not crossed_dec.neutral_passthrough
+    assert crossed_dec.aligned_cks_ofi_shares is None
+    assert evaluate_overlay_multiplier(1.0, 1, crossed_dec, "ALL3_ANYNEG") == 0.0
+    assert evaluate_overlay_multiplier(1.0, 1, crossed_dec, "LONG_ALL3") == 0.0
+    # Explicit neutral passthrough still bypasses the overlay.
+    neutral_dec = evaluate_hft_ofi_gate(
+        "NVDA", 1, BASE_MS + 4_252, [], [], HftOfiGatePolicy(missing_data_behavior="neutral_passthrough")
+    )
+    assert neutral_dec.neutral_passthrough
+    assert evaluate_overlay_multiplier(1.0, 1, neutral_dec, "ALL3_ANYNEG") == 1.0
+
+    # Regression test: immediate post-decision bucket must be strictly AFTER eval_ms.
+    eval_mid = _parse_utc_ms("2026-11-24T14:51:04.252Z")
+    assert _next_post_decision_bucket_ms(eval_mid, 5_000) == _parse_utc_ms("2026-11-24T14:51:05.000Z")
+    eval_exact = _parse_utc_ms("2026-11-24T14:51:05.000Z")
+    assert _next_post_decision_bucket_ms(eval_exact, 5_000) == _parse_utc_ms("2026-11-24T14:51:10.000Z")
+
+    # Regression test: negative delta / failed LOSO must derive NO_PROMOTION, never hardcoded success claims.
+    failing_win = {
+        **stub_win,
+        "deltaDailyUsd": -25.0,
+        "loso": {**stub_win["loso"], "allPositiveDeltas": False, "count": 17},
+    }
+    failing_proof, failing_metrics = format_proof_and_metrics(
+        {**overlay_stub, "quoteOverlap23": failing_win, "fullOos34": failing_win},
+        res,
+        {"test": "ok"},
+        branch="codex/test",
+        commit_sha="b" * 40,
+        pr_number=2,
+        pr_merged=False,
+    )
+    assert failing_metrics["verdict"] == "NO_PROMOTION"
+    assert "Verdict: NO_PROMOTION" in failing_proof
+    assert "17/17 LOSO deltas strictly positive" not in json.dumps(failing_metrics["keyFindings"])
+    assert "MIXED/FAILED" in json.dumps(failing_metrics["keyFindings"])

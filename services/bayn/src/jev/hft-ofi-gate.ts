@@ -212,9 +212,7 @@ export const decodeHftOfiGatePolicy = (input: unknown): Result.Result<HftOfiGate
   Schema.decodeUnknownResult(
     HftOfiGatePolicySchema,
     strictParseOptions,
-  )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'HFT OFI gate policy is invalid', cause })),
-  )
+  )(input).pipe(Result.mapError((cause) => new JevContractError({ message: 'HFT OFI gate policy is invalid', cause })))
 
 export const decodeHftOfiGateCandidate = (input: unknown): Result.Result<HftOfiGateCandidate, JevContractError> =>
   Schema.decodeUnknownResult(
@@ -442,7 +440,9 @@ export const evaluateHftOfiGate = (
   const alignedTradeImbalanceAtoms = sideSign * tradeImbSum
 
   const alignedMicropriceTiltBpsMicros =
-    spread > 0n && depthSum > 0n ? (sideSign * spread * depthSkewRaw * BPS_MICROS_SCALE) / ((lastBid + lastAsk) * depthSum) : 0n
+    spread > 0n && depthSum > 0n
+      ? (sideSign * spread * depthSkewRaw * BPS_MICROS_SCALE) / ((lastBid + lastAsk) * depthSum)
+      : 0n
   const alignedOfiNormalizedBps = displayedSizeSum > 0n ? (alignedCksOfiAtoms * BPS_SCALE) / displayedSizeSum : 0n
   const alignedTradeAggressionBps = tradeVolumeSum > 0n ? (alignedTradeImbalanceAtoms * BPS_SCALE) / tradeVolumeSum : 0n
 

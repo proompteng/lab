@@ -594,6 +594,56 @@ def _paired_sign_flip_p(diffs: Sequence[float], *, n_draws: int = 10_000, seed: 
     return float((np.sum(perm_means >= obs) + 1) / (n_draws + 1))
 
 
+def evaluate_overlay_multiplier(
+    base_multiplier: float,
+    direction: int,
+    decision: HftOfiGateDecision | None,
+    mode: str,
+) -> float:
+    """Apply an HFT OFI overlay decision to ``base_multiplier``, preserving fail-closed semantics.
+
+    Only missing/stale decisions explicitly marked ``neutral_passthrough=True`` (or ``None`` when
+    no timestamp record exists) bypass the gate. Invalid/malformed decisions with
+    ``admitted=False`` and null signals fail closed (return ``0.0``).
+    """
+    if base_multiplier <= 0.0 or mode == "BASE":
+        return base_multiplier
+    if decision is None or decision.neutral_passthrough:
+        return base_multiplier
+    if decision.aligned_cks_ofi_shares is None:
+        return 0.0 if not decision.admitted else base_multiplier
+    ofi = decision.aligned_cks_ofi_shares
+    skew = decision.aligned_depth_skew_shares or 0
+    timb = decision.aligned_trade_imbalance_shares or 0
+    if mode == "ALL3_ANYNEG":
+        return base_multiplier if decision.admitted else 0.0
+    if mode == "ALL3_STRICT_NEG":
+        return 0.0 if (ofi < 0 and skew < 0 and timb < 0) else base_multiplier
+    if mode == "OFI_AND_MICRO":
+        return 0.0 if (ofi <= 0 and skew <= 0) else base_multiplier
+    if mode == "MICRO_ONLY":
+        return base_multiplier if skew >= 0 else 0.0
+    if mode == "OFI_ONLY":
+        return base_multiplier if ofi >= 0 else 0.0
+    if mode == "TAGG_ONLY":
+        return base_multiplier if timb >= 0 else 0.0
+    if mode == "VETO_2OF3":
+        return base_multiplier if decision.confirming_signal_count >= 2 else 0.0
+    if mode == "LONG_ALL3":
+        return base_multiplier if (direction == -1 or decision.admitted) else 0.0
+    if mode == "SIZE_MOD_0.5":
+        ofi_f = (decision.aligned_ofi_normalized_bps or 0) / BPS_SCALE
+        tagg_f = (decision.aligned_trade_aggression_bps or 0) / BPS_SCALE
+        skew_f = 1.0 if skew > 0 else (-1.0 if skew < 0 else 0.0)
+        return min(1.5, max(0.0, base_multiplier * (1.0 + 0.5 * (ofi_f + skew_f + tagg_f) / 3.0)))
+    return base_multiplier
+
+
+def _next_post_decision_bucket_ms(eval_ms: int, bucket_ms: int = 5_000) -> int:
+    """Return the first bucket start strictly after ``eval_ms`` (zero in-progress leakage)."""
+    return ((eval_ms // bucket_ms) + 1) * bucket_ms
+
+
 def _welch_t(a: Sequence[float], b: Sequence[float]) -> float:
     if len(a) < 3 or len(b) < 3:
         return 0.0
@@ -778,36 +828,8 @@ def run_v55_s4_overlay_study(
     def _make_overlay_mfn(mode: str, lookback: int = 2, lag_ms: int = 0) -> Callable[[str, JevProposalRecord], float]:
         def _wrapped(d: str, p: JevProposalRecord) -> float:
             bm = mfn(d, p)
-            if bm <= 0.0 or mode == "BASE":
-                return bm
             dec = dec_cache.get((d, p.proposal_id, lookback, lag_ms))
-            if dec is None or dec.neutral_passthrough or dec.aligned_cks_ofi_shares is None:
-                return bm
-            ofi = dec.aligned_cks_ofi_shares
-            skew = dec.aligned_depth_skew_shares or 0
-            timb = dec.aligned_trade_imbalance_shares or 0
-            if mode == "ALL3_ANYNEG":
-                return bm if dec.admitted else 0.0
-            if mode == "ALL3_STRICT_NEG":
-                return 0.0 if (ofi < 0 and skew < 0 and timb < 0) else bm
-            if mode == "OFI_AND_MICRO":
-                return 0.0 if (ofi <= 0 and skew <= 0) else bm
-            if mode == "MICRO_ONLY":
-                return bm if skew >= 0 else 0.0
-            if mode == "OFI_ONLY":
-                return bm if ofi >= 0 else 0.0
-            if mode == "TAGG_ONLY":
-                return bm if timb >= 0 else 0.0
-            if mode == "VETO_2OF3":
-                return bm if dec.confirming_signal_count >= 2 else 0.0
-            if mode == "LONG_ALL3":
-                return bm if (p.direction == -1 or dec.admitted) else 0.0
-            if mode == "SIZE_MOD_0.5":
-                ofi_f = (dec.aligned_ofi_normalized_bps or 0) / BPS_SCALE
-                tagg_f = (dec.aligned_trade_aggression_bps or 0) / BPS_SCALE
-                skew_f = 1.0 if skew > 0 else (-1.0 if skew < 0 else 0.0)
-                return min(1.5, max(0.0, bm * (1.0 + 0.5 * (ofi_f + skew_f + tagg_f) / 3.0)))
-            return bm
+            return evaluate_overlay_multiplier(bm, p.direction, dec, mode)
 
         return _wrapped
 
@@ -1133,7 +1155,7 @@ def run_v55_s4_overlay_study(
                 direct_all_veto.append(out.return_bps)
                 (direct_lt5_veto if in_first_5s else direct_ge5_veto).append(out.return_bps)
 
-            next_b_ms = (eval_ms // 5_000) * 5_000
+            next_b_ms = _next_post_decision_bucket_ms(eval_ms, 5_000)
             q_next = q_panels.get((p.symbol, d), {}).get(next_b_ms)
             if (
                 q_next is not None
@@ -1491,7 +1513,46 @@ def format_proof_and_metrics(
     o34 = overlay["fullOos34"]
     da = overlay["directUndisplacedAudit"]
 
-    verdict = "INCREMENTAL_WIN"
+    overlay_passes = (
+        float(o34["deltaDailyUsd"]) > 0.0
+        and float(o23["deltaDailyUsd"]) > 0.0
+        and bool(o34["loso"]["allPositiveDeltas"])
+        and bool(o23["loso"]["allPositiveDeltas"])
+        and float(o34["exBestDayDeltaUsd"]) > 0.0
+        and float(o34["bootstrap"]["pPositive"]) >= 0.95
+    )
+    verdict = "INCREMENTAL_WIN" if overlay_passes else "NO_PROMOTION"
+
+    h5_items = list(standalone.get("horizons5s", {}).values())
+    h1_items = list(standalone.get("oneSecOpenCloseAudit", {}).values())
+    standalone_all_neg = bool(h5_items) and all(float(hv["aggContAllInBps"]) <= 0.0 for hv in h5_items)
+    standalone_1s_neg = bool(h1_items) and all(float(hv["spreadOnlyNetBps"]) <= 0.0 for hv in h1_items)
+    standalone_verdict = str(standalone.get("verdict", "NO_PROMOTION"))
+    loso_n34 = o34["loso"].get("count", "N/A")
+    loso_n23 = o23["loso"].get("count", "N/A")
+    loso_summary = (
+        f"all positive (34d n={loso_n34}, 23d n={loso_n23})"
+        if (bool(o34["loso"]["allPositiveDeltas"]) and bool(o23["loso"]["allPositiveDeltas"]))
+        else (
+            f"MIXED/FAILED (34d allPositive={o34['loso']['allPositiveDeltas']}, "
+            f"23d allPositive={o23['loso']['allPositiveDeltas']})"
+        )
+    )
+    if standalone_verdict == "NO_PROMOTION" and standalone_all_neg:
+        h2_finding = (
+            "Hypothesis 2 (standalone 5s/1s HFT OFI+microprice sleeve) is FALSIFIED (NO_PROMOTION): "
+            "all evaluated 5s horizons are nonpositive after spread + fees + participation cap"
+            + (" and all 1s open/close horizons are nonpositive net of spread." if standalone_1s_neg else ".")
+        )
+    else:
+        h2_finding = f"Hypothesis 2 (standalone HFT sleeve) verdict={standalone_verdict} (check horizon metrics)."
+    next_step = (
+        "Wire bayn.jev-hft-ofi-gate-policy.v1 (neutralFallbackHftOfiGatePolicy during 5s quote warmup) "
+        "behind v55+ live cutover shadow telemetry to validate forward out-of-sample stability over 60+ sessions "
+        "before making it fail-closed; do NOT allocate capital to standalone 5s/1s OFI chasing."
+        if overlay_passes and standalone_verdict == "NO_PROMOTION"
+        else "Do NOT promote the HFT OFI overlay until delta, LOSO, ex-best-day, and bootstrap gates pass."
+    )
     metrics: dict[str, Any] = {
         "arm": "W3-HFT-OFI",
         "wave": 3,
@@ -1549,11 +1610,11 @@ def format_proof_and_metrics(
                 f"Direct un-displaced v54 proposal separation (zero slot displacement): "
                 f"keep ({da['allV54']['keepMeanBps']:+.2f}bp, n={da['allV54']['keepN']}) vs "
                 f"veto ({da['allV54']['vetoMeanBps']:+.2f}bp, n={da['allV54']['vetoN']}), "
-                f"Welch t={da['allV54']['welchT']:+.2f}; holds in both clock halves "
+                f"Welch t={da['allV54']['welchT']:+.2f}; clock halves "
                 f"(frac<5s t={da['fracLt5s']['welchT']:+.2f}, frac>=5s t={da['fracGe5s']['welchT']:+.2f})."
             ),
             (
-                "Anti-overfit: 17/17 LOSO deltas strictly positive "
+                f"Anti-overfit: LOSO deltas {loso_summary} "
                 f"(min delta 34d=${o34['loso']['minDeltaDailyUsd']:+.2f}/d, "
                 f"23d=${o23['loso']['minDeltaDailyUsd']:+.2f}/d), bootstrap P(delta>0)="
                 f"{o34['bootstrap']['pPositive']:.4f} (34d) / {o23['bootstrap']['pPositive']:.4f} (23d), "
@@ -1566,20 +1627,11 @@ def format_proof_and_metrics(
                 f"{o34['cscvPbo']['twoArmMean']:.4f} (34d) and Sortino PBO="
                 f"{o23['cscvPbo']['twoArmSortino']:.4f} (23d) / "
                 f"{o34['cscvPbo']['twoArmSortino']:.4f} (34d), whereas standard Sharpe PBO="
-                f"{o23['cscvPbo']['twoArmSharpe']:.4f} (23d) / {o34['cscvPbo']['twoArmSharpe']:.4f} (34d) "
-                "due to upside variance on 2026-11-24."
+                f"{o23['cscvPbo']['twoArmSharpe']:.4f} (23d) / {o34['cscvPbo']['twoArmSharpe']:.4f} (34d)."
             ),
-            (
-                "Hypothesis 2 (standalone 5s/1s HFT OFI+microprice sleeve) is FALSIFIED (NO_PROMOTION): "
-                "every 15s-300s horizon loses money after real displayed spread + fees + 10% vol cap; "
-                "passive strict trade-through suffers adverse selection (filled losing vs unfilled rallying)."
-            ),
+            h2_finding,
         ],
-        "nextCompoundingStep": (
-            "Wire bayn.jev-hft-ofi-gate-policy.v1 (neutralFallbackHftOfiGatePolicy during 5s quote warmup) "
-            "behind v55+ live cutover shadow telemetry to validate forward out-of-sample stability over 60+ sessions "
-            "before making it fail-closed; do NOT allocate capital to standalone 5s/1s OFI chasing."
-        ),
+        "nextCompoundingStep": next_step,
         "details": {
             "digests": digests,
             "overlay": overlay,
@@ -1613,7 +1665,8 @@ def format_proof_and_metrics(
             f"bull ${rs['bullBaseDailyUsd']:+.2f} -> ${rs['bullCandDailyUsd']:+.2f}",
             f"  Side-only: LONG ${ss['longBaseDailyUsd']:+.2f} -> ${ss['longCandDailyUsd']:+.2f} | "
             f"SHORT ${ss['shortBaseDailyUsd']:+.2f} -> ${ss['shortCandDailyUsd']:+.2f}",
-            f"  LOSO (17 syms): min CAND ${lo['minCandDailyUsd']:+.2f}/d (drop {lo['minCandDroppedSymbol']}) | "
+            f"  LOSO ({lo.get('count', 'N/A')} syms): min CAND ${lo['minCandDailyUsd']:+.2f}/d "
+            f"(drop {lo['minCandDroppedSymbol']}) | "
             f"min DELTA ${lo['minDeltaDailyUsd']:+.2f}/d (all>0={lo['allPositiveDeltas']})",
             f"  Bootstrap P(delta>0)={bt['pPositive']:.4f} "
             f"CI95=[${bt['ci95LowUsd']:+.2f}, ${bt['ci95HighUsd']:+.2f}] | perm_p_delta={w['permPDelta']:.4f}",
@@ -1624,7 +1677,7 @@ def format_proof_and_metrics(
 
     lines = [
         "=== W3-HFT-OFI PROOF REPORT ===",
-        f"Verdict: {verdict} (H1 v55 S4 overlay = INCREMENTAL_WIN | H2 standalone HFT = NO_PROMOTION)",
+        f"Verdict: {verdict} (H1 v55 S4 overlay = {verdict} | H2 standalone HFT = {standalone_verdict})",
         f"Branch: {branch}",
         f"Commit: {commit_sha or 'PENDING'}",
         f"PR: {pr_number if pr_number is not None else 'PENDING'} (merged={pr_merged})",
@@ -1652,7 +1705,7 @@ def format_proof_and_metrics(
         f"veto={da['fracGe5s']['vetoMeanBps']:+.2f}bp (n={da['fracGe5s']['vetoN']}) "
         f"t={da['fracGe5s']['welchT']:+.2f} | imm+5s t={da['fracGe5s']['immWelchT']:+.2f}",
         "",
-        "--- HYPOTHESIS 2: STANDALONE 5s & 1s HFT OFI/MICROPRICE (FALSIFIED: NO_PROMOTION) ---",
+        f"--- HYPOTHESIS 2: STANDALONE 5s & 1s HFT OFI/MICROPRICE ({standalone_verdict}) ---",
     ]
     for h_key, hv in standalone["horizons5s"].items():
         lines.append(
