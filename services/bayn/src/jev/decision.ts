@@ -7,7 +7,15 @@ import {
   isJevProtocolV58,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
+  usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import {
+  applyV59BasketHedgePolicy,
+  evaluateV59XenonJevFilter,
+  type V59XenonFilterDecision,
+  type V59XenonJevRequest,
+  type XenonOrderTag,
+} from './v59-xenon-jev-questions'
 import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
 import { prepareV48Cut } from './v48-cut'
 import type { V48Result } from './v48-decision'
@@ -52,8 +60,9 @@ import {
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import type { XenonHistory } from './xenon-history'
-import { xenonEntryOrders } from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrders } from './xenon-signals'
 import { fundXenonEntry } from './xenon-orders'
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import { jevExitLimitValue } from './liquidation-economics'
 import { nativeEntryProposalExitPlan, isShortEntryProposal, type NativeEntryProposal } from './native-entry-proposal'
@@ -612,10 +621,11 @@ export const selectJevEntryCandidates = (
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
+    const xenonV59 = usesXenonJevSystemOneFilter(observation.protocol)
     if (xenon && inferences.length !== 0) return yield* unavailable('Xenon must not consume provider inferences')
-    const v55Active = !xenon && isJevProtocolV55OrNewer(observation.protocol)
+    const v55Active = !xenon && !xenonV59 && isJevProtocolV55OrNewer(observation.protocol)
     const v56Active = isJevProtocolV56OrNewer(observation.protocol)
-    const v57Active = isJevProtocolV57(observation.protocol)
+    const v57Active = isJevProtocolV57(observation.protocol) || xenonV59
     const shortLiquidityGatePolicy = v57Active ? shortLiquidityGatePolicyForProtocol(observation.protocol) : undefined
     const adaptiveCollarPolicy = v56Active ? adaptiveStopCollarPolicyForProtocol(observation.protocol) : undefined
     const hftOfiDecisionsByHash = new Map<string, HftOfiGateDecision>()
@@ -692,7 +702,7 @@ export const selectJevEntryCandidates = (
     }
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     const eligible: (SupportedEntryCandidate & { readonly proposal: NativeEntryProposal })[] = []
-    for (const { symbol, inference } of inferences) {
+    for (const { symbol, inference } of xenonV59 ? [] : inferences) {
       const quote = observation.snapshot.latestQuotes[symbol]
       const candidate = requests.find((entry) => entry.symbol === symbol)
       if (quote === undefined || candidate === undefined)
@@ -702,11 +712,15 @@ export const selectJevEntryCandidates = (
         entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
         continue
       }
-      if (disposition.status !== 'READY' || inference.jev.status !== 'RECEIVED')
+      if (
+        inference.handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+        inference.handoff.disposition.status !== 'READY' ||
+        inference.jev.status !== 'RECEIVED'
+      )
         return yield* unavailable('Entry inference has no complete source-bound provider judgments')
       const evaluation = yield* evaluateSupportedEntryProposals({
-        proposals: disposition.evaluation.proposals,
-        verifiedRequest: disposition.jevRequest,
+        proposals: inference.handoff.disposition.evaluation.proposals,
+        verifiedRequest: inference.handoff.disposition.jevRequest,
         response: inference.jev.inference.response,
         protocol: observation.protocol,
       })
@@ -924,6 +938,118 @@ export const selectJevEntryCandidates = (
       const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
       const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
       return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
+    }
+    if (xenonV59) {
+      if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const plan = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+      const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
+      const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      const filledSet = new Set(observation.xenonFilledSymbols ?? [])
+      const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
+      for (const position of observation.portfolio?.brokerState.positions ?? []) {
+        const qty = BigInt(position.quantityAtoms)
+        if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
+      }
+      const decisionsBySymbol: Record<string, V59XenonFilterDecision> = {}
+
+      for (const order of plan.fullOriginatingOrders) {
+        if (order.action !== 'ENTER') continue
+        const tag = order.tag as XenonOrderTag
+        if (filledSet.has(order.symbol) || heldDirectionBySymbol.get(order.symbol) === order.side) {
+          decisionsBySymbol[order.symbol] = {
+            symbol: order.symbol,
+            tag,
+            side: order.side,
+            admitted: true,
+            rejectionReason: null,
+            tier: 'STANDARD_CONVICTION',
+            catalystBand: 'YES',
+            excursionBand: 'YES',
+            redFlagBand: 'NO',
+            maxRedFlagMicros: 0n,
+            maxScoreLowerTailMicros: 0n,
+            compositeQualityMicros: 1_000_000n,
+          }
+          continue
+        }
+        const failClosed = (): V59XenonFilterDecision => ({
+          symbol: order.symbol,
+          tag,
+          side: order.side,
+          admitted: false,
+          rejectionReason: 'FAIL_CLOSED_API_ERROR',
+          tier: null,
+          catalystBand: 'NO',
+          excursionBand: 'NO',
+          redFlagBand: 'YES',
+          maxRedFlagMicros: 1_000_000n,
+          maxScoreLowerTailMicros: 1_000_000n,
+          compositeQualityMicros: 0n,
+        })
+        const inf = inferenceBySymbol.get(order.symbol)
+        if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
+          decisionsBySymbol[order.symbol] = failClosed()
+          entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+          continue
+        }
+        const req = inf.handoff.disposition.jevRequest as V59XenonJevRequest
+        const filterDecision = evaluateV59XenonJevFilter({
+          request: req,
+          rawResponse: inf.jev.inference.response,
+          symbol: order.symbol,
+          tag,
+          side: order.side,
+        })
+        decisionsBySymbol[order.symbol] = filterDecision
+        if (!filterDecision.admitted) entryPlanRejections[order.symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
+
+      const basket = applyV59BasketHedgePolicy({
+        orders: plan.fullOriginatingOrders,
+        decisionsBySymbol,
+        mode: 'STRICT_HEDGE_PRESERVING',
+        equityUsd: Number(equityMicros) / 1_000_000,
+      })
+      for (const symbol of Object.keys(basket.droppedReasons)) {
+        entryPlanRejections[symbol] ??= 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+      }
+
+      const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+      const shortLiquidityGateDecisions: ShortLiquidityGateDecision[] = []
+      for (const order of basket.admittedOrders) {
+        if (filledSet.has(order.symbol) || heldSymbols.has(order.symbol)) continue
+        const ctx = contextBySymbol.get(order.symbol)
+        if (ctx === undefined) continue
+        const cluster = portfolioRiskClusterForSymbol(order.symbol)
+        if (
+          cluster !== undefined &&
+          (heldClusterDirectionCounts.get(`${cluster}:${order.side}`) ?? 0) >=
+            portfolioRiskPolicy.maxSameDirectionPerCluster
+        )
+          continue
+        const funded = yield* fundXenonEntry(observation, order, availableSharesFor, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: ctx.signalMinute,
+          originatingMinute: ctx.originatingMinute,
+          originatingBarCloseMicros: ctx.originatingBarCloseMicros,
+          ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
+          ...(isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy)
+            ? { tradeAnchoredEntryPolicy: tradeAnchoredPolicy }
+            : {}),
+        })
+        if (funded !== null) {
+          if (funded.shortLiquidityGateDecision !== undefined) {
+            shortLiquidityGateDecisions.push(funded.shortLiquidityGateDecision)
+          }
+          return {
+            entryPlanRejections,
+            selected: [{ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan }],
+            ...(shortLiquidityGateDecisions.length === 0 ? {} : { shortLiquidityGateDecisions }),
+          }
+        }
+        entryPlanRejections[order.symbol] = 'NO_FUNDED_CANDIDATES'
+      }
+      return { entryPlanRejections, selected: [] }
     }
     if (xenon) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')

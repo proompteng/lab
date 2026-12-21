@@ -142,11 +142,14 @@ export function auditTarget(target: JevEntryTarget, decisionHash: string) {
       continue
     }
     const { handoff, jev } = result.receipt.outcome.completion
-    const disposition = handoff.disposition
-    if (disposition.status !== 'READY' && disposition.status !== 'NO_FUNDED_PROPOSALS') {
+    if (
+      handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+      (handoff.disposition.status !== 'READY' && handoff.disposition.status !== 'NO_FUNDED_PROPOSALS')
+    ) {
       unavailable++
       continue
     }
+    const disposition = handoff.disposition
     const chart = Result.getOrThrow(makeNativeChartEvidence(source.chartSource))
     const prepared = Result.getOrThrow(
       buildChartJevRequest({ chart, protocol: source.protocol, funding: source.funding }),
@@ -174,6 +177,7 @@ export function auditTarget(target: JevEntryTarget, decisionHash: string) {
       tokens: response.usage.input_tokens,
     })
     const { quote } = Result.getOrThrow(Schema.decodeUnknownResult(quoteSchema)(source.numericalState['candidate']))
+    if (disposition.status !== 'READY' || !('evaluation' in disposition)) continue
     for (const proposal of disposition.evaluation.proposals) {
       rows.push({
         ...label(chart, proposal, response.answers, expected),

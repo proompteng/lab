@@ -992,7 +992,15 @@ const buildNativeJevBracketExecution = async (
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }
@@ -2533,7 +2541,15 @@ const buildFreshAnchorEpisodeDecision = async (input: {
           simulatedStartedAt: decidedAt,
           providerStartedAt: decidedAt,
           providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+          outcome: {
+            status: 'RECEIVED',
+            inference:
+              'visual' in handoff.disposition
+                ? handoff.disposition.visual
+                : (() => {
+                    throw new Error('Expected visual stage')
+                  })(),
+          },
         }),
       )
     }

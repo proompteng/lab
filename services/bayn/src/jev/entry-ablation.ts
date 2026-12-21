@@ -24,7 +24,11 @@ export const selectFundedEntryAblationProposal = ({
   Result.gen(function* () {
     if (handoff.disposition.status === 'SOURCE_INFEASIBLE' || handoff.disposition.status === 'NO_FUNDED_PROPOSALS')
       return null
-    if (handoff.disposition.status !== 'READY' || jev.status !== 'OMITTED_BY_POLICY')
+    if (
+      handoff.schemaVersion === 'bayn.entry-handoff.v6' ||
+      handoff.disposition.status !== 'READY' ||
+      jev.status !== 'OMITTED_BY_POLICY'
+    )
       return yield* Result.fail(
         new JevContractError({ message: 'Ablation requires actual funded chart proposals and explicit Jev omission' }),
       )

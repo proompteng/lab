@@ -6,7 +6,7 @@ import { canonicalHashV1Result } from '../hash'
 import { loadActiveStrategyProtocol } from '../strategy'
 import { replayIntradayCore } from '../strategy/deterministic-intraday-core'
 import {
-  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   isJevProtocolV48,
@@ -29,7 +29,7 @@ import { completedHalf, priorSource, shadowHistory, stamp, v48Cut } from './v48.
 
 test('v48 is registered for shadow and replay only, never a funded chart observation', () => {
   expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v50')
-  expect(Result.getOrThrow(loadActiveStrategyProtocol())).toEqual(candidateJevProtocolV58Document)
+  expect(Result.getOrThrow(loadActiveStrategyProtocol())).toEqual(candidateJevProtocolV59Document)
   expect(Schema.is(JevProtocolSchema)(document)).toBe(false)
   expect(jevDocumentsByVersion['bayn.jev.protocol.v48']).toBe(document)
   const protocol = Result.getOrThrow(decodeJevProtocol(makeV48DeterministicCoreProtocol()))

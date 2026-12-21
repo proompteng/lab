@@ -11,8 +11,13 @@ import {
   isJevProtocolV56OrNewer,
   isJevProtocolV57,
   isJevProtocolV58,
+  isJevProtocolV59,
+  isXenonProtocol,
   usesTimedAlphaFilter,
+  usesXenonExecutionParityV2,
 } from './protocol-features'
+import { candidateJevProtocolV59Identity } from './protocol'
+import { originatingXenonDecisionMinute } from './xenon-signals'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
 import { quantityFromNumber } from '../quantity'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
@@ -310,38 +315,90 @@ export const loadNativeEntryObservation = <E, R>(
       purpose: input.portfolio.purpose,
     })
     let xenonFilledSymbols: readonly string[] | undefined
+    const validateXenonFills = (
+      fills:
+        | readonly {
+            readonly cycleId: string
+            readonly authorityGenerationHash: string
+            readonly symbol: string
+            readonly protectionIntentIds: readonly string[]
+          }[]
+        | null,
+    ) => {
+      const { positions, orders } = input.portfolio.brokerState
+      return (
+        fills !== null &&
+        fills.length > 0 &&
+        fills.length < input.protocol.maximumPositions &&
+        fills.every((fill) => {
+          if (fill.cycleId === input.cycleId || fill.authorityGenerationHash !== input.authorityGenerationHash)
+            return false
+          const position = positions.find((p) => p.symbol === fill.symbol)
+          if (position === undefined || BigInt(position.quantityAtoms) === 0n) return false
+          const held = BigInt(position.quantityAtoms)
+          return orders.some(
+            (order) =>
+              order.symbol === fill.symbol &&
+              order.intentId !== undefined &&
+              fill.protectionIntentIds.includes(order.intentId) &&
+              order.orderType === OrderType.StopLimit &&
+              order.status === OrderStatus.New &&
+              BigInt(order.quantityAtoms ?? '0') === (held < 0n ? -held : held),
+          )
+        })
+      )
+    }
+    const computeV59GraceRange = (snapshot: Parameters<typeof makeOwnedJevObservation>[0]['snapshot']) => {
+      if (
+        !usesXenonExecutionParityV2(input.protocol) ||
+        input.portfolio.purpose !== JevPurpose.Entry ||
+        isContinuousMarket(snapshot.manifest.calendar)
+      )
+        return undefined
+      const session = regularEquitySessions(snapshot.manifest.calendar).find(
+        (entry) => entry.date === snapshot.manifest.sessionDate,
+      )
+      if (session === undefined) return undefined
+      const openMs = Date.parse(session.openAt)
+      const minute = (Date.parse(rangeEndAt) - openMs) / 60_000 - 1
+      if (!Number.isInteger(minute) || minute < 0) return undefined
+      const originatingMinute = originatingXenonDecisionMinute(minute, 2)
+      if (originatingMinute === null) return undefined
+      return {
+        minute,
+        originatingMinute,
+        originatingRangeEndAt: utcInstantFromEpochMillis(openMs + (originatingMinute + 1) * 60_000),
+      }
+    }
+    let preloadedSnapshot: Parameters<typeof makeOwnedJevObservation>[0]['snapshot'] | undefined
     if (Option.isSome(latest) && latest.value >= rangeEndAt) {
       if (
         latest.value === rangeEndAt &&
-        isJevProtocolV58(input.protocol) &&
+        isXenonProtocol(input.protocol) &&
         input.portfolio.purpose === JevPurpose.Entry &&
         input.portfolio.concurrentDisjointPositions === true &&
         store.readXenonWindow !== undefined
       ) {
-        const fills = yield* store.readXenonWindow({ cycleId: input.cycleId, rangeEndAt })
-        const { positions, orders } = input.portfolio.brokerState
-        if (
-          fills !== null &&
-          fills.length > 0 &&
-          fills.length < input.protocol.maximumPositions &&
-          fills.every((fill) => {
-            if (fill.cycleId === input.cycleId || fill.authorityGenerationHash !== input.authorityGenerationHash)
-              return false
-            const position = positions.find((p) => p.symbol === fill.symbol)
-            if (position === undefined || BigInt(position.quantityAtoms) === 0n) return false
-            const held = BigInt(position.quantityAtoms)
-            return orders.some(
-              (order) =>
-                order.symbol === fill.symbol &&
-                order.intentId !== undefined &&
-                fill.protectionIntentIds.includes(order.intentId) &&
-                order.orderType === OrderType.StopLimit &&
-                order.status === OrderStatus.New &&
-                BigInt(order.quantityAtoms ?? '0') === (held < 0n ? -held : held),
-            )
-          })
-        )
-          xenonFilledSymbols = fills.map(({ symbol }) => symbol).sort()
+        let windowInput: {
+          readonly cycleId: string
+          readonly rangeEndAt: string
+          readonly strategyProtocolHash?: string
+          readonly rangeEndAtWindow?: { readonly startAt: string; readonly endAt: string }
+        } = { cycleId: input.cycleId, rangeEndAt }
+        if (usesXenonExecutionParityV2(input.protocol)) {
+          preloadedSnapshot = yield* loadSnapshot
+          const v59GraceRange = computeV59GraceRange(preloadedSnapshot)
+          if (v59GraceRange !== undefined) {
+            windowInput = {
+              cycleId: input.cycleId,
+              rangeEndAt: v59GraceRange.originatingRangeEndAt,
+              strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
+              rangeEndAtWindow: { startAt: v59GraceRange.originatingRangeEndAt, endAt: rangeEndAt },
+            }
+          }
+        }
+        const fills = yield* store.readXenonWindow(windowInput)
+        if (validateXenonFills(fills)) xenonFilledSymbols = fills!.map(({ symbol }) => symbol).sort()
       }
       if (xenonFilledSymbols === undefined)
         return yield* new JevAwaitingFreshWindow({
@@ -350,9 +407,27 @@ export const loadNativeEntryObservation = <E, R>(
             jevSignalDueAtMs(Date.parse(latest.value) + jevSignalIntervalMs, input.protocol),
           ),
         })
+    } else if (
+      usesXenonExecutionParityV2(input.protocol) &&
+      input.portfolio.purpose === JevPurpose.Entry &&
+      input.portfolio.concurrentDisjointPositions === true &&
+      store.readXenonWindow !== undefined
+    ) {
+      preloadedSnapshot = yield* loadSnapshot
+      const v59GraceRange = computeV59GraceRange(preloadedSnapshot)
+      if (v59GraceRange !== undefined && v59GraceRange.originatingMinute < v59GraceRange.minute) {
+        const fills = yield* store.readXenonWindow({
+          cycleId: input.cycleId,
+          rangeEndAt: v59GraceRange.originatingRangeEndAt,
+          strategyProtocolHash: candidateJevProtocolV59Identity.protocolHash,
+          rangeEndAtWindow: { startAt: v59GraceRange.originatingRangeEndAt, endAt: rangeEndAt },
+        })
+        if (validateXenonFills(fills)) xenonFilledSymbols = fills!.map(({ symbol }) => symbol).sort()
+      }
     }
+    const effectiveLoadSnapshot = preloadedSnapshot === undefined ? loadSnapshot : Effect.succeed(preloadedSnapshot)
     const equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
-    const snapshot = yield* loadSnapshot
+    const snapshot = yield* effectiveLoadSnapshot
     if (snapshot.manifest.rangeEndAt !== rangeEndAt)
       return yield* new JevContractError({ message: 'Jev signal snapshot differs from its admitted window' })
     const staleSymbols = jevStalePricingSymbols(snapshot)
@@ -647,7 +722,11 @@ export const compileJevEntry = (
     const effectiveSizingMode: EntrySizingMode = usesEquityFunding
       ? executionRiskParityMode(protocol)
       : defaultEntrySizingMode
-    const useTradeAnchored = usesEquityFunding
+    const useTradeAnchored =
+      usesEquityFunding ||
+      (!isIntradayAlpha &&
+        usesXenonExecutionParityV2(protocol) &&
+        symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity))
     const useRiskParity = usesEquityFunding
     const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
 
@@ -749,7 +828,7 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const v57Active = isJevProtocolV57(protocol)
+        const v57Active = isJevProtocolV57(protocol) || isJevProtocolV59(protocol)
         const prior1mVolumeShares =
           v57Active && Number.isFinite(bar.volume) && bar.volume > 0 ? BigInt(Math.floor(bar.volume)).toString() : '0'
         const trailing5sTradeBucket = v57Active
@@ -853,6 +932,12 @@ export const compileJevEntry = (
       ...(enforceShortBidDepth ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps } : {}),
       ...(isJevProtocolV56OrNewer(protocol)
         ? { collateralCapitalMicros: decision.evidence.observation.portfolio.brokerState.account.buyingPowerMicros }
+        : {}),
+      ...(usesXenonExecutionParityV2(protocol) && !isIntradayAlpha
+        ? (() => {
+            const gate = shortLiquidityGatePolicyForProtocol(protocol)
+            return gate === undefined ? {} : { shortLiquidityGatePolicy: gate }
+          })()
         : {}),
       ...(useRiskParity
         ? {
@@ -1059,7 +1144,10 @@ export const compileJevEntry = (
                 ? 'profit target already reached'
                 : null)
       }
-      if (ineligibleReason === null && isJevProtocolV58(protocol)) {
+      if (
+        ineligibleReason === null &&
+        (isJevProtocolV58(protocol) || (isJevProtocolV59(protocol) && tradeAnchoredDecisions[symbol] === undefined))
+      ) {
         const original = short
           ? yield* priceNumberToMicros(originalQuote.bidPrice, 'bid', 'DOWN')
           : yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')

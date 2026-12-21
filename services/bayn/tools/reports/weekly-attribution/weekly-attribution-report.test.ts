@@ -390,7 +390,7 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
       { intradayAccountId: intradayId, date: dates[0], strategyProtocol: jevPrograms.JEV_V58.strategyProtocol },
     ),
   )
-  const v59Protocol = 'f'.repeat(64)
+  const v59Protocol = jevPrograms.JEV_V59.strategyProtocol
   const v59Scorecard = {
     ...v58Scorecard,
     intraday: {
@@ -434,6 +434,28 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
   }
   const decodeCard = Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)
   expect(Result.isSuccess(decodeCard(v59Scorecard))).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V60', strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
   expect(
     Result.isSuccess(
       decodeCard({

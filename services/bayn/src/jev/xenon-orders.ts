@@ -31,25 +31,28 @@ import {
 } from './short-liquidity-gate'
 import { JevFundedExitPlanSchema, type JevFundedExitPlan } from './strategy-exit-plan'
 import {
-  defaultTradeAnchoredEntryPolicyV2,
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntrySide,
   type TradeAnchoredEntryDecision,
   type TradeAnchoredEntryPolicyV2,
 } from './trade-anchored-entry'
 import { trailing5sTradeBucketForSymbol } from './trading-signals'
-import { protectiveStopLimitSlippageBps, v58SafetyTakeProfitBps } from './v47-equity-policy'
+import {
+  protectiveStopLimitSlippageBps,
+  v58SafetyTakeProfitBps,
+  v59XenonTradeAnchoredEntryPolicy,
+  XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
+  XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+} from './v47-equity-policy'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
 
-export const XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS = 25 as const
-export const XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS = 10 as const
-
-export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
-  ...defaultTradeAnchoredEntryPolicyV2,
-  maximumEntryLimitOffsetBps: XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
-})
+export {
+  v59XenonTradeAnchoredEntryPolicy,
+  XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
+  XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
+}
 
 export interface XenonGraceAntiChaseDecision {
   readonly admitted: boolean

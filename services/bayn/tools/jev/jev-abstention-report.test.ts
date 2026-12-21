@@ -253,11 +253,14 @@ const pathFixture = () => {
   const candidate = target.evidence.batchPlan.candidates.find((value) => value.symbol === 'AAPL')
   if (candidate?.status !== 'REQUESTED') throw new Error('Missing requested fixture')
   const result = target.evidence.batchResult.candidates.find((value) => value.symbol === 'AAPL')
-  const disposition =
+  const handoff =
     result?.status === 'RESOLVED' && result.receipt?.outcome.status === 'COMPLETED'
-      ? result.receipt.outcome.completion.handoff.disposition
+      ? result.receipt.outcome.completion.handoff
       : null
-  const proposal = disposition?.status === 'READY' ? disposition.evaluation.proposals[0] : undefined
+  const proposal =
+    handoff !== null && handoff.schemaVersion !== 'bayn.entry-handoff.v6' && handoff.disposition.status === 'READY'
+      ? handoff.disposition.evaluation.proposals[0]
+      : undefined
   if (proposal === undefined) throw Error('Fixture requires a funded proposal')
   const original = nativeJevFixture().snapshot.latestQuotes['AAPL']
   if (original === undefined) throw new Error('Missing native fixture quote')

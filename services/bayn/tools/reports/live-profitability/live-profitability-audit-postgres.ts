@@ -135,7 +135,7 @@ const readDecisionRefs = (sql: PgClient.PgClient, account: string, date: string,
       SELECT 'entry' AS source,d.cycle_id AS key,d.cycle_id,d.decision_hash,d.created_at,c.strategy_protocol_hash
       FROM cycles c JOIN autonomous_cycle_shadow_decisions d USING (cycle_id,decision_hash)
       WHERE c.state='NO_TRADE' AND d.created_at<${endAt}
-        AND c.strategy_protocol_hash=${jevPrograms.JEV_V58.strategyProtocol}
+        AND c.strategy_protocol_hash IN (${jevPrograms.JEV_V58.strategyProtocol}, ${jevPrograms.JEV_V59.strategyProtocol})
     ),
     no_trade_protocols AS (
       SELECT DISTINCT ON (c.strategy_protocol_hash)
@@ -232,6 +232,7 @@ const extractXenonSkippedEntries = (
   targetPlanStatus: string,
   targetPlanReason: string | null,
   plannedSymbols: ReadonlySet<string>,
+  sleeve: 'JEV_V58' | 'JEV_V59' = 'JEV_V58',
 ): AuditSkippedEntry[] => {
   const hasRejections = Object.keys(target.entryPlanRejections).length > 0
   const isBlocked = targetPlanStatus === 'BLOCKED'
@@ -241,7 +242,7 @@ const extractXenonSkippedEntries = (
   const reproduced = reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan)
   if (Result.isFailure(reproduced)) return []
   const { observation, plan } = reproduced.success
-  const plannedOrders = xenonEntryOrders(observation)
+  const plannedOrders = xenonEntryOrders(observation, { graceMinutes: sleeve === 'JEV_V59' ? 2 : 0 })
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
   const portfolio = observation.portfolio
@@ -487,7 +488,7 @@ const extractXenonSkippedEntries = (
     const entryTag = order.tag as NonNullable<AuditSkippedEntry['xenonTag']>
     results.push({
       id: `${decisionHash}:${order.symbol}:${order.tag}`,
-      sleeve: 'JEV_V58',
+      sleeve,
       symbol: order.symbol,
       side: order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
       xenonTag: entryTag,
@@ -580,7 +581,8 @@ const readDecisions = (
             continue
           sleeve = target.phase
         }
-        if (sleeve === 'JEV_V58' && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+        const isXenonSleeve = sleeve === 'JEV_V58' || sleeve === 'JEV_V59'
+        if ((sleeve === 'JEV_V58' || sleeve === 'JEV_V59') && target.schemaVersion === 'bayn.jev-entry-target.v7') {
           const plannedSymbols = new Set(document.targetPlan.intentTargets.map((leg) => leg.symbol))
           const skipped = extractXenonSkippedEntries(
             document.contentHash,
@@ -588,6 +590,7 @@ const readDecisions = (
             document.targetPlan.status,
             document.targetPlan.reason,
             plannedSymbols,
+            sleeve,
           )
           for (const skip of skipped) {
             if (seenSkippedIds.has(skip.id)) continue
@@ -636,18 +639,17 @@ const readDecisions = (
                 ? exitPlan.levels.minimumEntryPriceMicros
                 : exitPlan.levels.maximumEntryPriceMicros
           const xenonTag =
-            sleeve === 'JEV_V58' &&
+            isXenonSleeve &&
             exitPlan !== undefined &&
             'setup' in exitPlan.levels.source &&
             exitPlan.levels.source.setup === 'XENON_V2D'
               ? exitPlan.levels.source.tag
               : undefined
-          const barCloseAt =
-            sleeve === 'JEV_V58'
-              ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
-              : undefined
+          const barCloseAt = isXenonSleeve
+            ? (exitPlan?.levels.sourceEndAt ?? (typeof end === 'string' ? end : undefined))
+            : undefined
           const decidedAt =
-            sleeve === 'JEV_V58' && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
+            isXenonSleeve && target.schemaVersion === 'bayn.jev-entry-target.v7' ? target.decidedAt : undefined
           entries.push({
             id,
             sleeve,
