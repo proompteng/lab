@@ -526,7 +526,25 @@ describePostgres('PostgreSQL intraday observability projection', () => {
             ) ON COMMIT DROP`
             const document = {
               targetPlan: { status: 'NO_TRADE', reason: 'TARGETS_SATISFIED', targets: [] },
-              strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', entryPlanRejections: rejections },
+              strategyDecision: {
+                schemaVersion: 'bayn.jev-entry-target.v7',
+                entryPlanRejections: rejections,
+                evidence: {
+                  batchPlan: {
+                    candidates: [
+                      { symbol: 'NVDA', status: 'REQUESTED' },
+                      { symbol: 'NFLX', status: 'EXCLUDED', reason: 'spread' },
+                      { symbol: 'QQQ', status: 'REQUESTED' },
+                    ],
+                  },
+                  batchResult: {
+                    candidates: [
+                      { symbol: 'NVDA', receipt: { outcome: { completion: { jev: { status: 'RECEIVED' } } } } },
+                      { symbol: 'QQQ', status: 'FAILED' },
+                    ],
+                  },
+                },
+              },
               orderedIntentIds: [],
               dispatchable: false,
             }
@@ -538,6 +556,12 @@ describePostgres('PostgreSQL intraday observability projection', () => {
               decision: {
                 targetPlanStatus: 'NO_TRADE',
                 targetPlanReason: expected,
+                candidateScreen: {
+                  screenedCount: 3,
+                  excludedSymbols: { NFLX: 'spread' },
+                  requestedSymbols: ['NVDA', 'QQQ'],
+                  receivedSymbols: ['NVDA'],
+                },
                 targetCount: 0,
                 dispatchable: false,
               },

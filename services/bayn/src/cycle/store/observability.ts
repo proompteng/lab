@@ -68,6 +68,14 @@ const CycleDecisionObservationRowSchema = Schema.Struct({
   tradeCount: NonNegativeIntegerSchema,
   targetPlanStatus: Schema.Literals(['PLANNED', 'NO_TRADE', 'BLOCKED']),
   targetPlanReason: NullableString,
+  candidateScreen: Schema.NullOr(
+    Schema.Struct({
+      screenedCount: NonNegativeIntegerSchema,
+      requestedSymbols: Schema.Array(Schema.NonEmptyString),
+      excludedSymbols: Schema.Record(Schema.String, Schema.NonEmptyString),
+      receivedSymbols: Schema.Array(Schema.NonEmptyString),
+    }),
+  ),
   targetCount: NonNegativeIntegerSchema,
   orderedIntentCount: NonNegativeIntegerSchema,
   dispatchable: Schema.Boolean,
@@ -885,6 +893,26 @@ const makeCycleObservability = Effect.gen(function* () {
                   'quoteCount', coalesce((decision.document #>> '{bindings,executionMarketData,quoteCount}')::integer, 0),
                   'tradeCount', coalesce((decision.document #>> '{bindings,executionMarketData,tradeCount}')::integer, 0),
                   'targetPlanStatus', decision.document #>> '{targetPlan,status}',
+                  'candidateScreen', CASE
+                    WHEN decision.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
+                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') = 'array'
+                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array'
+                    THEN (
+                      SELECT jsonb_build_object(
+                        'screenedCount', count(*),
+                        'requestedSymbols', coalesce(jsonb_agg(candidate->>'symbol' ORDER BY candidate->>'symbol')
+                          FILTER (WHERE candidate->>'status' = 'REQUESTED'), '[]'::jsonb),
+                        'excludedSymbols', coalesce(jsonb_object_agg(candidate->>'symbol', candidate->>'reason')
+                          FILTER (WHERE candidate->>'status' = 'EXCLUDED'), '{}'::jsonb),
+                        'receivedSymbols', (
+                          SELECT coalesce(jsonb_agg(result->>'symbol' ORDER BY result->>'symbol'), '[]'::jsonb)
+                          FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') result
+                          WHERE result #>> '{receipt,outcome,completion,jev,status}' = 'RECEIVED'
+                        )
+                      )
+                      FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') candidate
+                    )
+                  END,
                   'targetPlanReason', CASE
                     WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
                       AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v6', 'bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
