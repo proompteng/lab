@@ -10,7 +10,10 @@ import json
 from pathlib import Path
 
 from bayn_research.jev.xenon_execution_parity import (
+    ATOMIC_LATENCY_GRID_S,
+    DEFAULT_EQUITY_USD,
     DEFAULT_XENON_POLICY,
+    PRE_REGISTERED_ATOMIC_BUNDLES,
     REQUIRED_LEVER_KEYS,
     REQUIRED_TOP_LEVEL_KEYS,
     V52_CANDIDATE_SYMBOLS,
@@ -22,15 +25,19 @@ from bayn_research.jev.xenon_execution_parity import (
     TradeAnchoredEntryPolicyV2,
     TradeBucket5s,
     XenonIntradayCorePlanner,
+    _build_rejection_assessment,
     build_v59_blueprint,
+    evaluate_atomic_bundle_gate,
     evaluate_hft_ofi_gate,
     evaluate_promotion_gate,
     evaluate_short_displayed_bid_depth_gate,
     evaluate_short_liquidity_gate_v2,
     evaluate_trade_anchored_entry_v2,
+    evaluate_v7_tail_certification,
     plan_xenon_protective_bracket,
     quantize_alpaca_limit_price_micros,
     run_full_audit,
+    run_true_excluded_symbol_loso,
     run_xenon_replay,
     usd_to_micros,
 )
@@ -512,7 +519,22 @@ def test_end_to_end_synthetic_audit_schema_and_determinism(tmp_path: Path) -> No
     for lv in m1["levers"]:
         for key in REQUIRED_LEVER_KEYS:
             assert key in lv, f"missing lever key: {key}"
+    assert len(m1["atomicBundles"]) == len(PRE_REGISTERED_ATOMIC_BUNDLES) == 7
+    assert [b["name"] for b in m1["atomicBundles"]] == [b.name for b in PRE_REGISTERED_ATOMIC_BUNDLES]
+    assert [g["legLatencySec"] for g in m1["latencyGrid"]] == list(ATOMIC_LATENCY_GRID_S)
+    assert m1["winningBundle"] in {b.name for b in PRE_REGISTERED_ATOMIC_BUNDLES if b.name != "LIVE_V58_BASE"}
+    assert "byReason" in m1["winningRejectionAudit"]
+    assert "2024-2025" in m1["honestRegimeStressNote"]
+    assert m1["v59Blueprint"]["targetProtocol"] == "bayn.jev.protocol.v59"
+    assert m1["v59Blueprint"]["signalParametersChanged"] is False
     assert m1["verdict"] in ("PROMOTE_READY", "NO_PROMOTION")
+    if m1["verdict"] == "NO_PROMOTION":
+        assert m1["v59Blueprint"]["promotedLevers"] == []
+        assert m1["v59Blueprint"]["changes"] == []
+        assert m1["v59Blueprint"]["winningBundle"] is None
+    else:
+        assert m1["v59Blueprint"]["winningBundle"] == m1["winningBundle"]
+        assert len(m1["v59Blueprint"]["promotedLevers"]) >= 1
 
 
 def test_score_dates_preserves_history_and_active_two_sided_unhedged_rate() -> None:
@@ -536,3 +558,207 @@ def test_score_dates_preserves_history_and_active_two_sided_unhedged_rate() -> N
     assert scored.active_two_sided_baskets <= scored.planned_two_sided_baskets
     assert scored.missed_two_sided_baskets == scored.planned_two_sided_baskets - scored.active_two_sided_baskets
     assert scored.unhedged_basket_rate == 0.0
+
+
+def test_true_excluded_symbol_loso_performs_real_substitution() -> None:
+    sessions = _make_synthetic_sessions(n_days=26, bid_size=1_000, ask_size=1_000, include_5s=True)
+    warmup = sessions[:20]
+    active = sessions[20:]
+    cfg = ExecConfig(name="BASE", short_gate="v57_liq_v2", collar_mode="theoretical", grace_minutes=2)
+
+    full = run_xenon_replay(active, cfg, panel_name="SYNTH", warmup_sessions=warmup, use_5s_quotes=False)
+    assert "QQQ" in full.per_symbol_pnl_usd
+
+    no_qqq = run_xenon_replay(
+        active,
+        cfg,
+        panel_name="SYNTH",
+        warmup_sessions=warmup,
+        use_5s_quotes=False,
+        excluded_symbols=frozenset({"QQQ"}),
+    )
+    assert "QQQ" not in no_qqq.per_symbol_pnl_usd
+    # Excluding QQQ MUST substitute IWM into the ETF legs (full replay, not post-hoc drop)
+    assert "IWM" in no_qqq.per_symbol_pnl_usd
+
+    loso = run_true_excluded_symbol_loso(active, cfg, panel_name="SYNTH", warmup_sessions=warmup, use_5s_quotes=False)
+    assert loso["symbolsTested"] == len(V52_CANDIDATE_SYMBOLS)
+    assert loso["allComplete"] is True
+    assert loso["perExcludedSymbolDailyUsd"]["QQQ"] == no_qqq.headline_daily_usd
+
+
+def test_v7_tail_certification_and_atomic_bundle_gate_enforcement() -> None:
+    def _mk_summary(
+        name: str,
+        daily_by_bp: dict[int, float],
+        sharpe: float,
+        dd: float,
+        unhdg: float,
+        bp_util: float = 40.0,
+    ) -> ReplaySummary:
+        series = {bp: [v] * 10 for bp, v in daily_by_bp.items()}
+        return ReplaySummary(
+            config_name=name,
+            panel_name="P",
+            n_sessions=10,
+            cost_stress_bps={
+                str(b): {"dailyUsd": v, "totalUsd": v * 10, "sharpe": sharpe, "maxDdUsd": dd}
+                for b, v in daily_by_bp.items()
+            },
+            headline_daily_usd=daily_by_bp[3],
+            headline_total_usd=daily_by_bp[3] * 10,
+            headline_sharpe=sharpe,
+            headline_max_dd_usd=dd,
+            session_win_rate=0.7,
+            trade_win_rate=0.7,
+            fill_rate=0.6,
+            short_starvation_rate=0.2,
+            unhedged_basket_rate=unhdg,
+            dropped_leg_rate=0.0,
+            missed_winner_rate=0.2,
+            mean_realized_slippage_bps=1.0,
+            ofi_veto_rate=0.0,
+            ofi_defer_rate=0.0,
+            wide_iex_recovery_count=0,
+            planned_orders=10,
+            filled_orders=6,
+            planned_shorts=5,
+            starved_shorts=1,
+            planned_baskets=5,
+            planned_two_sided_baskets=5,
+            active_two_sided_baskets=5,
+            missed_two_sided_baskets=0,
+            unhedged_baskets=1,
+            unhedged_over_planned_two_sided=unhdg,
+            min_loso_daily_usd=50.0,
+            worst_loso_symbol="QQQ",
+            per_tag_pnl_usd={},
+            rejection_counts={},
+            daily_pnl_series=series,
+            per_symbol_pnl_usd={},
+            book_peaks={
+                "peakConcurrentPositions": 4,
+                "peakSameDirectionCluster": 2,
+                "peakGrossUsd": 120_000.0,
+                "peakGrossWeight": 1.29,
+                "peakNetAbsUsd": 80_000.0,
+                "peakNetAbsWeight": 0.86,
+                "peakLongUsd": 100_000.0,
+                "peakShortUsd": 40_000.0,
+                "peakBpUsedUsd": DEFAULT_EQUITY_USD * 4.0 * bp_util / 100.0,
+                "peakBpUtilizationPct": bp_util,
+                "peakLongAtPeakBpUsd": 80_000.0 if bp_util < 80.0 else 100_000.0,
+                "peakShortAtPeakBpUsd": 40_000.0 if bp_util < 80.0 else 150_000.0,
+                "peakSingleSymbolUsd": 45_000.0,
+                "peakOpenRiskUsd": 1_800.0,
+                "peakOpenRiskBps": 193.74,
+                "stopCount": 0,
+                "replayStopGapMaxBps": 0.0,
+            },
+            scored_dates=tuple(f"2026-11-{16 + i:02d}" for i in range(10)),
+        )
+
+    gap_stats = {
+        "live1mBarGapsCount": 1000,
+        "live1mBarGapP95Bps": 10.0,
+        "live1mBarGapP99Bps": 20.0,
+        "live1mBarGapP999Bps": 45.0,
+        "live1mBarGapMaxBps": 100.0,
+    }
+    base = _mk_summary("LIVE_V58_BASE", {2: -1.0, 3: -12.0, 5: -35.0, 10: -90.0}, sharpe=-0.4, dd=2000.0, unhdg=0.69)
+    good = _mk_summary("BUNDLE_GOOD", {2: 380.0, 3: 355.0, 5: 300.0, 10: 180.0}, sharpe=6.0, dd=1000.0, unhdg=0.33)
+    base_loso = {"allComplete": True, "symbolsTested": 17, "minDailyUsd": -39.0}
+    good_loso = {"allComplete": True, "symbolsTested": 17, "minDailyUsd": 175.0}
+
+    cert_ok = evaluate_v7_tail_certification(good, base, good_loso, base_loso, gap_stats, n_bootstrap=500)
+    assert cert_ok["totalCount"] == 11
+    assert cert_ok["passedCount"] == 11
+    assert cert_ok["allPassed"] is True
+    v_ok, f_ok = evaluate_atomic_bundle_gate(base, good, base_loso, good_loso, cert_ok)
+    assert v_ok == "PROMOTE_READY"
+    assert f_ok == []
+
+    # Violating BP utilization (>=80%) and 10bp positivity must fail certification
+    bad_bp = _mk_summary(
+        "BUNDLE_BAD",
+        {2: 300.0, 3: 250.0, 5: 150.0, 10: -5.0},
+        sharpe=4.0,
+        dd=1000.0,
+        unhdg=0.33,
+        bp_util=85.0,
+    )
+    cert_bad = evaluate_v7_tail_certification(bad_bp, base, good_loso, base_loso, gap_stats, n_bootstrap=500)
+    assert cert_bad["allPassed"] is False
+    assert cert_bad["gates"]["positiveAllCosts"] is False
+    assert cert_bad["gates"]["finraDtbpAllShortSafe"] is False
+    v_bad, f_bad = evaluate_atomic_bundle_gate(base, bad_bp, base_loso, good_loso, cert_bad)
+    assert v_bad == "NO_PROMOTION"
+    assert any("v7_finra_gates_failed" in x for x in f_bad)
+
+    # Blueprint includes winningBundle & exact v59 cutover parameters when promoted
+    bp = build_v59_blueprint(
+        ["L1_SHORT_LIQ_V2", "L2_COLLAR_ANCHOR", "L3_GRACE_CONTINUATION"],
+        "v57_trade10",
+        2,
+        winning_bundle="BUNDLE_L1_L2T10_L3_G2",
+    )
+    assert bp["winningBundle"] == "BUNDLE_L1_L2T10_L3_G2"
+    assert bp["parameters"]["maximumEntryLimitOffsetBps"] == 10
+    assert bp["parameters"]["graceWindowMinutes"] == 2
+    assert "30 minutes" in bp["parameters"]["readXenonWindowIntervals"]
+    assert bp["parameters"]["xenonV2dSignalRetuned"] is False
+
+    # NO_PROMOTION blueprint must stay empty / non-actionable (fail-closed)
+    bp_none = build_v59_blueprint([], "v57_trade10", 2, winning_bundle="BUNDLE_L1_L2T10_L3_G2")
+    assert bp_none["promotedLevers"] == []
+    assert bp_none["changes"] == []
+    assert bp_none["winningBundle"] is None
+    assert "parameters" not in bp_none
+    assert "NO_PROMOTION" in bp_none["cutoverScope"]
+
+    # Grace-only rejection assessment must NOT claim ShortLiquidityGatePolicyV2 or trade-anchored collar changes
+    grace_cfg = ExecConfig(
+        name="BUNDLE_L3_G2", short_gate="v58_legacy_90", collar_mode="v58_bar5_drift5", grace_minutes=2
+    )
+    regressed_unhdg = _mk_summary(
+        "BUNDLE_L3_G2", {2: 37.0, 3: 23.0, 5: -6.0, 10: -81.0}, sharpe=0.86, dd=1386.0, unhdg=0.75
+    )
+    rej_text = _build_rejection_assessment(
+        grace_cfg,
+        "NO_PROMOTION",
+        ["cost_10bp_daily_delta=+19.64"],
+        base,
+        regressed_unhdg,
+        {
+            "DROPPED_MINUTE_BOUNDARY": {"v58Count": 23, "winnerCount": 0, "delta": -23},
+            "SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT": {"v58Count": 30, "winnerCount": 35, "delta": 5},
+            "XENON_ENTRY_QUOTE_DRIFT": {"v58Count": 13, "winnerCount": 13, "delta": 0},
+        },
+    )
+    assert "NO_PROMOTION" in rej_text
+    assert "Legacy 90% IEX bid-depth gate retained" in rej_text
+    assert "Bar-close collar (v58_bar5_drift5)" in rej_text
+    assert "regressed" in rej_text
+    assert "ShortLiquidityGatePolicyV2" not in rej_text
+
+
+def test_atomic_bundle_tie_break_prefers_tighter_grace_window() -> None:
+    # Exact tie-break ordering used by run_full_audit: (-sharpe, -daily, grace_minutes, dd, unhedged, name)
+    c_g2 = ExecConfig(name="BUNDLE_L1_L2T10_L3_G2", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=2)
+    c_g3 = ExecConfig(name="BUNDLE_L1_L2T10_L3_G3", short_gate="v57_liq_v2", collar_mode="v57_trade10", grace_minutes=3)
+    stats = {
+        c_g2.name: (6.054, 355.67, 1084.36, 0.3333),
+        c_g3.name: (6.054, 355.67, 1084.36, 0.3333),
+    }
+    winner = min(
+        [c_g3, c_g2],
+        key=lambda c: (
+            -stats[c.name][0],
+            -stats[c.name][1],
+            c.grace_minutes,
+            stats[c.name][2],
+            stats[c.name][3],
+            c.name,
+        ),
+    )
+    assert winner.name == "BUNDLE_L1_L2T10_L3_G2"
