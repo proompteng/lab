@@ -351,6 +351,7 @@ describe('v58 Xenon completed-minute signals', () => {
     expect(w1bContinued[0]!.originatingBarCloseMicros).toBe(101_000_000n)
 
     // Once QQQ is marked filled in xenonFilledSymbols, do NOT open a second ETF (IWM)
+    // — holds for BOTH graceMinutes=2 AND legacy graceMinutes=0 (prevents duplicate W1B ETF in v58).
     const w1bFilled = {
       ...w1bAt30,
       xenonFilledSymbols: ['QQQ'],
@@ -362,6 +363,29 @@ describe('v58 Xenon completed-minute signals', () => {
       },
     }
     expect(Result.getOrThrow(xenonEntryOrders(w1bFilled, { graceMinutes: 2 }))).toEqual([])
+    const w1bAt29Filled = {
+      ...fixture(29, false),
+      xenonFilledSymbols: ['QQQ'],
+      portfolio: {
+        brokerState: {
+          ...fixture(29, false).portfolio.brokerState,
+          positions: [...w1aPositions, held('QQQ', true)],
+        },
+      },
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(w1bAt29Filled))).toEqual([])
+    expect(Result.getOrThrow(xenonEntryOrders(w1bAt29Filled, { graceMinutes: 0 }))).toEqual([])
+    // Also holds if F3_W1B_DROP already exited before the successor cycle runs
+    const w1bAt29PostDropFilled = {
+      ...w1bAt29Filled,
+      portfolio: {
+        brokerState: {
+          ...w1bAt29Filled.portfolio.brokerState,
+          positions: [...w1aPositions.slice(0, 1), ...w1aPositions.slice(2), held('QQQ', true)],
+        },
+      },
+    }
+    expect(Result.getOrThrow(xenonEntryOrders(w1bAt29PostDropFilled))).toEqual([])
     // Unattributed ETF position without xenonFilledSymbols fails closed
     expect(Result.getOrThrow(xenonEntryOrders({ ...w1bFilled, xenonFilledSymbols: [] }, { graceMinutes: 2 }))).toEqual(
       [],

@@ -470,7 +470,7 @@ const evaluateXenonPlan = (
         })
       })
       const cur29 = current(29)
-      if (graceMinutes === 0) {
+      if (graceMinutes === 0 && xenonFilledSymbols.length === 0) {
         orders = planner.onBar(29, { ...opening, ...cur29, positions, closes0to29 })
       } else {
         const filledSet = new Set(xenonFilledSymbols)

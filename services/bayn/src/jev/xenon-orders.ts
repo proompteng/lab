@@ -370,13 +370,17 @@ export const fundXenonEntry = (
       } else {
         if (!tightFreshQuoteConfirmed || snapshot.manifest.feed !== tradeAnchoredPolicy.feed) return null
         const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
+        const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
         if (short) {
           entry = quantizeInstrumentPriceMicros(symbol, (bid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
           if (
             entry <= 0n ||
             entry >= stopPriceMicros ||
+            bid >= stopPriceMicros ||
             entry <= target ||
-            (stopPriceMicros - entry) * 10_000n < BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps) * entry
+            bid <= target ||
+            (stopPriceMicros - entry) * 10_000n < minStopBps * entry ||
+            (stopPriceMicros - bid) * 10_000n < minStopBps * bid
           )
             return null
           antiChaseReferenceMicros = bid
@@ -384,8 +388,11 @@ export const fundXenonEntry = (
           entry = quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
           if (
             entry <= stopPriceMicros ||
+            ask <= stopPriceMicros ||
             entry >= target ||
-            (entry - stopPriceMicros) * 10_000n < BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps) * entry
+            ask >= target ||
+            (entry - stopPriceMicros) * 10_000n < minStopBps * entry ||
+            (ask - stopPriceMicros) * 10_000n < minStopBps * ask
           )
             return null
           antiChaseReferenceMicros = ask

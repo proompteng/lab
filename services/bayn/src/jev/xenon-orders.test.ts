@@ -205,6 +205,82 @@ test('v59 L1 recovers mega-cap shorts with thin IEX depth and enforces 25% prior
   expect(fallback!.shortLiquidityGateDecision?.usedTightQuoteFallback).toBe(true)
   expect(fallback!.tradeAnchoredEntryDecision).toBeUndefined()
 
+  // Tight <=5bp fresh quote fallback rejects hair-trigger stop measured at executable ask/bid (not just offset limit)
+  const {
+    fundingObservation: longObs,
+    signalObservation: longSigObs,
+    snapshot: longSnap,
+  } = fixtureFunding(true, 1, 1000)
+  const longBase = Result.getOrThrow(xenonEntryOrders(longSigObs)).find((o) => o.side === 'LONG')!
+  const tightStopLongOrder: XenonPlannedEnterOrder = {
+    ...longBase,
+    bracketMicros: planXenonProtectiveBracket({
+      symbol: longBase.symbol,
+      side: 'LONG',
+      refPriceMicros: 100_200_000n,
+      stopBps: 150,
+      stopLimitSlippageBps: 20,
+      entryLimitSlippageBps: 10,
+    })!,
+  }
+  // stopPriceMicros is ~98.69; ask=98.79 is ~10.1bp above stop while limit=98.88 is ~19.2bp above stop -> must reject
+  const longStopMicros = Number(tightStopLongOrder.bracketMicros.stopPriceMicros) / 1_000_000
+  const hairTriggerAsk = Number((longStopMicros + 0.1).toFixed(2))
+  const hairTriggerBid = Number((hairTriggerAsk - 0.02).toFixed(2))
+  const hairTriggerLongObs = {
+    ...longObs,
+    snapshot: {
+      ...longSnap,
+      trades: [],
+      latestQuotes: {
+        ...longSnap.latestQuotes,
+        [longBase.symbol]: {
+          ...longSnap.latestQuotes[longBase.symbol]!,
+          bidPrice: hairTriggerBid,
+          askPrice: hairTriggerAsk,
+          bidSize: 500,
+          askSize: 500,
+        },
+      },
+    },
+  }
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(hairTriggerLongObs, tightStopLongOrder, plentyOfShares, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      }),
+    ),
+  ).toBeNull()
+
+  // Same worst-case bid-side stop distance check for SHORT no-trade tight-quote fallback
+  const shortStopMicros = Number(shortOrder.bracketMicros.stopPriceMicros) / 1_000_000
+  const hairTriggerShortBid = Number((shortStopMicros - 0.1).toFixed(2))
+  const hairTriggerShortAsk = Number((hairTriggerShortBid + 0.02).toFixed(2))
+  const hairTriggerShortObs = {
+    ...liquidObs,
+    snapshot: {
+      ...liquidSnapshot,
+      trades: [],
+      latestQuotes: {
+        ...liquidSnapshot.latestQuotes,
+        AAPL: {
+          ...liquidSnapshot.latestQuotes['AAPL']!,
+          bidPrice: hairTriggerShortBid,
+          askPrice: hairTriggerShortAsk,
+          bidSize: 500,
+          askSize: 500,
+        },
+      },
+    },
+  }
+  expect(
+    Result.getOrThrow(
+      fundXenonEntry(hairTriggerShortObs, shortOrder, plentyOfShares, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+      }),
+    ),
+  ).toBeNull()
+
   // Exceeding 25% prior-1m volume participation rejects fail-closed
   const thinBarObs = {
     ...fundingObservation,
