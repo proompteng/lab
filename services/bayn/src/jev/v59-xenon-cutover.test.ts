@@ -136,6 +136,7 @@ const makeV59Fixture = (options?: {
   readonly minute?: number
   readonly shortAllowed?: boolean
   readonly bidSize?: number
+  readonly barVolume?: number
   readonly spreadFactor?: number
   readonly wideQuoteSymbol?: string
   readonly trending?: boolean
@@ -218,6 +219,7 @@ const makeV59Fixture = (options?: {
       bars: raw.bars.map((bar) => ({
         ...bar,
         close: Date.parse(bar.eventAt) === openMs + 150 * 60_000 ? 100 : 100.2,
+        ...(options?.barVolume === undefined ? {} : { volume: options.barVolume }),
       })),
     },
     query,
@@ -477,19 +479,38 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
   })
 
   test('admits strong v59 candidates with BUNDLE_L1_L2T10_L3_G2 and enforces 25bp grace anti-chase', async () => {
-    const fixture = makeV59Fixture({ minute: 1, shortAllowed: false })
-    const { plan, batchResult, decidedAt } = await runV59BatchWithStubClient(fixture, (_sym, req) =>
-      Effect.succeed(makeV59Response(req)),
+    // F1 opening basket with shortable hedge (AAPL) and liquid 1m bar admitted and compiled under ShortLiquidityGatePolicyV2
+    const f1Fixture = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
+    const f1Run = await runV59BatchWithStubClient(f1Fixture, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const f1Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: f1Fixture.observation.payload,
+        batchPlan: f1Run.plan,
+        batchResult: f1Run.batchResult,
+        decidedAt: f1Run.decidedAt,
+      }),
     )
-    const target = Result.getOrThrow(
-      decideJevEntry({ observation: fixture.observation.payload, batchPlan: plan, batchResult, decidedAt }),
+    expect(f1Target.selectedSymbols).toEqual(['AAPL'])
+    expect(f1Target.exitPolicy.plans['AAPL']!.levels.source.setup).toBe('XENON_V2D')
+    const f1Compiled = Result.getOrThrow(compileJevEntry(f1Target, f1Fixture.snapshot, f1Fixture.snapshot))
+    expect(BigInt(f1Compiled.maximumSellQuantityAtoms['AAPL']!)).toBeGreaterThan(0n)
+
+    // P2 afternoon long admitted and compiled cleanly
+    const p2Fixture = makeV59Fixture({ minute: 180, shortAllowed: false })
+    const p2Run = await runV59BatchWithStubClient(p2Fixture, (_sym, req) => Effect.succeed(makeV59Response(req)))
+    const p2Target = Result.getOrThrow(
+      decideJevEntry({
+        observation: p2Fixture.observation.payload,
+        batchPlan: p2Run.plan,
+        batchResult: p2Run.batchResult,
+        decidedAt: p2Run.decidedAt,
+      }),
     )
-    expect(target.selectedSymbols).toHaveLength(1)
-    const symbol = target.selectedSymbols[0]!
-    const planExit = target.exitPolicy.plans[symbol]!
-    expect(planExit.levels.source.setup).toBe('XENON_V2D')
-    const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, fixture.snapshot))
-    expect(BigInt(compiled.maximumBuyQuantityAtoms[symbol]!)).toBeGreaterThan(0n)
+    expect(p2Target.selectedSymbols).toHaveLength(1)
+    const symbol = p2Target.selectedSymbols[0]!
+    expect(p2Target.exitPolicy.plans[symbol]!.levels.source.setup).toBe('XENON_V2D')
+    const p2Compiled = Result.getOrThrow(compileJevEntry(p2Target, p2Fixture.snapshot, p2Fixture.snapshot))
+    expect(BigInt(p2Compiled.maximumBuyQuantityAtoms[symbol]!)).toBeGreaterThan(0n)
 
     // Verify 25bp grace anti-chase guard directly
     expect(
@@ -515,7 +536,7 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
   })
 
   test('vetoes red-flag, unreadable, and bimodal candidates and fails closed on API error', async () => {
-    const fixture = makeV59Fixture({ minute: 1, shortAllowed: false })
+    const fixture = makeV59Fixture({ minute: 1, shortAllowed: true, barVolume: 5_000 })
     for (const badOverrides of [
       { brokenTape: 0.78 },
       { chartIdentifiable: 0.2 },
@@ -573,7 +594,29 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     )
     expect(dropped.selectedSymbols).toEqual([])
 
-    // 2. Grace continuation m=2 with hedge AAPL already filled -> remaining directional leg is NOT falsely dropped
+    // 2. Hedge (AAPL) passes Jev but fails ShortLiquidityGatePolicyV2 (prior-1m volume=1000 -> 250sh cap < ~300sh)
+    //    AND when shortAllowed=false -> ZERO unhedged directional legs!
+    for (const opts of [
+      { minute: 1, shortAllowed: false, barVolume: 5_000 },
+      { minute: 1, shortAllowed: true, barVolume: 1_000 },
+    ]) {
+      const blockedFixture = makeV59Fixture(opts)
+      const blockedRun = await runV59BatchWithStubClient(blockedFixture, (_sym, req) =>
+        Effect.succeed(makeV59Response(req)),
+      )
+      const hedgeFundingBlocked = Result.getOrThrow(
+        decideJevEntry({
+          observation: blockedFixture.observation.payload,
+          batchPlan: blockedRun.plan,
+          batchResult: blockedRun.batchResult,
+          decidedAt: blockedRun.decidedAt,
+        }),
+      )
+      expect(hedgeFundingBlocked.selectedSymbols).toEqual([])
+      expect(hedgeFundingBlocked.entryPlanRejections['AAPL']).toBe('NO_FUNDED_CANDIDATES')
+    }
+
+    // 3. Grace continuation m=2 with hedge AAPL already filled -> remaining directional leg is NOT falsely dropped
     const grace = makeV59Fixture({ minute: 2, shortAllowed: true, filledSymbol: 'AAPL', filledSide: 'SHORT' })
     const graceRun = await runV59BatchWithStubClient(grace, (_sym, req) => Effect.succeed(makeV59Response(req)))
     expect(graceRun.plan.candidates.find((c) => c.symbol === 'AAPL')).toMatchObject({
