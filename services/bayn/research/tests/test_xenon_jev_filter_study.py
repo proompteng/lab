@@ -424,6 +424,18 @@ def test_fail_closed_error_semantics() -> None:
     bad_score["answers"][V59_QUESTION_NAMES["tape_quality"]]["score"] = 0.0
     bad_payloads.append(bad_score)
 
+    over_four_score = _make_valid_response(
+        tape_probs={"0": 0.0, "1": 0.0, "2": 0.0, "3": 0.0, "4": 1.0},
+    )
+    over_four_score["answers"][V59_QUESTION_NAMES["tape_quality"]]["score"] = 4.005
+    bad_payloads.append(over_four_score)
+
+    below_zero_score = _make_valid_response(
+        tape_probs={"0": 1.0, "1": 0.0, "2": 0.0, "3": 0.0, "4": 0.0},
+    )
+    below_zero_score["answers"][V59_QUESTION_NAMES["tape_quality"]]["score"] = -0.005
+    bad_payloads.append(below_zero_score)
+
     for bad in bad_payloads:
         dec = evaluate_v59_xenon_candidate(built.request, bad, symbol="NVDA", tag="F1_DIR_SEMI", side="LONG")
         assert dec.admitted is False
@@ -944,3 +956,98 @@ def test_basket_policy_panel_recomputes_w1b_drop_after_filtering() -> None:
     assert abs(res_theo["totalUsd"] - expected_theo) < 0.05
     assert abs(res_theo["totalUsd"] - wrong_theo) > 100.0
     assert abs(res_bundle["totalUsd"] - expected_bundle) < 0.05
+
+
+def test_basket_policy_panel_reexecutes_resized_hedge_leg() -> None:
+    # Build a synthetic session where AAPL has prior-minute volume = 1,000 shares (25% cap = 250 shares).
+    # Baseline F1_MEGA_HEDGE wants $36,000 @ $100 = 360 shares -> rejected by participation gate.
+    # When STRICT_HEDGE_PRESERVING keeps 1 of 3 directional legs, hedge resizes to $12,000 = 120 shares
+    # (<= 250 shares) -> re-execution MUST accept it and report 0 filled unhedged baskets.
+    date_str = "2026-11-16"
+    bars: dict[str, dict[int, Bar1m]] = {}
+    for sym, vol in (("AAPL", 1_000.0), ("NVDA", 10_000.0), ("INTC", 10_000.0), ("QQQ", 10_000.0)):
+        sb: dict[int, Bar1m] = {}
+        for m in range(390):
+            px = 100.0 if m <= 2 else (101.0 if sym == "NVDA" else 100.0)
+            sb[m] = Bar1m(px, px * 1.001, px * 0.999, px, vol)
+        bars[sym] = sb
+    sess = SessionData(
+        date=date_str,
+        open_epoch_s=1_763_299_200,
+        total_minutes=390,
+        bars=bars,
+        quotes_5s={},
+        trades_5s={},
+        quotes_1s={},
+        trades_1s={},
+    )
+    events = [
+        XenonCandidateEvent(
+            date=date_str,
+            decision_minute=1,
+            basket_id=f"{date_str}:m1",
+            order=_make_order("AAPL", "F1_MEGA_HEDGE", "SHORT", 36_000.0),
+            is_hft_date=False,
+            theo_filled=True,
+            theo_ret_bps=0.0,
+            theo_pnl_usd=0.0,
+            bundle_filled=False,  # Rejected at full 360-share size in unfiltered baseline
+            bundle_ret_bps=0.0,
+            bundle_pnl_usd=0.0,
+            proxy_admitted=True,
+        ),
+        XenonCandidateEvent(
+            date=date_str,
+            decision_minute=1,
+            basket_id=f"{date_str}:m1",
+            order=_make_order("NVDA", "F1_DIR_SEMI", "LONG", 30_000.0),
+            is_hft_date=False,
+            theo_filled=True,
+            theo_ret_bps=100.0,
+            theo_pnl_usd=300.0,
+            bundle_filled=True,
+            bundle_ret_bps=100.0,
+            bundle_pnl_usd=300.0,
+            proxy_admitted=True,
+        ),
+        XenonCandidateEvent(
+            date=date_str,
+            decision_minute=1,
+            basket_id=f"{date_str}:m1",
+            order=_make_order("INTC", "F1_DIR_SEMI", "LONG", 30_000.0),
+            is_hft_date=False,
+            theo_filled=True,
+            theo_ret_bps=0.0,
+            theo_pnl_usd=0.0,
+            bundle_filled=True,
+            bundle_ret_bps=0.0,
+            bundle_pnl_usd=0.0,
+            proxy_admitted=False,
+        ),
+        XenonCandidateEvent(
+            date=date_str,
+            decision_minute=1,
+            basket_id=f"{date_str}:m1",
+            order=_make_order("QQQ", "F1_DIR_ETF", "LONG", 30_000.0),
+            is_hft_date=False,
+            theo_filled=True,
+            theo_ret_bps=0.0,
+            theo_pnl_usd=0.0,
+            bundle_filled=True,
+            bundle_ret_bps=0.0,
+            bundle_pnl_usd=0.0,
+            proxy_admitted=False,
+        ),
+    ]
+    res = _evaluate_basket_policy_panel(
+        events,
+        [date_str],
+        lambda ev: ev.order.symbol in {"AAPL", "NVDA"},
+        mode="STRICT_HEDGE_PRESERVING",
+        use_bundle_pnl=True,
+        sessions_by_date={date_str: sess},
+    )
+    assert res["admittedOrders"] == 2
+    assert res["filledOrders"] == 2
+    assert res["filledUnhedgedBaskets"] == 0
+    assert res["filledOrphanHedges"] == 0

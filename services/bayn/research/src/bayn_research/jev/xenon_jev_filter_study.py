@@ -973,7 +973,12 @@ def choice_matches_argmax(choice: str, probs: Mapping[str, float]) -> bool:
 
 
 def score_matches_probabilities(score: float, probs: Mapping[str, float]) -> bool:
-    if not (isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)):
+    if not (
+        isinstance(score, (int, float))
+        and not isinstance(score, bool)
+        and math.isfinite(score)
+        and 0.0 <= float(score) <= 4.0
+    ):
         return False
     if set(probs.keys()) != set(V59_SCORE_LEVEL_KEYS):
         return False
@@ -1577,6 +1582,17 @@ def _causal_proxy_admit(sess: SessionData, order: XenonPlannedOrder, decision_mi
     return lower_wick_frac < 0.55
 
 
+def _bundle_exec_config() -> ExecConfig:
+    return ExecConfig(
+        name="BUNDLE_L1_L2T10_L3_G2",
+        short_gate="v57_liq_v2",
+        collar_mode="v57_trade10",
+        grace_minutes=2,
+        leg_latency_s=20,
+        ofi_mode="off",
+    )
+
+
 def generate_xenon_candidate_events(
     iex_sessions: Sequence[SessionData],
     *,
@@ -1588,14 +1604,7 @@ def generate_xenon_candidate_events(
     """Generate Xenon v2d ENTER candidates paired with theoretical and BUNDLE_L1_L2T10_L3_G2 outcomes."""
     warmup = [s for s in iex_sessions if s.date < start_date][-20:]
     active = [s for s in iex_sessions if start_date <= s.date <= end_date]
-    bundle_cfg = ExecConfig(
-        name="BUNDLE_L1_L2T10_L3_G2",
-        short_gate="v57_liq_v2",
-        collar_mode="v57_trade10",
-        grace_minutes=2,
-        leg_latency_s=20,
-        ofi_mode="off",
-    )
+    bundle_cfg = _bundle_exec_config()
 
     planner = XenonIntradayCorePlanner(DEFAULT_XENON_POLICY)
     for ws in warmup:
@@ -1999,11 +2008,21 @@ def _evaluate_basket_policy_panel(
     mode: BasketHedgeMode,
     use_bundle_pnl: bool,
     equity_usd: float = DEFAULT_EQUITY_USD,
+    sessions_by_date: Mapping[str, SessionData] | None = None,
+    hft_dates: frozenset[str] = frozenset(),
+    bundle_cfg: ExecConfig | None = None,
+    _exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] | None = None,
+    _exit_cache: dict[tuple[Any, ...], tuple[float, int]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a basket-hedge policy across events using a given boolean admission predicate."""
     baskets: dict[str, list[XenonCandidateEvent]] = defaultdict(list)
     for ev in events:
         baskets[ev.basket_id].append(ev)
+
+    cfg = bundle_cfg if bundle_cfg is not None else _bundle_exec_config()
+    exec_cache = _exec_cache if _exec_cache is not None else {}
+    exit_cache = _exit_cache if _exit_cache is not None else {}
+    open_pos_by_date: dict[str, list[tuple[XenonOpenPos, int]]] = defaultdict(list)
 
     by_day: dict[str, float] = {d: 0.0 for d in dates}
     planned_orders = len(events)
@@ -2017,8 +2036,14 @@ def _evaluate_basket_policy_panel(
     filled_unhedged_count = 0
     filled_orphan_hedge_count = 0
 
-    for bid in sorted(baskets):
+    ordered_bids = sorted(
+        baskets.keys(),
+        key=lambda b: (baskets[b][0].date, baskets[b][0].decision_minute, b),
+    )
+    for bid in ordered_bids:
         b_events = baskets[bid]
+        b_date = b_events[0].date
+        b_minute = b_events[0].decision_minute
         orders = [e.order for e in b_events]
         ev_by_sym = {e.order.symbol: e for e in b_events}
         decs: dict[str, V59CandidateDecision] = {}
@@ -2041,11 +2066,120 @@ def _evaluate_basket_policy_panel(
             )
 
         res = apply_basket_hedge_policy(orders, decs, mode=mode, equity_usd=equity_usd)
-        executed = [
-            o
-            for o in res.admitted_orders
-            if (ev_by_sym[o.symbol].bundle_filled if use_bundle_pnl else ev_by_sym[o.symbol].theo_filled)
-        ]
+        reexec_results: dict[str, tuple[float, float | None, int]] = {}
+
+        if use_bundle_pnl and sessions_by_date is not None and b_date in sessions_by_date:
+            sess = sessions_by_date[b_date]
+            has_5s = b_date in hft_dates and bool(sess.quotes_5s)
+            if b_minute >= DEFAULT_XENON_POLICY.p2_mid_entry_minute:
+                open_pos_by_date[b_date] = []
+            else:
+                open_pos_by_date[b_date] = [(p, ex_m) for p, ex_m in open_pos_by_date[b_date] if ex_m >= b_minute]
+            open_pos = open_pos_by_date[b_date]
+            exit_override = (
+                DEFAULT_XENON_POLICY.p2_mid_exit_minute
+                if b_minute == DEFAULT_XENON_POLICY.p2_mid_entry_minute
+                else None
+            )
+
+            executed: list[XenonPlannedOrder] = []
+            for idx, o in enumerate(res.admitted_orders):
+                assert o.side is not None and o.bracket is not None
+                b_stop_px = o.bracket.stop_price_micros / 1e6
+                b_stop_lim_px = o.bracket.stop_limit_price_micros / 1e6
+                b_tp_px = (
+                    o.bracket.safety_take_profit_price_micros / 1e6
+                    if o.bracket.safety_take_profit_price_micros is not None
+                    else None
+                )
+                ckey = (b_date, b_minute, idx, o.symbol, round(o.notional_usd, 2), o.stop_bps, o.side)
+                cached_ex = exec_cache.get(ckey)
+                if cached_ex is None:
+                    adm_l, filled_l, _, fill_px_m, ent_m, *_ = _evaluate_leg_execution(
+                        sess,
+                        o,
+                        decision_minute=b_minute,
+                        arrival_offset_s=1 + idx * cfg.leg_latency_s,
+                        config=cfg,
+                        has_5s_quotes=has_5s,
+                    )
+                    cached_ex = (bool(adm_l and filled_l and fill_px_m is not None), fill_px_m, ent_m)
+                    exec_cache[ckey] = cached_ex
+                ok_fill, fill_px_m, ent_m = cached_ex
+                if not ok_fill or fill_px_m is None:
+                    continue
+                b_ent = fill_px_m / 1e6
+                req_sh = max(0, int(o.notional_usd // max(b_ent, 1e-6)))
+                allowed = _check_v56_headroom(
+                    [p for p, _ in open_pos],
+                    symbol=o.symbol,
+                    side=o.side,
+                    entry_price=b_ent,
+                    stop_limit_price=b_stop_lim_px,
+                    requested_shares=req_sh,
+                    equity_usd=equity_usd,
+                )
+                if allowed <= 0:
+                    continue
+                xkey = (
+                    b_date,
+                    b_minute,
+                    o.symbol,
+                    o.side,
+                    ent_m,
+                    fill_px_m,
+                    o.bracket.stop_price_micros,
+                    o.bracket.stop_limit_price_micros,
+                    o.bracket.safety_take_profit_price_micros,
+                    o.max_hold_minutes,
+                    exit_override,
+                )
+                cached_exit = exit_cache.get(xkey)
+                if cached_exit is None:
+                    b_ex, _, b_ex_m = _simulate_position_exit(
+                        sess,
+                        symbol=o.symbol,
+                        side=o.side,
+                        entry_minute=ent_m,
+                        entry_price=b_ent,
+                        stop_price=b_stop_px,
+                        stop_limit_price=b_stop_lim_px,
+                        safety_tp_price=b_tp_px,
+                        max_hold_minutes=o.max_hold_minutes,
+                        exit_override_minute=exit_override,
+                    )
+                    cached_exit = (b_ex, b_ex_m)
+                    exit_cache[xkey] = cached_exit
+                b_ex, b_ex_m = cached_exit
+                full_pnl = _compute_net_pnl(
+                    side=o.side,
+                    shares=allowed,
+                    entry_price=b_ent,
+                    exit_price=b_ex,
+                    cost_bps_per_side=HEADLINE_COST_BPS,
+                    session_date=b_date,
+                )
+                m29_pnl: float | None = None
+                if b_minute == 1 and o.tag.startswith("F3_W1A_"):
+                    m29_bar = sess.bars.get(o.symbol, {}).get(29)
+                    m29_px = m29_bar.close if m29_bar is not None else b_ent
+                    m29_pnl = _compute_net_pnl(
+                        side=o.side,
+                        shares=allowed,
+                        entry_price=b_ent,
+                        exit_price=m29_px,
+                        cost_bps_per_side=HEADLINE_COST_BPS,
+                        session_date=b_date,
+                    )
+                executed.append(o)
+                reexec_results[o.symbol] = (full_pnl, m29_pnl, b_ex_m)
+                open_pos.append((XenonOpenPos(o.symbol, o.side, allowed, b_ent), b_ex_m))
+        else:
+            executed = [
+                o
+                for o in res.admitted_orders
+                if (ev_by_sym[o.symbol].bundle_filled if use_bundle_pnl else ev_by_sym[o.symbol].theo_filled)
+            ]
 
         p_l = sum(1 for o in orders if o.side == "LONG")
         p_s = sum(1 for o in orders if o.side == "SHORT")
@@ -2079,28 +2213,45 @@ def _evaluate_basket_policy_panel(
                 e
                 for e in f3_exec
                 if (-1 if e.order.side == "SHORT" else 1) == -d_am
-                and (e.bundle_exit_minute if use_bundle_pnl else e.theo_exit_minute) >= 29
+                and (
+                    reexec_results[e.order.symbol][2]
+                    if e.order.symbol in reexec_results
+                    else (e.bundle_exit_minute if use_bundle_pnl else e.theo_exit_minute)
+                )
+                >= 29
             ]
             if len(opp_open) >= 2:
                 opp_open.sort(key=lambda e: -(-d_am * e.w1a_score))
                 w1b_drop_sym = opp_open[-1].order.symbol
+                if use_bundle_pnl and sessions_by_date is not None and b_date in open_pos_by_date:
+                    open_pos_by_date[b_date] = [
+                        (p, ex_m) for p, ex_m in open_pos_by_date[b_date] if p.symbol != w1b_drop_sym
+                    ]
 
         admitted_orders += len(res.admitted_orders)
         for o in executed:
             e = ev_by_sym[o.symbol]
             filled_orders += 1
-            orig_not = e.order.notional_usd
-            scale = (o.notional_usd / orig_not) if orig_not > 0.0 else 0.0
-            if e.order.tag.startswith("F3_W1A_") and e.w1b_d_am is not None:
-                if o.symbol == w1b_drop_sym:
-                    base_pnl = e.bundle_m29_pnl_usd if use_bundle_pnl else e.theo_m29_pnl_usd
+            if o.symbol in reexec_results:
+                full_pnl, m29_pnl, _ = reexec_results[o.symbol]
+                if e.order.tag.startswith("F3_W1A_") and e.w1b_d_am is not None and o.symbol == w1b_drop_sym:
+                    pnl = m29_pnl if m29_pnl is not None else full_pnl
                 else:
-                    base_pnl = e.bundle_full_hold_pnl_usd if use_bundle_pnl else e.theo_full_hold_pnl_usd
-                if base_pnl is None:
-                    base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
+                    pnl = full_pnl
+                by_day[e.date] += pnl
             else:
-                base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
-            by_day[e.date] += base_pnl * scale
+                orig_not = e.order.notional_usd
+                scale = (o.notional_usd / orig_not) if orig_not > 0.0 else 0.0
+                if e.order.tag.startswith("F3_W1A_") and e.w1b_d_am is not None:
+                    if o.symbol == w1b_drop_sym:
+                        base_pnl = e.bundle_m29_pnl_usd if use_bundle_pnl else e.theo_m29_pnl_usd
+                    else:
+                        base_pnl = e.bundle_full_hold_pnl_usd if use_bundle_pnl else e.theo_full_hold_pnl_usd
+                    if base_pnl is None:
+                        base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
+                else:
+                    base_pnl = e.bundle_pnl_usd if use_bundle_pnl else e.theo_pnl_usd
+                by_day[e.date] += base_pnl * scale
 
     series = [by_day[d] for d in dates]
     tot = sum(series)
@@ -2146,9 +2297,14 @@ def _monte_carlo_hedge_sweep(
     veto_rates: Sequence[float] = (0.15, 0.30, 0.50),
     n_trials: int = 200,
     seed: int = 20261221,
+    sessions_by_date: Mapping[str, SessionData] | None = None,
+    hft_dates: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Deterministic counterfactual Monte Carlo veto sweep (NOT real Jev receipts)."""
     out: dict[str, Any] = {}
+    bundle_cfg = _bundle_exec_config()
+    exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] = {}
+    exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
     for vr in veto_rates:
         label = f"veto_{round(vr * 100)}pct"
         out[label] = {}
@@ -2169,6 +2325,11 @@ def _monte_carlo_hedge_sweep(
                     lambda ev, _m=mask: _m[f"{ev.basket_id}:{ev.order.symbol}"],
                     mode=mode,  # type: ignore[arg-type]
                     use_bundle_pnl=True,
+                    sessions_by_date=sessions_by_date,
+                    hft_dates=hft_dates,
+                    bundle_cfg=bundle_cfg,
+                    _exec_cache=exec_cache,
+                    _exit_cache=exit_cache,
                 )
                 daily_list.append(r["dailyUsd"])
                 sr_list.append(r["sharpe"])
@@ -2478,7 +2639,12 @@ def run_full_study(
         "p_min2_ge_070": _split_metrics(joins_30m, lambda j: j.proposal.p_min2 >= 0.70, dates_34d, use_bundle=False),
     }
 
-    # Basket-hedge policy comparison:
+    # Basket-hedge policy comparison (re-executes admitted/resized baskets with BUNDLE_L1_L2T10_L3_G2):
+    sessions_by_date = {s.date: s for s in iex_sessions}
+    panel_cfg = _bundle_exec_config()
+    shared_exec_cache: dict[tuple[Any, ...], tuple[bool, int | None, int]] = {}
+    shared_exit_cache: dict[tuple[Any, ...], tuple[float, int]] = {}
+
     # (1) Real matched receipts (pass-through when unmatched vs fail-closed when unmatched)
     matched_pass_map = {f"{j.candidate.basket_id}:{j.candidate.order.symbol}": j.v53_pass for j in primary_joins}
     hedge_real_passthrough = {
@@ -2488,6 +2654,11 @@ def run_full_study(
             lambda ev: matched_pass_map.get(f"{ev.basket_id}:{ev.order.symbol}", True),
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
+            sessions_by_date=sessions_by_date,
+            hft_dates=hft_dates,
+            bundle_cfg=panel_cfg,
+            _exec_cache=shared_exec_cache,
+            _exit_cache=shared_exit_cache,
         )
         for mode in ("INDEPENDENT_PER_LEG", "STRICT_HEDGE_PRESERVING", "NET_CAPPED_HEDGE_PRESERVING")
     }
@@ -2498,6 +2669,11 @@ def run_full_study(
             lambda ev: matched_pass_map.get(f"{ev.basket_id}:{ev.order.symbol}", False),
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
+            sessions_by_date=sessions_by_date,
+            hft_dates=hft_dates,
+            bundle_cfg=panel_cfg,
+            _exec_cache=shared_exec_cache,
+            _exit_cache=shared_exit_cache,
         )
         for mode in ("INDEPENDENT_PER_LEG", "STRICT_HEDGE_PRESERVING", "NET_CAPPED_HEDGE_PRESERVING")
     }
@@ -2510,6 +2686,11 @@ def run_full_study(
             lambda ev: ev.proxy_admitted,
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
+            sessions_by_date=sessions_by_date,
+            hft_dates=hft_dates,
+            bundle_cfg=panel_cfg,
+            _exec_cache=shared_exec_cache,
+            _exit_cache=shared_exit_cache,
         )
         for mode in ("INDEPENDENT_PER_LEG", "STRICT_HEDGE_PRESERVING", "NET_CAPPED_HEDGE_PRESERVING")
     }
@@ -2520,12 +2701,22 @@ def run_full_study(
             lambda ev: ev.proxy_admitted,
             mode=mode,  # type: ignore[arg-type]
             use_bundle_pnl=True,
+            sessions_by_date=sessions_by_date,
+            hft_dates=hft_dates,
+            bundle_cfg=panel_cfg,
+            _exec_cache=shared_exec_cache,
+            _exit_cache=shared_exit_cache,
         )
         for mode in ("INDEPENDENT_PER_LEG", "STRICT_HEDGE_PRESERVING", "NET_CAPPED_HEDGE_PRESERVING")
     }
 
     # (3) Counterfactual Monte Carlo veto sweep (200 trials, fixed seed) on 34d BUNDLE_L1_L2T10_L3_G2
-    mc_sweep_34d = _monte_carlo_hedge_sweep(events_34d, dates_34d)
+    mc_sweep_34d = _monte_carlo_hedge_sweep(
+        events_34d,
+        dates_34d,
+        sessions_by_date=sessions_by_date,
+        hft_dates=hft_dates,
+    )
 
     # Full-tape unfiltered baselines
     base_34d_theo = _group_stats(
