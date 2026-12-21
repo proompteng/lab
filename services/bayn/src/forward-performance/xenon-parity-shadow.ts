@@ -455,17 +455,33 @@ export const simulateXenonParityShadow = (
       if (order.action === 'EXIT') {
         const active = openPositions.get(order.symbol)
         if (active === undefined) continue
-        const nextBar = barAt(order.symbol, m + 1)
+        const nextBar = m + 1 < input.totalMinutes ? barAt(order.symbol, m + 1) : null
         const currBar = barAt(order.symbol, m)
-        const rawExit = nextBar !== null ? toMicros(nextBar.open) : currBar !== null ? toMicros(currBar.close) : null
+        const hasNextOpen = nextBar !== null && finitePositive(nextBar.open)
+        const rawExit = hasNextOpen
+          ? toMicros(nextBar.open)
+          : currBar !== null && finitePositive(currBar.close)
+            ? toMicros(currBar.close)
+            : null
         if (rawExit === null) {
           coverageGaps.push(`MISSING_EXIT_BAR:${order.symbol}:m${m}`)
           continue
         }
+        if (!hasNextOpen) {
+          coverageGaps.push(`EXIT_CLOSE_FALLBACK:${order.symbol}:m${m}`)
+        }
         const exitBenchmark = currBar !== null && finitePositive(currBar.close) ? toMicros(currBar.close) : rawExit
         const reason = order.tag === 'F3_W1B_DROP' ? 'F3_W1B_DROP' : order.tag === 'P2_EXIT' ? 'P2_EXIT' : 'EOD_FLATTEN'
         theoreticalLegs.push(
-          closeSimPosition(active, m + 1, rawExit, exitBenchmark, reason, input.slippageBps, feeBpsPerSide),
+          closeSimPosition(
+            active,
+            hasNextOpen ? m + 1 : m,
+            rawExit,
+            exitBenchmark,
+            reason,
+            input.slippageBps,
+            feeBpsPerSide,
+          ),
         )
         openPositions.delete(order.symbol)
         continue
