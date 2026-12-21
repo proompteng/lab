@@ -56,8 +56,21 @@ export const PortfolioRiskSymbolSchema = Schema.String.pipe(
 const SideSchema = Schema.Enum(RiskParitySide)
 const PositiveBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(10_000))
 const PositiveGrossBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(20_000))
+const LeveragedWeightBps = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
+const LeveragedNetBps = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(40_000))
 
-export const PortfolioRiskPolicySchema = Schema.Struct({
+const portfolioWeightBoundsFilter = Schema.makeFilter(
+  (policy: {
+    readonly maxPerPositionWeightBps: number
+    readonly maxPortfolioGrossWeightBps: number
+    readonly maxPortfolioNetDirectionalWeightBps: number
+  }) =>
+    policy.maxPerPositionWeightBps <= policy.maxPortfolioGrossWeightBps &&
+    policy.maxPortfolioNetDirectionalWeightBps <= policy.maxPortfolioGrossWeightBps,
+  { expected: 'position and directional weights bounded by the gross weight cap' },
+)
+
+export const PortfolioRiskPolicyV1Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v1'),
   maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
   maxPortfolioGrossWeightBps: PositiveGrossBps,
@@ -68,14 +81,22 @@ export const PortfolioRiskPolicySchema = Schema.Struct({
   maxSameDirectionPerCluster: Schema.Literals([1, 2]),
   riskBudgetBps: PositiveBps,
   hardHaltDrawdownBps: PositiveBps,
-}).check(
-  Schema.makeFilter(
-    (policy) =>
-      policy.maxPerPositionWeightBps <= policy.maxPortfolioGrossWeightBps &&
-      policy.maxPortfolioNetDirectionalWeightBps <= policy.maxPortfolioGrossWeightBps,
-    { expected: 'position and directional weights bounded by the gross weight cap' },
-  ),
-)
+}).check(portfolioWeightBoundsFilter)
+
+/** Versioned leveraged portfolio risk envelope (`bayn.jev-portfolio-risk-policy.v2`, up to 4x Reg-T DTBP). */
+export const PortfolioRiskPolicyV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-portfolio-risk-policy.v2'),
+  maxConcurrentPositions: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(universeSize)),
+  maxPortfolioGrossWeightBps: LeveragedWeightBps,
+  maxPortfolioNetDirectionalWeightBps: LeveragedNetBps,
+  maxAggregateOpenRiskBps: PositiveBps,
+  maxPerPositionWeightBps: LeveragedWeightBps,
+  maxSameDirectionPerCluster: Schema.Literals([1, 2]),
+  riskBudgetBps: PositiveBps,
+  hardHaltDrawdownBps: PositiveBps,
+}).check(portfolioWeightBoundsFilter)
+
+export const PortfolioRiskPolicySchema = Schema.Union([PortfolioRiskPolicyV1Schema, PortfolioRiskPolicyV2Schema])
 export type PortfolioRiskPolicy = typeof PortfolioRiskPolicySchema.Type
 
 export const defaultPortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({

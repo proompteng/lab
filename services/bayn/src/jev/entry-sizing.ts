@@ -48,6 +48,7 @@ export const maximumAllocatedBuyQuantities = (input: {
   readonly targetWeights: Readonly<Record<string, number>>
   readonly capitalMicros: string
   readonly precision: ExecutionModel['precision']
+  readonly maximumWeight?: number
 }) =>
   Result.gen(function* () {
     const quantities: Record<string, string> = {}
@@ -68,6 +69,7 @@ export const maximumAllocatedBuyQuantities = (input: {
                       : input.precision.quantityIncrementAtoms,
                 },
               },
+              input.maximumWeight === undefined ? undefined : { maximumWeight: input.maximumWeight },
             ).pipe(
               Result.mapError(
                 (cause) =>
@@ -223,6 +225,9 @@ export const evaluateFundedSellSizing = (
     readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
     readonly ignoreDisplayedBidSize?: boolean
     readonly minimumBidDepthCoverageBps?: number
+    /** Optional buying-power base for 150% Reg-T short collateral (defaults to capitalMicros for pre-v56). */
+    readonly collateralCapitalMicros?: string
+    readonly maximumWeight?: number
   },
 ): Result.Result<FundedSizingEvaluation, JevContractError> =>
   Result.gen(function* () {
@@ -316,8 +321,9 @@ export const evaluateFundedSellSizing = (
       }
 
       const maximum = BigInt(plan.maximumQuantityAtoms)
+      const collateralBaseMicros = BigInt(input.collateralCapitalMicros ?? input.capitalMicros)
       const collateralCeilingAtoms =
-        ((BigInt(input.capitalMicros) * 2n) / (BigInt(effectiveEntryPriceMicros) * 3n)) * quantityScale
+        ((collateralBaseMicros * 2n) / (BigInt(effectiveEntryPriceMicros) * 3n)) * quantityScale
       let untruncated = BigInt(untruncatedDecision.targetQuantityAtoms)
       if (maximum < untruncated) untruncated = maximum
       if (collateralCeilingAtoms < untruncated) untruncated = collateralCeilingAtoms

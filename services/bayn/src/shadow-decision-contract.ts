@@ -1,4 +1,4 @@
-import { isJevProtocolV52OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV56OrNewer, usesTimedAlphaFilter } from './jev/protocol-features'
 import { executionRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
@@ -1485,6 +1485,7 @@ const reconstructProposedPositionSequence = (
 
 export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
   if (
+    protocol.schemaVersion !== 'bayn.jev.protocol.v56' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v55' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v54' &&
     protocol.schemaVersion !== 'bayn.jev.protocol.v53' &&
@@ -1641,6 +1642,9 @@ const jevEntryEvidenceIssues = (
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
+              : {}),
+            ...(isJevProtocolV56OrNewer(observation.protocol) && !isIntradayAlphaTarget(target)
+              ? { collateralCapitalMicros: observation.portfolio.brokerState.account.buyingPowerMicros }
               : {}),
             ...(useRiskParity
               ? {
