@@ -25,6 +25,7 @@ from bayn_research.jev.xenon_execution_parity import (
     TradeAnchoredEntryPolicyV2,
     TradeBucket5s,
     XenonIntradayCorePlanner,
+    _build_rejection_assessment,
     build_v59_blueprint,
     evaluate_atomic_bundle_gate,
     evaluate_hft_ofi_gate,
@@ -527,6 +528,13 @@ def test_end_to_end_synthetic_audit_schema_and_determinism(tmp_path: Path) -> No
     assert m1["v59Blueprint"]["targetProtocol"] == "bayn.jev.protocol.v59"
     assert m1["v59Blueprint"]["signalParametersChanged"] is False
     assert m1["verdict"] in ("PROMOTE_READY", "NO_PROMOTION")
+    if m1["verdict"] == "NO_PROMOTION":
+        assert m1["v59Blueprint"]["promotedLevers"] == []
+        assert m1["v59Blueprint"]["changes"] == []
+        assert m1["v59Blueprint"]["winningBundle"] is None
+    else:
+        assert m1["v59Blueprint"]["winningBundle"] == m1["winningBundle"]
+        assert len(m1["v59Blueprint"]["promotedLevers"]) >= 1
 
 
 def test_score_dates_preserves_history_and_active_two_sided_unhedged_rate() -> None:
@@ -687,7 +695,7 @@ def test_v7_tail_certification_and_atomic_bundle_gate_enforcement() -> None:
     assert v_bad == "NO_PROMOTION"
     assert any("v7_finra_gates_failed" in x for x in f_bad)
 
-    # Blueprint includes winningBundle & exact v59 cutover parameters
+    # Blueprint includes winningBundle & exact v59 cutover parameters when promoted
     bp = build_v59_blueprint(
         ["L1_SHORT_LIQ_V2", "L2_COLLAR_ANCHOR", "L3_GRACE_CONTINUATION"],
         "v57_trade10",
@@ -699,6 +707,39 @@ def test_v7_tail_certification_and_atomic_bundle_gate_enforcement() -> None:
     assert bp["parameters"]["graceWindowMinutes"] == 2
     assert "30 minutes" in bp["parameters"]["readXenonWindowIntervals"]
     assert bp["parameters"]["xenonV2dSignalRetuned"] is False
+
+    # NO_PROMOTION blueprint must stay empty / non-actionable (fail-closed)
+    bp_none = build_v59_blueprint([], "v57_trade10", 2, winning_bundle="BUNDLE_L1_L2T10_L3_G2")
+    assert bp_none["promotedLevers"] == []
+    assert bp_none["changes"] == []
+    assert bp_none["winningBundle"] is None
+    assert "parameters" not in bp_none
+    assert "NO_PROMOTION" in bp_none["cutoverScope"]
+
+    # Grace-only rejection assessment must NOT claim ShortLiquidityGatePolicyV2 or trade-anchored collar changes
+    grace_cfg = ExecConfig(
+        name="BUNDLE_L3_G2", short_gate="v58_legacy_90", collar_mode="v58_bar5_drift5", grace_minutes=2
+    )
+    regressed_unhdg = _mk_summary(
+        "BUNDLE_L3_G2", {2: 37.0, 3: 23.0, 5: -6.0, 10: -81.0}, sharpe=0.86, dd=1386.0, unhdg=0.75
+    )
+    rej_text = _build_rejection_assessment(
+        grace_cfg,
+        "NO_PROMOTION",
+        ["cost_10bp_daily_delta=+19.64"],
+        base,
+        regressed_unhdg,
+        {
+            "DROPPED_MINUTE_BOUNDARY": {"v58Count": 23, "winnerCount": 0, "delta": -23},
+            "SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT": {"v58Count": 30, "winnerCount": 35, "delta": 5},
+            "XENON_ENTRY_QUOTE_DRIFT": {"v58Count": 13, "winnerCount": 13, "delta": 0},
+        },
+    )
+    assert "NO_PROMOTION" in rej_text
+    assert "Legacy 90% IEX bid-depth gate retained" in rej_text
+    assert "Bar-close collar (v58_bar5_drift5)" in rej_text
+    assert "regressed" in rej_text
+    assert "ShortLiquidityGatePolicyV2" not in rej_text
 
 
 def test_atomic_bundle_tie_break_prefers_tighter_grace_window() -> None:

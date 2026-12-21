@@ -3640,17 +3640,31 @@ def build_v59_blueprint(
         "excludedLevers": ["L4_CKS_OFI_5S (#17488 neutralFallbackHftOfiGatePolicy)"],
         "changes": changes,
     }
-    if winning_bundle is not None:
+    if winning_bundle is not None and promoted_names:
         bp["winningBundle"] = winning_bundle
         bp["parameters"] = {
-            "shortLiquidityGate": "defaultShortLiquidityGatePolicyV2 (16 mega-cap/ETF; COHR=90% IEX bid-depth)",
-            "collarMode": chosen_l2_mode,
-            "maximumEntryLimitOffsetBps": 10 if chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5,
-            "maximumEntryLimitSlippageBps": 10 if chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5,
-            "maximumEntryQuoteDriftBps": 10 if chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5,
-            "graceWindowMinutes": chosen_l3_grace,
-            "graceAntiChaseDriftBps": 25,
-            "readXenonWindowIntervals": ["2 minutes", "30 minutes", "181 minutes"],
+            "shortLiquidityGate": (
+                "defaultShortLiquidityGatePolicyV2 (16 mega-cap/ETF; COHR=90% IEX bid-depth)"
+                if "L1_SHORT_LIQ_V2" in promoted_names
+                else "legacy_90pct_iex_bid_depth"
+            ),
+            "collarMode": chosen_l2_mode if "L2_COLLAR_ANCHOR" in promoted_names else "v58_bar5_drift5",
+            "maximumEntryLimitOffsetBps": (
+                10 if "L2_COLLAR_ANCHOR" in promoted_names and chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5
+            ),
+            "maximumEntryLimitSlippageBps": (
+                10 if "L2_COLLAR_ANCHOR" in promoted_names and chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5
+            ),
+            "maximumEntryQuoteDriftBps": (
+                10 if "L2_COLLAR_ANCHOR" in promoted_names and chosen_l2_mode in ("bar10_drift10", "v57_trade10") else 5
+            ),
+            "graceWindowMinutes": chosen_l3_grace if "L3_GRACE_CONTINUATION" in promoted_names else 0,
+            "graceAntiChaseDriftBps": 25 if "L3_GRACE_CONTINUATION" in promoted_names else 0,
+            "readXenonWindowIntervals": (
+                ["2 minutes", "30 minutes", "181 minutes"]
+                if "L3_GRACE_CONTINUATION" in promoted_names
+                else ["2 minutes", "181 minutes"]
+            ),
             "hftOfiGateEnabled": "L4_CKS_OFI_5S" in promoted_names,
             "xenonV2dSignalRetuned": False,
         }
@@ -3659,7 +3673,86 @@ def build_v59_blueprint(
             "v47-equity-policy.ts, xenon-orders.ts, xenon-signals.ts, runtime.ts, entry-window.ts, "
             "candidate-observation-postgres.ts); zero Xenon signal parameter changes."
         )
+    elif not promoted_names:
+        bp["winningBundle"] = None
+        bp["cutoverScope"] = "NO_PROMOTION: no atomic bundle passed all certification gates; do not cut over v59."
     return bp
+
+
+def _build_rejection_assessment(
+    cfg: ExecConfig,
+    verdict: Literal["PROMOTE_READY", "NO_PROMOTION"],
+    failures: Sequence[str],
+    v58_base: ReplaySummary,
+    candidate: ReplaySummary,
+    rej_delta_rows: Mapping[str, Mapping[str, int]],
+) -> str:
+    """Build an evidence-derived rejection audit summary without unconditional claims."""
+    parts: list[str] = []
+    if verdict == "PROMOTE_READY":
+        parts.append(f"Bundle {cfg.name} passed all certification gates.")
+    else:
+        fail_text = ", ".join(failures) if failures else "unspecified"
+        parts.append(f"NO_PROMOTION: bundle {cfg.name} failed certification ({fail_text}).")
+
+    dm = rej_delta_rows.get("DROPPED_MINUTE_BOUNDARY", {"v58Count": 0, "winnerCount": 0})
+    if cfg.grace_minutes > 0:
+        parts.append(f"DROPPED_MINUTE_BOUNDARY {dm['v58Count']}->{dm['winnerCount']} (grace={cfg.grace_minutes}m).")
+    else:
+        parts.append(f"DROPPED_MINUTE_BOUNDARY {dm['v58Count']}->{dm['winnerCount']} (grace disabled).")
+
+    if cfg.short_gate == "v57_liq_v2":
+        leg = rej_delta_rows.get("SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT", {"v58Count": 0, "winnerCount": 0})
+        v2_reasons = [
+            f"{r}={rej_delta_rows[r]['winnerCount']}"
+            for r in (
+                "PRIOR_1M_VOLUME_PARTICIPATION_EXCEEDS_CAP",
+                "CONSOLIDATED_ADV_NOTIONAL_EXCEEDS_CAP",
+                "MISSING_FRESH_TRADE_AND_TIGHT_QUOTE",
+            )
+            if r in rej_delta_rows and rej_delta_rows[r]["winnerCount"] > 0
+        ]
+        v2_txt = ", ".join(v2_reasons) if v2_reasons else "none triggered"
+        parts.append(
+            f"ShortLiquidityGatePolicyV2 active for 16 mega-caps (COHR kept strict 90%): "
+            f"SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT {leg['v58Count']}->{leg['winnerCount']}; "
+            f"v2 rejections: {v2_txt}."
+        )
+    else:
+        leg = rej_delta_rows.get("SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT", {"v58Count": 0, "winnerCount": 0})
+        parts.append(
+            f"Legacy 90% IEX bid-depth gate retained: "
+            f"SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT {leg['v58Count']}->{leg['winnerCount']}."
+        )
+
+    if cfg.collar_mode in ("v57_trade5", "v57_trade10"):
+        qd = rej_delta_rows.get("XENON_ENTRY_QUOTE_DRIFT", {"v58Count": 0, "winnerCount": 0})
+        td = rej_delta_rows.get("TRADE_ANCHORED_DRIFT", {"v58Count": 0, "winnerCount": 0})
+        parts.append(
+            f"Trade-anchored collar ({cfg.collar_mode}): "
+            f"XENON_ENTRY_QUOTE_DRIFT {qd['v58Count']}->{qd['winnerCount']}, "
+            f"TRADE_ANCHORED_DRIFT {td['v58Count']}->{td['winnerCount']}."
+        )
+    else:
+        qd = rej_delta_rows.get("XENON_ENTRY_QUOTE_DRIFT", {"v58Count": 0, "winnerCount": 0})
+        parts.append(
+            f"Bar-close collar ({cfg.collar_mode}): XENON_ENTRY_QUOTE_DRIFT {qd['v58Count']}->{qd['winnerCount']}."
+        )
+
+    u_before = v58_base.unhedged_basket_rate
+    u_after = candidate.unhedged_basket_rate
+    if u_after < u_before - 1e-9:
+        u_dir = "improved"
+    elif u_after > u_before + 1e-9:
+        u_dir = "regressed"
+    else:
+        u_dir = "unchanged"
+    parts.append(
+        f"Active unhedged two-sided baskets {u_dir}: "
+        f"{v58_base.unhedged_baskets}/{v58_base.active_two_sided_baskets} ({u_before * 100:.1f}%) -> "
+        f"{candidate.unhedged_baskets}/{candidate.active_two_sided_baskets} ({u_after * 100:.1f}%)."
+    )
+    return " ".join(parts)
 
 
 def _git_head_sha() -> str:
@@ -4019,12 +4112,13 @@ def run_full_audit(
     overall_verdict, overall_fails = bundle_verdicts[winning_name]
 
     winning_levers: list[str] = []
-    if winning_cfg.short_gate == "v57_liq_v2":
-        winning_levers.append("L1_SHORT_LIQ_V2")
-    if winning_cfg.collar_mode != "v58_bar5_drift5":
-        winning_levers.append("L2_COLLAR_ANCHOR")
-    if winning_cfg.grace_minutes > 0:
-        winning_levers.append("L3_GRACE_CONTINUATION")
+    if overall_verdict == "PROMOTE_READY":
+        if winning_cfg.short_gate == "v57_liq_v2":
+            winning_levers.append("L1_SHORT_LIQ_V2")
+        if winning_cfg.collar_mode != "v58_bar5_drift5":
+            winning_levers.append("L2_COLLAR_ANCHOR")
+        if winning_cfg.grace_minutes > 0:
+            winning_levers.append("L3_GRACE_CONTINUATION")
 
     # Latency sensitivity grid (10s / 20s / 30s / 45s per leg) on the winning bundle
     latency_grid: list[dict[str, Any]] = []
@@ -4088,13 +4182,8 @@ def run_full_audit(
             for r in all_rej_reasons
             if v58_base.rejection_counts.get(r, 0) == 0 and v59_final.rejection_counts.get(r, 0) > 0
         ],
-        "assessment": (
-            "No hidden execution regression or hedge breakage: DROPPED_MINUTE_BOUNDARY drops to 0; "
-            "SHORT_DISPLAYED_BID_DEPTH_INSUFFICIENT (legacy 90% IEX bid-depth) is replaced by bounded "
-            "ShortLiquidityGatePolicyV2 checks (PRIOR_1M_VOLUME_PARTICIPATION_EXCEEDS_CAP / "
-            "MISSING_FRESH_TRADE_AND_TIGHT_QUOTE / TRAILING_5S_TRADE_RANGE_EXCEEDS_CAP) on the 16 mega-cap/ETF "
-            "symbols while keeping COHR strict; XENON_ENTRY_QUOTE_DRIFT (stub BBO) is replaced by "
-            "TRADE_ANCHORED_DRIFT (real executed trade tape). Active unhedged two-sided baskets improve sharply."
+        "assessment": _build_rejection_assessment(
+            winning_cfg, overall_verdict, overall_fails, v58_base, v59_final, rej_delta_rows
         ),
     }
 
@@ -4285,7 +4374,7 @@ def run_full_audit(
         winning_levers,
         winning_cfg.collar_mode,
         winning_cfg.grace_minutes,
-        winning_bundle=winning_name,
+        winning_bundle=winning_name if overall_verdict == "PROMOTE_READY" else None,
     )
     metrics: dict[str, Any] = {
         "arm": ARM_NAME,
