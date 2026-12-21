@@ -1,4 +1,5 @@
 import { Effect, Result } from 'effect'
+import type { BrokerEnvironment } from '../broker/identity'
 import { entryAblationBehaviorHash, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { jevBehaviorHash } from '../jev/protocol'
 import { makeRepeatedMomentumPolicy, repeatedMomentumBehaviorHash } from '../strategy/repeated-momentum/policy'
@@ -193,7 +194,7 @@ const initializeObserveAuthority = (
 
 export const makeObserveAutonomousCycleStartup =
   (
-    input: ObserveAutonomousCycleInput,
+    input: ObserveAutonomousCycleInput & { readonly brokerEnvironment: BrokerEnvironment },
   ): AutonomousCycleDriverStartup<RecoveryFirstCycleDriver, AuthorityGenerationStore, RecoveryFirstRuntime> =>
   (startup) =>
     Effect.gen(function* () {
