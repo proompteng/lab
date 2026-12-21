@@ -152,7 +152,6 @@ export const equityKTrancheSectorColumns = Object.freeze(
 
 export enum EquityKTrancheProfile {
   ResTugXbrlK4 = 'RES_TUG_XBRL_K4',
-  ResTugXbrlMacroOrthogonalK4 = 'RES_TUG_XBRL_MACRO_ORTHOGONAL_K4',
 }
 
 export const equityKTranchePolicySchemaVersion = 'bayn.equity-ktranche-policy.v1' as const
@@ -185,56 +184,15 @@ export const equityKTrancheParameters = Object.freeze({
   annualSessions: 252,
 })
 
-export const alpha58EquityKTrancheParameters = Object.freeze({
-  experimentId: 'ALPHA-58',
-  preregistrationSha256: '282e03952a03639c65578bf13047489a4bd23e467c2a68d2f15b6e5639591a3f',
-  receiptSha256: '59218e431f033c3938c69c08e4683688c6c6c259c6c5854afb95762ded4e1fe9',
-  reportSha256: '1c08b0b617f3b938918526d38ab807f10a1643a510221fe7edecb001d23092fe',
-  artifactIndexS3Uri:
-    's3://agents-artifacts/bayn-research-results/ALPHA-58/7fe03c0514e8e543afbdf111e1672e328c117cc4c5a4e64180bfbd30d6ce2ebd.artifact-index.json',
-  sectorManifestSha256: equityKTrancheSectorManifestSha256,
-  authority: 'OBSERVE' as const,
-  zeroCrypto: true as const,
-  sealedHoldoutLooks: 0 as const,
-  cadenceSessions: 10,
-  trancheDepth: 4,
-  seedsPerExpert: 5,
-  convictionPower: 2.0,
-  concentrationCutoff: 0.0,
-  mix: Object.freeze({ residual: 0.45, tug: 0.25, xbrl: 0.3 }),
-  grossLimit: 1.0,
-  volTarget: 0.1,
-  maxDiagonalShare: 0.1,
-  repairLimit: 0.098,
-  repairSteps: 32,
-  annualSessions: 252,
-  macroLookbackSessions: 126,
-  macroMinPaired: 63,
-  macroVarEpsilon: 1e-12,
-  basisMinNorm: 1e-12,
-  feasibilitySteps: 48,
-  innerSectorNet: 0.148,
-  maxSectorNet: 0.15,
-  neutralityTol: 1e-10,
-})
+export type EquityKTrancheParameters = typeof equityKTrancheParameters
 
-export type EquityKTrancheParameters = typeof equityKTrancheParameters | typeof alpha58EquityKTrancheParameters
-
-export type EquityKTranchePolicy =
-  | Readonly<{
-      schema: typeof equityKTranchePolicySchemaVersion
-      profile: EquityKTrancheProfile.ResTugXbrlK4
-      universe: readonly string[]
-      parameters: typeof equityKTrancheParameters
-      hash: string
-    }>
-  | Readonly<{
-      schema: typeof equityKTranchePolicySchemaVersion
-      profile: EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4
-      universe: readonly string[]
-      parameters: typeof alpha58EquityKTrancheParameters
-      hash: string
-    }>
+export type EquityKTranchePolicy = Readonly<{
+  schema: typeof equityKTranchePolicySchemaVersion
+  profile: EquityKTrancheProfile.ResTugXbrlK4
+  universe: readonly string[]
+  parameters: typeof equityKTrancheParameters
+  hash: string
+}>
 
 export const decodeEquityKTranchePolicy = (
   input: unknown,
@@ -242,19 +200,6 @@ export const decodeEquityKTranchePolicy = (
   const decoded = Schema.decodeUnknownResult(PolicyInputSchema)(input, strictParseOptions)
   if (Result.isFailure(decoded)) {
     return equityKTrancheFailure('Invalid equity K-tranche policy', decoded.failure)
-  }
-  if (decoded.success.profile === EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4) {
-    const base = Object.freeze({
-      schema: decoded.success.schema,
-      profile: EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4 as const,
-      universe: equityKTrancheUniverse,
-      parameters: alpha58EquityKTrancheParameters,
-    })
-    const hash = canonicalHashV1Result(base)
-    if (Result.isFailure(hash)) {
-      return equityKTrancheFailure('Invalid canonical equity K-tranche policy', hash.failure)
-    }
-    return Result.succeed(Object.freeze({ ...base, hash: hash.success }))
   }
   const base = Object.freeze({
     schema: decoded.success.schema,
@@ -275,13 +220,7 @@ export const defaultEquityKTranchePolicy = (): Result.Result<EquityKTranchePolic
     profile: EquityKTrancheProfile.ResTugXbrlK4,
   })
 
-export const alpha58EquityKTranchePolicy = (): Result.Result<EquityKTranchePolicy, EquityKTrancheError> =>
-  decodeEquityKTranchePolicy({
-    schema: equityKTranchePolicySchemaVersion,
-    profile: EquityKTrancheProfile.ResTugXbrlMacroOrthogonalK4,
-  })
-
-/** Shadow MetaAllocator sleeve descriptor (OBSERVE-only, zero-crypto, disjoint from B0 and Macro V3 ETFs). */
+/** Shadow MetaAllocator sleeve descriptor (OBSERVE-only, zero-crypto, disjoint from B0 ETFs). */
 export const makeEquityKTrancheShadowSleeveConfig = (options?: {
   readonly sleeveId?: string
   readonly manifestGen?: number

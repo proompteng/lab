@@ -54,7 +54,7 @@ def calendar_view(panel, directory, source_sha256, *, experiment="alpha42") -> D
         equity_symbols=np.array(STOCKS),
         equity_bars=panel.stocks[WARMUP:],
         stock_mask=np.ones(len(STOCKS), dtype=bool),
-        baseline=panel.baseline[WARMUP:],
+        baseline=panel.baseline[WARMUP:, :1],
         crypto_dates=dates[-1:],
         crypto_symbols=np.array(["EXCLUDED"]),
         crypto_bars=np.full((1, 1, 6), np.nan),

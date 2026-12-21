@@ -101,7 +101,6 @@ def _summary(path: PortfolioPath, base: np.ndarray, costs: tuple[int, ...]) -> d
         "annual_turnover_one_way": float(path.turnover[index].mean() * ANNUAL_SESSIONS / 2),
         "annual_turnover_traded_notional": float(path.turnover[index].mean() * ANNUAL_SESSIONS),
         "rho_B0": _rho(selection, base[:, 0]),
-        "rho_MacroV3": _rho(selection, base[:, 1]),
     }
 
 
@@ -113,7 +112,6 @@ def _economic_gates(summary: dict) -> dict[str, bool]:
         "sharpe_5bp": passes(summary["cost_surface"]["5"]["sharpe"], PROMOTION_GATES["sharpe_5bp_min"]),
         "sharpe_10bp": passes(summary["cost_surface"]["10"]["sharpe"], PROMOTION_GATES["sharpe_10bp_min"]),
         "rho_B0": passes(summary["rho_B0"], PROMOTION_GATES["abs_rho_b0_lt"], correlation=True),
-        "rho_MacroV3": passes(summary["rho_MacroV3"], PROMOTION_GATES["abs_rho_macro_v3_lt"], correlation=True),
     }
 
 
@@ -213,7 +211,6 @@ def _stress(simulate, weights, mask, returns, symbols, base, path, phase_period)
                 str(bp): performance(r, ANNUAL_SESSIONS) for bp, r in zip(FOLD_COSTS, ensemble, strict=True)
             },
             "rho_B0": _rho(ensemble[0], base[:, 0]),
-            "rho_MacroV3": _rho(ensemble[0], base[:, 1]),
             "phases": phase_period,
             "phase_sharpes_5bp": [annualized_sharpe(r[0]) for r in phases],
         }
@@ -436,7 +433,7 @@ def evaluate(
         "dev_cpcv_pbo": cpcv["5"]["pbo"],
         "dev_dsr": cpcv["5"]["dsr"],
         "corr_vs_b0": primary["rho_B0"],
-        "corr_vs_macro_v3": primary["rho_MacroV3"],
+        "corr_vs_macro_v3": None,
         **primary,
         "cpcv": cpcv,
         "stress": stress,

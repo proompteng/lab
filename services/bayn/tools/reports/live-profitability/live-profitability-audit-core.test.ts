@@ -1197,8 +1197,8 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
-          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
-          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
         }),
       ),
       Effect.provideService(
@@ -1235,8 +1235,8 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
-          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
-          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
           BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
           BAYN_CLICKHOUSE_USERNAME: 'reader',
           BAYN_CLICKHOUSE_PASSWORD: 'secret',
@@ -1264,8 +1264,8 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
-          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
-          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
           BAYN_CLICKHOUSE_URL: 'https://archive.test:8443',
           BAYN_CLICKHOUSE_USERNAME: 'reader',
           BAYN_CLICKHOUSE_PASSWORD: 'secret',
@@ -1308,8 +1308,8 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
-          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
-          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
         }),
       ),
       Effect.provideService(
@@ -1338,8 +1338,8 @@ test('scorePaperDay enriches iexSipDrift via post-embargo SIP 1m bars and wires 
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
-          BAYN_MACRO_CORE_ALPACA_KEY_ID: 'k',
-          BAYN_MACRO_CORE_ALPACA_SECRET_KEY: 's',
+          BAYN_ALPACA_KEY_ID: 'k',
+          BAYN_ALPACA_SECRET_KEY: 's',
         }),
       ),
       Effect.provideService(

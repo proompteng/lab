@@ -31,8 +31,12 @@ import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeve
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { intradayAlphaNoiseAreaSymbols } from '@/src/strategy/intraday-alpha/constants'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
 import { v4AllowedSymbols } from './quotes'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 
 const paperOrigin = 'https://paper-api.alpaca.markets'
 const dataOrigin = 'https://data.alpaca.markets'
@@ -182,11 +186,11 @@ const validateShadowSession = (day: ShadowSession): Effect.Effect<void, ShadowMa
 }
 
 const loadCredentials = Effect.gen(function* () {
-  const key = yield* Config.Redacted('BAYN_MACRO_CORE_ALPACA_KEY_ID').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_MACRO_CORE_ALPACA_KEY_ID')),
+  const key = yield* Config.Redacted('BAYN_ALPACA_KEY_ID').pipe(
+    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_KEY_ID')),
   )
-  const secret = yield* Config.Redacted('BAYN_MACRO_CORE_ALPACA_SECRET_KEY').pipe(
-    Effect.mapError(() => failure('config', 'Missing BAYN_MACRO_CORE_ALPACA_SECRET_KEY')),
+  const secret = yield* Config.Redacted('BAYN_ALPACA_SECRET_KEY').pipe(
+    Effect.mapError(() => failure('config', 'Missing BAYN_ALPACA_SECRET_KEY')),
   )
   if (Redacted.value(key).trim().length === 0 || Redacted.value(secret).trim().length === 0) {
     return yield* failure('config', 'Alpaca shadow credentials must not be empty')

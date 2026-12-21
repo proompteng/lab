@@ -78,6 +78,7 @@ import {
   executionMandateAllocationCapitalMicros,
 } from '../execution/mandate'
 import { Authority, OrderType, ReconciliationStatus, type AuthorityState, type Position } from '../execution/contracts'
+import type { ExitPositionSide } from '../execution/exit-pricing'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { isQuoteBoundExecutionModel, type CycleExecutionModel } from '../execution-model-contract'
 import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
@@ -2154,7 +2155,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
               : mutationRunnerError({ message: 'execution close market-data read failed', cause }),
         ),
       )
-      const quotePrices = yield* Effect.fromResult(adverseClosingQuotePrices(snapshot, symbols)).pipe(
+      const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
+        symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
+      )
+      const quotePrices = yield* Effect.fromResult(
+        adverseClosingQuotePrices(snapshot, symbols, { positionSides }),
+      ).pipe(
         Effect.mapError((cause) =>
           cause.operation === 'close-quote-not-ready'
             ? new ExecutionCloseAwaitingMarketData({

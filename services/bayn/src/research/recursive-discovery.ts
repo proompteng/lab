@@ -31,7 +31,6 @@ export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscover
 
 export const StrategyFamilySchema = Schema.Literals([
   'etf-noise-area',
-  'macro-etf-core',
   'cross-sectional-carry',
   'volatility-managed-trend',
   'fundamental-xbrl',

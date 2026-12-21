@@ -11,6 +11,11 @@ import { equityClockSession } from '../equity-hours'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { quantityScale } from '../quantity'
+import {
+  resolveProtectiveStopLimitPrices,
+  type AdaptiveStopCollarContext,
+  type GuardedExitPricingError,
+} from './exit-pricing'
 
 export type BrokerProtectionMethod = 'BRACKET' | 'OCO' | 'STOP_LIMIT' | 'APPLICATION'
 
@@ -366,4 +371,37 @@ export const entryBracketProtection = (
     stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
     profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
   }
+}
+
+/**
+ * Opt-in adaptive stop-limit collar variant of `entryBracketProtection`.
+ * When `adaptiveCollar` is omitted, returns the exact static bracket terms unchanged.
+ * When provided, updates only `stopLimitPriceMicros` via `deriveAdaptiveStopLimitCollar`
+ * while keeping `stopPriceMicros` and `profitLimitPriceMicros` strictly invariant.
+ */
+export const resolveEntryBracketProtection = (
+  symbol: string,
+  quantityAtoms: string,
+  observedAt: string,
+  plan: FundedEntryExitPlan | undefined,
+  adaptiveCollar?: AdaptiveStopCollarContext,
+): Result.Result<ReturnType<typeof entryBracketProtection>, GuardedExitPricingError> => {
+  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET') {
+    return Result.succeed(undefined)
+  }
+  return Result.map(
+    resolveProtectiveStopLimitPrices({
+      symbol,
+      positionSide: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+      stopPriceMicros: plan.levels.stopPriceMicros,
+      staticStopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+      ...(adaptiveCollar === undefined ? {} : { adaptive: adaptiveCollar }),
+    }),
+    (resolved) => ({
+      _tag: isShortExitPlan(plan) ? ('EquityShortBracket' as const) : ('Bracket' as const),
+      stopPriceMicros: plan.levels.stopPriceMicros,
+      stopLimitPriceMicros: resolved.stopLimitPriceMicros,
+      profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+    }),
+  )
 }

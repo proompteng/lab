@@ -5,9 +5,14 @@ import {
   adaptiveStopCollarPolicyHash,
   defaultAdaptiveStopCollarPolicy,
   defaultGuardedExitPricingPolicy,
+  defaultQuoteOnlyLiquidationExitPricingPolicy,
   deriveAdaptiveStopLimitCollar,
   deriveGuardedExitPricing,
+  deriveGuardedForcedCloseIntentPricing,
+  exitUrgencyForCloseReason,
   guardedExitPricingPolicyHash,
+  guardEquityClosingQuote,
+  resolveProtectiveStopLimitPrices,
   type GuardedExitPricingInput,
   type GuardedExitPricingRejectionReason,
 } from './exit-pricing'
@@ -443,6 +448,293 @@ describe('deriveAdaptiveStopLimitCollar', () => {
           },
           { ...defaultAdaptiveStopCollarPolicy, minCollarBps: 20, baseCollarBps: 8 },
         ),
+      ),
+    ).toBe(true)
+  })
+})
+
+describe('live execution wiring helpers', () => {
+  test('quote-only liquidation policy permits <=20bp spreads and fails closed on >20bp stub quotes', () => {
+    expect(defaultQuoteOnlyLiquidationExitPricingPolicy.tightSpreadThresholdBps).toBe(20)
+    expect(defaultGuardedExitPricingPolicy.tightSpreadThresholdBps).toBe(5)
+
+    // Tight 10bp quote passes without a trade anchor.
+    const tight = Result.getOrThrow(
+      guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: 'LONG',
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_900_000n,
+          askPriceMicros: 200_100_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        trade: null,
+        maximumQuoteAgeMs: 10_000,
+      }),
+    )
+    expect(tight.anchorSource).toBe('quote-touch')
+    expect(tight.anchorPriceMicros).toBe(199_900_000n)
+
+    // 2026-11-12 AMZN quote-only stub quote (495bp spread) fails closed.
+    const amznStub = guardEquityClosingQuote({
+      symbol: 'AMZN',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 254_470_000n,
+        askPriceMicros: 267_400_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      trade: null,
+      maximumQuoteAgeMs: 10_000,
+    })
+    expect(Result.isFailure(amznStub)).toBe(true)
+    if (Result.isFailure(amznStub)) {
+      expect(amznStub.failure.reason).toBe('MISSING_VERIFIED_ANCHOR')
+    }
+
+    // 2026-12-18 MU quote-only stub quote (50bp spread) fails closed.
+    const muStub = guardEquityClosingQuote({
+      symbol: 'MU',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 763_600_000n,
+        askPriceMicros: 767_400_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      trade: null,
+      maximumQuoteAgeMs: 10_000,
+    })
+    expect(Result.isFailure(muStub)).toBe(true)
+    if (Result.isFailure(muStub)) {
+      expect(muStub.failure.reason).toBe('MISSING_VERIFIED_ANCHOR')
+    }
+
+    // With a fresh trade anchor, guardEquityClosingQuote anchors AMZN to the trade price.
+    const amznAnchored = Result.getOrThrow(
+      guardEquityClosingQuote({
+        symbol: 'AMZN',
+        positionSide: 'LONG',
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 254_470_000n,
+          askPriceMicros: 267_400_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        trade: {
+          priceMicros: 267_300_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        priorBarCloseMicros: 267_280_000n,
+      }),
+    )
+    expect(amznAnchored.anchorSource).toBe('trade-anchored')
+    expect(amznAnchored.limitPriceMicros).toBe(267_040_000n)
+  })
+
+  test('clockSkewAllowanceMs normalizes small collector skew but still rejects genuine clock corruption', () => {
+    const skewedEarly = Result.getOrThrow(
+      guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: 'LONG',
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: '2026-12-18T15:32:51.000Z', // 1s early
+        },
+        clockSkewAllowanceMs: 5_000,
+      }),
+    )
+    expect(skewedEarly.anchorSource).toBe('quote-touch')
+
+    const skewedLate = Result.getOrThrow(
+      guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: 'LONG',
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: '2026-12-18T15:32:56.000Z', // 2s after observedAt
+        },
+        clockSkewAllowanceMs: 5_000,
+      }),
+    )
+    expect(skewedLate.anchorSource).toBe('quote-touch')
+
+    const corruptEarly = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 199_990_000n,
+        askPriceMicros: 200_010_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: '2026-12-18T15:32:40.000Z', // 12s early (> 5s allowance)
+      },
+      clockSkewAllowanceMs: 5_000,
+    })
+    expect(Result.isFailure(corruptEarly)).toBe(true)
+    if (Result.isFailure(corruptEarly)) {
+      expect(corruptEarly.failure.reason).toBe('INVALID_QUOTE_CLOCK')
+    }
+
+    const futureEvent = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 199_990_000n,
+        askPriceMicros: 200_010_000n,
+        eventAt: '2026-12-18T15:32:55.000Z',
+        ingestedAt: NOW,
+      },
+      clockSkewAllowanceMs: 5_000,
+    })
+    expect(Result.isFailure(futureEvent)).toBe(true)
+    if (Result.isFailure(futureEvent)) {
+      expect(futureEvent.failure.reason).toBe('INVALID_QUOTE_CLOCK')
+    }
+  })
+
+  test('exitUrgencyForCloseReason and deriveGuardedForcedCloseIntentPricing map reasons cleanly', () => {
+    expect(exitUrgencyForCloseReason('PROFIT_TARGET')).toBe('PROFIT_TARGET')
+    expect(exitUrgencyForCloseReason('MAXIMUM_HOLD')).toBe('PASSIVE_TIMED')
+    expect(exitUrgencyForCloseReason('PROTECTIVE_STOP')).toBe('URGENT_CLOSE')
+    expect(exitUrgencyForCloseReason('PROTECTION_RELEASED')).toBe('URGENT_CLOSE')
+    expect(exitUrgencyForCloseReason('OPPOSITE_BAND_EXIT')).toBe('URGENT_CLOSE')
+    expect(exitUrgencyForCloseReason('SESSION_CLOSE')).toBe('URGENT_CLOSE')
+    expect(exitUrgencyForCloseReason()).toBe('URGENT_CLOSE')
+
+    const urgent = Result.getOrThrow(
+      deriveGuardedForcedCloseIntentPricing(
+        baseInput({
+          symbol: 'AMZN',
+          positionSide: 'LONG',
+          urgency: 'URGENT_CLOSE',
+          quote: {
+            bidPriceMicros: 254_470_000n,
+            askPriceMicros: 267_400_000n,
+            eventAt: FRESH_TS,
+            ingestedAt: FRESH_TS,
+          },
+          trade: {
+            priceMicros: 267_300_000n,
+            eventAt: FRESH_TS,
+            ingestedAt: FRESH_TS,
+          },
+          priorBarCloseMicros: 267_280_000n,
+        }),
+      ),
+    )
+    expect(urgent.expectedExecutionPriceMicros).toBe(267_040_000n)
+    expect(urgent.notionalLimitMicros).toBe(70n * 267_040_000n)
+    expect(urgent.decision.anchorSource).toBe('trade-anchored')
+
+    const passive = Result.getOrThrow(
+      deriveGuardedForcedCloseIntentPricing(
+        baseInput({
+          symbol: 'NVDA',
+          positionSide: 'SHORT',
+          urgency: 'PASSIVE_TIMED',
+          quantityAtoms: 100_000_000_000n,
+          quote: {
+            bidPriceMicros: 140_000_000n,
+            askPriceMicros: 140_040_000n,
+            eventAt: FRESH_TS,
+            ingestedAt: FRESH_TS,
+          },
+        }),
+      ),
+    )
+    expect(passive.expectedExecutionPriceMicros).toBe(140_020_000n)
+    expect(passive.decision.maxPassiveWindowMs).toBe(120_000)
+
+    const target = Result.getOrThrow(
+      deriveGuardedForcedCloseIntentPricing(
+        baseInput({
+          symbol: 'NVDA',
+          positionSide: 'SHORT',
+          urgency: 'PROFIT_TARGET',
+          maximumBuyPriceMicros: 139_500_000n,
+          quote: {
+            bidPriceMicros: 140_000_000n,
+            askPriceMicros: 140_040_000n,
+            eventAt: FRESH_TS,
+            ingestedAt: FRESH_TS,
+          },
+        }),
+      ),
+    )
+    expect(target.expectedExecutionPriceMicros).toBe(139_500_000n)
+  })
+
+  test('resolveProtectiveStopLimitPrices preserves static behavior when omitted and adapts when opted in', () => {
+    const unchanged = Result.getOrThrow(
+      resolveProtectiveStopLimitPrices({
+        symbol: 'NVDA',
+        positionSide: 'LONG',
+        stopPriceMicros: '140000000',
+        staticStopLimitPriceMicros: '139720000',
+      }),
+    )
+    expect(unchanged).toEqual({
+      stopPriceMicros: '140000000',
+      stopLimitPriceMicros: '139720000',
+      effectiveCollarBps: null,
+      collarDriver: null,
+      adaptivePolicyHash: null,
+    })
+
+    const longAdaptive = Result.getOrThrow(
+      resolveProtectiveStopLimitPrices({
+        symbol: 'NVDA',
+        positionSide: 'LONG',
+        stopPriceMicros: '140000000',
+        staticStopLimitPriceMicros: '139720000',
+        adaptive: { priorBarRangeBps: 24, displayedSpreadBps: 2 },
+      }),
+    )
+    expect(longAdaptive.stopPriceMicros).toBe('140000000')
+    expect(longAdaptive.effectiveCollarBps).toBe(18)
+    expect(longAdaptive.collarDriver).toBe('volatility')
+    expect(longAdaptive.stopLimitPriceMicros).toBe('139740000')
+    expect(BigInt(longAdaptive.stopLimitPriceMicros)).toBeLessThanOrEqual(BigInt(longAdaptive.stopPriceMicros))
+
+    const shortAdaptive = Result.getOrThrow(
+      resolveProtectiveStopLimitPrices({
+        symbol: 'MU',
+        positionSide: 'SHORT',
+        stopPriceMicros: '770000000',
+        staticStopLimitPriceMicros: '771540000',
+        adaptive: { priorBarRangeBps: 20, displayedSpreadBps: 50 },
+      }),
+    )
+    expect(shortAdaptive.stopPriceMicros).toBe('770000000')
+    expect(shortAdaptive.effectiveCollarBps).toBe(35)
+    expect(shortAdaptive.collarDriver).toBe('spread')
+    expect(shortAdaptive.stopLimitPriceMicros).toBe('772700000')
+    expect(BigInt(shortAdaptive.stopLimitPriceMicros)).toBeGreaterThanOrEqual(BigInt(shortAdaptive.stopPriceMicros))
+
+    expect(
+      Result.isFailure(
+        resolveProtectiveStopLimitPrices({
+          symbol: 'BTC/USD',
+          positionSide: 'LONG',
+          stopPriceMicros: '90000000000',
+          staticStopLimitPriceMicros: '89900000000',
+          adaptive: { priorBarRangeBps: 20, displayedSpreadBps: 5 },
+        }),
       ),
     ).toBe(true)
   })

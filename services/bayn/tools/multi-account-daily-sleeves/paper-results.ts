@@ -20,14 +20,9 @@ import { paperFillQuotes } from './intraday-shadow/quotes'
 
 export interface DailyReceipts {
   readonly sessionDate: string
-  readonly core?: unknown
-  readonly canary?: unknown
-  readonly v3?: unknown
   readonly v4Shadow?: V4ShadowSessionReceipt | null
   readonly sip?: unknown
 }
-
-const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
 
 type SipBarsEnrichmentResult =
   | { readonly session: AuditSession; readonly status: 'skipped' | 'unconfigured' | 'ok' }
@@ -177,9 +172,6 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
       {
         intraday: [audit],
         executionQuality,
-        macroCore: atMostOne(receipts.core),
-        macroCanary: atMostOne(receipts.canary),
-        macroV3: atMostOne(receipts.v3),
         ...(sipShadow.receipt === null || sipShadow.receipt === undefined ? {} : { sip: [sipShadow.receipt] }),
       },
       daily,

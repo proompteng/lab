@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { ConfigProvider, Context, Effect, Exit, Layer } from 'effect'
+import { ConfigProvider, Context, DateTime, Effect, Exit, Layer } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import {
@@ -12,7 +12,11 @@ import { replayIntradayCore } from '@/src/strategy/deterministic-intraday-core/r
 import { catchupGroups } from '@/src/strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
 import { openingStocks } from '@/src/strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { utcInstantFromEpochMillis } from '@/src/time'
-import { nyTime } from '@/tools/macro-canary-runner/market'
+
+const nyTime = (date: string, time: string) =>
+  DateTime.toEpochMillis(
+    DateTime.makeZonedUnsafe(`${date}T${time}:00Z`, { timeZone: 'America/New_York', adjustForTimeZone: true }),
+  )
 
 import {
   ShadowMarketError,
@@ -29,19 +33,15 @@ import {
 } from './market'
 import { TestClock } from 'effect/testing'
 
-const coreKey = 'SENTINEL_CORE_KEY_ID_9f82c'
-const coreSecret = 'SENTINEL_CORE_SECRET_7b31a'
-const v47Key = 'SENTINEL_V47_KEY_SHOULD_NOT_BE_USED'
-const v47Secret = 'SENTINEL_V47_SECRET_SHOULD_NOT_BE_USED'
+const coreKey = 'SENTINEL_MARKET_DATA_KEY_ID_9f82c'
+const coreSecret = 'SENTINEL_MARKET_DATA_SECRET_7b31a'
 
 const expectedOneSymbols = [...new Set([...openingStocks, ...intradayLimits.benchmarks])]
 const expectedFiveSymbols = [...new Set(catchupGroups.flatMap((group) => [...group.leaders, ...group.followers]))]
 
 const defaultEnv: Readonly<Record<string, string>> = {
-  BAYN_MACRO_CORE_ALPACA_KEY_ID: coreKey,
-  BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
-  BAYN_ALPACA_KEY_ID: v47Key,
-  BAYN_ALPACA_SECRET_KEY: v47Secret,
+  BAYN_ALPACA_KEY_ID: coreKey,
+  BAYN_ALPACA_SECRET_KEY: coreSecret,
   BAYN_ALPACA_BASE_URL: 'https://api.alpaca.markets',
 }
 
@@ -791,29 +791,24 @@ test('shadowBars rejects invalid sessions, invalid indices, future/incomplete/of
 })
 
 test('enforces credential, endpoint, method, redirect isolation and leaks no secrets or response bodies in errors', async () => {
-  // Missing BAYN_MACRO_CORE_ALPACA_* must NOT fall back to active PAPER v47 BAYN_ALPACA_* credentials
-  const noFallback = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {
-    BAYN_ALPACA_KEY_ID: v47Key,
-    BAYN_ALPACA_SECRET_KEY: v47Secret,
-    BAYN_MACRO_CANARY_ALPACA_KEY_ID: 'canary-key',
-    BAYN_MACRO_CANARY_ALPACA_SECRET_KEY: 'canary-secret',
-  })
-  expect(noFallback.error.stage).toBe('config')
-  expect(noFallback.requests).toHaveLength(0)
+  // Missing BAYN_ALPACA_* credentials fail closed before HTTP
+  const missingCreds = await expectFailure(shadowCalendar('2026-03-09', '2026-03-09'), () => Response.json([]), {})
+  expect(missingCreds.error.stage).toBe('config')
+  expect(missingCreds.requests).toHaveLength(0)
 
-  // Blank core credentials fail before HTTP
+  // Blank credentials fail before HTTP
   const blankCreds = await expectFailure(
     shadowBars(regularDay, 3, 4),
     () => Response.json({ bars: {}, next_page_token: null }),
     {
-      BAYN_MACRO_CORE_ALPACA_KEY_ID: '   ',
-      BAYN_MACRO_CORE_ALPACA_SECRET_KEY: coreSecret,
+      BAYN_ALPACA_KEY_ID: '   ',
+      BAYN_ALPACA_SECRET_KEY: coreSecret,
     },
   )
   expect(blankCreds.error.stage).toBe('config')
   expect(blankCreds.requests).toHaveLength(0)
 
-  // Verify fixed GET-only origins, redirect='error', header redaction, and CORE credential usage
+  // Verify fixed GET-only origins, redirect='error', header redaction, and credential usage
   const ok = await runWithMock(shadowCalendar('2026-03-09', '2026-03-09'), () =>
     Response.json([{ date: '2026-03-09', open: '09:30', close: '16:00' }]),
   )
