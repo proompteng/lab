@@ -127,6 +127,16 @@ export const trailing5sTradeBucketsForSnapshot = (
   snapshot: StrategyMarketSnapshot,
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => streamingSnapshotTrailing5sTradeBuckets.get(snapshot)
 
+// Replay must not mutate a shared snapshot or grant live snapshot ownership.
+export const replayWithTrailing5sTradeBuckets = (
+  snapshot: StrategyMarketSnapshot,
+  buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
+): StrategyMarketSnapshot => {
+  const replay = Object.freeze({ ...snapshot })
+  streamingSnapshotTrailing5sTradeBuckets.set(replay, buckets)
+  return replay
+}
+
 const attachTrailing5sTradeBuckets = (
   owned: StrategyMarketSnapshot,
   state: Pick<StreamingProjection, 'hftOfi'>,
