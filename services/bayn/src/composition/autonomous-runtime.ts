@@ -109,6 +109,7 @@ export const makeExecutionCycleDriver = (
         )
         const start = yield* makeObserveAutonomousCycleStartup({
           accountId: observePlan.config.alpaca.expectedAccountId,
+          brokerEnvironment: observePlan.config.alpaca.identity.environment,
           authorityGenerationHash: generationHash,
           reconciliationIntervalMs: observePlan.config.alpaca.reconciliationIntervalMs,
           reconciliationPassTimeoutMs: observePlan.config.operationTimeoutMs,
