@@ -38,6 +38,7 @@ import {
   readProfitability,
   readTimedProfitability,
 } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
   const date = '2026-11-27'
@@ -76,7 +77,7 @@ test('rejects a late commit that adds a decision before the original session cut
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
         if (!statement.startsWith('WITH cycles')) return Effect.die('The audit accepted different decision inventories')
-        expect(values.slice(2)).toEqual([endAt, endAt, endAt, endAt])
+        expect(values.slice(2)).toEqual([endAt, endAt, jevPrograms.JEV_V58.strategyProtocol, endAt, endAt, endAt])
         return Effect.succeed(
           reads++ === 0
             ? []
@@ -656,4 +657,85 @@ test('readMarket normalizes bar event_at to UTC milliseconds without truncating 
     { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'iex', closeMicros: '500000000' },
     { symbol: 'QQQ', at: '2026-12-10T14:30:00.000Z', feed: 'sip', closeMicros: '500050000' },
   ])
+})
+
+test('extracts JEV_V58 xenonTag, barCloseAt, decidedAt, submitStartedAt, and brokerAckAt', async () => {
+  const account = 'paper-fixture'
+  const document = await Effect.runPromise(
+    makePersistenceDocumentFixture(account, 1, false, candidateJevProtocolV58Document),
+  )
+  const target = document.strategyDecision
+  if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
+  const [leg] = document.targetPlan.intentTargets
+  if (leg === undefined) throw new Error('Expected a planned entry leg')
+  const exitPlan = target.exitPolicy.plans[leg.symbol]
+  const expectedTag =
+    exitPlan !== undefined && 'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
+      ? exitPlan.levels.source.tag
+      : undefined
+  const date = target.sessionDate
+  const intentId = document.orderedIntentIds[0]!
+  const ref = {
+    source: 'entry',
+    key: document.bindings.cycleId,
+    cycle_id: document.bindings.cycleId,
+    decision_hash: document.contentHash,
+    created_at: new Date(document.createdAt),
+  }
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const query = parts.join('?').trimStart()
+        if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (query.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+          ])
+        if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
+        if (query.includes('AS document_json'))
+          return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+        if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (query.includes('WITH history AS MATERIALIZED'))
+          return Effect.succeed([
+            {
+              id: 'ord-v58-1',
+              parentId: null,
+              symbol: leg.symbol,
+              side: leg.side,
+              type: 'LIMIT',
+              status: 'FILLED',
+              quantityAtoms: leg.quantityAtoms,
+              limitMicros: '100000000',
+              stopMicros: null,
+              exitReferenceMicros: null,
+              entryId: null,
+              openedAt: `${date}T14:32:00.900000Z`,
+              submitStartedAt: `${date}T14:32:00.600000Z`,
+              brokerAckAt: `${date}T14:32:00.900000Z`,
+              terminalAt: `${date}T14:32:01.200000Z`,
+              protective: false,
+              intentId,
+              strategyDecisionHash: document.bindings.strategyDecisionHash,
+              protectionEntryHash: null,
+            },
+          ])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const { input } = await Effect.runPromise(readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox))
+  const evidence = Result.getOrThrow(decodeAuditInput(input))
+  expect(evidence.sessions[0]?.entries[0]).toMatchObject({
+    id: intentId,
+    sleeve: 'JEV_V58',
+    decidedAt: target.decidedAt,
+    ...(expectedTag === undefined ? {} : { xenonTag: expectedTag }),
+  })
+  expect(evidence.sessions[0]?.entries[0]?.barCloseAt).toBeDefined()
+  expect(evidence.sessions[0]?.orders[0]).toMatchObject({
+    id: 'ord-v58-1',
+    submitStartedAt: `${date}T14:32:00.600000Z`,
+    brokerAckAt: `${date}T14:32:00.900000Z`,
+  })
 })
