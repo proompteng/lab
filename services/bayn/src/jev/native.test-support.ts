@@ -522,9 +522,9 @@ export const nativeJevBatchResult = (
     }),
   )
 
-export const flatJevPortfolioAt = (observedAt: string) =>
+export const flatJevPortfolioAt = (observedAt: string, accountId?: string) =>
   Result.gen(function* () {
-    const prior = nativeJevFixture().portfolio.brokerState
+    const prior = nativeJevFixture(JevPurpose.Entry, undefined, accountId).portfolio.brokerState
     const material = {
       account: { ...prior.account, observedAt },
       positions: [],
